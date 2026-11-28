@@ -311,6 +311,78 @@ function buildSolidHeightMesh(heights, M) {
 
 function x0Safe(v) { return v; }
 
+/**
+ * Append a watertight solid 3D box (6 outward-facing CCW quads, 36 verts × 9 floats)
+ * into `verts` for hardware depth-buffered WebGL rendering of vise jaws & strap clamps.
+ */
+function appendSolidBox3D(verts, x0, x1, y0, y1, z0, z1, r, g, b) {
+  const pushTri = (ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz) => {
+    verts.push(
+      ax, ay, az, nx, ny, nz, r, g, b,
+      bx, by, bz, nx, ny, nz, r, g, b,
+      cx, cy, cz, nx, ny, nz, r, g, b
+    );
+  };
+  const pushQuad = (ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, nx, ny, nz) => {
+    pushTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz);
+    pushTri(ax, ay, az, cx, cy, cz, dx, dy, dz, nx, ny, nz);
+  };
+  // +Z top
+  pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1);
+  // -Z bottom
+  pushQuad(x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1);
+  // +X east
+  pushQuad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0);
+  // -X west
+  pushQuad(x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, -1, 0, 0);
+  // +Y north
+  pushQuad(x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1, 0, 1, 0);
+  // -Y south
+  pushQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0);
+}
+
+/**
+ * Build WebGL vertex buffer for opaque depth-buffered 3D workholding solids:
+ * vise jaws (offset 0.05mm outward from stock skirt to prevent Z-fighting) and
+ * active (non-released) strap clamps.
+ */
+function buildFixtureSolidMesh(M, fullCount) {
+  const verts = [];
+  const [xMin, yMin, zMin] = M.stock_min;
+  const [xMax, yMax, zMax] = M.stock_max;
+
+  // Vise jaws (matte dark-bronze / anodized industrial orange-steel)
+  if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
+    const jz = M.jaw_top_z_mm;
+    const pad = 10.0;
+    const gap = 0.05; // eliminates Z-fighting against the stock perimeter skirt
+    const vr = 0.76, vg = 0.42, vb = 0.16;
+    if (jz > zMin - 5.9) {
+      // Rear (+Y) vise jaw
+      appendSolidBox3D(verts, xMin - 4, xMax + 4, yMax + gap, yMax + gap + pad, zMin - 6, jz, vr, vg, vb);
+      // Front (-Y) vise jaw
+      appendSolidBox3D(verts, xMin - 4, xMax + 4, yMin - gap - pad, yMin - gap, zMin - 6, jz, vr, vg, vb);
+    }
+  }
+
+  // Active strap clamps (omitted once released at clamp_swap M00)
+  if (Array.isArray(M.clamps)) {
+    const cr = 0.84, cg = 0.46, cb = 0.14;
+    for (const cl of M.clamps) {
+      const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
+      if (released) continue;
+      const zBot = cl.z_top > zMax + 0.25 ? zMax + 0.05 : zMax - 1.0;
+      const zTop = Math.max(zBot + 0.5, cl.z_top);
+      appendSolidBox3D(verts, cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, cr, cg, cb);
+    }
+  }
+
+  return {
+    data: new Float32Array(verts),
+    vertexCount: verts.length / 9,
+  };
+}
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
@@ -366,9 +438,13 @@ export class ClearNCVisualizer {
     this.gl = null;
     this._glProg = null;
     this._glVbo = null;
+    this._glFixtureVbo = null;
     this._glLoc = null;
     this._glVertexCount = 0;
     this._glMeshKey = '';
+    this._glFixtureKey = '';
+    this._glFixtureVertexCount = 0;
+    this._glFixtureKey = '';
 
     this._buildDom();
     this._initWebGL();
@@ -502,6 +578,7 @@ export class ClearNCVisualizer {
       this.gl = gl;
       this._glProg = prog;
       this._glVbo = gl.createBuffer();
+      this._glFixtureVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -644,6 +721,7 @@ export class ClearNCVisualizer {
     this._carveCacheKey = '';
     this._carveCacheData = null;
     this._glMeshKey = '';
+    this._glFixtureKey = '';
     this.focusedCollision = null;
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
@@ -712,6 +790,7 @@ export class ClearNCVisualizer {
     this.setupIdx = idx;
     this._carveCacheKey = '';
     this._glMeshKey = '';
+    this._glFixtureKey = '';
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
@@ -725,6 +804,7 @@ export class ClearNCVisualizer {
       this.setupIdx = idx;
       this._carveCacheKey = '';
       this._glMeshKey = '';
+    this._glFixtureKey = '';
     }
     const setup = this._activeSetup();
     if (!setup) return;
@@ -747,6 +827,7 @@ export class ClearNCVisualizer {
       this.setupIdx = idx;
       this._carveCacheKey = '';
       this._glMeshKey = '';
+    this._glFixtureKey = '';
     }
     this.pause();
     this.focusedCollision = collision;
@@ -895,6 +976,7 @@ export class ClearNCVisualizer {
           this.setupIdx = Number(btn.dataset.vizSetup);
           this._carveCacheKey = '';
           this._glMeshKey = '';
+    this._glFixtureKey = '';
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
           this.render();
@@ -1139,12 +1221,18 @@ export class ClearNCVisualizer {
 
     this._updateHud(setup, activeSeg, toolPos, total);
 
-    const zLeft = Math.min(L.jaw_face_z_mm - L.grip_len_mm, L.z_min_mm - 12);
+    const gripLen = Math.max(0, L.grip_len_mm || 0);
+    const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
+    const jawZ0 = jawZ1 - gripLen;
+    const stockR = L.stock_dia_mm * 0.5;
+    const jawOuterR = stockR + Math.max(16, stockR * 0.65);
+
+    const zLeft = Math.min(jawZ0 - 8, L.z_min_mm - 8);
     const zRight = Math.max(L.z_max_mm + 18, 20);
-    const maxR = Math.max(L.stock_dia_mm * 0.5 + 18, 36);
+    const maxR = Math.max(jawOuterR + 8, 36);
 
     const spanZ = Math.max(20, zRight - zLeft);
-    const spanR = maxR * 2.2;
+    const spanR = maxR * 2.15;
     const baseScale = Math.min((W - 90) / spanZ, (H - 120) / spanR);
     const scale = baseScale * this.latheZoom;
 
@@ -1176,53 +1264,7 @@ export class ClearNCVisualizer {
     ctx.fillText('Z0', toX(0) + 4, 62);
     ctx.restore();
 
-    // 2. Chuck jaws
-    const jawZ0 = L.jaw_face_z_mm - L.grip_len_mm;
-    const jawZ1 = L.jaw_face_z_mm;
-    const stockR = L.stock_dia_mm * 0.5;
-    const jawOuterR = stockR + Math.max(16, stockR * 0.65);
-
-    const drawJaw = (sign) => {
-      const x1 = toX(jawZ0);
-      const x2 = toX(jawZ1);
-      const yInner = toY(sign * stockR);
-      const yOuter = toY(sign * jawOuterR);
-      ctx.save();
-      ctx.fillStyle = isDark ? 'rgba(251, 146, 60, 0.24)' : 'rgba(234, 88, 12, 0.20)';
-      ctx.strokeStyle = '#fb923c';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.rect(x1, Math.min(yInner, yOuter), x2 - x1, Math.abs(yOuter - yInner));
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    };
-    drawJaw(1);
-    drawJaw(-1);
-
-    ctx.save();
-    ctx.fillStyle = '#fb923c';
-    ctx.font = '600 10.5px monospace';
-    ctx.fillText('CHUCK JAWS', toX(jawZ0) + 4, toY(jawOuterR) - 5);
-    ctx.restore();
-
-    if (L.tailstock_active && L.tailstock_center_z_mm != null) {
-      const tz = L.tailstock_center_z_mm;
-      ctx.save();
-      ctx.fillStyle = 'rgba(251, 146, 60, 0.25)';
-      ctx.strokeStyle = '#fb923c';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(toX(tz), originY);
-      ctx.lineTo(toX(tz + 18), toY(10));
-      ctx.lineTo(toX(tz + 18), toY(-10));
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 3. Raw bar stock ghost
+    // 2. Raw bar stock ghost (drawn behind machined solid & chuck jaws)
     if (this.showStockGhost) {
       ctx.save();
       ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.42)';
@@ -1238,11 +1280,12 @@ export class ClearNCVisualizer {
       ctx.setLineDash([]);
       ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
       ctx.font = '10.5px monospace';
-      ctx.fillText(`Raw Ø${L.stock_dia_mm.toFixed(1)}mm`, sx + 6, sy - 6);
+      // Position cleanly to the right of the jaw face so it never overlaps CHUCK JAWS
+      ctx.fillText(`Raw Ø${L.stock_dia_mm.toFixed(1)}mm`, toX(jawZ1) + 6, sy - 6);
       ctx.restore();
     }
 
-    // 4. Crisp machined turned steel cross-section (mirrored ±R with cylindrical metallic shading)
+    // 3. Crisp machined turned steel cross-section (extends cleanly inside the chuck jaws!)
     const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
     const zBins = L.z_bins;
     if (zBins && zBins.length > 1) {
@@ -1294,6 +1337,88 @@ export class ClearNCVisualizer {
       };
       drawHalf(1);
       drawHalf(-1);
+    }
+
+    // 4. Chuck jaws gripping the solid bar OD (drawn over bar edge with clamping teeth & step lines)
+    if (gripLen > 0) {
+      const drawJaw = (sign) => {
+        const x1 = toX(jawZ0);
+        const x2 = toX(jawZ1);
+        const yInner = toY(sign * stockR);
+        const yOuter = toY(sign * jawOuterR);
+        const topY = Math.min(yInner, yOuter);
+        const h = Math.abs(yOuter - yInner);
+        const w = Math.max(2, x2 - x1);
+
+        ctx.save();
+        ctx.fillStyle = isDark ? 'rgba(251, 146, 60, 0.24)' : 'rgba(234, 88, 12, 0.20)';
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.rect(x1, topY, w, h);
+        ctx.fill();
+        ctx.stroke();
+
+        // Subtle stepped jaw face & diagonal section hatching
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x1, topY, w, h);
+        ctx.clip();
+        ctx.strokeStyle = isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.22)';
+        ctx.lineWidth = 1;
+        const hatchStep = 7;
+        ctx.beginPath();
+        for (let hx = x1 - h; hx < x2 + h; hx += hatchStep) {
+          ctx.moveTo(hx, topY);
+          ctx.lineTo(hx + h, topY + h);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Clamping serration teeth along the bar OD contact line (y = ±stockR)
+        const toothStep = Math.max(4, Math.min(7, w / 5));
+        const toothDir = sign > 0 ? -1 : 1; // points into jaw body away from bar center
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(x1, yInner);
+        ctx.lineTo(x2, yInner);
+        ctx.stroke();
+
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let tx = x1 + toothStep * 0.5; tx < x2 - 2; tx += toothStep) {
+          ctx.moveTo(tx, yInner);
+          ctx.lineTo(tx + toothStep * 0.45, yInner + toothDir * 3.5);
+          ctx.lineTo(tx + toothStep * 0.9, yInner);
+        }
+        ctx.stroke();
+        ctx.restore();
+      };
+      drawJaw(1);
+      drawJaw(-1);
+
+      ctx.save();
+      ctx.fillStyle = '#fb923c';
+      ctx.font = '600 10.5px monospace';
+      ctx.fillText('CHUCK JAWS', toX(jawZ0) + 2, toY(jawOuterR) - 5);
+      ctx.restore();
+    }
+
+    if (L.tailstock_active && L.tailstock_center_z_mm != null) {
+      const tz = L.tailstock_center_z_mm;
+      ctx.save();
+      ctx.fillStyle = 'rgba(251, 146, 60, 0.25)';
+      ctx.strokeStyle = '#fb923c';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(toX(tz), originY);
+      ctx.lineTo(toX(tz + 18), toY(10));
+      ctx.lineTo(toX(tz + 18), toY(-10));
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons)
@@ -1588,24 +1713,43 @@ export class ClearNCVisualizer {
       gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
 
       gl.drawArrays(gl.TRIANGLES, 0, this._glVertexCount);
+
+      // 1b. Hardware Depth-Buffered Workholding Solids (vise jaws & active strap clamps)
+      const activeClampMask = Array.isArray(M.clamps)
+        ? M.clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
+        : '';
+      const fixtureKey = `${this.setupIdx}:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? ''}:${activeClampMask}:${M.stock_min.join(',')}:${M.stock_max.join(',')}`;
+      if (this._glFixtureKey !== fixtureKey) {
+        const fxBuilt = buildFixtureSolidMesh(M, fullCount);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.data, gl.STATIC_DRAW);
+        this._glFixtureVertexCount = fxBuilt.vertexCount;
+        this._glFixtureKey = fixtureKey;
+      }
+      if (this._glFixtureVertexCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
+        gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, stride, 3 * 4);
+        gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
+        gl.drawArrays(gl.TRIANGLES, 0, this._glFixtureVertexCount);
+      }
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable
       this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
+
+      if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
+        const jz = M.jaw_top_z_mm;
+        const pad = 10;
+        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMax + 0.05, yMax + 0.05 + pad, zMin - 6, jz,
+          isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.18)',
+          'rgba(251, 146, 60, 0.65)');
+        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMin - 0.05 - pad, yMin - 0.05, zMin - 6, jz,
+          isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.18)',
+          'rgba(251, 146, 60, 0.65)');
+      }
     }
 
-    // 2. Vise jaw base keep-out overlay
-    if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
-      const jz = M.jaw_top_z_mm;
-      const pad = 10;
-      this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMax, yMax + pad, zMin - 6, jz,
-        isDark ? 'rgba(251, 146, 60, 0.16)' : 'rgba(234, 88, 12, 0.14)',
-        'rgba(251, 146, 60, 0.65)');
-      this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMin - pad, yMin, zMin - 6, jz,
-        isDark ? 'rgba(251, 146, 60, 0.16)' : 'rgba(234, 88, 12, 0.14)',
-        'rgba(251, 146, 60, 0.65)');
-    }
-
-    // 3. Raw Stock Bounding Wireframe
+    // 2. Raw Stock Bounding Wireframe
     if (this.showStockGhost) {
       this._drawWireBox3D(
         ctx,
@@ -1615,19 +1759,28 @@ export class ClearNCVisualizer {
       );
     }
 
-    // 4. Strap Clamps Keep-Out Boxes (honoring clamp_swap released_at_segment)
+    // 3. Strap Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
     if (Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
         const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
-        const fill = released ? 'rgba(148, 163, 184, 0.06)' : 'rgba(251, 146, 60, 0.28)';
-        const stroke = released ? 'rgba(148, 163, 184, 0.35)' : '#fb923c';
-        this._drawBox3D(ctx, project, cl.x_min, cl.x_max, cl.y_min, cl.y_max, zMax - 1, cl.z_top, fill, stroke);
-        const lblPt = project((cl.x_min + cl.x_max) * 0.5, (cl.y_min + cl.y_max) * 0.5, cl.z_top + 2);
-        ctx.save();
-        ctx.fillStyle = released ? (isDark ? '#64748b' : '#94a3b8') : '#fb923c';
-        ctx.font = '600 10px monospace';
-        ctx.fillText(released ? `${cl.name} (released)` : cl.name, lblPt[0] - 24, lblPt[1] - 4);
-        ctx.restore();
+        if (!useWebGL && !released) {
+          this._drawBox3D(
+            ctx,
+            project,
+            cl.x_min, cl.x_max, cl.y_min, cl.y_max,
+            zMax + 0.05, cl.z_top,
+            'rgba(251, 146, 60, 0.28)',
+            '#fb923c'
+          );
+        }
+        if (!released) {
+          const lblPt = project((cl.x_min + cl.x_max) * 0.5, (cl.y_min + cl.y_max) * 0.5, cl.z_top + 2);
+          ctx.save();
+          ctx.fillStyle = '#fb923c';
+          ctx.font = '600 10px monospace';
+          ctx.fillText(cl.name, lblPt[0] - 24, lblPt[1] - 4);
+          ctx.restore();
+        }
       }
     }
 

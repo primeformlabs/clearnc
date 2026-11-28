@@ -430,7 +430,8 @@ fn simulate_lathe_setup(
             }
         }
     }
-    let z_min = jaw_face_z.unwrap_or(-stick_out).min(-20.0);
+    let jaw_face = jaw_face_z.unwrap_or(-stick_out);
+    let z_min = (jaw_face - grip_len.max(0.0)).min(-20.0);
     let span_z = (z_max - z_min).max(10.0);
     let target_bin = res.lathe_bin_mm();
     let max_bins = match res {
@@ -1895,5 +1896,43 @@ setup "Op1" {
         let sim02 = sim.collisions.iter().find(|c| c.code == "CNC-SIM02").expect("Expected CNC-SIM02 chuck hit");
         assert_eq!(sim02.source_line, 15);
         assert!(sim02.z <= -60.0);
+    }
+
+    #[test]
+    fn lathe_bar_stock_extends_through_chuck_jaw_grip_zone() {
+        let src = example("drive_shaft_lathe.cnc");
+        let res = compile_program_full(&src, None, None, None, None, Some("high"));
+        assert!(res.ok, "{}", res.validation.format_human());
+        let sim = res.simulation.expect("simulation present");
+        assert!(sim.ok && sim.collision_count == 0, "Unexpected collisions: {:?}", sim.collisions);
+        let lathe = sim.setups[0].lathe.as_ref().expect("lathe sim data");
+        let jaw_face = lathe.jaw_face_z_mm.expect("jaw_face_z_mm present");
+        let grip_len = lathe.grip_len_mm;
+        assert!(
+            lathe.z_min_mm <= jaw_face - grip_len + 0.01,
+            "Expected z_min_mm ({}) <= jaw_face ({}) - grip_len ({})",
+            lathe.z_min_mm,
+            jaw_face,
+            grip_len
+        );
+        let mut grip_bins = 0usize;
+        for (i, &z) in lathe.z_bins.iter().enumerate() {
+            if z >= jaw_face - grip_len && z <= jaw_face {
+                grip_bins += 1;
+                assert!(
+                    (lathe.initial_od_r[i] - 22.5).abs() < 0.05 && lathe.initial_id_r[i] == 0.0,
+                    "Expected solid initial bar inside chuck at z={z}, got od={} id={}",
+                    lathe.initial_od_r[i],
+                    lathe.initial_id_r[i]
+                );
+                assert!(
+                    (lathe.final_od_r[i] - 22.5).abs() < 0.05 && lathe.final_id_r[i] == 0.0,
+                    "Expected solid remaining bar stub inside chuck at z={z}, got od={} id={}",
+                    lathe.final_od_r[i],
+                    lathe.final_id_r[i]
+                );
+            }
+        }
+        assert!(grip_bins > 100, "Expected high-res bins inside 25mm jaw grip zone, got {grip_bins}");
     }
 }
