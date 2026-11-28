@@ -11,11 +11,11 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js';
+} from './clearnc-highlighter.js?v=20261128-3';
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js';
+} from './clearnc-schema.js?v=20261128-3';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;

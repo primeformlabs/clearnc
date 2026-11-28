@@ -7,6 +7,7 @@
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
+const assetQuery = new URL(import.meta.url).search;
 
 let wasmReadyPromise = null;
 
@@ -16,7 +17,7 @@ let wasmReadyPromise = null;
 export async function initWasm() {
   if (!wasmReadyPromise) {
     wasmReadyPromise = (async () => {
-      const wasmUrl = new URL('./clearnc.wasm', import.meta.url);
+      const wasmUrl = new URL(`./clearnc.wasm${assetQuery}`, import.meta.url);
       const resp = await fetch(wasmUrl);
       if (!resp.ok) {
         throw new Error(`Failed to fetch ${wasmUrl.href}: HTTP ${resp.status}`);
@@ -89,7 +90,7 @@ export async function getSchema() {
 }
 
 export async function getExamples() {
-  const url = new URL('./examples.json', import.meta.url);
+  const url = new URL(`./examples.json${assetQuery}`, import.meta.url);
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`Failed to fetch ${url.href}: HTTP ${resp.status}`);

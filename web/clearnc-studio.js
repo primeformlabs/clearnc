@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-3';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js';
+} from './clearnc-schema.js?v=20261128-3';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js';
-import { ClearNCEditor } from './clearnc-editor.js';
-import { ClearNCVisualizer } from './clearnc-visualizer.js';
-import * as ClearNCWasm from './clearnc-wasm.js';
+} from './clearnc-highlighter.js?v=20261128-3';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261128-3';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-3';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-3';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
