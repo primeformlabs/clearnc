@@ -11,14 +11,14 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-9';
+} from './clearnc-highlighter.js?v=20261128-10';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-9';
+} from './clearnc-schema.js?v=20261128-10';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
-} from './clearnc-context.js?v=20261128-9';
+} from './clearnc-context.js?v=20261128-10';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -85,6 +85,15 @@ export class ClearNCEditor {
     // Tab-stop navigation session state
     // { opName, opSchema, blockStart, blockEnd, stops: [{ start, end, param }], activeIdx }
     this.tabSession = null;
+
+    // Unified Undo / Redo history stack (typing + context help + tab expansion + chips)
+    this._undoStack = [];
+    this._redoStack = [];
+    this._maxHistory = 200;
+    this._lastTypingSnapTs = 0;
+    this._lastTypingDir = 0;
+    this._lastSelStart = 0;
+    this._lastSelEnd = 0;
 
     this._buildDom();
     this._measureCharWidth();
@@ -219,6 +228,12 @@ export class ClearNCEditor {
     this.value = normalized;
     this.lastValue = normalized;
     this.textareaEl.value = normalized;
+    this._undoStack = [];
+    this._redoStack = [];
+    this._lastTypingSnapTs = 0;
+    this._lastTypingDir = 0;
+    this._lastSelStart = 0;
+    this._lastSelEnd = 0;
     this.programCtx = extractProgramContext(normalized);
     this._hideAutocomplete();
     this._exitTabSession();
@@ -227,6 +242,93 @@ export class ClearNCEditor {
     if (!silent) {
       this.onChange(this.value, this.programCtx);
     }
+  }
+
+  /* ===== UNIFIED UNDO / REDO HISTORY ===== */
+
+  _pushUndoSnapshot(value, selStart, selEnd, { force = false, dir = 0 } = {}) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._redoStack = [];
+
+    const top = this._undoStack[this._undoStack.length - 1];
+    if (force) {
+      if (!top || top.value !== value) {
+        this._undoStack.push({ value, selStart, selEnd });
+        if (this._undoStack.length > this._maxHistory) {
+          this._undoStack.shift();
+        }
+      }
+      this._lastTypingSnapTs = 0;
+      this._lastTypingDir = 0;
+      return;
+    }
+
+    const dirChanged = dir !== 0 && this._lastTypingDir !== 0 && dir !== this._lastTypingDir;
+    const expired = this._lastTypingSnapTs === 0 || (now - this._lastTypingSnapTs > 450);
+    if (this._undoStack.length === 0 || expired || dirChanged) {
+      if (!top || top.value !== value) {
+        this._undoStack.push({ value, selStart, selEnd });
+        if (this._undoStack.length > this._maxHistory) {
+          this._undoStack.shift();
+        }
+      }
+    }
+    this._lastTypingSnapTs = now;
+    if (dir !== 0) this._lastTypingDir = dir;
+  }
+
+  undo() {
+    if (this.mode === 'view' || this._undoStack.length === 0) return false;
+    this._redoStack.push({
+      value: this.value,
+      selStart: this.textareaEl.selectionStart || 0,
+      selEnd: this.textareaEl.selectionEnd || 0,
+    });
+    if (this._redoStack.length > this._maxHistory) {
+      this._redoStack.shift();
+    }
+    const snap = this._undoStack.pop();
+    this._restoreHistorySnapshot(snap);
+    return true;
+  }
+
+  redo() {
+    if (this.mode === 'view' || this._redoStack.length === 0) return false;
+    this._undoStack.push({
+      value: this.value,
+      selStart: this.textareaEl.selectionStart || 0,
+      selEnd: this.textareaEl.selectionEnd || 0,
+    });
+    if (this._undoStack.length > this._maxHistory) {
+      this._undoStack.shift();
+    }
+    const snap = this._redoStack.pop();
+    this._restoreHistorySnapshot(snap);
+    return true;
+  }
+
+  _restoreHistorySnapshot(snap) {
+    if (!snap) return;
+    this._exitTabSession(false);
+    this._hideAutocomplete();
+    this._lastTypingSnapTs = 0;
+    this._lastTypingDir = 0;
+
+    this.value = snap.value;
+    this.lastValue = snap.value;
+    this.textareaEl.value = snap.value;
+    this.programCtx = extractProgramContext(snap.value);
+
+    const maxLen = snap.value.length;
+    const s0 = Math.max(0, Math.min(snap.selStart ?? maxLen, maxLen));
+    const s1 = Math.max(s0, Math.min(snap.selEnd ?? s0, maxLen));
+    this.textareaEl.focus({ preventScroll: true });
+    this.textareaEl.setSelectionRange(s0, s1);
+
+    this._updateCursorMetrics();
+    this._ensureLineVisible(this.activeLine);
+    this.render();
+    this.onChange(this.value, this.programCtx);
   }
 
   setDiagnostics(diagnostics) {
@@ -369,6 +471,24 @@ export class ClearNCEditor {
   _handleKeyDown(e) {
     if (this.mode === 'view') return;
 
+    // Unified Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z / Cmd+Z, Cmd+Shift+Z)
+    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const lowerKey = (e.key || '').toLowerCase();
+    if (mod && lowerKey === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      this.undo();
+      return;
+    }
+    if (mod && (lowerKey === 'y' || (lowerKey === 'z' && e.shiftKey))) {
+      e.preventDefault();
+      this.redo();
+      return;
+    }
+
+    // Record pre-keystroke selection for accurate typing undo snapshots
+    this._lastSelStart = this.textareaEl.selectionStart || 0;
+    this._lastSelEnd = this.textareaEl.selectionEnd || 0;
+
     // Ctrl+Space opens full structural context help anywhere
     if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
       e.preventDefault();
@@ -446,6 +566,16 @@ export class ClearNCEditor {
     const prevVal = this.lastValue;
     const delta = newVal.length - prevVal.length;
     const caret = this.textareaEl.selectionStart;
+
+    if (newVal !== prevVal) {
+      const dir = delta > 0 ? 1 : delta < 0 ? -1 : 0;
+      const inserted = delta > 0 ? newVal.slice(Math.max(0, caret - delta), caret) : '';
+      const isBoundaryEdit = Math.abs(delta) > 1 || inserted.includes('\n');
+      this._pushUndoSnapshot(prevVal, this._lastSelStart, this._lastSelEnd, {
+        force: isBoundaryEdit,
+        dir,
+      });
+    }
 
     this.value = newVal;
     this.lastValue = newVal;
@@ -539,6 +669,12 @@ export class ClearNCEditor {
   }
 
   _expandOperation(opSchema, replaceStart, replaceEnd, indent) {
+    this._pushUndoSnapshot(
+      this.value,
+      this.textareaEl.selectionStart || replaceStart,
+      this.textareaEl.selectionEnd || replaceEnd,
+      { force: true }
+    );
     this._hideAutocomplete();
     const params = Array.isArray(opSchema.params) ? opSchema.params : [];
     const innerIndent = indent + '  ';
@@ -681,6 +817,7 @@ export class ClearNCEditor {
     if (!this.tabSession) return;
     const idx = this.tabSession.activeIdx;
     const stop = this.tabSession.stops[idx];
+    this._pushUndoSnapshot(this.value, stop.start, stop.end, { force: true });
     const delta = newVal.length - (stop.end - stop.start);
     const updated =
       this.value.slice(0, stop.start) + newVal + this.value.slice(stop.end);
@@ -905,11 +1042,19 @@ export class ClearNCEditor {
     const indentMatch = beforeWord.match(/^(\s*)/);
     const indent = indentMatch ? indentMatch[1] : '';
 
-    // 1. Operation -> full Tab-Tab-Tab block expansion
+    // 1. Operation -> full Tab-Tab-Tab block expansion (pushes its own forced undo snapshot)
     if (item.kind === 'op' && item.opSchema) {
       this._expandOperation(item.opSchema, this.acReplaceStart, this.acReplaceEnd, indent);
       return;
     }
+
+    // Record atomic undo snapshot before any autocomplete / context-help insertion
+    this._pushUndoSnapshot(
+      this.value,
+      this.textareaEl.selectionStart || this.acReplaceStart,
+      this.textareaEl.selectionEnd || this.acReplaceEnd,
+      { force: true }
+    );
 
     // 2. Multi-line / structural block snippet
     if (item.kind === 'snippet' || item.kind === 'block') {
@@ -1055,6 +1200,7 @@ export class ClearNCEditor {
   _insertRawText(str) {
     const start = this.textareaEl.selectionStart;
     const end = this.textareaEl.selectionEnd;
+    this._pushUndoSnapshot(this.value, start, end, { force: true });
     const newVal = this.value.slice(0, start) + str + this.value.slice(end);
     const nextPos = start + str.length;
     this.value = newVal;
@@ -1107,6 +1253,8 @@ export class ClearNCEditor {
 
   _updateCursorMetrics() {
     const pos = this.textareaEl.selectionStart || 0;
+    this._lastSelStart = pos;
+    this._lastSelEnd = this.textareaEl.selectionEnd || pos;
     const { line, col } = this._offsetToLineCol(pos);
     this.activeLine = line;
     this.activeCol = col;

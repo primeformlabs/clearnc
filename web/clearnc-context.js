@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-9';
+} from './clearnc-schema.js?v=20261128-10';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'params', 'stock', 'tools', 'tool',
