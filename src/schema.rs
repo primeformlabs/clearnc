@@ -1,0 +1,1059 @@
+//! Canonical ClearNC v1 Operation, Block, Controller, Unit & Transform Schema Registry.
+//! Single source of truth for the ClearNC Web Studio editor (syntax highlighting,
+//! context-aware autocomplete, and interactive Tab-stop parameter autofill).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const LATHE_OP_NAMES: &[&str] = &[
+    "face",
+    "turn_rough",
+    "turn_finish",
+    "bore_rough",
+    "bore_finish",
+    "groove",
+    "thread",
+    "center_drill",
+    "drill",
+    "ream",
+    "tap",
+    "corner_break",
+    "part_off",
+];
+
+pub const MILL3_OP_NAMES: &[&str] = &[
+    "face_mill",
+    "level_rough",
+    "pocket",
+    "rest_pocket",
+    "profile_outside",
+    "profile_inside",
+    "slot",
+    "spot_drill",
+    "drill",
+    "countersink",
+    "ream",
+    "bore",
+    "tap",
+    "edge_break",
+    "surface_finish",
+    "clamp_swap",
+];
+
+pub const BLOCK_NAMES: &[&str] = &[
+    "program",
+    "params",
+    "stock",
+    "tools",
+    "profile",
+    "contour",
+    "points",
+    "macro",
+    "setup",
+    "step",
+    "workholding",
+    "datum",
+    "safety",
+    "apply",
+    "repeat",
+    "for",
+    "assert",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParamSchema {
+    pub name: String,
+    pub unit_type: String,
+    pub required: bool,
+    pub default_value: Option<String>,
+    pub placeholder: String,
+    pub description: String,
+    pub choices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationSchema {
+    pub name: String,
+    pub flavor: String,
+    pub category: String,
+    pub summary: String,
+    pub params: Vec<ParamSchema>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControllerSchema {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformSchema {
+    pub name: String,
+    pub summary: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClearncSchema {
+    pub spec_version: String,
+    pub flavors: Vec<String>,
+    pub controllers: BTreeMap<String, Vec<ControllerSchema>>,
+    pub units: Vec<String>,
+    pub transforms: Vec<TransformSchema>,
+    pub operations: Vec<OperationSchema>,
+    pub blocks: Vec<OperationSchema>,
+}
+
+fn p(
+    name: &str,
+    unit_type: &str,
+    required: bool,
+    default_value: Option<&str>,
+    placeholder: &str,
+    description: &str,
+    choices: &[&str],
+) -> ParamSchema {
+    ParamSchema {
+        name: name.to_string(),
+        unit_type: unit_type.to_string(),
+        required,
+        default_value: default_value.map(str::to_string),
+        placeholder: placeholder.to_string(),
+        description: description.to_string(),
+        choices: choices.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+fn p_coolant() -> ParamSchema {
+    p(
+        "coolant",
+        "enum",
+        false,
+        Some("flood"),
+        "flood",
+        "Coolant delivery mode during cutting",
+        &["flood", "mist", "air", "off"],
+    )
+}
+
+fn op(
+    name: &str,
+    flavor: &str,
+    category: &str,
+    summary: &str,
+    params: Vec<ParamSchema>,
+) -> OperationSchema {
+    OperationSchema {
+        name: name.to_string(),
+        flavor: flavor.to_string(),
+        category: category.to_string(),
+        summary: summary.to_string(),
+        params,
+    }
+}
+
+pub fn build_schema() -> ClearncSchema {
+    let mut controllers = BTreeMap::new();
+    controllers.insert(
+        "lathe".to_string(),
+        vec![
+            ControllerSchema {
+                id: "syntec_22ta".into(),
+                name: "Syntec 22TA".into(),
+                default: true,
+            },
+            ControllerSchema {
+                id: "fanuc_lathe".into(),
+                name: "Fanuc ISO Lathe".into(),
+                default: false,
+            },
+        ],
+    );
+    controllers.insert(
+        "mill_3axis".to_string(),
+        vec![
+            ControllerSchema {
+                id: "mitsubishi_m80".into(),
+                name: "Mitsubishi M80".into(),
+                default: true,
+            },
+            ControllerSchema {
+                id: "fanuc_mill".into(),
+                name: "Fanuc ISO Mill".into(),
+                default: false,
+            },
+        ],
+    );
+
+    let units = vec![
+        "mm",
+        "dia",
+        "rad",
+        "deg",
+        "m/min",
+        "rpm",
+        "mm/rev",
+        "mm/min",
+        "mm/tooth",
+        "%",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let transforms = vec![
+        TransformSchema {
+            name: "mirror_x".into(),
+            summary: "Mirror enclosed operations across the X=0 plane (auto-preserves climb milling)".into(),
+            snippet: "mirror_x".into(),
+        },
+        TransformSchema {
+            name: "mirror_y".into(),
+            summary: "Mirror enclosed operations across the Y=0 plane (auto-preserves climb milling)".into(),
+            snippet: "mirror_y".into(),
+        },
+        TransformSchema {
+            name: "rotate".into(),
+            summary: "Rotate enclosed operations by an angle around a pivot point".into(),
+            snippet: "rotate(angle: 90deg, around: (0mm, 0mm))".into(),
+        },
+        TransformSchema {
+            name: "grid".into(),
+            summary: "Repeat enclosed operations across an NX by NY rectangular grid".into(),
+            snippet: "grid(origin: (-40mm, -25mm), nx: 2, ny: 2, dx: 80mm, dy: 50mm)".into(),
+        },
+        TransformSchema {
+            name: "bolt_circle".into(),
+            summary: "Distribute enclosed operations evenly around a bolt circle".into(),
+            snippet: "bolt_circle(center: (0mm, 0mm), dia: 40mm, count: 4, start_angle: 45deg)".into(),
+        },
+        TransformSchema {
+            name: "axial_repeat".into(),
+            summary: "Repeat lathe operations along the Z axis with a fixed pitch".into(),
+            snippet: "axial_repeat(count: 2, pitch_z: -12mm)".into(),
+        },
+    ];
+
+    let operations = vec![
+        // ==================== LATHE OPERATIONS (13) ====================
+        op(
+            "face",
+            "lathe",
+            "turning",
+            "Face raw bar end from starting Z to target Z in stepped axial passes",
+            vec![
+                p("tool", "tool_ref", true, Some("od_rough"), "od_rough", "OD turning tool declared in tools block", &[]),
+                p("from_z", "mm", true, Some("1.5mm"), "1.5mm", "Starting raw stock face Z coordinate", &[]),
+                p("to_z", "mm", true, Some("0mm"), "0mm", "Finished target face Z coordinate", &[]),
+                p("doc", "mm", true, Some("1.0mm"), "1.0mm", "Axial depth of cut per facing pass", &[]),
+                p("speed", "m/min | rpm", true, Some("180 m/min"), "180 m/min", "Constant surface speed (m/min) or fixed rpm", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.22 mm/rev"), "0.22 mm/rev", "Facing feed rate per revolution", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "turn_rough",
+            "lathe",
+            "turning",
+            "Rough turn an OD profile leaving finish allowance on diameter and Z faces",
+            vec![
+                p("tool", "tool_ref", true, Some("od_rough"), "od_rough", "OD roughing tool declared in tools block", &[]),
+                p("profile", "profile_ref", true, Some("od_shaft"), "od_shaft", "OD profile name declared in a profile(side: od) block", &[]),
+                p("doc", "mm", true, Some("2.0mm"), "2.0mm", "Radial depth of cut per roughing pass", &[]),
+                p("leave_dia", "mm", false, Some("0.5mm"), "0.5mm", "Diametral stock left for finishing pass", &[]),
+                p("leave_z", "mm", false, Some("0.15mm"), "0.15mm", "Axial Z stock left on shoulders for finishing", &[]),
+                p("speed", "m/min | rpm", true, Some("180 m/min"), "180 m/min", "Surface cutting speed (requires safety.max_spindle)", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.28 mm/rev"), "0.28 mm/rev", "Rough turning feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "turn_finish",
+            "lathe",
+            "turning",
+            "Finish turn an OD profile to final dimensions including arcs, chamfers, and fillets",
+            vec![
+                p("tool", "tool_ref", true, Some("od_finish"), "od_finish", "OD finishing tool declared in tools block", &[]),
+                p("profile", "profile_ref", true, Some("od_shaft"), "od_shaft", "OD profile name declared in a profile(side: od) block", &[]),
+                p("speed", "m/min | rpm", true, Some("220 m/min"), "220 m/min", "Finishing cutting speed (requires safety.max_spindle for CSS)", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.12 mm/rev"), "0.12 mm/rev", "Finish turning feed rate for surface quality", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "bore_rough",
+            "lathe",
+            "boring",
+            "Rough bore an ID profile inside a pre-drilled hole",
+            vec![
+                p("tool", "tool_ref", true, Some("bore_bar"), "bore_bar", "ID boring bar declared in tools block", &[]),
+                p("profile", "profile_ref", true, Some("id_bearing_seat"), "id_bearing_seat", "ID profile name declared in a profile(side: id) block", &[]),
+                p("doc", "mm", true, Some("1.0mm"), "1.0mm", "Radial depth of cut per rough boring pass", &[]),
+                p("leave_dia", "mm", false, Some("0.3mm"), "0.3mm", "Diametral allowance left for bore finishing", &[]),
+                p("speed", "m/min | rpm", true, Some("140 m/min"), "140 m/min", "Cutting speed for rough boring", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.16 mm/rev"), "0.16 mm/rev", "Rough boring feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "bore_finish",
+            "lathe",
+            "boring",
+            "Finish bore an ID profile to final tolerance and surface finish",
+            vec![
+                p("tool", "tool_ref", true, Some("bore_bar"), "bore_bar", "ID boring bar declared in tools block", &[]),
+                p("profile", "profile_ref", true, Some("id_bearing_seat"), "id_bearing_seat", "ID profile name declared in a profile(side: id) block", &[]),
+                p("speed", "m/min | rpm", true, Some("170 m/min"), "170 m/min", "Finishing surface speed", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.09 mm/rev"), "0.09 mm/rev", "Finish boring feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "groove",
+            "lathe",
+            "grooving",
+            "Plunge-cut an OD, ID, or face groove with optional peck chip-breaking and step-over",
+            vec![
+                p("tool", "tool_ref", true, Some("od_groove"), "od_groove", "Grooving tool declared in tools block", &[]),
+                p("side", "enum", true, Some("od"), "od", "Groove orientation on workpiece", &["od", "id", "face"]),
+                p("z_start", "mm", true, Some("-23mm"), "-23mm", "Leading Z edge of the groove", &[]),
+                p("width", "mm", true, Some("3.0mm"), "3.0mm", "Total groove width (must be >= insert width)", &[]),
+                p("to_dia", "dia mm", true, Some("dia 21.5mm"), "dia 21.5mm", "Target root diameter using explicit 'dia' prefix", &[]),
+                p("peck", "mm", false, Some("1.5mm"), "1.5mm", "Radial peck increment for chip breaking", &[]),
+                p("edge_chamfer", "mm", false, Some("0.3mm"), "0.3mm", "Optional top corner chamfer width on groove walls", &[]),
+                p("speed", "m/min | rpm", true, Some("110 m/min"), "110 m/min", "Grooving cutting speed", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.08 mm/rev"), "0.08 mm/rev", "Radial plunge feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "thread",
+            "lathe",
+            "threading",
+            "Single-point synchronized OD or ID threading cycle (requires fixed rpm)",
+            vec![
+                p("tool", "tool_ref", true, Some("od_thread"), "od_thread", "Threading insert tool declared in tools block", &[]),
+                p("side", "enum", true, Some("od"), "od", "External (od) or internal (id) thread", &["od", "id"]),
+                p("spec", "string", true, Some("\"M24x1.5\""), "\"M24x1.5\"", "ISO metric thread designation (e.g. \"M24x1.5\")", &[]),
+                p("class", "string", false, Some("\"6g\""), "\"6g\"", "Thread tolerance class", &["\"6g\"", "\"6H\"", "\"4g6g\""]),
+                p("z_start", "mm", true, Some("-1.5mm"), "-1.5mm", "Thread start Z coordinate", &[]),
+                p("z_end", "mm", true, Some("-23mm"), "-23mm", "Thread end Z coordinate (must clear chuck jaws)", &[]),
+                p("infeed", "enum", false, Some("flank_29deg"), "flank_29deg", "Infeed flank strategy", &["flank_29deg", "radial", "alternating"]),
+                p("first_pass", "mm", false, Some("0.28mm"), "0.28mm", "Radial depth of first threading pass", &[]),
+                p("min_pass", "mm", false, Some("0.06mm"), "0.06mm", "Minimum radial depth clamp for later passes", &[]),
+                p("spring_passes", "count", false, Some("2"), "2", "Number of zero-infeed spring cleanup passes", &[]),
+                p("speed", "rpm", true, Some("900 rpm"), "900 rpm", "Fixed spindle speed in rpm (CSS forbidden during threading)", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "center_drill",
+            "lathe",
+            "holemaking",
+            "Spot-center the bar centerline before axial drilling (fixed rpm)",
+            vec![
+                p("tool", "tool_ref", true, Some("center_drill_3"), "center_drill_3", "Center drill tool declared in tools block", &[]),
+                p("depth", "mm", true, Some("4.0mm"), "4.0mm", "Axial center-drill depth from Z0", &[]),
+                p("speed", "rpm", true, Some("1200 rpm"), "1200 rpm", "Fixed spindle speed in rpm", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.08 mm/rev"), "0.08 mm/rev", "Axial plunge feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "drill",
+            "lathe",
+            "holemaking",
+            "Centerline axial drilling on lathe with optional G74 peck cycle (fixed rpm)",
+            vec![
+                p("tool", "tool_ref", true, Some("drill_14"), "drill_14", "Twist drill tool declared in tools block", &[]),
+                p("depth", "mm", true, Some("40mm"), "40mm", "Axial hole depth from Z0", &[]),
+                p("peck", "mm", false, Some("6mm"), "6mm", "Peck increment for chip evacuation (omit for direct drill)", &[]),
+                p("speed", "rpm", true, Some("1100 rpm"), "1100 rpm", "Fixed spindle speed in rpm (CSS forbidden on centerline)", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.16 mm/rev"), "0.16 mm/rev", "Axial drilling feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "ream",
+            "lathe",
+            "holemaking",
+            "Centerline reaming to tighten bore size and surface finish (fixed rpm)",
+            vec![
+                p("tool", "tool_ref", true, Some("reamer_12"), "reamer_12", "Reamer tool declared in tools block", &[]),
+                p("depth", "mm", true, Some("25mm"), "25mm", "Axial reaming depth from Z0", &[]),
+                p("speed", "rpm", true, Some("600 rpm"), "600 rpm", "Fixed spindle speed in rpm", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.20 mm/rev"), "0.20 mm/rev", "Axial reaming feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "tap",
+            "lathe",
+            "threading",
+            "Centerline synchronized tapping cycle (fixed rpm)",
+            vec![
+                p("tool", "tool_ref", true, Some("tap_m10"), "tap_m10", "Rigid tap tool declared in tools block", &[]),
+                p("depth", "mm", true, Some("20mm"), "20mm", "Axial thread depth from Z0", &[]),
+                p("speed", "rpm", true, Some("400 rpm"), "400 rpm", "Fixed tapping spindle speed in rpm", &[]),
+                p("feed", "mm/rev", false, Some("1.5 mm/rev"), "1.5 mm/rev", "Thread pitch feed per revolution", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "corner_break",
+            "lathe",
+            "finishing",
+            "Deburr or break an explicit OD or ID shoulder corner with chamfer or fillet",
+            vec![
+                p("tool", "tool_ref", true, Some("od_finish"), "od_finish", "Finishing tool declared in tools block", &[]),
+                p("side", "enum", true, Some("od"), "od", "External (od) or internal (id) corner", &["od", "id"]),
+                p("at_dia", "dia mm", true, Some("dia 24mm"), "dia 24mm", "Corner diameter with explicit 'dia' prefix", &[]),
+                p("at_z", "mm", true, Some("0mm"), "0mm", "Axial Z position of the corner", &[]),
+                p("kind", "enum", true, Some("chamfer"), "chamfer", "Corner break geometry", &["chamfer", "fillet"]),
+                p("size", "mm", true, Some("0.5mm"), "0.5mm", "Chamfer leg length or fillet radius", &[]),
+                p("speed", "m/min | rpm", true, Some("180 m/min"), "180 m/min", "Cutting speed", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.10 mm/rev"), "0.10 mm/rev", "Corner-break feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "part_off",
+            "lathe",
+            "parting",
+            "Part off finished component from bar stock (must be the final cutting operation)",
+            vec![
+                p("tool", "tool_ref", true, Some("cutoff"), "cutoff", "Parting blade tool declared in tools block", &[]),
+                p("at_z", "mm", true, Some("-85mm"), "-85mm", "Part-off Z position (checked against chuck jaw face)", &[]),
+                p("to_dia", "dia mm", true, Some("dia 0mm"), "dia 0mm", "Final cutoff diameter (dia 0mm for solid bar, or bore dia)", &[]),
+                p("back_chamfer", "mm", false, Some("0.5mm"), "0.5mm", "Optional chamfer on the back edge before parting", &[]),
+                p("slow_feed_below", "dia mm", false, Some("dia 16mm"), "dia 16mm", "Diameter below which feed halves to avoid pip/chatter", &[]),
+                p("speed", "m/min | rpm", true, Some("120 m/min"), "120 m/min", "Part-off cutting speed", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.08 mm/rev"), "0.08 mm/rev", "Radial parting feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        // ==================== 3-AXIS MILLING OPERATIONS (16) ====================
+        op(
+            "face_mill",
+            "mill_3axis",
+            "facing",
+            "Face-mill the top stock surface down to target Z in zig-zag passes",
+            vec![
+                p("tool", "tool_ref", true, Some("face_50"), "face_50", "Face mill cutter declared in tools block", &[]),
+                p("from_z", "mm", true, Some("1.5mm"), "1.5mm", "Starting raw stock top Z level", &[]),
+                p("to_z", "mm", true, Some("0mm"), "0mm", "Finished target face Z level", &[]),
+                p("step_down", "mm", true, Some("1.5mm"), "1.5mm", "Axial depth of cut per facing level", &[]),
+                p("step_over", "%", true, Some("65%"), "65%", "Lateral width-of-cut percentage of cutter diameter", &[]),
+                p("speed", "rpm | m/min", true, Some("4000 rpm"), "4000 rpm", "Spindle speed (rpm) or surface speed (m/min)", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1600 mm/min"), "1600 mm/min", "Table feed rate (mm/min) or chip load (mm/tooth)", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "level_rough",
+            "mill_3axis",
+            "roughing",
+            "Z-level roughing for deep 3D cavities or stepped stock removal",
+            vec![
+                p("tool", "tool_ref", true, Some("rough_12"), "rough_12", "Roughing end mill declared in tools block", &[]),
+                p("boundary", "contour_ref", false, Some("main_pocket"), "main_pocket", "Optional containment contour name", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Top Z level of roughing band", &[]),
+                p("z_bottom", "mm", true, Some("-10mm"), "-10mm", "Bottom Z level of roughing band", &[]),
+                p("step_down", "mm", true, Some("2.0mm"), "2.0mm", "Axial Z step-down per level", &[]),
+                p("step_over", "%", false, Some("45%"), "45%", "Radial engagement percentage", &[]),
+                p(
+                    "entry",
+                    "entry_call",
+                    false,
+                    Some("helix(dia: 10mm, ramp: 3deg)"),
+                    "helix(dia: 10mm, ramp: 3deg)",
+                    "Z entry strategy (helix/ramp required for non-center-cutting cutters)",
+                    &["helix(dia: 10mm, ramp: 3deg)", "ramp(angle: 3deg)", "plunge", "pre_drill"],
+                ),
+                p("leave_stock", "mm", false, Some("0.5mm"), "0.5mm", "Uniform stock allowance left for finishing", &[]),
+                p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1600 mm/min"), "1600 mm/min", "Cutting feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "pocket",
+            "mill_3axis",
+            "pocketing",
+            "Clear a closed 2D pocket boundary with optional islands and helical/ramp entry",
+            vec![
+                p("tool", "tool_ref", true, Some("rough_12"), "rough_12", "End mill declared in tools block", &[]),
+                p("boundary", "contour_ref", true, Some("main_pocket"), "main_pocket", "Closed pocket contour declared in a contour block", &[]),
+                p("islands", "contour_list", false, Some("[]"), "[]", "Optional list of island contours to leave standing", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Pocket top Z level", &[]),
+                p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Pocket floor Z level", &[]),
+                p("step_down", "mm", true, Some("3.0mm"), "3.0mm", "Axial step-down per Z pass", &[]),
+                p("step_over", "%", false, Some("45%"), "45%", "Radial step-over percentage of tool diameter", &[]),
+                p(
+                    "entry",
+                    "entry_call",
+                    false,
+                    Some("helix(dia: 10mm, ramp: 3deg)"),
+                    "helix(dia: 10mm, ramp: 3deg)",
+                    "Z entry strategy (required non-plunge for non-center-cutting tools)",
+                    &["helix(dia: 10mm, ramp: 3deg)", "ramp(angle: 3deg)", "plunge", "pre_drill"],
+                ),
+                p("leave_wall", "mm", false, Some("0.25mm"), "0.25mm", "Radial wall allowance left for finish profiling", &[]),
+                p("leave_floor", "mm", false, Some("0.15mm"), "0.15mm", "Axial floor allowance left for finish pass", &[]),
+                p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1800 mm/min"), "1800 mm/min", "Pocket cutting feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "rest_pocket",
+            "mill_3axis",
+            "pocketing",
+            "Rest-machine tight pocket corners left behind by a larger roughing tool",
+            vec![
+                p("tool", "tool_ref", true, Some("finish_6"), "finish_6", "Smaller rest-machining end mill", &[]),
+                p("boundary", "contour_ref", true, Some("main_pocket"), "main_pocket", "Closed pocket contour name", &[]),
+                p("islands", "contour_list", false, Some("[]"), "[]", "Optional list of island contours", &[]),
+                p("from_tool", "tool_ref", true, Some("rough_12"), "rough_12", "Previous larger tool whose uncut corners are cleared", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Pocket top Z level", &[]),
+                p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Pocket floor Z level", &[]),
+                p("step_down", "mm", true, Some("3.0mm"), "3.0mm", "Axial step-down per pass", &[]),
+                p("leave_wall", "mm", false, Some("0.25mm"), "0.25mm", "Radial wall allowance left for final profile pass", &[]),
+                p("speed", "rpm | m/min", true, Some("10000 rpm"), "10000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1200 mm/min"), "1200 mm/min", "Rest-machining feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "profile_outside",
+            "mill_3axis",
+            "contouring",
+            "Mill outside a closed contour or along an open line path (checks vise jaw Z)",
+            vec![
+                p("tool", "tool_ref", true, Some("rough_12"), "rough_12", "End mill declared in tools block", &[]),
+                p("contour", "contour_ref", true, Some("outer_profile"), "outer_profile", "Closed contour name (or replace with 'path: line from (...) to (...)')", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Starting top Z level", &[]),
+                p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Final bottom Z level (must clear vise jaw_top_z)", &[]),
+                p("step_down", "mm", true, Some("4.5mm"), "4.5mm", "Axial step-down per profile pass", &[]),
+                p("leave_wall", "mm", false, Some("0mm"), "0mm", "Radial stock left on outer wall (0mm for finish)", &[]),
+                p(
+                    "lead_in",
+                    "lead_in_call",
+                    false,
+                    Some("arc(rad: 4mm)"),
+                    "arc(rad: 4mm)",
+                    "Lead-in/out transition geometry",
+                    &["arc(rad: 4mm)", "tangent(len: 4mm)", "none"],
+                ),
+                p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1400 mm/min"), "1400 mm/min", "Contouring feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "profile_inside",
+            "mill_3axis",
+            "contouring",
+            "Finish or step-mill the inside wall of a closed contour",
+            vec![
+                p("tool", "tool_ref", true, Some("finish_6"), "finish_6", "End mill declared in tools block", &[]),
+                p("contour", "contour_ref", true, Some("main_pocket"), "main_pocket", "Closed internal contour name", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Top Z level of internal wall", &[]),
+                p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Bottom Z level of internal wall", &[]),
+                p("step_down", "mm", true, Some("6.0mm"), "6.0mm", "Axial step-down per pass", &[]),
+                p("leave_wall", "mm", false, Some("0mm"), "0mm", "Radial wall allowance (0mm for finish)", &[]),
+                p(
+                    "lead_in",
+                    "lead_in_call",
+                    false,
+                    Some("arc(rad: 3mm)"),
+                    "arc(rad: 3mm)",
+                    "Lead-in/out arc or tangent transition",
+                    &["arc(rad: 3mm)", "tangent(len: 3mm)", "none"],
+                ),
+                p("speed", "rpm | m/min", true, Some("10000 rpm"), "10000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1100 mm/min"), "1100 mm/min", "Finishing feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "slot",
+            "mill_3axis",
+            "contouring",
+            "Mill a straight or contoured slot to full depth in stepped passes",
+            vec![
+                p("tool", "tool_ref", true, Some("finish_6"), "finish_6", "Slot-width end mill declared in tools block", &[]),
+                p("path", "path", true, Some("line from (-20mm, 0mm) to (20mm, 0mm)"), "line from (-20mm, 0mm) to (20mm, 0mm)", "Slot centerline path (or use 'contour: <name>')", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Slot top Z level", &[]),
+                p("z_bottom", "mm", true, Some("-6mm"), "-6mm", "Slot floor Z level", &[]),
+                p("step_down", "mm", true, Some("2.0mm"), "2.0mm", "Axial step-down per pass", &[]),
+                p(
+                    "entry",
+                    "entry_call",
+                    false,
+                    Some("ramp(angle: 3deg)"),
+                    "ramp(angle: 3deg)",
+                    "Z entry mode for slotting",
+                    &["ramp(angle: 3deg)", "helix(dia: 5mm, ramp: 3deg)", "plunge"],
+                ),
+                p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("900 mm/min"), "900 mm/min", "Slotting feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "spot_drill",
+            "mill_3axis",
+            "holemaking",
+            "Spot-drill hole centers for drill accuracy and optional entry chamfer",
+            vec![
+                p("tool", "tool_ref", true, Some("spot_10"), "spot_10", "Spot drill tool declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of (x, y) hole coordinates or a named points block", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
+                p("depth", "mm", true, Some("3.0mm"), "3.0mm", "Spot-drill depth below z_top", &[]),
+                p("speed", "rpm | m/min", true, Some("4500 rpm"), "4500 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min", true, Some("350 mm/min"), "350 mm/min", "Plunge feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "drill",
+            "mill_3axis",
+            "holemaking",
+            "Drill holes at specified XY locations with optional peck chip-breaking",
+            vec![
+                p("tool", "tool_ref", true, Some("drill_5"), "drill_5", "Twist drill declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of (x, y) hole coordinates or a named points block", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
+                p("depth", "mm", true, Some("15mm"), "15mm", "Total drill depth below z_top", &[]),
+                p("peck", "mm", false, Some("5mm"), "5mm", "Peck increment for chip evacuation", &[]),
+                p("speed", "rpm | m/min", true, Some("5000 rpm"), "5000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min", true, Some("500 mm/min"), "500 mm/min", "Axial drilling feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "countersink",
+            "mill_3axis",
+            "holemaking",
+            "Countersink or chamfer hole openings at specified XY locations",
+            vec![
+                p("tool", "tool_ref", true, Some("chamfer_10"), "chamfer_10", "Countersink or chamfer tool declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of (x, y) hole locations or named points block", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
+                p("depth", "mm", true, Some("2.5mm"), "2.5mm", "Countersink plunge depth below z_top", &[]),
+                p("speed", "rpm | m/min", true, Some("3000 rpm"), "3000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min", true, Some("250 mm/min"), "250 mm/min", "Countersink plunge feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "ream",
+            "mill_3axis",
+            "holemaking",
+            "Ream pre-drilled holes to tight H7-class diameter tolerance",
+            vec![
+                p("tool", "tool_ref", true, Some("reamer_8"), "reamer_8", "Reamer tool declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of pre-drilled (x, y) hole locations", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
+                p("depth", "mm", true, Some("15mm"), "15mm", "Reaming depth below z_top", &[]),
+                p("speed", "rpm | m/min", true, Some("1200 rpm"), "1200 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min", true, Some("240 mm/min"), "240 mm/min", "Reaming feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "bore",
+            "mill_3axis",
+            "holemaking",
+            "Precision single-point boring of pre-drilled holes on a 3-axis VMC",
+            vec![
+                p("tool", "tool_ref", true, Some("bore_head"), "bore_head", "Fine boring head declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of pre-drilled (x, y) bore locations", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at bore top", &[]),
+                p("depth", "mm", true, Some("15mm"), "15mm", "Boring depth below z_top", &[]),
+                p("speed", "rpm | m/min", true, Some("1800 rpm"), "1800 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min", true, Some("180 mm/min"), "180 mm/min", "Boring feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "tap",
+            "mill_3axis",
+            "threading",
+            "Rigid tap pre-drilled holes (validates ISO minor-dia pilot and blind tip clearance)",
+            vec![
+                p("tool", "tool_ref", true, Some("tap_m6"), "tap_m6", "Rigid tap tool with ISO spec declared in tools block", &[]),
+                p("at", "point_list", true, Some("[(0mm, 0mm)]"), "[(0mm, 0mm)]", "List of pre-drilled (x, y) hole locations", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
+                p("depth", "mm", true, Some("12mm"), "12mm", "Full-thread depth below z_top", &[]),
+                p("through", "bool", false, Some("false"), "false", "Set true for through-holes to waive blind lead-thread clearance", &["false", "true"]),
+                p("speed", "rpm", true, Some("800 rpm"), "800 rpm", "Synchronized rigid tapping speed in rpm", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "edge_break",
+            "mill_3axis",
+            "finishing",
+            "Chamfer or deburr outside or inside edges of a contour at a Z face",
+            vec![
+                p("tool", "tool_ref", true, Some("chamfer_10"), "chamfer_10", "Chamfer or corner-rounding mill declared in tools block", &[]),
+                p("contour", "contour_ref", true, Some("outer_profile"), "outer_profile", "Target contour name to trace", &[]),
+                p("side", "enum", false, Some("outside"), "outside", "Which side of the contour edge to break", &["outside", "inside"]),
+                p("z_face", "mm", true, Some("0mm"), "0mm", "Z elevation of the top edge face", &[]),
+                p("size", "mm", true, Some("0.8mm"), "0.8mm", "Chamfer width or edge-break size", &[]),
+                p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1200 mm/min"), "1200 mm/min", "Edge-break feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "surface_finish",
+            "mill_3axis",
+            "3d_surfacing",
+            "Ball-end-mill 3D surface finishing pass controlled by scallop height",
+            vec![
+                p("tool", "tool_ref", true, Some("ball_6"), "ball_6", "Ball end mill declared in tools block", &[]),
+                p("boundary", "contour_ref", false, Some("main_pocket"), "main_pocket", "Optional containment contour name", &[]),
+                p("z_top", "mm", true, Some("0mm"), "0mm", "Upper Z bound of 3D surface", &[]),
+                p("z_bottom", "mm", true, Some("-8mm"), "-8mm", "Lower Z bound of 3D surface", &[]),
+                p("scallop", "mm", false, Some("0.0125mm"), "0.0125mm", "Target cusp/scallop height for step-over calculation", &[]),
+                p("step_over", "%", false, Some("10%"), "10%", "Optional explicit raster step-over percentage", &[]),
+                p("speed", "rpm | m/min", true, Some("10000 rpm"), "10000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1200 mm/min"), "1200 mm/min", "3D surfacing feed rate", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "clamp_swap",
+            "mill_3axis",
+            "workholding",
+            "Retract spindle, emit M00 operator pause, and release listed keep-out clamps",
+            vec![
+                p("release_clamps", "string_list", true, Some("[\"left_strap\", \"right_strap\"]"), "[\"left_strap\", \"right_strap\"]", "Clamp names from workholding.keep_out that will be removed", &[]),
+                p("pause_reason", "string", true, Some("\"Move strap clamps to center tapped holes\""), "\"Move strap clamps to center tapped holes\"", "Plain-English M00 instruction shown to operator on HMI", &[]),
+            ],
+        ),
+    ];
+
+    let blocks = vec![
+        op(
+            "program",
+            "core",
+            "structure",
+            "Top-level program header declaring machine flavor, units, material, and author",
+            vec![
+                p("flavor", "enum", true, Some("mill_3axis"), "mill_3axis", "Target CNC machine architecture", &["lathe", "mill_3axis"]),
+                p("units", "enum", true, Some("metric"), "metric", "Measurement unit system (ClearNC v1 is metric)", &["metric"]),
+                p("material", "string", true, Some("\"6061-T6\""), "\"6061-T6\"", "Workpiece alloy name with optional (HB) hardness", &[]),
+                p("author", "enum", false, Some("engineer"), "engineer", "Program origin / author role", &["engineer", "auto_cam", "operator"]),
+                p("tool_order", "enum", false, Some("batched"), "batched", "Tool-change optimization policy (batched groups same-tool ops safely; strict preserves exact order)", &["batched", "strict"]),
+            ],
+        ),
+        op(
+            "params",
+            "core",
+            "declarations",
+            "Named typed physical parameters evaluated at compile time (name = expr)",
+            vec![
+                p("param_name", "expr", true, Some("10mm"), "10mm", "Parameter assignment using `name = value` syntax", &[]),
+            ],
+        ),
+        op(
+            "stock",
+            "core",
+            "declarations",
+            "Raw workpiece stock geometry (round_bar for lathe, block for 3-axis mill, or from_program)",
+            vec![
+                p("form", "enum", false, Some("block"), "block", "Raw stock shape", &["block", "round_bar"]),
+                p("size", "tuple_xyz", false, Some("(120mm, 80mm, 25mm)"), "(120mm, 80mm, 25mm)", "Block X, Y, Z dimensions (mill_3axis)", &[]),
+                p("dia", "mm", false, Some("45mm"), "45mm", "Bar stock outer diameter (lathe)", &[]),
+                p("stick_out", "mm", false, Some("100mm"), "100mm", "Bar stick-out length from chuck jaws (lathe)", &[]),
+                p("pre_bore", "mm", false, Some("0mm"), "0mm", "Optional existing tube/bore ID (lathe)", &[]),
+                p("from_program", "string", false, None, "\"Drive_Shaft_Op1\"", "Reference to prior operation program for multi-op stock", &[]),
+                p("orientation", "ident", false, None, "spindle_axis_along_x", "Stock orientation relative to machine axes", &[]),
+            ],
+        ),
+        op(
+            "tools",
+            "core",
+            "declarations",
+            "Tool table declaring every cutter referenced by setup steps (`tool <name> { ... }`)",
+            vec![
+                p(
+                    "type",
+                    "enum",
+                    true,
+                    Some("flat_end_mill"),
+                    "flat_end_mill",
+                    "Cutter category",
+                    &[
+                        "od_turn",
+                        "od_groove",
+                        "od_thread",
+                        "id_bore",
+                        "part_off",
+                        "face_mill",
+                        "flat_end_mill",
+                        "ball_end_mill",
+                        "chamfer_mill",
+                        "spot_drill",
+                        "twist_drill",
+                        "rigid_tap",
+                        "reamer",
+                    ],
+                ),
+                p("dia", "mm", false, Some("10mm"), "10mm", "Cutter diameter", &[]),
+                p("flutes", "count", false, Some("3"), "3", "Number of cutting flutes", &[]),
+                p("flute_len", "mm", false, Some("24mm"), "24mm", "Maximum axial flute cutting length", &[]),
+                p("reach", "mm", false, Some("35mm"), "35mm", "Maximum holder-clear projection length", &[]),
+                p("center_cutting", "bool", false, Some("true"), "true", "Whether end mill can plunge vertically", &["true", "false"]),
+                p("max_depth", "mm", false, Some("35mm"), "35mm", "Maximum drill/tap/groove depth", &[]),
+                p("spec", "string", false, None, "\"M6x1.0\"", "ISO thread spec for rigid_tap tools", &[]),
+            ],
+        ),
+        op(
+            "profile",
+            "lathe",
+            "geometry",
+            "Named 2D lathe turning profile (`profile <name> (side: od|id) { start ... line ... arc ... }`)",
+            vec![
+                p("side", "enum", true, Some("od"), "od", "Whether profile defines an OD or ID contour", &["od", "id"]),
+                p("start", "tuple_dia_z", true, Some("dia 0mm, z 0mm"), "dia 0mm, z 0mm", "Starting profile point with explicit dia and z", &[]),
+                p("line", "tuple_dia_z", true, Some("dia 24mm, z -20mm"), "dia 24mm, z -20mm", "Linear profile segment with optional chamfer/fillet", &[]),
+            ],
+        ),
+        op(
+            "contour",
+            "mill_3axis",
+            "geometry",
+            "Named 2D XY contour (`rect`, `circle`, `slot`, `polygon`, or `start`/`line`/`arc`)",
+            vec![
+                p("center", "tuple_xy", false, Some("(0mm, 0mm)"), "(0mm, 0mm)", "Center point for rect/circle", &[]),
+                p("size", "tuple_xy", false, Some("(80mm, 50mm)"), "(80mm, 50mm)", "Width and height for rect", &[]),
+                p("corner_rad", "mm", false, Some("4mm"), "4mm", "Corner fillet radius for rect", &[]),
+                p("dia", "mm", false, Some("20mm"), "20mm", "Diameter for circle contour", &[]),
+            ],
+        ),
+        op(
+            "points",
+            "mill_3axis",
+            "geometry",
+            "Named list of (x mm, y mm) hole/feature coordinates referenced by `at:`",
+            vec![
+                p("point", "tuple_xy", true, Some("(0mm, 0mm)"), "(0mm, 0mm)", "Coordinate tuple `(x mm, y mm)`", &[]),
+            ],
+        ),
+        op(
+            "macro",
+            "core",
+            "abstraction",
+            "Reusable non-recursive operation template (`macro name(arg1, arg2) { ... }`)",
+            vec![
+                p("params", "ident_list", true, Some("locations, depth"), "locations, depth", "Macro parameter names", &[]),
+            ],
+        ),
+        op(
+            "setup",
+            "core",
+            "structure",
+            "Physical machine setup (`setup \"Title\" (axis: +Z) { workholding, datum, safety, step... }`)",
+            vec![
+                p("title", "string", true, Some("\"Op 1 - Top Side\""), "\"Op 1 - Top Side\"", "Human-readable setup name", &[]),
+                p("axis", "enum", false, Some("+Z"), "+Z", "Tool approach axis for 3-axis milling", &["+Z", "-Z", "+X", "-X", "+Y", "-Y"]),
+            ],
+        ),
+        op(
+            "step",
+            "core",
+            "structure",
+            "Logical manufacturing step inside a setup; maps directly to G-code via SourceMap",
+            vec![
+                p("title", "string", true, Some("\"Face top surface\""), "\"Face top surface\"", "Plain-English step title shown in timeline & NC comments", &[]),
+                p("order", "enum", false, Some("batched"), "batched", "Optional step header `(order: strict)` freezes step order as an optimizer barrier", &["batched", "strict"]),
+            ],
+        ),
+        op(
+            "workholding",
+            "core",
+            "setup_section",
+            "Chuck, vise, soft jaws, or strap-clamp keep-out geometry checked by the safety validator",
+            vec![
+                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "vise_v_block"]),
+                p("chuck", "enum", false, Some("hard_3jaw"), "hard_3jaw", "Lathe chuck type", &["hard_3jaw", "soft_jaws", "collet"]),
+                p("jaw_face_z", "mm", false, Some("-95mm"), "-95mm", "Lathe chuck jaw front face Z for collision checking", &[]),
+                p("jaw_top_z", "mm", false, Some("-24mm"), "-24mm", "Milling vise jaw top Z for profile_outside collision checking", &[]),
+                p("parallels_top_z", "mm", false, None, "-22mm", "Optional parallels Z level for through-hole clearance warning", &[]),
+                p("keep_out", "clamp_list", false, None, "[clamp(name: \"c1\", center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm)]", "Active strap-clamp keep-out zones", &[]),
+            ],
+        ),
+        op(
+            "datum",
+            "core",
+            "setup_section",
+            "Work coordinate origin (G54/G55) definition for the setup",
+            vec![
+                p("x_zero", "ident", false, Some("stock_center"), "stock_center", "X datum reference (mill_3axis)", &["stock_center", "center", "left_edge", "op1_front_face"]),
+                p("y_zero", "ident", false, Some("stock_center"), "stock_center", "Y datum reference (mill_3axis)", &["stock_center", "center", "front_edge", "shaft_centerline"]),
+                p("z_zero", "ident", true, Some("finished_top_face"), "finished_top_face", "Z datum reference", &["finished_top_face", "finished_front_face", "finished_bottom_face", "stock_top", "shaft_centerline"]),
+            ],
+        ),
+        op(
+            "safety",
+            "core",
+            "setup_section",
+            "Mandatory safety planes and limits enforced at compile time",
+            vec![
+                p("retract_z", "mm", false, Some("30mm"), "30mm", "Positive rapid retract Z plane above part & clamps (mill_3axis)", &[]),
+                p("clearance_z", "mm", false, Some("2mm"), "2mm", "Approach clearance plane above stock/face", &[]),
+                p("cut_direction", "enum", false, Some("climb"), "climb", "Milling cut direction preserved across mirror transforms", &["climb", "conventional"]),
+                p("safe_index", "tuple_dia_z", false, Some("(dia 180mm, z 50mm)"), "(dia 180mm, z 50mm)", "Mandatory lathe turret safe indexing coordinate", &[]),
+                p("max_spindle", "rpm", false, Some("2500 rpm"), "2500 rpm", "Mandatory G50 spindle RPM clamp when lathe uses CSS (m/min)", &[]),
+                p("clearance_rad", "mm", false, Some("2mm"), "2mm", "Lathe radial rapid clearance above stock", &[]),
+                p("jaw_margin", "mm", false, Some("2mm"), "2mm", "Extra axial clearance margin from lathe chuck jaws", &[]),
+                p("tool_order", "enum", false, Some("batched"), "batched", "Per-setup tool-change optimization policy (batched vs strict)", &["batched", "strict"]),
+            ],
+        ),
+        op(
+            "apply",
+            "core",
+            "control",
+            "Apply geometric pattern/symmetry transforms (`mirror_x`, `mirror_y`, `rotate`, `grid`, `bolt_circle`, `axial_repeat`)",
+            vec![
+                p(
+                    "transform",
+                    "enum",
+                    true,
+                    Some("mirror_x"),
+                    "mirror_x",
+                    "Transform or comma-separated transform list",
+                    &[
+                        "mirror_x",
+                        "mirror_y",
+                        "rotate(angle: 90deg, around: (0mm, 0mm))",
+                        "grid(origin: (-40mm, -25mm), nx: 2, ny: 2, dx: 80mm, dy: 50mm)",
+                        "bolt_circle(center: (0mm, 0mm), dia: 40mm, count: 4, start_angle: 45deg)",
+                        "axial_repeat(count: 2, pitch_z: -12mm)",
+                    ],
+                ),
+            ],
+        ),
+        op(
+            "repeat",
+            "core",
+            "control",
+            "Bounded compile-time loop (`repeat N times as i { ... }`)",
+            vec![
+                p("count", "count", true, Some("2"), "2", "Number of iterations (capped at 1000)", &[]),
+                p("var", "ident", false, Some("i"), "i", "Optional 0-based loop index variable", &[]),
+            ],
+        ),
+        op(
+            "for",
+            "core",
+            "control",
+            "Bounded typed range loop (`for z in -2mm..-10mm step -2mm { ... }`)",
+            vec![
+                p("var", "ident", true, Some("i"), "i", "Loop variable name", &[]),
+                p("start", "expr", true, Some("0mm"), "0mm", "Start quantity", &[]),
+                p("end", "expr", true, Some("20mm"), "20mm", "End quantity (same unit as start)", &[]),
+                p("step", "expr", false, Some("5mm"), "5mm", "Step quantity (same unit as start)", &[]),
+            ],
+        ),
+        op(
+            "assert",
+            "core",
+            "safety",
+            "Compile-time physical invariant check (`assert <condition> : \"message\"`)",
+            vec![
+                p("condition", "expr", true, Some("wall >= 2mm"), "wall >= 2mm", "Boolean physical comparison", &[]),
+                p("message", "string", true, Some("\"Minimum wall thickness violated\""), "\"Minimum wall thickness violated\"", "Diagnostic message emitted when assertion fails", &[]),
+            ],
+        ),
+    ];
+
+    ClearncSchema {
+        spec_version: "v1".into(),
+        flavors: vec!["lathe".into(), "mill_3axis".into()],
+        controllers,
+        units,
+        transforms,
+        operations,
+        blocks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn schema_covers_all_lathe_mill3_ops_and_blocks() {
+        let schema = build_schema();
+        assert_eq!(schema.spec_version, "v1");
+        assert_eq!(schema.flavors, vec!["lathe", "mill_3axis"]);
+
+        let lathe_ops: HashSet<&str> = schema
+            .operations
+            .iter()
+            .filter(|o| o.flavor == "lathe")
+            .map(|o| o.name.as_str())
+            .collect();
+        for &name in LATHE_OP_NAMES {
+            assert!(lathe_ops.contains(name), "Missing lathe op in schema: {name}");
+        }
+
+        let mill_ops: HashSet<&str> = schema
+            .operations
+            .iter()
+            .filter(|o| o.flavor == "mill_3axis")
+            .map(|o| o.name.as_str())
+            .collect();
+        for &name in MILL3_OP_NAMES {
+            assert!(mill_ops.contains(name), "Missing mill_3axis op in schema: {name}");
+        }
+
+        let blocks: HashSet<&str> = schema.blocks.iter().map(|b| b.name.as_str()).collect();
+        for &name in BLOCK_NAMES {
+            assert!(blocks.contains(name), "Missing block in schema: {name}");
+        }
+
+        for entry in schema.operations.iter().chain(schema.blocks.iter()) {
+            assert!(!entry.summary.is_empty(), "Empty summary for {}", entry.name);
+            assert!(!entry.category.is_empty(), "Empty category for {}", entry.name);
+            assert!(
+                matches!(entry.flavor.as_str(), "lathe" | "mill_3axis" | "core"),
+                "Invalid flavor '{}' for {}",
+                entry.flavor,
+                entry.name
+            );
+            assert!(
+                !entry.params.is_empty(),
+                "Entry '{}' ({}) must declare ordered params",
+                entry.name,
+                entry.flavor
+            );
+            for param in &entry.params {
+                assert!(!param.name.is_empty());
+                assert!(!param.unit_type.is_empty());
+                assert!(!param.placeholder.is_empty());
+                assert!(!param.description.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn schema_serializes_cleanly_to_json() {
+        let schema = build_schema();
+        let json = serde_json::to_value(&schema).expect("serialize schema");
+        assert_eq!(json["spec_version"], "v1");
+        assert!(json["operations"].as_array().unwrap().len() >= 29);
+        assert!(json["blocks"].as_array().unwrap().len() >= 17);
+        assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 2);
+        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 2);
+    }
+}

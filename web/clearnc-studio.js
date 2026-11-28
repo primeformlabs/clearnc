@@ -1,0 +1,1333 @@
+/**
+ * <clearnc-studio mode="edit|view" theme="dark|light" api-base="">
+ * Self-contained, framework-free embeddable Web Component for ClearNC editing,
+ * live validation/compilation, G-code inspection, and bidirectional step traceability.
+ */
+
+import { STUDIO_CSS } from './clearnc-styles.js';
+import {
+  CONTROLLERS_BY_FLAVOR,
+  FALLBACK_SCHEMA,
+  FALLBACK_EXAMPLES,
+  NEW_TEMPLATES,
+  normalizeSchema,
+} from './clearnc-schema.js';
+import {
+  escapeHtml,
+  highlightGcodeLine,
+  extractProgramContext,
+} from './clearnc-highlighter.js';
+import { ClearNCEditor } from './clearnc-editor.js';
+import { ClearNCVisualizer } from './clearnc-visualizer.js';
+import * as ClearNCWasm from './clearnc-wasm.js';
+
+function formatCycleTime(seconds) {
+  if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return m > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
+}
+
+export class ClearNCStudioElement extends HTMLElement {
+  static get observedAttributes() {
+    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools'];
+  }
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+
+    this.schema = FALLBACK_SCHEMA;
+    this.examples = FALLBACK_EXAMPLES.slice();
+    this.online = false;
+    this._backend = null; // 'http' | 'wasm' | null
+
+    this._mode = 'edit';
+    this._theme = 'dark';
+    this._apiBase = '';
+    this._controller = '';
+    this._optimizeToolChanges = true;
+    this._activeTab = 'timeline';
+    this._selectedGcodeSetup = null;
+
+    this.lastValidate = null;
+    this.lastCompile = null;
+    this.lastSimulation = null;
+    this.lastOptimization = null;
+    this.selectedTrace = null; // TraceEntry or { setup_index, step_index, source_line, ... }
+    this.programCtx = extractProgramContext('');
+    this._debounceTimer = null;
+    this._reqSeq = 0;
+
+    this._renderShell();
+  }
+
+  connectedCallback() {
+    this._mode = this.getAttribute('mode') === 'view' ? 'view' : 'edit';
+    const savedTheme = !this.hasAttribute('theme') ? this._readSavedTheme() : null;
+    this._theme = this.getAttribute('theme') || savedTheme || 'dark';
+    this._apiBase = (this.getAttribute('api-base') || '').replace(/\/+$/, '');
+    this._controller = this.getAttribute('controller') || '';
+    if (this.hasAttribute('optimize-tools')) {
+      this._optimizeToolChanges = this.getAttribute('optimize-tools') !== 'false';
+    }
+
+    this._applyModeAndTheme();
+    this._syncOptimizeToggle();
+    this._initEditor();
+    this._initVisualizer();
+    this._initSplitter();
+    this._bootstrapFromServer();
+  }
+
+  attributeChangedCallback(name, _oldVal, newVal) {
+    if (!this.rootEl) return;
+    if (name === 'mode') {
+      this._mode = newVal === 'view' ? 'view' : 'edit';
+      this._applyModeAndTheme();
+    } else if (name === 'theme') {
+      this._theme = newVal === 'light' ? 'light' : 'dark';
+      this._applyModeAndTheme();
+    } else if (name === 'api-base') {
+      this._apiBase = (newVal || '').replace(/\/+$/, '');
+    } else if (name === 'controller') {
+      this._controller = newVal || '';
+      this._syncControllerDropdown();
+    } else if (name === 'optimize-tools') {
+      this._optimizeToolChanges = newVal !== 'false';
+      this._syncOptimizeToggle();
+      this.compileNow();
+    }
+  }
+
+  /* ===== PUBLIC EMBEDDER JS API ===== */
+  get optimizeToolChanges() {
+    return this._optimizeToolChanges;
+  }
+  set optimizeToolChanges(val) {
+    const next = Boolean(val);
+    if (next === this._optimizeToolChanges) return;
+    this._optimizeToolChanges = next;
+    this._syncOptimizeToggle();
+    this.compileNow();
+  }
+  get source() {
+    return this.editor ? this.editor.getValue() : '';
+  }
+  set source(val) {
+    this.setSource(val);
+  }
+  get mode() {
+    return this._mode;
+  }
+  set mode(val) {
+    this.setAttribute('mode', val === 'view' ? 'view' : 'edit');
+  }
+  get theme() {
+    return this._theme;
+  }
+  set theme(val) {
+    this.setAttribute('theme', val === 'light' ? 'light' : 'dark');
+  }
+
+  setSource(text, { compile = true } = {}) {
+    if (!this.editor) return;
+    this.editor.setValue(text, { silent: true });
+    this.programCtx = extractProgramContext(text);
+    this.selectedTrace = null;
+    this.editor.setHighlightRange(null);
+    this._updateProgramHeader();
+    this._syncControllerDropdown();
+    this._renderTimeline();
+    if (compile) this.compileNow();
+  }
+
+  loadExample(id) {
+    const ex = this.examples.find((e) => e.id === id);
+    if (!ex) return;
+    this.exampleSelectEl.value = ex.id;
+    this.setSource(ex.source, { compile: true });
+  }
+
+  async compileNow() {
+    const seq = ++this._reqSeq;
+    const source = this.source;
+    const controller = this._getEffectiveController();
+
+    this._setStatus('Checking...', 'is-warn');
+
+    try {
+      let valJson = null;
+      let compJson = null;
+      let sim = null;
+      let opt = null;
+
+      if (this._backend === 'wasm') {
+        valJson = await ClearNCWasm.validate({ source });
+        compJson = await ClearNCWasm.compile({
+          source,
+          controller: controller || null,
+          optimize_tool_changes: this._optimizeToolChanges,
+        });
+        if (seq !== this._reqSeq) return;
+        sim = compJson?.simulation || null;
+        opt = compJson?.optimization || null;
+        if (!sim && source.trim()) {
+          try {
+            const simJson = await ClearNCWasm.simulate({
+              source,
+              optimize_tool_changes: this._optimizeToolChanges,
+            });
+            sim = simJson?.simulation || null;
+            if (!opt && simJson?.optimization) opt = simJson.optimization;
+          } catch (_e) { /* ignore optional simulate error */ }
+        }
+      } else {
+        const [valRes, compRes] = await Promise.all([
+          fetch(`${this._apiBase}/api/validate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source }),
+          }),
+          fetch(`${this._apiBase}/api/compile`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              source,
+              controller: controller || null,
+              optimize_tool_changes: this._optimizeToolChanges,
+            }),
+          }),
+        ]);
+
+        if (seq !== this._reqSeq) return; // stale response
+
+        valJson = valRes.ok ? await valRes.json() : null;
+        compJson = compRes.ok ? await compRes.json() : null;
+
+        if (!valJson && !compJson) {
+          throw new Error('Server returned an invalid response');
+        }
+
+        sim = compJson?.simulation || null;
+        opt = compJson?.optimization || null;
+        if (!sim && source.trim()) {
+          try {
+            const simRes = await fetch(`${this._apiBase}/api/simulate`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                source,
+                optimize_tool_changes: this._optimizeToolChanges,
+              }),
+            });
+            if (simRes.ok) {
+              const simJson = await simRes.json();
+              sim = simJson?.simulation || null;
+              if (!opt && simJson?.optimization) opt = simJson.optimization;
+            }
+          } catch (_e) { /* optional endpoint fallback */ }
+        }
+      }
+
+      if (seq !== this._reqSeq) return;
+      this.online = true;
+      this.lastValidate = valJson;
+      this.lastCompile = compJson;
+      this.lastSimulation = sim;
+      this.lastOptimization = opt;
+
+      const diags =
+        compJson?.validation?.diagnostics ||
+        valJson?.validation?.diagnostics ||
+        [];
+      const errCount = diags.filter((d) => d.severity === 'error').length;
+      const warnCount = diags.filter((d) => d.severity === 'warning').length;
+      const crashCount = sim?.collision_count || 0;
+
+      this.editor.setDiagnostics(diags);
+
+      if (crashCount > 0) {
+        this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+      } else if (errCount > 0) {
+        this._setStatus(`${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+      } else if (warnCount > 0) {
+        this._setStatus(`Valid · ${warnCount} warning${warnCount === 1 ? '' : 's'}`, 'is-warn');
+      } else {
+        const cyc = compJson?.estimated_cycle_seconds;
+        this._setStatus(
+          cyc !== null && cyc !== undefined
+            ? `Valid · Est. ${formatCycleTime(cyc)}`
+            : 'Valid · 0 errors',
+          'is-ok'
+        );
+      }
+
+      // Ensure selected G-code setup key is valid
+      if (compJson?.gcode && typeof compJson.gcode === 'object') {
+        const keys = Object.keys(compJson.gcode);
+        if (!this._selectedGcodeSetup || !keys.includes(this._selectedGcodeSetup)) {
+          this._selectedGcodeSetup = keys[0] || null;
+        }
+      } else {
+        this._selectedGcodeSetup = null;
+      }
+
+      this._updateProgramHeader();
+      this._updateVisualizeBadge(sim);
+      this._renderOptimizationBanner(opt);
+      if (this.visualizer) {
+        this.visualizer.setSimulation(sim);
+      }
+      this._renderTimeline();
+      this._renderGcode();
+      this._renderDiagnostics(diags);
+
+      this.dispatchEvent(
+        new CustomEvent('clearnc-compile', {
+          detail: { validate: valJson, compile: compJson },
+          bubbles: true,
+          composed: true,
+        })
+      );
+    } catch (_err) {
+      if (seq !== this._reqSeq) return;
+      this.online = false;
+      this._setStatus('Offline Mode', '');
+      this._renderOptimizationBanner(null);
+      this._renderTimeline();
+      this._renderGcode();
+      this._renderDiagnostics([]);
+    }
+  }
+
+  /* ===== DOM & SHELL ===== */
+
+  _renderShell() {
+    this.shadowRoot.innerHTML = `
+      <style>${STUDIO_CSS}</style>
+      <div class="studio-root" data-theme="dark" data-mode="edit">
+        <header class="toolbar">
+          <div class="toolbar-group">
+            <div class="brand">
+              <span class="brand-mark">NC</span>
+              <span>ClearNC Studio</span>
+            </div>
+            <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
+
+            <select class="ctrl-select" data-el="examples" aria-label="Load Example">
+              <option value="">Examples…</option>
+            </select>
+            <button type="button" class="btn" data-action="new-mill" title="Start a new 3-Axis Milling template">+ New 3-Axis</button>
+            <button type="button" class="btn" data-action="new-lathe" title="Start a new Lathe template">+ New Lathe</button>
+          </div>
+
+          <div class="toolbar-group">
+            <select class="ctrl-select" data-el="controller" aria-label="Target CNC Controller"></select>
+
+            <div class="segmented" role="group" aria-label="Tool-Change Order">
+              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">&#9889; Batch Tools</button>
+              <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
+            </div>
+
+            <div class="segmented" role="group" aria-label="Studio Mode">
+              <button type="button" data-mode-btn="edit" class="active">Edit</button>
+              <button type="button" data-mode-btn="view">View</button>
+            </div>
+
+            <button type="button" class="btn" data-action="theme" title="Toggle Dark/Light theme">Light</button>
+            <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
+            <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-text">Ready</span></span>
+          </div>
+        </header>
+
+        <div class="workspace">
+          <section class="pane-left">
+            <div class="viewer-banner" data-el="viewer-banner">
+              <div>
+                <div class="viewer-title" data-el="viewer-title">Program</div>
+              </div>
+              <div class="viewer-meta" data-el="viewer-meta"></div>
+            </div>
+            <div class="editor-mount" style="flex:1;display:flex;min-height:0;"></div>
+          </section>
+
+          <div class="splitter" title="Drag to resize panes"></div>
+
+          <aside class="pane-right">
+            <div class="panel-tabs">
+              <div class="tab-list" role="tablist">
+                <button type="button" class="tab-btn" role="tab" data-tab="visualize">
+                  Visualize <span class="tab-badge is-clean" data-badge="visualize">OK</span>
+                </button>
+                <button type="button" class="tab-btn active" role="tab" data-tab="timeline">
+                  Steps Timeline <span class="tab-badge" data-badge="timeline">0</span>
+                </button>
+                <button type="button" class="tab-btn" role="tab" data-tab="gcode">
+                  Compiled G-Code <span class="tab-badge" data-badge="gcode">—</span>
+                </button>
+                <button type="button" class="tab-btn" role="tab" data-tab="diagnostics">
+                  Diagnostics <span class="tab-badge is-clean" data-badge="diagnostics">0</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="opt-bar" data-el="opt-bar" style="display:none;">
+              <span class="opt-pill" data-el="opt-pill"></span>
+              <span class="opt-meta" data-el="opt-meta"></span>
+            </div>
+
+            <div class="panel-body">
+              <div class="tab-pane" data-pane="visualize" style="overflow:hidden;">
+                <div class="viz-mount" style="flex:1;display:flex;min-height:0;"></div>
+              </div>
+
+              <div class="tab-pane active" data-pane="timeline">
+                <div class="kpi-strip" data-el="kpi-strip">
+                  <div class="kpi-card"><div class="kpi-label">Est. Cycle</div><div class="kpi-value" data-kpi="cycle">—</div></div>
+                  <div class="kpi-card"><div class="kpi-label">Setups</div><div class="kpi-value" data-kpi="setups">0</div></div>
+                  <div class="kpi-card"><div class="kpi-label">Steps</div><div class="kpi-value" data-kpi="steps">0</div></div>
+                  <div class="kpi-card"><div class="kpi-label">Tools</div><div class="kpi-value" data-kpi="tools">0</div></div>
+                </div>
+                <div class="timeline-list" data-el="timeline-list"></div>
+              </div>
+
+              <div class="tab-pane" data-pane="gcode">
+                <div class="gcode-toolbar">
+                  <div class="setup-switcher" data-el="setup-switcher"></div>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn" data-action="copy-gcode">Copy</button>
+                    <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
+                  </div>
+                </div>
+                <div class="trace-banner" data-el="trace-banner">
+                  <span data-el="trace-banner-text"></span>
+                  <button type="button" class="btn" style="height:22px;font-size:11px;" data-action="clear-trace">Clear</button>
+                </div>
+                <div class="gcode-viewer" data-el="gcode-viewer"></div>
+              </div>
+
+              <div class="tab-pane" data-pane="diagnostics">
+                <div class="diag-list" data-el="diag-list"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    `;
+
+    const q = (sel) => this.shadowRoot.querySelector(sel);
+    this.rootEl = q('.studio-root');
+    this.flavorBadgeEl = q('.flavor-badge');
+    this.exampleSelectEl = q('[data-el="examples"]');
+    this.controllerSelectEl = q('[data-el="controller"]');
+    this.statusPillEl = q('[data-el="status"]');
+    this.statusTextEl = q('.status-text');
+    this.themeBtnEl = q('[data-action="theme"]');
+    this.viewerTitleEl = q('[data-el="viewer-title"]');
+    this.viewerMetaEl = q('[data-el="viewer-meta"]');
+    this.editorMountEl = q('.editor-mount');
+    this.vizMountEl = q('.viz-mount');
+    this.optBarEl = q('[data-el="opt-bar"]');
+    this.optPillEl = q('[data-el="opt-pill"]');
+    this.optMetaEl = q('[data-el="opt-meta"]');
+    this.timelineListEl = q('[data-el="timeline-list"]');
+    this.setupSwitcherEl = q('[data-el="setup-switcher"]');
+    this.gcodeViewerEl = q('[data-el="gcode-viewer"]');
+    this.traceBannerEl = q('[data-el="trace-banner"]');
+    this.traceBannerTextEl = q('[data-el="trace-banner-text"]');
+    this.diagListEl = q('[data-el="diag-list"]');
+    this.paneLeftEl = q('.pane-left');
+    this.paneRightEl = q('.pane-right');
+    this.splitterEl = q('.splitter');
+
+    this._bindShellEvents();
+  }
+
+  _bindShellEvents() {
+    const sr = this.shadowRoot;
+
+    // Example dropdown
+    this.exampleSelectEl.addEventListener('change', () => {
+      const id = this.exampleSelectEl.value;
+      if (id) this.loadExample(id);
+    });
+
+    // New templates
+    sr.querySelector('[data-action="new-mill"]').addEventListener('click', () => {
+      this.exampleSelectEl.value = '';
+      this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+    });
+    sr.querySelector('[data-action="new-lathe"]').addEventListener('click', () => {
+      this.exampleSelectEl.value = '';
+      this.setSource(NEW_TEMPLATES.lathe, { compile: true });
+    });
+
+    // Controller selector
+    this.controllerSelectEl.addEventListener('change', () => {
+      this._controller = this.controllerSelectEl.value;
+      this.compileNow();
+    });
+
+    // Tool-Change Optimizer toggle (Batch Tools vs Strict Order)
+    sr.querySelectorAll('[data-opt-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.optimizeToolChanges = btn.dataset.optBtn === 'batched';
+      });
+    });
+
+    // Edit / Viewer mode toggle
+    sr.querySelectorAll('[data-mode-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.mode = btn.dataset.modeBtn;
+      });
+    });
+
+    // Theme toggle
+    this.themeBtnEl.addEventListener('click', () => {
+      const next = this._theme === 'dark' ? 'light' : 'dark';
+      this._saveTheme(next);
+      this.theme = next;
+    });
+
+    // Download .cnc
+    sr.querySelector('[data-action="download-cnc"]').addEventListener('click', () => {
+      const name = (this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
+      this._downloadText(`${name}.cnc`, this.source);
+    });
+
+    // Copy & Download G-code
+    sr.querySelector('[data-action="copy-gcode"]').addEventListener('click', async () => {
+      const nc = this._getActiveGcodeString();
+      if (!nc) return;
+      try {
+        await navigator.clipboard.writeText(nc);
+        const btn = sr.querySelector('[data-action="copy-gcode"]');
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = old; }, 1200);
+      } catch (_e) { /* clipboard blocked */ }
+    });
+    sr.querySelector('[data-action="download-gcode"]').addEventListener('click', () => {
+      const nc = this._getActiveGcodeString();
+      if (!nc) return;
+      const base = (this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
+      const suffix = this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '';
+      this._downloadText(`${base}${suffix}.nc`, nc);
+    });
+
+    // Clear trace
+    sr.querySelector('[data-action="clear-trace"]').addEventListener('click', () => {
+      this._clearTraceSelection();
+    });
+
+    // Status pill clicks straight to Diagnostics tab
+    this.statusPillEl.style.cursor = 'pointer';
+    this.statusPillEl.title = 'Click to view safety diagnostics';
+    this.statusPillEl.addEventListener('click', () => {
+      this._switchTab('diagnostics');
+    });
+
+    // Tabs
+    sr.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => this._switchTab(btn.dataset.tab));
+    });
+  }
+
+  _initEditor() {
+    this.editor = new ClearNCEditor(this.editorMountEl, {
+      schema: this.schema,
+      mode: this._mode,
+      onChange: (src, ctx) => {
+        const prevFlavor = this.programCtx.flavor;
+        this.programCtx = ctx;
+        this._updateProgramHeader();
+        if (ctx.flavor !== prevFlavor) {
+          this._controller = '';
+          this._syncControllerDropdown();
+        }
+        this._scheduleCompile();
+        this.dispatchEvent(
+          new CustomEvent('clearnc-change', {
+            detail: { source: src, flavor: ctx.flavor },
+            bubbles: true,
+            composed: true,
+          })
+        );
+      },
+      onLineClick: (lineNum) => {
+        this._traceFromClearNCLine(lineNum);
+      },
+    });
+  }
+
+  _initVisualizer() {
+    this.visualizer = new ClearNCVisualizer(this.vizMountEl, {
+      theme: this._theme,
+      onStepActive: ({ setup_index, step_index, source_line }) => {
+        // 3-way sync: playback highlights active ClearNC step & compiled G-code range
+        const entries = this.lastCompile?.source_map?.entries || [];
+        const trace = entries.find(
+          (e) => e.setup_index === setup_index && e.step_index === step_index
+        );
+        this.selectedTrace = trace || {
+          setup_index,
+          step_index,
+          source_line,
+          gcode_start_line: null,
+          gcode_end_line: null,
+        };
+        const range = this._findClearNCStepRange(setup_index, step_index, source_line);
+        this.editor.setHighlightRange(range);
+        if (this.lastCompile?.gcode && typeof this.lastCompile.gcode === 'object') {
+          const sk = `setup_${setup_index}`;
+          if (Object.prototype.hasOwnProperty.call(this.lastCompile.gcode, sk)) {
+            this._selectedGcodeSetup = sk;
+          }
+        }
+        this._renderTimeline();
+        this._renderGcode();
+      },
+      onCollisionClick: (collision) => {
+        if (collision?.source_line > 0) {
+          this.editor.scrollToLine(collision.source_line, {
+            focus: this._mode === 'edit',
+            col: 1,
+          });
+        }
+      },
+    });
+  }
+
+  _updateVisualizeBadge(sim) {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="visualize"]');
+    if (!badgeEl) return;
+    badgeEl.className = 'tab-badge';
+    if (!sim) {
+      badgeEl.textContent = '—';
+      return;
+    }
+    const crashes = sim.collision_count || 0;
+    if (crashes > 0) {
+      badgeEl.textContent = `${crashes} CRASH`;
+      badgeEl.classList.add('has-errors');
+    } else {
+      badgeEl.textContent = 'OK';
+      badgeEl.classList.add('is-clean');
+    }
+  }
+
+  _syncOptimizeToggle() {
+    this.shadowRoot.querySelectorAll('[data-opt-btn]').forEach((btn) => {
+      const isBatchedBtn = btn.dataset.optBtn === 'batched';
+      btn.classList.toggle('active', isBatchedBtn === this._optimizeToolChanges);
+    });
+  }
+
+  _renderOptimizationBanner(opt) {
+    if (!this.optBarEl) return;
+    if (!opt || typeof opt !== 'object') {
+      this.optBarEl.style.display = 'none';
+      return;
+    }
+    const before = opt.tool_changes_before ?? 0;
+    const after = opt.tool_changes_after ?? before;
+    const saved = opt.tool_changes_saved ?? Math.max(0, before - after);
+    const savedSec = opt.time_saved_seconds ?? saved * 6.0;
+    const reordered = opt.reordered_ops ?? 0;
+
+    this.optBarEl.style.display = 'flex';
+    this.optPillEl.className = 'opt-pill';
+
+    if (opt.policy === 'strict') {
+      this.optPillEl.classList.add('is-strict');
+      this.optPillEl.textContent = `Tool order: Strict (${after} change${after === 1 ? '' : 's'})`;
+      this.optMetaEl.textContent = 'Original feature-by-feature order';
+    } else if (saved > 0) {
+      this.optPillEl.classList.add('is-saved');
+      this.optPillEl.textContent = `⚡ Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
+      this.optMetaEl.textContent = `${reordered} op${reordered === 1 ? '' : 's'} reordered · Dependency-safe`;
+    } else {
+      this.optPillEl.classList.add('is-optimal');
+      this.optPillEl.textContent = `⚡ Tool changes: ${after} (already optimal)`;
+      this.optMetaEl.textContent = 'Dependency-safe batching active';
+    }
+  }
+
+  _initSplitter() {
+    let dragging = false;
+    const ws = this.shadowRoot.querySelector('.workspace');
+
+    this.splitterEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      dragging = true;
+      this.splitterEl.classList.add('dragging');
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const rect = ws.getBoundingClientRect();
+      if (window.innerWidth <= 860) {
+        const pct = Math.max(25, Math.min(75, ((e.clientY - rect.top) / rect.height) * 100));
+        this.paneLeftEl.style.flex = `0 0 ${pct}%`;
+        this.paneRightEl.style.flex = `1 1 ${100 - pct}%`;
+      } else {
+        const pct = Math.max(28, Math.min(74, ((e.clientX - rect.left) / rect.width) * 100));
+        this.paneLeftEl.style.flex = `0 0 ${pct}%`;
+        this.paneRightEl.style.flex = `1 1 ${100 - pct}%`;
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      this.splitterEl.classList.remove('dragging');
+    });
+  }
+
+  async _bootstrapFromServer() {
+    const explicitApiBase = this.hasAttribute('api-base') && this._apiBase.length > 0;
+
+    const tryHttp = async () => {
+      try {
+        const [schemaRes, exRes] = await Promise.all([
+          fetch(`${this._apiBase}/api/schema`).catch(() => null),
+          fetch(`${this._apiBase}/api/examples`).catch(() => null),
+        ]);
+        if (schemaRes && schemaRes.ok) {
+          const remoteSchema = await schemaRes.json();
+          this.schema = normalizeSchema(remoteSchema);
+          this.editor.setSchema(this.schema);
+          this._backend = 'http';
+          this.online = true;
+        }
+        if (exRes && exRes.ok) {
+          const remoteExamples = await exRes.json();
+          if (Array.isArray(remoteExamples) && remoteExamples.length > 0) {
+            this.examples = remoteExamples;
+          }
+        }
+        return this._backend === 'http';
+      } catch (_e) {
+        return false;
+      }
+    };
+
+    const tryWasm = async () => {
+      try {
+        await ClearNCWasm.initWasm();
+        const [wasmSchema, staticExamples] = await Promise.all([
+          ClearNCWasm.getSchema().catch(() => null),
+          ClearNCWasm.getExamples().catch(() => null),
+        ]);
+        if (wasmSchema) {
+          this.schema = normalizeSchema(wasmSchema);
+          this.editor.setSchema(this.schema);
+        }
+        if (Array.isArray(staticExamples) && staticExamples.length > 0) {
+          this.examples = staticExamples;
+        }
+        this._backend = 'wasm';
+        this.online = true;
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    };
+
+    // Explicit api-base -> prefer HTTP API first (fallback to WASM).
+    // No api-base -> prefer in-browser WASM first (zero 404 console errors on static hosts,
+    // works identically under any subpath and on `clearnc serve`, fallback to HTTP API).
+    if (explicitApiBase) {
+      const ok = await tryHttp();
+      if (!ok) await tryWasm();
+    } else {
+      const ok = await tryWasm();
+      if (!ok) await tryHttp();
+    }
+
+    this._populateExamplesDropdown();
+
+    // Load initial source if embedder hasn't already set one
+    if (!this.source.trim()) {
+      const preferred =
+        this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+      if (preferred) {
+        this.loadExample(preferred.id);
+      } else {
+        this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+      }
+    } else {
+      this._syncControllerDropdown();
+      this.compileNow();
+    }
+  }
+
+  _populateExamplesDropdown() {
+    const sel = this.exampleSelectEl;
+    sel.innerHTML =
+      '<option value="">Examples…</option>' +
+      this.examples
+        .map((ex) => {
+          const tag = ex.flavor === 'lathe' ? 'Lathe' : '3-Axis';
+          return `<option value="${escapeHtml(ex.id)}">[${tag}] ${escapeHtml(ex.name)}</option>`;
+        })
+        .join('');
+  }
+
+  _applyModeAndTheme() {
+    this.rootEl.dataset.mode = this._mode;
+    this.rootEl.dataset.theme = this._theme;
+    this.themeBtnEl.textContent = this._theme === 'dark' ? 'Light' : 'Dark';
+
+    this.shadowRoot.querySelectorAll('[data-mode-btn]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.modeBtn === this._mode);
+    });
+
+    // Hide author-only template buttons in View mode for clean HMI presentation
+    const hideInView = this._mode === 'view';
+    this.shadowRoot.querySelector('[data-action="new-mill"]').style.display = hideInView ? 'none' : '';
+    this.shadowRoot.querySelector('[data-action="new-lathe"]').style.display = hideInView ? 'none' : '';
+
+    if (this.editor) {
+      this.editor.setMode(this._mode);
+    }
+    if (this.visualizer) {
+      this.visualizer.setTheme(this._theme);
+    }
+    // Make Visualize the primary right-pane tab in Read-Only Viewer (HMI) mode
+    if (this._mode === 'view') {
+      this._switchTab('visualize');
+    }
+  }
+
+  _updateProgramHeader() {
+    const flavor =
+      this.lastCompile?.flavor ||
+      this.lastValidate?.flavor ||
+      this.programCtx.flavor ||
+      'mill_3axis';
+    const name =
+      this.lastCompile?.program_name ||
+      this.lastValidate?.program_name ||
+      this.programCtx.programName ||
+      'Untitled Program';
+
+    this.flavorBadgeEl.dataset.flavor = flavor;
+    this.flavorBadgeEl.textContent =
+      flavor === 'lathe' ? 'LATHE' : flavor === 'mill_3axis' ? '3-AXIS MILL' : flavor.toUpperCase();
+
+    this.viewerTitleEl.textContent = name;
+    const tags = [];
+    if (this.programCtx.material) tags.push(`Material: ${this.programCtx.material}`);
+    tags.push(`Controller: ${this._getEffectiveController()}`);
+    if (this.lastCompile?.estimated_cycle_seconds != null) {
+      tags.push(`Est. Cycle: ${formatCycleTime(this.lastCompile.estimated_cycle_seconds)}`);
+    }
+    if (this.lastOptimization?.tool_changes_saved > 0) {
+      const o = this.lastOptimization;
+      tags.push(`⚡ Tool changes: ${o.tool_changes_before} → ${o.tool_changes_after} (-${o.tool_changes_saved})`);
+    }
+    this.viewerMetaEl.innerHTML = tags
+      .map((t) => `<span class="viewer-tag">${escapeHtml(t)}</span>`)
+      .join('');
+  }
+
+  _syncControllerDropdown() {
+    const flavor = this.programCtx.flavor || 'mill_3axis';
+    const map = this.schema.controllers || CONTROLLERS_BY_FLAVOR;
+    const list = map[flavor] || CONTROLLERS_BY_FLAVOR.mill_3axis;
+    const current = this._controller;
+
+    this.controllerSelectEl.innerHTML = list
+      .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label || c.name || c.id)}</option>`)
+      .join('');
+
+    if (current && list.some((c) => c.id === current)) {
+      this.controllerSelectEl.value = current;
+    } else {
+      const def = list.find((c) => c.default) || list[0];
+      if (def) {
+        this._controller = def.id;
+        this.controllerSelectEl.value = def.id;
+      }
+    }
+  }
+
+  _getEffectiveController() {
+    if (this._controller) return this._controller;
+    const flavor = this.programCtx.flavor || 'mill_3axis';
+    return flavor === 'lathe' ? 'syntec_22ta' : 'mitsubishi_m80';
+  }
+
+  _scheduleCompile() {
+    clearTimeout(this._debounceTimer);
+    this._debounceTimer = setTimeout(() => this.compileNow(), 280);
+  }
+
+  _setStatus(text, cls) {
+    this.statusTextEl.textContent = text;
+    this.statusPillEl.className = `status-pill ${cls || ''}`.trim();
+  }
+
+  _switchTab(tabName) {
+    this._activeTab = tabName;
+    this.shadowRoot.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tabName);
+    });
+    this.shadowRoot.querySelectorAll('.tab-pane').forEach((p) => {
+      p.classList.toggle('active', p.dataset.pane === tabName);
+    });
+    if (tabName === 'visualize' && this.visualizer) {
+      requestAnimationFrame(() => this.visualizer.resize());
+    }
+  }
+
+  /* ===== STEPS TIMELINE & BIDIRECTIONAL TRACEABILITY ===== */
+
+  _renderTimeline() {
+    const entries = this.lastCompile?.source_map?.entries || [];
+    const setupsFromServer = this.lastValidate?.setups || [];
+    const setupsFromClient = this.programCtx.setups || [];
+    const motionSetups = this.lastCompile?.motion_plan?.setups || [];
+
+    // Build unified setup list
+    const setups = setupsFromServer.length > 0 ? setupsFromServer : setupsFromClient;
+    let totalSteps = 0;
+    for (const su of setups) totalSteps += (su.steps || []).length;
+
+    const toolsCount =
+      this.lastCompile?.motion_plan?.tools_used?.length ??
+      this.programCtx.tools.length;
+
+    const sr = this.shadowRoot;
+    sr.querySelector('[data-kpi="cycle"]').textContent = formatCycleTime(
+      this.lastCompile?.estimated_cycle_seconds
+    );
+    sr.querySelector('[data-kpi="setups"]').textContent = String(setups.length);
+    sr.querySelector('[data-kpi="steps"]').textContent = String(totalSteps);
+    const opt = this.lastOptimization;
+    const toolsEl = sr.querySelector('[data-kpi="tools"]');
+    if (opt && opt.tool_changes_after != null) {
+      toolsEl.textContent =
+        opt.tool_changes_saved > 0
+          ? `${toolsCount} (${opt.tool_changes_before}→${opt.tool_changes_after})`
+          : `${toolsCount} (${opt.tool_changes_after} chg)`;
+    } else {
+      toolsEl.textContent = String(toolsCount);
+    }
+    sr.querySelector('[data-badge="timeline"]').textContent = String(totalSteps);
+
+    if (setups.length === 0) {
+      this.timelineListEl.innerHTML =
+        '<div class="empty-state">No setups parsed yet. Add a <code>setup "Op 1" { ... }</code> block to see the step timeline.</div>';
+      return;
+    }
+
+    this.timelineListEl.innerHTML = setups
+      .map((su, sIdx) => {
+        const setupIndex = su.index || sIdx + 1;
+        const mSetup = motionSetups.find((m) => m.index === setupIndex);
+        const workOffset = mSetup?.work_offset || `G${53 + setupIndex}`;
+        const orient = su.orientation || mSetup?.orientation || '';
+
+        const stepsHtml = (su.steps || [])
+          .map((st, stIdx) => {
+            const stepIndex = st.index || stIdx + 1;
+            // Find all matching source_map trace spans (a tool-batched step may span multiple blocks)
+            const matchingTraces = entries.filter(
+              (e) =>
+                e.setup_index === setupIndex &&
+                (e.step_index === stepIndex || e.step_title === st.title)
+            );
+            const trace = matchingTraces[0] || null;
+            const tools = Array.from(
+              new Set(
+                matchingTraces.length > 0
+                  ? matchingTraces.flatMap((t) => t.tools || [])
+                  : (st.ops || []).map((o) => o.tool).filter(Boolean)
+              )
+            );
+            const isSelected =
+              this.selectedTrace &&
+              this.selectedTrace.setup_index === setupIndex &&
+              this.selectedTrace.step_index === stepIndex;
+
+            const ncBadge =
+              matchingTraces.length > 1
+                ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line} (+${matchingTraces.length - 1} batched)</span>`
+                : trace
+                  ? `<span class="trace-link nc-range">NC L${trace.gcode_start_line}–L${trace.gcode_end_line}</span>`
+                  : '';
+            const srcLine = trace?.source_line || st.line || 0;
+
+            return `
+              <div class="step-card ${isSelected ? 'selected' : ''}"
+                   data-setup-idx="${setupIndex}"
+                   data-step-idx="${stepIndex}"
+                   data-source-line="${srcLine}">
+                <div class="step-card-top">
+                  <span class="step-num">S${setupIndex}.${stepIndex}</span>
+                  <span class="step-name">${escapeHtml(st.title)}</span>
+                </div>
+                <div class="step-card-meta">
+                  <div class="tool-pills">
+                    ${tools.map((t) => `<span class="tool-pill">${escapeHtml(t)}</span>`).join('')}
+                  </div>
+                  <div class="trace-badges">
+                    ${srcLine ? `<span class="trace-link">CNC L${srcLine}</span>` : ''}
+                    ${ncBadge}
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        return `
+          <div class="setup-group">
+            <div class="setup-header" data-setup-line="${su.line || 1}">
+              <span class="setup-title">${escapeHtml(su.title)}</span>
+              <div class="setup-meta">
+                ${orient ? `<span class="setup-pill">${escapeHtml(orient)}</span>` : ''}
+                <span class="setup-pill">${escapeHtml(workOffset)}</span>
+              </div>
+            </div>
+            <div class="step-cards">${stepsHtml}</div>
+          </div>
+        `;
+      })
+      .join('');
+
+    // Wire click events on step cards
+    this.timelineListEl.querySelectorAll('.step-card').forEach((card) => {
+      card.addEventListener('click', (e) => {
+        const setupIndex = Number(card.dataset.setupIdx);
+        const stepIndex = Number(card.dataset.stepIdx);
+        const sourceLine = Number(card.dataset.sourceLine);
+        const clickedNcBadge = Boolean(e.target.closest('.nc-range'));
+        this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: clickedNcBadge });
+      });
+      card.addEventListener('dblclick', () => {
+        const setupIndex = Number(card.dataset.setupIdx);
+        const stepIndex = Number(card.dataset.stepIdx);
+        const sourceLine = Number(card.dataset.sourceLine);
+        this._selectStep(setupIndex, stepIndex, sourceLine, { openGcode: true });
+      });
+    });
+
+    this.timelineListEl.querySelectorAll('.setup-header').forEach((hdr) => {
+      hdr.addEventListener('click', () => {
+        const ln = Number(hdr.dataset.setupLine);
+        if (ln > 0) this.editor.scrollToLine(ln);
+      });
+    });
+  }
+
+  _selectStep(setupIndex, stepIndex, fallbackSourceLine, { openGcode = false } = {}) {
+    const entries = this.lastCompile?.source_map?.entries || [];
+    const trace = entries.find(
+      (e) => e.setup_index === setupIndex && e.step_index === stepIndex
+    );
+
+    this.selectedTrace = trace || {
+      setup_index: setupIndex,
+      step_index: stepIndex,
+      source_line: fallbackSourceLine,
+      gcode_start_line: null,
+      gcode_end_line: null,
+    };
+
+    // Highlight exact ClearNC step block range in editor
+    const range = this._findClearNCStepRange(setupIndex, stepIndex, this.selectedTrace.source_line);
+    this.editor.setHighlightRange(range);
+    if (range) this.editor.scrollToLine(range.start);
+
+    // Switch G-code setup tab if multi-setup
+    if (this.lastCompile?.gcode && typeof this.lastCompile.gcode === 'object') {
+      const setupKey = `setup_${setupIndex}`;
+      if (Object.prototype.hasOwnProperty.call(this.lastCompile.gcode, setupKey)) {
+        this._selectedGcodeSetup = setupKey;
+      }
+    }
+
+    this._renderTimeline();
+    this._renderGcode();
+
+    if (this.visualizer) {
+      this.visualizer.jumpToStep(setupIndex, stepIndex);
+    }
+
+    if (openGcode && trace) {
+      this._switchTab('gcode');
+    }
+    if (trace) {
+      this._scrollGcodeToLine(trace.gcode_start_line);
+    }
+
+    this.dispatchEvent(
+      new CustomEvent('clearnc-step-select', {
+        detail: this.selectedTrace,
+        bubbles: true,
+        composed: true,
+      })
+    );
+  }
+
+  _traceFromClearNCLine(lineNum) {
+    // Find which ClearNC step contains `lineNum`
+    for (const su of this.programCtx.setups) {
+      for (const st of su.steps) {
+        if (lineNum >= st.line && lineNum <= st.endLine) {
+          this._selectStep(su.index, st.index, st.line, { openGcode: false });
+          return;
+        }
+      }
+    }
+  }
+
+  _traceFromGcodeLine(gcodeLine) {
+    const entries = this.lastCompile?.source_map?.entries || [];
+    const activeSetupIdx = this._getActiveGcodeSetupIndex();
+    const hit = entries.find(
+      (e) =>
+        (!activeSetupIdx || e.setup_index === activeSetupIdx) &&
+        gcodeLine >= e.gcode_start_line &&
+        gcodeLine <= e.gcode_end_line
+    );
+    if (!hit) return;
+
+    this.selectedTrace = hit;
+    const range = this._findClearNCStepRange(hit.setup_index, hit.step_index, hit.source_line);
+    this.editor.setHighlightRange(range);
+    if (range) this.editor.scrollToLine(range.start);
+    this._renderTimeline();
+    this._renderGcode();
+    if (this.visualizer) {
+      this.visualizer.jumpToStep(hit.setup_index, hit.step_index);
+    }
+  }
+
+  _clearTraceSelection() {
+    this.selectedTrace = null;
+    this.editor.setHighlightRange(null);
+    this._renderTimeline();
+    this._renderGcode();
+  }
+
+  _findClearNCStepRange(setupIndex, stepIndex, fallbackLine) {
+    const su = this.programCtx.setups[setupIndex - 1];
+    const st = su?.steps?.[stepIndex - 1];
+    if (st) return { start: st.line, end: st.endLine };
+    if (fallbackLine && fallbackLine > 0) return { start: fallbackLine, end: fallbackLine };
+    return null;
+  }
+
+  /* ===== COMPILED G-CODE PANEL ===== */
+
+  _getActiveGcodeSetupIndex() {
+    if (!this._selectedGcodeSetup) return 1;
+    const m = this._selectedGcodeSetup.match(/(\d+)$/);
+    return m ? Number(m[1]) : 1;
+  }
+
+  _getActiveGcodeString() {
+    const gc = this.lastCompile?.gcode;
+    if (!gc) return '';
+    if (typeof gc === 'string') return gc;
+    if (typeof gc === 'object') {
+      return gc[this._selectedGcodeSetup] || Object.values(gc)[0] || '';
+    }
+    return '';
+  }
+
+  _renderGcode() {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="gcode"]');
+    const gc = this.lastCompile?.gcode;
+
+    if (!gc) {
+      badgeEl.textContent = '—';
+      this.setupSwitcherEl.innerHTML = '';
+      this.traceBannerEl.classList.remove('visible');
+      this.gcodeViewerEl.innerHTML = this.online
+        ? '<div class="empty-state">Fix compile-time safety diagnostics to generate verified G-code.</div>'
+        : '<div class="empty-state">Start <code>clearnc serve</code> to compile live G-code. Syntax highlighting &amp; Tab-Tab-Tab editing work offline.</div>';
+      return;
+    }
+
+    // Setup switcher buttons for multi-setup mill_3axis programs
+    if (typeof gc === 'object') {
+      const keys = Object.keys(gc);
+      this.setupSwitcherEl.innerHTML = keys
+        .map((k) => {
+          const active = k === this._selectedGcodeSetup ? 'active' : '';
+          return `<button type="button" class="setup-switch-btn ${active}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}</button>`;
+        })
+        .join('');
+      this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this._selectedGcodeSetup = btn.dataset.gcSetup;
+          this._renderGcode();
+        });
+      });
+    } else {
+      this.setupSwitcherEl.innerHTML = `<span class="setup-pill">${escapeHtml(this.lastCompile?.controller || 'lathe')}</span>`;
+    }
+
+    const ncText = this._getActiveGcodeString();
+    const lines = ncText.split('\n');
+    badgeEl.textContent = `${lines.length}L`;
+
+    const activeSetupIdx = this._getActiveGcodeSetupIndex();
+    const allEntries = this.lastCompile?.source_map?.entries || [];
+    const tracedSpans =
+      this.selectedTrace && this.selectedTrace.setup_index === activeSetupIdx
+        ? allEntries.filter(
+            (e) =>
+              e.setup_index === activeSetupIdx &&
+              e.step_index === this.selectedTrace.step_index
+          )
+        : [];
+    const tr = tracedSpans[0] || null;
+
+    if (tr) {
+      this.traceBannerEl.classList.add('visible');
+      const spansTxt = tracedSpans
+        .map((s) => `L${s.gcode_start_line}–L${s.gcode_end_line}`)
+        .join(', ');
+      this.traceBannerTextEl.textContent = `Traced: ${tr.setup_title || `Setup ${tr.setup_index}`} → "${tr.step_title || `Step ${tr.step_index}`}" (ClearNC L${tr.source_line} ⇄ NC ${spansTxt})`;
+    } else {
+      this.traceBannerEl.classList.remove('visible');
+    }
+
+    this.gcodeViewerEl.innerHTML = lines
+      .map((line, i) => {
+        const ln = i + 1;
+        const isTraced = tracedSpans.some(
+          (s) => ln >= s.gcode_start_line && ln <= s.gcode_end_line
+        );
+        return `<div class="gcode-row ${isTraced ? 'is-traced' : ''}" data-gc-line="${ln}"><span class="gcode-ln">${ln}</span><span class="gcode-code">${highlightGcodeLine(line)}</span></div>`;
+      })
+      .join('');
+
+    this.gcodeViewerEl.querySelectorAll('.gcode-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        const ln = Number(row.dataset.gcLine);
+        this._traceFromGcodeLine(ln);
+      });
+    });
+  }
+
+  _scrollGcodeToLine(lineNum) {
+    if (!lineNum) return;
+    const row = this.gcodeViewerEl.querySelector(`[data-gc-line="${lineNum}"]`);
+    if (row) {
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+
+  /* ===== DIAGNOSTICS PANEL ===== */
+
+  _renderDiagnostics(diags) {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="diagnostics"]');
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+    const warnCount = diags.filter((d) => d.severity === 'warning').length;
+
+    badgeEl.textContent = String(diags.length);
+    badgeEl.className = 'tab-badge';
+    if (errCount > 0) badgeEl.classList.add('has-errors');
+    else if (warnCount > 0) badgeEl.classList.add('has-warnings');
+    else badgeEl.classList.add('is-clean');
+
+    if (diags.length === 0) {
+      this.diagListEl.innerHTML = `
+        <div class="clean-card">
+          <strong>All ClearNC safety &amp; unit checks passed (0 errors, 0 warnings)</strong>
+          <ul class="clean-checks">
+            <li>Explicit physical unit dimensions verified (no mm/dia/rad/RPM mixups)</li>
+            <li>Tool geometry, center-cutting entry, and workholding keep-out zones verified</li>
+            <li>Spindle speed limits and controller post-processor invariants satisfied</li>
+          </ul>
+        </div>
+      `;
+      return;
+    }
+
+    this.diagListEl.innerHTML = diags
+      .map((d, idx) => {
+        const sev = d.severity === 'warning' ? 'warning' : 'error';
+        const line = d.span?.line || 0;
+        const col = d.span?.column || 1;
+        const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
+        const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
+        const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
+        return `
+          <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}">
+            <div class="diag-top">
+              <span class="diag-code">${escapeHtml(sev.toUpperCase())} ${escapeHtml(d.code || '')}</span>
+              <span class="diag-loc">${escapeHtml(loc)}${isSim ? ' · View Crash ↗' : ''}</span>
+            </div>
+            <div class="diag-msg">${escapeHtml(d.message)}</div>
+            ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
+            ${d.hint ? `<div class="diag-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+
+    this.diagListEl.querySelectorAll('.diag-card').forEach((card) => {
+      card.addEventListener('click', () => {
+        const ln = Number(card.dataset.diagLine);
+        const col = Number(card.dataset.diagCol) || 1;
+        const code = card.dataset.diagCode || '';
+        if (ln > 0) {
+          this.editor.scrollToLine(ln, { focus: this._mode === 'edit', col });
+        }
+        // Clicking a CNC-SIM* collision diagnostic jumps the visualizer directly to that crash frame!
+        if (code.startsWith('CNC-SIM') && this.visualizer && this.lastSimulation?.collisions?.length) {
+          const match =
+            this.lastSimulation.collisions.find((c) => c.code === code && c.source_line === ln) ||
+            this.lastSimulation.collisions.find((c) => c.source_line === ln) ||
+            this.lastSimulation.collisions[0];
+          if (match) {
+            this._switchTab('visualize');
+            this.visualizer.jumpToCollision(match);
+          }
+        }
+      });
+    });
+  }
+
+  /* ===== UTILITIES ===== */
+
+  _downloadText(filename, content) {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  _readSavedTheme() {
+    try {
+      return localStorage.getItem('clearnc-studio-theme');
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  _saveTheme(theme) {
+    try {
+      localStorage.setItem('clearnc-studio-theme', theme);
+    } catch (_e) { /* storage disabled */ }
+  }
+}
+
+if (!customElements.get('clearnc-studio')) {
+  customElements.define('clearnc-studio', ClearNCStudioElement);
+}

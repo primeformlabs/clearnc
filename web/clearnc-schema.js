@@ -1,0 +1,821 @@
+/**
+ * ClearNC Canonical Schema Fallback, Templates & Normalizer
+ * Works identically offline or synced live from GET /api/schema.
+ */
+
+export const CONTROLLERS_BY_FLAVOR = {
+  lathe: [
+    { id: 'syntec_22ta', label: 'Syntec 22TA (Turning)' },
+    { id: 'fanuc_lathe', label: 'Fanuc ISO Lathe' },
+  ],
+  mill_3axis: [
+    { id: 'mitsubishi_m80', label: 'Mitsubishi M80 (VMC)' },
+    { id: 'fanuc_mill', label: 'Fanuc ISO Mill' },
+  ],
+};
+
+export const COOLANT_CHOICES = ['flood', 'mist', 'air', 'off'];
+
+function p(name, unit_type, required, default_value, placeholder, description, choices = null) {
+  return { name, unit_type, required, default_value, placeholder, description, choices };
+}
+
+export const FALLBACK_SCHEMA = {
+  version: 'v1',
+  flavors: ['lathe', 'mill_3axis'],
+  units: ['mm', 'dia', 'rad', 'deg', 'rpm', 'm/min', 'mm/rev', 'mm/min', 'mm/tooth', '%'],
+  blocks: [
+    { name: 'program', flavor: 'core', category: 'structure', summary: 'Program header metadata (flavor, units, material, author)', params: [
+      p('flavor', 'enum', true, 'mill_3axis', 'mill_3axis', 'Machine architecture flavor', ['mill_3axis', 'lathe']),
+      p('units', 'enum', true, 'metric', 'metric', 'Measurement system', ['metric']),
+      p('material', 'string', true, '"6061-T6"', '"6061-T6"', 'Workpiece alloy/material specification'),
+      p('author', 'ident', false, 'engineer', 'engineer', 'Program author or CAM source', ['engineer', 'auto_cam']),
+    ]},
+    { name: 'params', flavor: 'core', category: 'structure', summary: 'Named dimensional parameters evaluated at compile time', params: [] },
+    { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (round_bar, block, or from_program)', params: [
+      p('form', 'enum', true, 'block', 'block', 'Raw stock shape', ['block', 'round_bar']),
+      p('size', 'point3d', false, '(120mm, 80mm, 25mm)', '(Xmm, Ymm, Zmm)', 'Block dimensions (X, Y, Z)'),
+      p('dia', 'mm', false, '45mm', '45mm', 'Round bar outer diameter'),
+      p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face'),
+    ]},
+    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations used by operations', params: [] },
+    { name: 'profile', flavor: 'lathe', category: 'geometry', summary: 'Axisymmetric 2D turning profile (OD or ID)', params: [] },
+    { name: 'contour', flavor: 'mill_3axis', category: 'geometry', summary: '2D milling boundary contour (rect, circle, or polyline)', params: [] },
+    { name: 'points', flavor: 'mill_3axis', category: 'geometry', summary: 'Named list of 2D XY hole/feature coordinates', params: [] },
+    { name: 'macro', flavor: 'core', category: 'abstraction', summary: 'Reusable parameterized operation sequence', params: [] },
+    { name: 'setup', flavor: 'core', category: 'structure', summary: 'Physical machine clamping orientation and work offset', params: [] },
+    { name: 'step', flavor: 'core', category: 'structure', summary: 'Human-readable manufacturing step mapped to G-code', params: [] },
+    { name: 'workholding', flavor: 'core', category: 'safety', summary: 'Chuck, vise, soft-jaw, or strap-clamp keep-out definition', params: [] },
+    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0)', params: [] },
+    { name: 'safety', flavor: 'core', category: 'safety', summary: 'Safe index/retract heights, clearance, and max RPM cap', params: [] },
+    { name: 'apply', flavor: 'mill_3axis', category: 'transform', summary: 'Apply symmetry or pattern transforms (mirror_x, mirror_y, bolt_circle, grid)', params: [] },
+    { name: 'repeat', flavor: 'core', category: 'control', summary: 'Bounded deterministic loop (repeat N times as i)', params: [] },
+    { name: 'for', flavor: 'core', category: 'control', summary: 'Iterate over an explicit compile-time list of values', params: [] },
+    { name: 'assert', flavor: 'core', category: 'safety', summary: 'Compile-time geometric or process invariant check', params: [] },
+  ],
+  operations: [
+    // --- LATHE OPERATIONS ---
+    {
+      name: 'face',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Face bar front end down to datum Z',
+      params: [
+        p('tool', 'tool', true, 'od_rough', 'od_rough', 'Facing / OD turning tool'),
+        p('from_z', 'mm', true, '1.5mm', '1.5mm', 'Raw stock starting Z coordinate'),
+        p('to_z', 'mm', true, '0mm', '0mm', 'Finished face Z coordinate'),
+        p('doc', 'mm', true, '1.0mm', '1.0mm', 'Axial depth of cut per pass'),
+        p('speed', 'm/min | rpm', true, '180 m/min', '180 m/min', 'Constant surface speed (m/min) or fixed RPM'),
+        p('feed', 'mm/rev', true, '0.22 mm/rev', '0.22 mm/rev', 'Facing feed rate per spindle revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'turn_rough',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Rough turn external OD profile with finish allowance',
+      params: [
+        p('tool', 'tool', true, 'od_rough', 'od_rough', 'OD roughing turning tool'),
+        p('profile', 'profile', true, 'od_shaft', 'od_shaft', 'Target OD profile name'),
+        p('doc', 'mm', true, '2.0mm', '2.0mm', 'Radial depth of cut per roughing pass'),
+        p('leave_dia', 'mm', false, '0.5mm', '0.5mm', 'Diametral stock left for finishing'),
+        p('leave_z', 'mm', false, '0.15mm', '0.15mm', 'Axial shoulder stock left for finishing'),
+        p('speed', 'm/min | rpm', true, '180 m/min', '180 m/min', 'Cutting surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.28 mm/rev', '0.28 mm/rev', 'Roughing feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'turn_finish',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Finish turn external OD profile to final dimensions',
+      params: [
+        p('tool', 'tool', true, 'od_finish', 'od_finish', 'OD finishing turning tool'),
+        p('profile', 'profile', true, 'od_shaft', 'od_shaft', 'Target OD profile name'),
+        p('speed', 'm/min | rpm', true, '220 m/min', '220 m/min', 'Finishing surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.12 mm/rev', '0.12 mm/rev', 'Finishing feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'bore_rough',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Rough bore internal ID profile after pilot drill',
+      params: [
+        p('tool', 'tool', true, 'bore_bar', 'bore_bar', 'Internal boring bar tool'),
+        p('profile', 'profile', true, 'id_bearing_seat', 'id_bearing_seat', 'Target ID profile name'),
+        p('doc', 'mm', true, '1.0mm', '1.0mm', 'Radial depth of cut per pass'),
+        p('leave_dia', 'mm', false, '0.3mm', '0.3mm', 'Diametral stock left for finish bore'),
+        p('leave_z', 'mm', false, '0.1mm', '0.1mm', 'Axial shoulder stock left for finish bore'),
+        p('speed', 'm/min | rpm', true, '140 m/min', '140 m/min', 'Cutting surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.16 mm/rev', '0.16 mm/rev', 'Boring feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'bore_finish',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Finish bore internal ID profile to final tolerance',
+      params: [
+        p('tool', 'tool', true, 'bore_bar', 'bore_bar', 'Internal finishing boring bar'),
+        p('profile', 'profile', true, 'id_bearing_seat', 'id_bearing_seat', 'Target ID profile name'),
+        p('speed', 'm/min | rpm', true, '170 m/min', '170 m/min', 'Finishing surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.09 mm/rev', '0.09 mm/rev', 'Finish boring feed per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'groove',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Plunge-cut OD, ID, or face groove with optional edge chamfer',
+      params: [
+        p('tool', 'tool', true, 'od_groove', 'od_groove', 'Grooving insert tool'),
+        p('side', 'enum', true, 'od', 'od', 'Groove orientation side', ['od', 'id', 'face']),
+        p('z_start', 'mm', true, '-25mm', '-25mm', 'Axial groove starting Z position'),
+        p('width', 'mm', true, '3.5mm', '3.5mm', 'Total groove axial width'),
+        p('to_dia', 'dia', true, 'dia 28.0mm', 'dia 28.0mm', 'Target groove root diameter'),
+        p('peck', 'mm', false, '1.5mm', '1.5mm', 'Radial chip-breaking peck depth'),
+        p('edge_chamfer', 'mm', false, '0.3mm', '0.3mm', 'Optional corner break chamfer at groove entry'),
+        p('speed', 'm/min | rpm', true, '110 m/min', '110 m/min', 'Cutting surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.08 mm/rev', '0.08 mm/rev', 'Plunge grooving feed rate'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'thread',
+      flavor: 'lathe',
+      category: 'threading',
+      summary: 'Single-point external or internal lathe thread (fixed RPM required)',
+      params: [
+        p('tool', 'tool', true, 'od_thread', 'od_thread', 'Threading insert tool'),
+        p('side', 'enum', true, 'od', 'od', 'External OD or internal ID thread', ['od', 'id']),
+        p('spec', 'string', true, '"M24x1.5"', '"M24x1.5"', 'Standard thread designation & pitch'),
+        p('class', 'string', false, '"6g"', '"6g"', 'Thread fit class (e.g. 6g external, 6H internal)'),
+        p('z_start', 'mm', true, '-1.5mm', '-1.5mm', 'Thread entry Z coordinate'),
+        p('z_end', 'mm', true, '-23mm', '-23mm', 'Thread end Z coordinate'),
+        p('infeed', 'enum', false, 'flank_29deg', 'flank_29deg', 'Infeed angle strategy', ['flank_29deg', 'radial', 'alternating']),
+        p('first_pass', 'mm', false, '0.28mm', '0.28mm', 'Initial threading pass radial depth'),
+        p('min_pass', 'mm', false, '0.06mm', '0.06mm', 'Minimum radial cut depth per pass'),
+        p('spring_passes', 'count', false, '2', '2', 'Number of zero-infeed spring cleanup passes'),
+        p('speed', 'rpm', true, '900 rpm', '900 rpm', 'Fixed spindle RPM (CSS prohibited for threading)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'center_drill',
+      flavor: 'lathe',
+      category: 'holemaking',
+      summary: 'Center drill on spindle centerline before twist drilling',
+      params: [
+        p('tool', 'tool', true, 'center_drill_1', 'center_drill_1', 'Center drill tool'),
+        p('depth', 'mm', true, '4.0mm', '4.0mm', 'Center drill axial depth from Z0'),
+        p('speed', 'rpm', true, '1500 rpm', '1500 rpm', 'Fixed spindle speed (RPM)'),
+        p('feed', 'mm/rev', true, '0.08 mm/rev', '0.08 mm/rev', 'Feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'corner_break',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Break sharp turned shoulder or bar edge with chamfer/radius',
+      params: [
+        p('tool', 'tool', true, 'od_finish', 'od_finish', 'Turning tool for edge break'),
+        p('side', 'enum', true, 'od', 'od', 'Edge location (od or id)', ['od', 'id']),
+        p('at_z', 'mm', true, '0mm', '0mm', 'Axial Z location of corner'),
+        p('dia', 'dia', true, 'dia 24mm', 'dia 24mm', 'Corner diameter'),
+        p('size', 'mm', true, '0.5mm', '0.5mm', 'Chamfer leg size'),
+        p('speed', 'm/min | rpm', true, '180 m/min', '180 m/min', 'Surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.10 mm/rev', '0.10 mm/rev', 'Feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'part_off',
+      flavor: 'lathe',
+      category: 'turning',
+      summary: 'Part off finished workpiece from bar stock (final lathe op)',
+      params: [
+        p('tool', 'tool', true, 'cutoff', 'cutoff', 'Part-off blade/insert tool'),
+        p('at_z', 'mm', true, '-85mm', '-85mm', 'Axial cutoff Z coordinate'),
+        p('to_dia', 'dia', true, 'dia 0mm', 'dia 0mm', 'Final cutoff diameter (or bore ID)'),
+        p('back_chamfer', 'mm', false, '0.5mm', '0.5mm', 'Optional back-side edge chamfer before cutoff'),
+        p('slow_feed_below', 'dia', false, 'dia 18mm', 'dia 18mm', 'Diameter below which feed reduces for clean drop'),
+        p('speed', 'm/min | rpm', true, '120 m/min', '120 m/min', 'Cutoff surface speed or RPM'),
+        p('feed', 'mm/rev', true, '0.10 mm/rev', '0.10 mm/rev', 'Part-off feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+
+    // --- 3-AXIS MILLING OPERATIONS ---
+    {
+      name: 'face_mill',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Face mill stock top surface down to target Z plane',
+      params: [
+        p('tool', 'tool', true, 'face_50', 'face_50', 'Face mill cutter'),
+        p('from_z', 'mm', true, '1.5mm', '1.5mm', 'Starting top stock Z height'),
+        p('to_z', 'mm', true, '0mm', '0mm', 'Finished face Z height'),
+        p('step_down', 'mm', true, '1.5mm', '1.5mm', 'Axial depth of cut per facing level'),
+        p('step_over', '% | mm', true, '65%', '65%', 'Radial cutter engagement (% of dia or mm)'),
+        p('speed', 'rpm', true, '4000 rpm', '4000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1600 mm/min', '1600 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'level_rough',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Rough 3D cavity or open region by constant Z levels',
+      params: [
+        p('tool', 'tool', true, 'rough_12', 'rough_12', 'Roughing flat end mill'),
+        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer roughing boundary contour'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation of roughing region'),
+        p('z_bottom', 'mm', true, '-12mm', '-12mm', 'Bottom Z elevation of roughing region'),
+        p('step_down', 'mm', true, '2.0mm', '2.0mm', 'Z slice thickness per level'),
+        p('step_over', '% | mm', true, '50%', '50%', 'Radial step-over engagement'),
+        p('leave_wall', 'mm', false, '0.5mm', '0.5mm', 'Radial finishing stock left on walls'),
+        p('leave_floor', 'mm', false, '0.25mm', '0.25mm', 'Axial finishing stock left on floor'),
+        p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1800 mm/min', '1800 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'pocket',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Clear enclosed pocket cavity with optional bosses/islands',
+      params: [
+        p('tool', 'tool', true, 'rough_12', 'rough_12', 'Flat end mill (requires center_cutting or helix/ramp entry)'),
+        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Outer pocket boundary contour'),
+        p('islands', 'contour[]', false, '[]', '[center_boss]', 'Optional list of internal island contours to avoid'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Pocket top Z plane'),
+        p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Pocket floor Z depth'),
+        p('step_down', 'mm', true, '3.0mm', '3.0mm', 'Axial depth per pass'),
+        p('step_over', '% | mm', true, '45%', '45%', 'Radial step-over (% of cutter dia)'),
+        p('entry', 'entry', false, 'helix(dia: 10mm, ramp: 3deg)', 'helix(dia: 10mm, ramp: 3deg)', 'Z entry strategy (helix, ramp, or plunge)'),
+        p('leave_wall', 'mm', false, '0.25mm', '0.25mm', 'Wall finishing allowance'),
+        p('leave_floor', 'mm', false, '0.15mm', '0.15mm', 'Floor finishing allowance'),
+        p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1800 mm/min', '1800 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'rest_pocket',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Rest-machine tight pocket corners left behind by a larger roughing cutter',
+      params: [
+        p('tool', 'tool', true, 'finish_6', 'finish_6', 'Smaller end mill for corner cleanout'),
+        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', 'Target pocket contour'),
+        p('islands', 'contour[]', false, '[]', '[center_boss]', 'Optional islands inside pocket'),
+        p('from_tool', 'tool', true, 'rough_12', 'rough_12', 'Previous larger tool whose uncut material is targeted'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
+        p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Bottom Z elevation'),
+        p('step_down', 'mm', true, '3.0mm', '3.0mm', 'Axial depth per pass'),
+        p('leave_wall', 'mm', false, '0.25mm', '0.25mm', 'Remaining wall finish allowance'),
+        p('speed', 'rpm', true, '10000 rpm', '10000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1200 mm/min', '1200 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'profile_outside',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Mill outside of a closed contour or along an open path',
+      params: [
+        p('tool', 'tool', true, 'rough_12', 'rough_12', 'End mill for outside contour'),
+        p('contour', 'contour', true, 'outer_profile', 'outer_profile', 'Closed contour name to machine outside'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
+        p('z_bottom', 'mm', true, '-20mm', '-20mm', 'Bottom Z depth'),
+        p('step_down', 'mm', true, '4.5mm', '4.5mm', 'Axial step-down per pass'),
+        p('leave_wall', 'mm', false, '0mm', '0.25mm', 'Wall finishing stock (0mm for finish pass)'),
+        p('lead_in', 'lead', false, 'arc(rad: 4mm)', 'arc(rad: 4mm)', 'Smooth tangential arc lead-in'),
+        p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1400 mm/min', '1400 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'profile_inside',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Finish-mill the inside wall of a pocket or cutout contour',
+      params: [
+        p('tool', 'tool', true, 'finish_6', 'finish_6', 'Finishing end mill'),
+        p('contour', 'contour', true, 'main_pocket', 'main_pocket', 'Closed contour name to machine inside'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
+        p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Bottom Z depth'),
+        p('step_down', 'mm', true, '5.0mm', '5.0mm', 'Axial depth per pass'),
+        p('leave_wall', 'mm', false, '0mm', '0mm', 'Remaining radial stock'),
+        p('lead_in', 'lead', false, 'arc(rad: 3mm)', 'arc(rad: 3mm)', 'Tangential arc lead-in'),
+        p('speed', 'rpm', true, '10000 rpm', '10000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1100 mm/min', '1100 mm/min', 'Cutting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'slot',
+      flavor: 'mill_3axis',
+      category: 'milling',
+      summary: 'Mill straight or open-path keyway/slot',
+      params: [
+        p('tool', 'tool', true, 'finish_6', 'finish_6', 'Slotting end mill'),
+        p('path', 'path', true, 'line from (-20mm, 0mm) to (20mm, 0mm)', 'line from (-20mm, 0mm) to (20mm, 0mm)', 'Slot centerline path'),
+        p('width', 'mm', false, '8mm', '8mm', 'Slot width (must be >= tool diameter)'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Slot top Z elevation'),
+        p('z_bottom', 'mm', true, '-6mm', '-6mm', 'Slot floor Z depth'),
+        p('step_down', 'mm', true, '2.0mm', '2.0mm', 'Axial depth per pass'),
+        p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '900 mm/min', '900 mm/min', 'Slotting feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'spot_drill',
+      flavor: 'mill_3axis',
+      category: 'holemaking',
+      summary: 'Spot-drill and pre-chamfer hole centers prior to twist drilling',
+      params: [
+        p('tool', 'tool', true, 'spot_10', 'spot_10', 'Spot drill tool'),
+        p('at', 'point[]', true, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY coordinate list or points identifier'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Surface Z elevation'),
+        p('depth', 'mm', true, '3.0mm', '3.0mm', 'Spot drill depth below z_top'),
+        p('speed', 'rpm', true, '4500 rpm', '4500 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '350 mm/min', '350 mm/min', 'Plunge feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'countersink',
+      flavor: 'mill_3axis',
+      category: 'holemaking',
+      summary: 'Countersink conical bevel at hole entrance',
+      params: [
+        p('tool', 'tool', true, 'chamfer_10', 'chamfer_10', 'Countersink or chamfer tool'),
+        p('at', 'point[]', true, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY coordinate list'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Surface Z elevation'),
+        p('dia', 'mm', false, '10.4mm', '10.4mm', 'Target countersink top diameter'),
+        p('depth', 'mm', true, '2.5mm', '2.5mm', 'Countersink plunge depth'),
+        p('speed', 'rpm', true, '3000 rpm', '3000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '250 mm/min', '250 mm/min', 'Plunge feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'bore',
+      flavor: 'mill_3axis',
+      category: 'holemaking',
+      summary: 'Precision milling boring bar cycle (G76/G85)',
+      params: [
+        p('tool', 'tool', true, 'bore_head', 'bore_head', 'Precision milling boring head'),
+        p('at', 'point[]', true, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Bore XY coordinate list'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Surface Z elevation'),
+        p('depth', 'mm', true, '18mm', '18mm', 'Bore depth below z_top'),
+        p('speed', 'rpm', true, '1800 rpm', '1800 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '150 mm/min', '150 mm/min', 'Boring feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'edge_break',
+      flavor: 'mill_3axis',
+      category: 'finishing',
+      summary: 'Chamfer or corner-round sharp outer or pocket edges at a Z face',
+      params: [
+        p('tool', 'tool', true, 'chamfer_10', 'chamfer_10', 'Chamfer mill or corner-rounding mill'),
+        p('contour', 'contour', true, 'outer_profile', 'outer_profile', 'Target edge contour name'),
+        p('side', 'enum', false, 'outside', 'outside', 'Machining side of contour', ['outside', 'inside']),
+        p('z_face', 'mm', true, '0mm', '0mm', 'Z height of the face whose edge is broken'),
+        p('size', 'mm', true, '0.8mm', '0.8mm', 'Chamfer/edge-break width'),
+        p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '1200 mm/min', '1200 mm/min', 'Edge-break feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'surface_finish',
+      flavor: 'mill_3axis',
+      category: 'finishing',
+      summary: '3D ball end-mill surface finishing with controlled scallop height',
+      params: [
+        p('tool', 'tool', true, 'ball_6', 'ball_6', 'Ball end mill cutter'),
+        p('boundary', 'contour', true, 'main_pocket', 'main_pocket', '3D surface finishing boundary contour'),
+        p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
+        p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Lowest Z elevation'),
+        p('scallop', 'mm', false, '0.0125mm', '0.0125mm', 'Target surface cusp/scallop height'),
+        p('step_over', 'mm', false, '0.35mm', '0.35mm', 'Row-to-row ball step-over'),
+        p('speed', 'rpm', true, '12000 rpm', '12000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '2000 mm/min', '2000 mm/min', 'Finishing feed rate (mm/min)'),
+        p('coolant', 'enum', false, 'mist', 'mist', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'clamp_swap',
+      flavor: 'mill_3axis',
+      category: 'workholding',
+      summary: 'Emit planned M00 operator pause to move strap clamps and clear keep-out zones',
+      params: [
+        p('release_clamps', 'string[]', true, '["left_strap", "right_strap"]', '["left_strap"]', 'Names of workholding clamps released after pause'),
+        p('pause_reason', 'string', true, '"Move strap clamps to center tapped holes"', '"Move strap clamps..."', 'Operator instruction comment printed at M00'),
+      ],
+    },
+
+    // --- SHARED CORE HOLEMAKING OPERATIONS (flavor-adaptive) ---
+    {
+      name: 'drill',
+      flavor: 'core',
+      category: 'holemaking',
+      summary: 'Peck or standard twist drilling (axial in lathe, XY points in 3-axis mill)',
+      params: [
+        p('tool', 'tool', true, 'drill_5', 'drill_5', 'Twist drill tool'),
+        p('at', 'point[]', false, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY locations (mill_3axis)'),
+        p('z_top', 'mm', false, '0mm', '0mm', 'Starting surface Z plane (mill_3axis)'),
+        p('depth', 'mm', true, '18mm', '18mm', 'Total drill depth'),
+        p('peck', 'mm', false, '5mm', '5mm', 'Peck depth for G83 chip-breaking'),
+        p('speed', 'rpm', true, '4000 rpm', '4000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min | mm/rev', true, '400 mm/min', '400 mm/min', 'Feed rate (mm/min on mill, mm/rev on lathe)'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+      lathe_params: [
+        p('tool', 'tool', true, 'drill_14', 'drill_14', 'Centerline twist drill tool'),
+        p('depth', 'mm', true, '45mm', '45mm', 'Total axial drill depth from Z0'),
+        p('peck', 'mm', false, '6mm', '6mm', 'Peck increment for chip clearing'),
+        p('speed', 'rpm', true, '1100 rpm', '1100 rpm', 'Fixed spindle RPM'),
+        p('feed', 'mm/rev', true, '0.16 mm/rev', '0.16 mm/rev', 'Feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'ream',
+      flavor: 'core',
+      category: 'holemaking',
+      summary: 'Finish-ream pre-drilled precision hole to H7 tolerance',
+      params: [
+        p('tool', 'tool', true, 'reamer_8', 'reamer_8', 'Precision reamer tool'),
+        p('at', 'point[]', false, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY locations (mill_3axis)'),
+        p('z_top', 'mm', false, '0mm', '0mm', 'Surface Z elevation (mill_3axis)'),
+        p('depth', 'mm', true, '16mm', '16mm', 'Reaming depth'),
+        p('speed', 'rpm', true, '1200 rpm', '1200 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min | mm/rev', true, '220 mm/min', '220 mm/min', 'Reaming feed rate'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+      lathe_params: [
+        p('tool', 'tool', true, 'reamer_14', 'reamer_14', 'Centerline reamer tool'),
+        p('depth', 'mm', true, '30mm', '30mm', 'Axial reaming depth'),
+        p('speed', 'rpm', true, '600 rpm', '600 rpm', 'Fixed spindle RPM'),
+        p('feed', 'mm/rev', true, '0.20 mm/rev', '0.20 mm/rev', 'Feed per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'tap',
+      flavor: 'core',
+      category: 'holemaking',
+      summary: 'Synchronized rigid tapping (validates pilot drill diameter and blind clearance)',
+      params: [
+        p('tool', 'tool', true, 'tap_m6', 'tap_m6', 'Rigid tap tool'),
+        p('at', 'point[]', false, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY locations (mill_3axis)'),
+        p('z_top', 'mm', false, '0mm', '0mm', 'Surface Z elevation (mill_3axis)'),
+        p('depth', 'mm', true, '12mm', '12mm', 'Full thread depth'),
+        p('speed', 'rpm', true, '800 rpm', '800 rpm', 'Fixed rigid tapping spindle RPM'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+      lathe_params: [
+        p('tool', 'tool', true, 'tap_m10', 'tap_m10', 'Centerline rigid tap tool'),
+        p('depth', 'mm', true, '20mm', '20mm', 'Axial thread depth'),
+        p('speed', 'rpm', true, '450 rpm', '450 rpm', 'Fixed spindle RPM'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+  ],
+};
+
+export const NEW_TEMPLATES = {
+  mill_3axis: `clearnc v1
+
+program "New_VMC_Part" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+
+params {
+  part_x        = 100mm
+  part_y        = 70mm
+  part_h        = 20mm
+  stock_top_alw = 1.5mm
+}
+
+stock {
+  form: block
+  size: (106mm, 76mm, part_h + stock_top_alw + 4mm)
+}
+
+tools {
+  tool face_50    { type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool rough_10   { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 26mm, reach: 40mm, center_cutting: true }
+  tool chamfer_10 { type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.2mm, reach: 25mm }
+}
+
+contour outer_profile {
+  rect center: (0mm, 0mm), size: (part_x, part_y), corner_rad: 6mm
+}
+
+contour main_pocket {
+  rect center: (0mm, 0mm), size: (60mm, 36mm), corner_rad: 6mm
+}
+
+setup "Op 1 - Top Side in Vise" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    4mm
+    jaw_top_z: -(part_h + 1mm)
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face top surface to Z0" {
+    face_mill {
+      tool:      face_50
+      from_z:    stock_top_alw
+      to_z:      0mm
+      step_down: 1.5mm
+      step_over: 65%
+      speed:     4000 rpm
+      feed:      1600 mm/min
+      coolant:   flood
+    }
+  }
+
+  // Try typing edge_break( or pocket( below to test Tab-Tab-Tab autofill!
+  step "Break outer edge" {
+    edge_break {
+      tool:    chamfer_10
+      contour: outer_profile
+      side:    outside
+      z_face:  0mm
+      size:    0.5mm
+      speed:   8000 rpm
+      feed:    1200 mm/min
+      coolant: flood
+    }
+  }
+}
+`,
+
+  lathe: `clearnc v1
+
+program "New_Lathe_Shaft" {
+  flavor:   lathe
+  units:    metric
+  material: "EN8" (180 HB)
+  author:   engineer
+}
+
+params {
+  bar_dia    = 40mm
+  part_len   = 65mm
+  face_allow = 1.5mm
+}
+
+stock {
+  form:      round_bar
+  dia:       bar_dia
+  stick_out: part_len + face_allow + 12mm
+}
+
+tools {
+  tool od_rough  { type: od_turn,  insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,  insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove { type: od_groove, width: 3.0mm, max_depth: 10mm }
+  tool cutoff    { type: part_off, width: 3.0mm, max_dia: 50mm }
+}
+
+profile od_shaft (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 24mm, z 0mm   chamfer 1.0mm
+  line  dia 24mm, z -30mm
+  line  dia 36mm, z -30mm fillet rad 1.5mm
+  line  dia 36mm, z -part_len
+}
+
+setup "Op 1 - Main Turning" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -(part_len + 10mm)
+  }
+
+  datum {
+    z_zero: finished_front_face
+  }
+
+  safety {
+    safe_index:    (dia 160mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   2500 rpm
+  }
+
+  step "Face raw bar end to Z0" {
+    face {
+      tool:    od_rough
+      from_z:  face_allow
+      to_z:    0mm
+      doc:     1.0mm
+      speed:   180 m/min
+      feed:    0.22 mm/rev
+      coolant: flood
+    }
+  }
+
+  step "Rough & finish turn OD profile" {
+    turn_rough {
+      tool:      od_rough
+      profile:   od_shaft
+      doc:       2.0mm
+      leave_dia: 0.5mm
+      leave_z:   0.15mm
+      speed:     180 m/min
+      feed:      0.28 mm/rev
+      coolant:   flood
+    }
+
+    turn_finish {
+      tool:    od_finish
+      profile: od_shaft
+      speed:   220 m/min
+      feed:    0.12 mm/rev
+      coolant: flood
+    }
+  }
+
+  step "Part off shaft" {
+    part_off {
+      tool:            cutoff
+      at_z:            -part_len
+      to_dia:          dia 0mm
+      back_chamfer:    0.5mm
+      slow_feed_below: dia 18mm
+      speed:           120 m/min
+      feed:            0.10 mm/rev
+      coolant:         flood
+    }
+  }
+}
+`,
+};
+
+export const FALLBACK_EXAMPLES = [
+  {
+    id: 'sensor_bracket_mill3',
+    name: 'Sensor Bracket (3-Axis Mill)',
+    flavor: 'mill_3axis',
+    source: NEW_TEMPLATES.mill_3axis,
+  },
+  {
+    id: 'drive_shaft_lathe',
+    name: 'Drive Shaft (Lathe)',
+    flavor: 'lathe',
+    source: NEW_TEMPLATES.lathe,
+  },
+];
+
+/**
+ * Normalize server /api/schema response and merge gracefully with fallback defaults
+ * so UI always has rich descriptions, defaults, choices, and flavor-specific params.
+ */
+export function normalizeSchema(remote) {
+  if (!remote || typeof remote !== 'object') {
+    return FALLBACK_SCHEMA;
+  }
+  const fallbackOpMap = new Map(FALLBACK_SCHEMA.operations.map((o) => [o.name, o]));
+  const rawOps = Array.isArray(remote.operations) ? remote.operations : [];
+  const mergedOps = [];
+  const seenKeys = new Set();
+  const seenNames = new Set();
+
+  for (const rop of rawOps) {
+    if (!rop || !rop.name) continue;
+    const flavor = rop.flavor || 'core';
+    const key = `${rop.name}::${flavor}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seenNames.add(rop.name);
+
+    const fb = fallbackOpMap.get(rop.name);
+    const fbParams = (flavor === 'lathe' && fb?.lathe_params) ? fb.lathe_params : (fb?.params || []);
+
+    const normParams = (Array.isArray(rop.params) ? rop.params : []).map((rp) => {
+      const fbParam = fbParams.find((fp) => fp.name === rp.name);
+      const defVal = rp.default_value !== undefined && rp.default_value !== null && rp.default_value !== ''
+        ? rp.default_value
+        : (rp.placeholder || fbParam?.default_value || fbParam?.placeholder || '');
+      return {
+        name: rp.name,
+        unit_type: rp.unit_type || rp.unit || fbParam?.unit_type || 'value',
+        required: rp.required !== undefined ? Boolean(rp.required) : Boolean(fbParam?.required),
+        default_value: defVal,
+        placeholder: rp.placeholder || defVal || fbParam?.placeholder || '',
+        description: rp.description || fbParam?.description || '',
+        choices: Array.isArray(rp.choices) && rp.choices.length > 0 ? rp.choices : (fbParam?.choices || null),
+      };
+    });
+
+    mergedOps.push({
+      name: rop.name,
+      flavor,
+      category: rop.category || fb?.category || 'operation',
+      summary: rop.summary || rop.description || fb?.summary || '',
+      params: normParams.length > 0 ? normParams : fbParams,
+      lathe_params: flavor === 'core' ? (fb?.lathe_params || null) : null,
+    });
+  }
+
+  for (const fb of FALLBACK_SCHEMA.operations) {
+    if (!seenNames.has(fb.name)) {
+      mergedOps.push(fb);
+    }
+  }
+
+  const rawBlocks = Array.isArray(remote.blocks) && remote.blocks.length > 0 ? remote.blocks : FALLBACK_SCHEMA.blocks;
+
+  // Normalize controllers map if provided by server
+  const controllers = {};
+  if (remote.controllers && typeof remote.controllers === 'object') {
+    for (const [flv, list] of Object.entries(remote.controllers)) {
+      if (Array.isArray(list) && list.length > 0) {
+        controllers[flv] = list.map((c) => ({
+          id: c.id,
+          label: c.name || c.label || c.id,
+          default: Boolean(c.default),
+        }));
+      }
+    }
+  }
+
+  return {
+    version: remote.spec_version || remote.version || FALLBACK_SCHEMA.version,
+    flavors: Array.isArray(remote.flavors) && remote.flavors.length > 0 ? remote.flavors : FALLBACK_SCHEMA.flavors,
+    units: Array.isArray(remote.units) && remote.units.length > 0 ? remote.units : FALLBACK_SCHEMA.units,
+    controllers: Object.keys(controllers).length > 0 ? controllers : CONTROLLERS_BY_FLAVOR,
+    transforms: Array.isArray(remote.transforms) ? remote.transforms : [],
+    blocks: rawBlocks,
+    operations: mergedOps,
+  };
+}
+
+/**
+ * Get the ordered operations relevant for a given program flavor ('lathe' | 'mill_3axis' | null).
+ */
+export function getOperationsForFlavor(schema, flavor) {
+  const ops = schema?.operations || FALLBACK_SCHEMA.operations;
+  // Deduplicate by name preferring exact flavor match over 'core'
+  const byName = new Map();
+  for (const op of ops) {
+    const f = op.flavor || 'core';
+    if (flavor && f !== flavor && f !== 'core' && f !== 'both') {
+      continue;
+    }
+    const existing = byName.get(op.name);
+    if (!existing || (flavor && f === flavor && existing.flavor !== flavor)) {
+      // If core op has lathe_params override and active flavor is lathe, swap params cleanly
+      if (flavor === 'lathe' && op.lathe_params && f === 'core') {
+        byName.set(op.name, { ...op, params: op.lathe_params });
+      } else {
+        byName.set(op.name, op);
+      }
+    }
+  }
+  return Array.from(byName.values());
+}
+
+export function findOperationSchema(schema, opName, flavor) {
+  const flavorOps = getOperationsForFlavor(schema, flavor);
+  const exact = flavorOps.find((o) => o.name === opName);
+  if (exact) return exact;
+  const all = schema?.operations || FALLBACK_SCHEMA.operations;
+  return all.find((o) => o.name === opName) || null;
+}

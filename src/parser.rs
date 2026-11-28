@@ -1,0 +1,908 @@
+//! Recursive-descent parser for ClearNC v1.
+
+use crate::ast::*;
+use crate::diagnostics::SourceSpan;
+use crate::lexer::{tokenize, Token, TokenKind};
+use crate::units::{Dimension, Quantity};
+
+const RESERVED_5AXIS: &[&str] = &["work_plane", "tool_axis", "swarf"];
+
+#[derive(Debug, Clone)]
+pub struct ParseError {
+    pub message: String,
+    pub span: SourceSpan,
+}
+
+pub fn parse(source: &str) -> Result<ProgramAst, ParseError> {
+    let tokens = tokenize(source).map_err(|e| ParseError {
+        message: e.message,
+        span: e.span,
+    })?;
+    let mut parser = Parser { tokens, pos: 0 };
+    parser.parse_program()
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self, offset: usize) -> &Token {
+        let idx = (self.pos + offset).min(self.tokens.len() - 1);
+        &self.tokens[idx]
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.tokens[self.pos].clone();
+        if tok.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn match_kind(&mut self, kind: TokenKind) -> Option<Token> {
+        if self.peek(0).kind == kind {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    fn match_ident(&mut self, val: &str) -> Option<Token> {
+        let t = self.peek(0);
+        if t.kind == TokenKind::Ident && t.value == val {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    fn expect(&mut self, kind: TokenKind) -> Result<Token, ParseError> {
+        let t = self.peek(0).clone();
+        if t.kind == kind {
+            Ok(self.advance())
+        } else {
+            Err(ParseError {
+                message: format!("Expected {:?}, got '{}'", kind, t.value),
+                span: t.span,
+            })
+        }
+    }
+
+    fn expect_ident(&mut self, val: &str) -> Result<Token, ParseError> {
+        let t = self.peek(0).clone();
+        if t.kind == TokenKind::Ident && t.value == val {
+            Ok(self.advance())
+        } else {
+            Err(ParseError {
+                message: format!("Expected '{val}', got '{}'", t.value),
+                span: t.span,
+            })
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<ProgramAst, ParseError> {
+        let mut spec_version = "v1".to_string();
+        if self.match_ident("clearnc").is_some() {
+            spec_version = self.expect(TokenKind::Ident)?.value;
+        }
+
+        let prog_tok = self.expect_ident("program")?;
+        let name = self.expect(TokenKind::Str)?.value;
+        self.expect(TokenKind::LBrace)?;
+
+        let mut flavor = String::new();
+        let mut units = "metric".to_string();
+        let mut material = String::new();
+        let mut hardness_hb = None;
+        let mut author = "auto_cam".to_string();
+        let mut tool_order = None;
+
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let k = self.expect(TokenKind::Ident)?;
+            self.expect(TokenKind::Colon)?;
+            match k.value.as_str() {
+                "flavor" => flavor = self.expect(TokenKind::Ident)?.value,
+                "units" => units = self.expect(TokenKind::Ident)?.value,
+                "material" => {
+                    material = self.expect(TokenKind::Str)?.value;
+                    if self.match_kind(TokenKind::LParen).is_some() {
+                        let hb = self.expect(TokenKind::Number)?.value;
+                        self.expect_ident("HB")?;
+                        self.expect(TokenKind::RParen)?;
+                        hardness_hb = hb.parse::<f64>().ok();
+                    }
+                }
+                "author" => author = self.expect(TokenKind::Ident)?.value,
+                "tool_order" => tool_order = Some(self.expect(TokenKind::Ident)?.value),
+                other => {
+                    return Err(ParseError {
+                        message: format!("Unknown program header field '{other}'"),
+                        span: k.span,
+                    });
+                }
+            }
+            self.match_kind(TokenKind::Comma);
+        }
+
+        let mut params = Vec::new();
+        let mut asserts = Vec::new();
+        let mut stock = Vec::new();
+        let mut tools = Vec::new();
+        let mut profiles = Vec::new();
+        let mut contours = Vec::new();
+        let mut points = Vec::new();
+        let mut macros = Vec::new();
+        let mut setups = Vec::new();
+
+        while self.peek(0).kind != TokenKind::Eof {
+            let tok = self.peek(0).clone();
+            if tok.kind != TokenKind::Ident {
+                return Err(ParseError {
+                    message: format!("Expected top-level declaration, got '{}'", tok.value),
+                    span: tok.span,
+                });
+            }
+            match tok.value.as_str() {
+                "params" => self.parse_params(&mut params)?,
+                "assert" => asserts.push(self.parse_assert()?),
+                "stock" => {
+                    self.advance();
+                    stock.extend(self.parse_field_block()?);
+                }
+                "tools" => self.parse_tools(&mut tools)?,
+                "profile" => profiles.push(self.parse_profile()?),
+                "contour" => contours.push(self.parse_contour()?),
+                "points" => points.push(self.parse_points()?),
+                "macro" => macros.push(self.parse_macro()?),
+                "setup" => setups.push(self.parse_setup()?),
+                kw if RESERVED_5AXIS.contains(&kw) => {
+                    return Err(ParseError {
+                        message: format!(
+                            "'{kw}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1"
+                        ),
+                        span: tok.span,
+                    });
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!("Unknown top-level block '{other}'"),
+                        span: tok.span,
+                    });
+                }
+            }
+        }
+
+        Ok(ProgramAst {
+            spec_version,
+            name,
+            flavor,
+            units,
+            material,
+            hardness_hb,
+            author,
+            tool_order,
+            params,
+            asserts,
+            stock,
+            tools,
+            profiles,
+            contours,
+            points,
+            macros,
+            setups,
+            span: prog_tok.span,
+        })
+    }
+
+    fn parse_params(&mut self, out: &mut Vec<(String, Expr)>) -> Result<(), ParseError> {
+        self.expect_ident("params")?;
+        self.expect(TokenKind::LBrace)?;
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let name = self.expect(TokenKind::Ident)?.value;
+            self.expect(TokenKind::Eq)?;
+            let expr = self.parse_expr()?;
+            out.push((name, expr));
+            self.match_kind(TokenKind::Comma);
+            self.match_kind(TokenKind::Semi);
+        }
+        Ok(())
+    }
+
+    fn parse_assert(&mut self) -> Result<AssertStmt, ParseError> {
+        let tok = self.expect_ident("assert")?;
+        let condition = self.parse_expr()?;
+        let message = if self.match_kind(TokenKind::Colon).is_some() {
+            self.expect(TokenKind::Str)?.value
+        } else {
+            "Assertion failed".into()
+        };
+        self.match_kind(TokenKind::Semi);
+        Ok(AssertStmt {
+            condition,
+            message,
+            span: tok.span,
+        })
+    }
+
+    fn parse_field_block(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let key = self.expect(TokenKind::Ident)?.value;
+            self.expect(TokenKind::Colon)?;
+            let val = self.parse_expr()?;
+            fields.push((key, val));
+            self.match_kind(TokenKind::Comma);
+            self.match_kind(TokenKind::Semi);
+        }
+        Ok(fields)
+    }
+
+    fn parse_tools(&mut self, out: &mut Vec<ToolDecl>) -> Result<(), ParseError> {
+        self.expect_ident("tools")?;
+        self.expect(TokenKind::LBrace)?;
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let t = self.expect_ident("tool")?;
+            let name = self.expect(TokenKind::Ident)?.value;
+            let fields = self.parse_field_block()?;
+            out.push(ToolDecl {
+                name,
+                fields,
+                span: t.span,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_profile(&mut self) -> Result<ProfileDecl, ParseError> {
+        let p = self.expect_ident("profile")?;
+        let name = self.expect(TokenKind::Ident)?.value;
+        let mut side = "od".to_string();
+        if self.match_kind(TokenKind::LParen).is_some() {
+            self.expect_ident("side")?;
+            self.expect(TokenKind::Colon)?;
+            side = self.expect(TokenKind::Ident)?.value;
+            self.expect(TokenKind::RParen)?;
+        }
+        self.expect(TokenKind::LBrace)?;
+        let mut segments = Vec::new();
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let seg_tok = self.expect(TokenKind::Ident)?;
+            if !matches!(seg_tok.value.as_str(), "start" | "line" | "arc") {
+                return Err(ParseError {
+                    message: format!("Expected 'start', 'line', or 'arc' in profile, got '{}'", seg_tok.value),
+                    span: seg_tok.span,
+                });
+            }
+            self.match_ident("to");
+            let dia = self.parse_expr()?;
+            self.expect(TokenKind::Comma)?;
+            self.expect_ident("z")?;
+            let z = self.parse_expr()?;
+            let mut radius = None;
+            let mut chamfer = None;
+            let mut fillet = None;
+            let mut direction = None;
+
+            loop {
+                if self.match_kind(TokenKind::Comma).is_some() {
+                    continue;
+                }
+                if self.peek(0).kind != TokenKind::Ident {
+                    break;
+                }
+                match self.peek(0).value.as_str() {
+                    "chamfer" => {
+                        self.advance();
+                        chamfer = Some(self.parse_expr()?);
+                    }
+                    "fillet" => {
+                        self.advance();
+                        fillet = Some(self.parse_expr()?);
+                    }
+                    "rad" => {
+                        radius = Some(self.parse_expr()?);
+                    }
+                    "cw" | "ccw" => {
+                        direction = Some(self.advance().value);
+                    }
+                    _ => break,
+                }
+            }
+            self.match_kind(TokenKind::Semi);
+            segments.push(ProfileSegment {
+                kind: seg_tok.value,
+                dia,
+                z,
+                radius,
+                chamfer,
+                fillet,
+                direction,
+                span: seg_tok.span,
+            });
+        }
+        Ok(ProfileDecl {
+            name,
+            side,
+            segments,
+            span: p.span,
+        })
+    }
+
+    fn parse_contour(&mut self) -> Result<ContourDecl, ParseError> {
+        let c = self.expect_ident("contour")?;
+        let name = self.expect(TokenKind::Ident)?.value;
+        self.expect(TokenKind::LBrace)?;
+        let mut items = Vec::new();
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let k_tok = self.expect(TokenKind::Ident)?;
+            let mut fields = Vec::new();
+            match k_tok.value.as_str() {
+                "rect" | "circle" | "slot" | "polygon" => {
+                    while self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                        let fk = self.advance().value;
+                        self.advance();
+                        fields.push((fk, self.parse_expr()?));
+                        self.match_kind(TokenKind::Comma);
+                    }
+                }
+                "start" | "line" | "arc" => {
+                    self.match_ident("to");
+                    fields.push(("point".into(), self.parse_expr()?));
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!("Unknown contour item '{other}'"),
+                        span: k_tok.span,
+                    });
+                }
+            }
+            self.match_kind(TokenKind::Semi);
+            items.push(ContourItem {
+                kind: k_tok.value,
+                fields,
+                span: k_tok.span,
+            });
+        }
+        Ok(ContourDecl {
+            name,
+            items,
+            span: c.span,
+        })
+    }
+
+    fn parse_points(&mut self) -> Result<PointsDecl, ParseError> {
+        let tok = self.expect_ident("points")?;
+        let name = self.expect(TokenKind::Ident)?.value;
+        self.expect(TokenKind::LBrace)?;
+        let mut pts = Vec::new();
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            pts.push(self.parse_expr()?);
+            self.match_kind(TokenKind::Comma);
+            self.match_kind(TokenKind::Semi);
+        }
+        Ok(PointsDecl {
+            name,
+            points: pts,
+            span: tok.span,
+        })
+    }
+
+    fn parse_macro(&mut self) -> Result<MacroDecl, ParseError> {
+        let tok = self.expect_ident("macro")?;
+        let name = self.expect(TokenKind::Ident)?.value;
+        self.expect(TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while self.match_kind(TokenKind::RParen).is_none() {
+            params.push(self.expect(TokenKind::Ident)?.value);
+            self.match_kind(TokenKind::Comma);
+        }
+        let body = self.parse_stmt_block()?;
+        Ok(MacroDecl {
+            name,
+            params,
+            body,
+            span: tok.span,
+        })
+    }
+
+    fn parse_setup(&mut self) -> Result<SetupDecl, ParseError> {
+        let tok = self.expect_ident("setup")?;
+        let title = self.expect(TokenKind::Str)?.value;
+        let mut orientation = None;
+        if self.match_kind(TokenKind::LParen).is_some() {
+            self.expect_ident("axis")?;
+            self.expect(TokenKind::Colon)?;
+            let sign = if matches!(self.peek(0).kind, TokenKind::Plus | TokenKind::Minus) {
+                self.advance().value
+            } else {
+                String::new()
+            };
+            let axis = self.expect(TokenKind::Ident)?.value;
+            orientation = Some(format!("{sign}{axis}"));
+            self.expect(TokenKind::RParen)?;
+        }
+        self.expect(TokenKind::LBrace)?;
+        let mut workholding = Vec::new();
+        let mut datum = Vec::new();
+        let mut safety = Vec::new();
+        let mut steps = Vec::new();
+
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            let sec = self.expect(TokenKind::Ident)?;
+            match sec.value.as_str() {
+                "workholding" => workholding.extend(self.parse_field_block()?),
+                "datum" => datum.extend(self.parse_field_block()?),
+                "safety" => safety.extend(self.parse_field_block()?),
+                "step" => {
+                    let st_title = self.expect(TokenKind::Str)?.value;
+                    let mut st_order = None;
+                    if self.match_kind(TokenKind::LParen).is_some() {
+                        self.expect_ident("order")?;
+                        self.expect(TokenKind::Colon)?;
+                        st_order = Some(self.expect(TokenKind::Ident)?.value);
+                        self.expect(TokenKind::RParen)?;
+                    }
+                    let body = self.parse_stmt_block()?;
+                    steps.push(StepDecl {
+                        title: st_title,
+                        order: st_order,
+                        body,
+                        span: sec.span,
+                    });
+                }
+                kw if RESERVED_5AXIS.contains(&kw) => {
+                    return Err(ParseError {
+                        message: format!(
+                            "'{kw}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1"
+                        ),
+                        span: sec.span,
+                    });
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!("Unknown setup section '{other}'"),
+                        span: sec.span,
+                    });
+                }
+            }
+        }
+        Ok(SetupDecl {
+            title,
+            orientation,
+            workholding,
+            datum,
+            safety,
+            steps,
+            span: tok.span,
+        })
+    }
+
+    fn parse_stmt_block(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        self.expect(TokenKind::LBrace)?;
+        let mut stmts = Vec::new();
+        while self.match_kind(TokenKind::RBrace).is_none() {
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let tok = self.peek(0).clone();
+        if tok.kind != TokenKind::Ident {
+            return Err(ParseError {
+                message: format!("Expected statement, got '{}'", tok.value),
+                span: tok.span,
+            });
+        }
+        let kw = tok.value.as_str();
+        if RESERVED_5AXIS.contains(&kw) {
+            return Err(ParseError {
+                message: format!(
+                    "'{kw}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1"
+                ),
+                span: tok.span,
+            });
+        }
+        match kw {
+            "assert" => Ok(Stmt::Assert(self.parse_assert()?)),
+            "repeat" => {
+                self.advance();
+                let count = self.parse_expr()?;
+                self.expect_ident("times")?;
+                let var_name = if self.match_ident("as").is_some() {
+                    Some(self.expect(TokenKind::Ident)?.value)
+                } else {
+                    None
+                };
+                let body = self.parse_stmt_block()?;
+                Ok(Stmt::Repeat {
+                    count,
+                    var_name,
+                    body,
+                    span: tok.span,
+                })
+            }
+            "for" => {
+                self.advance();
+                let var_name = self.expect(TokenKind::Ident)?.value;
+                self.expect_ident("in")?;
+                let start = self.parse_expr()?;
+                if self.match_kind(TokenKind::DotDot).is_none() && self.match_ident("to").is_none() {
+                    return Err(ParseError {
+                        message: "Expected '..' or 'to' in 'for' loop".into(),
+                        span: self.peek(0).span,
+                    });
+                }
+                let end = self.parse_expr()?;
+                let step = if self.match_ident("step").is_some() {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let body = self.parse_stmt_block()?;
+                Ok(Stmt::For {
+                    var_name,
+                    start,
+                    end,
+                    step,
+                    body,
+                    span: tok.span,
+                })
+            }
+            "apply" => {
+                self.advance();
+                let mut transforms = Vec::new();
+                loop {
+                    let t_tok = self.expect(TokenKind::Ident)?;
+                    let mut args = Vec::new();
+                    let mut kwargs = Vec::new();
+                    if self.match_kind(TokenKind::LParen).is_some() {
+                        while self.match_kind(TokenKind::RParen).is_none() {
+                            if self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                                let k = self.advance().value;
+                                self.advance();
+                                kwargs.push((k, self.parse_expr()?));
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                            self.match_kind(TokenKind::Comma);
+                        }
+                    }
+                    transforms.push(TransformSpec {
+                        name: t_tok.value,
+                        args,
+                        kwargs,
+                        span: t_tok.span,
+                    });
+                    if self.match_kind(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let body = self.parse_stmt_block()?;
+                Ok(Stmt::Apply {
+                    transforms,
+                    body,
+                    span: tok.span,
+                })
+            }
+            _ => {
+                if self.peek(1).kind == TokenKind::LBrace {
+                    let op_tok = self.advance();
+                    let fields = self.parse_field_block()?;
+                    Ok(Stmt::Op {
+                        kind: op_tok.value,
+                        fields,
+                        span: op_tok.span,
+                    })
+                } else if self.peek(1).kind == TokenKind::LParen {
+                    let m_tok = self.advance();
+                    self.advance();
+                    let mut args = Vec::new();
+                    let mut kwargs = Vec::new();
+                    while self.match_kind(TokenKind::RParen).is_none() {
+                        if self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                            let k = self.advance().value;
+                            self.advance();
+                            kwargs.push((k, self.parse_expr()?));
+                        } else {
+                            args.push(self.parse_expr()?);
+                        }
+                        self.match_kind(TokenKind::Comma);
+                    }
+                    self.match_kind(TokenKind::Semi);
+                    Ok(Stmt::MacroCall {
+                        name: m_tok.value,
+                        args,
+                        kwargs,
+                        span: m_tok.span,
+                    })
+                } else {
+                    Err(ParseError {
+                        message: format!("Unexpected statement starting with '{kw}'"),
+                        span: tok.span,
+                    })
+                }
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_range()?;
+        while matches!(
+            self.peek(0).kind,
+            TokenKind::Gte | TokenKind::Lte | TokenKind::Gt | TokenKind::Lt | TokenKind::EqEq | TokenKind::Neq
+        ) {
+            let op = self.advance();
+            let right = self.parse_range()?;
+            left = Expr::Binary {
+                op: op.value,
+                left: Box::new(left),
+                right: Box::new(right),
+                span: op.span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_range(&mut self) -> Result<Expr, ParseError> {
+        let left = self.parse_additive()?;
+        if self.match_kind(TokenKind::DotDot).is_some() {
+            let sp = left.span();
+            let right = self.parse_additive()?;
+            return Ok(Expr::Range {
+                start: Box::new(left),
+                end: Box::new(right),
+                span: sp,
+            });
+        }
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_multiplicative()?;
+        while matches!(self.peek(0).kind, TokenKind::Plus | TokenKind::Minus) {
+            let op = self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                op: op.value,
+                left: Box::new(left),
+                right: Box::new(right),
+                span: op.span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_unary()?;
+        while matches!(self.peek(0).kind, TokenKind::Star | TokenKind::Slash) {
+            let op = self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                op: op.value,
+                left: Box::new(left),
+                right: Box::new(right),
+                span: op.span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        if matches!(self.peek(0).kind, TokenKind::Minus | TokenKind::Plus) {
+            let op = self.advance();
+            let operand = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op: op.value.chars().next().unwrap(),
+                operand: Box::new(operand),
+                span: op.span,
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        let tok = self.peek(0).clone();
+
+        // Prefix `dia <expr>` or `rad <expr>`
+        if tok.kind == TokenKind::Ident
+            && (tok.value == "dia" || tok.value == "rad")
+            && matches!(
+                self.peek(1).kind,
+                TokenKind::Number | TokenKind::Ident | TokenKind::LParen | TokenKind::Minus
+            )
+        {
+            let prefix = self.advance();
+            let inner = self.parse_primary()?;
+            let dim = if prefix.value == "dia" {
+                Dimension::Diameter
+            } else {
+                Dimension::Radius
+            };
+            if let Expr::Quantity(q, _) = inner {
+                if !matches!(q.dimension, Dimension::Length | Dimension::Count) {
+                    return Err(ParseError {
+                        message: format!("'{}' expects a mm value, got {}", prefix.value, q),
+                        span: prefix.span,
+                    });
+                }
+                return Ok(Expr::Quantity(Quantity::new(q.value, dim), prefix.span));
+            }
+            let fn_name = if dim == Dimension::Diameter { "__dia__" } else { "__rad__" };
+            return Ok(Expr::Call {
+                name: fn_name.into(),
+                args: vec![inner],
+                kwargs: vec![],
+                span: prefix.span,
+            });
+        }
+
+        // Inline `line from (...) to (...)`
+        if tok.kind == TokenKind::Ident
+            && tok.value == "line"
+            && self.peek(1).kind == TokenKind::Ident
+            && self.peek(1).value == "from"
+        {
+            let l_tok = self.advance();
+            self.advance();
+            let start = self.parse_expr()?;
+            self.expect_ident("to")?;
+            let end = self.parse_expr()?;
+            return Ok(Expr::LinePath {
+                start: Box::new(start),
+                end: Box::new(end),
+                span: l_tok.span,
+            });
+        }
+
+        if tok.kind == TokenKind::Number {
+            let nt = self.advance();
+            let val = nt.value.parse::<f64>().map_err(|_| ParseError {
+                message: format!("Invalid number '{}'", nt.value),
+                span: nt.span,
+            })?;
+            let dim = self.parse_unit_suffix();
+            return Ok(Expr::Quantity(Quantity::new(val, dim), nt.span));
+        }
+
+        if tok.kind == TokenKind::Str {
+            let st = self.advance();
+            return Ok(Expr::Str(st.value, st.span));
+        }
+
+        if tok.kind == TokenKind::LBracket {
+            let lb = self.advance();
+            let mut items = Vec::new();
+            while self.match_kind(TokenKind::RBracket).is_none() {
+                items.push(self.parse_expr()?);
+                self.match_kind(TokenKind::Comma);
+            }
+            return Ok(Expr::List(items, lb.span));
+        }
+
+        if tok.kind == TokenKind::LParen {
+            let lp = self.advance();
+            let first = self.parse_tuple_element()?;
+            if self.match_kind(TokenKind::Comma).is_some() {
+                let mut items = vec![first];
+                while self.match_kind(TokenKind::RParen).is_none() {
+                    items.push(self.parse_tuple_element()?);
+                    self.match_kind(TokenKind::Comma);
+                }
+                return Ok(Expr::Tuple(items, lp.span));
+            }
+            self.expect(TokenKind::RParen)?;
+            return Ok(first);
+        }
+
+        if tok.kind == TokenKind::Ident {
+            let id = self.advance();
+            if id.value == "true" {
+                return Ok(Expr::Bool(true, id.span));
+            }
+            if id.value == "false" {
+                return Ok(Expr::Bool(false, id.span));
+            }
+            if self.match_kind(TokenKind::LParen).is_some() {
+                let mut args = Vec::new();
+                let mut kwargs = Vec::new();
+                while self.match_kind(TokenKind::RParen).is_none() {
+                    if self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                        let k = self.advance().value;
+                        self.advance();
+                        kwargs.push((k, self.parse_expr()?));
+                    } else {
+                        args.push(self.parse_expr()?);
+                    }
+                    self.match_kind(TokenKind::Comma);
+                }
+                return Ok(Expr::Call {
+                    name: id.value,
+                    args,
+                    kwargs,
+                    span: id.span,
+                });
+            }
+            return Ok(Expr::Ident(id.value, id.span));
+        }
+
+        Err(ParseError {
+            message: format!("Unexpected token '{}' in expression", tok.value),
+            span: tok.span,
+        })
+    }
+
+    fn parse_tuple_element(&mut self) -> Result<Expr, ParseError> {
+        if self.peek(0).kind == TokenKind::Ident
+            && self.peek(0).value == "z"
+            && matches!(
+                self.peek(1).kind,
+                TokenKind::Number | TokenKind::Minus | TokenKind::Plus | TokenKind::Ident | TokenKind::LParen
+            )
+        {
+            self.advance();
+            return self.parse_expr();
+        }
+        self.parse_expr()
+    }
+
+    fn parse_unit_suffix(&mut self) -> Dimension {
+        if self.match_kind(TokenKind::Percent).is_some() {
+            return Dimension::Percent;
+        }
+        if self.peek(0).kind != TokenKind::Ident {
+            return Dimension::Count;
+        }
+        match self.peek(0).value.as_str() {
+            "mm" => {
+                self.advance();
+                if self.peek(0).kind == TokenKind::Slash && self.peek(1).kind == TokenKind::Ident {
+                    match self.peek(1).value.as_str() {
+                        "rev" => {
+                            self.advance();
+                            self.advance();
+                            return Dimension::FeedPerRev;
+                        }
+                        "min" => {
+                            self.advance();
+                            self.advance();
+                            return Dimension::FeedPerMin;
+                        }
+                        "tooth" => {
+                            self.advance();
+                            self.advance();
+                            return Dimension::FeedPerTooth;
+                        }
+                        _ => {}
+                    }
+                }
+                Dimension::Length
+            }
+            "m" if self.peek(1).kind == TokenKind::Slash
+                && self.peek(2).kind == TokenKind::Ident
+                && self.peek(2).value == "min" =>
+            {
+                self.advance();
+                self.advance();
+                self.advance();
+                Dimension::SurfaceSpeed
+            }
+            "rpm" => {
+                self.advance();
+                Dimension::SpindleSpeed
+            }
+            "deg" => {
+                self.advance();
+                Dimension::Angle
+            }
+            _ => Dimension::Count,
+        }
+    }
+}

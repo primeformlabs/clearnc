@@ -1,0 +1,325 @@
+//! Zero-dependency WebAssembly ABI (`wasm32-unknown-unknown`) for ClearNC v1.
+//!
+//! Exports pure-JSON functions matching the ClearNC Studio HTTP API 1-for-1 so the
+//! web editor runs 100% client-side on static hosting with zero backend daemon:
+//! - `clearnc_alloc(len: usize) -> *mut u8`
+//! - `clearnc_free(ptr: *mut u8, len: usize)`
+//! - `clearnc_result_ptr() -> *const u8`
+//! - `clearnc_result_len() -> usize`
+//! - `clearnc_schema() -> i32`
+//! - `clearnc_validate(ptr: *const u8, len: usize) -> i32`
+//! - `clearnc_compile(ptr: *const u8, len: usize) -> i32`
+//! - `clearnc_simulate(ptr: *const u8, len: usize) -> i32`
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::ValidationReport;
+use crate::expander::EvalVal;
+use crate::optimizer::OptimizationSummary;
+use crate::schema::build_schema;
+use crate::simulate::SimulationResult;
+use crate::{compile_program_with_options, simulate_source_with_options, validate_source};
+
+#[derive(Debug, Clone, Deserialize)]
+struct ValidateReq {
+    source: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CompileReq {
+    source: String,
+    #[serde(default)]
+    controller: Option<String>,
+    #[serde(default)]
+    tooling_map: Option<HashMap<String, usize>>,
+    #[serde(default)]
+    program_number: Option<u32>,
+    #[serde(default)]
+    optimize_tool_changes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SimulateReq {
+    source: String,
+    #[serde(default)]
+    optimize_tool_changes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ValidateOpSummary {
+    kind: String,
+    tool: Option<String>,
+    line: usize,
+    transform_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ValidateStepSummary {
+    index: usize,
+    title: String,
+    line: usize,
+    ops: Vec<ValidateOpSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ValidateSetupSummary {
+    index: usize,
+    title: String,
+    orientation: String,
+    line: usize,
+    steps: Vec<ValidateStepSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ValidateResp {
+    ok: bool,
+    program_name: Option<String>,
+    flavor: Option<String>,
+    validation: ValidationReport,
+    setups: Vec<ValidateSetupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SimulateResp {
+    ok: bool,
+    program_name: Option<String>,
+    flavor: Option<String>,
+    validation: ValidationReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<SimulationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optimization: Option<OptimizationSummary>,
+}
+
+pub fn schema_json() -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&build_schema()).map_err(|e| format!("Schema serialization failed: {e}"))
+}
+
+pub fn validate_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: ValidateReq =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid validate JSON: {e}"))?;
+    let (report, expanded_opt) = validate_source(&req.source);
+    let (program_name, flavor, setups) = match expanded_opt {
+        Some(exp) => {
+            let setups = exp
+                .setups
+                .iter()
+                .map(|su| ValidateSetupSummary {
+                    index: su.index,
+                    title: su.title.clone(),
+                    orientation: su.orientation.clone(),
+                    line: su.span.line,
+                    steps: su
+                        .steps
+                        .iter()
+                        .map(|st| ValidateStepSummary {
+                            index: st.index,
+                            title: st.title.clone(),
+                            line: st.span.line,
+                            ops: st
+                                .ops
+                                .iter()
+                                .map(|op| ValidateOpSummary {
+                                    kind: op.kind.clone(),
+                                    tool: op
+                                        .fields
+                                        .get("tool")
+                                        .and_then(EvalVal::as_str)
+                                        .map(str::to_string),
+                                    line: op.span.line,
+                                    transform_label: op.transform.label.clone(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            (Some(exp.name), Some(exp.flavor), setups)
+        }
+        None => (None, None, Vec::new()),
+    };
+    let resp = ValidateResp {
+        ok: report.ok(),
+        program_name,
+        flavor,
+        validation: report,
+        setups,
+    };
+    serde_json::to_vec(&resp).map_err(|e| format!("Validate serialization failed: {e}"))
+}
+
+pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: CompileReq =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid compile JSON: {e}"))?;
+    let ctrl = req
+        .controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let res = compile_program_with_options(
+        &req.source,
+        ctrl,
+        req.tooling_map.as_ref(),
+        req.program_number,
+        req.optimize_tool_changes,
+    );
+    serde_json::to_vec(&res).map_err(|e| format!("Compile serialization failed: {e}"))
+}
+
+pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: SimulateReq =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid simulate JSON: {e}"))?;
+    let (report, sim_opt, exp_opt, opt_summary) =
+        simulate_source_with_options(&req.source, req.optimize_tool_changes);
+    let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
+    let resp = SimulateResp {
+        ok,
+        program_name: exp_opt.as_ref().map(|e| e.name.clone()),
+        flavor: exp_opt.as_ref().map(|e| e.flavor.clone()),
+        validation: report,
+        simulation: sim_opt,
+        optimization: opt_summary,
+    };
+    serde_json::to_vec(&resp).map_err(|e| format!("Simulate serialization failed: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+mod abi {
+    use super::*;
+    use std::alloc::{alloc, dealloc, Layout};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn set_result(bytes: Vec<u8>) {
+        RESULT_BUF.with(|cell| {
+            *cell.borrow_mut() = bytes;
+        });
+    }
+
+    fn finish(res: Result<Vec<u8>, String>) -> i32 {
+        match res {
+            Ok(bytes) => {
+                set_result(bytes);
+                0
+            }
+            Err(msg) => {
+                let err_json = serde_json::to_vec(&serde_json::json!({ "error": msg }))
+                    .unwrap_or_else(|_| b"{\"error\":\"unknown\"}".to_vec());
+                set_result(err_json);
+                1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_alloc(len: usize) -> *mut u8 {
+        let size = len.max(1);
+        let Ok(layout) = Layout::from_size_align(size, 1) else {
+            return std::ptr::null_mut();
+        };
+        unsafe { alloc(layout) }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_free(ptr: *mut u8, len: usize) {
+        if ptr.is_null() {
+            return;
+        }
+        let size = len.max(1);
+        if let Ok(layout) = Layout::from_size_align(size, 1) {
+            unsafe { dealloc(ptr, layout) };
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_result_ptr() -> *const u8 {
+        RESULT_BUF.with(|cell| cell.borrow().as_ptr())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_result_len() -> usize {
+        RESULT_BUF.with(|cell| cell.borrow().len())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_schema() -> i32 {
+        finish(schema_json())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_validate(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(validate_json(slice))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_compile(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(compile_json(slice))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_simulate(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(simulate_json(slice))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn wasm_json_dispatchers_match_http_api_shapes() {
+        let s_bytes = schema_json().unwrap();
+        let s_val: serde_json::Value = serde_json::from_slice(&s_bytes).unwrap();
+        assert_eq!(s_val["spec_version"], "v1");
+        assert!(s_val["operations"].as_array().unwrap().len() >= 29);
+
+        let src = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/sensor_bracket_mill3.cnc"),
+        )
+        .unwrap();
+
+        let v_req = serde_json::to_vec(&serde_json::json!({ "source": src })).unwrap();
+        let v_val: serde_json::Value = serde_json::from_slice(&validate_json(&v_req).unwrap()).unwrap();
+        assert_eq!(v_val["ok"], true);
+        assert_eq!(v_val["program_name"], "Sensor_Bracket_VMC");
+        assert_eq!(v_val["setups"].as_array().unwrap().len(), 2);
+
+        let c_req = serde_json::to_vec(&serde_json::json!({
+            "source": src,
+            "controller": "mitsubishi_m80",
+            "optimize_tool_changes": true
+        }))
+        .unwrap();
+        let c_val: serde_json::Value = serde_json::from_slice(&compile_json(&c_req).unwrap()).unwrap();
+        assert_eq!(c_val["ok"], true);
+        assert_eq!(c_val["optimization"]["tool_changes_before"], 32);
+        assert_eq!(c_val["optimization"]["tool_changes_after"], 9);
+        assert_eq!(c_val["simulation"]["collision_count"], 0);
+
+        let sim_val: serde_json::Value = serde_json::from_slice(&simulate_json(&v_req).unwrap()).unwrap();
+        assert_eq!(sim_val["ok"], true);
+        assert_eq!(sim_val["simulation"]["flavor"], "mill_3axis");
+        assert_eq!(sim_val["optimization"]["tool_changes_saved"], 23);
+    }
+}

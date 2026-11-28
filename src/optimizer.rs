@@ -1,0 +1,629 @@
+//! Dependency-Safe Tool-Change Optimizer for ClearNC v1.
+//!
+//! Runs on `ExpandedProgram` after static validation and before lowering/simulation.
+//! Within each setup:
+//! 1. Splits ops at hard barriers (`clamp_swap`, `face`, `face_mill`, `part_off`, and steps marked `(order: strict)`).
+//! 2. Builds a strict precedence DAG inside each barrier-free region preserving:
+//!    - Intra-instance macro / feature order (`spot_drill -> drill -> tap`, `bore_rough -> bore_finish`, etc.)
+//!    - Shared `(x, y)` hole coordinates
+//!    - Shared named `contour` / `boundary` / `islands` / `path`
+//!    - Shared lathe `profile` and lathe process sequencing (`turn_* -> groove/thread`, `drill -> bore_*`)
+//! 3. Runs a deterministic greedy minimum-tool-change topological scheduler that prefers ready ops
+//!    matching `current_tool` (in earliest original order) before switching to the earliest ready op's tool.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep};
+use crate::validator::resolve_op_points;
+
+pub const TOOL_CHANGE_SECONDS: f64 = 6.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OptimizationSummary {
+    pub policy: String,
+    pub tool_changes_before: usize,
+    pub tool_changes_after: usize,
+    pub tool_changes_saved: usize,
+    pub time_saved_seconds: f64,
+    pub reordered_ops: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FlatOp {
+    op: ExpandedOp,
+    orig_idx: usize,
+    step_strict: bool,
+}
+
+pub fn optimize_program(
+    prog: &ExpandedProgram,
+    override_optimize: Option<bool>,
+) -> (ExpandedProgram, OptimizationSummary) {
+    let mut out = prog.clone();
+    let prog_default_batched = prog.tool_order.as_deref() != Some("strict");
+
+    let mut total_before = 0usize;
+    let mut total_after = 0usize;
+    let mut total_reordered = 0usize;
+    let mut any_batched = false;
+
+    for setup in &mut out.setups {
+        let setup_policy_batched = match override_optimize {
+            Some(flag) => flag,
+            None => match setup.safety.get("tool_order").and_then(EvalVal::as_str) {
+                Some("strict") => false,
+                Some("batched") => true,
+                _ => prog_default_batched,
+            },
+        };
+
+        let flat = flatten_setup(setup);
+        let before = count_tool_changes(&flat);
+        total_before += before;
+
+        if !setup_policy_batched || flat.len() <= 1 {
+            total_after += before;
+            continue;
+        }
+
+        any_batched = true;
+        let scheduled = optimize_setup_ops(&flat, prog);
+        let after = count_tool_changes(&scheduled);
+        total_after += after;
+
+        for (new_idx, fop) in scheduled.iter().enumerate() {
+            if fop.orig_idx != new_idx {
+                total_reordered += 1;
+            }
+        }
+
+        setup.steps = rebuild_steps(&scheduled);
+    }
+
+    let saved = total_before.saturating_sub(total_after);
+    let policy = match override_optimize {
+        Some(true) => "batched",
+        Some(false) => "strict",
+        None => {
+            if any_batched || prog_default_batched {
+                "batched"
+            } else {
+                "strict"
+            }
+        }
+    };
+
+    let summary = OptimizationSummary {
+        policy: policy.to_string(),
+        tool_changes_before: total_before,
+        tool_changes_after: total_after,
+        tool_changes_saved: saved,
+        time_saved_seconds: ((saved as f64) * TOOL_CHANGE_SECONDS * 100.0).round() / 100.0,
+        reordered_ops: total_reordered,
+    };
+
+    (out, summary)
+}
+
+fn flatten_setup(setup: &ExpandedSetup) -> Vec<FlatOp> {
+    let mut out = Vec::new();
+    for st in &setup.steps {
+        let step_strict = st.order.as_deref() == Some("strict");
+        for op in &st.ops {
+            let orig_idx = out.len();
+            out.push(FlatOp {
+                op: op.clone(),
+                orig_idx,
+                step_strict,
+            });
+        }
+    }
+    out
+}
+
+fn op_tool(op: &ExpandedOp) -> Option<&str> {
+    op.fields
+        .get("tool")
+        .and_then(EvalVal::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn count_tool_changes(ops: &[FlatOp]) -> usize {
+    let mut active: Option<&str> = None;
+    let mut changes = 0usize;
+    for fop in ops {
+        if fop.op.kind == "clamp_swap" {
+            continue;
+        }
+        if let Some(t) = op_tool(&fop.op) {
+            if active != Some(t) {
+                changes += 1;
+                active = Some(t);
+            }
+        }
+    }
+    changes
+}
+
+fn is_hard_barrier(op: &ExpandedOp) -> bool {
+    matches!(op.kind.as_str(), "clamp_swap" | "face" | "face_mill" | "part_off")
+}
+
+enum Chunk {
+    Fixed(Vec<FlatOp>),
+    Optimizable(Vec<FlatOp>),
+}
+
+fn split_at_barriers(ops: &[FlatOp]) -> Vec<Chunk> {
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut cur_opt: Vec<FlatOp> = Vec::new();
+    let mut i = 0;
+
+    while i < ops.len() {
+        if ops[i].step_strict {
+            if !cur_opt.is_empty() {
+                chunks.push(Chunk::Optimizable(std::mem::take(&mut cur_opt)));
+            }
+            let st_idx = ops[i].op.step_index;
+            let mut strict_group = Vec::new();
+            while i < ops.len() && ops[i].step_strict && ops[i].op.step_index == st_idx {
+                strict_group.push(ops[i].clone());
+                i += 1;
+            }
+            chunks.push(Chunk::Fixed(strict_group));
+        } else if is_hard_barrier(&ops[i].op) {
+            if !cur_opt.is_empty() {
+                chunks.push(Chunk::Optimizable(std::mem::take(&mut cur_opt)));
+            }
+            chunks.push(Chunk::Fixed(vec![ops[i].clone()]));
+            i += 1;
+        } else {
+            cur_opt.push(ops[i].clone());
+            i += 1;
+        }
+    }
+    if !cur_opt.is_empty() {
+        chunks.push(Chunk::Optimizable(cur_opt));
+    }
+    chunks
+}
+
+fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
+    let chunks = split_at_barriers(ops);
+    let mut result = Vec::with_capacity(ops.len());
+    let mut current_tool: Option<String> = None;
+
+    for chunk in chunks {
+        match chunk {
+            Chunk::Fixed(group) => {
+                for fop in group {
+                    if fop.op.kind != "clamp_swap" {
+                        if let Some(t) = op_tool(&fop.op) {
+                            current_tool = Some(t.to_string());
+                        }
+                    }
+                    result.push(fop);
+                }
+            }
+            Chunk::Optimizable(region) => {
+                let scheduled = schedule_region(&region, prog, &mut current_tool);
+                result.extend(scheduled);
+            }
+        }
+    }
+
+    result
+}
+
+struct OpMeta {
+    tool: Option<String>,
+    hole_pts: HashSet<(i64, i64)>,
+    contours: HashSet<String>,
+    profile: Option<String>,
+    side: Option<String>,
+    line_path_key: Option<(i64, i64, i64, i64)>,
+    z_top_mm: Option<f64>,
+}
+
+fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
+    let tool = op_tool(op).map(str::to_string);
+
+    let mut hole_pts = HashSet::new();
+    if prog.flavor == "mill_3axis"
+        && matches!(
+            op.kind.as_str(),
+            "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+        )
+    {
+        for (px, py) in resolve_op_points(op, prog) {
+            hole_pts.insert(((px * 100.0).round() as i64, (py * 100.0).round() as i64));
+        }
+    }
+
+    let mut contours = HashSet::new();
+    for key in ["contour", "boundary"] {
+        if let Some(name) = op.fields.get(key).and_then(EvalVal::as_str) {
+            contours.insert(name.to_string());
+        }
+    }
+    if let Some(EvalVal::List(items)) = op.fields.get("islands") {
+        for it in items {
+            if let Some(name) = it.as_str() {
+                contours.insert(name.to_string());
+            }
+        }
+    }
+
+    let profile = op
+        .fields
+        .get("profile")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string);
+    let side = op
+        .fields
+        .get("side")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string);
+
+    let line_path_key = match op.fields.get("path") {
+        Some(EvalVal::LinePath { start, end }) => {
+            let p1 = op.transform.apply_xy(start.0, start.1);
+            let p2 = op.transform.apply_xy(end.0, end.1);
+            Some((
+                (p1.0 * 100.0).round() as i64,
+                (p1.1 * 100.0).round() as i64,
+                (p2.0 * 100.0).round() as i64,
+                (p2.1 * 100.0).round() as i64,
+            ))
+        }
+        _ => None,
+    };
+
+    let z_top_mm = op
+        .fields
+        .get("z_top")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value);
+
+    OpMeta {
+        tool,
+        hole_pts,
+        contours,
+        profile,
+        side,
+        line_path_key,
+        z_top_mm,
+    }
+}
+
+fn has_dependency(
+    a: &FlatOp,
+    ma: &OpMeta,
+    b: &FlatOp,
+    mb: &OpMeta,
+    flavor: &str,
+) -> bool {
+    // 1. Intra-instance macro / feature order:
+    //    Ops expanded from the same macro call or same (step, transform_label) instance preserve order.
+    if a.op.step_index == b.op.step_index
+        && a.op.transform.label == b.op.transform.label
+        && a.op.macro_trace == b.op.macro_trace
+    {
+        if !a.op.macro_trace.is_empty() {
+            return true;
+        }
+        // Within the same un-macroed step & same transform instance (e.g. apply grid { drill; tap }
+        // or step { rest_pocket; profile_inside; profile_outside }), preserve order if same feature or hole.
+        if !ma.hole_pts.is_empty() && !mb.hole_pts.is_empty() && !ma.hole_pts.is_disjoint(&mb.hole_pts) {
+            return true;
+        }
+        if !ma.contours.is_empty() && !mb.contours.is_empty() && !ma.contours.is_disjoint(&mb.contours) {
+            return true;
+        }
+        // Preserve intra-step sequence for sequential ops with same transform (e.g. bore_rough -> bore_finish)
+        if flavor == "lathe" {
+            return true;
+        }
+    }
+
+    if flavor == "mill_3axis" {
+        // 2a. Shared hole XY coordinate (e.g. spot_drill -> drill -> countersink/ream/bore/tap)
+        if !ma.hole_pts.is_empty() && !mb.hole_pts.is_empty() && !ma.hole_pts.is_disjoint(&mb.hole_pts) {
+            return true;
+        }
+        // 2b. Shared named contour/boundary/island (e.g. pocket -> rest_pocket -> profile_* -> edge_break)
+        if !ma.contours.is_empty() && !mb.contours.is_empty() && !ma.contours.is_disjoint(&mb.contours) {
+            return true;
+        }
+        // 2c. Shared transformed line path
+        if let (Some(pa), Some(pb)) = (ma.line_path_key, mb.line_path_key) {
+            if pa == pb {
+                return true;
+            }
+        }
+        // 2d. 3D roughing before 3D surface finishing
+        if a.op.kind == "level_rough" && b.op.kind == "surface_finish" {
+            return true;
+        }
+        // 2e. Pocket / level_rough before a hole starting below Z=0 (pocket-floor hole)
+        if matches!(a.op.kind.as_str(), "pocket" | "rest_pocket" | "level_rough")
+            && !mb.hole_pts.is_empty()
+            && mb.z_top_mm.is_some_and(|zt| zt < -1e-3)
+        {
+            return true;
+        }
+        // 2f. `rest_pocket` referencing `from_tool` must wait for ops using `from_tool` on same boundary
+        if b.op.kind == "rest_pocket" {
+            if let Some(ft) = b.op.fields.get("from_tool").and_then(EvalVal::as_str) {
+                if ma.tool.as_deref() == Some(ft) && !ma.contours.is_disjoint(&mb.contours) {
+                    return true;
+                }
+            }
+        }
+    } else if flavor == "lathe" {
+        // 3a. Shared lathe profile (turn_rough -> turn_finish, bore_rough -> bore_finish)
+        if let (Some(pa), Some(pb)) = (&ma.profile, &mb.profile) {
+            if pa == pb {
+                return true;
+            }
+        }
+        let a_is_od_turn = matches!(a.op.kind.as_str(), "turn_rough" | "turn_finish");
+        let b_is_od_sec = matches!(b.op.kind.as_str(), "turn_finish" | "groove" | "thread" | "corner_break")
+            && mb.side.as_deref() != Some("id");
+        if a_is_od_turn && b_is_od_sec {
+            return true;
+        }
+        let a_is_axial = matches!(a.op.kind.as_str(), "center_drill" | "drill" | "ream" | "tap");
+        let b_is_axial = matches!(b.op.kind.as_str(), "center_drill" | "drill" | "ream" | "tap");
+        if a_is_axial && b_is_axial {
+            return true;
+        }
+        let b_is_id_op = matches!(b.op.kind.as_str(), "bore_rough" | "bore_finish")
+            || (matches!(b.op.kind.as_str(), "groove" | "thread" | "corner_break")
+                && mb.side.as_deref() == Some("id"));
+        if a_is_axial && b_is_id_op {
+            return true;
+        }
+        let a_is_id_bore = matches!(a.op.kind.as_str(), "bore_rough" | "bore_finish");
+        if a_is_id_bore && b_is_id_op {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn schedule_region(
+    region: &[FlatOp],
+    prog: &ExpandedProgram,
+    current_tool: &mut Option<String>,
+) -> Vec<FlatOp> {
+    let m = region.len();
+    if m <= 1 {
+        if let Some(first) = region.first() {
+            if let Some(t) = op_tool(&first.op) {
+                *current_tool = Some(t.to_string());
+            }
+        }
+        return region.to_vec();
+    }
+
+    let metas: Vec<OpMeta> = region.iter().map(|f| extract_meta(&f.op, prog)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut in_deg: Vec<usize> = vec![0; m];
+
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if has_dependency(&region[i], &metas[i], &region[j], &metas[j], &prog.flavor) {
+                adj[i].push(j);
+                in_deg[j] += 1;
+            }
+        }
+    }
+
+    let mut ready: Vec<usize> = (0..m).filter(|&i| in_deg[i] == 0).collect();
+    let mut out = Vec::with_capacity(m);
+
+    while !ready.is_empty() {
+        ready.sort_unstable();
+        let chosen_pos = if let Some(ref cur) = current_tool {
+            ready
+                .iter()
+                .position(|&idx| metas[idx].tool.as_deref() == Some(cur.as_str()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let u = ready.remove(chosen_pos);
+        if let Some(ref t) = metas[u].tool {
+            *current_tool = Some(t.clone());
+        }
+        out.push(region[u].clone());
+
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+
+    // Defensive fallback (DAG has edges only i < j, so cycle is impossible)
+    if out.len() < m {
+        let mut scheduled_ids: HashSet<usize> = out.iter().map(|f| f.orig_idx).collect();
+        for f in region {
+            if scheduled_ids.insert(f.orig_idx) {
+                out.push(f.clone());
+            }
+        }
+    }
+
+    out
+}
+
+fn rebuild_steps(ops: &[FlatOp]) -> Vec<ExpandedStep> {
+    let mut steps: Vec<ExpandedStep> = Vec::new();
+    for fop in ops {
+        let same = steps
+            .last()
+            .is_some_and(|st| st.index == fop.op.step_index && st.title == fop.op.step_title);
+        if same {
+            steps.last_mut().unwrap().ops.push(fop.op.clone());
+        } else {
+            steps.push(ExpandedStep {
+                index: fop.op.step_index,
+                title: fop.op.step_title.clone(),
+                order: if fop.step_strict { Some("strict".into()) } else { None },
+                ops: vec![fop.op.clone()],
+                span: fop.op.span,
+            });
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{compile_program, compile_program_with_options, CompiledGcode};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn example(name: &str) -> String {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("examples");
+        p.push(name);
+        std::fs::read_to_string(p).expect("read example")
+    }
+
+    #[test]
+    fn sensor_bracket_batches_tool_changes_preserving_hole_order_and_zero_collisions() {
+        let src = example("sensor_bracket_mill3.cnc");
+        let batched = compile_program(&src, Some("mitsubishi_m80"), None, None);
+        assert!(batched.ok, "{}", batched.validation.format_human());
+
+        let opt = batched.optimization.as_ref().expect("optimization summary");
+        assert_eq!(opt.policy, "batched");
+        // Setup 1: 30 -> 7; Setup 2: 2 -> 2; Total: 32 -> 9 (23 saved = 138s!)
+        assert_eq!(opt.tool_changes_before, 32);
+        assert_eq!(opt.tool_changes_after, 9);
+        assert_eq!(opt.tool_changes_saved, 23);
+        assert!(opt.time_saved_seconds >= 120.0);
+
+        // Zero simulation collisions
+        let sim = batched.simulation.as_ref().expect("simulation");
+        assert!(sim.ok && sim.collision_count == 0, "Unexpected collisions: {:?}", sim.collisions);
+
+        // Verify every hole executes spot_drill -> drill -> tap strictly in order!
+        let plan = batched.motion_plan.as_ref().expect("motion plan");
+        let mut hole_stage: HashMap<(i64, i64), u8> = HashMap::new();
+        for mv in &plan.setups[0].moves {
+            if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+                let key = (
+                    (mv.x.unwrap_or(0.0) * 100.0).round() as i64,
+                    (mv.y.unwrap_or(0.0) * 100.0).round() as i64,
+                );
+                let stage = match mv.op_kind.as_str() {
+                    "spot_drill" => 1,
+                    "drill" => 2,
+                    "tap" => 3,
+                    _ => continue,
+                };
+                let prev = hole_stage.get(&key).copied().unwrap_or(0);
+                assert!(
+                    stage == prev + 1,
+                    "Hole {:?} ran stage {} after stage {} (expected {})",
+                    key,
+                    stage,
+                    prev,
+                    prev + 1
+                );
+                hole_stage.insert(key, stage);
+            }
+        }
+        assert_eq!(hole_stage.len(), 8);
+        assert!(hole_stage.values().all(|&s| s == 3));
+
+        // Verify SourceMap maps every step's G-code lines cleanly
+        let smap = batched.source_map.as_ref().expect("source_map");
+        assert!(!smap.entries.is_empty());
+        let Some(CompiledGcode::Setups(map)) = batched.gcode.as_ref() else {
+            panic!("expected VMC setups");
+        };
+        assert_eq!(map["setup_1"].matches("M06").count(), 7);
+        assert_eq!(map["setup_1"].matches("G99 G84").count(), 8);
+    }
+
+    #[test]
+    fn clamp_swap_plate_batches_pre_swap_holes_without_crossing_m00_barrier() {
+        let src = example("clamp_swap_plate_mill3.cnc");
+        let batched = compile_program(&src, Some("mitsubishi_m80"), None, None);
+        assert!(batched.ok, "{}", batched.validation.format_human());
+
+        let opt = batched.optimization.as_ref().expect("optimization summary");
+        assert_eq!(opt.policy, "batched");
+        // Pre-swap 4 grid holes: 8 -> 2 tool changes; post-swap outer holes: +1 (total 9 -> 3, saving 6)
+        assert_eq!(opt.tool_changes_before, 9);
+        assert_eq!(opt.tool_changes_after, 3);
+        assert_eq!(opt.tool_changes_saved, 6);
+
+        let sim = batched.simulation.as_ref().expect("simulation");
+        assert!(sim.ok && sim.collision_count == 0, "Collisions: {:?}", sim.collisions);
+
+        // Confirm outer holes at x = +-85mm appear STRICTLY AFTER the pause (M00) move!
+        let plan = batched.motion_plan.as_ref().expect("motion plan");
+        let pause_pos = plan.setups[0]
+            .moves
+            .iter()
+            .position(|m| m.kind == "pause")
+            .expect("pause move present");
+        for (idx, mv) in plan.setups[0].moves.iter().enumerate() {
+            if mv.op_kind == "drill" && mv.x.is_some_and(|x| x.abs() > 70.0) {
+                assert!(idx > pause_pos, "Post-swap hole moved before clamp_swap barrier!");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_override_and_strict_step_preserve_exact_unoptimized_order() {
+        let src = example("sensor_bracket_mill3.cnc");
+        let strict = compile_program_with_options(&src, Some("mitsubishi_m80"), None, None, Some(false));
+        assert!(strict.ok, "{}", strict.validation.format_human());
+        let opt = strict.optimization.as_ref().expect("optimization summary");
+        assert_eq!(opt.policy, "strict");
+        assert_eq!(opt.tool_changes_before, 32);
+        assert_eq!(opt.tool_changes_after, 32);
+        assert_eq!(opt.tool_changes_saved, 0);
+        assert_eq!(opt.reordered_ops, 0);
+
+        // Program-level `tool_order: strict` and step-level `(order: strict)`
+        let strict_prog = r#"
+            clearnc v1
+            program "StrictTest" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer, tool_order: strict }
+            stock { form: block, size: (100mm, 100mm, 20mm) }
+            tools {
+              tool d5 { type: twist_drill, dia: 5.0mm, max_depth: 30mm }
+              tool t6 { type: rigid_tap, spec: "M6x1.0", lead_threads: 2.5, max_depth: 20mm }
+            }
+            setup "S1" (axis: +Z) {
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+              step "Holes" (order: strict) {
+                apply mirror_x {
+                  drill { tool: d5, at: [(20mm, 0mm)], z_top: 0mm, depth: 15mm, speed: 4000 rpm, feed: 400 mm/min }
+                  tap   { tool: t6, at: [(20mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 800 rpm }
+                }
+              }
+            }
+        "#;
+        let res = compile_program(strict_prog, None, None, None);
+        assert!(res.ok, "{}", res.validation.format_human());
+        let opt2 = res.optimization.as_ref().unwrap();
+        assert_eq!(opt2.policy, "strict");
+        assert_eq!(opt2.tool_changes_before, 4);
+        assert_eq!(opt2.tool_changes_after, 4);
+        assert_eq!(opt2.tool_changes_saved, 0);
+    }
+}

@@ -1,0 +1,468 @@
+//! ClearNC v1 standalone pure-Rust compiler, static safety validator, and post-processor library.
+
+pub mod ast;
+pub mod compiler_lathe;
+pub mod compiler_mill3;
+pub mod diagnostics;
+pub mod expander;
+pub mod lexer;
+pub mod motion;
+pub mod optimizer;
+pub mod parser;
+pub mod post_lathe;
+pub mod post_mill3;
+pub mod schema;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod serve;
+pub mod simulate;
+pub mod units;
+pub mod validator;
+pub mod wasm;
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
+pub use expander::ExpandedProgram;
+pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
+pub use optimizer::{optimize_program, OptimizationSummary};
+pub use parser::{parse, ParseError};
+pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
+pub use simulate::{simulate_program, SimCollision, SimSegment, SimulationResult};
+pub use units::{Dimension, Quantity};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CompiledGcode {
+    Single(String),
+    Setups(BTreeMap<String, String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileResult {
+    pub ok: bool,
+    pub program_name: Option<String>,
+    pub flavor: Option<String>,
+    pub controller: Option<String>,
+    pub estimated_cycle_seconds: Option<f64>,
+    pub validation: ValidationReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gcode: Option<CompiledGcode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<SourceMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_plan: Option<MotionPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SimulationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimization: Option<OptimizationSummary>,
+}
+
+pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
+    let mut report = ValidationReport::default();
+    let ast = match parse(source) {
+        Ok(a) => a,
+        Err(e) => {
+            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
+            return (report, None);
+        }
+    };
+    let expanded = expander::expand_program(&ast, &mut report);
+    validator::validate_program(&expanded, &mut report);
+    (report, Some(expanded))
+}
+
+pub fn simulate_source(source: &str) -> (ValidationReport, Option<SimulationResult>, Option<ExpandedProgram>) {
+    let (report, sim, exp, _) = simulate_source_with_options(source, None);
+    (report, sim, exp)
+}
+
+pub fn simulate_source_with_options(
+    source: &str,
+    optimize_tool_changes: Option<bool>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    Option<ExpandedProgram>,
+    Option<OptimizationSummary>,
+) {
+    let (mut report, expanded_opt) = validate_source(source);
+    let Some(expanded) = expanded_opt else {
+        return (report, None, None, None);
+    };
+    if expanded.setups.is_empty() || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis") {
+        return (report, None, Some(expanded), None);
+    }
+    let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+    let plan = if optimized.flavor == "lathe" {
+        compiler_lathe::compile_lathe(&optimized)
+    } else {
+        compiler_mill3::compile_mill3(&optimized)
+    };
+    let sim = simulate::simulate_program(&optimized, &plan);
+    sim.append_diagnostics(&mut report);
+    (report, Some(sim), Some(optimized), Some(opt_summary))
+}
+
+pub fn compile_program(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+) -> CompileResult {
+    compile_program_with_options(source, controller, tooling_map, program_number, None)
+}
+
+pub fn compile_program_with_options(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+    optimize_tool_changes: Option<bool>,
+) -> CompileResult {
+    let (mut report, expanded_opt) = validate_source(source);
+    let Some(expanded) = expanded_opt else {
+        return CompileResult {
+            ok: false,
+            program_name: None,
+            flavor: None,
+            controller: None,
+            estimated_cycle_seconds: None,
+            validation: report,
+            gcode: None,
+            source_map: None,
+            motion_plan: None,
+            simulation: None,
+            optimization: None,
+        };
+    };
+
+    match expanded.flavor.as_str() {
+        "lathe" => {
+            let ctrl = controller.unwrap_or("syntec_22ta");
+            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let plan = compiler_lathe::compile_lathe(&optimized);
+            let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let sim = if optimized.setups.is_empty() {
+                None
+            } else {
+                let s = simulate::simulate_program(&optimized, &plan);
+                s.append_diagnostics(&mut report);
+                Some(s)
+            };
+            if !report.ok() {
+                return CompileResult {
+                    ok: false,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: None,
+                    source_map: None,
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                };
+            }
+            match post_lathe::post_lathe(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
+                Ok((nc, smap)) => CompileResult {
+                    ok: true,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: Some(CompiledGcode::Single(nc)),
+                    source_map: Some(smap),
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                },
+                Err(msg) => {
+                    report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    CompileResult {
+                        ok: false,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: None,
+                        source_map: None,
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                    }
+                }
+            }
+        }
+        "mill_3axis" => {
+            let ctrl = controller.unwrap_or("mitsubishi_m80");
+            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let plan = compiler_mill3::compile_mill3(&optimized);
+            let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let sim = if optimized.setups.is_empty() {
+                None
+            } else {
+                let s = simulate::simulate_program(&optimized, &plan);
+                s.append_diagnostics(&mut report);
+                Some(s)
+            };
+            if !report.ok() {
+                return CompileResult {
+                    ok: false,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: None,
+                    source_map: None,
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                };
+            }
+            match post_mill3::post_mill3(&plan, ctrl, tooling_map, program_number.unwrap_or(1001)) {
+                Ok((nc_map, smap)) => CompileResult {
+                    ok: true,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: Some(CompiledGcode::Setups(nc_map)),
+                    source_map: Some(smap),
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                },
+                Err(msg) => {
+                    report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    CompileResult {
+                        ok: false,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: None,
+                        source_map: None,
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                    }
+                }
+            }
+        }
+        other => {
+            if report.ok() {
+                report.add_error("CNC-U00", "unsupported_flavor", format!("Unsupported flavor '{other}'"), None, None, None, None);
+            }
+            CompileResult {
+                ok: false,
+                program_name: Some(expanded.name),
+                flavor: Some(expanded.flavor),
+                controller: None,
+                estimated_cycle_seconds: None,
+                validation: report,
+                gcode: None,
+                source_map: None,
+                motion_plan: None,
+                simulation: None,
+                optimization: None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn example(name: &str) -> String {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("examples");
+        p.push(name);
+        std::fs::read_to_string(p).expect("read example")
+    }
+
+    #[test]
+    fn unit_type_safety() {
+        assert_eq!(Quantity::mm(10.0).add(Quantity::mm(5.0)).unwrap().value, 15.0);
+        assert!(Quantity::dia(20.0).add(Quantity::rad(5.0)).is_err());
+        assert!(Quantity::new(100.0, Dimension::SurfaceSpeed)
+            .add(Quantity::new(1000.0, Dimension::SpindleSpeed))
+            .is_err());
+    }
+
+    #[test]
+    fn reserved_5axis_keyword_rejected() {
+        let src = r#"
+            clearnc v1
+            program "FiveAxis" { flavor: mill_5axis, units: metric, material: "Al", author: engineer }
+            setup "S1" { work_plane(tilt_a: 30deg, rotate_c: 0deg) }
+        "#;
+        let err = parse(src).unwrap_err();
+        assert!(err.message.contains("mill_5axis"));
+    }
+
+    #[test]
+    fn macro_recursion_and_assert_blocked() {
+        let src = r#"
+            clearnc v1
+            program "Rec" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            params { wall = 1mm }
+            assert wall >= 2mm : "Too thin"
+            macro inf(x) { inf(x: x) }
+            setup "S1" {
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 20mm, clearance_z: 2mm, cut_direction: climb }
+              step "Bad" { inf(x: 1mm) }
+            }
+        "#;
+        let (rep, _) = validate_source(src);
+        assert!(!rep.ok());
+        assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-U05"));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-U07"));
+    }
+
+    #[test]
+    fn mirror_preserves_climb_milling() {
+        let src = r#"
+            clearnc v1
+            program "MirrorClimb" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            tools { tool em6 { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 18mm, reach: 30mm, center_cutting: true } }
+            contour p1 { rect center: (30mm, 0mm), size: (20mm, 20mm) }
+            setup "S1" {
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+              step "Pockets" {
+                apply mirror_x {
+                  pocket { tool: em6, boundary: p1, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1000 mm/min, coolant: flood }
+                }
+              }
+            }
+        "#;
+        let res = compile_program(src, None, None, None);
+        assert!(res.ok, "{}", res.validation.format_human());
+        let plan = res.motion_plan.unwrap();
+        let mut loops: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+        for mv in &plan.setups[0].moves {
+            if mv.kind == "linear" {
+                if let (Some(x), Some(y)) = (mv.x, mv.y) {
+                    loops.entry(mv.transform_label.clone()).or_default().push((x, y));
+                }
+            }
+        }
+        assert_eq!(loops.len(), 2);
+        for (lbl, pts) in loops {
+            let ring = &pts[..pts.len() - 1];
+            let area2: f64 = (0..ring.len())
+                .map(|i| {
+                    let j = (i + 1) % ring.len();
+                    ring[i].0 * ring[j].1 - ring[j].0 * ring[i].1
+                })
+                .sum();
+            assert!(area2 > 0.0, "Climb direction inverted on '{lbl}'");
+        }
+    }
+
+    #[test]
+    fn lathe_safety_guards_reject_unsafe_programs() {
+        let src = r#"
+            clearnc v1
+            program "UnsafeLathe" { flavor: lathe, units: metric, material: "EN8", author: engineer }
+            stock { form: round_bar, dia: 40mm, stick_out: 60mm }
+            tools {
+              tool t1 { type: od_turn, insert: "CNMG120408" }
+              tool bb { type: id_bore, min_bore: 14mm, max_reach: 40mm }
+              tool th { type: od_thread, form: "ISO_60" }
+              tool co { type: part_off, width: 3mm, max_dia: 50mm }
+            }
+            profile id_p (side: id) { start dia 18mm, z 0mm; line dia 18mm, z -20mm }
+            setup "Op1" {
+              workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -55mm }
+              safety { safe_index: (dia 150mm, z 40mm) }
+              step "NoMaxRpm" { face { tool: t1, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 180 m/min, feed: 0.2 mm/rev } }
+              step "BoreNoDrill" { bore_rough { tool: bb, profile: id_p, doc: 1mm, speed: 120 m/min, feed: 0.15 mm/rev } }
+              step "ThreadCSS" { thread { tool: th, side: od, spec: "M20x1.5", z_start: -1mm, z_end: -20mm, speed: 120 m/min } }
+              step "PartOff" { part_off { tool: co, at_z: -40mm, to_dia: dia 0mm, speed: 100 m/min, feed: 0.08 mm/rev } }
+              step "AfterPartOff" { face { tool: t1, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 150 m/min, feed: 0.2 mm/rev } }
+            }
+        "#;
+        let (rep, _) = validate_source(src);
+        assert!(!rep.ok());
+        for code in ["CNC-L01", "CNC-L04", "CNC-L05", "CNC-L06"] {
+            assert!(rep.diagnostics.iter().any(|d| d.code == code), "Missing {code}");
+        }
+    }
+
+    #[test]
+    fn mill3_safety_guards_reject_unsafe_programs() {
+        let src = r#"
+            clearnc v1
+            program "UnsafeMill" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            tools {
+              tool em12 { type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 25mm, reach: 40mm, center_cutting: false }
+              tool d5   { type: twist_drill, dia: 5.0mm, max_depth: 30mm }
+              tool tap6 { type: rigid_tap, spec: "M6x1.0", lead_threads: 2.5, max_depth: 20mm }
+            }
+            contour p { rect center: (0mm, 0mm), size: (40mm, 40mm) }
+            setup "S1" {
+              workholding {
+                type: strap_clamps
+                keep_out: [clamp(name: "c1", center: (50mm, 0mm), size: (20mm, 20mm), z_top: 15mm)]
+              }
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+              step "Plunge" { pocket { tool: em12, boundary: p, z_top: 0mm, z_bottom: -8mm, step_down: 4mm, speed: 6000 rpm, feed: 1000 mm/min } }
+              step "NoPilot" { tap { tool: tap6, at: [(10mm, 10mm)], z_top: 0mm, depth: 10mm, speed: 800 rpm } }
+              step "ShortBlind" {
+                drill { tool: d5, at: [(0mm, 0mm)], z_top: 0mm, depth: 11mm, speed: 4000 rpm, feed: 400 mm/min }
+                tap   { tool: tap6, at: [(0mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 800 rpm }
+              }
+              step "ClampHit" { drill { tool: d5, at: [(50mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 4000 rpm, feed: 400 mm/min } }
+            }
+        "#;
+        let (rep, _) = validate_source(src);
+        assert!(!rep.ok());
+        for code in ["CNC-M01", "CNC-M02", "CNC-M03", "CNC-M06"] {
+            assert!(rep.diagnostics.iter().any(|d| d.code == code), "Missing {code}");
+        }
+    }
+
+    #[test]
+    fn golden_examples_compile_and_trace_cleanly() {
+        let mut tmap = HashMap::new();
+        tmap.insert("cutoff".into(), 8usize);
+        let lathe = compile_program(&example("drive_shaft_lathe.cnc"), Some("syntec_22ta"), Some(&tmap), None);
+        assert!(lathe.ok, "{}", lathe.validation.format_human());
+        let Some(CompiledGcode::Single(nc)) = lathe.gcode else { panic!("expected lathe NC") };
+        assert!(nc.contains("G50 S2500"));
+        assert!(nc.contains("G96 S180 M03"));
+        assert!(nc.contains("G92 X"));
+        assert!(nc.contains("T0808"));
+        let g92_ln = nc.lines().position(|l| l.starts_with("G92 ")).unwrap() + 1;
+        let hit = lathe.source_map.unwrap().step_for_gcode_line(g92_ln).unwrap().clone();
+        assert!(hit.step_title.contains("M24x1.5"));
+
+        let vmc = compile_program(&example("sensor_bracket_mill3.cnc"), Some("mitsubishi_m80"), None, None);
+        assert!(vmc.ok, "{}", vmc.validation.format_human());
+        let Some(CompiledGcode::Setups(map)) = vmc.gcode else { panic!("expected VMC setups") };
+        assert_eq!(map.len(), 2);
+        assert!(map["setup_1"].contains("G52 X0. Y0. Z0."));
+        assert_eq!(map["setup_1"].matches("G99 G84").count(), 8);
+
+        let flats = compile_program(&example("drive_shaft_op2_flats.cnc"), Some("fanuc_mill"), None, None);
+        assert!(flats.ok, "{}", flats.validation.format_human());
+
+        let clamp = compile_program(&example("clamp_swap_plate_mill3.cnc"), Some("mitsubishi_m80"), None, None);
+        assert!(clamp.ok, "{}", clamp.validation.format_human());
+        let Some(CompiledGcode::Setups(cmap)) = clamp.gcode else { panic!("expected clamp setups") };
+        assert!(cmap["setup_1"].contains("M00 (MOVE STRAP CLAMPS TO CENTER TAPPED HOLES)"));
+    }
+}
