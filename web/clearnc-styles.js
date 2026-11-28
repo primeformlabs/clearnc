@@ -1534,6 +1534,9 @@ export const STUDIO_CSS = /* css */ `
 .viz-cp-panel.is-guided-capture {
   border-color: #06b6d4;
 }
+.viz-cp-panel.is-operator-seed {
+  border-color: #818cf8;
+}
 .viz-cp-panel.is-confirmed {
   border-color: var(--green);
 }
@@ -1548,6 +1551,9 @@ export const STUDIO_CSS = /* css */ `
 }
 .viz-cp-panel.is-guided-capture .viz-cp-hdr {
   background: rgba(6, 182, 212, 0.16);
+}
+.viz-cp-panel.is-operator-seed .viz-cp-hdr {
+  background: rgba(99, 102, 241, 0.18);
 }
 .viz-cp-panel.is-confirmed .viz-cp-hdr {
   background: var(--green-bg);
@@ -1564,6 +1570,12 @@ export const STUDIO_CSS = /* css */ `
 }
 .studio-root[data-theme="light"] .viz-cp-panel.is-guided-capture .viz-cp-badge {
   color: #0e7490;
+}
+.viz-cp-panel.is-operator-seed .viz-cp-badge {
+  color: #a5b4fc;
+}
+.studio-root[data-theme="light"] .viz-cp-panel.is-operator-seed .viz-cp-badge {
+  color: #4f46e5;
 }
 .viz-cp-panel.is-confirmed .viz-cp-badge {
   color: var(--green);
@@ -1657,6 +1669,10 @@ export const STUDIO_CSS = /* css */ `
 .viz-mark.checkpoint.guided {
   background: #06b6d4;
   box-shadow: 0 0 6px rgba(6, 182, 212, 0.85);
+}
+.viz-mark.checkpoint.seed {
+  background: #818cf8;
+  box-shadow: 0 0 6px rgba(129, 140, 248, 0.85);
 }
 
 .viz-controls {

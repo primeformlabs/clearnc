@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261128-7';
+} from './clearnc-cad.js?v=20261128-8';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -1193,6 +1193,7 @@ export class ClearNCVisualizer {
           .join('');
         this.cpPanelEl.classList.add('is-confirmed');
         this.cpPanelEl.classList.remove('is-guided-capture');
+        this.cpPanelEl.classList.remove('is-operator-seed');
         this.cpStatusEl.textContent = `Ready for Op ${nextSetup.setup_index} Cycle Start`;
         this.cpConfirmBtnEl.innerHTML = `&#9654; Confirm Flip &amp; Cycle Start (Op ${nextSetup.setup_index})`;
         this.cpPanelEl.style.display = 'flex';
@@ -1223,19 +1224,32 @@ export class ClearNCVisualizer {
     const key = `${this.setupIdx}:${idx}`;
     const isConfirmed = this._confirmedCheckpoints.has(key);
     const isGuidedCapture = cp.kind === 'guided_capture';
+    const isOperatorSeed = cp.kind === 'operator_seed';
     const kindLabel = String(cp.kind || 'checkpoint').replace(/_/g, ' ').toUpperCase();
     const woLabel = cp.work_offset ? ` · ${cp.work_offset}` : '';
 
-    this.cpBadgeEl.textContent = isGuidedCapture
-      ? `#3006 · GUIDED MACRO CAPTURE${cp.work_offset ? ` → ${cp.work_offset}` : ''}`
-      : `M00 · ${kindLabel}${woLabel}`;
-    this.cpTitleEl.textContent = cp.title || seg.step_title || (isGuidedCapture ? 'Guided Position Capture' : 'Operator Checkpoint');
+    this.cpBadgeEl.textContent = isOperatorSeed
+      ? `SEED · JOG OVER FIRST FEATURE${woLabel}`
+      : isGuidedCapture
+        ? `#3006 · GUIDED MACRO CAPTURE${cp.work_offset ? ` → ${cp.work_offset}` : ''}`
+        : `M00 · ${kindLabel}${woLabel}`;
+    this.cpTitleEl.textContent = cp.title || seg.step_title || (
+      isOperatorSeed
+        ? 'Seed Probe Over First Feature'
+        : isGuidedCapture
+          ? 'Guided Position Capture'
+          : 'Operator Checkpoint'
+    );
 
     const items = Array.isArray(cp.checklist) && cp.checklist.length > 0
       ? cp.checklist
-      : [cp.action || (isGuidedCapture
-        ? 'Jog spindle/indicator to reference feature and press Cycle Start to capture #5021-#5023 -> G10 L2.'
-        : 'Verify workholding and part datum before resuming.')];
+      : [cp.action || (
+        isOperatorSeed
+          ? 'Jog touch probe roughly over the first reference feature (±2mm) and press Cycle Start.'
+          : isGuidedCapture
+            ? 'Jog spindle/indicator to reference feature and press Cycle Start to capture #5021-#5023 -> G10 L2.'
+            : 'Verify workholding and part datum before resuming.'
+      )];
     this.cpListEl.innerHTML = items
       .map((line) => (
         `<li><label class="viz-cp-item"><input type="checkbox" checked /><span>${esc(String(line).replace(/^\d+\.\s*/, ''))}</span></label></li>`
@@ -1244,14 +1258,19 @@ export class ClearNCVisualizer {
 
     this.cpPanelEl.classList.toggle('is-confirmed', isConfirmed);
     this.cpPanelEl.classList.toggle('is-guided-capture', isGuidedCapture);
+    this.cpPanelEl.classList.toggle('is-operator-seed', isOperatorSeed);
     this.cpStatusEl.textContent = isConfirmed
       ? 'Confirmed — ready to continue'
+      : isOperatorSeed
+        ? 'Paused at SEED · Position probe over first feature'
+        : isGuidedCapture
+          ? 'Paused at #3006 · Jog & capture machine position'
+          : 'Paused at M00 · Operator action required';
+    const defaultLabel = isOperatorSeed
+      ? 'Seed Positioned & Run Probe'
       : isGuidedCapture
-        ? 'Paused at #3006 · Jog & capture machine position'
-        : 'Paused at M00 · Operator action required';
-    const defaultLabel = isGuidedCapture
-      ? (cp.work_offset ? `Capture Position & Store ${cp.work_offset}` : 'Capture Position & Resume')
-      : 'Confirm & Resume Play';
+        ? (cp.work_offset ? `Capture Position & Store ${cp.work_offset}` : 'Capture Position & Resume')
+        : 'Confirm & Resume Play';
     const btnText = isConfirmed ? 'Resume Play' : (cp.confirm_label || defaultLabel);
     this.cpConfirmBtnEl.innerHTML = isConfirmed
       ? `&#9654; ${esc(btnText)}`
@@ -1478,9 +1497,11 @@ export class ClearNCVisualizer {
           marks.push(`<span class="viz-mark crash" style="left:${pct.toFixed(2)}%" title="Collision at move ${i + 1}"></span>`);
         } else if (seg.checkpoint) {
           const isGuided = seg.checkpoint.kind === 'guided_capture';
+          const isSeed = seg.checkpoint.kind === 'operator_seed';
           const cpTitle = String(seg.checkpoint.title || 'Operator Checkpoint').replace(/"/g, '&quot;');
-          const prefix = isGuided ? '#3006' : 'M00';
-          marks.push(`<span class="viz-mark checkpoint${isGuided ? ' guided' : ''}" style="left:${pct.toFixed(2)}%" title="${prefix}: ${cpTitle}"></span>`);
+          const prefix = isSeed ? 'SEED' : isGuided ? '#3006' : 'M00';
+          const cls = isSeed ? ' seed' : isGuided ? ' guided' : '';
+          marks.push(`<span class="viz-mark checkpoint${cls}" style="left:${pct.toFixed(2)}%" title="${prefix}: ${cpTitle}"></span>`);
         } else if (prevStep !== null && seg.step_index !== prevStep) {
           marks.push(`<span class="viz-mark step" style="left:${((i / total) * 100).toFixed(2)}%"></span>`);
         }
@@ -2776,8 +2797,34 @@ export class ClearNCVisualizer {
       this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
     }
 
-    // 2. Active 3D Datum Reference Markers (bore, edge_angle + G68, dowel_pin, vise_stop, corner, soft_jaw)
+    // 2. Active 3D Universal Datum Reference Markers
     if (!Array.isArray(M.datum_markers) || M.datum_markers.length === 0) return;
+
+    const drawRing3D = (cxR, cyR, czR, radius, accent, glow, segsN = 32) => {
+      ctx.save();
+      ctx.beginPath();
+      for (let k = 0; k <= segsN; k++) {
+        const ang = (k / segsN) * Math.PI * 2;
+        const pt = project(cxR + Math.cos(ang) * radius, cyR + Math.sin(ang) * radius, czR);
+        if (k === 0) ctx.moveTo(pt[0], pt[1]);
+        else ctx.lineTo(pt[0], pt[1]);
+      }
+      ctx.strokeStyle = glow;
+      ctx.lineWidth = 5.0;
+      ctx.stroke();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+
+      const pc = project(cxR, cyR, czR);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(pc[0] - 5, pc[1]); ctx.lineTo(pc[0] + 5, pc[1]);
+      ctx.moveTo(pc[0], pc[1] - 5); ctx.lineTo(pc[0], pc[1] + 5);
+      ctx.stroke();
+      ctx.restore();
+    };
 
     for (const dm of M.datum_markers) {
       if (dm.active_from_segment != null && fullCount < dm.active_from_segment) continue;
@@ -2786,20 +2833,74 @@ export class ClearNCVisualizer {
       const z = Number(dm.z) || 0;
       const kind = dm.kind || 'corner';
 
-      if (kind === 'bore' || kind === 'dowel_pin') {
-        const radius = Math.max(1.5, ((Number(dm.dia) || (kind === 'dowel_pin' ? 8 : 12)) * 0.5) + (kind === 'dowel_pin' ? 0.5 : 0));
-        const segsN = 32;
-        const accent = kind === 'dowel_pin' ? '#34d399' : '#22d3ee';
-        const glow = kind === 'dowel_pin' ? 'rgba(52, 211, 153, 0.32)' : 'rgba(34, 211, 238, 0.32)';
+      if (kind === 'two_hole_angle') {
+        const x2 = dm.x2 != null ? Number(dm.x2) : x + 40;
+        const y2 = dm.y2 != null ? Number(dm.y2) : y;
+        const rA = Math.max(2.0, (Number(dm.dia) || 16) * 0.5);
+        const rB = Math.max(2.0, (Number(dm.dia2 ?? dm.dia) || 16) * 0.5);
+
+        // Glowing cyan/emerald rings around BOTH Feature A and Feature B
+        drawRing3D(x, y, z + 0.18, rA, '#22d3ee', 'rgba(34, 211, 238, 0.34)');
+        drawRing3D(x2, y2, z + 0.18, rB, '#34d399', 'rgba(52, 211, 153, 0.34)');
+
+        // Connecting dashed magenta Hole A -> Hole B angular rotation axis
+        const pA = project(x, y, z + 0.22);
+        const pB = project(x2, y2, z + 0.22);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(232, 121, 249, 0.32)';
+        ctx.lineWidth = 5.0;
+        ctx.beginPath(); ctx.moveTo(pA[0], pA[1]); ctx.lineTo(pB[0], pB[1]); ctx.stroke();
+
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([7, 4]);
+        ctx.beginPath(); ctx.moveTo(pA[0], pA[1]); ctx.lineTo(pB[0], pB[1]); ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Midpoint highlight dot
+        const midX = (x + x2) * 0.5;
+        const midY = (y + y2) * 0.5;
+        const pMid = project(midX, midY, z + 0.24);
+        ctx.fillStyle = '#e879f9';
+        ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(pMid[0], pMid[1], 4.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        const lbl = dm.g68_active
+          ? `${dm.label || 'Hole A → Hole B'} · G68 ROTATION`
+          : (dm.label || 'Hole A → Hole B');
+        this._drawDatumPill(ctx, pMid[0], pMid[1] + 22, lbl, '#e879f9', isDark);
+      } else if (kind === 'bore' || kind === 'dowel_pin' || kind === 'boss') {
+        const defaultDia = kind === 'dowel_pin' ? 8 : kind === 'boss' ? 20 : 12;
+        const radius = Math.max(1.5, ((Number(dm.dia) || defaultDia) * 0.5) + (kind === 'dowel_pin' ? 0.5 : 0));
+        const accent = (kind === 'dowel_pin' || kind === 'boss') ? '#34d399' : '#22d3ee';
+        const glow = (kind === 'dowel_pin' || kind === 'boss') ? 'rgba(52, 211, 153, 0.32)' : 'rgba(34, 211, 238, 0.32)';
+        drawRing3D(x, y, z + 0.15, radius, accent, glow);
+
+        const edgePt = project(x + radius, y, z + 0.15);
+        const fallback = kind === 'dowel_pin' ? 'Dowel Pin' : kind === 'boss' ? 'Datum Boss' : 'Datum Bore';
+        this._drawDatumPill(ctx, edgePt[0], edgePt[1], dm.label || fallback, accent, isDark);
+      } else if (kind === 'rect_web' || kind === 'rect_pocket') {
+        const hw = Math.max(2.0, (Number(dm.w) || 40) * 0.5);
+        const hh = Math.max(2.0, (Number(dm.h) || 30) * 0.5);
+        const accent = kind === 'rect_web' ? '#34d399' : '#22d3ee';
+        const glow = kind === 'rect_web' ? 'rgba(52, 211, 153, 0.30)' : 'rgba(34, 211, 238, 0.30)';
+        const c0 = project(x - hw, y - hh, z + 0.2);
+        const c1 = project(x + hw, y - hh, z + 0.2);
+        const c2 = project(x + hw, y + hh, z + 0.2);
+        const c3 = project(x - hw, y + hh, z + 0.2);
 
         ctx.save();
         ctx.beginPath();
-        for (let k = 0; k <= segsN; k++) {
-          const ang = (k / segsN) * Math.PI * 2;
-          const pt = project(x + Math.cos(ang) * radius, y + Math.sin(ang) * radius, z + 0.15);
-          if (k === 0) ctx.moveTo(pt[0], pt[1]);
-          else ctx.lineTo(pt[0], pt[1]);
-        }
+        ctx.moveTo(c0[0], c0[1]);
+        ctx.lineTo(c1[0], c1[1]);
+        ctx.lineTo(c2[0], c2[1]);
+        ctx.lineTo(c3[0], c3[1]);
+        ctx.closePath();
         ctx.strokeStyle = glow;
         ctx.lineWidth = 5.0;
         ctx.stroke();
@@ -2807,18 +2908,85 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.9;
         ctx.stroke();
 
-        // Center crosshair
-        const pc = project(x, y, z + 0.15);
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(pc[0] - 5, pc[1]); ctx.lineTo(pc[0] + 5, pc[1]);
-        ctx.moveTo(pc[0], pc[1] - 5); ctx.lineTo(pc[0], pc[1] + 5);
-        ctx.stroke();
+        // 4 cardinal touch dots on web/pocket walls
+        const touches = [
+          project(x - hw, y, z + 0.2),
+          project(x + hw, y, z + 0.2),
+          project(x, y - hh, z + 0.2),
+          project(x, y + hh, z + 0.2),
+        ];
+        for (const tp of touches) {
+          ctx.fillStyle = '#e879f9';
+          ctx.beginPath(); ctx.arc(tp[0], tp[1], 3.2, 0, Math.PI * 2); ctx.fill();
+        }
         ctx.restore();
 
-        const edgePt = project(x + radius, y, z + 0.15);
-        this._drawDatumPill(ctx, edgePt[0], edgePt[1], dm.label || (kind === 'dowel_pin' ? 'Dowel Pin' : 'Datum Bore'), accent, isDark);
+        this._drawDatumPill(ctx, c2[0], c2[1], dm.label || (kind === 'rect_web' ? 'Web Datum' : 'Pocket Datum'), accent, isDark);
+      } else if (kind === 'arc_three_point') {
+        const radius = Math.max(3.0, (Number(dm.dia) || 30) * 0.5);
+        const a0 = -Math.PI / 3;
+        const aSpan = (2 * Math.PI) / 3;
+        const stepsN = 20;
+
+        ctx.save();
+        ctx.beginPath();
+        for (let k = 0; k <= stepsN; k++) {
+          const ang = a0 + (k / stepsN) * aSpan;
+          const pt = project(x + Math.cos(ang) * radius, y + Math.sin(ang) * radius, z + 0.2);
+          if (k === 0) ctx.moveTo(pt[0], pt[1]);
+          else ctx.lineTo(pt[0], pt[1]);
+        }
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.34)';
+        ctx.lineWidth = 5.0;
+        ctx.stroke();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+
+        // 3 glowing touch-point dots along arc
+        for (const frac of [0, 0.5, 1]) {
+          const ang = a0 + frac * aSpan;
+          const pt = project(x + Math.cos(ang) * radius, y + Math.sin(ang) * radius, z + 0.2);
+          ctx.fillStyle = '#e879f9';
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.arc(pt[0], pt[1], 3.8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
+        ctx.restore();
+
+        const pLbl = project(x + radius, y, z + 0.2);
+        this._drawDatumPill(ctx, pLbl[0], pLbl[1], dm.label || '3-Pt Arc Datum', '#22d3ee', isDark);
+      } else if (kind === 'slot_center') {
+        const sw = Number(dm.w) || 24;
+        const sh = Number(dm.h) || 10;
+        const horiz = sw >= sh;
+        const halfLen = Math.max(sw, sh) * 0.5;
+        const halfWid = Math.min(sw, sh) * 0.5;
+        const pL0 = horiz ? project(x - halfLen, y, z + 0.2) : project(x, y - halfLen, z + 0.2);
+        const pL1 = horiz ? project(x + halfLen, y, z + 0.2) : project(x, y + halfLen, z + 0.2);
+        const pW0 = horiz ? project(x, y - halfWid, z + 0.2) : project(x - halfWid, y, z + 0.2);
+        const pW1 = horiz ? project(x, y + halfWid, z + 0.2) : project(x + halfWid, y, z + 0.2);
+
+        ctx.save();
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 3]);
+        ctx.beginPath(); ctx.moveTo(pL0[0], pL0[1]); ctx.lineTo(pL1[0], pL1[1]); ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.moveTo(pW0[0], pW0[1]); ctx.lineTo(pW1[0], pW1[1]); ctx.stroke();
+        for (const tp of [pW0, pW1]) {
+          ctx.fillStyle = '#e879f9';
+          ctx.beginPath(); ctx.arc(tp[0], tp[1], 3.4, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+
+        const lbl = dm.g68_active
+          ? `${dm.label || 'Slot Center'} · G68 ROTATION`
+          : (dm.label || 'Slot Center');
+        this._drawDatumPill(ctx, pL1[0], pL1[1], lbl, '#22d3ee', isDark);
       } else if (kind === 'edge_angle') {
         const x2 = dm.x2 != null ? Number(dm.x2) : x + 20;
         const y2 = dm.y2 != null ? Number(dm.y2) : y;

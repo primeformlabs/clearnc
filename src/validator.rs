@@ -958,6 +958,8 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     let mut datum_refs = Vec::new();
                     collect_datum_refs_from_val(op.fields.get("xy"), &mut datum_refs);
                     collect_datum_refs_from_val(op.fields.get("rotation"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("z"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("seed"), &mut datum_refs);
                     for tag in &datum_refs {
                         if !published_datums.contains_key(tag) {
                             report.add_error(
@@ -978,7 +980,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     let rot_call = call_name_and_kwargs(op.fields.get("rotation"));
 
                     // Rule M13: overhanging carrier tab blocks fixed_jaw / corner / vise_stop before decking,
-                    // and buried bore blocks bore pickup before decking.
+                    // and buried bore(s) block bore / two_holes / two_bores pickup before decking.
                     if has_overhang_tab && !decked_to_zero {
                         let xy_uses_wall = xy_call.is_some_and(|(n, _)| matches!(n, "corner" | "vise_stop"));
                         let rot_uses_jaw = rot_call.is_some_and(|(n, _)| n == "fixed_jaw");
@@ -995,24 +997,45 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                     }
                     if !decked_to_zero {
-                        if let Some(("bore", Some(kw))) = xy_call {
-                            if let Some(tag) = kw.get("datum").and_then(EvalVal::as_str) {
-                                if let (Some(info), Some(rem_h)) = (published_datums.get(tag), remaining_billet_h) {
-                                    let bore_depth = (info.z_top - info.z_bottom).abs();
-                                    let has_top_alw_cap = part_thickness.is_some_and(|pt| rem_h > pt + 0.25);
-                                    if has_top_alw_cap && bore_depth < rem_h - 0.1 {
-                                        report.add_error(
-                                            "CNC-M13",
-                                            "datum_not_accessible_or_overhang",
-                                            format!(
-                                                "Datum bore '{tag}' (Op 1 depth {bore_depth:.1}mm) is buried beneath the un-faced Op 2 carrier tab ({rem_h:.1}mm billet height) and cannot be probed or indicated yet."
-                                            ),
-                                            Some(op.span),
-                                            Some(s_title),
-                                            Some(st_title),
-                                            Some("Either bore all the way through the billet in Op 1, or deck off the carrier tab before calling locate_datum."),
-                                        );
+                        let mut bore_tags_to_check: Vec<String> = Vec::new();
+                        if let Some((xname, Some(kw))) = xy_call {
+                            if xname == "bore" {
+                                if let Some(t) = kw.get("datum").and_then(EvalVal::as_str) {
+                                    bore_tags_to_check.push(t.to_string());
+                                }
+                            } else if xname == "two_holes" {
+                                for k in ["datum_a", "datum_b"] {
+                                    if let Some(t) = kw.get(k).and_then(EvalVal::as_str) {
+                                        bore_tags_to_check.push(t.to_string());
                                     }
+                                }
+                            }
+                        }
+                        if let Some(("two_bores", Some(kw))) = rot_call {
+                            for k in ["datum_a", "datum_b"] {
+                                if let Some(t) = kw.get(k).and_then(EvalVal::as_str) {
+                                    if !bore_tags_to_check.iter().any(|x| x == t) {
+                                        bore_tags_to_check.push(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        for tag in &bore_tags_to_check {
+                            if let (Some(info), Some(rem_h)) = (published_datums.get(tag), remaining_billet_h) {
+                                let bore_depth = (info.z_top - info.z_bottom).abs();
+                                let has_top_alw_cap = part_thickness.is_some_and(|pt| rem_h > pt + 0.25);
+                                if has_top_alw_cap && bore_depth < rem_h - 0.1 {
+                                    report.add_error(
+                                        "CNC-M13",
+                                        "datum_not_accessible_or_overhang",
+                                        format!(
+                                            "Datum bore '{tag}' (Op 1 depth {bore_depth:.1}mm) is buried beneath the un-faced Op 2 carrier tab ({rem_h:.1}mm billet height) and cannot be probed or indicated yet."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Either bore all the way through the billet in Op 1, or deck off the carrier tab before calling locate_datum."),
+                                    );
                                 }
                             }
                         }

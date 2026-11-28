@@ -364,6 +364,12 @@ pub struct SimDatumMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dia: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y2: Option<f64>,
@@ -1274,9 +1280,48 @@ fn simulate_mill_setup(
                 let dx_m = mv.meta["datum_x"].as_f64().unwrap_or(0.0);
                 let dy_m = mv.meta["datum_y"].as_f64().unwrap_or(0.0);
                 let ddia_m = mv.meta["datum_dia"].as_f64().unwrap_or(32.0);
+                let dx2_m = mv.meta["datum_x2"].as_f64().unwrap_or(dx_m + 40.0);
+                let dy2_m = mv.meta["datum_y2"].as_f64().unwrap_or(dy_m);
+                let ddia2_m = mv.meta["datum_dia2"].as_f64().unwrap_or(ddia_m);
+                let rect_w = mv.meta["rect_w"].as_f64().unwrap_or(40.0);
+                let rect_h = mv.meta["rect_h"].as_f64().unwrap_or(30.0);
+                let slot_axis = mv.meta["slot_axis"].as_str().unwrap_or("x");
+                let datum_b = mv.meta["datum_b"].as_str().unwrap_or("");
+                let two_feat = mv.meta["two_feature_mode"].as_bool().unwrap_or(false)
+                    || matches!(xy_kind, "two_holes" | "two_bosses")
+                    || matches!(rot_kind, "two_bores" | "two_bosses" | "two_features");
                 let g68_act = mv.meta["g68_active"].as_bool().unwrap_or(false);
 
-                if matches!(xy_kind, "bore" | "boss") {
+                if two_feat {
+                    let lbl = if g68_act {
+                        format!(
+                            "{wo} G68 · {} -> {}",
+                            if from_d.is_empty() { "Hole A" } else { &from_d },
+                            if datum_b.is_empty() { "Hole B" } else { datum_b }
+                        )
+                    } else {
+                        format!(
+                            "{wo} θ · {} -> {}",
+                            if from_d.is_empty() { "Hole A" } else { &from_d },
+                            if datum_b.is_empty() { "Hole B" } else { datum_b }
+                        )
+                    };
+                    datum_markers.push(SimDatumMarker {
+                        kind: "two_hole_angle".into(),
+                        label: lbl,
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: Some(r2(ddia_m)),
+                        dia2: Some(r2(ddia2_m)),
+                        w: None,
+                        h: None,
+                        x2: Some(r2(dx2_m)),
+                        y2: Some(r2(dy2_m)),
+                        g68_active: g68_act,
+                    });
+                } else if xy_kind == "bore" {
                     datum_markers.push(SimDatumMarker {
                         kind: "bore".into(),
                         label: if from_d.is_empty() {
@@ -1289,6 +1334,85 @@ fn simulate_mill_setup(
                         y: r2(dy_m),
                         z: 0.0,
                         dia: Some(r2(ddia_m)),
+                        dia2: None,
+                        w: None,
+                        h: None,
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if xy_kind == "boss" {
+                    datum_markers.push(SimDatumMarker {
+                        kind: "boss".into(),
+                        label: if from_d.is_empty() {
+                            format!("{wo} XY Boss")
+                        } else {
+                            format!("{wo} XY · {from_d}")
+                        },
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: Some(r2(ddia_m)),
+                        dia2: None,
+                        w: None,
+                        h: None,
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if matches!(xy_kind, "rect_web" | "rect_pocket") {
+                    datum_markers.push(SimDatumMarker {
+                        kind: xy_kind.into(),
+                        label: format!(
+                            "{wo} XY · {}",
+                            if xy_kind == "rect_web" { "Rect Web" } else { "Rect Pocket" }
+                        ),
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: None,
+                        dia2: None,
+                        w: Some(r2(rect_w)),
+                        h: Some(r2(rect_h)),
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if xy_kind == "arc_three_point" {
+                    datum_markers.push(SimDatumMarker {
+                        kind: "arc_three_point".into(),
+                        label: format!("{wo} XY · 3-Pt Arc"),
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: Some(r2(ddia_m)),
+                        dia2: None,
+                        w: None,
+                        h: None,
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if xy_kind == "slot_center" {
+                    let (sw, sh) = if slot_axis.eq_ignore_ascii_case("y") {
+                        (rect_w, rect_h)
+                    } else {
+                        (rect_h, rect_w)
+                    };
+                    datum_markers.push(SimDatumMarker {
+                        kind: "slot_center".into(),
+                        label: format!("{wo} XY · Slot Center"),
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: None,
+                        dia2: None,
+                        w: Some(r2(sw)),
+                        h: Some(r2(sh)),
                         x2: None,
                         y2: None,
                         g68_active: false,
@@ -1302,6 +1426,9 @@ fn simulate_mill_setup(
                         y: r2(dy_m),
                         z: 0.0,
                         dia: None,
+                        dia2: None,
+                        w: None,
+                        h: None,
                         x2: None,
                         y2: None,
                         g68_active: false,
@@ -1310,23 +1437,27 @@ fn simulate_mill_setup(
                     uses_vise_stop = true;
                 }
 
-                if rot_kind == "edge_two_point" {
+                if !two_feat && matches!(rot_kind, "edge_two_point" | "slot_angle") {
                     let edge_y = mv.meta["edge_y"].as_f64().unwrap_or(stock_min[1]);
                     let half_s = mv.meta["edge_span"].as_f64().unwrap_or(120.0) / 2.0;
+                    let feat_lbl = if rot_kind == "slot_angle" { "Slot Wall" } else { "Rear Wall" };
                     datum_markers.push(SimDatumMarker {
                         kind: "edge_angle".into(),
                         label: if g68_act {
-                            format!("{wo} G68 · 2-Pt Rear Wall")
+                            format!("{wo} G68 · 2-Pt {feat_lbl}")
                         } else {
-                            format!("{wo} θ · Tram Rear Wall")
+                            format!("{wo} θ · Tram {feat_lbl}")
                         },
                         active_from_segment: seg_idx,
                         x: r2(-half_s),
-                        y: r2(edge_y),
+                        y: r2(if rot_kind == "slot_angle" { dy_m } else { edge_y }),
                         z: 0.0,
                         dia: None,
+                        dia2: None,
+                        w: None,
+                        h: None,
                         x2: Some(r2(half_s)),
-                        y2: Some(r2(edge_y)),
+                        y2: Some(r2(if rot_kind == "slot_angle" { dy_m } else { edge_y })),
                         g68_active: g68_act,
                     });
                 }
@@ -1851,6 +1982,9 @@ fn simulate_mill_setup(
             y: 0.0,
             z: r2(stock_min[2] * 0.5),
             dia: None,
+            dia2: None,
+            w: None,
+            h: None,
             x2: None,
             y2: None,
             g68_active: false,
@@ -1876,6 +2010,9 @@ fn simulate_mill_setup(
                 y: pin.y,
                 z: pin.z_top,
                 dia: Some(pin.dia),
+                dia2: None,
+                w: None,
+                h: None,
                 x2: None,
                 y2: None,
                 g68_active: false,
@@ -1914,6 +2051,9 @@ fn simulate_mill_setup(
                 y: 0.0,
                 z: 0.0,
                 dia: None,
+                dia2: None,
+                w: None,
+                h: None,
                 x2: None,
                 y2: None,
                 g68_active: false,
@@ -3303,5 +3443,239 @@ setup "Op 2" (axis: -Z) {
         assert_eq!(z_levels_seen, 2, "Expected 2 Z levels (-1.5mm and -3.0mm)");
         // 2 Z levels * (1 plunge + 48 inner segs + 1 radial step + 48 outer segs) = 196 cuts
         assert!(cut_count >= 190 && cut_count <= 210, "Unexpected O-ring cut count: {cut_count}");
+    }
+
+    #[test]
+    fn curved_arm_two_hole_g68_all_three_pickup_modes() {
+        use crate::{compile_program_with_pickup_mode, CompiledGcode};
+
+        let src = example("curved_arm_two_hole_g68_mill3.cnc");
+
+        // 1. Probe mode (operator_seed + Hole A -> Hole B + SQRT span check + ATAN + G10 L2 P2 + G68 + G69)
+        let prb = compile_program_with_pickup_mode(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            Some(true),
+            Some("probe"),
+        );
+        assert!(prb.ok, "Curved arm probe failed:\n{}", prb.validation.format_human());
+        let prb_sim = prb.simulation.as_ref().expect("sim");
+        assert!(prb_sim.ok && prb_sim.collision_count == 0, "Probe collisions: {:?}", prb_sim.collisions);
+        let Some(CompiledGcode::Setups(ref prb_nc)) = prb.gcode else { panic!("nc") };
+        let op2_prb = &prb_nc["setup_2"];
+        for tok in [
+            "OPERATOR SEED BOOTSTRAP",
+            "#3006=1",
+            "#121=#5021",
+            "#122=#5022",
+            "G65 P9832",
+            "G65 P9814 D16.",
+            "#131=#135",
+            "#133=#135",
+            "#137=SQRT",
+            "#3000=3",
+            "#189=ATAN",
+            "G10 L2 P2 X#101 Y#102",
+            "G68 X0. Y0. R#189",
+            "G65 P9811 Z0. S55",
+            "G65 P9833",
+            "G69 (CANCEL COORD ROTATION)",
+        ] {
+            assert!(op2_prb.contains(tok), "Missing '{tok}' in Curved Arm probe NC:\n{op2_prb}");
+        }
+        let prb_s2 = &prb_sim.setups[1];
+        assert!(
+            prb_s2.segments.iter().any(|s| s.checkpoint.as_ref().is_some_and(|c| c.kind == "operator_seed")),
+            "Expected operator_seed checkpoint in probe mode"
+        );
+        let prb_m2 = prb_s2.mill.as_ref().unwrap();
+        let dm = prb_m2
+            .datum_markers
+            .iter()
+            .find(|d| d.kind == "two_hole_angle")
+            .expect("Expected two_hole_angle marker");
+        assert!(dm.g68_active, "Expected g68_active on two_hole_angle marker");
+        assert!((dm.x - (-48.0)).abs() < 0.01 && (dm.x2.unwrap() - 48.0).abs() < 0.01);
+        assert_eq!(dm.dia, Some(16.0));
+        assert_eq!(dm.dia2, Some(16.0));
+        let cad2 = prb_m2.cad.as_ref().unwrap();
+        assert!(cad2.inherited_outer.is_some());
+        assert_eq!(cad2.inherited_through_holes.len(), 2);
+        assert!(cad2.inherited_through_holes.iter().any(|h| (h.x + 48.0).abs() < 0.1 && (h.dia - 16.0).abs() < 0.1));
+        assert!(cad2.inherited_through_holes.iter().any(|h| (h.x - 48.0).abs() < 0.1 && (h.dia - 16.0).abs() < 0.1));
+
+        // 2. Guided Macro B mode (two-feature #3006 capture + SQRT + #3000=3 + ATAN + G10 L2 P2 + G68 + G69)
+        let gm = compile_program_with_pickup_mode(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            None,
+            Some("guided_macro"),
+        );
+        assert!(gm.ok, "Curved arm guided_macro failed:\n{}", gm.validation.format_human());
+        let gm_sim = gm.simulation.as_ref().expect("sim");
+        assert!(gm_sim.ok && gm_sim.collision_count == 0, "Guided collisions: {:?}", gm_sim.collisions);
+        let Some(CompiledGcode::Setups(ref gm_nc)) = gm.gcode else { panic!("nc") };
+        let op2_gm = &gm_nc["setup_2"];
+        for tok in [
+            "#3006=1",
+            "#111=#5021",
+            "#113=#5021",
+            "#103=#5023",
+            "#115=SQRT",
+            "#3000=3",
+            "#101=[#111+#113]/2.",
+            "#189=ATAN",
+            "G10 L2 P2 X#101 Y#102 Z#103",
+            "G68 X0. Y0. R#189",
+            "G69 (CANCEL COORD ROTATION)",
+        ] {
+            assert!(op2_gm.contains(tok), "Missing '{tok}' in Curved Arm guided_macro NC:\n{op2_gm}");
+        }
+        assert!(!op2_gm.contains("G65"), "Guided mode must not emit Renishaw G65");
+
+        // 3. Manual mode (M00 checklist, no G65, no G68)
+        let man = compile_program_with_pickup_mode(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            Some(false),
+            Some("manual"),
+        );
+        assert!(man.ok, "Curved arm manual failed:\n{}", man.validation.format_human());
+        let man_sim = man.simulation.as_ref().expect("sim");
+        assert!(man_sim.ok && man_sim.collision_count == 0, "Manual collisions: {:?}", man_sim.collisions);
+        let Some(CompiledGcode::Setups(ref man_nc)) = man.gcode else { panic!("nc") };
+        let op2_man = &man_nc["setup_2"];
+        assert!(op2_man.contains("M00"));
+        assert!(!op2_man.contains("G65"));
+        assert!(!op2_man.contains("\nG68 "));
+    }
+
+    #[test]
+    fn universal_datum_features_rect_web_boss_arc_slot_shelf() {
+        use crate::{compile_program_with_pickup_mode, CompiledGcode};
+
+        let make_prog = |seed_line: &str, xy_line: &str, rot_line: &str, z_line: &str| {
+            format!(
+                r#"clearnc v1
+program "UniversalDatumTest" {{ flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }}
+stock {{ form: block, size: (140mm, 90mm, 20mm) }}
+tools {{
+  tool em10 {{ type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 26mm, reach: 42mm, center_cutting: true }}
+  tool prb  {{ type: touch_probe, tip_dia: 6mm, reach: 60mm }}
+}}
+contour outer {{ rect center: (0mm, 0mm), size: (120mm, 70mm), corner_rad: 6mm }}
+contour pkt   {{ rect center: (0mm, 0mm), size: (50mm, 30mm), corner_rad: 6mm }}
+contour slot  {{ rect center: (0mm, 0mm), size: (50mm, 14mm), corner_rad: 7mm }}
+setup "Op 1" (axis: +Z) {{
+  datum {{ work_offset: "G54", x_zero: center, y_zero: center, z_zero: top }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Features" {{
+    profile_outside {{ tool: em10, contour: outer, datum_tag: "D_WEB", z_top: 0mm, z_bottom: -20mm, step_down: 5mm, speed: 8000 rpm, feed: 1400 mm/min }}
+    pocket {{ tool: em10, boundary: pkt, datum_tag: "D_PKT", z_top: 0mm, z_bottom: -6mm, step_down: 3mm, speed: 8000 rpm, feed: 1400 mm/min }}
+    pocket {{ tool: em10, boundary: slot, datum_tag: "D_SLOT", z_top: 0mm, z_bottom: -6mm, step_down: 3mm, speed: 8000 rpm, feed: 1400 mm/min }}
+  }}
+}}
+setup "Op 2" (axis: -Z) {{
+  workholding {{ type: vise, from_setup: 1, flip: "180deg_about_x", parallels_top_z: -20mm }}
+  datum {{ work_offset: "G55", part_thickness: 20mm, x_zero: center, y_zero: center, z_zero: top }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Locate" {{
+    locate_datum {{
+      work_offset: "G55"
+      {seed_line}
+      xy: {xy_line}
+      rotation: {rot_line}
+      z: {z_line}
+      probe_tool: prb
+    }}
+  }}
+  step "Cut" {{
+    pocket {{ tool: em10, boundary: pkt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1400 mm/min }}
+  }}
+}}
+"#
+            )
+        };
+
+        // Case 1: coarse_outer_then_fine + rect_web + fixed_jaw + shelf Z
+        let p1 = make_prog(
+            r#"seed: coarse_outer_then_fine(w: 120mm, h: 70mm)"#,
+            r#"rect_web(datum: "D_WEB", w: 120mm, h: 70mm, tol: 0.05mm)"#,
+            r#"fixed_jaw(datum: "D_WEB")"#,
+            r#"shelf(datum: "D_PKT", expected_z: -5mm, at: (10mm, 0mm), tol: 0.2mm)"#,
+        );
+        let r1 = compile_program_with_pickup_mode(&p1, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"), Some(true), Some("probe"));
+        assert!(r1.ok, "Case 1 failed:\n{}", r1.validation.format_human());
+        let s1 = r1.simulation.as_ref().unwrap();
+        assert!(s1.ok && s1.collision_count == 0, "Case 1 collisions: {:?}", s1.collisions);
+        let Some(CompiledGcode::Setups(ref nc1)) = r1.gcode else { panic!("nc") };
+        for tok in ["G65 P9812 X120. Q10. S55", "G65 P9812 X120. H0.05 S55 (WEB X)", "G65 P9812 Y70. H0.05 S55 (WEB Y)", "G65 P9811 Z-5. H0.2 S55 (SHELF Z)"] {
+            assert!(nc1["setup_2"].contains(tok), "Missing '{tok}' in Case 1:\n{}", nc1["setup_2"]);
+        }
+        let dm1 = &s1.setups[1].mill.as_ref().unwrap().datum_markers;
+        assert!(dm1.iter().any(|d| d.kind == "rect_web" && d.w == Some(120.0) && d.h == Some(70.0)));
+
+        // Case 2: boss + slot_angle (G68 + G69)
+        let p2 = make_prog(
+            "seed: known_rough",
+            r#"boss(datum: "D_WEB", dia: 48mm, tol: 0.05mm)"#,
+            r#"slot_angle(datum: "D_SLOT", span: 40mm)"#,
+            r#"surface(at: (0mm, 0mm), expected_z: 0mm)"#,
+        );
+        let r2 = compile_program_with_pickup_mode(&p2, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"), Some(true), Some("probe"));
+        assert!(r2.ok, "Case 2 failed:\n{}", r2.validation.format_human());
+        let s2 = r2.simulation.as_ref().unwrap();
+        assert!(s2.ok && s2.collision_count == 0, "Case 2 collisions: {:?}", s2.collisions);
+        let Some(CompiledGcode::Setups(ref nc2)) = r2.gcode else { panic!("nc") };
+        for tok in ["G65 P9814 D48. H0.05 S55", "G65 P9843", "(SLOT ANGLE PROBE)", "G68 X0. Y0. R#189", "G69 (CANCEL COORD ROTATION)"] {
+            assert!(nc2["setup_2"].contains(tok), "Missing '{tok}' in Case 2:\n{}", nc2["setup_2"]);
+        }
+        let dm2 = &s2.setups[1].mill.as_ref().unwrap().datum_markers;
+        assert!(dm2.iter().any(|d| d.kind == "boss" && d.dia == Some(48.0)));
+        assert!(dm2.iter().any(|d| d.kind == "edge_angle" && d.g68_active));
+
+        // Case 3: arc_three_point (G65 P9823)
+        let p3 = make_prog(
+            "seed: known_rough",
+            r#"arc_three_point(datum: "D_PKT", dia: 44mm, start_deg: -60deg, sweep_deg: 120deg, tol: 0.05mm)"#,
+            r#"fixed_jaw(datum: "D_WEB")"#,
+            r#"fresh_faced_top(z: 0mm)"#,
+        );
+        let r3 = compile_program_with_pickup_mode(&p3, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"), Some(true), Some("probe"));
+        assert!(r3.ok, "Case 3 failed:\n{}", r3.validation.format_human());
+        let s3 = r3.simulation.as_ref().unwrap();
+        assert!(s3.ok && s3.collision_count == 0, "Case 3 collisions: {:?}", s3.collisions);
+        let Some(CompiledGcode::Setups(ref nc3)) = r3.gcode else { panic!("nc") };
+        assert!(nc3["setup_2"].contains("G65 P9823 D44. A-60. B0. C60. H0.05 S55"), "Missing P9823 in Case 3:\n{}", nc3["setup_2"]);
+        let dm3 = &s3.setups[1].mill.as_ref().unwrap().datum_markers;
+        assert!(dm3.iter().any(|d| d.kind == "arc_three_point" && d.dia == Some(44.0)));
+
+        // Case 4: slot_center + rect_pocket
+        let p4 = make_prog(
+            "seed: known_rough",
+            r#"slot_center(datum: "D_SLOT", width: 14mm, length: 50mm, axis: "x", tol: 0.05mm)"#,
+            r#"slot_angle(datum: "D_SLOT", span: 40mm)"#,
+            r#"fresh_faced_top(z: 0mm)"#,
+        );
+        let r4 = compile_program_with_pickup_mode(&p4, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"), Some(true), Some("probe"));
+        assert!(r4.ok, "Case 4 failed:\n{}", r4.validation.format_human());
+        let s4 = r4.simulation.as_ref().unwrap();
+        assert!(s4.ok && s4.collision_count == 0, "Case 4 collisions: {:?}", s4.collisions);
+        let Some(CompiledGcode::Setups(ref nc4)) = r4.gcode else { panic!("nc") };
+        assert!(nc4["setup_2"].contains("G65 P9812 Y14. H0.05 S55 (SLOT CENTER)"), "Missing slot_center P9812:\n{}", nc4["setup_2"]);
+        let dm4 = &s4.setups[1].mill.as_ref().unwrap().datum_markers;
+        assert!(dm4.iter().any(|d| d.kind == "slot_center" && d.w == Some(50.0) && d.h == Some(14.0)));
     }
 }

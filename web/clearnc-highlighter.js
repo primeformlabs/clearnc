@@ -13,6 +13,13 @@ export const KEYWORDS = new Set([
   'chamfer', 'fillet', 'mirror_x', 'mirror_y', 'bolt_circle', 'grid',
   'helix', 'ramp', 'plunge', 'clamp', 'touch_center', 'touch_probe',
   'seat', 'pin', 'dowel_subplate', 'toe_clamps',
+  // universal datum feature & bootstrap keywords
+  'seed', 'known_rough', 'operator_seed', 'coarse_outer_then_fine',
+  'two_holes', 'two_bosses', 'two_features', 'two_bores',
+  'arc_three_point', 'rect_web', 'rect_pocket', 'slot_center', 'slot_angle',
+  'boss', 'corner', 'edge_two_point', 'fixed_jaw', 'vise_stop',
+  'dowel_pins', 'soft_jaw_pocket', 'surface', 'shelf',
+  'fresh_faced_top', 'parallels_plus_height', 'subplate_face',
 ]);
 
 export const OPERATIONS = new Set([
