@@ -33,6 +33,32 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
         let mut moves = Vec::new();
         let mut active_tool: Option<String> = None;
 
+        // Track pocket->islands & island->pocket relationships in this setup so
+        // `profile_inside` preserves islands and `profile_outside` on an island
+        // updates the parent pocket instead of overwriting `outer_profile`.
+        let mut pocket_islands: HashMap<String, Vec<String>> = HashMap::new();
+        let mut island_parent: HashMap<String, String> = HashMap::new();
+        for st in &setup.steps {
+            for op in &st.ops {
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                    if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
+                        if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+                            let names: Vec<String> = isl_list
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
+                            if !names.is_empty() {
+                                for n in &names {
+                                    island_parent.insert(n.clone(), bname.to_string());
+                                }
+                                pocket_islands.insert(bname.to_string(), names);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for step in &setup.steps {
             for op in &step.ops {
                 let base = Move {
@@ -152,6 +178,14 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                     ..base.clone()
                                 });
                             }
+                            if let Some(last_mv) = moves.last_mut() {
+                                last_mv.meta = json!({
+                                    "cad_event": {
+                                        "kind": "face",
+                                        "z_new": r2(z_next)
+                                    }
+                                });
+                            }
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             z_cur = z_next;
                         }
@@ -200,6 +234,11 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                 };
 
                                 let target_bot = z_bottom + leave_f;
+                                let cad_boundary = contour_to_cad_json(cont, &op.transform);
+                                let cad_islands: Vec<serde_json::Value> = island_contours
+                                    .iter()
+                                    .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+                                    .collect();
 
                                 if op.kind == "rest_pocket" {
                                     // Rest-pocket traces the tight rounded wall contour (and island contours if any)
@@ -217,6 +256,20 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                             feed,
                                             plunge_feed,
                                         );
+                                        if let Some(ref cb) = cad_boundary {
+                                            attach_cad_to_last_cut(
+                                                &mut moves,
+                                                json!({
+                                                    "kind": "pocket",
+                                                    "boundary": cb,
+                                                    "islands": cad_islands,
+                                                    "z_top": r2(z_top),
+                                                    "z_bottom": r2(z_next),
+                                                    "wall_alw": r2(leave_w),
+                                                    "floor_alw": r2(leave_f),
+                                                }),
+                                            );
+                                        }
                                         z_cur = z_next;
                                     }
                                 } else if island_zones.is_empty() {
@@ -259,6 +312,20 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                                     moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 }
                                                 moves.push(Move { kind: "linear".into(), x: Some(ring[0].0), y: Some(ring[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            }
+                                            if let Some(ref cb) = cad_boundary {
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "pocket",
+                                                        "boundary": cb,
+                                                        "islands": [],
+                                                        "z_top": r2(z_top),
+                                                        "z_bottom": r2(z_next),
+                                                        "wall_alw": r2(leave_w),
+                                                        "floor_alw": r2(leave_f),
+                                                    }),
+                                                );
                                             }
                                         }
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
@@ -367,6 +434,21 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                             moves.push(Move { kind: "linear".into(), x: Some(iloop[0].0), y: Some(iloop[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                         }
 
+                                        if let Some(ref cb) = cad_boundary {
+                                            attach_cad_to_last_cut(
+                                                &mut moves,
+                                                json!({
+                                                    "kind": "pocket",
+                                                    "boundary": cb,
+                                                    "islands": cad_islands,
+                                                    "z_top": r2(z_top),
+                                                    "z_bottom": r2(z_next),
+                                                    "wall_alw": r2(leave_w),
+                                                    "floor_alw": r2(leave_f),
+                                                }),
+                                            );
+                                        }
+
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                         z_cur = z_next;
                                     }
@@ -393,18 +475,24 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                             (zt, zb, sd, ins, if ins { -(tr + lw) } else { tr + lw }, lw)
                         };
 
-                        let (passes, closed) = match op.fields.get("path") {
+                        let contour_name = op.fields.get("contour").and_then(EvalVal::as_str);
+                        let (passes, closed, line_flat_info) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
-                                (vec![if op.transform.is_reflected() { vec![p2, p1] } else { vec![p1, p2] }], false)
+                                let flat_meta = if (p1.1 - p2.1).abs() < 1e-3 {
+                                    Some((p1.0.min(p2.0), p1.0.max(p2.0), p1.1))
+                                } else {
+                                    None
+                                };
+                                (
+                                    vec![if op.transform.is_reflected() { vec![p2, p1] } else { vec![p1, p2] }],
+                                    false,
+                                    flat_meta,
+                                )
                             }
                             _ => {
-                                let cont = op
-                                    .fields
-                                    .get("contour")
-                                    .and_then(EvalVal::as_str)
-                                    .and_then(|n| prog.contours.get(n));
+                                let cont = contour_name.and_then(|n| prog.contours.get(n));
                                 let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
                                 if let Some(c) = cont {
                                     // For outer profile roughing on oversized stock, add radial step-in passes
@@ -423,7 +511,7 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                         rings.push(main_pts);
                                     }
                                 }
-                                (rings, true)
+                                (rings, true, None)
                             }
                         };
 
@@ -443,6 +531,114 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                         moves.push(Move { kind: "linear".into(), x: Some(pts[0].0), y: Some(pts[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                     }
                                 }
+
+                                // Emit progressive CAD event on the final cutting move of this Z pass
+                                if op.kind == "edge_break" {
+                                    if z_next <= z_bot + 1e-6 {
+                                        if let Some(c) = contour_name.and_then(|n| prog.contours.get(n)) {
+                                            if let Some(cj) = contour_to_cad_json(c, &op.transform) {
+                                                let sz = q_or(op.fields.get("size"), 0.5);
+                                                let side_str = if inside { "inside" } else { "outside" };
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "edge_break",
+                                                        "contour": cj,
+                                                        "side": side_str,
+                                                        "z_face": r2(z_top),
+                                                        "size": r2(sz),
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if let Some((fx0, fx1, fy_plane)) = line_flat_info {
+                                    attach_cad_to_last_cut(
+                                        &mut moves,
+                                        json!({
+                                            "kind": "flat_cut",
+                                            "x_min": r2(fx0),
+                                            "x_max": r2(fx1),
+                                            "y_plane": r2(fy_plane),
+                                            "z_top": r2(z_top),
+                                            "z_bottom": r2(z_next),
+                                        }),
+                                    );
+                                } else if op.kind == "profile_inside" {
+                                    if let Some(cname) = contour_name {
+                                        if let Some(c) = prog.contours.get(cname) {
+                                            if let Some(cj) = contour_to_cad_json(c, &op.transform) {
+                                                let isl_json: Vec<serde_json::Value> = pocket_islands
+                                                    .get(cname)
+                                                    .map(|names| {
+                                                        names
+                                                            .iter()
+                                                            .filter_map(|inm| prog.contours.get(inm))
+                                                            .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "pocket",
+                                                        "boundary": cj,
+                                                        "islands": isl_json,
+                                                        "z_top": r2(z_top),
+                                                        "z_bottom": r2(z_next),
+                                                        "wall_alw": r2(leave_w),
+                                                        "floor_alw": 0.0,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else if op.kind == "profile_outside" {
+                                    if let Some(cname) = contour_name {
+                                        if let Some(parent_name) = island_parent.get(cname) {
+                                            if let Some(pc) = prog.contours.get(parent_name) {
+                                                if let Some(pcj) = contour_to_cad_json(pc, &op.transform) {
+                                                    let isl_json: Vec<serde_json::Value> = pocket_islands
+                                                        .get(parent_name)
+                                                        .map(|names| {
+                                                            names
+                                                                .iter()
+                                                                .filter_map(|inm| prog.contours.get(inm))
+                                                                .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    attach_cad_to_last_cut(
+                                                        &mut moves,
+                                                        json!({
+                                                            "kind": "pocket",
+                                                            "boundary": pcj,
+                                                            "islands": isl_json,
+                                                            "z_top": r2(z_top),
+                                                            "z_bottom": r2(z_next),
+                                                            "wall_alw": r2(leave_w),
+                                                            "floor_alw": 0.0,
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                        } else if let Some(c) = prog.contours.get(cname) {
+                                            if let Some(cj) = contour_to_cad_json(c, &op.transform) {
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "outer_profile",
+                                                        "contour": cj,
+                                                        "z_top": r2(z_top),
+                                                        "z_bottom": r2(z_next),
+                                                        "wall_alw": r2(leave_w),
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 z_cur = z_next;
                             }
@@ -465,6 +661,24 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                             } else {
                                 ("cycle_drill", feed, None)
                             };
+                            let (hole_kind, tip_angle_deg) = match op.kind.as_str() {
+                                "spot_drill" => ("spot", 90.0),
+                                "countersink" => ("countersink", 90.0),
+                                "drill" => ("drill", 118.0),
+                                "tap" => ("tap", 180.0),
+                                "bore" => ("bore", 180.0),
+                                "ream" => ("ream", 180.0),
+                                _ => ("drill", 118.0),
+                            };
+                            let hole_dia = if op.kind == "tap" {
+                                tool.get("spec")
+                                    .and_then(EvalVal::as_str)
+                                    .and_then(parse_iso_metric)
+                                    .map(|(d, _)| d)
+                                    .unwrap_or_else(|| q_or(tool.get("dia"), 6.0))
+                            } else {
+                                q_or(tool.get("dia"), 6.0)
+                            };
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             for (px, py) in pts {
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
@@ -482,6 +696,16 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                                         "peck_mm": peck,
                                         "retract_z_mm": retract_z,
                                         "pitch_mm": pitch_opt,
+                                        "cad_event": {
+                                            "kind": "hole",
+                                            "x": r2(px),
+                                            "y": r2(py),
+                                            "z_top": r2(z_top),
+                                            "depth": r2(depth),
+                                            "dia": r2(hole_dia),
+                                            "hole_kind": hole_kind,
+                                            "tip_angle_deg": tip_angle_deg,
+                                        }
                                     }),
                                     ..base.clone()
                                 });
@@ -967,4 +1191,66 @@ fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
 
 fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
     v.and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(default)
+}
+
+fn r2(v: f64) -> f64 {
+    let x = (v * 100.0).round() / 100.0;
+    if x == 0.0 { 0.0 } else { x }
+}
+
+fn attach_cad_to_last_cut(moves: &mut [Move], cad_ev: serde_json::Value) {
+    if let Some(mv) = moves
+        .iter_mut()
+        .rev()
+        .find(|m| matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw"))
+    {
+        mv.meta = json!({ "cad_event": cad_ev });
+    }
+}
+
+fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> Option<serde_json::Value> {
+    let axis_aligned = tr.b.abs() < 1e-6 && tr.c.abs() < 1e-6;
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+            let cr = q_or(it.fields.get("corner_rad"), 0.0);
+            if axis_aligned {
+                let (wcx, wcy) = tr.apply_xy(cx, cy);
+                return Some(json!({
+                    "shape": "rect",
+                    "cx": r2(wcx),
+                    "cy": r2(wcy),
+                    "w": r2(w * tr.a.abs()),
+                    "h": r2(h * tr.d.abs()),
+                    "corner_rad": r2(cr),
+                }));
+            }
+            let pts: Vec<[f64; 2]> = contour_polyline(cont, 0.0, tr, true, "climb")
+                .into_iter()
+                .map(|(x, y)| [r2(x), r2(y)])
+                .collect();
+            return Some(json!({ "shape": "polygon", "pts": pts }));
+        } else if it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let dia = q_or(it.fields.get("dia"), 20.0);
+            let (wcx, wcy) = tr.apply_xy(cx, cy);
+            let scale = tr.a.hypot(tr.c);
+            return Some(json!({
+                "shape": "circle",
+                "cx": r2(wcx),
+                "cy": r2(wcy),
+                "dia": r2(dia * scale),
+            }));
+        }
+    }
+    let pts: Vec<[f64; 2]> = contour_polyline(cont, 0.0, tr, true, "climb")
+        .into_iter()
+        .map(|(x, y)| [r2(x), r2(y)])
+        .collect();
+    if pts.is_empty() {
+        None
+    } else {
+        Some(json!({ "shape": "polygon", "pts": pts }))
+    }
 }

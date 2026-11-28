@@ -1,0 +1,1432 @@
+/**
+ * ClearNC Exact Progressive CAD B-Rep Mesh & Edge Engine (Zero External Dependencies)
+ * - Exact 2D analytical contour tessellation (rounded rects, circles, polygons)
+ * - Multi-hole 2D ear-clipping triangulator with rightmost-vertex visibility bridging
+ * - Exact progressive 3-Axis Mill CAD solid + crisp dark B-Rep edges (face, pocket+islands,
+ *   outer_profile+carrier tab, composite spot/drill/tap/bore holes, 45-deg edge_break chamfers,
+ *   and horizontal cylinder_x flat_cuts)
+ * - Depth-buffered 3D vise jaws & strap clamps with crisp CAD wireframe edges
+ * - Lathe 270-degree 3D Revolved Cutaway solid + 3 solid 3D chuck jaws
+ */
+
+const EPS = 1e-6;
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+/* ===== 2D ANALYTICAL GEOMETRY & EAR-CLIPPING WITH HOLES ===== */
+
+export function polygonSignedArea(pts) {
+  let a = 0;
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % n];
+    a += p[0] * q[1] - q[0] * p[1];
+  }
+  return a * 0.5;
+}
+
+function ensureCCW(pts) {
+  return polygonSignedArea(pts) < 0 ? pts.slice().reverse() : pts.slice();
+}
+
+function ensureCW(pts) {
+  return polygonSignedArea(pts) > 0 ? pts.slice().reverse() : pts.slice();
+}
+
+function dedupeLoop(pts, tol = 1e-4) {
+  const out = [];
+  for (const p of pts) {
+    if (out.length === 0) {
+      out.push(p);
+    } else {
+      const prev = out[out.length - 1];
+      if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) > tol) {
+        out.push(p);
+      }
+    }
+  }
+  while (
+    out.length > 2 &&
+    Math.hypot(out[0][0] - out[out.length - 1][0], out[0][1] - out[out.length - 1][1]) <= tol
+  ) {
+    out.pop();
+  }
+  return out;
+}
+
+export function pointInPolygon2D(px, py, poly) {
+  let inside = false;
+  const n = poly.length;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1];
+    const xj = poly[j][0], yj = poly[j][1];
+    const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-18) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Tessellate a CadContour2D into a clean CCW 2D loop, optionally offset outward by `offsetMm`
+ * (positive = larger / outward, negative = smaller / inset).
+ */
+export function tessellateContour2D(contour, offsetMm = 0, opts = {}) {
+  if (!contour) return [];
+  const arcSegs = opts.arcSegs || 14;
+  const circleSegs = opts.circleSegs || 56;
+
+  if (contour.shape === 'circle') {
+    const r = Math.max(0.05, (contour.dia || 10) * 0.5 + offsetMm);
+    const cx = contour.cx || 0;
+    const cy = contour.cy || 0;
+    const pts = [];
+    for (let i = 0; i < circleSegs; i++) {
+      const a = (i / circleSegs) * Math.PI * 2;
+      pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+    }
+    return pts;
+  }
+
+  if (contour.shape === 'rect') {
+    const hw = Math.max(0.05, (contour.w || 20) * 0.5 + offsetMm);
+    const hh = Math.max(0.05, (contour.h || 20) * 0.5 + offsetMm);
+    const cx = contour.cx || 0;
+    const cy = contour.cy || 0;
+    const rawR = (contour.corner_rad || 0) > 0 ? Math.max(0, (contour.corner_rad || 0) + offsetMm) : 0;
+    const r = Math.min(rawR, hw - 0.01, hh - 0.01);
+
+    if (r <= 0.02) {
+      return [
+        [cx - hw, cy - hh],
+        [cx + hw, cy - hh],
+        [cx + hw, cy + hh],
+        [cx - hw, cy + hh],
+      ];
+    }
+
+    const corners = [
+      { ox: cx + hw - r, oy: cy - hh + r, a0: -Math.PI * 0.5, a1: 0 },             // BR
+      { ox: cx + hw - r, oy: cy + hh - r, a0: 0, a1: Math.PI * 0.5 },              // TR
+      { ox: cx - hw + r, oy: cy + hh - r, a0: Math.PI * 0.5, a1: Math.PI },        // TL
+      { ox: cx - hw + r, oy: cy - hh + r, a0: Math.PI, a1: Math.PI * 1.5 },        // BL
+    ];
+    const pts = [];
+    for (const c of corners) {
+      for (let i = 0; i <= arcSegs; i++) {
+        const a = lerp(c.a0, c.a1, i / arcSegs);
+        pts.push([c.ox + Math.cos(a) * r, c.oy + Math.sin(a) * r]);
+      }
+    }
+    return dedupeLoop(pts);
+  }
+
+  if (contour.shape === 'polygon' && Array.isArray(contour.pts) && contour.pts.length >= 3) {
+    const base = ensureCCW(dedupeLoop(contour.pts));
+    if (Math.abs(offsetMm) < 1e-5) return base;
+    // Outward offset along average edge normals (clamped miter)
+    const n = base.length;
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const prev = base[(i + n - 1) % n];
+      const cur = base[i];
+      const next = base[(i + 1) % n];
+      const e1x = cur[0] - prev[0], e1y = cur[1] - prev[1];
+      const e2x = next[0] - cur[0], e2y = next[1] - cur[1];
+      const l1 = Math.hypot(e1x, e1y) || 1;
+      const l2 = Math.hypot(e2x, e2y) || 1;
+      // Outward normal for CCW edge (dx, dy) is (dy, -dx)
+      const n1x = e1y / l1, n1y = -e1x / l1;
+      const n2x = e2y / l2, n2y = -e2x / l2;
+      let bx = n1x + n2x, by = n1y + n2y;
+      const bl = Math.hypot(bx, by);
+      if (bl < 1e-4) {
+        bx = n1x; by = n1y;
+      } else {
+        bx /= bl; by /= bl;
+      }
+      const dot = clamp(bx * n1x + by * n1y, 0.35, 1.0);
+      const dist = offsetMm / dot;
+      out.push([cur[0] + bx * dist, cur[1] + by * dist]);
+    }
+    return dedupeLoop(out);
+  }
+
+  return [];
+}
+
+function cross2D(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function pointInTri2D(px, py, ax, ay, bx, by, cx, cy) {
+  const c1 = cross2D(ax, ay, bx, by, px, py);
+  const c2 = cross2D(bx, by, cx, cy, px, py);
+  const c3 = cross2D(cx, cy, ax, ay, px, py);
+  return c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9;
+}
+
+/**
+ * Bridge a single CW hole loop into a CCW outer loop using Eberly's rightmost-vertex method.
+ */
+function bridgeHoleIntoOuter(outer, holeCW) {
+  const hn = holeCW.length;
+  // 1. Find rightmost vertex M of hole
+  let mIdx = 0;
+  for (let i = 1; i < hn; i++) {
+    if (holeCW[i][0] > holeCW[mIdx][0] || (holeCW[i][0] === holeCW[mIdx][0] && holeCW[i][1] < holeCW[mIdx][1])) {
+      mIdx = i;
+    }
+  }
+  const mx = holeCW[mIdx][0];
+  const my = holeCW[mIdx][1];
+
+  // 2. Cast ray (+X) from M to find closest intersection with outer edges
+  const on = outer.length;
+  let bestT = Infinity;
+  let bestEdgeIdx = -1;
+  let ix = mx;
+
+  for (let i = 0; i < on; i++) {
+    const a = outer[i];
+    const b = outer[(i + 1) % on];
+    // Edge must straddle y = my (with one strictly > or >= to avoid double-hit)
+    if ((a[1] <= my && b[1] > my) || (b[1] <= my && a[1] > my)) {
+      const t = (my - a[1]) / (b[1] - a[1]);
+      const xHit = a[0] + t * (b[0] - a[0]);
+      if (xHit >= mx - 1e-7 && xHit - mx < bestT) {
+        bestT = xHit - mx;
+        bestEdgeIdx = i;
+        ix = xHit;
+      }
+    } else if (Math.abs(a[1] - my) < 1e-7 && a[0] >= mx - 1e-7) {
+      if (a[0] - mx < bestT) {
+        bestT = a[0] - mx;
+        bestEdgeIdx = i;
+        ix = a[0];
+      }
+    }
+  }
+
+  if (bestEdgeIdx === -1) {
+    // Fallback: connect to closest outer vertex
+    let bestD = Infinity;
+    let bestV = 0;
+    for (let i = 0; i < on; i++) {
+      const d = Math.hypot(outer[i][0] - mx, outer[i][1] - my);
+      if (d < bestD) { bestD = d; bestV = i; }
+    }
+    return spliceBridge(outer, bestV, holeCW, mIdx);
+  }
+
+  // 3. Pick endpoint P of hit edge with larger X (mutually visible candidate)
+  const a = outer[bestEdgeIdx];
+  const b = outer[(bestEdgeIdx + 1) % on];
+  let pIdx = a[0] >= b[0] ? bestEdgeIdx : (bestEdgeIdx + 1) % on;
+
+  // If intersection hits exact vertex A
+  if (Math.hypot(a[0] - ix, a[1] - my) < 1e-6) {
+    pIdx = bestEdgeIdx;
+  } else {
+    // Check if any reflex vertex R of outer lies strictly inside triangle (M, I, P)
+    const px = outer[pIdx][0], py = outer[pIdx][1];
+    // Ensure triangle winding for pointInTri2D is CCW
+    const triArea = cross2D(mx, my, ix, my, px, py);
+    const tAx = mx, tAy = my;
+    const tBx = triArea >= 0 ? ix : px, tBy = triArea >= 0 ? my : py;
+    const tCx = triArea >= 0 ? px : ix, tCy = triArea >= 0 ? py : my;
+
+    let bestAngle = Infinity;
+    let bestDist = Infinity;
+    let chosen = pIdx;
+
+    for (let i = 0; i < on; i++) {
+      if (i === pIdx) continue;
+      const v = outer[i];
+      if (v[0] < mx - 1e-7) continue;
+      const prev = outer[(i + on - 1) % on];
+      const next = outer[(i + 1) % on];
+      // Check reflex vertex in CCW polygon (cross < 0)
+      if (cross2D(prev[0], prev[1], v[0], v[1], next[0], next[1]) >= 1e-7) continue;
+      if (Math.abs(triArea) > 1e-9 && pointInTri2D(v[0], v[1], tAx, tAy, tBx, tBy, tCx, tCy)) {
+        const ang = Math.abs(Math.atan2(v[1] - my, v[0] - mx));
+        const dist = Math.hypot(v[0] - mx, v[1] - my);
+        if (ang < bestAngle - 1e-6 || (Math.abs(ang - bestAngle) <= 1e-6 && dist < bestDist)) {
+          bestAngle = ang;
+          bestDist = dist;
+          chosen = i;
+        }
+      }
+    }
+    pIdx = chosen;
+  }
+
+  return spliceBridge(outer, pIdx, holeCW, mIdx);
+}
+
+function spliceBridge(outer, pIdx, holeCW, mIdx) {
+  const hn = holeCW.length;
+  const merged = [];
+  for (let i = 0; i <= pIdx; i++) merged.push(outer[i]);
+  for (let k = 0; k < hn; k++) merged.push(holeCW[(mIdx + k) % hn]);
+  merged.push(holeCW[mIdx]);
+  merged.push(outer[pIdx]);
+  for (let i = pIdx + 1; i < outer.length; i++) merged.push(outer[i]);
+  return merged;
+}
+
+/**
+ * Triangulate a 2D polygon with optional interior holes into flat triangle vertex list
+ * `[[x0,y0], [x1,y1], [x2,y2], ...]` (every triple is CCW).
+ */
+export function triangulatePolygon2D(outerPts, holeLoops = []) {
+  let poly = ensureCCW(dedupeLoop(outerPts));
+  if (poly.length < 3) return [];
+
+  // Filter & sort holes by descending rightmost X so bridges never intersect subsequent holes
+  const validHoles = [];
+  for (const h of holeLoops) {
+    const clean = ensureCW(dedupeLoop(h));
+    if (clean.length < 3) continue;
+    let maxX = -Infinity;
+    for (const p of clean) if (p[0] > maxX) maxX = p[0];
+    validHoles.push({ pts: clean, maxX });
+  }
+  validHoles.sort((a, b) => b.maxX - a.maxX);
+
+  for (const h of validHoles) {
+    poly = bridgeHoleIntoOuter(poly, h.pts);
+  }
+
+  // Ear-clipping on merged simple polygon (index list into `poly`)
+  const indices = poly.map((_, i) => i);
+  const tris = [];
+  let guard = indices.length * indices.length + 100;
+
+  while (indices.length > 3 && guard-- > 0) {
+    const m = indices.length;
+    let earFound = false;
+
+    for (let i = 0; i < m; i++) {
+      const iPrev = indices[(i + m - 1) % m];
+      const iCur = indices[i];
+      const iNext = indices[(i + 1) % m];
+      const a = poly[iPrev];
+      const b = poly[iCur];
+      const c = poly[iNext];
+
+      const area = cross2D(a[0], a[1], b[0], b[1], c[0], c[1]);
+      if (area <= 1e-9) {
+        // Collinear or reflex; remove zero-area spike if collinear with identical endpoints
+        if (Math.abs(area) <= 1e-9 && Math.hypot(a[0] - c[0], a[1] - c[1]) < 1e-7) {
+          indices.splice(i, 1);
+          earFound = true;
+          break;
+        }
+        continue;
+      }
+
+      let containsAny = false;
+      for (let j = 0; j < m; j++) {
+        const idx = indices[j];
+        if (idx === iPrev || idx === iCur || idx === iNext) continue;
+        const p = poly[idx];
+        // Ignore bridge duplicate vertices coinciding with ear corners
+        if (
+          (Math.abs(p[0] - a[0]) < 1e-7 && Math.abs(p[1] - a[1]) < 1e-7) ||
+          (Math.abs(p[0] - b[0]) < 1e-7 && Math.abs(p[1] - b[1]) < 1e-7) ||
+          (Math.abs(p[0] - c[0]) < 1e-7 && Math.abs(p[1] - c[1]) < 1e-7)
+        ) {
+          continue;
+        }
+        if (pointInTri2D(p[0], p[1], a[0], a[1], b[0], b[1], c[0], c[1])) {
+          containsAny = true;
+          break;
+        }
+      }
+
+      if (!containsAny) {
+        tris.push(a, b, c);
+        indices.splice(i, 1);
+        earFound = true;
+        break;
+      }
+    }
+
+    if (!earFound) {
+      // Relaxed collinear pruning pass to recover from tight tangential bridges
+      let pruned = false;
+      for (let i = 0; i < indices.length; i++) {
+        const a = poly[indices[(i + indices.length - 1) % indices.length]];
+        const b = poly[indices[i]];
+        const c = poly[indices[(i + 1) % indices.length]];
+        if (Math.abs(cross2D(a[0], a[1], b[0], b[1], c[0], c[1])) < 1e-5) {
+          indices.splice(i, 1);
+          pruned = true;
+          break;
+        }
+      }
+      if (!pruned) {
+        // Clip shallowest convex ear to guarantee termination
+        let bestI = 0, bestArea = -Infinity;
+        for (let i = 0; i < indices.length; i++) {
+          const a = poly[indices[(i + indices.length - 1) % indices.length]];
+          const b = poly[indices[i]];
+          const c = poly[indices[(i + 1) % indices.length]];
+          const ar = cross2D(a[0], a[1], b[0], b[1], c[0], c[1]);
+          if (ar > bestArea) { bestArea = ar; bestI = i; }
+        }
+        const m2 = indices.length;
+        tris.push(
+          poly[indices[(bestI + m2 - 1) % m2]],
+          poly[indices[bestI]],
+          poly[indices[(bestI + 1) % m2]]
+        );
+        indices.splice(bestI, 1);
+      }
+    }
+  }
+
+  if (indices.length === 3) {
+    const a = poly[indices[0]], b = poly[indices[1]], c = poly[indices[2]];
+    if (cross2D(a[0], a[1], b[0], b[1], c[0], c[1]) > 1e-9) {
+      tris.push(a, b, c);
+    }
+  }
+  return tris;
+}
+
+/* ===== MESH ACCUMULATOR HELPER ===== */
+
+class MeshBuilder {
+  constructor(edgeColor) {
+    this.tris = [];
+    this.edges = [];
+    this.ec = edgeColor;
+  }
+
+  addTri(ax, ay, az, nax, nay, naz, bx, by, bz, nbx, nby, nbz, cx, cy, cz, ncx, ncy, ncz, col) {
+    const [r, g, b] = col;
+    this.tris.push(
+      ax, ay, az, nax, nay, naz, r, g, b,
+      bx, by, bz, nbx, nby, nbz, r, g, b,
+      cx, cy, cz, ncx, ncy, ncz, r, g, b
+    );
+  }
+
+  addFlatTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz, col) {
+    this.addTri(ax, ay, az, nx, ny, nz, bx, by, bz, nx, ny, nz, cx, cy, cz, nx, ny, nz, col);
+  }
+
+  addFlatQuad(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, nx, ny, nz, col) {
+    this.addFlatTri(ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz, col);
+    this.addFlatTri(ax, ay, az, cx, cy, cz, dx, dy, dz, nx, ny, nz, col);
+  }
+
+  addEdge(ax, ay, az, bx, by, bz, col = this.ec) {
+    const [r, g, b] = col;
+    this.edges.push(ax, ay, az, r, g, b, bx, by, bz, r, g, b);
+  }
+
+  addEdgeLoop2D(pts, z, col = this.ec) {
+    const n = pts.length;
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      this.addEdge(a[0], a[1], z, b[0], b[1], z, col);
+    }
+  }
+
+  /**
+   * Add a horizontal triangulated face at elevation `z`.
+   * `up = true` -> +Z normal (CCW); `up = false` -> -Z normal (reversed winding).
+   */
+  addHorizontalFace(outerCCW, holesCCW, z, up, col) {
+    const tris = triangulatePolygon2D(outerCCW, holesCCW);
+    const nz = up ? 1 : -1;
+    for (let i = 0; i < tris.length; i += 3) {
+      const a = tris[i], b = tris[i + 1], c = tris[i + 2];
+      if (up) {
+        this.addFlatTri(a[0], a[1], z, b[0], b[1], z, c[0], c[1], z, 0, 0, nz, col);
+      } else {
+        this.addFlatTri(a[0], a[1], z, c[0], c[1], z, b[0], b[1], z, 0, 0, nz, col);
+      }
+    }
+  }
+
+  /**
+   * Extrude a CCW 2D loop vertically between `zBot` and `zTop`.
+   * - `outward = true`: exterior wall (normal points outward from CCW loop, e.g. outer part / boss).
+   * - `outward = false`: interior cavity wall (normal points inward, e.g. pocket / hole).
+   * Automatically uses smooth vertex normals across shallow curved arcs (< 35 deg corner)
+   * and crisp faceted normals across sharp 90-deg corners!
+   */
+  addExtrudedWall(loopCCW, zBot, zTop, outward, col, emitVerticalCreases = false) {
+    if (zTop <= zBot + 1e-4) return;
+    const pts = ensureCCW(loopCCW);
+    const n = pts.length;
+    if (n < 3) return;
+    const sign = outward ? 1 : -1;
+
+    // Precompute edge normals
+    const edgeN = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy) || 1;
+      // For CCW loop, outward normal is (+dy/len, -dx/len)
+      edgeN[i] = [(dy / len) * sign, (-dx / len) * sign];
+    }
+
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const nCur = edgeN[i];
+      const nPrev = edgeN[(i + n - 1) % n];
+      const nNext = edgeN[(i + 1) % n];
+
+      // Smooth normal at vertex A if angle to prev edge is smooth (dot > 0.80, i.e. < ~37 deg)
+      let nax = nCur[0], nay = nCur[1];
+      const sharpA = nCur[0] * nPrev[0] + nCur[1] * nPrev[1] < 0.80;
+      if (!sharpA) {
+        nax = nCur[0] + nPrev[0];
+        nay = nCur[1] + nPrev[1];
+        const l = Math.hypot(nax, nay) || 1;
+        nax /= l; nay /= l;
+      } else if (emitVerticalCreases) {
+        this.addEdge(a[0], a[1], zBot, a[0], a[1], zTop);
+      }
+
+      let nbx = nCur[0], nby = nCur[1];
+      const sharpB = nCur[0] * nNext[0] + nCur[1] * nNext[1] < 0.80;
+      if (!sharpB) {
+        nbx = nCur[0] + nNext[0];
+        nby = nCur[1] + nNext[1];
+        const l = Math.hypot(nbx, nby) || 1;
+        nbx /= l; nby /= l;
+      }
+
+      if (outward) {
+        // CCW outward winding: (a, zBot) -> (b, zBot) -> (b, zTop) -> (a, zTop)
+        this.addTri(a[0], a[1], zBot, nax, nay, 0, b[0], b[1], zBot, nbx, nby, 0, b[0], b[1], zTop, nbx, nby, 0, col);
+        this.addTri(a[0], a[1], zBot, nax, nay, 0, b[0], b[1], zTop, nbx, nby, 0, a[0], a[1], zTop, nax, nay, 0, col);
+      } else {
+        // CCW inward winding: (b, zBot) -> (a, zBot) -> (a, zTop) -> (b, zTop)
+        this.addTri(b[0], b[1], zBot, nbx, nby, 0, a[0], a[1], zBot, nax, nay, 0, a[0], a[1], zTop, nax, nay, 0, col);
+        this.addTri(b[0], b[1], zBot, nbx, nby, 0, a[0], a[1], zTop, nax, nay, 0, b[0], b[1], zTop, nbx, nby, 0, col);
+      }
+    }
+  }
+
+  /**
+   * Add a 45-degree beveled chamfer ribbon between two matching-length CCW loops
+   * (`lowerPts` at `zLower` and `upperPts` at `zUpper`).
+   * `outward = true` for outer perimeter bevels (upper is inset); `outward = false` for inner pocket bevels (upper is outset).
+   */
+  addChamferRibbon(lowerPts, zLower, upperPts, zUpper, outward, col) {
+    const n = Math.min(lowerPts.length, upperPts.length);
+    if (n < 3) return;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const la = lowerPts[i], lb = lowerPts[j];
+      const ua = upperPts[i], ub = upperPts[j];
+      // Outward/inward bevel normal computed from cross product of quad edges
+      const ux = lb[0] - la[0], uy = lb[1] - la[1], uz = 0;
+      const vx = ua[0] - la[0], vy = ua[1] - la[1], vz = zUpper - zLower;
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      if (!outward) { nx = -nx; ny = -ny; nz = -nz; }
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len; ny /= len; nz /= len;
+      if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+
+      if (outward) {
+        this.addFlatQuad(la[0], la[1], zLower, lb[0], lb[1], zLower, ub[0], ub[1], zUpper, ua[0], ua[1], zUpper, nx, ny, nz, col);
+      } else {
+        this.addFlatQuad(lb[0], lb[1], zLower, la[0], la[1], zLower, ua[0], ua[1], zUpper, ub[0], ub[1], zUpper, nx, ny, nz, col);
+      }
+    }
+  }
+
+  addSolidBox(x0, x1, y0, y1, z0, z1, col, emitEdges = true) {
+    // +Z top
+    this.addFlatQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, col);
+    // -Z bottom
+    this.addFlatQuad(x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1, col);
+    // +X east
+    this.addFlatQuad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0, col);
+    // -X west
+    this.addFlatQuad(x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, -1, 0, 0, col);
+    // +Y north
+    this.addFlatQuad(x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1, 0, 1, 0, col);
+    // -Y south
+    this.addFlatQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0, col);
+
+    if (emitEdges) {
+      const e = [
+        [x0, y0, z0, x1, y0, z0], [x1, y0, z0, x1, y1, z0], [x1, y1, z0, x0, y1, z0], [x0, y1, z0, x0, y0, z0],
+        [x0, y0, z1, x1, y0, z1], [x1, y0, z1, x1, y1, z1], [x1, y1, z1, x0, y1, z1], [x0, y1, z1, x0, y0, z1],
+        [x0, y0, z0, x0, y0, z1], [x1, y0, z0, x1, y0, z1], [x1, y1, z0, x1, y1, z1], [x0, y1, z0, x0, y1, z1],
+      ];
+      for (const s of e) this.addEdge(s[0], s[1], s[2], s[3], s[4], s[5]);
+    }
+  }
+
+  finish() {
+    return {
+      triData: new Float32Array(this.tris),
+      triCount: this.tris.length / 9,
+      edgeData: new Float32Array(this.edges),
+      edgeCount: this.edges.length / 6,
+    };
+  }
+}
+
+/* ===== 3-AXIS MILL PROGRESSIVE CAD SOLID BUILDER ===== */
+
+function contourSignature(c) {
+  if (!c) return '';
+  if (c.shape === 'rect') return `r:${(c.cx || 0).toFixed(2)},${(c.cy || 0).toFixed(2)},${(c.w || 0).toFixed(2)},${(c.h || 0).toFixed(2)},${(c.corner_rad || 0).toFixed(2)}`;
+  if (c.shape === 'circle') return `c:${(c.cx || 0).toFixed(2)},${(c.cy || 0).toFixed(2)},${(c.dia || 0).toFixed(2)}`;
+  return `p:${(c.pts || []).length}`;
+}
+
+function getEdgeColor(theme) {
+  return theme === 'light' ? [0.12, 0.17, 0.24] : [0.10, 0.15, 0.22];
+}
+
+/**
+ * Evaluate active CAD events up to `fullCount` and generate a smooth, watertight B-Rep
+ * triangle mesh + crisp dark CAD feature edges.
+ */
+export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  const [xMin, yMin, zMin] = cad.stock_min || M.stock_min;
+  const [xMax, yMax, zMax] = cad.stock_max || M.stock_max;
+
+  // Material palette (clean CAD machined aluminum/steel look)
+  const COL_RAW_TOP = [0.71, 0.75, 0.80];
+  const COL_FACED_TOP = [0.83, 0.87, 0.91];
+  const COL_POCKET_FLOOR = [0.68, 0.78, 0.86];
+  const COL_TAB_TOP = [0.62, 0.72, 0.81];
+  const COL_WALL = [0.60, 0.70, 0.79];
+  const COL_BOSS_WALL = [0.72, 0.80, 0.87];
+  const COL_CHAMFER = [0.88, 0.93, 0.97];
+  const COL_HOLE_WALL = [0.46, 0.56, 0.66];
+  const COL_TAP_WALL = [0.38, 0.49, 0.62];
+  const COL_SKIRT = [0.46, 0.52, 0.59];
+  const COL_BOTTOM = [0.34, 0.39, 0.46];
+
+  const events = Array.isArray(cad.events) ? cad.events : [];
+  const activeEvents = events.filter((ev) => (ev.at_segment ?? 0) <= fullCount);
+
+  // Special case: Horizontal cylindrical shaft stock along X (e.g. Drive_Shaft_Op2_Flats)
+  if (cad.stock_form === 'cylinder_x') {
+    return buildCadCylinderXMesh(cad, activeEvents, xMin, xMax, theme);
+  }
+
+  // 1. Reduce active events into clean geometric state at `fullCount`
+  let zTop = zMax;
+  let wasFaced = false;
+  let outerProfile = null; // { contour, zBottom, wallAlw }
+  const pocketsMap = new Map(); // sig -> { boundary, wallAlw, zFloor, islands: Map<sig, {contour, wallAlw}>, edgeBreak: 0 }
+  let outerEdgeBreak = 0;
+  const holesMap = new Map(); // "x,y" -> composite hole
+
+  for (const ev of activeEvents) {
+    if (ev.kind === 'face') {
+      if (typeof ev.z_new === 'number' && ev.z_new < zTop) {
+        zTop = ev.z_new;
+        wasFaced = true;
+      }
+    } else if (ev.kind === 'outer_profile' && ev.contour) {
+      const alw = Math.max(0, ev.wall_alw || 0);
+      const zb = typeof ev.z_bottom === 'number' ? ev.z_bottom : zMin;
+      if (!outerProfile) {
+        outerProfile = { contour: ev.contour, zBottom: zb, wallAlw: alw };
+      } else {
+        outerProfile.zBottom = Math.min(outerProfile.zBottom, zb);
+        outerProfile.wallAlw = Math.min(outerProfile.wallAlw, alw);
+      }
+    } else if (ev.kind === 'pocket' && ev.boundary) {
+      const sig = contourSignature(ev.boundary);
+      const wallAlw = Math.max(0, ev.wall_alw || 0);
+      const floorAlw = Math.max(0, ev.floor_alw || 0);
+      const effFloor = (typeof ev.z_bottom === 'number' ? ev.z_bottom : zTop - 5) + floorAlw;
+      let pkt = pocketsMap.get(sig);
+      if (!pkt) {
+        pkt = {
+          boundary: ev.boundary,
+          wallAlw,
+          zFloor: effFloor,
+          islands: new Map(),
+          edgeBreak: 0,
+        };
+        pocketsMap.set(sig, pkt);
+      } else {
+        pkt.zFloor = Math.min(pkt.zFloor, effFloor);
+        pkt.wallAlw = Math.min(pkt.wallAlw, wallAlw);
+      }
+      if (Array.isArray(ev.islands)) {
+        for (const isl of ev.islands) {
+          const isig = contourSignature(isl);
+          const curIsl = pkt.islands.get(isig);
+          if (!curIsl) {
+            pkt.islands.set(isig, { contour: isl, wallAlw });
+          } else {
+            curIsl.wallAlw = Math.min(curIsl.wallAlw, wallAlw);
+          }
+        }
+      }
+    } else if (ev.kind === 'edge_break' && ev.contour) {
+      const sz = Math.max(0, ev.size || 0);
+      if (sz <= 0.01) continue;
+      if (ev.side === 'inside') {
+        const sig = contourSignature(ev.contour);
+        const pkt = pocketsMap.get(sig);
+        if (pkt) pkt.edgeBreak = Math.max(pkt.edgeBreak, sz);
+      } else {
+        outerEdgeBreak = Math.max(outerEdgeBreak, sz);
+      }
+    } else if (ev.kind === 'hole') {
+      const hx = ev.x || 0;
+      const hy = ev.y || 0;
+      const key = `${Math.round(hx * 20) / 20},${Math.round(hy * 20) / 20}`;
+      let h = holesMap.get(key);
+      if (!h) {
+        h = {
+          x: hx,
+          y: hy,
+          zTop: typeof ev.z_top === 'number' ? ev.z_top : zTop,
+          spotDia: 0,
+          spotDepth: 0,
+          spotAngle: 90,
+          cylDia: 0,
+          cylDepth: 0,
+          tipAngle: 118,
+          isTapped: false,
+        };
+        holesMap.set(key, h);
+      }
+      const d = ev.dia || 5;
+      const dep = Math.max(0.1, ev.depth || 5);
+      const kind = ev.hole_kind || 'drill';
+      if (kind === 'spot' || kind === 'countersink') {
+        // Effective top bevel diameter at zTop for 90 deg cone is min(toolDia, 2*depth)
+        const ang = ev.tip_angle_deg || 90;
+        const coneTopDia = Math.min(d, 2 * dep * Math.tan(((ang * 0.5) * Math.PI) / 180));
+        if (coneTopDia > h.spotDia) {
+          h.spotDia = coneTopDia;
+          h.spotDepth = dep;
+          h.spotAngle = ang;
+        }
+      } else {
+        if (d > h.cylDia) h.cylDia = d;
+        if (dep > h.cylDepth) {
+          h.cylDepth = dep;
+          h.tipAngle = ev.tip_angle_deg || (kind === 'drill' ? 118 : 180);
+        }
+        if (kind === 'tap') h.isTapped = true;
+      }
+    }
+  }
+
+  // Clamp zTop cleanly
+  zTop = clamp(zTop, zMin + 0.5, zMax);
+  const topColor = wasFaced ? COL_FACED_TOP : COL_RAW_TOP;
+
+  // Stock rectangular loop (CCW)
+  const stockRect = [
+    [xMin, yMin],
+    [xMax, yMin],
+    [xMax, yMax],
+    [xMin, yMax],
+  ];
+
+  // Outer part loop (if outer_profile has run)
+  const hasOuter = Boolean(outerProfile);
+  const outerLoop = hasOuter
+    ? tessellateContour2D(outerProfile.contour, outerProfile.wallAlw, { arcSegs: 14, circleSegs: 56 })
+    : stockRect;
+  const zOuterBot = hasOuter ? clamp(outerProfile.zBottom, zMin, zTop - 0.1) : zMin;
+  const hasCarrierTab = hasOuter && zOuterBot > zMin + 0.05;
+
+  // Outer chamfer ribbon (45 deg bevel on outer silhouette)
+  const effOuterCh = hasOuter && outerEdgeBreak > 0.02 ? Math.min(outerEdgeBreak, (zTop - zOuterBot) * 0.45) : 0;
+  const outerTopRimLoop = effOuterCh > 0
+    ? tessellateContour2D(outerProfile.contour, outerProfile.wallAlw - effOuterCh, { arcSegs: 14, circleSegs: 56 })
+    : outerLoop;
+
+  // Build pocket loops & island loops
+  const pocketEntries = [];
+  for (const pkt of pocketsMap.values()) {
+    const zFloor = clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
+    const pktLoop = tessellateContour2D(pkt.boundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (zTop - zFloor) * 0.45) : 0;
+    const pktTopRimLoop = effInCh > 0
+      ? tessellateContour2D(pkt.boundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
+      : pktLoop;
+
+    const islands = [];
+    for (const isl of pkt.islands.values()) {
+      const islLoop = tessellateContour2D(isl.contour, isl.wallAlw, { arcSegs: 14, circleSegs: 56 });
+      islands.push({ loop: islLoop, contour: isl.contour, holes: [] });
+    }
+    pocketEntries.push({
+      zFloor,
+      loop: pktLoop,
+      topRimLoop: pktTopRimLoop,
+      effInCh,
+      islands,
+      floorHoles: [],
+    });
+  }
+
+  // Classify each composite hole onto its host horizontal surface (top face, island top, or pocket floor)
+  const topFaceHoles = [];
+  const bottomThroughHoles = [];
+  const holeMeshList = [];
+
+  for (const h of holesMap.values()) {
+    // Determine effective top radius (countersink/spot top vs cylindrical bore)
+    const rCyl = h.cylDia > 0 ? h.cylDia * 0.5 : 0;
+    const rSpot = h.spotDia > 0 ? h.spotDia * 0.5 : 0;
+    const rRim = Math.max(rCyl, rSpot, 0.5);
+    if (rRim <= 0.1) continue;
+
+    // Find host surface elevation
+    let hostZ = zTop;
+    let targetHoleList = topFaceHoles;
+    for (const pe of pocketEntries) {
+      if (pointInPolygon2D(h.x, h.y, pe.loop)) {
+        const hitIsl = pe.islands.find((isl) => pointInPolygon2D(h.x, h.y, isl.loop));
+        if (hitIsl) {
+          hostZ = zTop;
+          targetHoleList = hitIsl.holes;
+        } else {
+          hostZ = pe.zFloor;
+          targetHoleList = pe.floorHoles;
+        }
+        break;
+      }
+    }
+
+    const rimLoop = tessellateContour2D(
+      { shape: 'circle', cx: h.x, cy: h.y, dia: rRim * 2 },
+      0,
+      { circleSegs: 36 }
+    );
+    targetHoleList.push(rimLoop);
+
+    const effDepth = Math.max(h.cylDepth, h.spotDepth);
+    const holeBotZ = hostZ - effDepth;
+    const isThrough = rCyl > 0.1 && holeBotZ <= zMin + 0.05;
+    if (isThrough) {
+      const botLoop = tessellateContour2D(
+        { shape: 'circle', cx: h.x, cy: h.y, dia: rCyl * 2 },
+        0,
+        { circleSegs: 36 }
+      );
+      bottomThroughHoles.push(botLoop);
+    }
+
+    holeMeshList.push({
+      x: h.x,
+      y: h.y,
+      hostZ,
+      rRim,
+      rCyl,
+      rSpot,
+      spotDepth: h.spotDepth,
+      spotAngle: h.spotAngle,
+      cylDepth: h.cylDepth,
+      tipAngle: h.tipAngle,
+      isTapped: h.isTapped,
+      isThrough,
+      rimLoop,
+    });
+  }
+
+  // 2. Emit Top Face (z = zTop) minus pockets & top-face holes
+  const topHoles = [...pocketEntries.map((pe) => pe.topRimLoop), ...topFaceHoles];
+  mb.addHorizontalFace(outerTopRimLoop, topHoles, zTop, true, topColor);
+  mb.addEdgeLoop2D(outerTopRimLoop, zTop);
+
+  // 3. Outer Chamfer Ribbon + Outer Vertical Wall
+  if (effOuterCh > 0) {
+    mb.addChamferRibbon(outerLoop, zTop - effOuterCh, outerTopRimLoop, zTop, true, COL_CHAMFER);
+    mb.addEdgeLoop2D(outerLoop, zTop - effOuterCh);
+  }
+  mb.addExtrudedWall(outerLoop, zOuterBot, zTop - effOuterCh, true, hasOuter ? COL_WALL : COL_SKIRT, !hasOuter);
+  mb.addEdgeLoop2D(outerLoop, zOuterBot);
+
+  // 4. Carrier Tab Lower Base & Step Shoulder (when outer profile stops above zMin)
+  if (hasCarrierTab) {
+    mb.addHorizontalFace(stockRect, [outerLoop], zOuterBot, true, COL_TAB_TOP);
+    mb.addEdgeLoop2D(stockRect, zOuterBot);
+    mb.addExtrudedWall(stockRect, zMin, zOuterBot, true, COL_SKIRT, true);
+    mb.addHorizontalFace(stockRect, bottomThroughHoles, zMin, false, COL_BOTTOM);
+    mb.addEdgeLoop2D(stockRect, zMin);
+  } else {
+    mb.addHorizontalFace(outerLoop, bottomThroughHoles, zMin, false, COL_BOTTOM);
+    mb.addEdgeLoop2D(outerLoop, zMin);
+  }
+
+  // 5. Pockets, Inner Chamfer Ribbons, Floors, and Islands (e.g. Ø26mm center_boss)
+  for (const pe of pocketEntries) {
+    mb.addEdgeLoop2D(pe.topRimLoop, zTop);
+    if (pe.effInCh > 0) {
+      mb.addChamferRibbon(pe.loop, zTop - pe.effInCh, pe.topRimLoop, zTop, false, COL_CHAMFER);
+      mb.addEdgeLoop2D(pe.loop, zTop - pe.effInCh);
+    }
+    mb.addExtrudedWall(pe.loop, pe.zFloor, zTop - pe.effInCh, false, COL_WALL, false);
+    mb.addEdgeLoop2D(pe.loop, pe.zFloor);
+
+    // Pocket floor minus islands and any floor holes
+    const floorCutouts = [...pe.islands.map((isl) => isl.loop), ...pe.floorHoles];
+    mb.addHorizontalFace(pe.loop, floorCutouts, pe.zFloor, true, COL_POCKET_FLOOR);
+
+    // Islands standing cleanly up to zTop
+    for (const isl of pe.islands) {
+      mb.addExtrudedWall(isl.loop, pe.zFloor, zTop, true, COL_BOSS_WALL, false);
+      mb.addHorizontalFace(isl.loop, isl.holes, zTop, true, topColor);
+      mb.addEdgeLoop2D(isl.loop, zTop);
+      mb.addEdgeLoop2D(isl.loop, pe.zFloor);
+    }
+  }
+
+  // 6. Composite Holes (optional 90-deg spot/countersink cone + smooth bore wall + 118-deg tip / through)
+  for (const hm of holeMeshList) {
+    const segs = 36;
+    const wallCol = hm.isTapped ? COL_TAP_WALL : COL_HOLE_WALL;
+    mb.addEdgeLoop2D(hm.rimLoop, hm.hostZ);
+
+    let cylTopZ = hm.hostZ;
+
+    // Countersink / spot-drill conical entrance bevel
+    if (hm.rSpot > hm.rCyl + 0.05) {
+      const tanHalf = Math.tan(((hm.spotAngle * 0.5) * Math.PI) / 180);
+      const bevelH = hm.rCyl > 0.05
+        ? (hm.rSpot - hm.rCyl) / Math.max(0.2, tanHalf)
+        : hm.spotDepth;
+      const zStep = Math.max(zMin + 0.02, hm.hostZ - bevelH);
+      const rInner = hm.rCyl > 0.05 ? hm.rCyl : 0;
+
+      if (rInner > 0.05) {
+        const innerLoop = tessellateContour2D({ shape: 'circle', cx: hm.x, cy: hm.y, dia: rInner * 2 }, 0, { circleSegs: segs });
+        mb.addChamferRibbon(innerLoop, zStep, hm.rimLoop, hm.hostZ, false, COL_CHAMFER);
+        mb.addEdgeLoop2D(innerLoop, zStep);
+        cylTopZ = zStep;
+      } else {
+        // Pure spot-drill cone (no drill yet)
+        addConicalHoleBottom(mb, hm.x, hm.y, hm.rSpot, hm.hostZ, zStep, segs, COL_CHAMFER);
+        continue;
+      }
+    }
+
+    // Smooth cylindrical bore wall
+    if (hm.rCyl > 0.05) {
+      const cylLoop = tessellateContour2D({ shape: 'circle', cx: hm.x, cy: hm.y, dia: hm.rCyl * 2 }, 0, { circleSegs: segs });
+      const targetBot = hm.hostZ - hm.cylDepth;
+
+      if (hm.isThrough) {
+        mb.addExtrudedWall(cylLoop, zMin, cylTopZ, false, wallCol, false);
+        mb.addEdgeLoop2D(cylLoop, zMin);
+      } else {
+        const hasConeTip = hm.tipAngle < 175;
+        const tipH = hasConeTip
+          ? hm.rCyl / Math.tan(((hm.tipAngle * 0.5) * Math.PI) / 180)
+          : 0;
+        const wallBotZ = clamp(targetBot + tipH, zMin + 0.05, cylTopZ);
+        if (cylTopZ > wallBotZ + 0.02) {
+          mb.addExtrudedWall(cylLoop, wallBotZ, cylTopZ, false, wallCol, false);
+        }
+        if (hasConeTip) {
+          const tipZ = clamp(targetBot, zMin + 0.02, wallBotZ);
+          addConicalHoleBottom(mb, hm.x, hm.y, hm.rCyl, wallBotZ, tipZ, segs, wallCol);
+        } else {
+          mb.addHorizontalFace(cylLoop, [], wallBotZ, true, wallCol);
+          mb.addEdgeLoop2D(cylLoop, wallBotZ);
+        }
+      }
+    }
+  }
+
+  return mb.finish();
+}
+
+function addConicalHoleBottom(mb, cx, cy, rad, zTop, zTip, segs, col) {
+  const dz = Math.max(0.05, zTop - zTip);
+  const slant = Math.hypot(rad, dz);
+  const nr = dz / slant;
+  const nz = rad / slant;
+
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const am = (a0 + a1) * 0.5;
+    const cm = Math.cos(am), sm = Math.sin(am);
+
+    // Inward-facing conical triangle (pointing upward & inward into hole)
+    mb.addTri(
+      cx + c1 * rad, cy + s1 * rad, zTop, -c1 * nr, -s1 * nr, nz,
+      cx + c0 * rad, cy + s0 * rad, zTop, -c0 * nr, -s0 * nr, nz,
+      cx, cy, zTip, -cm * nr, -sm * nr, nz,
+      col
+    );
+  }
+}
+
+/**
+ * Exact analytical horizontal cylindrical bar along X with symmetric/asymmetric milled wrench flats
+ * (e.g. Drive_Shaft_Op2_Flats).
+ */
+function buildCadCylinderXMesh(cad, activeEvents, xMin, xMax, theme) {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  const R = (cad.stock_dia_mm || 42) * 0.5;
+  const COL_CYL = [0.76, 0.81, 0.86];
+  const COL_FLAT = [0.85, 0.90, 0.94];
+  const COL_STEP = [0.64, 0.72, 0.80];
+
+  // Collect active flat cuts
+  const flats = activeEvents.filter((e) => e.kind === 'flat_cut');
+
+  // Collect X breakpoints so the cylinder splits cleanly at flat boundaries
+  const xSet = new Set([xMin, xMax]);
+  for (const f of flats) {
+    xSet.add(clamp(f.x_min, xMin, xMax));
+    xSet.add(clamp(f.x_max, xMin, xMax));
+  }
+  const xs = Array.from(xSet).sort((a, b) => a - b);
+
+  // Helper to build exact 2D YZ cross-section loop (CCW in Y-Z plane) at an X interval mid-point
+  const buildSectionYZ = (xMid) => {
+    let yPosCut = R + 1;
+    let yNegCut = -(R + 1);
+    let zCutBotPos = R + 1;
+    let zCutBotNeg = R + 1;
+
+    for (const f of flats) {
+      if (xMid >= f.x_min - 0.01 && xMid <= f.x_max + 0.01) {
+        if (f.y_plane > 0) {
+          yPosCut = Math.min(yPosCut, f.y_plane);
+          zCutBotPos = Math.min(zCutBotPos, f.z_bottom ?? -R);
+        } else if (f.y_plane < 0) {
+          yNegCut = Math.max(yNegCut, f.y_plane);
+          zCutBotNeg = Math.min(zCutBotNeg, f.z_bottom ?? -R);
+        }
+      }
+    }
+
+    // Build angle list with exact analytical chord intersections ±acos(yCut / R)
+    const segs = 64;
+    const rawAngles = [];
+    for (let i = 0; i < segs; i++) rawAngles.push((i / segs) * Math.PI * 2);
+    const pushChordAngles = (yVal) => {
+      if (Math.abs(yVal) < R - 1e-4) {
+        const a = Math.acos(clamp(yVal / R, -1, 1));
+        rawAngles.push(a, Math.PI * 2 - a);
+      }
+    };
+    if (yPosCut < R) pushChordAngles(yPosCut);
+    if (yNegCut > -R) pushChordAngles(yNegCut);
+    rawAngles.sort((a, b) => a - b);
+
+    const angles = [];
+    for (const a of rawAngles) {
+      if (angles.length === 0 || a - angles[angles.length - 1] > 1e-5) {
+        if (Math.PI * 2 - a > 1e-5 || angles.length === 0) angles.push(a);
+      }
+    }
+
+    const pts = [];
+    for (const a of angles) {
+      let y = Math.cos(a) * R;
+      let z = Math.sin(a) * R;
+      let onFlat = 0;
+      if (y >= yPosCut - 1e-4 && z >= zCutBotPos - 0.05) { y = yPosCut; onFlat = 1; }
+      if (y <= yNegCut + 1e-4 && z >= zCutBotNeg - 0.05) { y = yNegCut; onFlat = -1; }
+      pts.push([y, z, onFlat]);
+    }
+    return pts;
+  };
+
+  // Emit each axial band [xs[k], xs[k+1]]
+  let prevSec = null;
+  for (let k = 0; k < xs.length - 1; k++) {
+    const xa = xs[k], xb = xs[k + 1];
+    if (xb - xa < 0.02) continue;
+    const sec = buildSectionYZ((xa + xb) * 0.5);
+    const n = sec.length;
+
+    // Longitudinal skin
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const p0 = sec[i], p1 = sec[j];
+      if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1e-5) continue;
+      const isFlat = p0[2] !== 0 && p0[2] === p1[2];
+      const col = isFlat ? COL_FLAT : COL_CYL;
+
+      let n0y, n0z, n1y, n1z;
+      if (isFlat) {
+        n0y = p0[2]; n0z = 0;
+        n1y = p0[2]; n1z = 0;
+      } else {
+        const l0 = Math.hypot(p0[0], p0[1]) || 1;
+        const l1 = Math.hypot(p1[0], p1[1]) || 1;
+        n0y = p0[0] / l0; n0z = p0[1] / l0;
+        n1y = p1[0] / l1; n1z = p1[1] / l1;
+      }
+
+      // Outward CCW winding: (+T) x (+X) = +R outward normal
+      mb.addTri(xa, p0[0], p0[1], 0, n0y, n0z, xb, p1[0], p1[1], 0, n1y, n1z, xb, p0[0], p0[1], 0, n0y, n0z, col);
+      mb.addTri(xa, p0[0], p0[1], 0, n0y, n0z, xa, p1[0], p1[1], 0, n1y, n1z, xb, p1[0], p1[1], 0, n1y, n1z, col);
+
+      // Longitudinal crisp crease edges where flat meets cylinder
+      if (p0[2] !== p1[2]) {
+        const creasePt = p0[2] !== 0 ? p0 : p1;
+        mb.addEdge(xa, creasePt[0], creasePt[1], xb, creasePt[0], creasePt[1]);
+      }
+    }
+
+    // End cap or step shoulder at xa
+    const cap2D = sec.map((p) => [p[0], p[1]]);
+    if (k === 0) {
+      const tris = triangulatePolygon2D(cap2D);
+      for (let t = 0; t < tris.length; t += 3) {
+        const a = tris[t], b = tris[t + 1], c = tris[t + 2];
+        mb.addFlatTri(xa, a[0], a[1], xa, c[0], c[1], xa, b[0], b[1], -1, 0, 0, COL_STEP);
+      }
+      for (let i = 0; i < n; i++) {
+        const a = cap2D[i], b = cap2D[(i + 1) % n];
+        mb.addEdge(xa, a[0], a[1], xa, b[0], b[1]);
+      }
+    } else if (prevSec) {
+      // Shoulder step between prevSec and sec at xa
+      const trisA = triangulatePolygon2D(prevSec.map((p) => [p[0], p[1]]));
+      for (let t = 0; t < trisA.length; t += 3) {
+        const a = trisA[t], b = trisA[t + 1], c = trisA[t + 2];
+        mb.addFlatTri(xa, a[0], a[1], xa, b[0], b[1], xa, c[0], c[1], 1, 0, 0, COL_STEP);
+      }
+      const trisB = triangulatePolygon2D(cap2D);
+      for (let t = 0; t < trisB.length; t += 3) {
+        const a = trisB[t], b = trisB[t + 1], c = trisB[t + 2];
+        mb.addFlatTri(xa, a[0], a[1], xa, c[0], c[1], xa, b[0], b[1], -1, 0, 0, COL_STEP);
+      }
+      for (let i = 0; i < n; i++) {
+        const a = cap2D[i], b = cap2D[(i + 1) % n];
+        mb.addEdge(xa, a[0], a[1], xa, b[0], b[1]);
+      }
+    }
+
+    // Final end cap at xb
+    if (k === xs.length - 2) {
+      const tris = triangulatePolygon2D(cap2D);
+      for (let t = 0; t < tris.length; t += 3) {
+        const a = tris[t], b = tris[t + 1], c = tris[t + 2];
+        mb.addFlatTri(xb, a[0], a[1], xb, b[0], b[1], xb, c[0], c[1], 1, 0, 0, COL_STEP);
+      }
+      for (let i = 0; i < n; i++) {
+        const a = cap2D[i], b = cap2D[(i + 1) % n];
+        mb.addEdge(xb, a[0], a[1], xb, b[0], b[1]);
+      }
+    }
+
+    prevSec = sec;
+  }
+
+  return mb.finish();
+}
+
+/* ===== 3D WORKHOLDING SOLIDS + CRISP EDGES (VISE JAWS & ACTIVE STRAP CLAMPS) ===== */
+
+export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  const [xMin, yMin, zMin] = M.stock_min;
+  const [xMax, yMax, zMax] = M.stock_max;
+
+  if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
+    const jz = M.jaw_top_z_mm;
+    const pad = 10.0;
+    const gap = 0.05;
+    const col = [0.76, 0.42, 0.16];
+    if (jz > zMin - 5.9) {
+      mb.addSolidBox(xMin - 4, xMax + 4, yMax + gap, yMax + gap + pad, zMin - 6, jz, col, true);
+      mb.addSolidBox(xMin - 4, xMax + 4, yMin - gap - pad, yMin - gap, zMin - 6, jz, col, true);
+    }
+  }
+
+  if (Array.isArray(M.clamps)) {
+    const col = [0.84, 0.46, 0.14];
+    for (const cl of M.clamps) {
+      const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
+      if (released) continue;
+      const zBot = cl.z_top > zMax + 0.25 ? zMax + 0.05 : zMax - 1.0;
+      const zTop = Math.max(zBot + 0.5, cl.z_top);
+      mb.addSolidBox(cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, col, true);
+    }
+  }
+
+  return mb.finish();
+}
+
+/* ===== LATHE 270-DEGREE 3D REVOLVED CUTAWAY CAD SOLID + 3 CHUCK JAWS ===== */
+
+/**
+ * Build a smooth 270° revolved 3D metallic shaft from Lathe `(z_bins, od, id)` with:
+ * - Smooth cylindrical & conical normals around world X axis (`x = z_mm`, `y = r*cos(a)`, `z = r*sin(a)`)
+ * - 90° cutaway window facing the front-upper camera quadrant (`[-90°..0°]` open; solid `[0°..270°]`)
+ * - Two flat cutaway cross-section planes shaded in warm bright machined steel
+ * - Crisp dark CAD edge loops on steps, grooves, bores, and cutaway boundaries
+ * - 3 solid shaded 3D chuck jaws spaced 120° apart gripping the raw bar OD inside `[jawZ0..jawZ1]`
+ */
+export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark') {
+  const ec = getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  const zBins = L.z_bins || [];
+  const nBins = zBins.length;
+  if (nBins < 2) return mb.finish();
+
+  const COL_OD = [0.78, 0.83, 0.88];
+  const COL_ID = [0.54, 0.64, 0.74];
+  const COL_END = [0.70, 0.76, 0.82];
+  const COL_CUTAWAY = [0.88, 0.78, 0.66]; // warm machined cross-section steel so internal bore pops!
+  const COL_JAW = [0.78, 0.43, 0.16];
+
+  // Downsample adjacent identical-radius bins so we get razor-sharp steps with compact triangles!
+  const runs = [];
+  let runStart = -1;
+  for (let i = 0; i < nBins; i++) {
+    const solid = od[i] - id[i] > 0.04;
+    if (solid && runStart === -1) runStart = i;
+    if (!solid && runStart !== -1) {
+      runs.push([runStart, i - 1]);
+      runStart = -1;
+    }
+  }
+  if (runStart !== -1) runs.push([runStart, nBins - 1]);
+
+  // 270-degree solid sweep: aStart = 0 (pointing +Y), aEnd = 1.5*PI (pointing -Z) -> opens front-lower/upper quadrant nicely
+  // Actually in our default Iso camera (yaw=-38°, pitch=+33°, camera looks from -Y/+Z toward origin):
+  // The front-upper quadrant facing the camera is y < 0, z > 0, i.e. angle in [90°..180°] (PI/2 .. PI)!
+  // So sweeping the SOLID from a0 = PI (180°) around to a1 = 2.5*PI (450° = 90°) leaves [90°..180°] open right toward the camera!!
+  const aStart = Math.PI;
+  const aSpan = Math.PI * 1.5; // 270 degrees
+  const slices = 48;
+  const angles = [];
+  for (let s = 0; s <= slices; s++) {
+    const a = aStart + (s / slices) * aSpan;
+    angles.push([a, Math.cos(a), Math.sin(a)]);
+  }
+
+  for (const [rStart, rEnd] of runs) {
+    // Keep only key Z stations where radius changes or every ~2mm for clean fast mesh
+    const stations = [rStart];
+    for (let i = rStart + 1; i < rEnd; i++) {
+      const prev = stations[stations.length - 1];
+      const dOd = Math.abs(od[i] - od[i - 1]) + Math.abs(od[i + 1] - od[i]);
+      const dId = Math.abs(id[i] - id[i - 1]) + Math.abs(id[i + 1] - id[i]);
+      if (dOd > 0.015 || dId > 0.015 || zBins[i] - zBins[prev] >= 2.5) {
+        stations.push(i);
+      }
+    }
+    if (stations[stations.length - 1] !== rEnd) stations.push(rEnd);
+
+    // 1. Revolved OD & ID skins + step edge rings
+    for (let k = 0; k < stations.length - 1; k++) {
+      const i0 = stations[k];
+      const i1 = stations[k + 1];
+      const x0 = zBins[i0], x1 = zBins[i1];
+      const r0 = od[i0], r1 = od[i1];
+      const ir0 = id[i0], ir1 = id[i1];
+
+      // OD skin normal slope
+      const dx = x1 - x0;
+      const dr = r1 - r0;
+      const len = Math.hypot(dx, dr) || 1;
+      const nx = -dr / len;
+      const nr = dx / len;
+
+      for (let s = 0; s < slices; s++) {
+        const [, c0, s0] = angles[s];
+        const [, c1, s1] = angles[s + 1];
+        // Outward CCW around +X: (+T) x (+X) = +R
+        mb.addTri(
+          x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
+          x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
+          x1, c0 * r1, s0 * r1, nx, c0 * nr, s0 * nr,
+          COL_OD
+        );
+        mb.addTri(
+          x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
+          x0, c1 * r0, s1 * r0, nx, c1 * nr, s1 * nr,
+          x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
+          COL_OD
+        );
+
+        // ID bore skin (inward facing: (+X) x (+T) = -R)
+        if (ir0 > 0.05 || ir1 > 0.05) {
+          const idr = ir1 - ir0;
+          const ilen = Math.hypot(dx, idr) || 1;
+          const inx = idr / ilen;
+          const inr = -dx / ilen;
+          mb.addTri(
+            x0, c0 * ir0, s0 * ir0, inx, c0 * inr, s0 * inr,
+            x1, c0 * ir1, s0 * ir1, inx, c0 * inr, s0 * inr,
+            x1, c1 * ir1, s1 * ir1, inx, c1 * inr, s1 * inr,
+            COL_ID
+          );
+          mb.addTri(
+            x0, c0 * ir0, s0 * ir0, inx, c0 * inr, s0 * inr,
+            x1, c1 * ir1, s1 * ir1, inx, c1 * inr, s1 * inr,
+            x0, c1 * ir0, s1 * ir0, inx, c1 * inr, s1 * inr,
+            COL_ID
+          );
+        }
+      }
+
+      // Crisp CAD circular arc edges whenever OD or ID steps noticeably
+      if (Math.abs(dr) > 0.25) {
+        for (let s = 0; s < slices; s++) {
+          const [, c0, s0] = angles[s];
+          const [, c1, s1] = angles[s + 1];
+          mb.addEdge(x0, c0 * r0, s0 * r0, x0, c1 * r0, s1 * r0);
+          mb.addEdge(x1, c0 * r1, s0 * r1, x1, c1 * r1, s1 * r1);
+        }
+      }
+
+      // Two flat 90° cutaway cross-section planes at angle[0] (180°, normal +Z) & angle[slices] (90°, normal -Y)
+      const [, ca0, sa0] = angles[0]; // (-1, 0) -> plane z = 0, y <= 0, outward normal (0, 0, +1): (+X) x (+Y) = +Z
+      mb.addFlatQuad(
+        x0, ca0 * r0, sa0 * r0,
+        x1, ca0 * r1, sa0 * r1,
+        x1, ca0 * ir1, sa0 * ir1,
+        x0, ca0 * ir0, sa0 * ir0,
+        0, 0, 1,
+        COL_CUTAWAY
+      );
+      mb.addEdge(x0, ca0 * r0, sa0 * r0, x1, ca0 * r1, sa0 * r1);
+      if (ir0 > 0.05 || ir1 > 0.05) mb.addEdge(x0, ca0 * ir0, sa0 * ir0, x1, ca0 * ir1, sa0 * ir1);
+
+      const [, ca1, sa1] = angles[slices]; // (0, +1) -> plane y = 0, z >= 0, outward normal (0, -1, 0): (+X) x (+Z) = -Y
+      mb.addFlatQuad(
+        x0, ca1 * ir0, sa1 * ir0,
+        x1, ca1 * ir1, sa1 * ir1,
+        x1, ca1 * r1, sa1 * r1,
+        x0, ca1 * r0, sa1 * r0,
+        0, -1, 0,
+        COL_CUTAWAY
+      );
+      mb.addEdge(x0, ca1 * r0, sa1 * r0, x1, ca1 * r1, sa1 * r1);
+      if (ir0 > 0.05 || ir1 > 0.05) mb.addEdge(x0, ca1 * ir0, sa1 * ir0, x1, ca1 * ir1, sa1 * ir1);
+    }
+
+    // 2. Annular end caps at rStart (normal -X) and rEnd (normal +X)
+    const addEndCap = (idx, isRight) => {
+      const x = zBins[idx];
+      const rOut = od[idx];
+      const rIn = id[idx];
+      const nx = isRight ? 1 : -1;
+      for (let s = 0; s < slices; s++) {
+        const [, c0, s0] = angles[s];
+        const [, c1, s1] = angles[s + 1];
+        if (isRight) {
+          mb.addFlatQuad(
+            x, c0 * rIn, s0 * rIn,
+            x, c0 * rOut, s0 * rOut,
+            x, c1 * rOut, s1 * rOut,
+            x, c1 * rIn, s1 * rIn,
+            nx, 0, 0,
+            COL_END
+          );
+        } else {
+          mb.addFlatQuad(
+            x, c0 * rOut, s0 * rOut,
+            x, c0 * rIn, s0 * rIn,
+            x, c1 * rIn, s1 * rIn,
+            x, c1 * rOut, s1 * rOut,
+            nx, 0, 0,
+            COL_END
+          );
+        }
+        mb.addEdge(x, c0 * rOut, s0 * rOut, x, c1 * rOut, s1 * rOut);
+        if (rIn > 0.05) mb.addEdge(x, c0 * rIn, s0 * rIn, x, c1 * rIn, s1 * rIn);
+      }
+      // Cutaway end-cap radial borders
+      const [, ca0, sa0] = angles[0];
+      const [, ca1, sa1] = angles[slices];
+      mb.addEdge(x, ca0 * rIn, sa0 * rIn, x, ca0 * rOut, sa0 * rOut);
+      mb.addEdge(x, ca1 * rIn, sa1 * rIn, x, ca1 * rOut, sa1 * rOut);
+    };
+    addEndCap(rStart, false);
+    addEndCap(rEnd, true);
+  }
+
+  // 3. Three solid shaded 3D chuck jaws spaced 120° apart gripping the raw bar OD!
+  const gripLen = Math.max(0, L.grip_len_mm || 0);
+  if (gripLen > 0) {
+    const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
+    const jawZ0 = jawZ1 - gripLen;
+    const stockR = (L.stock_dia_mm || 40) * 0.5 + 0.08;
+    const jawOuterR = stockR + Math.max(15, stockR * 0.65);
+    const halfThick = Math.max(6, stockR * 0.34);
+
+    // Three jaws at 20°, 220°, 310° (or clean 120° triad at 30°, 210°, 330° -> 90° cutaway stays unobstructed!)
+    for (const deg of [15, 225, 315]) {
+      const a = (deg * Math.PI) / 180;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const ty = -sa, tz = ca; // tangent perpendicular to radial direction
+
+      // 8 corners of oriented 3D jaw block along radial (ca, sa) and tangential (ty, tz)
+      const pt = (x, r, t) => [x, ca * r + ty * t, sa * r + tz * t];
+      const v0 = pt(jawZ0, stockR, -halfThick);
+      const v1 = pt(jawZ1, stockR, -halfThick);
+      const v2 = pt(jawZ1, jawOuterR, -halfThick);
+      const v3 = pt(jawZ0, jawOuterR, -halfThick);
+      const v4 = pt(jawZ0, stockR, halfThick);
+      const v5 = pt(jawZ1, stockR, halfThick);
+      const v6 = pt(jawZ1, jawOuterR, halfThick);
+      const v7 = pt(jawZ0, jawOuterR, halfThick);
+
+      const addOrientedFace = (a, b, c, d, nx, ny, nz) => {
+        mb.addFlatQuad(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], nx, ny, nz, COL_JAW);
+      };
+      // +tangent (v4,v5,v6,v7)
+      addOrientedFace(v4, v5, v6, v7, 0, ty, tz);
+      // -tangent (v0,v3,v2,v1)
+      addOrientedFace(v0, v3, v2, v1, 0, -ty, -tz);
+      // +radial outer (v3,v7,v6,v2)
+      addOrientedFace(v3, v7, v6, v2, 0, ca, sa);
+      // -radial inner contact (v0,v1,v5,v4)
+      addOrientedFace(v0, v1, v5, v4, 0, -ca, -sa);
+      // +X front jaw face (v1,v2,v6,v5)
+      addOrientedFace(v1, v2, v6, v5, 1, 0, 0);
+      // -X back jaw face (v0,v4,v7,v3)
+      addOrientedFace(v0, v4, v7, v3, -1, 0, 0);
+
+      // Crisp dark jaw edges
+      const pairs = [
+        [v0, v1], [v1, v2], [v2, v3], [v3, v0],
+        [v4, v5], [v5, v6], [v6, v7], [v7, v4],
+        [v0, v4], [v1, v5], [v2, v6], [v3, v7],
+      ];
+      for (const [p, q] of pairs) mb.addEdge(p[0], p[1], p[2], q[0], q[1], q[2]);
+    }
+  }
+
+  return mb.finish();
+}

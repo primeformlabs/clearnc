@@ -1283,6 +1283,19 @@ export const STUDIO_CSS = /* css */ `
   align-items: center;
   gap: 4px;
 }
+.viz-seg {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 1px;
+}
+.viz-seg .viz-btn {
+  border: none;
+  height: 22px;
+  padding: 0 7px;
+}
 .viz-btn, .viz-select {
   height: 26px;
   font-size: 11.5px;

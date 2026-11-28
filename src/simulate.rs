@@ -203,6 +203,86 @@ pub struct MillStepSnapshot {
     pub heights_z_b64: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum CadContour2D {
+    Rect {
+        cx: f64,
+        cy: f64,
+        w: f64,
+        h: f64,
+        corner_rad: f64,
+    },
+    Circle {
+        cx: f64,
+        cy: f64,
+        dia: f64,
+    },
+    Polygon {
+        pts: Vec<[f64; 2]>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CadMillEvent {
+    Face {
+        at_segment: usize,
+        z_new: f64,
+    },
+    Pocket {
+        at_segment: usize,
+        boundary: CadContour2D,
+        islands: Vec<CadContour2D>,
+        z_top: f64,
+        z_bottom: f64,
+        wall_alw: f64,
+        floor_alw: f64,
+    },
+    OuterProfile {
+        at_segment: usize,
+        contour: CadContour2D,
+        z_top: f64,
+        z_bottom: f64,
+        wall_alw: f64,
+    },
+    Hole {
+        at_segment: usize,
+        x: f64,
+        y: f64,
+        z_top: f64,
+        depth: f64,
+        dia: f64,
+        hole_kind: String,
+        tip_angle_deg: f64,
+    },
+    EdgeBreak {
+        at_segment: usize,
+        contour: CadContour2D,
+        side: String,
+        z_face: f64,
+        size: f64,
+    },
+    FlatCut {
+        at_segment: usize,
+        x_min: f64,
+        x_max: f64,
+        y_plane: f64,
+        z_top: f64,
+        z_bottom: f64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CadMillModel {
+    pub stock_form: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_dia_mm: Option<f64>,
+    pub stock_min: [f64; 3],
+    pub stock_max: [f64; 3],
+    pub events: Vec<CadMillEvent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillSimData {
     pub resolution: String,
@@ -218,6 +298,8 @@ pub struct MillSimData {
     pub workholding_type: Option<String>,
     pub clamps: Vec<SimClampBox>,
     pub step_snapshots: Vec<MillStepSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad: Option<CadMillModel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -972,6 +1054,7 @@ fn simulate_mill_setup(
 
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<MillStepSnapshot> = Vec::new();
+    let mut cad_events: Vec<CadMillEvent> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
 
@@ -1356,6 +1439,12 @@ fn simulate_mill_setup(
             ([r2(cur_x), r2(cur_y), r2(cur_z)], [r2(next_x), r2(next_y), r2(next_z)])
         };
 
+        if let Some(raw_ev) = mv.meta.get("cad_event") {
+            if let Some(ev) = decode_cad_event(raw_ev, seg_idx) {
+                cad_events.push(ev);
+            }
+        }
+
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -1393,6 +1482,29 @@ fn simulate_mill_setup(
         });
     }
 
+    let is_cyl_x = prog
+        .stock
+        .get("orientation")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|o| o == "spindle_axis_along_x");
+    let (cad_stock_form, cad_stock_dia) = if is_cyl_x {
+        let dia = q_val(
+            exp_setup.workholding.get("clamp_on_dia"),
+            &[Dimension::Length, Dimension::Diameter],
+        )
+        .unwrap_or_else(|| (stock_max[1] - stock_min[1]).abs());
+        ("cylinder_x".to_string(), Some(r2(dia)))
+    } else {
+        ("block".to_string(), None)
+    };
+    let cad_model = CadMillModel {
+        stock_form: cad_stock_form,
+        stock_dia_mm: cad_stock_dia,
+        stock_min: [r2(stock_min[0]), r2(stock_min[1]), r2(stock_min[2])],
+        stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
+        events: cad_events,
+    };
+
     SetupSimulation {
         setup_index: sm.index,
         title: sm.title.clone(),
@@ -1414,8 +1526,15 @@ fn simulate_mill_setup(
             workholding_type,
             clamps,
             step_snapshots,
+            cad: Some(cad_model),
         }),
     }
+}
+
+fn decode_cad_event(raw: &serde_json::Value, at_segment: usize) -> Option<CadMillEvent> {
+    let mut obj = raw.as_object()?.clone();
+    obj.insert("at_segment".to_string(), serde_json::json!(at_segment));
+    serde_json::from_value::<CadMillEvent>(serde_json::Value::Object(obj)).ok()
 }
 
 fn infer_mill_stock_box(
@@ -1934,5 +2053,109 @@ setup "Op1" {
             }
         }
         assert!(grip_bins > 100, "Expected high-res bins inside 25mm jaw grip zone, got {grip_bins}");
+    }
+
+    #[test]
+    fn cad_mill_events_accurate_for_sensor_bracket_clamp_swap_and_flats() {
+        use super::{CadContour2D, CadMillEvent};
+        use std::collections::HashSet;
+
+        // 1. Sensor_Bracket_VMC (Op 1 & Op 2, both batched & strict)
+        for opt_flag in [Some(true), Some(false)] {
+            let src = example("sensor_bracket_mill3.cnc");
+            let res = compile_program_full(&src, Some("mitsubishi_m80"), None, None, opt_flag, Some("standard"));
+            assert!(res.ok, "{}", res.validation.format_human());
+            let sim = res.simulation.unwrap();
+
+            // Setup 1
+            let m1 = sim.setups[0].mill.as_ref().unwrap();
+            let cad1 = m1.cad.as_ref().expect("Op 1 cad model");
+            assert_eq!(cad1.stock_form, "block");
+            assert!(cad1.events.iter().any(|e| matches!(e, CadMillEvent::Face { z_new, .. } if z_new.abs() < 0.01)));
+            // Pocket with center_boss island
+            let has_boss_pocket = cad1.events.iter().any(|e| match e {
+                CadMillEvent::Pocket { boundary, islands, .. } => {
+                    matches!(boundary, CadContour2D::Rect { w, h, corner_rad, .. } if (*w - 96.0).abs() < 0.1 && (*h - 54.0).abs() < 0.1 && (*corner_rad - 4.0).abs() < 0.1)
+                        && islands.iter().any(|i| matches!(i, CadContour2D::Circle { dia, .. } if (*dia - 26.0).abs() < 0.1))
+                }
+                _ => false,
+            });
+            assert!(has_boss_pocket, "Op 1 missing pocket with Ø26 center_boss island");
+            // Outer profile R8 (never overwritten by center_boss!)
+            let outer_events: Vec<_> = cad1.events.iter().filter(|e| matches!(e, CadMillEvent::OuterProfile { .. })).collect();
+            assert!(!outer_events.is_empty());
+            for oe in &outer_events {
+                if let CadMillEvent::OuterProfile { contour, .. } = oe {
+                    assert!(
+                        matches!(contour, CadContour2D::Rect { w, h, corner_rad, .. } if (*w - 140.0).abs() < 0.1 && (*h - 90.0).abs() < 0.1 && (*corner_rad - 8.0).abs() < 0.1),
+                        "Unexpected outer profile contour: {contour:?}"
+                    );
+                }
+            }
+            // 8 spot + 8 drill + 8 tap holes with distinct progressive at_segment
+            let holes: Vec<_> = cad1.events.iter().filter_map(|e| match e {
+                CadMillEvent::Hole { at_segment, hole_kind, dia, tip_angle_deg, .. } => {
+                    Some((*at_segment, hole_kind.as_str(), *dia, *tip_angle_deg))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(holes.iter().filter(|h| h.1 == "spot" && (h.3 - 90.0).abs() < 0.1).count(), 8);
+            assert_eq!(holes.iter().filter(|h| h.1 == "drill" && (h.2 - 5.0).abs() < 0.1 && (h.3 - 118.0).abs() < 0.1).count(), 8);
+            assert_eq!(holes.iter().filter(|h| h.1 == "tap" && (h.2 - 6.0).abs() < 0.1 && (h.3 - 180.0).abs() < 0.1).count(), 8);
+            let uniq_segs: HashSet<usize> = holes.iter().map(|h| h.0).collect();
+            assert_eq!(uniq_segs.len(), 24, "Every hole event must have a distinct at_segment");
+            // 2 edge breaks (outside + inside)
+            let ebs: Vec<_> = cad1.events.iter().filter(|e| matches!(e, CadMillEvent::EdgeBreak { .. })).collect();
+            assert_eq!(ebs.len(), 2);
+
+            // Setup 2: progressive facing + outer edge break
+            let m2 = sim.setups[1].mill.as_ref().unwrap();
+            let cad2 = m2.cad.as_ref().expect("Op 2 cad model");
+            let faces2: Vec<_> = cad2.events.iter().filter(|e| matches!(e, CadMillEvent::Face { .. })).collect();
+            assert!(faces2.len() >= 2, "Op 2 should emit progressive face passes");
+            assert!(cad2.events.iter().any(|e| matches!(e, CadMillEvent::EdgeBreak { side, .. } if side == "outside")));
+        }
+
+        // 2. Fixture_Plate_ClampSwap: 6 drill + 4 tap holes (4 drill + 4 tap before M00, 2 drill after M00)
+        let clamp_src = example("clamp_swap_plate_mill3.cnc");
+        let clamp_res = compile_program_full(&clamp_src, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"));
+        assert!(clamp_res.ok, "{}", clamp_res.validation.format_human());
+        let clamp_sim = clamp_res.simulation.unwrap();
+        let pause_seg = clamp_sim.setups[0]
+            .segments
+            .iter()
+            .position(|s| s.kind == "pause")
+            .expect("pause segment");
+        let clamp_cad = clamp_sim.setups[0].mill.as_ref().unwrap().cad.as_ref().unwrap();
+        let mut pre_drills = 0;
+        let mut post_drills = 0;
+        let mut taps = 0;
+        for ev in &clamp_cad.events {
+            if let CadMillEvent::Hole { at_segment, hole_kind, .. } = ev {
+                if hole_kind == "drill" {
+                    if *at_segment < pause_seg {
+                        pre_drills += 1;
+                    } else {
+                        post_drills += 1;
+                    }
+                } else if hole_kind == "tap" {
+                    assert!(*at_segment < pause_seg);
+                    taps += 1;
+                }
+            }
+        }
+        assert_eq!((pre_drills, post_drills, taps), (4, 2, 4));
+
+        // 3. Drive_Shaft_Op2_Flats: cylinder_x + symmetric flat_cut events at y = +15 and y = -15
+        let flats_src = example("drive_shaft_op2_flats.cnc");
+        let flats_res = compile_program_full(&flats_src, Some("fanuc_mill"), None, None, Some(true), Some("standard"));
+        assert!(flats_res.ok, "{}", flats_res.validation.format_human());
+        let flats_sim = flats_res.simulation.unwrap();
+        let flats_cad = flats_sim.setups[0].mill.as_ref().unwrap().cad.as_ref().unwrap();
+        assert_eq!(flats_cad.stock_form, "cylinder_x");
+        assert_eq!(flats_cad.stock_dia_mm, Some(42.0));
+        let pos_flats = flats_cad.events.iter().filter(|e| matches!(e, CadMillEvent::FlatCut { y_plane, .. } if (*y_plane - 15.0).abs() < 0.1)).count();
+        let neg_flats = flats_cad.events.iter().filter(|e| matches!(e, CadMillEvent::FlatCut { y_plane, .. } if (*y_plane + 15.0).abs() < 0.1)).count();
+        assert!(pos_flats >= 6 && neg_flats >= 6, "Expected progressive flat cuts on both sides, got +15:{pos_flats} -15:{neg_flats}");
     }
 }

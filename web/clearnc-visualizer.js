@@ -1,12 +1,17 @@
 /**
- * ClearNC Live 2D Lathe & Hardware-Accelerated WebGL 3D Solid Visualizer
- * - Pure zero-dependency WebGL1 solid height-map mesh renderer (with graceful 2D fallback)
- * - Decodes Base64 little-endian Int16Array height grids (initial_z_b64 / final_z_b64 / heights_z_b64)
- * - Crisp top faces, 45-deg bevel/drill-cone normals, vertical step-walls, and solid billet skirts
- * - Transparent 2D overlay canvas using the exact same orthographic projection for wireframes,
- *   clamps, toggleable toolpaths, animated cutter + shank/holder, and pulsing 3D crash markers
- * - Upgraded high-resolution 0.10-0.25mm Lathe 2D axisymmetric machined-metal cross-section
+ * ClearNC Live 2D/3D Lathe & Hardware-Accelerated Exact CAD Solid WebGL Visualizer
+ * - Exact Progressive CAD B-Rep Solid + Crisp Dark Feature Edges (SolidCraft-grade WebGL1)
+ * - Voxel High/Ultra height-map cross-check modes (Base64 LE Int16 height grids)
+ * - Lathe 2D Axisymmetric Cross-Section + 270-degree 3D Revolved Cutaway Solid + 3 Chuck Jaws
+ * - Depth-buffered solid 3D vise jaws & active strap clamps with crisp edges
+ * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
+
+import {
+  buildCadMillMesh,
+  buildFixtureSolidAndEdgeMesh,
+  buildLathe3DCutawayMesh,
+} from './clearnc-cad.js?v=20261128-4';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -113,6 +118,49 @@ void main() {
   vec3 lit = vColor * (hemi + diff1 * 0.58 + diff2 * 0.24) + vec3(spec);
 
   gl_FragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
+}
+`;
+
+const LINE_VERT_SRC = `
+attribute vec3 aPos;
+attribute vec3 aColor;
+
+uniform vec3 uCenter;
+uniform vec2 uYaw;
+uniform vec2 uPitch;
+uniform vec4 uViewport;
+uniform vec2 uScaleSpan;
+
+varying vec3 vColor;
+
+void main() {
+  vec3 r = aPos - uCenter;
+  float x1 = r.x * uYaw.x - r.y * uYaw.y;
+  float y1 = r.x * uYaw.y + r.y * uYaw.x;
+  float y2 = y1 * uPitch.y + r.z * uPitch.x;
+  float zEye = y1 * uPitch.x - r.z * uPitch.y;
+
+  float W = uViewport.x;
+  float H = uViewport.y;
+  float cx = uViewport.z;
+  float cy = uViewport.w;
+  float sc = uScaleSpan.x;
+  float sp = uScaleSpan.y;
+
+  float ndcX = (2.0 * (cx + x1 * sc)) / W - 1.0;
+  float ndcY = 1.0 - (2.0 * (cy - y2 * sc)) / H;
+  float ndcZ = clamp(zEye / (sp * 2.6), -0.98, 0.98) - 0.00025;
+
+  gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
+  vColor = aColor;
+}
+`;
+
+const LINE_FRAG_SRC = `
+precision mediump float;
+varying vec3 vColor;
+void main() {
+  gl_FragColor = vec4(vColor, 1.0);
 }
 `;
 
@@ -393,6 +441,8 @@ export class ClearNCVisualizer {
     this.simulation = null;
     this.theme = options.theme || 'dark';
     this.resolution = options.resolution || 'high';
+    this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
+    this.latheView = '2d';   // '2d' | '3d'
     this.setupIdx = 0;
 
     // Playback state
@@ -437,13 +487,18 @@ export class ClearNCVisualizer {
     // WebGL state
     this.gl = null;
     this._glProg = null;
+    this._glLineProg = null;
     this._glVbo = null;
+    this._glEdgeVbo = null;
     this._glFixtureVbo = null;
+    this._glFixtureEdgeVbo = null;
     this._glLoc = null;
+    this._glLineLoc = null;
     this._glVertexCount = 0;
+    this._glEdgeCount = 0;
     this._glMeshKey = '';
-    this._glFixtureKey = '';
     this._glFixtureVertexCount = 0;
+    this._glFixtureEdgeCount = 0;
     this._glFixtureKey = '';
 
     this._buildDom();
@@ -464,11 +519,15 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Reset</button>
           </div>
           <div class="viz-topbar-group">
-            <select class="viz-select" data-el="resolution" aria-label="Simulation Mesh Resolution" title="Solid Simulation Resolution">
-              <option value="standard">Res: Standard</option>
-              <option value="high" selected>Res: High</option>
-              <option value="ultra">Res: Ultra</option>
+            <select class="viz-select" data-el="render-mode" aria-label="3-Axis Render Mode" title="CAD B-Rep Solid or Voxel Height-Map">
+              <option value="cad" selected>CAD Solid</option>
+              <option value="voxel_high">Voxel: High</option>
+              <option value="voxel_ultra">Voxel: Ultra</option>
             </select>
+            <div class="viz-seg" data-el="lathe-view" role="group" aria-label="Lathe View Mode" style="display:none;">
+              <button type="button" class="viz-btn active" data-lview="2d">2D Section</button>
+              <button type="button" class="viz-btn" data-lview="3d">3D Cutaway</button>
+            </div>
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
@@ -522,8 +581,8 @@ export class ClearNCVisualizer {
     const q = (s) => this.hostEl.querySelector(s);
     this.setupsEl = q('[data-el="viz-setups"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
-    this.resolutionEl = q('[data-el="resolution"]');
-    this.resolutionEl.value = this.resolution;
+    this.renderModeEl = q('[data-el="render-mode"]');
+    this.latheViewEl = q('[data-el="lathe-view"]');
     this.stageEl = q('.viz-stage');
     this.glCanvas = q('.viz-webgl');
     this.canvas = q('.viz-canvas');
@@ -575,10 +634,27 @@ export class ClearNCVisualizer {
         return;
       }
 
+      const lvs = compileShader(gl.VERTEX_SHADER, LINE_VERT_SRC);
+      const lfs = compileShader(gl.FRAGMENT_SHADER, LINE_FRAG_SRC);
+      let lineProg = null;
+      if (lvs && lfs) {
+        lineProg = gl.createProgram();
+        gl.attachShader(lineProg, lvs);
+        gl.attachShader(lineProg, lfs);
+        gl.linkProgram(lineProg);
+        if (!gl.getProgramParameter(lineProg, gl.LINK_STATUS)) {
+          gl.deleteProgram(lineProg);
+          lineProg = null;
+        }
+      }
+
       this.gl = gl;
       this._glProg = prog;
+      this._glLineProg = lineProg;
       this._glVbo = gl.createBuffer();
+      this._glEdgeVbo = gl.createBuffer();
       this._glFixtureVbo = gl.createBuffer();
+      this._glFixtureEdgeVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -589,6 +665,17 @@ export class ClearNCVisualizer {
         uViewport: gl.getUniformLocation(prog, 'uViewport'),
         uScaleSpan: gl.getUniformLocation(prog, 'uScaleSpan'),
       };
+      if (lineProg) {
+        this._glLineLoc = {
+          aPos: gl.getAttribLocation(lineProg, 'aPos'),
+          aColor: gl.getAttribLocation(lineProg, 'aColor'),
+          uCenter: gl.getUniformLocation(lineProg, 'uCenter'),
+          uYaw: gl.getUniformLocation(lineProg, 'uYaw'),
+          uPitch: gl.getUniformLocation(lineProg, 'uPitch'),
+          uViewport: gl.getUniformLocation(lineProg, 'uViewport'),
+          uScaleSpan: gl.getUniformLocation(lineProg, 'uScaleSpan'),
+        };
+      }
     } catch (_e) {
       this.gl = null;
     }
@@ -603,9 +690,37 @@ export class ClearNCVisualizer {
       this.speed = Number(this.speedEl.value) || 1;
     });
 
-    this.resolutionEl.addEventListener('change', () => {
-      this.resolution = this.resolutionEl.value || 'high';
-      this.onResolutionChange(this.resolution);
+    this.renderModeEl.addEventListener('change', () => {
+      const mode = this.renderModeEl.value || 'cad';
+      this.renderMode = mode;
+      this._glMeshKey = '';
+      if (mode === 'voxel_ultra' && this.resolution !== 'ultra') {
+        this.resolution = 'ultra';
+        this.onResolutionChange('ultra');
+      } else if (mode === 'voxel_high' && this.resolution !== 'high') {
+        this.resolution = 'high';
+        this.onResolutionChange('high');
+      } else {
+        this._updateChrome();
+        this.render();
+      }
+    });
+
+    this.latheViewEl.querySelectorAll('[data-lview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.lview === '3d' ? '3d' : '2d';
+        if (next === this.latheView) return;
+        this.latheView = next;
+        this._glMeshKey = '';
+        this.latheViewEl.querySelectorAll('[data-lview]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.lview === this.latheView);
+        });
+        if (next === '3d') {
+          this.setCameraPreset('iso', { silent: true });
+        }
+        this._updateChrome();
+        this.render();
+      });
     });
 
     this.scrubberEl.addEventListener('input', () => {
@@ -660,7 +775,8 @@ export class ClearNCVisualizer {
         }
       }
       this._dragging = true;
-      this._dragMode = (e.button === 2 || e.shiftKey || this.simulation?.flavor === 'lathe') ? 'pan' : 'orbit';
+      const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+      this._dragMode = (e.button === 2 || e.shiftKey || is2DLathe) ? 'pan' : 'orbit';
       this._dragLastX = e.clientX;
       this._dragLastY = e.clientY;
     });
@@ -674,7 +790,8 @@ export class ClearNCVisualizer {
       this._dragLastX = e.clientX;
       this._dragLastY = e.clientY;
 
-      if (this.simulation?.flavor === 'lathe') {
+      const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+      if (is2DLathe) {
         this.lathePanX += dx;
         this.lathePanY += dy;
       } else if (this._dragMode === 'pan') {
@@ -694,7 +811,8 @@ export class ClearNCVisualizer {
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      if (this.simulation?.flavor === 'lathe') {
+      const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+      if (is2DLathe) {
         this.latheZoom = clamp(this.latheZoom * factor, 0.35, 8.0);
       } else {
         this.millZoom = clamp(this.millZoom * factor, 0.35, 6.0);
@@ -705,13 +823,14 @@ export class ClearNCVisualizer {
 
   setTheme(theme) {
     this.theme = theme === 'light' ? 'light' : 'dark';
+    this._glMeshKey = '';
+    this._glFixtureKey = '';
     this.render();
   }
 
   setResolution(res) {
     if (res && ['standard', 'high', 'ultra'].includes(res)) {
       this.resolution = res;
-      this.resolutionEl.value = res;
     }
   }
 
@@ -761,7 +880,8 @@ export class ClearNCVisualizer {
   }
 
   setCameraPreset(preset, { silent = false } = {}) {
-    if (this.simulation?.flavor === 'lathe') {
+    const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+    if (is2DLathe) {
       this.latheZoom = 1.0;
       this.lathePanX = 0;
       this.lathePanY = 0;
@@ -954,15 +1074,27 @@ export class ClearNCVisualizer {
     const sim = this.simulation;
     const setup = this._activeSetup();
     const isLathe = sim?.flavor === 'lathe';
+    const is3D = !isLathe || this.latheView === '3d';
 
-    this.camerasEl.querySelector('[data-cam="iso"]').style.display = isLathe ? 'none' : '';
-    this.camerasEl.querySelector('[data-cam="top"]').style.display = isLathe ? 'none' : '';
-    this.camerasEl.querySelector('[data-cam="front"]').style.display = isLathe ? 'none' : '';
-    const glTag = !isLathe && this.gl ? 'WebGL 3D · ' : '';
-    const gridTag = !isLathe && setup?.mill ? `${setup.mill.nx}×${setup.mill.ny} · ` : (isLathe && setup?.lathe?.bin_size_mm ? `${setup.lathe.bin_size_mm}mm bins · ` : '');
-    this.hudHintEl.textContent = isLathe
-      ? `${gridTag}Drag pan · Scroll zoom`
-      : `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`;
+    this.camerasEl.querySelector('[data-cam="iso"]').style.display = is3D ? '' : 'none';
+    this.camerasEl.querySelector('[data-cam="top"]').style.display = is3D ? '' : 'none';
+    this.camerasEl.querySelector('[data-cam="front"]').style.display = is3D ? '' : 'none';
+    this.renderModeEl.style.display = isLathe ? 'none' : '';
+    this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
+
+    const usingCad = !isLathe && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
+    const glTag = is3D && this.gl ? (usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ') : '';
+    const gridTag =
+      usingCad
+        ? 'Exact B-Rep · '
+        : !isLathe && setup?.mill
+          ? `${setup.mill.nx}×${setup.mill.ny} · `
+          : isLathe && setup?.lathe?.bin_size_mm
+            ? `${setup.lathe.bin_size_mm}mm bins · `
+            : '';
+    this.hudHintEl.textContent = is3D
+      ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
+      : `${gridTag}Drag pan · Scroll zoom`;
 
     if (sim && sim.setups && sim.setups.length > 0) {
       this.setupsEl.innerHTML = sim.setups
@@ -1083,10 +1215,12 @@ export class ClearNCVisualizer {
 
     this._hitCrashBoxes = [];
     const setup = this._activeSetup();
+    const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
     const isMillWebGL = Boolean(setup && this.simulation?.flavor !== 'lathe' && setup.mill && this.gl);
+    const useWebGLNow = isMillWebGL || isLathe3D;
 
-    this.glCanvas.style.display = isMillWebGL ? 'block' : 'none';
-    if (!isMillWebGL) {
+    this.glCanvas.style.display = useWebGLNow ? 'block' : 'none';
+    if (!useWebGLNow) {
       ctx.fillStyle = isDark ? '#0a0f16' : '#f1f5f9';
       ctx.fillRect(0, 0, W, H);
       this._drawBackdropGrid(ctx, W, H, isDark);
@@ -1101,7 +1235,11 @@ export class ClearNCVisualizer {
     }
 
     if (this.simulation.flavor === 'lathe' && setup.lathe) {
-      this._renderLathe(ctx, W, H, setup, isDark);
+      if (isLathe3D) {
+        this._renderLathe3D(ctx, W, H, setup, isDark);
+      } else {
+        this._renderLathe(ctx, W, H, setup, isDark);
+      }
     } else if (setup.mill) {
       this._renderMill3D(ctx, W, H, setup, isDark, isMillWebGL);
     }
@@ -1626,7 +1764,213 @@ export class ClearNCVisualizer {
     return heights;
   }
 
-  /* ===== 3-AXIS MILLING: HARDWARE WEBGL SOLID + 2D OVERLAY ===== */
+  /* ===== SHARED WEBGL SOLID + CRISP CAD EDGES PASS ===== */
+
+  _drawGlScene(cam, triVbo, triCount, edgeVbo, edgeCount, fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount) {
+    const gl = this.gl;
+    if (!gl) return;
+    const { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span } = cam;
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    // Slight depth offset on solid faces so crisp CAD B-Rep edges render cleanly without z-fighting
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.0, 1.0);
+
+    gl.useProgram(this._glProg);
+    gl.uniform3f(this._glLoc.uCenter, cx, cy, cz);
+    gl.uniform2f(this._glLoc.uYaw, cosY, sinY);
+    gl.uniform2f(this._glLoc.uPitch, cosP, sinP);
+    gl.uniform4f(this._glLoc.uViewport, W, H, centerX, centerY);
+    gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
+
+    const triStride = 9 * 4;
+    gl.enableVertexAttribArray(this._glLoc.aPos);
+    gl.enableVertexAttribArray(this._glLoc.aNorm);
+    gl.enableVertexAttribArray(this._glLoc.aColor);
+
+    if (triVbo && triCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, triVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, triCount);
+    }
+
+    if (fxTriVbo && fxTriCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, fxTriVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, fxTriCount);
+    }
+
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    // Crisp Dark CAD B-Rep Feature Edges in the SAME hardware depth buffer!
+    if (this._glLineProg && this._glLineLoc && ((edgeVbo && edgeCount > 0) || (fxEdgeVbo && fxEdgeCount > 0))) {
+      gl.disableVertexAttribArray(this._glLoc.aNorm);
+      gl.useProgram(this._glLineProg);
+      gl.uniform3f(this._glLineLoc.uCenter, cx, cy, cz);
+      gl.uniform2f(this._glLineLoc.uYaw, cosY, sinY);
+      gl.uniform2f(this._glLineLoc.uPitch, cosP, sinP);
+      gl.uniform4f(this._glLineLoc.uViewport, W, H, centerX, centerY);
+      gl.uniform2f(this._glLineLoc.uScaleSpan, scale, span);
+
+      const lineStride = 6 * 4;
+      gl.enableVertexAttribArray(this._glLineLoc.aPos);
+      gl.enableVertexAttribArray(this._glLineLoc.aColor);
+
+      if (edgeVbo && edgeCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, edgeVbo);
+        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+        gl.drawArrays(gl.LINES, 0, edgeCount);
+      }
+
+      if (fxEdgeVbo && fxEdgeCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, fxEdgeVbo);
+        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+        gl.drawArrays(gl.LINES, 0, fxEdgeCount);
+      }
+    }
+  }
+
+  /* ===== LATHE 3D 270-DEGREE REVOLVED CUTAWAY SOLID ===== */
+
+  _renderLathe3D(ctx, W, H, setup, isDark) {
+    const L = setup.lathe;
+    const segs = setup.segments || [];
+    const total = segs.length;
+
+    const fullCount = Math.floor(this.playPos);
+    const frac = this.playPos - fullCount;
+    const activeIdx = total > 0 ? clamp(fullCount < total ? fullCount : total - 1, 0, total - 1) : -1;
+    const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
+
+    let toolPos = [L.stock_dia_mm * 0.5 + 15, 0, L.z_max_mm + 10];
+    if (activeSeg) {
+      const t = fullCount < total ? frac : 1;
+      toolPos = [
+        lerp(activeSeg.from[0], activeSeg.to[0], t),
+        0,
+        lerp(activeSeg.from[2], activeSeg.to[2], t),
+      ];
+    }
+    this._updateHud(setup, activeSeg, toolPos, total);
+
+    const gripLen = Math.max(0, L.grip_len_mm || 0);
+    const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
+    const jawZ0 = jawZ1 - gripLen;
+    const xMin = Math.min(jawZ0, L.z_min_mm);
+    const xMax = L.z_max_mm;
+    const stockR = (L.stock_dia_mm || 40) * 0.5;
+    const cx = (xMin + xMax) * 0.5;
+    const cy = 0;
+    const cz = 0;
+    const span = Math.max(xMax - xMin, stockR * 3.2, 40);
+
+    const cosY = Math.cos(this.yaw);
+    const sinY = Math.sin(this.yaw);
+    const cosP = Math.cos(this.pitch);
+    const sinP = Math.sin(this.pitch);
+    const scale = (Math.min(W, H) * 0.66 / span) * this.millZoom;
+    const centerX = W * 0.5 + this.millPanX;
+    const centerY = H * 0.53 + this.millPanY;
+
+    const project = (x, y, z) => {
+      const rx = x - cx;
+      const ry = y - cy;
+      const rz = z - cz;
+      const x1 = rx * cosY - ry * sinY;
+      const y1 = rx * sinY + ry * cosY;
+      const y2 = y1 * sinP + rz * cosP;
+      const depth = y1 * cosP - rz * sinP;
+      return [centerX + x1 * scale, centerY - y2 * scale, depth];
+    };
+
+    const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
+    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}`;
+    if (this._glMeshKey !== meshKey) {
+      const built = buildLathe3DCutawayMesh(L, od, id, this.theme);
+      const gl = this.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+      this._glVertexCount = built.triCount;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+      this._glEdgeCount = built.edgeCount;
+      this._glMeshKey = meshKey;
+    }
+
+    this._drawGlScene(
+      { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
+      this._glVbo, this._glVertexCount,
+      this._glEdgeVbo, this._glEdgeCount,
+      null, 0, null, 0
+    );
+
+    // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
+    const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    ctx.save();
+    for (let i = 0; i < drawLimit; i++) {
+      const s = segs[i];
+      if (s.kind === 'pause') continue;
+      if (!s.collision && !this.showToolpaths) continue;
+      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
+
+      const isCurrent = i === fullCount && fullCount < total;
+      const tEnd = isCurrent ? frac : 1;
+      const r0 = Math.abs(s.from[0]);
+      const z0 = s.from[2];
+      const r1 = lerp(r0, Math.abs(s.to[0]), tEnd);
+      const z1 = lerp(z0, s.to[2], tEnd);
+
+      const p0 = project(z0, 0, r0);
+      const p1 = project(z1, 0, r1);
+      ctx.beginPath();
+      if (s.collision) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.8;
+        ctx.setLineDash([]);
+      } else if (s.kind === 'rapid') {
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 4]);
+      } else if (s.kind === 'drill' || s.kind === 'thread') {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([]);
+      } else {
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = 1.7;
+        ctx.setLineDash([]);
+      }
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.lineTo(p1[0], p1[1]);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Pulsing red 3D crash markers
+    const setupColls = (this.simulation.collisions || []).filter(
+      (c) => c.setup_index === setup.setup_index
+    );
+    for (const c of setupColls) {
+      const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
+      const czCoord = c.z || 0;
+      const p = project(czCoord, 0, cr);
+      this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+    }
+
+    // Mini XYZ triad (showing spindle Z axis along horizontal X)
+    this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+  }
+
+  /* ===== 3-AXIS MILLING: HARDWARE WEBGL EXACT CAD / VOXEL SOLID + 2D OVERLAY ===== */
 
   _renderMill3D(ctx, W, H, setup, isDark, useWebGL) {
     const M = setup.mill;
@@ -1676,63 +2020,60 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    const heights = this._getMillHeightsAt(setup, fullCount);
+    const useCadSolid = useWebGL && this.renderMode === 'cad' && Boolean(M.cad);
+    const heights = useCadSolid ? null : this._getMillHeightsAt(setup, fullCount);
 
-    // 1. Hardware-Accelerated WebGL Solid Mesh (cached VBO; zero dark triangles!)
-    if (useWebGL && this.gl && heights) {
-      const meshKey = `${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
-      if (this._glMeshKey !== meshKey) {
-        const built = buildSolidHeightMesh(heights, M);
-        const gl = this.gl;
-        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
-        this._glVertexCount = built.vertexCount;
-        this._glMeshKey = meshKey;
+    // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
+    if (useWebGL && this.gl && (useCadSolid || heights)) {
+      const gl = this.gl;
+      if (useCadSolid) {
+        const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
+        const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${this.theme}:${M.stock_min.join(',')}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = buildCadMillMesh(M.cad, M, fullCount, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+          this._glVertexCount = built.triCount;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = built.edgeCount;
+          this._glMeshKey = meshKey;
+        }
+      } else {
+        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = buildSolidHeightMesh(heights, M);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
+          this._glVertexCount = built.vertexCount;
+          this._glEdgeCount = 0;
+          this._glMeshKey = meshKey;
+        }
       }
 
-      const gl = this.gl;
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LEQUAL);
-      gl.enable(gl.CULL_FACE);
-      gl.cullFace(gl.BACK);
-      gl.useProgram(this._glProg);
-
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-      const stride = 9 * 4;
-      gl.enableVertexAttribArray(this._glLoc.aPos);
-      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, stride, 0);
-      gl.enableVertexAttribArray(this._glLoc.aNorm);
-      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, stride, 3 * 4);
-      gl.enableVertexAttribArray(this._glLoc.aColor);
-      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
-
-      gl.uniform3f(this._glLoc.uCenter, cx, cy, cz);
-      gl.uniform2f(this._glLoc.uYaw, cosY, sinY);
-      gl.uniform2f(this._glLoc.uPitch, cosP, sinP);
-      gl.uniform4f(this._glLoc.uViewport, W, H, centerX, centerY);
-      gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
-
-      gl.drawArrays(gl.TRIANGLES, 0, this._glVertexCount);
-
-      // 1b. Hardware Depth-Buffered Workholding Solids (vise jaws & active strap clamps)
+      // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (vise jaws & active strap clamps)
       const activeClampMask = Array.isArray(M.clamps)
         ? M.clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
         : '';
-      const fixtureKey = `${this.setupIdx}:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? ''}:${activeClampMask}:${M.stock_min.join(',')}:${M.stock_max.join(',')}`;
+      const fixtureKey = `${this.setupIdx}:${this.theme}:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? ''}:${activeClampMask}:${M.stock_min.join(',')}:${M.stock_max.join(',')}`;
       if (this._glFixtureKey !== fixtureKey) {
-        const fxBuilt = buildFixtureSolidMesh(M, fullCount);
+        const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fullCount, this.theme);
         gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.data, gl.STATIC_DRAW);
-        this._glFixtureVertexCount = fxBuilt.vertexCount;
+        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.triData, gl.STATIC_DRAW);
+        this._glFixtureVertexCount = fxBuilt.triCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.edgeData, gl.STATIC_DRAW);
+        this._glFixtureEdgeCount = fxBuilt.edgeCount;
         this._glFixtureKey = fixtureKey;
       }
-      if (this._glFixtureVertexCount > 0) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
-        gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, stride, 0);
-        gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, stride, 3 * 4);
-        gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
-        gl.drawArrays(gl.TRIANGLES, 0, this._glFixtureVertexCount);
-      }
+
+      this._drawGlScene(
+        { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
+        this._glVbo, this._glVertexCount,
+        this._glEdgeVbo, this._glEdgeCount,
+        this._glFixtureVbo, this._glFixtureVertexCount,
+        this._glFixtureEdgeVbo, this._glFixtureEdgeCount
+      );
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable
       this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
