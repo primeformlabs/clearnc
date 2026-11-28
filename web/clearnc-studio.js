@@ -48,6 +48,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._apiBase = '';
     this._controller = '';
     this._optimizeToolChanges = true;
+    this._resolution = 'high';
     this._activeTab = 'timeline';
     this._selectedGcodeSetup = null;
 
@@ -169,6 +170,7 @@ export class ClearNCStudioElement extends HTMLElement {
           source,
           controller: controller || null,
           optimize_tool_changes: this._optimizeToolChanges,
+          resolution: this._resolution,
         });
         if (seq !== this._reqSeq) return;
         sim = compJson?.simulation || null;
@@ -178,6 +180,7 @@ export class ClearNCStudioElement extends HTMLElement {
             const simJson = await ClearNCWasm.simulate({
               source,
               optimize_tool_changes: this._optimizeToolChanges,
+              resolution: this._resolution,
             });
             sim = simJson?.simulation || null;
             if (!opt && simJson?.optimization) opt = simJson.optimization;
@@ -197,6 +200,7 @@ export class ClearNCStudioElement extends HTMLElement {
               source,
               controller: controller || null,
               optimize_tool_changes: this._optimizeToolChanges,
+              resolution: this._resolution,
             }),
           }),
         ]);
@@ -220,6 +224,7 @@ export class ClearNCStudioElement extends HTMLElement {
               body: JSON.stringify({
                 source,
                 optimize_tool_changes: this._optimizeToolChanges,
+                resolution: this._resolution,
               }),
             });
             if (simRes.ok) {
@@ -565,6 +570,11 @@ export class ClearNCStudioElement extends HTMLElement {
   _initVisualizer() {
     this.visualizer = new ClearNCVisualizer(this.vizMountEl, {
       theme: this._theme,
+      resolution: this._resolution,
+      onResolutionChange: (res) => {
+        this._resolution = res;
+        this.compileNow();
+      },
       onStepActive: ({ setup_index, step_index, source_line }) => {
         // 3-way sync: playback highlights active ClearNC step & compiled G-code range
         const entries = this.lastCompile?.source_map?.entries || [];

@@ -22,7 +22,7 @@ use crate::expander::EvalVal;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_options, parse, simulate_source_with_options, validate_source};
+use crate::{compile_program_full, parse, simulate_source_full, validate_source};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -171,6 +171,8 @@ struct CompileRequest {
     program_number: Option<u32>,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,6 +180,8 @@ struct SimulateRequest {
     source: String,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,12 +329,13 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let result = compile_program_with_options(
+            let result = compile_program_full(
                 &body_req.source,
                 ctrl,
                 body_req.tooling_map.as_ref(),
                 body_req.program_number,
                 body_req.optimize_tool_changes,
+                body_req.resolution.as_deref(),
             );
             HttpResponse::json(200, "OK", &result)
         }
@@ -339,8 +344,11 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let (report, sim_opt, exp_opt, opt_summary) =
-                simulate_source_with_options(&body_req.source, body_req.optimize_tool_changes);
+            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_full(
+                &body_req.source,
+                body_req.optimize_tool_changes,
+                body_req.resolution.as_deref(),
+            );
             let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
             let resp = SimulateResponse {
                 ok,

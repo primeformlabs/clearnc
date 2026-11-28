@@ -7,12 +7,12 @@ use std::process::ExitCode;
 
 use clearnc::schema::build_schema;
 use clearnc::serve::{load_examples, resolve_examples_dir, serve, ServerConfig};
-use clearnc::{compile_program_with_options, simulate_source_with_options, validate_source, CompiledGcode};
+use clearnc::{compile_program_full, simulate_source_full, validate_source, CompiledGcode};
 
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 clearnc <validate|compile|inspect|trace|simulate> <file.cnc> [--controller NAME] [--line N] [--strict] [--json]\n\
+         \x20 clearnc <validate|compile|inspect|trace|simulate> <file.cnc> [--controller NAME] [--line N] [--strict] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
          \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]"
@@ -139,6 +139,7 @@ fn main() -> ExitCode {
     let mut trace_line: Option<usize> = None;
     let mut as_json = false;
     let mut optimize_override: Option<bool> = None;
+    let mut resolution: Option<&str> = None;
     let mut i = 2;
     while i < args.len() {
         if args[i] == "--controller" && i + 1 < args.len() {
@@ -146,6 +147,9 @@ fn main() -> ExitCode {
             i += 2;
         } else if args[i] == "--line" && i + 1 < args.len() {
             trace_line = args[i + 1].parse().ok();
+            i += 2;
+        } else if args[i] == "--resolution" && i + 1 < args.len() {
+            resolution = Some(args[i + 1].as_str());
             i += 2;
         } else if args[i] == "--json" {
             as_json = true;
@@ -169,7 +173,7 @@ fn main() -> ExitCode {
         }
         "simulate" => {
             let (report, sim_opt, exp_opt, opt_summary) =
-                simulate_source_with_options(&source, optimize_override);
+                simulate_source_full(&source, optimize_override, resolution);
             if as_json {
                 let payload = serde_json::json!({
                     "ok": report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok),
@@ -228,7 +232,7 @@ fn main() -> ExitCode {
             }
         }
         "compile" => {
-            let res = compile_program_with_options(&source, controller, None, None, optimize_override);
+            let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;
@@ -245,7 +249,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "inspect" => {
-            let res = compile_program_with_options(&source, controller, None, None, optimize_override);
+            let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;
@@ -282,7 +286,7 @@ fn main() -> ExitCode {
                 eprintln!("--line <N> is required for trace");
                 return ExitCode::FAILURE;
             };
-            let res = compile_program_with_options(&source, controller, None, None, optimize_override);
+            let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;

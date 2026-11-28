@@ -20,7 +20,7 @@ use crate::expander::EvalVal;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_options, simulate_source_with_options, validate_source};
+use crate::{compile_program_full, simulate_source_full, validate_source};
 
 #[derive(Debug, Clone, Deserialize)]
 struct ValidateReq {
@@ -38,6 +38,8 @@ struct CompileReq {
     program_number: Option<u32>,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +47,8 @@ struct SimulateReq {
     source: String,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,12 +162,13 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let res = compile_program_with_options(
+    let res = compile_program_full(
         &req.source,
         ctrl,
         req.tooling_map.as_ref(),
         req.program_number,
         req.optimize_tool_changes,
+        req.resolution.as_deref(),
     );
     serde_json::to_vec(&res).map_err(|e| format!("Compile serialization failed: {e}"))
 }
@@ -172,7 +177,7 @@ pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let req: SimulateReq =
         serde_json::from_slice(input).map_err(|e| format!("Invalid simulate JSON: {e}"))?;
     let (report, sim_opt, exp_opt, opt_summary) =
-        simulate_source_with_options(&req.source, req.optimize_tool_changes);
+        simulate_source_full(&req.source, req.optimize_tool_changes, req.resolution.as_deref());
     let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
     let resp = SimulateResp {
         ok,

@@ -1,9 +1,12 @@
 /**
- * ClearNC Live 2D Lathe & 3D Isometric Milling Visual Playback & Crash Visualizer
- * Pure HTML5 Canvas — zero external CDN or WebGL dependencies (instant on shop-floor HMIs).
+ * ClearNC Live 2D Lathe & Hardware-Accelerated WebGL 3D Solid Visualizer
+ * - Pure zero-dependency WebGL1 solid height-map mesh renderer (with graceful 2D fallback)
+ * - Decodes Base64 little-endian Int16Array height grids (initial_z_b64 / final_z_b64 / heights_z_b64)
+ * - Crisp top faces, 45-deg bevel/drill-cone normals, vertical step-walls, and solid billet skirts
+ * - Transparent 2D overlay canvas using the exact same orthographic projection for wireframes,
+ *   clamps, toggleable toolpaths, animated cutter + shank/holder, and pulsing 3D crash markers
+ * - Upgraded high-resolution 0.10-0.25mm Lathe 2D axisymmetric machined-metal cross-section
  */
-
-import { escapeHtml } from './clearnc-highlighter.js';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -13,20 +16,316 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
+/**
+ * Decode Base64 little-endian Int16 height grid -> Float32Array in mm.
+ * Falls back cleanly to plain numeric arrays if provided.
+ */
+export function decodeHeightGrid(b64, scale, fallbackArr) {
+  if (b64 && typeof b64 === 'string') {
+    const bin = atob(b64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    const count = len >> 1;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+    const out = new Float32Array(count);
+    const s = scale || 0.01;
+    for (let i = 0; i < count; i++) {
+      out[i] = view.getInt16(i * 2, true) * s;
+    }
+    return out;
+  }
+  if (fallbackArr && fallbackArr.length) {
+    return Float32Array.from(fallbackArr);
+  }
+  return null;
+}
+
+/* ===== WEBGL1 SHADERS (EXACT MATCH WITH 2D OVERLAY PROJECTION) ===== */
+
+const VERT_SRC = `
+attribute vec3 aPos;
+attribute vec3 aNorm;
+attribute vec3 aColor;
+
+uniform vec3 uCenter;
+uniform vec2 uYaw;      // (cosY, sinY)
+uniform vec2 uPitch;    // (cosP, sinP)
+uniform vec4 uViewport; // (W, H, centerX, centerY)
+uniform vec2 uScaleSpan;// (scale, span)
+
+varying vec3 vNorm;
+varying vec3 vColor;
+
+void main() {
+  vec3 r = aPos - uCenter;
+  float x1 = r.x * uYaw.x - r.y * uYaw.y;
+  float y1 = r.x * uYaw.y + r.y * uYaw.x;
+  float y2 = y1 * uPitch.y + r.z * uPitch.x;
+  float zEye = y1 * uPitch.x - r.z * uPitch.y;
+
+  float W = uViewport.x;
+  float H = uViewport.y;
+  float cx = uViewport.z;
+  float cy = uViewport.w;
+  float sc = uScaleSpan.x;
+  float sp = uScaleSpan.y;
+
+  float ndcX = (2.0 * (cx + x1 * sc)) / W - 1.0;
+  float ndcY = 1.0 - (2.0 * (cy - y2 * sc)) / H;
+  float ndcZ = clamp(zEye / (sp * 2.6), -0.98, 0.98);
+
+  gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
+
+  // Transform normal into view space so lighting follows the camera nicely
+  float nx1 = aNorm.x * uYaw.x - aNorm.y * uYaw.y;
+  float ny1 = aNorm.x * uYaw.y + aNorm.y * uYaw.x;
+  float ny2 = ny1 * uPitch.y + aNorm.z * uPitch.x;
+  float nzEye = -(ny1 * uPitch.x - aNorm.z * uPitch.y);
+  vNorm = normalize(vec3(nx1, ny2, nzEye));
+  vColor = aColor;
+}
+`;
+
+const FRAG_SRC = `
+precision mediump float;
+
+varying vec3 vNorm;
+varying vec3 vColor;
+
+void main() {
+  vec3 N = normalize(vNorm);
+  if (!gl_FrontFacing) N = -N;
+
+  // 3-point CAD studio lighting in view space (+Z points toward viewer, +Y up, +X right)
+  vec3 L1 = normalize(vec3(0.42, 0.58, 0.78));   // key light upper-right-front
+  vec3 L2 = normalize(vec3(-0.65, -0.25, 0.55)); // cool fill light left-front
+  vec3 V  = vec3(0.0, 0.0, 1.0);
+
+  float diff1 = max(dot(N, L1), 0.0);
+  float diff2 = max(dot(N, L2), 0.0);
+
+  vec3 H = normalize(L1 + V);
+  float spec = pow(max(dot(N, H), 0.0), 34.0) * 0.26;
+
+  // Gentle hemisphere ambient + diffuse + crisp metallic specular
+  float hemi = 0.36 + 0.10 * N.y;
+  vec3 lit = vColor * (hemi + diff1 * 0.58 + diff2 * 0.24) + vec3(spec);
+
+  gl_FragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
+}
+`;
+
+/**
+ * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] solid triangle mesh
+ * from a height field with crisp flat top faces, smooth chamfer/cone normals,
+ * vertical step-wall quads wherever |dz| > 0.02mm, and solid outer perimeter skirts.
+ */
+function buildSolidHeightMesh(heights, M) {
+  const nx = M.nx;
+  const ny = M.ny;
+  const [xMin, yMin, zMin] = M.stock_min;
+  const [xMax, yMax, zMax] = M.stock_max;
+  const dx = (xMax - xMin) / nx;
+  const dy = (yMax - yMin) / ny;
+  const zSpan = Math.max(1.0, zMax - zMin);
+  const wallThresh = 0.02;
+  const slopeClamp = Math.max(dx, dy) * 2.1; // > ~64 deg treated as vertical cliff, not slope
+
+  // Pass 1: count quads so we allocate one exact Float32Array with zero GC churn
+  let quadCount = nx * ny + 1; // top faces + bottom base
+  quadCount += 2 * nx + 2 * ny; // outer perimeter skirts
+  for (let iy = 0; iy < ny; iy++) {
+    const row = iy * nx;
+    for (let ix = 0; ix < nx; ix++) {
+      const z = heights[row + ix];
+      if (ix + 1 < nx && Math.abs(z - heights[row + ix + 1]) > wallThresh) quadCount++;
+      if (iy + 1 < ny && Math.abs(z - heights[row + nx + ix]) > wallThresh) quadCount++;
+    }
+  }
+
+  // 6 vertices per quad, 9 floats per vertex
+  const buf = new Float32Array(quadCount * 6 * 9);
+  let ptr = 0;
+
+  const pushTri = (ax, ay, az, bx, by, bz, cx, cy, cz, nmx, nmy, nmz, r, g, b) => {
+    buf[ptr++] = ax; buf[ptr++] = ay; buf[ptr++] = az;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+
+    buf[ptr++] = bx; buf[ptr++] = by; buf[ptr++] = bz;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+
+    buf[ptr++] = cx; buf[ptr++] = cy; buf[ptr++] = cz;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+  };
+
+  const pushQuad = (ax, ay, az, bx, by, bz, cx, cy, cz, dxp, dyp, dzp, nmx, nmy, nmz, r, g, b) => {
+    pushTri(ax, ay, az, bx, by, bz, cx, cy, cz, nmx, nmy, nmz, r, g, b);
+    pushTri(ax, ay, az, cx, cy, cz, dxp, dyp, dzp, nmx, nmy, nmz, r, g, b);
+  };
+
+  // Brushed CNC-machined aluminum/steel color palette
+  const topColor = (z, nZ) => {
+    const normZ = clamp((z - zMin) / zSpan, 0, 1);
+    if (z <= zMin + 0.04) {
+      // Through-hole / base bottom: dark steel shadow
+      return [0.23, 0.30, 0.38];
+    }
+    if (nZ < 0.94 && nZ > 0.30) {
+      // 45° chamfer / 118° drill cone / sloped bevel: crisp bright specular silver-ice
+      return [0.80, 0.89, 0.96];
+    }
+    if (z >= zMax - 0.08) {
+      // Uncut raw stock top
+      return [0.70, 0.74, 0.79];
+    }
+    // Machined horizontal surfaces: cool brushed aluminum subtly tinted by cut depth
+    const r = lerp(0.46, 0.84, normZ);
+    const g = lerp(0.66, 0.88, normZ);
+    const b = lerp(0.80, 0.92, normZ);
+    return [r, g, b];
+  };
+
+  const wallColor = (zMid) => {
+    const normZ = clamp((zMid - zMin) / zSpan, 0, 1);
+    return [
+      lerp(0.36, 0.56, normZ),
+      lerp(0.50, 0.67, normZ),
+      lerp(0.62, 0.76, normZ),
+    ];
+  };
+
+  const skirtR = 0.38, skirtG = 0.44, skirtB = 0.51;
+
+  // Pass 2: emit cell tops + interior vertical walls
+  for (let iy = 0; iy < ny; iy++) {
+    const row = iy * nx;
+    const y0 = yMin + iy * dy;
+    const y1 = y0 + dy;
+
+    for (let ix = 0; ix < nx; ix++) {
+      const z = heights[row + ix];
+      const x0 = xMin + ix * dx;
+      const x1 = x0 + dx;
+
+      // Compute smooth bevel/cone normal while ignoring steep vertical cliff edges
+      const zL = ix > 0 ? heights[row + ix - 1] : z;
+      const zR = ix + 1 < nx ? heights[row + ix + 1] : z;
+      const zD = iy > 0 ? heights[row - nx + ix] : z;
+      const zU = iy + 1 < ny ? heights[row + nx + ix] : z;
+
+      let gx = 0;
+      const dL = z - zL;
+      const dR = zR - z;
+      if (Math.abs(dL) <= slopeClamp && Math.abs(dR) <= slopeClamp) gx = (dL + dR) / (2 * dx);
+      else if (Math.abs(dL) <= slopeClamp) gx = dL / dx;
+      else if (Math.abs(dR) <= slopeClamp) gx = dR / dx;
+
+      let gy = 0;
+      const dD = z - zD;
+      const dU = zU - z;
+      if (Math.abs(dD) <= slopeClamp && Math.abs(dU) <= slopeClamp) gy = (dD + dU) / (2 * dy);
+      else if (Math.abs(dD) <= slopeClamp) gy = dD / dy;
+      else if (Math.abs(dU) <= slopeClamp) gy = dU / dy;
+
+      const invLen = 1.0 / Math.hypot(-gx, -gy, 1.0);
+      const nmx = -gx * invLen;
+      const nmy = -gy * invLen;
+      const nmz = invLen;
+
+      const [tr, tg, tb] = topColor(z, nmz);
+      // Cell top quad (+Z winding)
+      pushQuad(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z, nmx, nmy, nmz, tr, tg, tb);
+
+      // Vertical step wall along +X boundary
+      if (ix + 1 < nx) {
+        const zn = heights[row + ix + 1];
+        const dz = z - zn;
+        if (Math.abs(dz) > wallThresh) {
+          const zLo = dz > 0 ? zn : z;
+          const zHi = dz > 0 ? z : zn;
+          const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
+          if (dz > 0) {
+            // Faces +X
+            pushQuad(x1, y0, zLo, x1, y1, zLo, x1, y1, zHi, x1, y0, zHi, 1, 0, 0, wr, wg, wb);
+          } else {
+            // Faces -X
+            pushQuad(x1, y1, zLo, x1, y0, zLo, x1, y0, zHi, x1, y1, zHi, -1, 0, 0, wr, wg, wb);
+          }
+        }
+      }
+
+      // Vertical step wall along +Y boundary
+      if (iy + 1 < ny) {
+        const zn = heights[row + nx + ix];
+        const dz = z - zn;
+        if (Math.abs(dz) > wallThresh) {
+          const zLo = dz > 0 ? zn : z;
+          const zHi = dz > 0 ? z : zn;
+          const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
+          if (dz > 0) {
+            // Faces +Y
+            pushQuad(x1, y1, zLo, x0, y1, zLo, x0, y1, zHi, x1, y1, zHi, 0, 1, 0, wr, wg, wb);
+          } else {
+            // Faces -Y
+            pushQuad(x0, y1, zLo, x1, y1, zLo, x1, y1, zHi, x0, y1, zHi, 0, -1, 0, wr, wg, wb);
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 3: solid outer billet perimeter skirts
+  for (let ix = 0; ix < nx; ix++) {
+    const x0 = xMin + ix * dx;
+    const x1 = x0 + dx;
+    // South edge (y = yMin, normal -Y)
+    const zS = heights[ix];
+    pushQuad(x0, yMin, zMin, x1, yMin, zMin, x1, yMin, zS, x0, yMin, zS, 0, -1, 0, skirtR, skirtG, skirtB);
+    // North edge (y = yMax, normal +Y)
+    const zN = heights[(ny - 1) * nx + ix];
+    pushQuad(x1, yMax, zMin, x0, yMax, zMin, x0, yMax, zN, x1, yMax, zN, 0, 1, 0, skirtR, skirtG, skirtB);
+  }
+  for (let iy = 0; iy < ny; iy++) {
+    const y0 = yMin + iy * dy;
+    const y1 = y0 + dy;
+    // West edge (x = xMin, normal -X)
+    const zW = heights[iy * nx];
+    pushQuad(xMin, y1, zMin, xMin, y0, zMin, xMin, y0, zW, xMin, y1, zW, -1, 0, 0, skirtR, skirtG, skirtB);
+    // East edge (x = xMax, normal +X)
+    const zE = heights[iy * nx + (nx - 1)];
+    pushQuad(xMax, y0, zMin, xMax, y1, zMin, xMax, y1, zE, xMax, y0, zE, 1, 0, 0, skirtR, skirtG, skirtB);
+  }
+
+  // Bottom base face (z = zMin, normal -Z)
+  pushQuad(x0Safe(xMin), yMax, zMin, xMax, yMax, zMin, xMax, yMin, zMin, xMin, yMin, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
+
+  return {
+    data: ptr === buf.length ? buf : buf.subarray(0, ptr),
+    vertexCount: ptr / 9,
+  };
+}
+
+function x0Safe(v) { return v; }
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
     this.onStepActive = options.onStepActive || (() => {});
     this.onCollisionClick = options.onCollisionClick || (() => {});
+    this.onResolutionChange = options.onResolutionChange || (() => {});
 
     this.simulation = null;
     this.theme = options.theme || 'dark';
-    this.setupIdx = 0; // 0-based index into simulation.setups
+    this.resolution = options.resolution || 'high';
+    this.setupIdx = 0;
 
     // Playback state
     this.playing = false;
     this.speed = 1;
-    // float position in [0, segments.length]
     this.playPos = 0;
     this._rafId = null;
     this._lastTs = 0;
@@ -34,13 +333,14 @@ export class ClearNCVisualizer {
     this._lastNotifiedStepKey = null;
 
     // Display toggles
+    this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
     this.focusedCollision = null;
 
     // Camera state (3D Mill)
-    this.yaw = -0.66;   // ~ -38 deg
-    this.pitch = 0.58;  // ~ 33 deg
+    this.yaw = -0.66;
+    this.pitch = 0.58;
     this.millZoom = 1.0;
     this.millPanX = 0;
     this.millPanY = 0;
@@ -50,18 +350,28 @@ export class ClearNCVisualizer {
     this.lathePanX = 0;
     this.lathePanY = 0;
 
-    // Pointer drag state
+    // Pointer state
     this._dragging = false;
     this._dragMode = 'orbit';
     this._dragLastX = 0;
     this._dragLastY = 0;
-    this._hitCrashBoxes = []; // [{ x, y, r, collision }]
+    this._hitCrashBoxes = [];
 
-    // Cached carved geometry for current playback frame
+    // Decoded height-grid cache per simulation & progressive carve cache
+    this._decodedMillCache = new WeakMap();
     this._carveCacheKey = '';
     this._carveCacheData = null;
 
+    // WebGL state
+    this.gl = null;
+    this._glProg = null;
+    this._glVbo = null;
+    this._glLoc = null;
+    this._glVertexCount = 0;
+    this._glMeshKey = '';
+
     this._buildDom();
+    this._initWebGL();
     this._bindEvents();
     this._startPulseLoop();
   }
@@ -75,15 +385,22 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-cam="iso" title="Isometric 3D view">Iso</button>
             <button type="button" class="viz-btn" data-cam="top" title="Top-down XY view">Top</button>
             <button type="button" class="viz-btn" data-cam="front" title="Front XZ view">Front</button>
-            <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Fit</button>
+            <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Reset</button>
           </div>
           <div class="viz-topbar-group">
+            <select class="viz-select" data-el="resolution" aria-label="Simulation Mesh Resolution" title="Solid Simulation Resolution">
+              <option value="standard">Res: Standard</option>
+              <option value="high" selected>Res: High</option>
+              <option value="ultra">Res: Ultra</option>
+            </select>
+            <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
           </div>
         </div>
 
         <div class="viz-stage">
+          <canvas class="viz-webgl"></canvas>
           <canvas class="viz-canvas"></canvas>
 
           <div class="viz-hud viz-hud-tl" data-el="hud-tl">
@@ -129,7 +446,10 @@ export class ClearNCVisualizer {
     const q = (s) => this.hostEl.querySelector(s);
     this.setupsEl = q('[data-el="viz-setups"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
+    this.resolutionEl = q('[data-el="resolution"]');
+    this.resolutionEl.value = this.resolution;
     this.stageEl = q('.viz-stage');
+    this.glCanvas = q('.viz-webgl');
     this.canvas = q('.viz-canvas');
     this.ctx = this.canvas.getContext('2d');
     this.hudStepEl = q('[data-el="hud-step"]');
@@ -147,6 +467,56 @@ export class ClearNCVisualizer {
     this._resizeObserver.observe(this.stageEl);
   }
 
+  _initWebGL() {
+    try {
+      const attrs = { antialias: true, alpha: true, depth: true, preserveDrawingBuffer: true };
+      const gl =
+        this.glCanvas.getContext('webgl', attrs) ||
+        this.glCanvas.getContext('experimental-webgl', attrs);
+      if (!gl) return;
+
+      const compileShader = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+
+      const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+      const fs = compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+      if (!vs || !fs) return;
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return;
+      }
+
+      this.gl = gl;
+      this._glProg = prog;
+      this._glVbo = gl.createBuffer();
+      this._glLoc = {
+        aPos: gl.getAttribLocation(prog, 'aPos'),
+        aNorm: gl.getAttribLocation(prog, 'aNorm'),
+        aColor: gl.getAttribLocation(prog, 'aColor'),
+        uCenter: gl.getUniformLocation(prog, 'uCenter'),
+        uYaw: gl.getUniformLocation(prog, 'uYaw'),
+        uPitch: gl.getUniformLocation(prog, 'uPitch'),
+        uViewport: gl.getUniformLocation(prog, 'uViewport'),
+        uScaleSpan: gl.getUniformLocation(prog, 'uScaleSpan'),
+      };
+    } catch (_e) {
+      this.gl = null;
+    }
+  }
+
   _bindEvents() {
     this.playBtnEl.addEventListener('click', () => this.togglePlay());
     this.hostEl.querySelector('[data-action="prev-step"]').addEventListener('click', () => this.stepBy(-1));
@@ -154,6 +524,11 @@ export class ClearNCVisualizer {
 
     this.speedEl.addEventListener('change', () => {
       this.speed = Number(this.speedEl.value) || 1;
+    });
+
+    this.resolutionEl.addEventListener('change', () => {
+      this.resolution = this.resolutionEl.value || 'high';
+      this.onResolutionChange(this.resolution);
     });
 
     this.scrubberEl.addEventListener('input', () => {
@@ -170,7 +545,10 @@ export class ClearNCVisualizer {
     this.hostEl.querySelectorAll('[data-toggle]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggle;
-        if (key === 'rapids') {
+        if (key === 'toolpaths') {
+          this.showToolpaths = !this.showToolpaths;
+          btn.classList.toggle('active', this.showToolpaths);
+        } else if (key === 'rapids') {
           this.showRapids = !this.showRapids;
           btn.classList.toggle('active', this.showRapids);
         } else if (key === 'stock') {
@@ -192,9 +570,8 @@ export class ClearNCVisualizer {
       this.onCollisionClick(next);
     });
 
-    // Canvas mouse/wheel interaction
+    // Pointer interaction on top overlay canvas
     this.canvas.addEventListener('mousedown', (e) => {
-      // Check crash callout click first
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
@@ -254,11 +631,19 @@ export class ClearNCVisualizer {
     this.render();
   }
 
+  setResolution(res) {
+    if (res && ['standard', 'high', 'ultra'].includes(res)) {
+      this.resolution = res;
+      this.resolutionEl.value = res;
+    }
+  }
+
   setSimulation(sim, { preservePosition = false } = {}) {
     const prevFlavor = this.simulation?.flavor;
     this.simulation = sim || null;
     this._carveCacheKey = '';
     this._carveCacheData = null;
+    this._glMeshKey = '';
     this.focusedCollision = null;
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
@@ -279,15 +664,16 @@ export class ClearNCVisualizer {
 
     const setup = this._activeSetup();
     const total = setup?.segments?.length || 0;
+    const activeRes = setup?.mill?.resolution || setup?.lathe?.resolution;
+    if (activeRes) this.setResolution(activeRes);
 
-    // If collisions exist, default to jumping to the first collision so the crash is immediately visible!
     const colls = this.simulation.collisions || [];
     if (colls.length > 0 && !preservePosition) {
       this.pause();
       this.jumpToCollision(colls[0], { silent: true });
     } else if (!preservePosition) {
       this.pause();
-      this.playPos = total; // Show final machined state by default; user can scrub or press Play
+      this.playPos = total;
     } else {
       this.playPos = clamp(this.playPos, 0, total);
     }
@@ -325,6 +711,7 @@ export class ClearNCVisualizer {
     if (idx === -1) return;
     this.setupIdx = idx;
     this._carveCacheKey = '';
+    this._glMeshKey = '';
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
@@ -337,6 +724,7 @@ export class ClearNCVisualizer {
     if (idx !== -1 && idx !== this.setupIdx) {
       this.setupIdx = idx;
       this._carveCacheKey = '';
+      this._glMeshKey = '';
     }
     const setup = this._activeSetup();
     if (!setup) return;
@@ -347,11 +735,7 @@ export class ClearNCVisualizer {
     for (let i = 0; i < segs.length; i++) {
       if (segs[i].step_index === stepNumber) lastSegIdx = i;
     }
-    if (lastSegIdx >= 0) {
-      this.playPos = lastSegIdx + 1;
-    } else {
-      this.playPos = segs.length;
-    }
+    this.playPos = lastSegIdx >= 0 ? lastSegIdx + 1 : segs.length;
     this._updateChrome();
     this.render();
   }
@@ -362,6 +746,7 @@ export class ClearNCVisualizer {
     if (idx !== -1) {
       this.setupIdx = idx;
       this._carveCacheKey = '';
+      this._glMeshKey = '';
     }
     this.pause();
     this.focusedCollision = collision;
@@ -379,9 +764,7 @@ export class ClearNCVisualizer {
     } else {
       const total = this._activeSetup()?.segments?.length || 0;
       if (total === 0) return;
-      if (this.playPos >= total - 0.01) {
-        this.playPos = 0;
-      }
+      if (this.playPos >= total - 0.01) this.playPos = 0;
       this.playing = true;
       this._lastTs = performance.now();
       this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
@@ -400,7 +783,6 @@ export class ClearNCVisualizer {
     if (!setup || !setup.segments?.length) return;
     this.pause();
     const segs = setup.segments;
-    // Collect unique step end positions
     const stepEnds = [0];
     let curStep = segs[0].step_index;
     for (let i = 0; i < segs.length; i++) {
@@ -428,11 +810,23 @@ export class ClearNCVisualizer {
     const rect = this.stageEl.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(rect.width * dpr);
-    this.canvas.height = Math.round(rect.height * dpr);
+    const pw = Math.round(rect.width * dpr);
+    const ph = Math.round(rect.height * dpr);
+
+    this.canvas.width = pw;
+    this.canvas.height = ph;
     this.canvas.style.width = `${rect.width}px`;
     this.canvas.style.height = `${rect.height}px`;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    this.glCanvas.width = pw;
+    this.glCanvas.height = ph;
+    this.glCanvas.style.width = `${rect.width}px`;
+    this.glCanvas.style.height = `${rect.height}px`;
+    if (this.gl) {
+      this.gl.viewport(0, 0, pw, ph);
+    }
+
     this.render();
   }
 
@@ -447,8 +841,7 @@ export class ClearNCVisualizer {
         const setup = this._activeSetup();
         const total = setup?.segments?.length || 0;
         if (total > 0) {
-          // Adaptive playback speed: ~8–16 moves/sec scaled by speed multiplier
-          const baseRate = Math.max(5, Math.min(26, total / 10));
+          const baseRate = Math.max(6, Math.min(36, total / 8));
           this.playPos += dt * baseRate * this.speed;
           if (this.playPos >= total) {
             this.playPos = total;
@@ -462,7 +855,6 @@ export class ClearNCVisualizer {
         }
       }
 
-      // Gently animate red crash pulse rings if active setup has collisions
       if (!needsDraw && this.simulation?.collision_count > 0 && this.hostEl.offsetParent !== null) {
         needsDraw = true;
       }
@@ -482,15 +874,15 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     const isLathe = sim?.flavor === 'lathe';
 
-    // Camera buttons visibility
     this.camerasEl.querySelector('[data-cam="iso"]').style.display = isLathe ? 'none' : '';
     this.camerasEl.querySelector('[data-cam="top"]').style.display = isLathe ? 'none' : '';
     this.camerasEl.querySelector('[data-cam="front"]').style.display = isLathe ? 'none' : '';
+    const glTag = !isLathe && this.gl ? 'WebGL 3D · ' : '';
+    const gridTag = !isLathe && setup?.mill ? `${setup.mill.nx}×${setup.mill.ny} · ` : (isLathe && setup?.lathe?.bin_size_mm ? `${setup.lathe.bin_size_mm}mm bins · ` : '');
     this.hudHintEl.textContent = isLathe
-      ? 'Drag to pan · Scroll to zoom'
-      : 'Drag to orbit · Shift+Drag pan · Scroll zoom';
+      ? `${gridTag}Drag pan · Scroll zoom`
+      : `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`;
 
-    // Setup pills
     if (sim && sim.setups && sim.setups.length > 0) {
       this.setupsEl.innerHTML = sim.setups
         .map((s, idx) => {
@@ -502,6 +894,7 @@ export class ClearNCVisualizer {
         btn.addEventListener('click', () => {
           this.setupIdx = Number(btn.dataset.vizSetup);
           this._carveCacheKey = '';
+          this._glMeshKey = '';
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
           this.render();
@@ -511,7 +904,6 @@ export class ClearNCVisualizer {
       this.setupsEl.innerHTML = '';
     }
 
-    // Scrubber range & crash/step marks
     const total = setup?.segments?.length || 0;
     this.scrubberEl.max = String(total);
     this.scrubberEl.value = String(Math.min(total, Math.floor(this.playPos)));
@@ -534,7 +926,6 @@ export class ClearNCVisualizer {
       this.scrubberMarksEl.innerHTML = '';
     }
 
-    // Collision alert pill
     const colls = sim?.collisions || [];
     if (colls.length > 0) {
       this.crashPillEl.style.display = 'inline-flex';
@@ -608,13 +999,20 @@ export class ClearNCVisualizer {
     const isDark = this.theme === 'dark';
     ctx.clearRect(0, 0, W, H);
 
-    // Subtle engineering grid backdrop
-    ctx.fillStyle = isDark ? '#0a0f16' : '#f1f5f9';
-    ctx.fillRect(0, 0, W, H);
-    this._drawBackdropGrid(ctx, W, H, isDark);
-
     this._hitCrashBoxes = [];
     const setup = this._activeSetup();
+    const isMillWebGL = Boolean(setup && this.simulation?.flavor !== 'lathe' && setup.mill && this.gl);
+
+    this.glCanvas.style.display = isMillWebGL ? 'block' : 'none';
+    if (!isMillWebGL) {
+      ctx.fillStyle = isDark ? '#0a0f16' : '#f1f5f9';
+      ctx.fillRect(0, 0, W, H);
+      this._drawBackdropGrid(ctx, W, H, isDark);
+    } else if (this.gl) {
+      this.gl.clearColor(0, 0, 0, 0);
+      this.gl.clear(this.gl.COLOR_BUFFER_BIT | this.gl.DEPTH_BUFFER_BIT);
+    }
+
     if (!setup) {
       this._updateHud(null, null, [0, 0, 0], 0);
       return;
@@ -623,7 +1021,7 @@ export class ClearNCVisualizer {
     if (this.simulation.flavor === 'lathe' && setup.lathe) {
       this._renderLathe(ctx, W, H, setup, isDark);
     } else if (setup.mill) {
-      this._renderMill3D(ctx, W, H, setup, isDark);
+      this._renderMill3D(ctx, W, H, setup, isDark, isMillWebGL);
     }
   }
 
@@ -645,7 +1043,7 @@ export class ClearNCVisualizer {
     ctx.restore();
   }
 
-  /* ===== LATHE 2D AXISYMMETRIC CROSS-SECTION ===== */
+  /* ===== LATHE 2D AXISYMMETRIC CROSS-SECTION (HIGH-RES 0.10-0.25mm BINS) ===== */
 
   _getLatheProfileAt(setup, segCount, fracPos) {
     const L = setup.lathe;
@@ -662,7 +1060,6 @@ export class ClearNCVisualizer {
       return this._carveCacheData;
     }
 
-    // Start from latest step_snapshot with after_segment <= segCount
     let baseIdx = 0;
     let od = Float64Array.from(L.initial_od_r);
     let id = Float64Array.from(L.initial_id_r);
@@ -676,9 +1073,8 @@ export class ClearNCVisualizer {
       }
     }
 
-    // Carve remaining cutting segments from baseIdx up to segCount
     const zBins = L.z_bins;
-    const binSize = L.bin_size_mm || 0.5;
+    const binSize = L.bin_size_mm || 0.15;
     const z0Bin = zBins[0] ?? L.z_min_mm;
     const nBins = zBins.length;
 
@@ -743,7 +1139,6 @@ export class ClearNCVisualizer {
 
     this._updateHud(setup, activeSeg, toolPos, total);
 
-    // Coordinate transform: Z horizontal (left negative, right positive), R vertical (mirrored ±R)
     const zLeft = Math.min(L.jaw_face_z_mm - L.grip_len_mm, L.z_min_mm - 12);
     const zRight = Math.max(L.z_max_mm + 18, 20);
     const maxR = Math.max(L.stock_dia_mm * 0.5 + 18, 36);
@@ -758,9 +1153,9 @@ export class ClearNCVisualizer {
     const originY = H * 0.52 + this.lathePanY;
 
     const toX = (z) => originX + z * scale;
-    const toY = (r) => originY - r * scale; // +R upward, -R downward
+    const toY = (r) => originY - r * scale;
 
-    // 1. Centerline axis (R = 0) & Z ruler ticks
+    // 1. Centerline & Z0 datum
     ctx.save();
     ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(71, 85, 105, 0.35)';
     ctx.setLineDash([8, 4, 2, 4]);
@@ -771,8 +1166,7 @@ export class ClearNCVisualizer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Z0 datum line
-    ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.35)' : 'rgba(2, 132, 199, 0.35)';
+    ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.38)' : 'rgba(2, 132, 199, 0.38)';
     ctx.beginPath();
     ctx.moveTo(toX(0), 50);
     ctx.lineTo(toX(0), H - 30);
@@ -782,7 +1176,7 @@ export class ClearNCVisualizer {
     ctx.fillText('Z0', toX(0) + 4, 62);
     ctx.restore();
 
-    // 2. Chuck jaws (top +R and bottom -R)
+    // 2. Chuck jaws
     const jawZ0 = L.jaw_face_z_mm - L.grip_len_mm;
     const jawZ1 = L.jaw_face_z_mm;
     const stockR = L.stock_dia_mm * 0.5;
@@ -812,7 +1206,6 @@ export class ClearNCVisualizer {
     ctx.fillText('CHUCK JAWS', toX(jawZ0) + 4, toY(jawOuterR) - 5);
     ctx.restore();
 
-    // Optional tailstock cone
     if (L.tailstock_active && L.tailstock_center_z_mm != null) {
       const tz = L.tailstock_center_z_mm;
       ctx.save();
@@ -829,11 +1222,11 @@ export class ClearNCVisualizer {
       ctx.restore();
     }
 
-    // 3. Raw bar stock ghost outline
+    // 3. Raw bar stock ghost
     if (this.showStockGhost) {
       ctx.save();
       ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.42)';
-      ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.06)' : 'rgba(71, 85, 105, 0.06)';
+      ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.05)' : 'rgba(71, 85, 105, 0.05)';
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.2;
       const sx = toX(L.z_min_mm);
@@ -849,7 +1242,7 @@ export class ClearNCVisualizer {
       ctx.restore();
     }
 
-    // 4. Live Machined Workpiece Profile (mirrored top +R and bottom -R with hollow bore!)
+    // 4. Crisp machined turned steel cross-section (mirrored ±R with cylindrical metallic shading)
     const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
     const zBins = L.z_bins;
     if (zBins && zBins.length > 1) {
@@ -858,18 +1251,20 @@ export class ClearNCVisualizer {
         const grad = ctx.createLinearGradient(0, toY(sign * stockR), 0, originY);
         if (isDark) {
           grad.addColorStop(0, '#475569');
-          grad.addColorStop(0.45, '#94a3b8');
+          grad.addColorStop(0.28, '#cbd5e1');
+          grad.addColorStop(0.62, '#7b93ab');
           grad.addColorStop(1, '#334155');
         } else {
           grad.addColorStop(0, '#64748b');
-          grad.addColorStop(0.45, '#cbd5e1');
+          grad.addColorStop(0.28, '#e2e8f0');
+          grad.addColorStop(0.65, '#94a3b8');
           grad.addColorStop(1, '#475569');
         }
         ctx.fillStyle = grad;
-        ctx.strokeStyle = isDark ? '#e2e8f0' : '#0f172a';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = isDark ? '#f1f5f9' : '#0f172a';
+        ctx.lineWidth = 1.6;
+        ctx.lineJoin = 'round';
 
-        // Draw continuous non-empty segments (handles part-off gap cleanly!)
         let runStart = -1;
         const flushRun = (a, b) => {
           if (b < a) return;
@@ -887,7 +1282,7 @@ export class ClearNCVisualizer {
         };
 
         for (let i = 0; i < zBins.length; i++) {
-          const solid = od[i] - id[i] > 0.05;
+          const solid = od[i] - id[i] > 0.04;
           if (solid && runStart === -1) runStart = i;
           if (!solid && runStart !== -1) {
             flushRun(runStart, i - 1);
@@ -901,12 +1296,13 @@ export class ClearNCVisualizer {
       drawHalf(-1);
     }
 
-    // 5. Toolpaths (upper +R side, standard CNC lathe front/rear turret convention)
+    // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause') continue;
+      if (!s.collision && !this.showToolpaths) continue;
       if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
 
       const isCurrent = i === fullCount && fullCount < total;
@@ -947,7 +1343,6 @@ export class ClearNCVisualizer {
       const toolType = setup.tools?.[activeSeg.tool_name]?.tool_type || 'od_turn';
       ctx.save();
       if (toolType === 'twist_drill' || toolType === 'center_drill') {
-        // Horizontal drill on spindle centerline
         const dr = Math.max(4, ((setup.tools?.[activeSeg.tool_name]?.dia_mm || 10) * 0.5) * scale);
         ctx.fillStyle = '#e2e8f0';
         ctx.strokeStyle = '#38bdf8';
@@ -962,13 +1357,11 @@ export class ClearNCVisualizer {
         ctx.fill();
         ctx.stroke();
       } else if (toolType === 'id_bore') {
-        // Boring bar extending along +Z
         ctx.fillStyle = '#94a3b8';
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 1.4;
         ctx.fillRect(tx, ty + 2, 56, 8);
         ctx.strokeRect(tx, ty + 2, 56, 8);
-        // Gold carbide insert at tip
         ctx.fillStyle = '#fbbf24';
         ctx.beginPath();
         ctx.moveTo(tx, ty);
@@ -977,13 +1370,11 @@ export class ClearNCVisualizer {
         ctx.closePath();
         ctx.fill();
       } else {
-        // OD turn / groove / thread / part-off insert + shank extending upward
         ctx.fillStyle = '#64748b';
         ctx.strokeStyle = '#cbd5e1';
         ctx.lineWidth = 1.2;
         ctx.fillRect(tx - 5, ty - 42, 14, 34);
         ctx.strokeRect(tx - 5, ty - 42, 14, 34);
-        // Gold insert diamond at tip
         ctx.fillStyle = '#fbbf24';
         ctx.strokeStyle = '#92400e';
         ctx.beginPath();
@@ -1004,38 +1395,51 @@ export class ClearNCVisualizer {
     for (const c of setupColls) {
       const cr = c.dia != null ? Math.abs(c.dia * 0.5) : Math.abs(c.x || 0);
       const cz = c.z || 0;
-      const cx = toX(cz);
-      const cy = toY(cr);
-      this._drawCrashMarker(ctx, W, H, cx, cy, c, isDark);
+      this._drawCrashMarker(ctx, W, H, toX(cz), toY(cr), c, isDark);
     }
   }
 
-  /* ===== 3-AXIS MILLING INTERACTIVE 3D ISOMETRIC HEIGHT-MAP ===== */
+  /* ===== 3-AXIS MILLING: DECODING & PROGRESSIVE CARVE ===== */
+
+  _getDecodedMillGrids(M) {
+    let cached = this._decodedMillCache.get(M);
+    if (cached) return cached;
+    const s = M.height_scale || 0.01;
+    const initial = decodeHeightGrid(M.initial_z_b64, s, M.initial_z);
+    const final = decodeHeightGrid(M.final_z_b64, s, M.final_z);
+    const snapshots = (M.step_snapshots || []).map((sn) => ({
+      step_index: sn.step_index,
+      step_title: sn.step_title,
+      after_segment: sn.after_segment,
+      heights: decodeHeightGrid(sn.heights_z_b64, s, sn.heights_z),
+    }));
+    cached = { initial, final, snapshots };
+    this._decodedMillCache.set(M, cached);
+    return cached;
+  }
 
   _getMillHeightsAt(setup, segCount) {
     const M = setup.mill;
+    const decoded = this._getDecodedMillGrids(M);
     const segs = setup.segments || [];
-    if (segCount <= 0) return M.initial_z;
-    if (segCount >= segs.length) return M.final_z;
+    if (segCount <= 0) return decoded.initial;
+    if (segCount >= segs.length) return decoded.final;
 
-    const cacheKey = `mill:${this.setupIdx}:${segCount}`;
+    const cacheKey = `mill:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
     if (this._carveCacheKey === cacheKey && this._carveCacheData) {
       return this._carveCacheData;
     }
 
-    // Start from latest step_snapshot <= segCount
     let baseIdx = 0;
-    let heights = Float32Array.from(M.initial_z);
-    if (Array.isArray(M.step_snapshots)) {
-      for (const snap of M.step_snapshots) {
-        if (snap.after_segment <= segCount && snap.after_segment > baseIdx) {
-          baseIdx = snap.after_segment;
-          heights = Float32Array.from(snap.heights_z);
-        }
+    let heights = new Float32Array(decoded.initial);
+    for (const snap of decoded.snapshots) {
+      if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
+        baseIdx = snap.after_segment;
+        heights = new Float32Array(snap.heights);
       }
     }
 
-    // Progressively sweep cutting segments from baseIdx to segCount
+    // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
     const [xMin, yMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
     const nx = M.nx;
@@ -1046,7 +1450,9 @@ export class ClearNCVisualizer {
     for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
       const s = segs[i];
       if (s.kind === 'rapid' || s.kind === 'pause') continue;
-      const dia = setup.tools?.[s.tool_name]?.dia_mm || 8;
+      const tInfo = setup.tools?.[s.tool_name];
+      const dia = tInfo?.dia_mm || 8;
+      const tType = tInfo?.tool_type || 'flat_end_mill';
       const r = dia * 0.5;
       const r2 = r * r;
       const [x0, y0, z0] = s.from;
@@ -1073,7 +1479,16 @@ export class ClearNCVisualizer {
           const py = y0 + t * vy;
           const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
           if (d2 <= r2) {
-            const zAt = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
+            const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
+            let zOff = 0;
+            if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
+              zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
+            } else if (tType === 'twist_drill') {
+              zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
+            } else if (tType === 'ball_end_mill') {
+              zOff = r - Math.sqrt(Math.max(0, r2 - d2));
+            }
+            const zAt = baseZ + zOff;
             const idx = rowOff + ix;
             if (zAt < heights[idx]) heights[idx] = zAt;
           }
@@ -1086,7 +1501,9 @@ export class ClearNCVisualizer {
     return heights;
   }
 
-  _renderMill3D(ctx, W, H, setup, isDark) {
+  /* ===== 3-AXIS MILLING: HARDWARE WEBGL SOLID + 2D OVERLAY ===== */
+
+  _renderMill3D(ctx, W, H, setup, isDark, useWebGL) {
     const M = setup.mill;
     const segs = setup.segments || [];
     const total = segs.length;
@@ -1115,12 +1532,11 @@ export class ClearNCVisualizer {
 
     this._updateHud(setup, activeSeg, toolPos, total);
 
-    // 3D Orthographic Orbit Projection
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
     const cosP = Math.cos(this.pitch);
     const sinP = Math.sin(this.pitch);
-    const scale = (Math.min(W, H) * 0.62 / span) * this.millZoom;
+    const scale = (Math.min(W, H) * 0.64 / span) * this.millZoom;
     const centerX = W * 0.5 + this.millPanX;
     const centerY = H * 0.54 + this.millPanY;
 
@@ -1128,108 +1544,66 @@ export class ClearNCVisualizer {
       const rx = x - cx;
       const ry = y - cy;
       const rz = z - cz;
-      // Rotate around Z (yaw)
       const x1 = rx * cosY - ry * sinY;
       const y1 = rx * sinY + ry * cosY;
-      // Tilt around X (pitch)
       const y2 = y1 * sinP + rz * cosP;
       const depth = y1 * cosP - rz * sinP;
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    // 1. Vise jaw base plane (if jaw_top_z_mm is set)
+    const heights = this._getMillHeightsAt(setup, fullCount);
+
+    // 1. Hardware-Accelerated WebGL Solid Mesh (cached VBO; zero dark triangles!)
+    if (useWebGL && this.gl && heights) {
+      const meshKey = `${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+      if (this._glMeshKey !== meshKey) {
+        const built = buildSolidHeightMesh(heights, M);
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
+        this._glVertexCount = built.vertexCount;
+        this._glMeshKey = meshKey;
+      }
+
+      const gl = this.gl;
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      gl.useProgram(this._glProg);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+      const stride = 9 * 4;
+      gl.enableVertexAttribArray(this._glLoc.aPos);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(this._glLoc.aNorm);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, stride, 3 * 4);
+      gl.enableVertexAttribArray(this._glLoc.aColor);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
+
+      gl.uniform3f(this._glLoc.uCenter, cx, cy, cz);
+      gl.uniform2f(this._glLoc.uYaw, cosY, sinY);
+      gl.uniform2f(this._glLoc.uPitch, cosP, sinP);
+      gl.uniform4f(this._glLoc.uViewport, W, H, centerX, centerY);
+      gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
+
+      gl.drawArrays(gl.TRIANGLES, 0, this._glVertexCount);
+    } else if (heights) {
+      // Graceful 2D Canvas fallback if WebGL is unavailable
+      this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
+    }
+
+    // 2. Vise jaw base keep-out overlay
     if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
       const jz = M.jaw_top_z_mm;
       const pad = 10;
-      const drawJawBox = (ya, yb) => {
-        this._drawBox3D(ctx, project, xMin - 4, xMax + 4, ya, yb, zMin - 6, jz,
-          isDark ? 'rgba(251, 146, 60, 0.22)' : 'rgba(234, 88, 12, 0.18)',
-          'rgba(251, 146, 60, 0.7)');
-      };
-      drawJawBox(yMax, yMax + pad);
-      drawJawBox(yMin - pad, yMin);
+      this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMax, yMax + pad, zMin - 6, jz,
+        isDark ? 'rgba(251, 146, 60, 0.16)' : 'rgba(234, 88, 12, 0.14)',
+        'rgba(251, 146, 60, 0.65)');
+      this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMin - pad, yMin, zMin - 6, jz,
+        isDark ? 'rgba(251, 146, 60, 0.16)' : 'rgba(234, 88, 12, 0.14)',
+        'rgba(251, 146, 60, 0.65)');
     }
-
-    // 2. Machined Height-Map Surface (painter's order back-to-front)
-    const heights = this._getMillHeightsAt(setup, fullCount);
-    const nx = M.nx;
-    const ny = M.ny;
-    const step = (this._dragging || this.playing) ? Math.max(1, Math.floor(nx / 32)) : Math.max(1, Math.floor(nx / 48));
-    const dx = (xMax - xMin) / nx;
-    const dy = (yMax - yMin) / ny;
-    const zSpan = Math.max(1, zMax - zMin);
-
-    // Determine back-to-front traversal direction from camera forward vector
-    // Camera looks along (-sinY, -cosY) in XY
-    const xInc = sinY >= 0 ? step : -step;
-    const yInc = cosY >= 0 ? step : -step;
-    const ixStart = xInc > 0 ? 0 : nx - step;
-    const iyStart = yInc > 0 ? 0 : ny - step;
-
-    const zColor = (zVal, shade) => {
-      const norm = clamp((zVal - zMin) / zSpan, 0, 1);
-      // Uncut top stock vs machined metallic depth ramp
-      let r, g, b;
-      if (norm > 0.96) {
-        // Top raw / faced surface: crisp brushed silver-blue
-        r = 165; g = 182; b = 202;
-      } else {
-        // Machined depth ramp: bright sky-silver near top -> deep industrial teal/blue in deep pockets/holes
-        r = lerp(42, 145, norm);
-        g = lerp(95, 198, norm);
-        b = lerp(148, 224, norm);
-      }
-      const k = clamp(0.55 + shade * 0.55, 0.35, 1.18);
-      return `rgb(${Math.round(r * k)},${Math.round(g * k)},${Math.round(b * k)})`;
-    };
-
-    // Draw solid lower billet sides (back faces first)
-    this._drawBox3D(
-      ctx,
-      project,
-      xMin, xMax, yMin, yMax, zMin, zMin + Math.max(0.5, zSpan * 0.08),
-      isDark ? 'rgba(51, 65, 85, 0.7)' : 'rgba(100, 116, 139, 0.5)',
-      isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(71, 85, 105, 0.4)'
-    );
-
-    ctx.save();
-    for (let iy = iyStart; yInc > 0 ? iy < ny : iy >= 0; iy += yInc) {
-      const iy2 = Math.min(ny - 1, iy + step);
-      const y0 = yMin + iy * dy;
-      const y1 = yMin + Math.min(ny, iy + step) * dy;
-      for (let ix = ixStart; xInc > 0 ? ix < nx : ix >= 0; ix += xInc) {
-        const ix2 = Math.min(nx - 1, ix + step);
-        const x0 = xMin + ix * dx;
-        const x1 = xMin + Math.min(nx, ix + step) * dx;
-
-        const z00 = heights[iy * nx + ix];
-        const z10 = heights[iy * nx + ix2];
-        const z11 = heights[iy2 * nx + ix2];
-        const z01 = heights[iy2 * nx + ix];
-
-        const avgZ = (z00 + z10 + z11 + z01) * 0.25;
-        // Simple directional normal shading from slopes
-        const dzdx = (z10 - z00) / Math.max(dx * step, 0.1);
-        const dzdy = (z01 - z00) / Math.max(dy * step, 0.1);
-        const nLen = Math.hypot(dzdx, dzdy, 1);
-        const shade = (-dzdx * 0.45 - dzdy * 0.35 + 0.82) / nLen;
-
-        const p00 = project(x0, y0, z00);
-        const p10 = project(x1, y0, z10);
-        const p11 = project(x1, y1, z11);
-        const p01 = project(x0, y1, z01);
-
-        ctx.fillStyle = zColor(avgZ, shade);
-        ctx.beginPath();
-        ctx.moveTo(p00[0], p00[1]);
-        ctx.lineTo(p10[0], p10[1]);
-        ctx.lineTo(p11[0], p11[1]);
-        ctx.lineTo(p01[0], p01[1]);
-        ctx.closePath();
-        ctx.fill();
-      }
-    }
-    ctx.restore();
 
     // 3. Raw Stock Bounding Wireframe
     if (this.showStockGhost) {
@@ -1237,20 +1611,16 @@ export class ClearNCVisualizer {
         ctx,
         project,
         xMin, xMax, yMin, yMax, zMin, zMax,
-        isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(71, 85, 105, 0.38)'
+        isDark ? 'rgba(148, 163, 184, 0.34)' : 'rgba(71, 85, 105, 0.36)'
       );
     }
 
-    // 4. Strap Clamps Keep-Out Boxes (honoring clamp_swap released_at_segment!)
+    // 4. Strap Clamps Keep-Out Boxes (honoring clamp_swap released_at_segment)
     if (Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
         const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
-        const fill = released
-          ? 'rgba(148, 163, 184, 0.08)'
-          : 'rgba(251, 146, 60, 0.32)';
-        const stroke = released
-          ? 'rgba(148, 163, 184, 0.35)'
-          : '#fb923c';
+        const fill = released ? 'rgba(148, 163, 184, 0.06)' : 'rgba(251, 146, 60, 0.28)';
+        const stroke = released ? 'rgba(148, 163, 184, 0.35)' : '#fb923c';
         this._drawBox3D(ctx, project, cl.x_min, cl.x_max, cl.y_min, cl.y_max, zMax - 1, cl.z_top, fill, stroke);
         const lblPt = project((cl.x_min + cl.x_max) * 0.5, (cl.y_min + cl.y_max) * 0.5, cl.z_top + 2);
         ctx.save();
@@ -1261,12 +1631,13 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 5. 3D Toolpath Segments
+    // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause') continue;
+      if (!s.collision && !this.showToolpaths) continue;
       if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
 
       const isCurrent = i === fullCount && fullCount < total;
@@ -1284,16 +1655,16 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
       } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
-        ctx.lineWidth = 1.1;
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.62)';
+        ctx.lineWidth = 1.05;
         ctx.setLineDash([4, 4]);
       } else if (s.kind === 'drill') {
         ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.8;
+        ctx.lineWidth = 1.7;
         ctx.setLineDash([]);
       } else {
         ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 1.65;
+        ctx.lineWidth = 1.5;
         ctx.setLineDash([]);
       }
       ctx.moveTo(p0[0], p0[1]);
@@ -1302,8 +1673,8 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated 3D End Mill / Drill / Face Mill + Shank + Holder
-    if (activeSeg) {
+    // 6. Animated Cylindrical Cutter + Flute + Shank + Holder (shown when playing, scrubbing, or toolpaths ON or collision)
+    if (activeSeg && (this.showToolpaths || this.playing || activeSeg.collision || fullCount < total)) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
       const dia = tInfo?.dia_mm || 10;
       const fluteLen = tInfo?.flute_len_mm || Math.min(24, dia * 2.5);
@@ -1316,7 +1687,6 @@ export class ClearNCVisualizer {
       const pHolderTop = project(toolPos[0], toolPos[1], toolPos[2] + reach + 16);
 
       ctx.save();
-      // Flute section (bright carbide gold/silver)
       ctx.strokeStyle = '#fbbf24';
       ctx.lineWidth = Math.max(3, rPx * 1.8);
       ctx.lineCap = 'butt';
@@ -1325,7 +1695,6 @@ export class ClearNCVisualizer {
       ctx.lineTo(pFluteTop[0], pFluteTop[1]);
       ctx.stroke();
 
-      // Non-cutting shank (dark steel)
       ctx.strokeStyle = isDark ? '#94a3b8' : '#475569';
       ctx.lineWidth = Math.max(3, rPx * 1.7);
       ctx.beginPath();
@@ -1333,15 +1702,13 @@ export class ClearNCVisualizer {
       ctx.lineTo(pShankTop[0], pShankTop[1]);
       ctx.stroke();
 
-      // Tool holder collar
-      ctx.strokeStyle = isDark ? '#475569' : '#1e293b';
+      ctx.strokeStyle = isDark ? '#334155' : '#1e293b';
       ctx.lineWidth = Math.max(10, rPx * 2.8);
       ctx.beginPath();
       ctx.moveTo(pShankTop[0], pShankTop[1]);
       ctx.lineTo(pHolderTop[0], pHolderTop[1]);
       ctx.stroke();
 
-      // Glowing tip dot
       ctx.fillStyle = activeSeg.collision ? '#ef4444' : '#38bdf8';
       ctx.beginPath();
       ctx.arc(pTip[0], pTip[1], 3.5, 0, Math.PI * 2);
@@ -1358,8 +1725,52 @@ export class ClearNCVisualizer {
       this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
     }
 
-    // 8. Mini XYZ Triad in bottom-left above legend
+    // 8. Mini XYZ Triad
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+  }
+
+  _renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark) {
+    const [xMin, yMin, zMin] = M.stock_min;
+    const [xMax, yMax, zMax] = M.stock_max;
+    const nx = M.nx;
+    const ny = M.ny;
+    const step = Math.max(1, Math.floor(Math.max(nx, ny) / 48));
+    const dx = (xMax - xMin) / nx;
+    const dy = (yMax - yMin) / ny;
+    const zSpan = Math.max(1, zMax - zMin);
+
+    const xInc = sinY >= 0 ? step : -step;
+    const yInc = cosY >= 0 ? step : -step;
+    const ixStart = xInc > 0 ? 0 : nx - step;
+    const iyStart = yInc > 0 ? 0 : ny - step;
+
+    ctx.save();
+    for (let iy = iyStart; yInc > 0 ? iy < ny : iy >= 0; iy += yInc) {
+      const y0 = yMin + iy * dy;
+      const y1 = yMin + Math.min(ny, iy + step) * dy;
+      for (let ix = ixStart; xInc > 0 ? ix < nx : ix >= 0; ix += xInc) {
+        const x0 = xMin + ix * dx;
+        const x1 = xMin + Math.min(nx, ix + step) * dx;
+        const z = heights[iy * nx + ix];
+        const norm = clamp((z - zMin) / zSpan, 0, 1);
+        const r = Math.round(lerp(60, 195, norm));
+        const g = Math.round(lerp(110, 215, norm));
+        const b = Math.round(lerp(155, 232, norm));
+        const p00 = project(x0, y0, z);
+        const p10 = project(x1, y0, z);
+        const p11 = project(x1, y1, z);
+        const p01 = project(x0, y1, z);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.beginPath();
+        ctx.moveTo(p00[0], p00[1]);
+        ctx.lineTo(p10[0], p10[1]);
+        ctx.lineTo(p11[0], p11[1]);
+        ctx.lineTo(p01[0], p01[1]);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
   }
 
   _drawBox3D(ctx, project, x0, x1, y0, y1, z0, z1, fill, stroke) {
@@ -1368,11 +1779,7 @@ export class ClearNCVisualizer {
       project(x0, y0, z1), project(x1, y0, z1), project(x1, y1, z1), project(x0, y1, z1),
     ];
     const faces = [
-      [4, 5, 6, 7], // top
-      [0, 1, 5, 4], // front
-      [1, 2, 6, 5], // right
-      [2, 3, 7, 6], // back
-      [3, 0, 4, 7], // left
+      [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7],
     ];
     ctx.save();
     ctx.fillStyle = fill;
@@ -1449,14 +1856,12 @@ export class ClearNCVisualizer {
     this._hitCrashBoxes.push({ x, y, r: 16, collision });
 
     ctx.save();
-    // Pulsing outer red ring
     ctx.strokeStyle = `rgba(239, 68, 68, ${(0.85 - pulse * 0.5).toFixed(2)})`;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.arc(x, y, outerR, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Solid red crash center
     ctx.fillStyle = '#ef4444';
     ctx.beginPath();
     ctx.arc(x, y, 6, 0, Math.PI * 2);
@@ -1465,7 +1870,6 @@ export class ClearNCVisualizer {
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // Callout label card
     const coordTxt =
       collision.dia != null
         ? `Ø${collision.dia.toFixed(1)} Z${(collision.z || 0).toFixed(1)}`
@@ -1487,7 +1891,6 @@ export class ClearNCVisualizer {
     bx = clamp(bx, 10, W - boxW - 10);
     by = clamp(by, 48, H - boxH - 36);
 
-    // Leader line
     ctx.strokeStyle = '#ef4444';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -1495,7 +1898,6 @@ export class ClearNCVisualizer {
     ctx.lineTo(bx + (bx > x ? 0 : boxW), by + boxH * 0.5);
     ctx.stroke();
 
-    // Callout box
     ctx.fillStyle = isDark ? 'rgba(30, 10, 14, 0.94)' : 'rgba(254, 242, 242, 0.96)';
     ctx.strokeStyle = '#ef4444';
     ctx.lineWidth = 1.5;

@@ -1,8 +1,11 @@
-//! Pure-Rust Material-Aware Crash Simulator & Visualization Stream for ClearNC v1.
+//! Pure-Rust Material-Aware Crash Simulator & High-Resolution Visualization Stream for ClearNC v1.
 //!
-//! - `lathe`: 2D axisymmetric radial-profile bar stock (0.5mm axial bins) + chuck jaws & tailstock.
-//! - `mill_3axis`: 64x64 2.5D height-field stock grid per setup + vise jaws & strap-clamp keep-outs
-//!   (honoring `clamp_swap` release steps).
+//! - `lathe`: 2D axisymmetric radial-profile bar stock (0.25 / 0.15 / 0.10 mm axial bins) + chuck jaws & tailstock.
+//! - `mill_3axis`: Proportional square-cell high-resolution 2.5D height-field grid per setup
+//!   (Standard 128, High 224 [default], Ultra 320), true tool-tip profiles (flat end mill,
+//!   118° twist drill, 90° spot/countersink/chamfer mill, hemispherical ball end mill),
+//!   analytical capsule sweep carving, Base64 little-endian `i16` height encoding (0.01mm),
+//!   and vise jaw / strap-clamp keep-outs (honoring `clamp_swap`).
 //! - Collision codes surfaced into `ValidationReport`:
 //!   - `CNC-SIM01`: Rapid (`G00`) collision into uncut stock
 //!   - `CNC-SIM02`: Workholding collision (chuck jaws, tailstock, vise jaws, or active strap clamps)
@@ -13,12 +16,97 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{SourceSpan, ValidationReport};
-use crate::expander::{EvalVal, EvaluatedContour, ExpandedProgram, ExpandedSetup, Transform2D};
+use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::motion::{MotionPlan, SetupMotion};
 use crate::units::Dimension;
 
-const MILL_GRID_N: usize = 64;
-const LATHE_BIN_MM: f64 = 0.5;
+pub const HEIGHT_SCALE_MM: f64 = 0.01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimResolution {
+    Standard,
+    High,
+    Ultra,
+}
+
+impl SimResolution {
+    pub fn from_opt(s: Option<&str>) -> Self {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("standard" | "low" | "fast") => Self::Standard,
+            Some("ultra" | "max") => Self::Ultra,
+            _ => Self::High,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn mill_max_cells(self) -> usize {
+        match self {
+            Self::Standard => 128,
+            Self::High => 224,
+            Self::Ultra => 320,
+        }
+    }
+
+    pub fn lathe_bin_mm(self) -> f64 {
+        match self {
+            Self::Standard => 0.25,
+            Self::High => 0.15,
+            Self::Ultra => 0.10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ToolTipShape {
+    Flat,
+    Drill118,
+    Cone90 { tip_rad: f64 },
+    Ball { radius: f64 },
+}
+
+impl ToolTipShape {
+    fn from_tool_fields(tf: Option<&HashMap<String, EvalVal>>, tool_r: f64) -> Self {
+        let ttype = tf
+            .and_then(|m| m.get("type"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        match ttype {
+            "twist_drill" => Self::Drill118,
+            "spot_drill" | "countersink" | "chamfer_mill" => {
+                let tip_rad = tf
+                    .and_then(|m| q_val(m.get("tip_rad"), &[Dimension::Length]))
+                    .unwrap_or(0.0);
+                Self::Cone90 { tip_rad }
+            }
+            "ball_end_mill" => Self::Ball { radius: tool_r },
+            _ => Self::Flat,
+        }
+    }
+
+    #[inline]
+    fn z_at_radius(self, tip_z: f64, dist: f64) -> f64 {
+        match self {
+            Self::Flat => tip_z,
+            Self::Drill118 => {
+                // 118° included angle -> 59° half-angle; tan(59°) ≈ 1.664279482
+                tip_z + dist / 1.664_279_482
+            }
+            Self::Cone90 { tip_rad } => tip_z + (dist - tip_rad).max(0.0),
+            Self::Ball { radius } => {
+                let r = radius.max(0.1);
+                let d = dist.min(r);
+                tip_z + r - (r * r - d * d).max(0.0).sqrt()
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimCollision {
@@ -78,6 +166,7 @@ pub struct LatheStepSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatheSimData {
+    pub resolution: String,
     pub stock_dia_mm: f64,
     pub pre_bore_mm: f64,
     pub z_min_mm: f64,
@@ -111,17 +200,19 @@ pub struct MillStepSnapshot {
     pub step_index: usize,
     pub step_title: String,
     pub after_segment: usize,
-    pub heights_z: Vec<f64>,
+    pub heights_z_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillSimData {
+    pub resolution: String,
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
     pub nx: usize,
     pub ny: usize,
-    pub initial_z: Vec<f64>,
-    pub final_z: Vec<f64>,
+    pub height_scale: f64,
+    pub initial_z_b64: String,
+    pub final_z_b64: String,
     pub jaw_top_z_mm: Option<f64>,
     pub parallels_top_z_mm: Option<f64>,
     pub workholding_type: Option<String>,
@@ -186,6 +277,14 @@ impl SimulationResult {
 }
 
 pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> SimulationResult {
+    simulate_program_with_resolution(prog, plan, SimResolution::High)
+}
+
+pub fn simulate_program_with_resolution(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    res: SimResolution,
+) -> SimulationResult {
     let tools = build_tool_info(prog);
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
@@ -195,10 +294,10 @@ pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> Simulation
             continue;
         };
         if prog.flavor == "lathe" {
-            let s = simulate_lathe_setup(prog, exp_setup, sm, &tools, &mut all_collisions);
+            let s = simulate_lathe_setup(prog, exp_setup, sm, &tools, res, &mut all_collisions);
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
-            let s = simulate_mill_setup(prog, exp_setup, sm, &tools, &mut all_collisions);
+            let s = simulate_mill_setup(prog, exp_setup, sm, &tools, res, &mut all_collisions);
             setups.push(s);
         }
     }
@@ -210,6 +309,46 @@ pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> Simulation
         collisions: all_collisions,
         setups,
     }
+}
+
+pub fn encode_heights_b64(heights: &[f64]) -> String {
+    let mut bytes = Vec::with_capacity(heights.len() * 2);
+    for &h in heights {
+        let q = (h / HEIGHT_SCALE_MM)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        bytes.extend_from_slice(&q.to_le_bytes());
+    }
+    base64_encode(&bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 fn r2(v: f64) -> f64 {
@@ -265,6 +404,7 @@ fn simulate_lathe_setup(
     exp_setup: &ExpandedSetup,
     sm: &SetupMotion,
     tools: &BTreeMap<String, SimToolInfo>,
+    res: SimResolution,
     all_collisions: &mut Vec<SimCollision>,
 ) -> SetupSimulation {
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
@@ -292,10 +432,16 @@ fn simulate_lathe_setup(
     }
     let z_min = jaw_face_z.unwrap_or(-stick_out).min(-20.0);
     let span_z = (z_max - z_min).max(10.0);
-    let bin_size = if span_z / LATHE_BIN_MM > 600.0 {
-        (span_z / 600.0 * 10.0).ceil() / 10.0
+    let target_bin = res.lathe_bin_mm();
+    let max_bins = match res {
+        SimResolution::Standard => 600.0,
+        SimResolution::High => 1000.0,
+        SimResolution::Ultra => 1600.0,
+    };
+    let bin_size = if span_z / target_bin > max_bins {
+        (span_z / max_bins * 100.0).ceil() / 100.0
     } else {
-        LATHE_BIN_MM
+        target_bin
     };
     let n_bins = ((span_z / bin_size).ceil() as usize).max(10);
     let z_bins: Vec<f64> = (0..n_bins)
@@ -460,10 +606,7 @@ fn simulate_lathe_setup(
                 push_collision(
                     "CNC-SIM02",
                     "workholding_collision",
-                    format!(
-                        "Centerline '{}' collides with active tailstock live center.",
-                        mv.op_kind
-                    ),
+                    format!("Centerline '{}' collides with active tailstock live center.", mv.op_kind),
                     next_dia,
                     next_z,
                 );
@@ -475,7 +618,7 @@ fn simulate_lathe_setup(
             let dr = (next_dia - cur_dia) / 2.0;
             let dz = next_z - cur_z;
             let dist = (dr * dr + dz * dz).sqrt();
-            let steps = ((dist / 0.4).ceil() as usize).clamp(2, 400);
+            let steps = ((dist / (bin_size.max(0.2))).ceil() as usize).clamp(2, 400);
             for s in 1..=steps {
                 let t = (s as f64) / (steps as f64);
                 let d = cur_dia + (next_dia - cur_dia) * t;
@@ -514,7 +657,6 @@ fn simulate_lathe_setup(
                 let r0 = (cur_dia / 2.0).max(0.0);
                 let r1 = (next_dia / 2.0).max(0.0);
 
-                // CNC-SIM03 checks
                 if matches!(mv.op_kind.as_str(), "bore_rough" | "bore_finish") {
                     if let Some(mb) = tool_min_bore {
                         if let Some(bi) = z_to_bin(next_z.min(cur_z)) {
@@ -596,11 +738,11 @@ fn simulate_lathe_setup(
                     }
                 }
 
-                // Update radial stock profile
                 match mv.op_kind.as_str() {
                     "face" => {
+                        let z_cut_lim = next_z - bin_size * 0.55;
                         for i in 0..n_bins {
-                            if z_bins[i] >= next_z - 1e-4 {
+                            if z_bins[i] >= z_cut_lim {
                                 od_r[i] = 0.0;
                                 id_r[i] = 0.0;
                             }
@@ -636,7 +778,6 @@ fn simulate_lathe_setup(
                         }
                     }
                     _ => {
-                        // OD turning / corner break
                         let za = cur_z.min(next_z);
                         let zb = cur_z.max(next_z);
                         if (zb - za) > 1e-4 {
@@ -713,7 +854,6 @@ fn simulate_lathe_setup(
             released_clamps: Vec::new(),
         });
 
-        // Canned lathe cycles retract automatically back to their cycle entry/R position
         if mv.kind == "cycle_thread" {
             cur_z = mv.meta["z_start_mm"].as_f64().unwrap_or(cur_z);
         } else if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
@@ -742,6 +882,7 @@ fn simulate_lathe_setup(
         tools: tools.clone(),
         segments,
         lathe: Some(LatheSimData {
+            resolution: res.as_str().into(),
             stock_dia_mm: r2(stock_dia),
             pre_bore_mm: r2(pre_bore),
             z_min_mm: r2(z_min),
@@ -763,32 +904,34 @@ fn simulate_lathe_setup(
 }
 
 // ============================================================================
-// 3-AXIS MILLING HEIGHT-MAP SIMULATION
+// 3-AXIS MILLING HIGH-RESOLUTION VOXEL SIMULATION
 // ============================================================================
-
-struct PocketRegion {
-    boundary: EvaluatedContour,
-    islands: Vec<EvaluatedContour>,
-    transform: Transform2D,
-    leave_wall: f64,
-}
 
 fn simulate_mill_setup(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
     sm: &SetupMotion,
     tools: &BTreeMap<String, SimToolInfo>,
+    res: SimResolution,
     all_collisions: &mut Vec<SimCollision>,
 ) -> SetupSimulation {
     let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm);
-    let nx = MILL_GRID_N;
-    let ny = MILL_GRID_N;
-    let dx = (stock_max[0] - stock_min[0]) / (nx as f64);
-    let dy = (stock_max[1] - stock_min[1]) / (ny as f64);
+    let sx = (stock_max[0] - stock_min[0]).max(1.0);
+    let sy = (stock_max[1] - stock_min[1]).max(1.0);
+    let max_n = res.mill_max_cells();
+    let (nx, ny) = if sx >= sy {
+        let ny = ((max_n as f64) * (sy / sx)).round().max(24.0) as usize;
+        (max_n, ny.min(max_n))
+    } else {
+        let nx = ((max_n as f64) * (sx / sy)).round().max(24.0) as usize;
+        (nx.min(max_n), max_n)
+    };
+    let dx = sx / (nx as f64);
+    let dy = sy / (ny as f64);
     let cell_diag = (dx * dx + dy * dy).sqrt();
 
-    let initial_z = vec![r2(stock_max[2]); nx * ny];
-    let mut heights = initial_z.clone();
+    let mut heights = vec![stock_max[2]; nx * ny];
+    let initial_z_b64 = encode_heights_b64(&heights);
 
     let jaw_top_z = q_val(exp_setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
     let parallels_top_z = q_val(exp_setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
@@ -801,9 +944,7 @@ fn simulate_mill_setup(
     let mut clamps = extract_sim_clamps(&exp_setup.workholding);
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
-    // Queue of clamp_swap release lists in execution order + pocket regions per (step_index, source_line)
     let mut swap_releases: Vec<Option<Vec<String>>> = Vec::new();
-    let mut pocket_regions: HashMap<(usize, usize), Vec<PocketRegion>> = HashMap::new();
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "clamp_swap" {
@@ -817,31 +958,6 @@ fn simulate_mill_setup(
                     _ => None,
                 };
                 swap_releases.push(rel);
-            } else if op.kind == "pocket" {
-                if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
-                    if let Some(boundary) = prog.contours.get(bname) {
-                        let mut islands = Vec::new();
-                        if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
-                            for iv in isl_list {
-                                if let Some(iname) = iv.as_str() {
-                                    if let Some(ic) = prog.contours.get(iname) {
-                                        islands.push(ic.clone());
-                                    }
-                                }
-                            }
-                        }
-                        let lw = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
-                        pocket_regions
-                            .entry((st.index, op.span.line))
-                            .or_default()
-                            .push(PocketRegion {
-                                boundary: boundary.clone(),
-                                islands,
-                                transform: op.transform.clone(),
-                                leave_wall: lw,
-                            });
-                    }
-                }
             }
         }
     }
@@ -874,7 +990,7 @@ fn simulate_mill_setup(
                         step_index: prev_idx,
                         step_title: prev_title.clone(),
                         after_segment: segments.len().saturating_sub(1),
-                        heights_z: heights.iter().map(|&v| r2(v)).collect(),
+                        heights_z_b64: encode_heights_b64(&heights),
                     });
                 }
             }
@@ -943,12 +1059,12 @@ fn simulate_mill_setup(
             .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
             .unwrap_or(10.0);
         let tool_r = (tool_dia / 2.0).max(0.5);
+        let tip_shape = ToolTipShape::from_tool_fields(tool_fields, tool_r);
         let tool_flute = tool_fields.and_then(|tf| q_val(tf.get("flute_len"), &[Dimension::Length]));
-        let tool_reach = tool_fields
-            .and_then(|tf| {
-                q_val(tf.get("reach"), &[Dimension::Length])
-                    .or_else(|| q_val(tf.get("max_depth"), &[Dimension::Length]))
-            });
+        let tool_reach = tool_fields.and_then(|tf| {
+            q_val(tf.get("reach"), &[Dimension::Length])
+                .or_else(|| q_val(tf.get("max_depth"), &[Dimension::Length]))
+        });
 
         let seg_kind = match mv.kind.as_str() {
             "rapid" => "rapid",
@@ -984,36 +1100,35 @@ fn simulate_mill_setup(
         };
 
         let dist = ((next_x - cur_x).powi(2) + (next_y - cur_y).powi(2) + (next_z - cur_z).powi(2)).sqrt();
-        let sample_step = (dx.min(dy) * 0.5).clamp(0.4, 1.5);
-        let steps = ((dist / sample_step).ceil() as usize).clamp(1, 300);
+        let check_steps = ((dist / 1.5).ceil() as usize).clamp(1, 120);
 
-        // 1. Check active clamp collisions & vise jaw collisions (CNC-SIM02)
+        // 1. Check active clamp & vise jaw collisions (CNC-SIM02)
         let mut clamp_hit = false;
-        for s in 0..=steps {
-            let t = (s as f64) / (steps as f64);
-            let sx = cur_x + (next_x - cur_x) * t;
-            let sy = cur_y + (next_y - cur_y) * t;
-            let sz = cur_z + (next_z - cur_z) * t;
+        for s in 0..=check_steps {
+            let t = (s as f64) / (check_steps as f64);
+            let sxp = cur_x + (next_x - cur_x) * t;
+            let syp = cur_y + (next_y - cur_y) * t;
+            let szp = cur_z + (next_z - cur_z) * t;
             for c in &clamps {
                 if !active_clamps.contains(&c.name) {
                     continue;
                 }
-                if sz < c.z_top - 0.05 && disk_hits_box(sx, sy, tool_r - 0.05, c) {
+                if szp < c.z_top - 0.05 && disk_hits_box(sxp, syp, tool_r - 0.05, c) {
                     push_collision(
                         "CNC-SIM02",
                         "workholding_collision",
                         format!(
                             "Tool '{}' at ({:.1}, {:.1}, {:.1})mm collides with active clamp '{}' (top Z={:.1}mm).",
                             cur_tool.as_deref().unwrap_or("tool"),
-                            sx,
-                            sy,
-                            sz,
+                            sxp,
+                            syp,
+                            szp,
                             c.name,
                             c.z_top
                         ),
-                        sx,
-                        sy,
-                        sz,
+                        sxp,
+                        syp,
+                        szp,
                     );
                     clamp_hit = true;
                     break;
@@ -1045,30 +1160,28 @@ fn simulate_mill_setup(
 
         // 2. Rapid into uncut stock (CNC-SIM01)
         if mv.kind == "rapid" {
-            // Shrink check radius slightly so rapiding straight down into an already-cut pocket/hole
-            // doesn't false-trigger on grid cells outside the exact tool circle.
-            let check_r = (tool_r - cell_diag * 0.65).max(0.0);
-            for s in 1..=steps {
-                let t = (s as f64) / (steps as f64);
-                let sx = cur_x + (next_x - cur_x) * t;
-                let sy = cur_y + (next_y - cur_y) * t;
-                let sz = cur_z + (next_z - cur_z) * t;
-                if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, sx, sy, check_r) {
-                    if sz < max_h - 0.35 {
+            let check_r = (tool_r - cell_diag.max(0.75)).max(0.0);
+            for s in 1..=check_steps {
+                let t = (s as f64) / (check_steps as f64);
+                let sxp = cur_x + (next_x - cur_x) * t;
+                let syp = cur_y + (next_y - cur_y) * t;
+                let szp = cur_z + (next_z - cur_z) * t;
+                if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, sxp, syp, check_r) {
+                    if szp < max_h - 0.35 {
                         push_collision(
                             "CNC-SIM01",
                             "rapid_into_stock",
                             format!(
                                 "Rapid G00 move with '{}' collides with uncut stock at ({:.1}, {:.1}, {:.2})mm (stock top Z={:.2}mm).",
                                 cur_tool.as_deref().unwrap_or("tool"),
-                                sx,
-                                sy,
-                                sz,
+                                sxp,
+                                syp,
+                                szp,
                                 max_h
                             ),
-                            sx,
-                            sy,
-                            sz,
+                            sxp,
+                            syp,
+                            szp,
                         );
                         break;
                     }
@@ -1076,7 +1189,7 @@ fn simulate_mill_setup(
             }
         } else if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
             let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(cur_z);
-            let check_r = (tool_r - cell_diag * 0.65).max(0.0);
+            let check_r = (tool_r - cell_diag.max(0.75)).max(0.0);
             if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, next_x, next_y, check_r) {
                 if r_plane < max_h - 0.35 {
                     push_collision(
@@ -1094,7 +1207,7 @@ fn simulate_mill_setup(
             }
         }
 
-        // 3. Cutting moves: check shank/reach (CNC-SIM03) and carve height map
+        // 3. Cutting moves: check shank/reach (CNC-SIM03) and carve with true tool-tip shape
         if matches!(
             mv.kind.as_str(),
             "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap"
@@ -1104,14 +1217,17 @@ fn simulate_mill_setup(
                 "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough"
             );
 
-            // Check immersion before carving
-            let check_points: Vec<(f64, f64, f64)> = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
-                vec![(next_x, next_y, next_z)]
+            let check_points: [(f64, f64, f64); 2] = [
+                (next_x, next_y, next_z),
+                (0.5 * (cur_x + next_x), 0.5 * (cur_y + next_y), 0.5 * (cur_z + next_z)),
+            ];
+            let n_check = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+                1
             } else {
-                vec![(next_x, next_y, next_z), (0.5 * (cur_x + next_x), 0.5 * (cur_y + next_y), 0.5 * (cur_z + next_z))]
+                2
             };
 
-            for (cx, cy, cz) in check_points {
+            for &(cx, cy, cz) in &check_points[..n_check] {
                 if let Some(local_top) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, cx, cy, tool_r + cell_diag) {
                     let immersion = local_top - cz;
                     if is_wall_mill {
@@ -1156,29 +1272,82 @@ fn simulate_mill_setup(
                 }
             }
 
-            // Carve height map along segment
+            // Analytical capsule/disk carving with true tool-tip profile
+            let z_floor = stock_min[2];
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
-                carve_disk(&mut heights, stock_min, dx, dy, nx, ny, next_x, next_y, tool_r, next_z.max(stock_min[2]));
+                carve_shaped_disk(
+                    &mut heights,
+                    stock_min,
+                    dx,
+                    dy,
+                    nx,
+                    ny,
+                    next_x,
+                    next_y,
+                    tool_r,
+                    tip_shape,
+                    next_z,
+                    z_floor,
+                );
+            } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some()) {
+                // Helical arc entry (full 360° circle around (cur_x + i, cur_y + j))
+                let acx = cur_x + mv.i.unwrap_or(0.0);
+                let acy = cur_y + mv.j.unwrap_or(0.0);
+                let hr = ((cur_x - acx).powi(2) + (cur_y - acy).powi(2)).sqrt();
+                let segs = 16usize;
+                let dir = if mv.kind == "arc_cw" { -1.0 } else { 1.0 };
+                let a0 = (cur_y - acy).atan2(cur_x - acx);
+                let mut px = cur_x;
+                let mut py = cur_y;
+                let mut pz = cur_z;
+                for k in 1..=segs {
+                    let frac = (k as f64) / (segs as f64);
+                    let ang = a0 + dir * 2.0 * std::f64::consts::PI * frac;
+                    let nx_p = acx + hr * ang.cos();
+                    let ny_p = acy + hr * ang.sin();
+                    let nz_p = cur_z + (next_z - cur_z) * frac;
+                    carve_shaped_capsule(
+                        &mut heights,
+                        stock_min,
+                        dx,
+                        dy,
+                        nx,
+                        ny,
+                        px,
+                        py,
+                        pz,
+                        nx_p,
+                        ny_p,
+                        nz_p,
+                        tool_r,
+                        tip_shape,
+                        z_floor,
+                    );
+                    px = nx_p;
+                    py = ny_p;
+                    pz = nz_p;
+                }
             } else {
-                for s in 0..=steps {
-                    let t = (s as f64) / (steps as f64);
-                    let sx = cur_x + (next_x - cur_x) * t;
-                    let sy = cur_y + (next_y - cur_y) * t;
-                    let sz = cur_z + (next_z - cur_z) * t;
-                    carve_disk(&mut heights, stock_min, dx, dy, nx, ny, sx, sy, tool_r, sz.max(stock_min[2]));
-                }
-                // For pocket operations, also clear the pocket interior (minus islands) down to next_z
-                if mv.op_kind == "pocket" {
-                    if let Some(regions) = pocket_regions.get(&(mv.step_index, mv.source_line)) {
-                        for reg in regions {
-                            carve_pocket_region(&mut heights, stock_min, dx, dy, nx, ny, reg, next_z.max(stock_min[2]));
-                        }
-                    }
-                }
+                carve_shaped_capsule(
+                    &mut heights,
+                    stock_min,
+                    dx,
+                    dy,
+                    nx,
+                    ny,
+                    cur_x,
+                    cur_y,
+                    cur_z,
+                    next_x,
+                    next_y,
+                    next_z,
+                    tool_r,
+                    tip_shape,
+                    z_floor,
+                );
             }
         }
 
-        // For drill cycles, emit segment from R-plane down to bottom Z so the visualizer draws the vertical plunge clearly
         let (from_pt, to_pt) = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
             let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(cur_z);
             ([r2(next_x), r2(next_y), r2(r_plane)], [r2(next_x), r2(next_y), r2(next_z)])
@@ -1206,7 +1375,6 @@ fn simulate_mill_setup(
 
         cur_x = next_x;
         cur_y = next_y;
-        // After a drill cycle the tool retracts back to R-plane
         cur_z = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
             mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
         } else {
@@ -1214,12 +1382,13 @@ fn simulate_mill_setup(
         };
     }
 
+    let final_z_b64 = encode_heights_b64(&heights);
     if let Some((prev_idx, prev_title)) = last_step {
         step_snapshots.push(MillStepSnapshot {
             step_index: prev_idx,
             step_title: prev_title,
             after_segment: segments.len().saturating_sub(1),
-            heights_z: heights.iter().map(|&v| r2(v)).collect(),
+            heights_z_b64: final_z_b64.clone(),
         });
     }
 
@@ -1231,12 +1400,14 @@ fn simulate_mill_setup(
         segments,
         lathe: None,
         mill: Some(MillSimData {
+            resolution: res.as_str().into(),
             stock_min: [r2(stock_min[0]), r2(stock_min[1]), r2(stock_min[2])],
             stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
             nx,
             ny,
-            initial_z,
-            final_z: heights.iter().map(|&v| r2(v)).collect(),
+            height_scale: HEIGHT_SCALE_MM,
+            initial_z_b64,
+            final_z_b64,
             jaw_top_z_mm: jaw_top_z.map(r2),
             parallels_top_z_mm: parallels_top_z.map(r2),
             workholding_type,
@@ -1276,7 +1447,6 @@ fn infer_mill_stock_box(
         }
     }
 
-    // Stock defined via `from_program` (e.g., secondary op on turned shaft)
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -1399,7 +1569,6 @@ fn max_height_under_disk(
             let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
             let ddx = cx - x;
             if r <= 1e-6 {
-                // Single-cell check when radius is shrunk to 0
                 if ddx.abs() <= dx * 0.55 && ddy.abs() <= dy * 0.55 {
                     let h = heights[iy * nx + ix];
                     best = Some(best.map_or(h, |b| b.max(h)));
@@ -1414,7 +1583,7 @@ fn max_height_under_disk(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn carve_disk(
+fn carve_shaped_disk(
     heights: &mut [f64],
     stock_min: [f64; 3],
     dx: f64,
@@ -1424,24 +1593,30 @@ fn carve_disk(
     x: f64,
     y: f64,
     r: f64,
-    z_cut: f64,
+    shape: ToolTipShape,
+    tip_z: f64,
+    z_floor: f64,
 ) {
-    let ix_min = (((x - r - stock_min[0]) / dx).floor() as isize).max(0) as usize;
-    let ix_max = (((x + r - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
-    let iy_min = (((y - r - stock_min[1]) / dy).floor() as isize).max(0) as usize;
-    let iy_max = (((y + r - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
+    let eff_r = r + 0.08;
+    let ix_min = (((x - eff_r - stock_min[0]) / dx).floor() as isize).max(0) as usize;
+    let ix_max = (((x + eff_r - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
+    let iy_min = (((y - eff_r - stock_min[1]) / dy).floor() as isize).max(0) as usize;
+    let iy_max = (((y + eff_r - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
     if ix_max < ix_min as isize || iy_max < iy_min as isize {
         return;
     }
-    let r2_lim = (r + 0.15).powi(2);
+    let r2_lim = eff_r * eff_r;
     for iy in iy_min..=(iy_max as usize) {
         let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
         let ddy = cy - y;
+        let row_off = iy * nx;
         for ix in ix_min..=(ix_max as usize) {
             let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
             let ddx = cx - x;
-            if ddx * ddx + ddy * ddy <= r2_lim {
-                let idx = iy * nx + ix;
+            let d2 = ddx * ddx + ddy * ddy;
+            if d2 <= r2_lim {
+                let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
+                let idx = row_off + ix;
                 if z_cut < heights[idx] {
                     heights[idx] = z_cut;
                 }
@@ -1450,28 +1625,69 @@ fn carve_disk(
     }
 }
 
+/// Analytical 2D capsule sweep: visits every grid cell in the segment's bounding box ONCE,
+/// computing exact closest-point distance and interpolated Z along `(x0,y0,z0)->(x1,y1,z1)`.
 #[allow(clippy::too_many_arguments)]
-fn carve_pocket_region(
+fn carve_shaped_capsule(
     heights: &mut [f64],
     stock_min: [f64; 3],
     dx: f64,
     dy: f64,
     nx: usize,
     ny: usize,
-    reg: &PocketRegion,
-    z_cut: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    r: f64,
+    shape: ToolTipShape,
+    z_floor: f64,
 ) {
-    for iy in 0..ny {
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let seg_len2 = vx * vx + vy * vy;
+    if seg_len2 < 1e-8 {
+        carve_shaped_disk(heights, stock_min, dx, dy, nx, ny, x1, y1, r, shape, z0.min(z1), z_floor);
+        return;
+    }
+
+    let eff_r = r + 0.08;
+    let min_x = x0.min(x1) - eff_r;
+    let max_x = x0.max(x1) + eff_r;
+    let min_y = y0.min(y1) - eff_r;
+    let max_y = y0.max(y1) + eff_r;
+
+    let ix_min = (((min_x - stock_min[0]) / dx).floor() as isize).max(0) as usize;
+    let ix_max = (((max_x - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
+    let iy_min = (((min_y - stock_min[1]) / dy).floor() as isize).max(0) as usize;
+    let iy_max = (((max_y - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
+    if ix_max < ix_min as isize || iy_max < iy_min as isize {
+        return;
+    }
+
+    let r2_lim = eff_r * eff_r;
+    let inv_len2 = 1.0 / seg_len2;
+    let dz = z1 - z0;
+
+    for iy in iy_min..=(iy_max as usize) {
         let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
-        for ix in 0..nx {
+        let wy = cy - y0;
+        let row_off = iy * nx;
+        for ix in ix_min..=(ix_max as usize) {
             let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
-            if point_in_contour_transformed(cx, cy, &reg.boundary, &reg.transform, -reg.leave_wall)
-                && !reg
-                    .islands
-                    .iter()
-                    .any(|isl| point_in_contour_transformed(cx, cy, isl, &reg.transform, reg.leave_wall))
-            {
-                let idx = iy * nx + ix;
+            let wx = cx - x0;
+            let t = ((wx * vx + wy * vy) * inv_len2).clamp(0.0, 1.0);
+            let px = x0 + t * vx;
+            let py = y0 + t * vy;
+            let ddx = cx - px;
+            let ddy = cy - py;
+            let d2 = ddx * ddx + ddy * ddy;
+            if d2 <= r2_lim {
+                let tip_z = z0 + t * dz;
+                let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
+                let idx = row_off + ix;
                 if z_cut < heights[idx] {
                     heights[idx] = z_cut;
                 }
@@ -1480,70 +1696,9 @@ fn carve_pocket_region(
     }
 }
 
-fn point_in_contour_transformed(
-    wx: f64,
-    wy: f64,
-    cont: &EvaluatedContour,
-    tr: &Transform2D,
-    expand: f64,
-) -> bool {
-    let det = tr.a * tr.d - tr.b * tr.c;
-    if det.abs() < 1e-9 {
-        return false;
-    }
-    let rx = wx - tr.tx;
-    let ry = wy - tr.ty;
-    let lx = (tr.d * rx - tr.b * ry) / det;
-    let ly = (-tr.c * rx + tr.a * ry) / det;
-
-    for it in &cont.items {
-        if it.kind == "rect" {
-            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
-            let hx = (w / 2.0 + expand).max(0.1);
-            let hy = (h / 2.0 + expand).max(0.1);
-            let cr = q_val(it.fields.get("corner_rad"), &[Dimension::Length])
-                .unwrap_or(0.0)
-                .min(hx)
-                .min(hy);
-            let px = (lx - cx).abs();
-            let py = (ly - cy).abs();
-            if px <= hx && py <= hy {
-                if cr > 0.1 && px > hx - cr && py > hy - cr {
-                    let dx = px - (hx - cr);
-                    let dy = py - (hy - cr);
-                    if dx * dx + dy * dy <= cr * cr {
-                        return true;
-                    }
-                } else {
-                    return true;
-                }
-            }
-        } else if it.kind == "circle" {
-            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-            let r = (q_val(it.fields.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(20.0) / 2.0 + expand).max(0.1);
-            let dx = lx - cx;
-            let dy = ly - cy;
-            if dx * dx + dy * dy <= r * r {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
-    if let Some(EvalVal::Tuple(t)) = v {
-        if t.len() == 2 {
-            return Some((t[0].as_qty()?.value, t[1].as_qty()?.value));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::{compile_program, simulate_source};
+    use crate::{compile_program_full, simulate_source};
     use std::path::PathBuf;
 
     fn example(name: &str) -> String {
@@ -1553,31 +1708,103 @@ mod tests {
         std::fs::read_to_string(p).expect("read example")
     }
 
+    fn decode_heights_b64(b64: &str, scale: f64) -> Vec<f64> {
+        let val = |c: u8| -> u8 {
+            match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        let b = b64.as_bytes();
+        let mut raw = Vec::with_capacity(b.len() * 3 / 4);
+        let mut i = 0;
+        while i + 4 <= b.len() {
+            let n = ((val(b[i]) as u32) << 18)
+                | ((val(b[i + 1]) as u32) << 12)
+                | ((val(b[i + 2]) as u32) << 6)
+                | (val(b[i + 3]) as u32);
+            raw.push(((n >> 16) & 0xff) as u8);
+            if b[i + 2] != b'=' {
+                raw.push(((n >> 8) & 0xff) as u8);
+            }
+            if b[i + 3] != b'=' {
+                raw.push((n & 0xff) as u8);
+            }
+            i += 4;
+        }
+        raw.chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 * scale)
+            .collect()
+    }
+
     #[test]
-    fn all_four_golden_examples_simulate_with_zero_collisions() {
-        for name in [
-            "drive_shaft_lathe.cnc",
-            "sensor_bracket_mill3.cnc",
-            "drive_shaft_op2_flats.cnc",
-            "clamp_swap_plate_mill3.cnc",
-        ] {
-            let src = example(name);
-            let res = compile_program(&src, None, None, None);
-            assert!(res.ok, "{name} failed compile:\n{}", res.validation.format_human());
-            let sim = res.simulation.expect("simulation present");
-            assert!(
-                sim.ok && sim.collision_count == 0,
-                "{name} had unexpected collisions: {:?}",
-                sim.collisions
-            );
-            assert!(!sim.setups.is_empty());
-            assert!(!sim.setups[0].segments.is_empty());
+    fn all_four_golden_examples_simulate_with_zero_collisions_high_and_ultra() {
+        for res_name in ["high", "ultra"] {
+            for name in [
+                "drive_shaft_lathe.cnc",
+                "sensor_bracket_mill3.cnc",
+                "drive_shaft_op2_flats.cnc",
+                "clamp_swap_plate_mill3.cnc",
+            ] {
+                let src = example(name);
+                let res = compile_program_full(&src, None, None, None, None, Some(res_name));
+                assert!(res.ok, "{name} ({res_name}) failed compile:\n{}", res.validation.format_human());
+                let sim = res.simulation.expect("simulation present");
+                assert!(
+                    sim.ok && sim.collision_count == 0,
+                    "{name} ({res_name}) had unexpected collisions: {:?}",
+                    sim.collisions
+                );
+                assert!(!sim.setups.is_empty());
+                assert!(!sim.setups[0].segments.is_empty());
+            }
         }
     }
 
     #[test]
+    fn sensor_bracket_high_res_pocket_cleared_and_center_boss_intact() {
+        let src = example("sensor_bracket_mill3.cnc");
+        let res = compile_program_full(&src, None, None, None, None, Some("high"));
+        assert!(res.ok, "{}", res.validation.format_human());
+        let sim = res.simulation.unwrap();
+        let mill = sim.setups[0].mill.as_ref().unwrap();
+        assert_eq!(mill.resolution, "high");
+        assert_eq!(mill.nx, 224);
+        assert!(mill.ny >= 140 && mill.ny <= 155);
+        let z_grid = decode_heights_b64(&mill.final_z_b64, mill.height_scale);
+        assert_eq!(z_grid.len(), mill.nx * mill.ny);
+
+        let sample_z = |wx: f64, wy: f64| -> f64 {
+            let ix = (((wx - mill.stock_min[0]) / (mill.stock_max[0] - mill.stock_min[0])) * mill.nx as f64)
+                .floor()
+                .clamp(0.0, (mill.nx - 1) as f64) as usize;
+            let iy = (((wy - mill.stock_min[1]) / (mill.stock_max[1] - mill.stock_min[1])) * mill.ny as f64)
+                .floor()
+                .clamp(0.0, (mill.ny - 1) as f64) as usize;
+            z_grid[iy * mill.nx + ix]
+        };
+
+        // Center boss top (0, 0) must stand tall at Z = 0mm (untouched by pocket clearing!)
+        let boss_z = sample_z(0.0, 0.0);
+        assert!(boss_z.abs() < 0.05, "Center boss should stand at Z=0mm, got {boss_z}");
+
+        // Pocket floor at (30, 0) and (-30, 0) must be cleared down to Z = -12mm (plus 0.15mm floor allow = -11.85mm)
+        let pocket_r = sample_z(30.0, 0.0);
+        let pocket_l = sample_z(-30.0, 0.0);
+        assert!(pocket_r < -11.5, "Right pocket floor not cleared: {pocket_r}");
+        assert!(pocket_l < -11.5, "Left pocket floor not cleared: {pocket_l}");
+
+        // Outer waste outside R8 bracket corner at (72, 47) must be cut down to carrier tab (-22.5mm)
+        let corner_waste = sample_z(72.0, 47.0);
+        assert!(corner_waste < -20.0, "Outer corner waste not cleared: {corner_waste}");
+    }
+
+    #[test]
     fn mill_rapid_into_stock_triggers_sim01_with_exact_line_and_coords() {
-        // Pocket starts at z_top: -6mm while uncut block top is at 0mm -> rapid G00 drops to Z=-4mm inside stock!
         let src = r#"clearnc v1
 program "RapidCrash" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
 stock { form: block, size: (100mm, 100mm, 25mm) }
@@ -1591,7 +1818,7 @@ setup "S1" (axis: +Z) {
   }
 }
 "#;
-        let res = compile_program(src, None, None, None);
+        let res = compile_program_full(src, None, None, None, None, Some("standard"));
         assert!(!res.ok, "Expected rapid crash to fail compile");
         let sim = res.simulation.expect("simulation attached on crash");
         assert!(!sim.ok);

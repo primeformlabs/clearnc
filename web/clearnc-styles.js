@@ -1314,11 +1314,26 @@ export const STUDIO_CSS = /* css */ `
   min-height: 240px;
   overflow: hidden;
   user-select: none;
+  background-color: var(--bg-app);
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 32px 32px;
 }
+.viz-webgl,
 .viz-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
+}
+.viz-webgl {
+  z-index: 1;
+  pointer-events: none;
+}
+.viz-canvas {
+  z-index: 2;
   cursor: grab;
 }
 .viz-canvas:active {
@@ -1327,6 +1342,7 @@ export const STUDIO_CSS = /* css */ `
 
 .viz-hud {
   position: absolute;
+  z-index: 4;
   pointer-events: none;
   background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
   border: 1px solid var(--border);

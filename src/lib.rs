@@ -29,7 +29,9 @@ pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};
 pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
-pub use simulate::{simulate_program, SimCollision, SimSegment, SimulationResult};
+pub use simulate::{
+    simulate_program, simulate_program_with_resolution, SimCollision, SimResolution, SimSegment, SimulationResult,
+};
 pub use units::{Dimension, Quantity};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,19 @@ pub fn simulate_source_with_options(
     Option<ExpandedProgram>,
     Option<OptimizationSummary>,
 ) {
+    simulate_source_full(source, optimize_tool_changes, None)
+}
+
+pub fn simulate_source_full(
+    source: &str,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    Option<ExpandedProgram>,
+    Option<OptimizationSummary>,
+) {
     let (mut report, expanded_opt) = validate_source(source);
     let Some(expanded) = expanded_opt else {
         return (report, None, None, None);
@@ -100,7 +115,7 @@ pub fn simulate_source_with_options(
     } else {
         compiler_mill3::compile_mill3(&optimized)
     };
-    let sim = simulate::simulate_program(&optimized, &plan);
+    let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
     (report, Some(sim), Some(optimized), Some(opt_summary))
 }
@@ -111,7 +126,7 @@ pub fn compile_program(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: Option<u32>,
 ) -> CompileResult {
-    compile_program_with_options(source, controller, tooling_map, program_number, None)
+    compile_program_full(source, controller, tooling_map, program_number, None, None)
 }
 
 pub fn compile_program_with_options(
@@ -121,6 +136,18 @@ pub fn compile_program_with_options(
     program_number: Option<u32>,
     optimize_tool_changes: Option<bool>,
 ) -> CompileResult {
+    compile_program_full(source, controller, tooling_map, program_number, optimize_tool_changes, None)
+}
+
+pub fn compile_program_full(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+) -> CompileResult {
+    let sim_res = SimResolution::from_opt(resolution);
     let (mut report, expanded_opt) = validate_source(source);
     let Some(expanded) = expanded_opt else {
         return CompileResult {
@@ -147,7 +174,7 @@ pub fn compile_program_with_options(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program(&optimized, &plan);
+                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
                 s.append_diagnostics(&mut report);
                 Some(s)
             };
@@ -206,7 +233,7 @@ pub fn compile_program_with_options(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program(&optimized, &plan);
+                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
                 s.append_diagnostics(&mut report);
                 Some(s)
             };
