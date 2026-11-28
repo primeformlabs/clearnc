@@ -1,6 +1,6 @@
 clearnc v1
 
-program "Bearing_Mount_Plate_2Side" {
+program "Bearing_Mount_Plate_DeckReseat" {
   flavor:   mill_3axis
   units:    metric
   material: "6061-T6" (95 HB)
@@ -96,7 +96,7 @@ macro m8_tapped_hole(locations, drill_depth, tap_depth) {
   }
 }
 
-setup "Op 1 - Top Face, Datum Bore, Outer Profile & Reliefs" (axis: +Z) {
+setup "Op 1 - Top Face, Datum Bore, Outer Walls & Reliefs" (axis: +Z) {
   workholding {
     type:      vise
     grip_z:    bottom_alw
@@ -173,16 +173,17 @@ setup "Op 1 - Top Face, Datum Bore, Outer Profile & Reliefs" (axis: +Z) {
     }
 
     profile_outside {
-      tool:      finish_6
-      contour:   outer_profile
-      datum_tag: "D_OUTER_WALL"
-      z_top:     0mm
-      z_bottom:  -(part_h + 0.5mm)
-      step_down: 10.5mm
-      lead_in:   arc(rad: 4mm)
-      speed:     10000 rpm
-      feed:      1200 mm/min
-      coolant:   flood
+      tool:       finish_6
+      contour:    outer_profile
+      datum_tag:  "D_OUTER_WALL"
+      datum_tags: ["D_REAR_WALL", "D_LEFT_WALL"]
+      z_top:      0mm
+      z_bottom:   -(part_h + 0.5mm)
+      step_down:  10.5mm
+      lead_in:    arc(rad: 4mm)
+      speed:      10000 rpm
+      feed:       1200 mm/min
+      coolant:    flood
     }
   }
 
@@ -272,7 +273,7 @@ setup "Op 1 - Top Face, Datum Bore, Outer Profile & Reliefs" (axis: +Z) {
   }
 }
 
-setup "Op 2 - Flip Plate, Pick Up G55, Bearing Seat & O-Ring Groove" (axis: -Z) {
+setup "Op 2 - Deck Tab, Re-Seat in Hard Vise & Mill Bearing Seat" (axis: -Z) {
   workholding {
     type:            vise
     from_setup:      1
@@ -296,22 +297,7 @@ setup "Op 2 - Flip Plate, Pick Up G55, Bearing Seat & O-Ring Groove" (axis: -Z) 
     cut_direction: climb
   }
 
-  step "Flip part & establish G55 datum from Op 1 Ø32mm bore" {
-    datum_pickup {
-      work_offset:   "G55"
-      flip_note:     "Flip plate 180 deg about X (Op 1 finished face down on parallels, rear edge against fixed jaw)"
-      from_datum:    "D_CENTER_BORE"
-      feature_type:  bore
-      nominal_dia:   32mm
-      tol_dia:       0.05mm
-      z_surface:     bottom_alw
-      probe_tool:    probe_3d
-      manual_method: "dial_indicator_bore_and_parallels_z"
-      manual_note:   "Dial-indicate Op 1 Ø32mm bore -> G55 X0 Y0; touch parallels + 20.0mm -> G55 Z0"
-    }
-  }
-
-  step "Face off 4.5mm bottom allowance to exact 20.0mm height" {
+  step "Deck off 4.5mm carrier tab FIRST to expose Op 1 walls" {
     face_mill {
       tool:      face_50
       from_z:    bottom_alw
@@ -321,6 +307,26 @@ setup "Op 2 - Flip Plate, Pick Up G55, Bearing Seat & O-Ring Groove" (axis: -Z) 
       speed:     4000 rpm
       feed:      1600 mm/min
       coolant:   flood
+    }
+  }
+
+  step "Re-seat finished Op 1 walls against fixed jaw & vise stop" {
+    reclamp {
+      action:      reseat_on_finished_walls
+      seats:       [seat(feature: "D_REAR_WALL", against: fixed_jaw), seat(feature: "D_LEFT_WALL", against: vise_stop)]
+      instruction: "Open vise 1 turn, wipe chips, seat Op 1 finished rear wall against fixed jaw & left wall against vise stop, tighten."
+    }
+  }
+
+  step "Locate G55 datum on exposed bore, fixed jaw & fresh-faced Z0" {
+    locate_datum {
+      work_offset:   "G55"
+      xy:            bore(datum: "D_CENTER_BORE", dia: 32mm, tol: 0.05mm)
+      rotation:      fixed_jaw(datum: "D_REAR_WALL")
+      z:             fresh_faced_top(z: 0mm)
+      probe_tool:    probe_3d
+      manual_method: vise_stop_and_bore_indicator
+      manual_note:   "Confirm left wall against vise stop & dial-indicate Ø32mm bore -> G55 X0 Y0; touch fresh-faced top -> G55 Z0"
     }
   }
 

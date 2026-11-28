@@ -1,5 +1,5 @@
 //! Mitsubishi M80 & Fanuc ISO 3-Axis Milling post-processor + exact step-to-G-code SourceMap.
-//! Compatible with D2O's independent `milling_nc_post::replay` verifier (including G52 shifts,
+//! Emits strict, replay-verifiable ISO G-code (including G52 shifts,
 //! decimal points on every coordinate, explicit drill/peck strokes, and M80/Fanuc rigid tapping).
 
 use std::collections::{BTreeMap, HashMap};
@@ -131,17 +131,76 @@ pub fn post_mill3(
                     lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
                 }
                 "pause" => {
-                    if let Some(items) = mv.meta.get("checklist").and_then(|v| v.as_array()) {
-                        for item in items {
-                            if let Some(txt) = item.as_str() {
-                                lines.push(format!("({})", comment(txt)));
+                    if mv.meta["mode"].as_str() == Some("guided_macro") {
+                        let wo = mv.meta["work_offset"].as_str().unwrap_or(&setup.work_offset);
+                        let wo_num = mv.meta["work_offset_num"]
+                            .as_u64()
+                            .unwrap_or_else(|| {
+                                wo.trim()
+                                    .trim_start_matches('G')
+                                    .trim_start_matches('g')
+                                    .parse()
+                                    .unwrap_or(55)
+                            });
+                        let p_num = mv.meta["p_num"]
+                            .as_u64()
+                            .unwrap_or_else(|| wo_num.saturating_sub(53).clamp(1, 6));
+                        let from_d = mv.meta["from_datum"].as_str().unwrap_or("DATUM");
+                        let z_off = mv.meta["z_offset_mm"].as_f64().unwrap_or(0.0);
+                        let g68_act = mv.meta["g68_active"].as_bool().unwrap_or(false);
+                        let span_mm = mv.meta["edge_span"].as_f64().unwrap_or(100.0);
+                        let min_span = (span_mm * 0.5).max(20.0);
+
+                        lines.push(format!("(GUIDED MACRO B DATUM CAPTURE -> {} / G10 L2 P{})", comment(wo), p_num));
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push(format!(
+                            "#3006=1 (JOG TO {} XY CENTER THEN PRESS CYCLE START)",
+                            comment(from_d)
+                        ));
+                        lines.push("#101=#5021 (CAPTURE MACHINE X)".into());
+                        lines.push("#102=#5022 (CAPTURE MACHINE Y)".into());
+                        lines.push("#3006=1 (TOUCH Z DATUM SURFACE THEN PRESS CYCLE START)".into());
+                        if z_off.abs() > 1e-4 {
+                            lines.push(format!("#103=#5023+{} (CAPTURE MACHINE Z + OFFSET)", fmt_num(z_off)));
+                        } else {
+                            lines.push("#103=#5023 (CAPTURE MACHINE Z)".into());
+                        }
+                        if g68_act {
+                            lines.push("#3006=1 (JOG TO EDGE PT 1 LEFT END THEN CYCLE START)".into());
+                            lines.push("#111=#5021 (EDGE PT 1 X)".into());
+                            lines.push("#112=#5022 (EDGE PT 1 Y)".into());
+                            lines.push("#3006=1 (JOG TO EDGE PT 2 RIGHT END THEN CYCLE START)".into());
+                            lines.push("#113=#5021 (EDGE PT 2 X)".into());
+                            lines.push("#114=#5022 (EDGE PT 2 Y)".into());
+                            lines.push("#115=SQRT[[#113-#111]*[#113-#111]+[#114-#112]*[#114-#112]]".into());
+                            lines.push(format!(
+                                "IF [#115 LT {}] THEN #3000=1 (EDGE SPAN TOO SHORT)",
+                                fmt_num(min_span)
+                            ));
+                            lines.push("#189=ATAN[#114-#112]/[#113-#111]".into());
+                            lines.push("IF [ABS[#189] GT 5.0] THEN #3000=2 (PART TWIST EXCEEDS 5 DEG)".into());
+                        } else {
+                            lines.push("IF [ABS[#101]+ABS[#102]+ABS[#103] LT 0.001] THEN #3000=1 (DATUM NOT CAPTURED)".into());
+                        }
+                        lines.push(format!("G10 L2 P{} X#101 Y#102 Z#103", p_num));
+                        lines.push(wo.to_string());
+                        if g68_act {
+                            lines.push("G68 X0. Y0. R#189 (ENABLE GUIDED COORD ROTATION)".into());
+                        }
+                    } else {
+                        if let Some(items) = mv.meta.get("checklist").and_then(|v| v.as_array()) {
+                            for item in items {
+                                if let Some(txt) = item.as_str() {
+                                    lines.push(format!("({})", comment(txt)));
+                                }
                             }
                         }
+                        let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push(format!("M00 ({})", comment(reason)));
                     }
-                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-                    lines.push("G91 G28 Z0.".into());
-                    lines.push("G90".into());
-                    lines.push(format!("M00 ({})", comment(reason)));
                 }
                 "probe" => {
                     let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
@@ -169,6 +228,18 @@ pub fn post_mill3(
                                 wo_num
                             ));
                         }
+                        "edge_angle" => {
+                            let x_half = mv.meta["span_half_mm"].as_f64().unwrap_or(80.0);
+                            let y_edge = mv.meta["edge_y_mm"].as_f64().or(mv.y).unwrap_or(80.0);
+                            let z_edge = mv.meta["z_edge_mm"].as_f64().or(mv.z).unwrap_or(-4.0);
+                            lines.push(format!(
+                                "G65 P9843 X{} Y{} Z{} (2-PT ANGLE PROBE)",
+                                fmt_num(x_half),
+                                fmt_num(y_edge),
+                                fmt_num(z_edge)
+                            ));
+                            lines.push("G68 X0. Y0. R#189 (ENABLE COORD ROTATION)".into());
+                        }
                         "surface_z" => {
                             let z_surf = mv.meta["z_surface_mm"]
                                 .as_f64()
@@ -188,6 +259,9 @@ pub fn post_mill3(
                         }
                         _ => {}
                     }
+                }
+                "g69_cancel" => {
+                    lines.push("G69 (CANCEL COORD ROTATION)".into());
                 }
                 "rapid" => {
                     let mut w = vec!["G00".to_string()];

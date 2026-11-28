@@ -22,7 +22,7 @@ use crate::expander::EvalVal;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_all_options, parse, simulate_source_with_all_options, validate_source};
+use crate::{compile_program_with_pickup_mode, parse, simulate_source_with_pickup_mode, validate_source};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -175,6 +175,8 @@ struct CompileRequest {
     resolution: Option<String>,
     #[serde(default)]
     has_probe: Option<bool>,
+    #[serde(default)]
+    pickup_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +188,8 @@ struct SimulateRequest {
     resolution: Option<String>,
     #[serde(default)]
     has_probe: Option<bool>,
+    #[serde(default)]
+    pickup_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,7 +337,7 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let result = compile_program_with_all_options(
+            let result = compile_program_with_pickup_mode(
                 &body_req.source,
                 ctrl,
                 body_req.tooling_map.as_ref(),
@@ -341,6 +345,7 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 body_req.optimize_tool_changes,
                 body_req.resolution.as_deref(),
                 body_req.has_probe,
+                body_req.pickup_mode.as_deref(),
             );
             HttpResponse::json(200, "OK", &result)
         }
@@ -349,11 +354,12 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_all_options(
+            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_pickup_mode(
                 &body_req.source,
                 body_req.optimize_tool_changes,
                 body_req.resolution.as_deref(),
                 body_req.has_probe,
+                body_req.pickup_mode.as_deref(),
             );
             let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
             let resp = SimulateResponse {
@@ -650,10 +656,13 @@ mod tests {
         assert_eq!(e_res.status, 200);
         let e_json: serde_json::Value = serde_json::from_slice(&e_res.body).unwrap();
         let arr = e_json.as_array().unwrap();
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 8);
         assert!(arr.iter().any(|x| x["id"] == "drive_shaft_lathe" && x["flavor"] == "lathe"));
         assert!(arr.iter().any(|x| x["id"] == "sensor_bracket_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "bearing_plate_two_sided_mill3" && x["flavor"] == "mill_3axis"));
+        assert!(arr.iter().any(|x| x["id"] == "manifold_flush_wall_mill3" && x["flavor"] == "mill_3axis"));
+        assert!(arr.iter().any(|x| x["id"] == "large_plate_strap_g68_mill3" && x["flavor"] == "mill_3axis"));
+        assert!(arr.iter().any(|x| x["id"] == "curved_link_dowel_pins_mill3" && x["flavor"] == "mill_3axis"));
 
         let _ = fs::remove_dir_all(&web_dir);
     }

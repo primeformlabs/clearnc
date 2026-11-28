@@ -1320,25 +1320,172 @@ function buildCadCylinderXMesh(cad, activeEvents, xMin, xMax, theme) {
   return mb.finish();
 }
 
-/* ===== 3D WORKHOLDING SOLIDS + CRISP EDGES (VISE JAWS & ACTIVE STRAP CLAMPS) ===== */
+/* ===== 3D WORKHOLDING SOLIDS + CRISP EDGES (ALL 5 MULTI-SETUP PLANS) ===== */
+
+function contourBounds2D(c) {
+  if (!c) return null;
+  if (c.shape === 'rect') {
+    const cx = c.cx || 0, cy = c.cy || 0, hw = (c.w || 20) * 0.5, hh = (c.h || 20) * 0.5;
+    return { xMin: cx - hw, xMax: cx + hw, yMin: cy - hh, yMax: cy + hh };
+  }
+  if (c.shape === 'circle') {
+    const cx = c.cx || 0, cy = c.cy || 0, r = (c.dia || 20) * 0.5;
+    return { xMin: cx - r, xMax: cx + r, yMin: cy - r, yMax: cy + r };
+  }
+  if (c.shape === 'polygon' && Array.isArray(c.pts) && c.pts.length >= 3) {
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+    for (const p of c.pts) {
+      if (p[0] < xMin) xMin = p[0];
+      if (p[0] > xMax) xMax = p[0];
+      if (p[1] < yMin) yMin = p[1];
+      if (p[1] > yMax) yMax = p[1];
+    }
+    return { xMin, xMax, yMin, yMax };
+  }
+  return null;
+}
 
 export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
   const ec = getEdgeColor(theme);
   const mb = new MeshBuilder(ec);
   const [xMin, yMin, zMin] = M.stock_min;
   const [xMax, yMax, zMax] = M.stock_max;
+  const gap = 0.05;
 
-  if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
-    const jz = M.jaw_top_z_mm;
-    const pad = 10.0;
-    const gap = 0.05;
+  const reseated = M.reseat_at_segment != null && fullCount >= M.reseat_at_segment;
+  const inhBounds = contourBounds2D(M.cad?.inherited_outer);
+
+  // 1. Steel Parallels underneath part (Plan 1 / Plan 2 vise setups)
+  if (typeof M.parallels_top_z_mm === 'number') {
+    const pzTop = M.parallels_top_z_mm - 0.05;
+    const pzBot = pzTop - 12.0;
+    const parCol = [0.42, 0.47, 0.54];
+    const pYMax = (reseated && inhBounds) ? inhBounds.yMax : yMax;
+    const pYMin = (reseated && inhBounds) ? inhBounds.yMin : yMin;
+    const pXMin = (reseated && inhBounds) ? inhBounds.xMin + 2 : xMin + 2;
+    const pXMax = (reseated && inhBounds) ? inhBounds.xMax - 2 : xMax - 2;
+    const barW = Math.min(8.0, Math.max(4.0, (pYMax - pYMin) * 0.14));
+    mb.addSolidBox(pXMin, pXMax, pYMax - barW - 2, pYMax - 2, pzBot, pzTop, parCol, true);
+    mb.addSolidBox(pXMin, pXMax, pYMin + 2, pYMin + barW + 2, pzBot, pzTop, parCol, true);
+  }
+
+  // 2. Plan 1 & Plan 2: Hard Vise Jaws (dynamically closing inward on reseat!) + Reusable Vise Work Stop
+  if (M.workholding_type === 'vise' && (M.jaw_top_z_mm != null || reseated)) {
+    const jawYMax = (reseated && inhBounds) ? inhBounds.yMax : yMax;
+    const jawYMin = (reseated && inhBounds) ? inhBounds.yMin : yMin;
+    const jawXMin = ((reseated && inhBounds) ? inhBounds.xMin : xMin) - 5;
+    const jawXMax = ((reseated && inhBounds) ? inhBounds.xMax : xMax) + 5;
+    const baseJz = M.jaw_top_z_mm != null ? M.jaw_top_z_mm : (zMin + 12);
+    // After reseat onto exposed finished walls, jaws grip cleanly up the finished sidewall (below Z0)
+    const jz = reseated ? Math.min(-0.5, Math.max(baseJz, zMin + Math.min(14, (zMax - zMin) * 0.65))) : baseJz;
+    const jawBot = typeof M.parallels_top_z_mm === 'number' ? Math.min(zMin - 6, M.parallels_top_z_mm - 12) : (zMin - 6);
+    const pad = 11.0;
     const col = [0.76, 0.42, 0.16];
-    if (jz > zMin - 5.9) {
-      mb.addSolidBox(xMin - 4, xMax + 4, yMax + gap, yMax + gap + pad, zMin - 6, jz, col, true);
-      mb.addSolidBox(xMin - 4, xMax + 4, yMin - gap - pad, yMin - gap, zMin - 6, jz, col, true);
+    if (jz > jawBot + 0.5) {
+      mb.addSolidBox(jawXMin, jawXMax, jawYMax + gap, jawYMax + gap + pad, jawBot, jz, col, true);
+      mb.addSolidBox(jawXMin, jawXMax, jawYMin - gap - pad, jawYMin - gap, jawBot, jz, col, true);
+    }
+
+    // Solid 3D Reusable Vise Work Stop seated cleanly against left finished edge at M.vise_stop_x_mm
+    const showStop = typeof M.vise_stop_x_mm === 'number' && (M.reseat_at_segment == null || reseated);
+    if (showStop) {
+      const sx = M.vise_stop_x_mm - gap;
+      const stopBodyCol = [0.22, 0.54, 0.80]; // anodized steel-blue L-bracket
+      const stopPadCol = [0.92, 0.62, 0.18];  // hardened amber contact pad
+      const armZBot = Math.max(jawBot + 2, zMin + 2);
+      const armZTop = Math.min(-0.8, Math.max(armZBot + 8, jz - 0.5));
+      // Rear clamp mount on fixed jaw (+Y)
+      mb.addSolidBox(sx - 14, sx - 2, jawYMax + gap + 2, jawYMax + gap + pad + 4, armZBot, armZTop + 4, stopBodyCol, true);
+      // Forward L-arm reaching down along left edge
+      mb.addSolidBox(sx - 10, sx - 2.5, jawYMax - 18, jawYMax + gap + 2, armZBot + 1, armZTop, stopBodyCol, true);
+      // Hardened contact pad touching x = vise_stop_x_mm
+      mb.addSolidBox(sx - 2.5, sx, jawYMax - 16, jawYMax - 4, armZBot + 2, armZTop - 1, stopPadCol, true);
     }
   }
 
+  // 3. Plan 5: Stepped 3D Soft Jaws cradling Op 1's finished contour below inherited_z_split
+  if (M.workholding_type === 'soft_jaws' && M.soft_jaw_contour) {
+    const sb = contourBounds2D(M.soft_jaw_contour) || { xMin, xMax, yMin, yMax };
+    const pDepth = Math.max(4.0, M.soft_jaw_depth_mm || 10.0);
+    const zSplit = typeof M.cad?.inherited_z_split === 'number' ? M.cad.inherited_z_split : 0.0;
+    const zJawTop = Math.min(zSplit - 0.25, zMin + pDepth);
+    const zShelfBot = zMin - 8.0;
+    const jawPadY = 13.0;
+    const jawPadX = 9.0;
+    const softCol = [0.68, 0.44, 0.22];
+    const shelfCol = [0.56, 0.36, 0.19];
+
+    // Rear (+Y) soft jaw: lower floor shelf supporting part + stepped upper wall behind sb.yMax + end cheeks
+    mb.addSolidBox(sb.xMin - jawPadX, sb.xMax + jawPadX, sb.yMax - 10, sb.yMax + jawPadY, zShelfBot, zMin - gap, shelfCol, true);
+    if (zJawTop > zMin + 0.5) {
+      mb.addSolidBox(sb.xMin - jawPadX, sb.xMax + jawPadX, sb.yMax + gap, sb.yMax + jawPadY, zMin - gap, zJawTop, softCol, true);
+      mb.addSolidBox(sb.xMin - jawPadX, sb.xMin - gap, sb.yMax - 10, sb.yMax + gap, zMin - gap, zJawTop, softCol, true);
+      mb.addSolidBox(sb.xMax + gap, sb.xMax + jawPadX, sb.yMax - 10, sb.yMax + gap, zMin - gap, zJawTop, softCol, true);
+    }
+
+    // Front (-Y) soft jaw: lower floor shelf supporting part + stepped upper wall in front of sb.yMin + end cheeks
+    mb.addSolidBox(sb.xMin - jawPadX, sb.xMax + jawPadX, sb.yMin - jawPadY, sb.yMin + 10, zShelfBot, zMin - gap, shelfCol, true);
+    if (zJawTop > zMin + 0.5) {
+      mb.addSolidBox(sb.xMin - jawPadX, sb.xMax + jawPadX, sb.yMin - jawPadY, sb.yMin - gap, zMin - gap, zJawTop, softCol, true);
+      mb.addSolidBox(sb.xMin - jawPadX, sb.xMin - gap, sb.yMin - gap, sb.yMin + 10, zMin - gap, zJawTop, softCol, true);
+      mb.addSolidBox(sb.xMax + gap, sb.xMax + jawPadX, sb.yMin - gap, sb.yMin + 10, zMin - gap, zJawTop, softCol, true);
+    }
+  }
+
+  // 4. Plan 2: Low-Profile End Toe Clamps (dark gunmetal base + bronze clamping jaw)
+  if (Array.isArray(M.toe_clamps)) {
+    const baseCol = [0.30, 0.35, 0.42];
+    const jawCol = [0.82, 0.48, 0.16];
+    for (const tc of M.toe_clamps) {
+      const released = tc.released_at_segment != null && fullCount >= tc.released_at_segment;
+      if (released) continue;
+      const zBot = zMin - 3.0;
+      const zTop = Math.max(zBot + 4.0, tc.z_top ?? (zMin + 8));
+      const zMid = zBot + (zTop - zBot) * 0.55;
+      mb.addSolidBox(tc.x_min, tc.x_max, tc.y_min, tc.y_max, zBot, zMid, baseCol, true);
+      mb.addSolidBox(tc.x_min + 1.0, tc.x_max - 1.0, tc.y_min + 1.5, tc.y_max - 1.5, zMid, zTop, jawCol, true);
+    }
+  }
+
+  // 5. Plan 4: Machined Aluminum Grid Fixture Subplate + Ground Steel Cylindrical Dowel Pins
+  if (M.subplate) {
+    const sub = M.subplate;
+    const subCol = [0.43, 0.49, 0.57];
+    const subZTop = sub.z_top - 0.04;
+    mb.addSolidBox(sub.x_min, sub.x_max, sub.y_min, sub.y_max, sub.z_bottom, subZTop, subCol, true);
+
+    // Subtle precision tooling grid lines etched on subplate top surface
+    const gridCol = theme === 'light' ? [0.28, 0.34, 0.42] : [0.22, 0.28, 0.36];
+    const gStep = 20;
+    const gz = subZTop + 0.01;
+    for (let gx = Math.ceil(sub.x_min / gStep) * gStep; gx < sub.x_max; gx += gStep) {
+      mb.addEdge(gx, sub.y_min, gz, gx, sub.y_max, gz, gridCol);
+    }
+    for (let gy = Math.ceil(sub.y_min / gStep) * gStep; gy < sub.y_max; gy += gStep) {
+      mb.addEdge(sub.x_min, gy, gz, sub.x_max, gy, gz, gridCol);
+    }
+
+    // Polished ground steel cylindrical dowel pins rising through Op 1 flipped holes
+    const pinCol = [0.88, 0.91, 0.96];
+    const pinTopCol = [0.94, 0.96, 0.99];
+    for (const pin of sub.pins || []) {
+      const r = Math.max(1.0, (pin.dia || 8) * 0.5 - 0.03);
+      const ch = Math.min(0.45, r * 0.25);
+      const pBot = pin.z_bottom ?? subZTop;
+      const pTop = pin.z_top ?? (pBot + 12);
+      if (pTop <= pBot + 0.5) continue;
+      const outerLoop = tessellateContour2D({ shape: 'circle', cx: pin.x, cy: pin.y, dia: r * 2 }, 0, { circleSegs: 32 });
+      const topLoop = tessellateContour2D({ shape: 'circle', cx: pin.x, cy: pin.y, dia: Math.max(0.4, (r - ch) * 2) }, 0, { circleSegs: 32 });
+      mb.addExtrudedWall(outerLoop, pBot, pTop - ch, true, pinCol, false);
+      mb.addChamferRibbon(outerLoop, pTop - ch, topLoop, pTop, true, pinTopCol);
+      mb.addHorizontalFace(topLoop, [], pTop, true, pinTopCol);
+      mb.addEdgeLoop2D(outerLoop, pBot);
+      mb.addEdgeLoop2D(outerLoop, pTop - ch);
+      mb.addEdgeLoop2D(topLoop, pTop);
+    }
+  }
+
+  // 6. Active Strap Clamps (Plan 3 / Clamp Swap)
   if (Array.isArray(M.clamps)) {
     const col = [0.84, 0.46, 0.14];
     for (const cl of M.clamps) {

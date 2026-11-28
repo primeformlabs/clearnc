@@ -1462,6 +1462,9 @@ export const STUDIO_CSS = /* css */ `
 .viz-handoff-card.mode-probe {
   border-color: rgba(232, 121, 249, 0.65);
 }
+.viz-handoff-card.mode-guided {
+  border-color: rgba(34, 211, 238, 0.72);
+}
 .viz-handoff-card.mode-manual {
   border-color: rgba(245, 158, 11, 0.65);
 }
@@ -1484,6 +1487,14 @@ export const STUDIO_CSS = /* css */ `
 .viz-handoff-card.mode-probe .viz-handoff-hdr {
   color: #e879f9;
 }
+.viz-handoff-card.mode-guided .viz-handoff-hdr {
+  color: #22d3ee;
+  background: rgba(6, 182, 212, 0.14);
+}
+.studio-root[data-theme="light"] .viz-handoff-card.mode-guided .viz-handoff-hdr {
+  color: #0e7490;
+  background: rgba(6, 182, 212, 0.12);
+}
 .viz-handoff-card.mode-manual .viz-handoff-hdr {
   color: var(--amber);
 }
@@ -1502,6 +1513,150 @@ export const STUDIO_CSS = /* css */ `
 }
 .viz-handoff-list li {
   margin: 2px 0;
+}
+
+/* Interactive Operator Checkpoint Confirm & Resume Panel */
+.viz-cp-panel {
+  position: absolute;
+  left: 12px;
+  bottom: 40px;
+  transform: none;
+  z-index: 6;
+  width: min(340px, calc(100% - 24px));
+  flex-direction: column;
+  background: color-mix(in srgb, var(--bg-surface) 95%, transparent);
+  border: 1.5px solid var(--amber);
+  border-radius: 8px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.44);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+}
+.viz-cp-panel.is-guided-capture {
+  border-color: #06b6d4;
+}
+.viz-cp-panel.is-confirmed {
+  border-color: var(--green);
+}
+.viz-cp-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--amber-bg);
+  border-bottom: 1px solid var(--border);
+}
+.viz-cp-panel.is-guided-capture .viz-cp-hdr {
+  background: rgba(6, 182, 212, 0.16);
+}
+.viz-cp-panel.is-confirmed .viz-cp-hdr {
+  background: var(--green-bg);
+}
+.viz-cp-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: var(--amber);
+}
+.viz-cp-panel.is-guided-capture .viz-cp-badge {
+  color: #22d3ee;
+}
+.studio-root[data-theme="light"] .viz-cp-panel.is-guided-capture .viz-cp-badge {
+  color: #0e7490;
+}
+.viz-cp-panel.is-confirmed .viz-cp-badge {
+  color: var(--green);
+}
+.viz-cp-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding: 6px 10px 3px;
+}
+.viz-cp-list {
+  list-style: none;
+  margin: 0;
+  padding: 3px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 118px;
+  overflow-y: auto;
+}
+.viz-cp-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.32;
+  cursor: pointer;
+}
+.viz-cp-item input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--green);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.viz-cp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+}
+.viz-cp-confirm-btn {
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 5px;
+  border: 1px solid #16a34a;
+  background: #16a34a;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.viz-cp-confirm-btn:hover {
+  background: #22c55e;
+  border-color: #22c55e;
+}
+.viz-cp-panel.is-guided-capture:not(.is-confirmed) .viz-cp-confirm-btn {
+  background: #0891b2;
+  border-color: #0891b2;
+}
+.viz-cp-panel.is-guided-capture:not(.is-confirmed) .viz-cp-confirm-btn:hover {
+  background: #06b6d4;
+  border-color: #06b6d4;
+}
+.viz-cp-dismiss {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+.viz-cp-dismiss:hover {
+  color: var(--text-primary);
+}
+.viz-mark.checkpoint {
+  width: 5px;
+  height: 13px;
+  border-radius: 2px;
+  background: #f59e0b;
+  box-shadow: 0 0 5px rgba(245, 158, 11, 0.75);
+}
+.viz-mark.checkpoint.guided {
+  background: #06b6d4;
+  box-shadow: 0 0 6px rgba(6, 182, 212, 0.85);
 }
 
 .viz-controls {

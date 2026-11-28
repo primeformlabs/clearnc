@@ -16,11 +16,44 @@ use crate::validator::{parse_iso_metric, resolve_op_points};
 const CORNER_ARC_SEGS: usize = 8;
 const CIRCLE_SEGS: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickupMode {
+    Manual,
+    GuidedMacro,
+    Probe,
+}
+
+impl PickupMode {
+    pub fn resolve(pickup_mode: Option<&str>, has_probe: Option<bool>) -> Self {
+        match pickup_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("probe" | "with_probe" | "auto_probe") => Self::Probe,
+            Some("guided_macro" | "guided" | "macro") => Self::GuidedMacro,
+            Some("manual" | "manual_pickup") => Self::Manual,
+            _ => {
+                if has_probe.unwrap_or(false) {
+                    Self::Probe
+                } else {
+                    Self::Manual
+                }
+            }
+        }
+    }
+}
+
 pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
-    compile_mill3_with_options(prog, false)
+    compile_mill3_with_pickup_mode(prog, PickupMode::Manual)
 }
 
 pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> MotionPlan {
+    compile_mill3_with_pickup_mode(
+        prog,
+        if has_probe { PickupMode::Probe } else { PickupMode::Manual },
+    )
+}
+
+pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: PickupMode) -> MotionPlan {
+    let has_probe = pickup_mode == PickupMode::Probe;
+    let is_guided = pickup_mode == PickupMode::GuidedMacro;
     let (sx, sy, _) = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
@@ -49,7 +82,7 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
             .unwrap_or_else(|| format!("G{}", 53 + setup.index));
         for st in &setup.steps {
             for op in &st.ops {
-                if op.kind == "datum_pickup" {
+                if matches!(op.kind.as_str(), "datum_pickup" | "locate_datum") {
                     if let Some(wo) = op.fields.get("work_offset").and_then(EvalVal::as_str) {
                         if !wo.is_empty() && setup.datum.get("work_offset").is_none() {
                             setup_work_offset = wo.to_string();
@@ -62,6 +95,7 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
         let mut moves = Vec::new();
         let mut active_tool: Option<String> = None;
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut setup_uses_g68 = false;
 
         // Track pocket->islands & island->pocket relationships in this setup so
         // `profile_inside` preserves islands and `profile_outside` on an island
@@ -107,10 +141,682 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
                         .get("pause_reason")
                         .and_then(EvalVal::as_str)
                         .unwrap_or("Reposition strap clamps");
+                    let checklist = vec![
+                        format!("1. {reason}"),
+                        "2. Verify released clamps are completely removed from toolpath zone".to_string(),
+                        "3. Confirm remaining clamps are tight before pressing Cycle Start".to_string(),
+                    ];
                     moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                     moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
-                    moves.push(Move { kind: "pause".into(), meta: json!({"reason": reason}), ..base });
+                    moves.push(Move {
+                        kind: "pause".into(),
+                        meta: json!({
+                            "reason": reason,
+                            "checkpoint": {
+                                "kind": "clamp_swap",
+                                "title": step.title,
+                                "work_offset": setup_work_offset,
+                                "action": "clamp_swap",
+                                "checklist": checklist,
+                                "confirm_label": "Confirm Clamps Moved & Resume"
+                            }
+                        }),
+                        ..base
+                    });
+                    continue;
+                }
+
+                if op.kind == "reclamp" {
+                    let action = op
+                        .fields
+                        .get("action")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("reseat_on_finished_walls");
+                    let instruction = op
+                        .fields
+                        .get("instruction")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("Re-seat workpiece cleanly against fixture references and tighten.");
+                    let mut checklist = vec![format!("1. {instruction}")];
+                    let mut uses_vise_stop = false;
+                    if let Some(EvalVal::List(seats)) = op.fields.get("seats") {
+                        for sv in seats {
+                            if let EvalVal::Call { kwargs, .. } = sv {
+                                let feat = kwargs.get("feature").and_then(EvalVal::as_str).unwrap_or("feature");
+                                let ag = kwargs.get("against").and_then(EvalVal::as_str).unwrap_or("fixture");
+                                if ag == "vise_stop" {
+                                    uses_vise_stop = true;
+                                }
+                                checklist.push(format!(
+                                    "{}. Seat {} firmly against {}",
+                                    checklist.len() + 1,
+                                    feat,
+                                    ag.replace('_', " ")
+                                ));
+                            }
+                        }
+                    }
+                    checklist.push(format!(
+                        "{}. Verify clamps/vise tight and work zone clear before Cycle Start",
+                        checklist.len() + 1
+                    ));
+
+                    let (title, confirm_label, cp_kind) = match action {
+                        "reseat_on_finished_walls" => (
+                            "Re-seat on Exposed Finished Walls",
+                            "Confirm Re-Seated & Resume",
+                            "reclamp",
+                        ),
+                        "mount_on_pins" => (
+                            "Mount Part on Dowel Subplate Pins",
+                            "Confirm Seated on Pins & Resume",
+                            "reclamp",
+                        ),
+                        "clamp_swap" => (
+                            "Reposition Clamps",
+                            "Confirm Clamps Moved & Resume",
+                            "clamp_swap",
+                        ),
+                        _ => (
+                            "Flip & Clamp Workpiece",
+                            "Confirm Clamped & Resume",
+                            "flip",
+                        ),
+                    };
+                    let release_names: Vec<String> = op
+                        .fields
+                        .get("release")
+                        .or_else(|| op.fields.get("release_clamps"))
+                        .and_then(|v| match v {
+                            EvalVal::List(items) => Some(
+                                items
+                                    .iter()
+                                    .filter_map(|it| it.as_str().map(str::to_string))
+                                    .collect(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+
+                    let reason = format!("RECLAMP: {}", title.to_ascii_uppercase());
+                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    moves.push(Move {
+                        kind: "pause".into(),
+                        meta: json!({
+                            "reason": reason,
+                            "action": action,
+                            "uses_vise_stop": uses_vise_stop,
+                            "release_clamps": release_names,
+                            "checklist": checklist,
+                            "checkpoint": {
+                                "kind": cp_kind,
+                                "title": title,
+                                "work_offset": setup_work_offset,
+                                "action": action,
+                                "checklist": checklist,
+                                "confirm_label": confirm_label
+                            }
+                        }),
+                        ..base
+                    });
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    let work_offset = op
+                        .fields
+                        .get("work_offset")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&setup_work_offset)
+                        .to_string();
+                    let wo_num: u64 = work_offset
+                        .trim()
+                        .trim_start_matches('G')
+                        .trim_start_matches('g')
+                        .parse()
+                        .unwrap_or(53 + setup.index as u64);
+                    let probe_tool = op
+                        .fields
+                        .get("probe_tool")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let manual_method = op
+                        .fields
+                        .get("manual_method")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("manual_datum_locate")
+                        .to_string();
+                    let manual_note = op
+                        .fields
+                        .get("manual_note")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+
+                    let (xy_kind, xy_kw) = match op.fields.get("xy") {
+                        Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str(), Some(kwargs)),
+                        Some(v) => (v.as_str().unwrap_or("bore"), None),
+                        None => ("bore", None),
+                    };
+                    let (rot_kind, rot_kw) = match op.fields.get("rotation") {
+                        Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str(), Some(kwargs)),
+                        Some(v) => (v.as_str().unwrap_or("fixed_jaw"), None),
+                        None => ("fixed_jaw", None),
+                    };
+                    let (z_kind, z_kw) = match op.fields.get("z") {
+                        Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str(), Some(kwargs)),
+                        Some(v) => (v.as_str().unwrap_or("fresh_faced_top"), None),
+                        None => ("fresh_faced_top", None),
+                    };
+
+                    let xy_datum = xy_kw
+                        .and_then(|kw| {
+                            kw.get("datum")
+                                .or_else(|| kw.get("x_datum"))
+                                .or_else(|| kw.get("datum_a"))
+                                .or_else(|| kw.get("contour"))
+                                .and_then(EvalVal::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    let rot_datum = rot_kw
+                        .and_then(|kw| {
+                            kw.get("datum")
+                                .or_else(|| kw.get("datum_a"))
+                                .or_else(|| kw.get("contour"))
+                                .and_then(EvalVal::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    let nominal_dia = xy_kw
+                        .and_then(|kw| q_opt(kw.get("dia")))
+                        .unwrap_or(32.0);
+                    let tol_dia = xy_kw
+                        .and_then(|kw| q_opt(kw.get("tol")))
+                        .unwrap_or(0.05);
+                    let edge_span = rot_kw
+                        .and_then(|kw| q_opt(kw.get("span")))
+                        .unwrap_or((sx * 0.6).max(60.0));
+                    let z_surface = z_kw
+                        .and_then(|kw| q_opt(kw.get("z")).or_else(|| q_opt(kw.get("expected_z"))))
+                        .unwrap_or(0.0);
+                    let z_at_xy = z_kw.and_then(|kw| tuple_xy(kw.get("at")));
+
+                    let (raw_cx, raw_cy) = published_datum_xy
+                        .get(&xy_datum)
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    let (cx, cy) = if flip_mode == "180deg_about_y" {
+                        (-raw_cx, raw_cy)
+                    } else {
+                        (raw_cx, -raw_cy)
+                    };
+                    let (_, raw_ry) = published_datum_xy
+                        .get(&rot_datum)
+                        .copied()
+                        .unwrap_or((0.0, sy / 2.0));
+                    let edge_y = if raw_ry.abs() > 1.0 {
+                        if flip_mode == "180deg_about_y" { raw_ry } else { -raw_ry }
+                    } else {
+                        -sy / 2.0
+                    };
+
+                    let use_probe = has_probe && !probe_tool.is_empty();
+                    let use_guided = is_guided;
+                    let g68_active = (use_probe || use_guided) && matches!(rot_kind, "edge_two_point" | "two_bores");
+                    let from_datum = if !xy_datum.is_empty() { xy_datum.clone() } else { rot_datum.clone() };
+                    let z_offset_mm = z_kw
+                        .and_then(|kw| q_opt(kw.get("height")).or_else(|| q_opt(kw.get("z"))).or_else(|| q_opt(kw.get("expected_z"))))
+                        .unwrap_or(0.0);
+
+                    if use_guided {
+                        let p_num = wo_num.saturating_sub(53).clamp(1, 6);
+                        let mut checklist = vec![
+                            format!(
+                                "1. #3006=1: Jog indicator/edge-finder to {} ({}) -> captures #101=#5021, #102=#5022",
+                                if from_datum.is_empty() { xy_kind } else { &from_datum },
+                                xy_kind.replace('_', " ")
+                            ),
+                            format!(
+                                "2. #3006=1: Touch Z reference ({}) -> captures #103=#5023{}",
+                                z_kind.replace('_', " "),
+                                if z_offset_mm.abs() > 1e-4 { format!("+{:.2}", z_offset_mm) } else { String::new() }
+                            ),
+                        ];
+                        if g68_active {
+                            setup_uses_g68 = true;
+                            checklist.push(format!(
+                                "3. #3006=1 (x2): Capture 2 rear-edge points (#111/#112 & #113/#114) -> #189=ATAN -> G68 rotation"
+                            ));
+                        }
+                        checklist.push(format!(
+                            "{}. Controller runs #3000 sanity checks & writes G10 L2 P{} X#101 Y#102 Z#103 ({})",
+                            checklist.len() + 1,
+                            p_num,
+                            work_offset
+                        ));
+                        let reason = format!(
+                            "GUIDED MACRO CAPTURE -> {} (G10 L2 P{})",
+                            work_offset, p_num
+                        );
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "guided_macro",
+                                "work_offset": work_offset,
+                                "work_offset_num": wo_num,
+                                "p_num": p_num,
+                                "from_datum": from_datum,
+                                "flip_note": format!("Guided Macro Capture (#5021-#5023 -> G10 L2 P{})", p_num),
+                                "manual_method": "guided_macro_b",
+                                "manual_note": manual_note,
+                                "xy_kind": xy_kind,
+                                "rot_kind": rot_kind,
+                                "z_kind": z_kind,
+                                "datum_x": r2(cx),
+                                "datum_y": r2(cy),
+                                "datum_dia": r2(nominal_dia),
+                                "edge_y": r2(edge_y),
+                                "edge_span": r2(edge_span),
+                                "z_offset_mm": r2(z_offset_mm),
+                                "g68_active": g68_active,
+                                "checklist": checklist,
+                                "reason": reason,
+                                "checkpoint": {
+                                    "kind": "guided_capture",
+                                    "title": format!("Guided Macro Capture -> {}{}", work_offset, if g68_active { " + G68" } else { "" }),
+                                    "work_offset": work_offset,
+                                    "action": "guided_macro_capture",
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Capture Position & Store {}", work_offset)
+                                }
+                            }),
+                            ..base
+                        });
+                    } else if !use_probe {
+                        let mut checklist = Vec::new();
+                        if !manual_note.is_empty() {
+                            checklist.push(format!("1. {manual_note}"));
+                        } else {
+                            checklist.push(format!(
+                                "1. Pick up {work_offset} XY origin via {} ({from_datum})",
+                                xy_kind.replace('_', " ")
+                            ));
+                        }
+                        let rot_line = match rot_kind {
+                            "edge_two_point" => format!(
+                                "2. Tram {} parallel to X-axis with dial test indicator (<= 0.01mm over {:.0}mm)",
+                                if rot_datum.is_empty() { "rear wall" } else { &rot_datum },
+                                edge_span
+                            ),
+                            "fixed_jaw" => format!(
+                                "2. Verify {} seated flat against fixed vise jaw (Z-rotation locked)",
+                                if rot_datum.is_empty() { "finished wall" } else { &rot_datum }
+                            ),
+                            "dowel_pins" => "2. Verify workpiece seated flush on both subplate dowel pins (XY + θ locked)".to_string(),
+                            "soft_jaw_pocket" => "2. Verify workpiece seated flush inside machined soft-jaw pocket".to_string(),
+                            "two_bores" => "2. Indicate both datum bores to align X-axis angle".to_string(),
+                            _ => "2. Axisymmetric part — verify concentric alignment".to_string(),
+                        };
+                        checklist.push(rot_line);
+                        checklist.push(format!(
+                            "3. Set {work_offset} Z0 ({}) and verify {work_offset} active before Cycle Start",
+                            z_kind.replace('_', " ")
+                        ));
+                        let reason = format!(
+                            "CONFIRM {} DATUM LOCATED BEFORE CUTTING OP {}",
+                            work_offset, setup.index
+                        );
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "manual",
+                                "work_offset": work_offset,
+                                "from_datum": from_datum,
+                                "flip_note": format!("XY: {} · Rot: {} · Z: {}", xy_kind, rot_kind, z_kind),
+                                "manual_method": manual_method,
+                                "manual_note": manual_note,
+                                "xy_kind": xy_kind,
+                                "rot_kind": rot_kind,
+                                "z_kind": z_kind,
+                                "datum_x": r2(cx),
+                                "datum_y": r2(cy),
+                                "datum_dia": r2(nominal_dia),
+                                "edge_y": r2(edge_y),
+                                "edge_span": r2(edge_span),
+                                "g68_active": false,
+                                "checklist": checklist,
+                                "reason": reason,
+                                "checkpoint": {
+                                    "kind": "locate_datum",
+                                    "title": format!("Locate {} Datum ({})", work_offset, xy_kind.replace('_', " ")),
+                                    "work_offset": work_offset,
+                                    "action": manual_method,
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Confirm {} Datum Set & Resume", work_offset)
+                                }
+                            }),
+                            ..base
+                        });
+                    } else {
+                        let mut checklist = vec![
+                            "1. Confirm workpiece is clamped securely and spindle/probe path is unobstructed".to_string(),
+                            format!(
+                                "2. Press Cycle Start to auto-probe {} ({}) -> {}",
+                                if from_datum.is_empty() { xy_kind } else { &from_datum },
+                                xy_kind.replace('_', " "),
+                                work_offset
+                            ),
+                        ];
+                        if g68_active {
+                            checklist.push(format!(
+                                "3. Controller will run 2-point angle probe (G65 P9843) & enable G68 coordinate rotation"
+                            ));
+                        }
+                        let reason = format!(
+                            "CONFIRM WORKPIECE READY THEN CYCLE START TO AUTO-PROBE {}",
+                            work_offset
+                        );
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "probe",
+                                "work_offset": work_offset,
+                                "from_datum": from_datum,
+                                "flip_note": format!("Auto-Probe XY: {} · Rot: {} · Z: {}", xy_kind, rot_kind, z_kind),
+                                "manual_method": manual_method,
+                                "manual_note": manual_note,
+                                "xy_kind": xy_kind,
+                                "rot_kind": rot_kind,
+                                "z_kind": z_kind,
+                                "datum_x": r2(cx),
+                                "datum_y": r2(cy),
+                                "datum_dia": r2(nominal_dia),
+                                "edge_y": r2(edge_y),
+                                "edge_span": r2(edge_span),
+                                "g68_active": g68_active,
+                                "checklist": checklist,
+                                "reason": reason,
+                                "checkpoint": {
+                                    "kind": "locate_datum",
+                                    "title": format!("Auto-Probe {} Datum{}", work_offset, if g68_active { " + G68" } else { "" }),
+                                    "work_offset": work_offset,
+                                    "action": "auto_probe",
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Confirm & Start {} Auto-Probe", work_offset)
+                                }
+                            }),
+                            ..base.clone()
+                        });
+
+                        if !tools_used.contains(&probe_tool) {
+                            tools_used.push(probe_tool.clone());
+                        }
+                        moves.push(Move {
+                            kind: "tool_change".into(),
+                            tool_name: Some(probe_tool.clone()),
+                            ..base.clone()
+                        });
+                        active_tool = Some(probe_tool.clone());
+
+                        let z_clear = (z_surface + 15.0).min(retract_z);
+                        let z_probe = (z_surface - 5.0).min(-3.5);
+                        let tip_rad = prog
+                            .tools
+                            .get(&probe_tool)
+                            .and_then(|tf| tf.get("tip_dia").or_else(|| tf.get("dia")))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value / 2.0)
+                            .unwrap_or(3.0);
+
+                        let pbase = Move {
+                            tool_name: Some(probe_tool.clone()),
+                            ..base.clone()
+                        };
+
+                        // 1. Probe ON
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(cx)),
+                            y: Some(r2(cy)),
+                            z: Some(r2(retract_z)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "on", "work_offset_num": wo_num }),
+                            ..pbase.clone()
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(cx)),
+                            y: Some(r2(cy)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                            ..pbase.clone()
+                        });
+
+                        // 2. XY Bore / Boss probe cycle
+                        if matches!(xy_kind, "bore" | "boss") {
+                            let r_touch = if xy_kind == "boss" {
+                                nominal_dia / 2.0 + tip_rad
+                            } else {
+                                (nominal_dia / 2.0 - tip_rad).max(2.0)
+                            };
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx + r_touch)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": xy_kind,
+                                    "dia_mm": r2(nominal_dia),
+                                    "tol_mm": tol_dia,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            for &(tx, ty) in &[
+                                (cx - r_touch, cy),
+                                (cx, cy),
+                                (cx, cy + r_touch),
+                                (cx, cy - r_touch),
+                                (cx, cy),
+                            ] {
+                                moves.push(Move {
+                                    kind: "probe".into(),
+                                    x: Some(r2(tx)),
+                                    y: Some(r2(ty)),
+                                    z: Some(r2(z_probe)),
+                                    feed: Some(600.0),
+                                    feed_mode: Some("mm_min".into()),
+                                    meta: json!({ "probe_cycle": "visual" }),
+                                    ..pbase.clone()
+                                });
+                            }
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                        }
+
+                        // 3. 2-Point Edge Angle Probe + G68 Coordinate Rotation!
+                        if rot_kind == "edge_two_point" {
+                            setup_uses_g68 = true;
+                            let half_span = (edge_span / 2.0).max(15.0);
+                            let y_sign = if edge_y >= 0.0 { 1.0 } else { -1.0 };
+                            let y_app = edge_y + y_sign * (tip_rad + 6.0);
+                            let y_touch = edge_y + y_sign * tip_rad;
+                            let z_edge = (z_surface - 4.0).min(-4.0);
+
+                            // Point 1 at (-half_span, edge_y)
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(-half_span)),
+                                y: Some(r2(y_app)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected_xy", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(-half_span)),
+                                y: Some(r2(y_app)),
+                                z: Some(r2(z_edge)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(-half_span)),
+                                y: Some(r2(y_touch)),
+                                z: Some(r2(z_edge)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "edge_angle",
+                                    "span_half_mm": r2(half_span),
+                                    "edge_y_mm": r2(edge_y),
+                                    "z_edge_mm": r2(z_edge),
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            // Point 2 at (+half_span, edge_y)
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(-half_span)),
+                                y: Some(r2(y_app)),
+                                z: Some(r2(z_edge)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "visual" }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(half_span)),
+                                y: Some(r2(y_app)),
+                                z: Some(r2(z_edge)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "visual" }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(half_span)),
+                                y: Some(r2(y_touch)),
+                                z: Some(r2(z_edge)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "visual" }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(half_span)),
+                                y: Some(r2(y_app)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                        }
+
+                        // 4. Single-surface Z probe
+                        let (sx_z, sy_z) = z_at_xy.unwrap_or_else(|| {
+                            let def_x = if matches!(xy_kind, "bore" | "boss") {
+                                (cx + nominal_dia / 2.0 + 14.0).clamp(-sx / 2.0 + 10.0, sx / 2.0 - 10.0)
+                            } else {
+                                0.0
+                            };
+                            (def_x, cy)
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "protected_xy", "work_offset_num": wo_num }),
+                            ..pbase.clone()
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_surface)),
+                            feed: Some(600.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "surface_z",
+                                "z_surface_mm": r2(z_surface),
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase.clone()
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "visual" }),
+                            ..pbase.clone()
+                        });
+
+                        // 5. Probe OFF & retract
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(retract_z)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "off", "work_offset_num": wo_num }),
+                            ..pbase
+                        });
+                    }
                     continue;
                 }
 
@@ -168,7 +874,48 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
                         .to_string();
 
                     let use_probe = has_probe && !probe_tool.is_empty();
-                    if !use_probe {
+                    if is_guided {
+                        let p_num = wo_num.saturating_sub(53).clamp(1, 6);
+                        let checklist = vec![
+                            format!("1. {flip_note}"),
+                            format!(
+                                "2. #3006=1: Jog to {from_datum} ({feature_type}) -> #101=#5021, #102=#5022; touch Z -> #103=#5023"
+                            ),
+                            format!(
+                                "3. Controller runs #3000 sanity check & writes G10 L2 P{p_num} X#101 Y#102 Z#103 ({work_offset})"
+                            ),
+                        ];
+                        let reason = format!("GUIDED MACRO CAPTURE -> {work_offset} (G10 L2 P{p_num})");
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "guided_macro",
+                                "work_offset": work_offset,
+                                "work_offset_num": wo_num,
+                                "p_num": p_num,
+                                "from_datum": from_datum,
+                                "flip_note": flip_note,
+                                "manual_method": "guided_macro_b",
+                                "manual_note": manual_note,
+                                "z_offset_mm": r2(z_surface),
+                                "g68_active": false,
+                                "checklist": checklist,
+                                "reason": reason,
+                                "checkpoint": {
+                                    "kind": "guided_capture",
+                                    "title": format!("Guided Macro Capture -> {work_offset}"),
+                                    "work_offset": work_offset,
+                                    "action": "guided_macro_capture",
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Capture Position & Store {work_offset}")
+                                }
+                            }),
+                            ..base
+                        });
+                    } else if !use_probe {
                         let mut checklist = vec![format!("1. {flip_note}")];
                         if !manual_note.is_empty() {
                             checklist.push(format!("2. {manual_note}"));
@@ -198,6 +945,14 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
                                 "manual_note": manual_note,
                                 "checklist": checklist,
                                 "reason": reason,
+                                "checkpoint": {
+                                    "kind": "locate_datum",
+                                    "title": step.title,
+                                    "work_offset": work_offset,
+                                    "action": "manual_pickup",
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Confirm {} Datum Set & Resume", work_offset)
+                                }
                             }),
                             ..base
                         });
@@ -227,6 +982,14 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
                                 "manual_note": manual_note,
                                 "checklist": checklist,
                                 "reason": reason,
+                                "checkpoint": {
+                                    "kind": "locate_datum",
+                                    "title": step.title,
+                                    "work_offset": work_offset,
+                                    "action": "auto_probe",
+                                    "checklist": checklist,
+                                    "confirm_label": format!("Confirm & Start {} Auto-Probe", work_offset)
+                                }
                             }),
                             ..base.clone()
                         });
@@ -423,19 +1186,39 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
                     continue;
                 }
 
-                // Track datum_tag center coordinates for downstream setup probing
+                // Track datum_tag / datum_tags center coordinates for downstream setup probing
+                let mut pub_tags: Vec<String> = Vec::new();
                 if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
                     if !dtag.is_empty() {
-                        let xy = op
-                            .fields
+                        pub_tags.push(dtag.to_string());
+                    }
+                }
+                if let Some(EvalVal::List(tags)) = op.fields.get("datum_tags") {
+                    for tv in tags {
+                        if let Some(ts) = tv.as_str() {
+                            if !ts.is_empty() {
+                                pub_tags.push(ts.to_string());
+                            }
+                        }
+                    }
+                }
+                if !pub_tags.is_empty() {
+                    let xy = if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+                        let p1 = op.transform.apply_xy(start.0, start.1);
+                        let p2 = op.transform.apply_xy(end.0, end.1);
+                        ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0)
+                    } else {
+                        op.fields
                             .get("boundary")
                             .or_else(|| op.fields.get("contour"))
                             .and_then(EvalVal::as_str)
                             .and_then(|n| prog.contours.get(n))
                             .and_then(|c| contour_center_xy(c, &op.transform))
                             .or_else(|| resolve_op_points(op, prog).first().copied())
-                            .unwrap_or((0.0, 0.0));
-                        cur_setup_datums.insert(dtag.to_string(), xy);
+                            .unwrap_or((0.0, 0.0))
+                    };
+                    for dtag in pub_tags {
+                        cur_setup_datums.insert(dtag, xy);
                     }
                 }
 
@@ -1092,6 +1875,9 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
             };
             moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..tail.clone() });
             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..tail.clone() });
+            if setup_uses_g68 {
+                moves.push(Move { kind: "g69_cancel".into(), ..tail.clone() });
+            }
             moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..tail });
         }
 
@@ -1560,6 +2346,10 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
 
 fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
     v.and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(default)
+}
+
+fn q_opt(v: Option<&EvalVal>) -> Option<f64> {
+    v.and_then(EvalVal::as_qty).map(|q| q.value)
 }
 
 fn r2(v: f64) -> f64 {

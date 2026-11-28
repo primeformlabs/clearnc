@@ -2,6 +2,9 @@
 name = "clearnc"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/primeformlabs/clearnc"
+readme = "README.md"
 description = "ClearNC: Human-readable, statically verified intermediate manufacturing language compiling to Lathe and Milling CNC G-code"
 
 [lib]

@@ -18,6 +18,7 @@ const MILL3_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
     "edge_break", "surface_finish", "clamp_swap", "datum_pickup",
+    "reclamp", "locate_datum",
 ];
 
 #[allow(dead_code)]
@@ -556,6 +557,103 @@ struct SetupPocketBBox {
     depth_mm: f64,
 }
 
+#[derive(Debug, Clone)]
+struct SetupOuterSummary {
+    w: f64,
+    h: f64,
+    depth_mm: f64,
+    removed_top_alw: f64,
+}
+
+fn call_name_and_kwargs(v: Option<&EvalVal>) -> Option<(&str, Option<&HashMap<String, EvalVal>>)> {
+    match v {
+        Some(EvalVal::Call { name, kwargs, .. }) => Some((name.as_str(), Some(kwargs))),
+        Some(EvalVal::Ident(s)) | Some(EvalVal::Str(s)) => Some((s.as_str(), None)),
+        _ => None,
+    }
+}
+
+fn collect_datum_refs_from_val(v: Option<&EvalVal>, out: &mut Vec<String>) {
+    if let Some(EvalVal::Call { kwargs, .. }) = v {
+        for key in ["datum", "x_datum", "y_datum", "datum_a", "datum_b", "feature"] {
+            if let Some(tag) = kwargs.get(key).and_then(EvalVal::as_str) {
+                if !tag.is_empty() {
+                    out.push(tag.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn contour_is_centered_circle(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -> bool {
+    for it in &cont.items {
+        if it.kind == "circle" {
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let (wcx, wcy) = tr.apply_xy(cx, cy);
+            return wcx.hypot(wcy) <= 0.05;
+        }
+        return false;
+    }
+    false
+}
+
+fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> bool {
+    match op.kind.as_str() {
+        "face_mill" | "clamp_swap" | "reclamp" | "locate_datum" | "datum_pickup" => true,
+        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "edge_break" => {
+            if op.fields.contains_key("path") {
+                return false;
+            }
+            let Some(cname) = op
+                .fields
+                .get("boundary")
+                .or_else(|| op.fields.get("contour"))
+                .and_then(EvalVal::as_str)
+            else {
+                return false;
+            };
+            let Some(cont) = prog.contours.get(cname) else {
+                return false;
+            };
+            if !contour_is_centered_circle(cont, &op.transform) {
+                return false;
+            }
+            if let Some(EvalVal::List(isls)) = op.fields.get("islands") {
+                for iv in isls {
+                    if let Some(iname) = iv.as_str() {
+                        if let Some(ic) = prog.contours.get(iname) {
+                            if !contour_is_centered_circle(ic, &op.transform) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+            let pts = resolve_op_points(op, prog);
+            !pts.is_empty() && pts.iter().all(|&(x, y)| x.hypot(y) <= 0.05)
+        }
+        _ => false,
+    }
+}
+
+fn stock_xyz_opt(stock: &HashMap<String, EvalVal>) -> Option<(f64, f64, f64)> {
+    if let Some(EvalVal::Tuple(t)) = stock.get("size") {
+        if t.len() == 3 {
+            return Some((t[0].as_qty()?.value, t[1].as_qty()?.value, t[2].as_qty()?.value));
+        }
+    }
+    None
+}
+
 fn contour_xy_bbox(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -> Option<(f64, f64, f64, f64)> {
     for it in &cont.items {
         if it.kind == "rect" {
@@ -613,6 +711,8 @@ fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
 fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
     let mut published_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
     let mut setup_pockets: HashMap<usize, Vec<SetupPocketBBox>> = HashMap::new();
+    let mut setup_outers: HashMap<usize, SetupOuterSummary> = HashMap::new();
+    let stock_dims = stock_xyz_opt(&prog.stock);
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
@@ -649,18 +749,47 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
             .workholding
             .get("from_setup")
             .and_then(EvalVal::as_qty)
-            .map(|q| q.value.round() as usize);
+            .map(|q| q.value.round() as usize)
+            .or_else(|| {
+                if setup.orientation == "-Z" && setup.index > 1 {
+                    Some(setup.index - 1)
+                } else {
+                    None
+                }
+            });
         let flip_mode = setup
             .workholding
             .get("flip")
             .and_then(EvalVal::as_str)
             .unwrap_or("180deg_about_x");
+        let wh_type = setup
+            .workholding
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
         let part_thickness = q_val(setup.datum.get("part_thickness"), &[Dimension::Length])
             .or_else(|| {
                 q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length])
                     .filter(|&z| z < 0.0)
                     .map(f64::abs)
             });
+
+        let prev_outer = from_setup_idx.and_then(|i| setup_outers.get(&i));
+        let remaining_billet_h = match (stock_dims, prev_outer) {
+            (Some((_, _, sz)), Some(po)) => Some((sz - po.removed_top_alw).max(0.0)),
+            (Some((_, _, sz)), None) => Some(sz),
+            _ => None,
+        };
+        let has_overhang_tab = if wh_type == "vise" {
+            match (stock_dims, prev_outer, remaining_billet_h) {
+                (Some((sx, sy, _)), Some(po), Some(rem_h)) => {
+                    (sx > po.w + 0.5 || sy > po.h + 0.5) && po.depth_mm < rem_h - 0.1
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
 
         let retract_z = q_val(setup.safety.get("retract_z"), &[Dimension::Length]);
         if retract_z.map_or(true, |r| r <= 0.0) {
@@ -697,8 +826,13 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
         // (round(x*100), round(y*100)) -> (dia_mm, depth_mm)
         let mut drilled_holes: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
         let mut seen_cutting_op = false;
+        let mut seen_precision_op = false;
+        let mut decked_to_zero = false;
+        let mut rotation_none_axisymmetric = false;
         let mut cur_setup_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
         let mut cur_setup_pockets: Vec<SetupPocketBBox> = Vec::new();
+        let mut cur_outer_info: Option<(f64, f64, f64)> = None;
+        let mut cur_removed_top_alw = 0.0f64;
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -725,6 +859,167 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                     } else {
                         active_clamps.clear();
+                    }
+                    continue;
+                }
+
+                if op.kind == "reclamp" {
+                    let action = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("");
+                    if let Some(EvalVal::List(names)) = op.fields.get("release").or_else(|| op.fields.get("release_clamps")) {
+                        for n in names {
+                            if let Some(s) = n.as_str() {
+                                active_clamps.remove(s);
+                            }
+                        }
+                    } else if action == "clamp_swap" {
+                        active_clamps.clear();
+                    }
+                    if let Some(EvalVal::List(seats)) = op.fields.get("seats") {
+                        for sv in seats {
+                            let mut refs = Vec::new();
+                            collect_datum_refs_from_val(Some(sv), &mut refs);
+                            for tag in refs {
+                                if !published_datums.contains_key(&tag) {
+                                    report.add_error(
+                                        "CNC-M10",
+                                        "missing_datum_reference",
+                                        format!(
+                                            "reclamp seat references feature '{tag}', which was not published by any earlier setup."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add datum_tag or datum_tags on the Op 1 feature."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if action == "reseat_on_finished_walls" && has_overhang_tab && !decked_to_zero {
+                        report.add_error(
+                            "CNC-M13",
+                            "datum_not_accessible_or_overhang",
+                            "Cannot run 'reclamp(action: reseat_on_finished_walls)' before decking off the overhanging raw carrier tab in a hard vise.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Add a 'face_mill' step to deck the carrier tab to Z0 before re-seating on Op 1 finished walls."),
+                        );
+                    }
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    if seen_precision_op {
+                        report.add_error(
+                            "CNC-M12",
+                            "datum_pickup_order_or_probe",
+                            "Operation 'locate_datum' must appear before precision cutting operations (only pre-decking 'face_mill' and 'reclamp' may precede it).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Move 'locate_datum' before pockets, profiles, holes, or edge breaks."),
+                        );
+                    }
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-M12",
+                                        "datum_pickup_order_or_probe",
+                                        format!("locate_datum probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-M12",
+                                            "datum_pickup_order_or_probe",
+                                            format!(
+                                                "locate_datum probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut datum_refs = Vec::new();
+                    collect_datum_refs_from_val(op.fields.get("xy"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("rotation"), &mut datum_refs);
+                    for tag in &datum_refs {
+                        if !published_datums.contains_key(tag) {
+                            report.add_error(
+                                "CNC-M10",
+                                "missing_datum_reference",
+                                format!(
+                                    "locate_datum references datum '{tag}', which was not published by any earlier setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add datum_tag or datum_tags on the reference feature in an earlier setup."),
+                            );
+                        }
+                    }
+
+                    let xy_call = call_name_and_kwargs(op.fields.get("xy"));
+                    let rot_call = call_name_and_kwargs(op.fields.get("rotation"));
+
+                    // Rule M13: overhanging carrier tab blocks fixed_jaw / corner / vise_stop before decking,
+                    // and buried bore blocks bore pickup before decking.
+                    if has_overhang_tab && !decked_to_zero {
+                        let xy_uses_wall = xy_call.is_some_and(|(n, _)| matches!(n, "corner" | "vise_stop"));
+                        let rot_uses_jaw = rot_call.is_some_and(|(n, _)| n == "fixed_jaw");
+                        if xy_uses_wall || rot_uses_jaw {
+                            report.add_error(
+                                "CNC-M13",
+                                "datum_not_accessible_or_overhang",
+                                "Cannot locate datum against Op 1 finished walls (fixed_jaw/corner/vise_stop) while the wider raw carrier tab is still un-decked in a hard vise.",
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Deck off the carrier tab with 'face_mill' and 'reclamp(action: reseat_on_finished_walls)' first, or use stepped soft_jaws."),
+                            );
+                        }
+                    }
+                    if !decked_to_zero {
+                        if let Some(("bore", Some(kw))) = xy_call {
+                            if let Some(tag) = kw.get("datum").and_then(EvalVal::as_str) {
+                                if let (Some(info), Some(rem_h)) = (published_datums.get(tag), remaining_billet_h) {
+                                    let bore_depth = (info.z_top - info.z_bottom).abs();
+                                    let has_top_alw_cap = part_thickness.is_some_and(|pt| rem_h > pt + 0.25);
+                                    if has_top_alw_cap && bore_depth < rem_h - 0.1 {
+                                        report.add_error(
+                                            "CNC-M13",
+                                            "datum_not_accessible_or_overhang",
+                                            format!(
+                                                "Datum bore '{tag}' (Op 1 depth {bore_depth:.1}mm) is buried beneath the un-faced Op 2 carrier tab ({rem_h:.1}mm billet height) and cannot be probed or indicated yet."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Either bore all the way through the billet in Op 1, or deck off the carrier tab before calling locate_datum."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if rot_call.is_some_and(|(n, _)| n == "none_axisymmetric") {
+                        rotation_none_axisymmetric = true;
                     }
                     continue;
                 }
@@ -793,6 +1088,30 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 seen_cutting_op = true;
+                if op.kind == "face_mill" {
+                    let from_z = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(0.0);
+                    let to_z = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                    if to_z <= 0.05 {
+                        decked_to_zero = true;
+                    }
+                    cur_removed_top_alw = cur_removed_top_alw.max((from_z - to_z).max(0.0));
+                } else {
+                    seen_precision_op = true;
+                    if rotation_none_axisymmetric && !op_is_axisymmetric_about_origin(op, prog) {
+                        report.add_error(
+                            "CNC-M14",
+                            "rotation_not_locked",
+                            format!(
+                                "Operation '{}' cuts a non-axisymmetric or off-center feature while locate_datum declared 'rotation: none_axisymmetric' (Z-rotation is unlocked!).",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Lock Z-rotation via fixed_jaw(...), edge_two_point(...), two_bores(...), dowel_pins(...), or soft_jaw_pocket(...)."),
+                        );
+                    }
+                }
 
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let Some(tool) = prog.tools.get(tool_name) else {
@@ -816,38 +1135,74 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     _ => depth_f.unwrap_or(0.0),
                 };
 
-                // Track published cross-setup datum_tag features
+                // Track Op 1 outer_profile envelope for CNC-M13 carrier-tab overhang detection
+                if op.kind == "profile_outside" {
+                    if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                        if let Some(cont) = prog.contours.get(cname) {
+                            if let Some((x0, x1, y0, y1)) = contour_xy_bbox(cont, &op.transform) {
+                                let w = (x1 - x0).abs();
+                                let h = (y1 - y0).abs();
+                                let is_larger = cur_outer_info.map_or(true, |(cw, ch, _)| w * h >= cw * ch - 1.0);
+                                if is_larger {
+                                    let prev_d = cur_outer_info.map(|(_, _, d)| d).unwrap_or(0.0);
+                                    cur_outer_info = Some((w, h, prev_d.max(cut_depth)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Track published cross-setup datum_tag / datum_tags features
+                let mut pub_tags: Vec<String> = Vec::new();
                 if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
                     if !dtag.is_empty() {
-                        let (cx, cy, dia_opt) = if let Some(cname) = op
-                            .fields
-                            .get("boundary")
-                            .or_else(|| op.fields.get("contour"))
-                            .and_then(EvalVal::as_str)
-                        {
-                            if let Some(cont) = prog.contours.get(cname) {
-                                let bb = contour_xy_bbox(cont, &op.transform);
-                                let dia = cont.items.iter().find_map(|it| {
-                                    if it.kind == "circle" {
-                                        it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
-                                    } else {
-                                        None
-                                    }
-                                });
-                                bb.map(|(x0, x1, y0, y1)| ((x0 + x1) / 2.0, (y0 + y1) / 2.0, dia))
-                                    .unwrap_or((0.0, 0.0, dia))
-                            } else {
-                                (0.0, 0.0, None)
+                        pub_tags.push(dtag.to_string());
+                    }
+                }
+                if let Some(EvalVal::List(tags)) = op.fields.get("datum_tags") {
+                    for tv in tags {
+                        if let Some(ts) = tv.as_str() {
+                            if !ts.is_empty() {
+                                pub_tags.push(ts.to_string());
                             }
+                        }
+                    }
+                }
+                if !pub_tags.is_empty() {
+                    let (cx, cy, dia_opt) = if let Some(cname) = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                    {
+                        if let Some(cont) = prog.contours.get(cname) {
+                            let bb = contour_xy_bbox(cont, &op.transform);
+                            let dia = cont.items.iter().find_map(|it| {
+                                if it.kind == "circle" {
+                                    it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
+                                } else {
+                                    None
+                                }
+                            });
+                            bb.map(|(x0, x1, y0, y1)| ((x0 + x1) / 2.0, (y0 + y1) / 2.0, dia))
+                                .unwrap_or((0.0, 0.0, dia))
                         } else {
-                            let pts = resolve_op_points(op, prog);
-                            let td = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
-                            pts.first().map(|&(x, y)| (x, y, td)).unwrap_or((0.0, 0.0, td))
-                        };
-                        let zt = z_top.unwrap_or(0.0);
-                        let zb = z_bot.unwrap_or(zt - cut_depth);
+                            (0.0, 0.0, None)
+                        }
+                    } else if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+                        let p1 = op.transform.apply_xy(start.0, start.1);
+                        let p2 = op.transform.apply_xy(end.0, end.1);
+                        ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0, None)
+                    } else {
+                        let pts = resolve_op_points(op, prog);
+                        let td = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                        pts.first().map(|&(x, y)| (x, y, td)).unwrap_or((0.0, 0.0, td))
+                    };
+                    let zt = z_top.unwrap_or(0.0);
+                    let zb = z_bot.unwrap_or(zt - cut_depth);
+                    for dtag in pub_tags {
                         cur_setup_datums.insert(
-                            dtag.to_string(),
+                            dtag,
                             DatumFeatureInfo {
                                 setup_index: setup.index,
                                 cx,
@@ -1122,6 +1477,27 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
             published_datums.insert(k, v);
         }
         setup_pockets.insert(setup.index, cur_setup_pockets);
+        if let Some((w, h, depth_mm)) = cur_outer_info {
+            setup_outers.insert(
+                setup.index,
+                SetupOuterSummary {
+                    w,
+                    h,
+                    depth_mm,
+                    removed_top_alw: cur_removed_top_alw,
+                },
+            );
+        } else if let Some((sx, sy, sz)) = stock_dims {
+            setup_outers.insert(
+                setup.index,
+                SetupOuterSummary {
+                    w: sx,
+                    h: sy,
+                    depth_mm: sz,
+                    removed_top_alw: cur_removed_top_alw,
+                },
+            );
+        }
     }
 }
 

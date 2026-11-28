@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-5';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-6';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=20261128-5';
+} from './clearnc-schema.js?v=20261128-6';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-5';
-import { ClearNCEditor } from './clearnc-editor.js?v=20261128-5';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-5';
-import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-5';
+} from './clearnc-highlighter.js?v=20261128-6';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261128-6';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-6';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-6';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -31,7 +31,7 @@ function formatCycleTime(seconds) {
 
 export class ClearNCStudioElement extends HTMLElement {
   static get observedAttributes() {
-    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools', 'has-probe'];
+    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools', 'has-probe', 'pickup-mode'];
   }
 
   constructor() {
@@ -48,7 +48,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._apiBase = '';
     this._controller = '';
     this._optimizeToolChanges = true;
-    this._hasProbe = false;
+    this._pickupMode = 'manual'; // 'manual' | 'guided_macro' | 'probe'
     this._resolution = 'high';
     this._activeTab = 'timeline';
     this._selectedGcodeSetup = null;
@@ -74,8 +74,11 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.hasAttribute('optimize-tools')) {
       this._optimizeToolChanges = this.getAttribute('optimize-tools') !== 'false';
     }
-    if (this.hasAttribute('has-probe')) {
-      this._hasProbe = this.getAttribute('has-probe') === 'true';
+    if (this.hasAttribute('pickup-mode')) {
+      const pm = this.getAttribute('pickup-mode');
+      this._pickupMode = ['manual', 'guided_macro', 'probe'].includes(pm) ? pm : 'manual';
+    } else if (this.hasAttribute('has-probe')) {
+      this._pickupMode = this.getAttribute('has-probe') === 'true' ? 'probe' : 'manual';
     }
 
     this._applyModeAndTheme();
@@ -104,23 +107,39 @@ export class ClearNCStudioElement extends HTMLElement {
       this._optimizeToolChanges = newVal !== 'false';
       this._syncOptimizeToggle();
       this.compileNow();
+    } else if (name === 'pickup-mode') {
+      const next = ['manual', 'guided_macro', 'probe'].includes(newVal) ? newVal : 'manual';
+      if (next !== this._pickupMode) {
+        this._pickupMode = next;
+        this._syncProbeToggle();
+        this.compileNow();
+      }
     } else if (name === 'has-probe') {
-      this._hasProbe = newVal === 'true';
-      this._syncProbeToggle();
-      this.compileNow();
+      const next = newVal === 'true' ? 'probe' : 'manual';
+      if (next !== this._pickupMode) {
+        this._pickupMode = next;
+        this._syncProbeToggle();
+        this.compileNow();
+      }
     }
   }
 
   /* ===== PUBLIC EMBEDDER JS API ===== */
-  get hasProbe() {
-    return this._hasProbe;
+  get pickupMode() {
+    return this._pickupMode;
   }
-  set hasProbe(val) {
-    const next = Boolean(val);
-    if (next === this._hasProbe) return;
-    this._hasProbe = next;
+  set pickupMode(val) {
+    const next = ['manual', 'guided_macro', 'probe'].includes(val) ? val : 'manual';
+    if (next === this._pickupMode) return;
+    this._pickupMode = next;
     this._syncProbeToggle();
     this.compileNow();
+  }
+  get hasProbe() {
+    return this._pickupMode === 'probe';
+  }
+  set hasProbe(val) {
+    this.pickupMode = val ? 'probe' : 'manual';
   }
   get optimizeToolChanges() {
     return this._optimizeToolChanges;
@@ -190,7 +209,8 @@ export class ClearNCStudioElement extends HTMLElement {
           controller: controller || null,
           optimize_tool_changes: this._optimizeToolChanges,
           resolution: this._resolution,
-          has_probe: this._hasProbe,
+          pickup_mode: this._pickupMode,
+          has_probe: this._pickupMode === 'probe',
         });
         if (seq !== this._reqSeq) return;
         sim = compJson?.simulation || null;
@@ -201,7 +221,8 @@ export class ClearNCStudioElement extends HTMLElement {
               source,
               optimize_tool_changes: this._optimizeToolChanges,
               resolution: this._resolution,
-              has_probe: this._hasProbe,
+              pickup_mode: this._pickupMode,
+              has_probe: this._pickupMode === 'probe',
             });
             sim = simJson?.simulation || null;
             if (!opt && simJson?.optimization) opt = simJson.optimization;
@@ -222,7 +243,8 @@ export class ClearNCStudioElement extends HTMLElement {
               controller: controller || null,
               optimize_tool_changes: this._optimizeToolChanges,
               resolution: this._resolution,
-              has_probe: this._hasProbe,
+              pickup_mode: this._pickupMode,
+              has_probe: this._pickupMode === 'probe',
             }),
           }),
         ]);
@@ -247,7 +269,8 @@ export class ClearNCStudioElement extends HTMLElement {
                 source,
                 optimize_tool_changes: this._optimizeToolChanges,
                 resolution: this._resolution,
-                has_probe: this._hasProbe,
+                pickup_mode: this._pickupMode,
+                has_probe: this._pickupMode === 'probe',
               }),
             });
             if (simRes.ok) {
@@ -360,7 +383,8 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
 
             <div class="segmented" data-el="probe-toggle" role="group" aria-label="Multi-Setup Datum Pickup Mode">
-              <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual Pickup</button>
+              <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual</button>
+              <button type="button" data-probe-btn="guided_macro" title="Emit Mitsubishi M80 / Fanuc #3006 guided jog &amp; #5021-#5023 -&gt; G10 L2 capture macros">Guided Macro</button>
               <button type="button" data-probe-btn="probe" title="Emit automated 3D touch-probe macro cycles (G65 P9814/P9811)">With Probe</button>
             </div>
 
@@ -511,10 +535,10 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
-    // Multi-Setup Datum Pickup toggle (Manual Pickup vs With Probe)
+    // Multi-Setup Datum Pickup toggle (Manual vs Guided Macro vs With Probe)
     sr.querySelectorAll('[data-probe-btn]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.hasProbe = btn.dataset.probeBtn === 'probe';
+        this.pickupMode = btn.dataset.probeBtn;
       });
     });
 
@@ -673,8 +697,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _syncProbeToggle() {
     this.shadowRoot.querySelectorAll('[data-probe-btn]').forEach((btn) => {
-      const isProbeBtn = btn.dataset.probeBtn === 'probe';
-      btn.classList.toggle('active', isProbeBtn === this._hasProbe);
+      btn.classList.toggle('active', btn.dataset.probeBtn === this._pickupMode);
     });
   }
 

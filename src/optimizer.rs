@@ -134,7 +134,7 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
     let mut active: Option<&str> = None;
     let mut changes = 0usize;
     for fop in ops {
-        if matches!(fop.op.kind.as_str(), "clamp_swap" | "datum_pickup") {
+        if matches!(fop.op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum") {
             continue;
         }
         if let Some(t) = op_tool(&fop.op) {
@@ -148,7 +148,10 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
 }
 
 fn is_hard_barrier(op: &ExpandedOp) -> bool {
-    matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "face" | "face_mill" | "part_off")
+    matches!(
+        op.kind.as_str(),
+        "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "face" | "face_mill" | "part_off"
+    )
 }
 
 enum Chunk {
@@ -199,7 +202,10 @@ fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
         match chunk {
             Chunk::Fixed(group) => {
                 for fop in group {
-                    if !matches!(fop.op.kind.as_str(), "clamp_swap" | "datum_pickup") {
+                    if !matches!(
+                        fop.op.kind.as_str(),
+                        "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum"
+                    ) {
                         if let Some(t) = op_tool(&fop.op) {
                             current_tool = Some(t.to_string());
                         }

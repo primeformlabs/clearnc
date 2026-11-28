@@ -431,6 +431,33 @@ export const FALLBACK_SCHEMA = {
       ],
     },
     {
+      name: 'reclamp',
+      flavor: 'mill_3axis',
+      category: 'workholding',
+      summary: 'Planned M00 operator reclamping pause (flip, reseat on finished walls, clamp swap, or mount on dowel pins)',
+      params: [
+        p('action', 'enum', true, 'reseat_on_finished_walls', 'reseat_on_finished_walls', 'Physical workholding action performed at M00', ['flip', 'reseat_on_finished_walls', 'clamp_swap', 'mount_on_pins']),
+        p('seats', 'seat[]', false, '[seat(feature: "D_REAR_WALL", against: fixed_jaw)]', '[seat(...)]', 'Finished features seated against physical vise/fixture references'),
+        p('release', 'string[]', false, '[]', '["left_strap", "right_strap"]', 'Clamp names released during clamp_swap'),
+        p('instruction', 'string', true, '"Open vise, wipe chips, seat finished walls against fixed jaw and vise stop, tighten."', '"Operator reclamp instruction..."', 'Plain-English operator instruction displayed at M00'),
+      ],
+    },
+    {
+      name: 'locate_datum',
+      flavor: 'mill_3axis',
+      category: 'workholding',
+      summary: 'Establish work offset XY, Z-rotation, and Z height via Manual Pickup (M00) or 3D Touch Probe (G65 / G68)',
+      params: [
+        p('work_offset', 'string', true, '"G55"', '"G55"', 'Work offset register (e.g. G55)'),
+        p('xy', 'locator', true, 'bore(datum: "D_CENTER_BORE", dia: 32mm, tol: 0.05mm)', 'bore(datum: "...", dia: 32mm)', 'XY origin locator (bore, boss, corner, vise_stop, dowel_pins, soft_jaw_pocket)'),
+        p('rotation', 'locator', true, 'fixed_jaw(datum: "D_REAR_WALL")', 'fixed_jaw(datum: "D_REAR_WALL")', 'Z-axis angular alignment lock (fixed_jaw, edge_two_point, two_bores, dowel_pins, soft_jaw_pocket, none_axisymmetric)'),
+        p('z', 'locator', true, 'fresh_faced_top(z: 0mm)', 'fresh_faced_top(z: 0mm)', 'Z0 reference (fresh_faced_top, parallels_plus_height, surface, subplate_face)'),
+        p('probe_tool', 'tool', false, 'probe_3d', 'probe_3d', '3D touch_probe tool used when With Probe is enabled'),
+        p('manual_method', 'ident', false, 'vise_stop_and_edge_finder', 'vise_stop_and_edge_finder', 'Manual shop-floor datum pickup method'),
+        p('manual_note', 'string', false, '"Indicate bore/walls and confirm G55 before cutting."', '"Manual pickup instruction..."', 'Detailed manual pickup note for operator'),
+      ],
+    },
+    {
       name: 'datum_pickup',
       flavor: 'mill_3axis',
       category: 'workholding',

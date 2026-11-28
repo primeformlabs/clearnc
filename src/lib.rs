@@ -116,6 +116,21 @@ pub fn simulate_source_with_all_options(
     Option<ExpandedProgram>,
     Option<OptimizationSummary>,
 ) {
+    simulate_source_with_pickup_mode(source, optimize_tool_changes, resolution, has_probe, None)
+}
+
+pub fn simulate_source_with_pickup_mode(
+    source: &str,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    Option<ExpandedProgram>,
+    Option<OptimizationSummary>,
+) {
     let (mut report, expanded_opt) = validate_source(source);
     let Some(expanded) = expanded_opt else {
         return (report, None, None, None);
@@ -127,7 +142,8 @@ pub fn simulate_source_with_all_options(
     let plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
     } else {
-        compiler_mill3::compile_mill3_with_options(&optimized, has_probe.unwrap_or(false))
+        let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+        compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
     };
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
@@ -188,6 +204,29 @@ pub fn compile_program_with_all_options(
     optimize_tool_changes: Option<bool>,
     resolution: Option<&str>,
     has_probe: Option<bool>,
+) -> CompileResult {
+    compile_program_with_pickup_mode(
+        source,
+        controller,
+        tooling_map,
+        program_number,
+        optimize_tool_changes,
+        resolution,
+        has_probe,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_program_with_pickup_mode(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
 ) -> CompileResult {
     let sim_res = SimResolution::from_opt(resolution);
     let (mut report, expanded_opt) = validate_source(source);
@@ -270,7 +309,8 @@ pub fn compile_program_with_all_options(
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
-            let plan = compiler_mill3::compile_mill3_with_options(&optimized, has_probe.unwrap_or(false));
+            let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+            let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let sim = if optimized.setups.is_empty() {
                 None

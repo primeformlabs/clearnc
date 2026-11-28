@@ -40,6 +40,8 @@ pub const MILL3_OP_NAMES: &[&str] = &[
     "surface_finish",
     "clamp_swap",
     "datum_pickup",
+    "reclamp",
+    "locate_datum",
 ];
 
 pub const BLOCK_NAMES: &[&str] = &[
@@ -759,6 +761,33 @@ pub fn build_schema() -> ClearncSchema {
                 p("manual_note", "string", false, Some("\"Dial-indicate Op 1 bore -> G55 X0 Y0; touch parallels -> G55 Z0\""), "\"Dial-indicate bore -> G55 X0 Y0\"", "Step-by-step manual pickup instruction printed on M00 pause", &[]),
             ],
         ),
+        op(
+            "reclamp",
+            "mill_3axis",
+            "workholding",
+            "Interactive operator pause (M00) to flip, re-seat on exposed Op 1 walls, mount on dowel pins, or swap clamps",
+            vec![
+                p("action", "enum", true, Some("reseat_on_finished_walls"), "reseat_on_finished_walls", "Physical workholding reclamp action", &["reseat_on_finished_walls", "flip", "clamp_swap", "mount_on_pins"]),
+                p("seats", "seat_list", false, Some("[seat(feature: \"D_REAR_WALL\", against: fixed_jaw), seat(feature: \"D_LEFT_WALL\", against: vise_stop)]"), "[seat(feature: \"D_REAR_WALL\", against: fixed_jaw)]", "Published Op 1 datum features seated against fixture references", &[]),
+                p("release", "string_list", false, None, "[\"left_strap\", \"right_strap\"]", "Optional clamp names to release during reclamp", &[]),
+                p("instruction", "string", true, Some("\"Open vise, wipe chips, seat Op 1 finished rear wall against fixed jaw & left wall against vise stop, tighten.\""), "\"Seat finished walls against fixed jaw & vise stop\"", "Plain-English operator checklist printed on M00 pause", &[]),
+            ],
+        ),
+        op(
+            "locate_datum",
+            "mill_3axis",
+            "workholding",
+            "Lock all 6 DOF (XY, Z-rotation, Z-height) for G55+ via Manual Pickup checklist or Renishaw 3D Touch Probe + G68 rotation",
+            vec![
+                p("work_offset", "string", true, Some("\"G55\""), "\"G55\"", "Target work coordinate offset to set", &["\"G54\"", "\"G55\"", "\"G56\"", "\"G57\""]),
+                p("xy", "datum_call", true, Some("bore(datum: \"D_CENTER_BORE\", dia: 32mm, tol: 0.05mm)"), "bore(datum: \"D_CENTER_BORE\", dia: 32mm, tol: 0.05mm)", "XY origin lock (bore, boss, corner, vise_stop, dowel_pins, soft_jaw_pocket)", &["bore(datum: \"D_CENTER_BORE\", dia: 32mm, tol: 0.05mm)", "corner(datum: \"D_OUTER_WALL\", corner: back_left)", "vise_stop(x_datum: \"D_LEFT_WALL\", y_datum: \"D_REAR_WALL\")", "dowel_pins(datum_a: \"D_DOWEL_A\", datum_b: \"D_DOWEL_B\")", "soft_jaw_pocket(contour: outer_profile)"]),
+                p("rotation", "datum_call", true, Some("fixed_jaw(datum: \"D_REAR_WALL\")"), "fixed_jaw(datum: \"D_REAR_WALL\")", "Z-axis rotation lock (fixed_jaw, edge_two_point -> G68, two_bores, dowel_pins, soft_jaw_pocket, none_axisymmetric)", &["fixed_jaw(datum: \"D_REAR_WALL\")", "edge_two_point(datum: \"D_REAR_WALL\", span: 160mm)", "dowel_pins(datum_a: \"D_DOWEL_A\", datum_b: \"D_DOWEL_B\")", "soft_jaw_pocket(contour: outer_profile)", "none_axisymmetric"]),
+                p("z", "datum_call", true, Some("fresh_faced_top(z: 0mm)"), "fresh_faced_top(z: 0mm)", "Z datum height reference (fresh_faced_top, parallels_plus_height, surface, subplate_face)", &["fresh_faced_top(z: 0mm)", "parallels_plus_height(height: part_h)", "surface(at: (55mm, 0mm), expected_z: 0mm, tol: 0.3mm)", "subplate_face(height: part_h)"]),
+                p("probe_tool", "tool_ref", false, Some("probe_3d"), "probe_3d", "Touch probe tool (type: touch_probe) used when With Probe mode is active", &[]),
+                p("manual_method", "ident", false, Some("vise_stop_and_edge_finder"), "vise_stop_and_edge_finder", "Manual datum pickup method identifier", &[]),
+                p("manual_note", "string", false, Some("\"Dial-indicate bore -> G55 X0 Y0; touch fresh top -> G55 Z0\""), "\"Dial-indicate bore -> G55 X0 Y0\"", "Manual pickup instruction printed on M00 pause", &[]),
+            ],
+        ),
     ];
 
     let blocks = vec![
@@ -906,14 +935,15 @@ pub fn build_schema() -> ClearncSchema {
             "setup_section",
             "Chuck, vise, soft jaws, or strap-clamp keep-out geometry checked by the safety validator",
             vec![
-                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "vise_v_block"]),
+                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block"]),
                 p("chuck", "enum", false, Some("hard_3jaw"), "hard_3jaw", "Lathe chuck type", &["hard_3jaw", "soft_jaws", "collet"]),
                 p("jaw_face_z", "mm", false, Some("-95mm"), "-95mm", "Lathe chuck jaw front face Z for collision checking", &[]),
                 p("jaw_top_z", "mm", false, Some("-24mm"), "-24mm", "Milling vise jaw top Z for profile_outside collision checking", &[]),
                 p("parallels_top_z", "mm", false, None, "-22mm", "Optional parallels Z level for through-hole clearance warning", &[]),
                 p("from_setup", "count", false, None, "1", "Prior setup index to inherit finished CAD geometry from", &[]),
                 p("flip", "string", false, None, "\"180deg_about_x\"", "Workpiece flip orientation relative to from_setup", &["\"180deg_about_x\"", "\"180deg_about_y\""]),
-                p("keep_out", "clamp_list", false, None, "[clamp(name: \"c1\", center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm)]", "Active strap-clamp keep-out zones", &[]),
+                p("pins", "pin_list", false, None, "[pin(name: \"pin_a\", at: (-44mm, 0mm), dia: 8mm, height: 14mm)]", "Ground steel dowel pins for dowel_subplate workholding", &[]),
+                p("keep_out", "clamp_list", false, None, "[clamp(name: \"c1\", center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm)]", "Active strap-clamp or toe-clamp keep-out zones", &[]),
             ],
         ),
         op(

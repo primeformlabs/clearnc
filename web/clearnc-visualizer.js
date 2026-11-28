@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261128-5';
+} from './clearnc-cad.js?v=20261128-6';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -458,7 +458,11 @@ export class ClearNCVisualizer {
     this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
+    this.autoPause = true;
     this.focusedCollision = null;
+    this._confirmedCheckpoints = new Set();
+    this._activeCheckpointSegIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
 
     // Camera state (3D Mill)
     this.yaw = -0.66;
@@ -531,6 +535,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
+            <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
 
@@ -552,6 +557,19 @@ export class ClearNCVisualizer {
               <span data-el="handoff-caret">&#9662;</span>
             </button>
             <div class="viz-handoff-body" data-el="handoff-body"></div>
+          </div>
+
+          <div class="viz-cp-panel" data-el="cp-panel" style="display:none;">
+            <div class="viz-cp-hdr">
+              <span class="viz-cp-badge" data-el="cp-badge">M00 · CHECKPOINT</span>
+              <button type="button" class="viz-cp-dismiss" data-el="cp-dismiss" title="Hide panel">✕</button>
+            </div>
+            <div class="viz-cp-title" data-el="cp-title"></div>
+            <ul class="viz-cp-list" data-el="cp-list"></ul>
+            <div class="viz-cp-footer">
+              <span class="viz-hud-sub" data-el="cp-status">Operator action required</span>
+              <button type="button" class="viz-cp-confirm-btn" data-el="cp-confirm">&#10003; Confirm &amp; Resume Play</button>
+            </div>
           </div>
 
           <div class="viz-hud viz-hud-bl">
@@ -606,6 +624,13 @@ export class ClearNCVisualizer {
     this.handoffTitleEl = q('[data-el="handoff-title"]');
     this.handoffCaretEl = q('[data-el="handoff-caret"]');
     this.handoffBodyEl = q('[data-el="handoff-body"]');
+    this.cpPanelEl = q('[data-el="cp-panel"]');
+    this.cpBadgeEl = q('[data-el="cp-badge"]');
+    this.cpTitleEl = q('[data-el="cp-title"]');
+    this.cpListEl = q('[data-el="cp-list"]');
+    this.cpStatusEl = q('[data-el="cp-status"]');
+    this.cpConfirmBtnEl = q('[data-el="cp-confirm"]');
+    this.cpDismissBtnEl = q('[data-el="cp-dismiss"]');
     this.playBtnEl = q('[data-action="play"]');
     this.speedEl = q('[data-el="speed"]');
     this.scrubberEl = q('[data-el="scrubber"]');
@@ -740,6 +765,11 @@ export class ClearNCVisualizer {
     this.scrubberEl.addEventListener('input', () => {
       this.pause();
       this.playPos = Number(this.scrubberEl.value) || 0;
+      if (this.playPos <= 0.01) {
+        this._confirmedCheckpoints.clear();
+      }
+      this._dismissedCheckpointSegIdx = -1;
+      this._syncCheckpointPanel();
       this._notifyCurrentStep();
       this.render();
     });
@@ -760,9 +790,18 @@ export class ClearNCVisualizer {
         } else if (key === 'stock') {
           this.showStockGhost = !this.showStockGhost;
           btn.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'autopause') {
+          this.autoPause = !this.autoPause;
+          btn.classList.toggle('active', this.autoPause);
         }
         this.render();
       });
+    });
+
+    this.cpConfirmBtnEl?.addEventListener('click', () => this._confirmActiveCheckpoint());
+    this.cpDismissBtnEl?.addEventListener('click', () => {
+      this._dismissedCheckpointSegIdx = this._activeCheckpointSegIdx;
+      if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
     });
 
     this.crashPillEl.addEventListener('click', () => {
@@ -861,6 +900,11 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this.focusedCollision = null;
+    if (!preservePosition) {
+      this._confirmedCheckpoints.clear();
+      this._activeCheckpointSegIdx = -1;
+      this._dismissedCheckpointSegIdx = -1;
+    }
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
       this.pause();
@@ -930,6 +974,9 @@ export class ClearNCVisualizer {
     this._carveCacheKey = '';
     this._glMeshKey = '';
     this._glFixtureKey = '';
+    this._confirmedCheckpoints.clear();
+    this._activeCheckpointSegIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
@@ -943,12 +990,14 @@ export class ClearNCVisualizer {
       this.setupIdx = idx;
       this._carveCacheKey = '';
       this._glMeshKey = '';
-    this._glFixtureKey = '';
+      this._glFixtureKey = '';
+      this._confirmedCheckpoints.clear();
     }
     const setup = this._activeSetup();
     if (!setup) return;
 
     this.pause();
+    this._dismissedCheckpointSegIdx = -1;
     const segs = setup.segments || [];
     let lastSegIdx = -1;
     for (let i = 0; i < segs.length; i++) {
@@ -966,9 +1015,10 @@ export class ClearNCVisualizer {
       this.setupIdx = idx;
       this._carveCacheKey = '';
       this._glMeshKey = '';
-    this._glFixtureKey = '';
+      this._glFixtureKey = '';
     }
     this.pause();
+    this._dismissedCheckpointSegIdx = -1;
     this.focusedCollision = collision;
     const total = this._activeSetup()?.segments?.length || 0;
     const target = typeof collision.move_index === 'number' ? collision.move_index + 1 : total;
@@ -984,12 +1034,111 @@ export class ClearNCVisualizer {
     } else {
       const total = this._activeSetup()?.segments?.length || 0;
       if (total === 0) return;
-      if (this.playPos >= total - 0.01) this.playPos = 0;
+      if (this.playPos >= total - 0.01) {
+        this.playPos = 0;
+        this._confirmedCheckpoints.clear();
+        this._activeCheckpointSegIdx = -1;
+        this._dismissedCheckpointSegIdx = -1;
+      } else if (this._activeCheckpointSegIdx >= 0) {
+        // Pressing Play directly while stopped on a checkpoint also confirms & resumes
+        this._confirmActiveCheckpoint();
+        return;
+      }
+      if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
       this.playing = true;
       this._lastTs = performance.now();
       this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
       this.playBtnEl.classList.add('active');
     }
+  }
+
+  _confirmActiveCheckpoint() {
+    const setup = this._activeSetup();
+    const segs = setup?.segments || [];
+    const total = segs.length;
+    if (total === 0) return;
+
+    const idx = this._activeCheckpointSegIdx >= 0
+      ? this._activeCheckpointSegIdx
+      : clamp(Math.ceil(this.playPos) - 1, 0, total - 1);
+    if (segs[idx]?.checkpoint) {
+      this._confirmedCheckpoints.add(`${this.setupIdx}:${idx}`);
+    }
+    this._activeCheckpointSegIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
+
+    // Force immediate 3D fixture & solid refresh (e.g. jaws closing on reseat, clamps releasing)
+    this._glFixtureKey = '';
+    this._glMeshKey = '';
+
+    if (this.playPos < total - 0.01) {
+      this.playing = true;
+      this._lastTs = performance.now();
+      this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
+      this.playBtnEl.classList.add('active');
+    }
+    this.render();
+  }
+
+  _syncCheckpointPanel() {
+    if (!this.cpPanelEl) return;
+    const setup = this._activeSetup();
+    const segs = setup?.segments || [];
+    if (!setup || segs.length === 0 || this.playPos <= 0) {
+      this.cpPanelEl.style.display = 'none';
+      this._activeCheckpointSegIdx = -1;
+      return;
+    }
+
+    const idx = clamp(Math.ceil(this.playPos) - 1, 0, segs.length - 1);
+    const seg = segs[idx];
+    const cp = seg?.checkpoint || null;
+    if (!cp || idx === this._dismissedCheckpointSegIdx) {
+      this.cpPanelEl.style.display = 'none';
+      this._activeCheckpointSegIdx = -1;
+      return;
+    }
+
+    this._activeCheckpointSegIdx = idx;
+    const key = `${this.setupIdx}:${idx}`;
+    const isConfirmed = this._confirmedCheckpoints.has(key);
+    const isGuidedCapture = cp.kind === 'guided_capture';
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const kindLabel = String(cp.kind || 'checkpoint').replace(/_/g, ' ').toUpperCase();
+    const woLabel = cp.work_offset ? ` · ${cp.work_offset}` : '';
+
+    this.cpBadgeEl.textContent = isGuidedCapture
+      ? `#3006 · GUIDED MACRO CAPTURE${cp.work_offset ? ` → ${cp.work_offset}` : ''}`
+      : `M00 · ${kindLabel}${woLabel}`;
+    this.cpTitleEl.textContent = cp.title || seg.step_title || (isGuidedCapture ? 'Guided Position Capture' : 'Operator Checkpoint');
+
+    const items = Array.isArray(cp.checklist) && cp.checklist.length > 0
+      ? cp.checklist
+      : [cp.action || (isGuidedCapture
+        ? 'Jog spindle/indicator to reference feature and press Cycle Start to capture #5021-#5023 -> G10 L2.'
+        : 'Verify workholding and part datum before resuming.')];
+    this.cpListEl.innerHTML = items
+      .map((line) => (
+        `<li><label class="viz-cp-item"><input type="checkbox" checked /><span>${esc(String(line).replace(/^\d+\.\s*/, ''))}</span></label></li>`
+      ))
+      .join('');
+
+    this.cpPanelEl.classList.toggle('is-confirmed', isConfirmed);
+    this.cpPanelEl.classList.toggle('is-guided-capture', isGuidedCapture);
+    this.cpStatusEl.textContent = isConfirmed
+      ? 'Confirmed — ready to continue'
+      : isGuidedCapture
+        ? 'Paused at #3006 · Jog & capture machine position'
+        : 'Paused at M00 · Operator action required';
+    const defaultLabel = isGuidedCapture
+      ? (cp.work_offset ? `Capture Position & Store ${cp.work_offset}` : 'Capture Position & Resume')
+      : 'Confirm & Resume Play';
+    const btnText = isConfirmed ? 'Resume Play' : (cp.confirm_label || defaultLabel);
+    this.cpConfirmBtnEl.innerHTML = isConfirmed
+      ? `&#9654; ${esc(btnText)}`
+      : `&#10003; ${esc(btnText)}`;
+    this.cpPanelEl.style.display = 'flex';
   }
 
   pause() {
@@ -1021,6 +1170,7 @@ export class ClearNCVisualizer {
       const prevs = stepEnds.filter((p) => p < cur);
       this.playPos = prevs.length > 0 ? prevs[prevs.length - 1] : 0;
     }
+    this._dismissedCheckpointSegIdx = -1;
     this._updateChrome();
     this._notifyCurrentStep();
     this.render();
@@ -1059,13 +1209,42 @@ export class ClearNCVisualizer {
       let needsDraw = false;
       if (this.playing) {
         const setup = this._activeSetup();
-        const total = setup?.segments?.length || 0;
+        const segs = setup?.segments || [];
+        const total = segs.length;
         if (total > 0) {
+          const prevPos = this.playPos;
           const baseRate = Math.max(6, Math.min(36, total / 8));
-          this.playPos += dt * baseRate * this.speed;
-          if (this.playPos >= total) {
+          const nextPos = prevPos + dt * baseRate * this.speed;
+
+          let hitCheckpointIdx = -1;
+          if (this.autoPause) {
+            const startIdx = clamp(Math.floor(prevPos), 0, total - 1);
+            const endIdx = clamp(Math.floor(nextPos), 0, total - 1);
+            for (let i = startIdx; i <= endIdx; i++) {
+              if (segs[i]?.checkpoint && !this._confirmedCheckpoints.has(`${this.setupIdx}:${i}`)) {
+                if (nextPos >= i + 0.05) {
+                  hitCheckpointIdx = i;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (hitCheckpointIdx >= 0) {
+            this.playPos = hitCheckpointIdx + 1;
+            this.pause();
+            this._dismissedCheckpointSegIdx = -1;
+            this._glFixtureKey = '';
+            this._syncCheckpointPanel();
+          } else if (nextPos >= total) {
             this.playPos = total;
             this.pause();
+            this._syncCheckpointPanel();
+          } else {
+            this.playPos = nextPos;
+            if (this._activeCheckpointSegIdx >= 0) {
+              this._syncCheckpointPanel();
+            }
           }
           this.scrubberEl.value = String(Math.floor(this.playPos));
           this._notifyCurrentStep();
@@ -1127,7 +1306,10 @@ export class ClearNCVisualizer {
           this.setupIdx = Number(btn.dataset.vizSetup);
           this._carveCacheKey = '';
           this._glMeshKey = '';
-    this._glFixtureKey = '';
+          this._glFixtureKey = '';
+          this._confirmedCheckpoints.clear();
+          this._activeCheckpointSegIdx = -1;
+          this._dismissedCheckpointSegIdx = -1;
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
           this.render();
@@ -1149,6 +1331,11 @@ export class ClearNCVisualizer {
         const pct = ((i + 1) / total) * 100;
         if (seg.collision) {
           marks.push(`<span class="viz-mark crash" style="left:${pct.toFixed(2)}%" title="Collision at move ${i + 1}"></span>`);
+        } else if (seg.checkpoint) {
+          const isGuided = seg.checkpoint.kind === 'guided_capture';
+          const cpTitle = String(seg.checkpoint.title || 'Operator Checkpoint').replace(/"/g, '&quot;');
+          const prefix = isGuided ? '#3006' : 'M00';
+          marks.push(`<span class="viz-mark checkpoint${isGuided ? ' guided' : ''}" style="left:${pct.toFixed(2)}%" title="${prefix}: ${cpTitle}"></span>`);
         } else if (prevStep !== null && seg.step_index !== prevStep) {
           marks.push(`<span class="viz-mark step" style="left:${((i / total) * 100).toFixed(2)}%"></span>`);
         }
@@ -1171,15 +1358,19 @@ export class ClearNCVisualizer {
     const handoff = setup?.mill?.handoff || null;
     if (handoff && this.handoffCardEl) {
       const isProbe = handoff.mode === 'probe';
+      const isGuided = handoff.mode === 'guided_macro';
       const wo = handoff.work_offset || 'G55';
       const tag = handoff.from_datum ? ` · ${handoff.from_datum}` : '';
       this.handoffCardEl.style.display = 'block';
       this.handoffCardEl.classList.toggle('mode-probe', isProbe);
-      this.handoffCardEl.classList.toggle('mode-manual', !isProbe);
+      this.handoffCardEl.classList.toggle('mode-guided', isGuided);
+      this.handoffCardEl.classList.toggle('mode-manual', !isProbe && !isGuided);
       this.handoffCardEl.classList.toggle('has-crash', colls.length > 0);
       this.handoffTitleEl.textContent = isProbe
         ? `AUTO PROBE · ${wo}${tag}`
-        : `MANUAL PICKUP · ${wo}${tag}`;
+        : isGuided
+          ? `GUIDED MACRO · ${wo} · #5021-#5023 → G10 L2`
+          : `MANUAL PICKUP · ${wo}${tag}`;
 
       const lines = Array.isArray(handoff.checklist) && handoff.checklist.length > 0
         ? handoff.checklist
@@ -1191,6 +1382,8 @@ export class ClearNCVisualizer {
     } else if (this.handoffCardEl) {
       this.handoffCardEl.style.display = 'none';
     }
+
+    this._syncCheckpointPanel();
   }
 
   _notifyCurrentStep() {
@@ -2096,11 +2289,31 @@ export class ClearNCVisualizer {
         }
       }
 
-      // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (vise jaws & active strap clamps)
+      // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (all 5 multi-setup plans)
       const activeClampMask = Array.isArray(M.clamps)
         ? M.clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
         : '';
-      const fixtureKey = `${this.setupIdx}:${this.theme}:${M.workholding_type || ''}:${M.jaw_top_z_mm ?? ''}:${activeClampMask}:${M.stock_min.join(',')}:${M.stock_max.join(',')}`;
+      const activeToeMask = Array.isArray(M.toe_clamps)
+        ? M.toe_clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
+        : '';
+      const reseatedFlag = M.reseat_at_segment != null && fullCount >= M.reseat_at_segment ? '1' : '0';
+      const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
+      const softJawTag = M.soft_jaw_contour ? `sj:${M.soft_jaw_depth_mm ?? ''}` : '';
+      const fixtureKey = [
+        this.setupIdx,
+        this.theme,
+        M.workholding_type || '',
+        M.jaw_top_z_mm ?? '',
+        M.parallels_top_z_mm ?? '',
+        M.vise_stop_x_mm ?? '',
+        reseatedFlag,
+        activeClampMask,
+        activeToeMask,
+        subplateTag,
+        softJawTag,
+        M.stock_min.join(','),
+        M.stock_max.join(','),
+      ].join('|');
       if (this._glFixtureKey !== fixtureKey) {
         const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fullCount, this.theme);
         gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
@@ -2145,7 +2358,7 @@ export class ClearNCVisualizer {
       );
     }
 
-    // 3. Strap Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
+    // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
     if (Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
         const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
@@ -2167,6 +2380,29 @@ export class ClearNCVisualizer {
           ctx.fillText(cl.name, lblPt[0] - 24, lblPt[1] - 4);
           ctx.restore();
         }
+      }
+    }
+
+    if (Array.isArray(M.toe_clamps)) {
+      for (const tc of M.toe_clamps) {
+        const released = tc.released_at_segment != null && fullCount >= tc.released_at_segment;
+        if (released) continue;
+        if (!useWebGL) {
+          this._drawBox3D(
+            ctx,
+            project,
+            tc.x_min, tc.x_max, tc.y_min, tc.y_max,
+            zMin, tc.z_top,
+            'rgba(217, 119, 6, 0.28)',
+            '#f59e0b'
+          );
+        }
+        const lblPt = project((tc.x_min + tc.x_max) * 0.5, (tc.y_min + tc.y_max) * 0.5, tc.z_top + 2);
+        ctx.save();
+        ctx.fillStyle = '#f59e0b';
+        ctx.font = '600 10px monospace';
+        ctx.fillText(tc.name || 'Toe Clamp', lblPt[0] - 26, lblPt[1] - 4);
+        ctx.restore();
       }
     }
 
@@ -2223,14 +2459,14 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Cylindrical Cutter OR 3D Ruby-Tip Touch Probe
-    if (activeSeg && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
+    // 6. Animated Cylindrical Cutter OR 3D Ruby-Tip Touch Probe (hidden during M00/#3006 operator pause)
+    if (activeSeg && activeSeg.kind !== 'pause' && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
-      const isProbeSeg = activeSeg.kind === 'probe' || activeSeg.op_kind === 'datum_pickup' || tInfo?.tool_type === 'touch_probe';
+      const isProbeSeg = activeSeg.kind === 'probe' || tInfo?.tool_type === 'touch_probe';
 
       if (isProbeSeg) {
         // Realistic 3D Touch Probe (dark Renishaw body + slim ceramic stylus + glowing ruby-red ball tip)
-        const tipDia = tInfo?.dia_mm || 6;
+        const tipDia = Math.min(tInfo?.dia_mm || 6, 10);
         const ballR = Math.max(4.5, (tipDia * 0.5) * scale);
         const stylusLen = 34;
         const bodyLen = 28;
@@ -2323,6 +2559,9 @@ export class ClearNCVisualizer {
       }
     }
 
+    // 6b. 3D Work Offset Origin & Multi-Setup Datum Reference Markers (Bore, Edge/G68, Dowel Pin, Vise Stop, Soft Jaw)
+    this._drawMillDatumOverlays(ctx, project, M, fullCount, isDark);
+
     // 7. Pulsing Red 3D Crash Markers
     const setupColls = (this.simulation.collisions || []).filter(
       (c) => c.setup_index === setup.setup_index
@@ -2334,6 +2573,162 @@ export class ClearNCVisualizer {
 
     // 8. Mini XYZ Triad
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+  }
+
+  _drawDatumPill(ctx, x, y, text, accentColor, isDark) {
+    if (!text) return;
+    ctx.save();
+    ctx.font = '700 10px monospace';
+    const w = ctx.measureText(text).width + 12;
+    const h = 17;
+    const rx = x + 8;
+    const ry = y - h - 4;
+    ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.90)' : 'rgba(255, 255, 255, 0.94)';
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, w, h, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = accentColor;
+    ctx.fillText(text, rx + 6, ry + 12);
+    ctx.restore();
+  }
+
+  _drawMillDatumOverlays(ctx, project, M, fullCount, isDark) {
+    // 1. Work Offset Origin Crosshairs + Badge (G54 / G55 / G56 at 0,0,0)
+    const wo = M.work_offset || M.handoff?.work_offset;
+    if (wo) {
+      const p0 = project(0, 0, 0);
+      const px = project(7, 0, 0);
+      const py = project(0, 7, 0);
+      const pz = project(0, 0, 7);
+      ctx.save();
+      ctx.lineWidth = 1.7;
+      ctx.strokeStyle = '#f87171';
+      ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(px[0], px[1]); ctx.stroke();
+      ctx.strokeStyle = '#4ade80';
+      ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(py[0], py[1]); ctx.stroke();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(pz[0], pz[1]); ctx.stroke();
+
+      ctx.fillStyle = '#22d3ee';
+      ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(p0[0], p0[1], 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
+    }
+
+    // 2. Active 3D Datum Reference Markers (bore, edge_angle + G68, dowel_pin, vise_stop, corner, soft_jaw)
+    if (!Array.isArray(M.datum_markers) || M.datum_markers.length === 0) return;
+
+    for (const dm of M.datum_markers) {
+      if (dm.active_from_segment != null && fullCount < dm.active_from_segment) continue;
+      const x = Number(dm.x) || 0;
+      const y = Number(dm.y) || 0;
+      const z = Number(dm.z) || 0;
+      const kind = dm.kind || 'corner';
+
+      if (kind === 'bore' || kind === 'dowel_pin') {
+        const radius = Math.max(1.5, ((Number(dm.dia) || (kind === 'dowel_pin' ? 8 : 12)) * 0.5) + (kind === 'dowel_pin' ? 0.5 : 0));
+        const segsN = 32;
+        const accent = kind === 'dowel_pin' ? '#34d399' : '#22d3ee';
+        const glow = kind === 'dowel_pin' ? 'rgba(52, 211, 153, 0.32)' : 'rgba(34, 211, 238, 0.32)';
+
+        ctx.save();
+        ctx.beginPath();
+        for (let k = 0; k <= segsN; k++) {
+          const ang = (k / segsN) * Math.PI * 2;
+          const pt = project(x + Math.cos(ang) * radius, y + Math.sin(ang) * radius, z + 0.15);
+          if (k === 0) ctx.moveTo(pt[0], pt[1]);
+          else ctx.lineTo(pt[0], pt[1]);
+        }
+        ctx.strokeStyle = glow;
+        ctx.lineWidth = 5.0;
+        ctx.stroke();
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.9;
+        ctx.stroke();
+
+        // Center crosshair
+        const pc = project(x, y, z + 0.15);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(pc[0] - 5, pc[1]); ctx.lineTo(pc[0] + 5, pc[1]);
+        ctx.moveTo(pc[0], pc[1] - 5); ctx.lineTo(pc[0], pc[1] + 5);
+        ctx.stroke();
+        ctx.restore();
+
+        const edgePt = project(x + radius, y, z + 0.15);
+        this._drawDatumPill(ctx, edgePt[0], edgePt[1], dm.label || (kind === 'dowel_pin' ? 'Dowel Pin' : 'Datum Bore'), accent, isDark);
+      } else if (kind === 'edge_angle') {
+        const x2 = dm.x2 != null ? Number(dm.x2) : x + 20;
+        const y2 = dm.y2 != null ? Number(dm.y2) : y;
+        const pA = project(x, y, z + 0.2);
+        const pB = project(x2, y2, z + 0.2);
+
+        ctx.save();
+        // Outer glow line
+        ctx.strokeStyle = 'rgba(232, 121, 249, 0.34)';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath(); ctx.moveTo(pA[0], pA[1]); ctx.lineTo(pB[0], pB[1]); ctx.stroke();
+
+        // Core probed-edge vector
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 3]);
+        ctx.beginPath(); ctx.moveTo(pA[0], pA[1]); ctx.lineTo(pB[0], pB[1]); ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Two probed touch-point dots
+        for (const pt of [pA, pB]) {
+          ctx.fillStyle = '#22d3ee';
+          ctx.strokeStyle = '#e879f9';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 4.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        const mx = (pA[0] + pB[0]) * 0.5;
+        const my = (pA[1] + pB[1]) * 0.5;
+        const lbl = dm.g68_active
+          ? `${dm.label || 'Probed Edge'} · G68 ROTATION`
+          : (dm.label || 'Probed Edge');
+        this._drawDatumPill(ctx, mx, my, lbl, '#e879f9', isDark);
+      } else {
+        // vise_stop, corner, soft_jaw
+        const p = project(x, y, z + 0.2);
+        const accent = kind === 'vise_stop' ? '#f59e0b' : kind === 'soft_jaw' ? '#38bdf8' : '#22d3ee';
+
+        ctx.save();
+        ctx.strokeStyle = accent;
+        ctx.fillStyle = accent;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(p[0], p[1] - 6);
+        ctx.lineTo(p[0] + 6, p[1]);
+        ctx.lineTo(p[0], p[1] + 6);
+        ctx.lineTo(p[0] - 6, p[1]);
+        ctx.closePath();
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        this._drawDatumPill(ctx, p[0], p[1], dm.label || kind.replace(/_/g, ' '), accent, isDark);
+      }
+    }
   }
 
   _renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark) {

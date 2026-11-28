@@ -20,7 +20,7 @@ use crate::expander::EvalVal;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_all_options, simulate_source_with_all_options, validate_source};
+use crate::{compile_program_with_pickup_mode, simulate_source_with_pickup_mode, validate_source};
 
 #[derive(Debug, Clone, Deserialize)]
 struct ValidateReq {
@@ -42,6 +42,8 @@ struct CompileReq {
     resolution: Option<String>,
     #[serde(default)]
     has_probe: Option<bool>,
+    #[serde(default)]
+    pickup_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +55,8 @@ struct SimulateReq {
     resolution: Option<String>,
     #[serde(default)]
     has_probe: Option<bool>,
+    #[serde(default)]
+    pickup_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,7 +170,7 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let res = compile_program_with_all_options(
+    let res = compile_program_with_pickup_mode(
         &req.source,
         ctrl,
         req.tooling_map.as_ref(),
@@ -174,6 +178,7 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
         req.optimize_tool_changes,
         req.resolution.as_deref(),
         req.has_probe,
+        req.pickup_mode.as_deref(),
     );
     serde_json::to_vec(&res).map_err(|e| format!("Compile serialization failed: {e}"))
 }
@@ -181,11 +186,12 @@ pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
 pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let req: SimulateReq =
         serde_json::from_slice(input).map_err(|e| format!("Invalid simulate JSON: {e}"))?;
-    let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_all_options(
+    let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_pickup_mode(
         &req.source,
         req.optimize_tool_changes,
         req.resolution.as_deref(),
         req.has_probe,
+        req.pickup_mode.as_deref(),
     );
     let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
     let resp = SimulateResp {

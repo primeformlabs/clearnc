@@ -137,6 +137,19 @@ pub struct SimToolInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimCheckpoint {
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_offset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    pub confirm_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSegment {
     pub index: usize,
     pub kind: String,
@@ -153,6 +166,8 @@ pub struct SimSegment {
     pub collision: bool,
     pub pause_reason: Option<String>,
     pub released_clamps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<SimCheckpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,8 +333,49 @@ pub struct SetupHandoffInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimSubplatePin {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub dia: f64,
+    pub z_bottom: f64,
+    pub z_top: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimSubplate {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_bottom: f64,
+    pub z_top: f64,
+    pub pins: Vec<SimSubplatePin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimDatumMarker {
+    pub kind: String,
+    pub label: String,
+    pub active_from_segment: usize,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y2: Option<f64>,
+    #[serde(default)]
+    pub g68_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MillSimData {
     pub resolution: String,
+    #[serde(default)]
+    pub work_offset: String,
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
     pub nx: usize,
@@ -336,6 +392,20 @@ pub struct MillSimData {
     pub cad: Option<CadMillModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<SetupHandoffInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reseat_at_segment: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vise_stop_x_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toe_clamps: Vec<SimClampBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subplate: Option<SimSubplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_jaw_contour: Option<CadContour2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_jaw_depth_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datum_markers: Vec<SimDatumMarker>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -991,6 +1061,7 @@ fn simulate_lathe_setup(
             collision: seg_hit,
             pause_reason: None,
             released_clamps: Vec::new(),
+            checkpoint: None,
         });
 
         if mv.kind == "cycle_thread" {
@@ -1132,6 +1203,9 @@ fn simulate_mill_setup(
     let mut step_snapshots: Vec<MillStepSnapshot> = Vec::new();
     let mut cad_events: Vec<CadMillEvent> = Vec::new();
     let mut handoff_info: Option<SetupHandoffInfo> = None;
+    let mut reseat_at_segment: Option<usize> = None;
+    let mut uses_vise_stop = false;
+    let mut datum_markers: Vec<SimDatumMarker> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
 
@@ -1140,7 +1214,7 @@ fn simulate_mill_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
-        if matches!(mv.kind.as_str(), "spindle" | "coolant") {
+        if matches!(mv.kind.as_str(), "spindle" | "coolant" | "g69_cancel") {
             continue;
         }
 
@@ -1162,7 +1236,12 @@ fn simulate_mill_setup(
 
         if mv.kind == "pause" {
             let reason = mv.meta["reason"].as_str().map(str::to_string);
-            if mv.op_kind == "datum_pickup" && handoff_info.is_none() {
+            let checkpoint: Option<SimCheckpoint> = mv
+                .meta
+                .get("checkpoint")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+            if matches!(mv.op_kind.as_str(), "datum_pickup" | "locate_datum") && handoff_info.is_none() {
                 let checklist = mv
                     .meta
                     .get("checklist")
@@ -1173,19 +1252,95 @@ fn simulate_mill_setup(
                             .collect()
                     })
                     .unwrap_or_default();
+                let mode = mv.meta["mode"].as_str().unwrap_or("manual").to_string();
+                let wo = mv.meta["work_offset"]
+                    .as_str()
+                    .unwrap_or(&sm.work_offset)
+                    .to_string();
+                let from_d = mv.meta["from_datum"].as_str().unwrap_or("").to_string();
                 handoff_info = Some(SetupHandoffInfo {
-                    mode: mv.meta["mode"].as_str().unwrap_or("manual").to_string(),
-                    work_offset: mv.meta["work_offset"]
-                        .as_str()
-                        .unwrap_or(&sm.work_offset)
-                        .to_string(),
-                    from_datum: mv.meta["from_datum"].as_str().unwrap_or("").to_string(),
+                    mode: mode.clone(),
+                    work_offset: wo.clone(),
+                    from_datum: from_d.clone(),
                     flip_note: mv.meta["flip_note"].as_str().unwrap_or("").to_string(),
                     manual_method: mv.meta["manual_method"].as_str().unwrap_or("").to_string(),
                     manual_note: mv.meta["manual_note"].as_str().unwrap_or("").to_string(),
                     checklist,
                 });
+
+                // Emit 3D datum markers for locate_datum / datum_pickup
+                let xy_kind = mv.meta["xy_kind"].as_str().unwrap_or("bore");
+                let rot_kind = mv.meta["rot_kind"].as_str().unwrap_or("");
+                let dx_m = mv.meta["datum_x"].as_f64().unwrap_or(0.0);
+                let dy_m = mv.meta["datum_y"].as_f64().unwrap_or(0.0);
+                let ddia_m = mv.meta["datum_dia"].as_f64().unwrap_or(32.0);
+                let g68_act = mv.meta["g68_active"].as_bool().unwrap_or(false);
+
+                if matches!(xy_kind, "bore" | "boss") {
+                    datum_markers.push(SimDatumMarker {
+                        kind: "bore".into(),
+                        label: if from_d.is_empty() {
+                            format!("{wo} XY Bore")
+                        } else {
+                            format!("{wo} XY · {from_d}")
+                        },
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: Some(r2(ddia_m)),
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if xy_kind == "corner" {
+                    datum_markers.push(SimDatumMarker {
+                        kind: "corner".into(),
+                        label: format!("{wo} XY · Corner"),
+                        active_from_segment: seg_idx,
+                        x: r2(dx_m),
+                        y: r2(dy_m),
+                        z: 0.0,
+                        dia: None,
+                        x2: None,
+                        y2: None,
+                        g68_active: false,
+                    });
+                } else if xy_kind == "vise_stop" {
+                    uses_vise_stop = true;
+                }
+
+                if rot_kind == "edge_two_point" {
+                    let edge_y = mv.meta["edge_y"].as_f64().unwrap_or(stock_min[1]);
+                    let half_s = mv.meta["edge_span"].as_f64().unwrap_or(120.0) / 2.0;
+                    datum_markers.push(SimDatumMarker {
+                        kind: "edge_angle".into(),
+                        label: if g68_act {
+                            format!("{wo} G68 · 2-Pt Rear Wall")
+                        } else {
+                            format!("{wo} θ · Tram Rear Wall")
+                        },
+                        active_from_segment: seg_idx,
+                        x: r2(-half_s),
+                        y: r2(edge_y),
+                        z: 0.0,
+                        dia: None,
+                        x2: Some(r2(half_s)),
+                        y2: Some(r2(edge_y)),
+                        g68_active: g68_act,
+                    });
+                }
             }
+
+            if mv.op_kind == "reclamp" {
+                if mv.meta["action"].as_str() == Some("reseat_on_finished_walls") {
+                    reseat_at_segment = Some(seg_idx);
+                }
+                if mv.meta["uses_vise_stop"].as_bool().unwrap_or(false) {
+                    uses_vise_stop = true;
+                }
+            }
+
             let mut released_names = Vec::new();
             if mv.op_kind == "clamp_swap" {
                 let rel_opt = swap_releases.get(swap_cursor).cloned().flatten();
@@ -1214,6 +1369,21 @@ fn simulate_mill_setup(
                         }
                     }
                 }
+            } else if mv.op_kind == "reclamp" {
+                if let Some(arr) = mv.meta.get("release_clamps").and_then(|v| v.as_array()) {
+                    for it in arr {
+                        if let Some(n) = it.as_str() {
+                            if active_clamps.remove(n) {
+                                released_names.push(n.to_string());
+                                for c in &mut clamps {
+                                    if c.name == n && c.released_at_segment.is_none() {
+                                        c.released_at_segment = Some(seg_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             segments.push(SimSegment {
                 index: seg_idx,
@@ -1231,6 +1401,7 @@ fn simulate_mill_setup(
                 collision: false,
                 pause_reason: reason,
                 released_clamps: released_names,
+                checkpoint,
             });
             continue;
         }
@@ -1566,6 +1737,7 @@ fn simulate_mill_setup(
             collision: seg_hit,
             pause_reason: None,
             released_clamps: Vec::new(),
+            checkpoint: None,
         });
 
         cur_x = next_x;
@@ -1656,6 +1828,102 @@ fn simulate_mill_setup(
     // Summarize finished geometry of this setup for downstream setups
     let fin_geom = summarize_finished_mill_geom(stock_max[2], &cad_events);
 
+    // Derive 3D fixture geometry (Plan 1 vise stop, Plan 2 toe clamps, Plan 4 subplate + pins, Plan 5 soft jaws)
+    let vise_stop_x_mm = if let Some(vsx) = q_val(exp_setup.workholding.get("vise_stop_x"), &[Dimension::Length]) {
+        Some(r2(vsx))
+    } else if uses_vise_stop || reseat_at_segment.is_some() {
+        let left_x = match inherited_outer.as_ref() {
+            Some(CadContour2D::Rect { cx, w, .. }) => cx - w / 2.0,
+            _ => stock_min[0],
+        };
+        Some(r2(left_x))
+    } else {
+        None
+    };
+
+    if let Some(vsx) = vise_stop_x_mm {
+        let active_from = reseat_at_segment.unwrap_or(0);
+        datum_markers.push(SimDatumMarker {
+            kind: "vise_stop".into(),
+            label: format!("{} X · Vise Stop", sm.work_offset),
+            active_from_segment: active_from,
+            x: vsx,
+            y: 0.0,
+            z: r2(stock_min[2] * 0.5),
+            dia: None,
+            x2: None,
+            y2: None,
+            g68_active: false,
+        });
+    }
+
+    let (out_clamps, toe_clamps) = if workholding_type.as_deref() == Some("toe_clamps") {
+        (Vec::new(), clamps)
+    } else {
+        (clamps, Vec::new())
+    };
+
+    let subplate = if workholding_type.as_deref() == Some("dowel_subplate") {
+        let sp_z_top = r2(stock_min[2]);
+        let sp_z_bot = r2(stock_min[2] - 16.0);
+        let pins = extract_sim_pins(&exp_setup.workholding, sp_z_top);
+        for pin in &pins {
+            datum_markers.push(SimDatumMarker {
+                kind: "dowel_pin".into(),
+                label: format!("{} · {}", sm.work_offset, pin.name),
+                active_from_segment: 0,
+                x: pin.x,
+                y: pin.y,
+                z: pin.z_top,
+                dia: Some(pin.dia),
+                x2: None,
+                y2: None,
+                g68_active: false,
+            });
+        }
+        Some(SimSubplate {
+            x_min: r2(stock_min[0] - 20.0),
+            x_max: r2(stock_max[0] + 20.0),
+            y_min: r2(stock_min[1] - 20.0),
+            y_max: r2(stock_max[1] + 20.0),
+            z_bottom: sp_z_bot,
+            z_top: sp_z_top,
+            pins,
+        })
+    } else {
+        None
+    };
+
+    let (soft_jaw_contour, soft_jaw_depth_mm) = if workholding_type.as_deref() == Some("soft_jaws") {
+        let contour_opt = exp_setup
+            .workholding
+            .get("pocket_shape")
+            .and_then(EvalVal::as_str)
+            .and_then(|n| prog.contours.get(n))
+            .and_then(eval_contour_to_cad)
+            .or_else(|| inherited_outer.clone());
+        let depth_opt = q_val(exp_setup.workholding.get("pocket_depth"), &[Dimension::Length])
+            .map(r2)
+            .or(Some(10.0));
+        if contour_opt.is_some() {
+            datum_markers.push(SimDatumMarker {
+                kind: "soft_jaw".into(),
+                label: format!("{} · Soft Jaw Pocket", sm.work_offset),
+                active_from_segment: 0,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                dia: None,
+                x2: None,
+                y2: None,
+                g68_active: false,
+            });
+        }
+        (contour_opt, depth_opt)
+    } else {
+        (None, None)
+    };
+
     let cad_model = CadMillModel {
         stock_form: cad_stock_form,
         stock_dia_mm: cad_stock_dia,
@@ -1677,6 +1945,7 @@ fn simulate_mill_setup(
         lathe: None,
         mill: Some(MillSimData {
             resolution: res.as_str().into(),
+            work_offset: sm.work_offset.clone(),
             stock_min: [r2(stock_min[0]), r2(stock_min[1]), r2(stock_min[2])],
             stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
             nx,
@@ -1687,13 +1956,101 @@ fn simulate_mill_setup(
             jaw_top_z_mm: jaw_top_z.map(r2),
             parallels_top_z_mm: parallels_top_z.map(r2),
             workholding_type,
-            clamps,
+            clamps: out_clamps,
             step_snapshots,
             cad: Some(cad_model),
             handoff: handoff_info,
+            reseat_at_segment,
+            vise_stop_x_mm,
+            toe_clamps,
+            subplate,
+            soft_jaw_contour,
+            soft_jaw_depth_mm,
+            datum_markers,
         }),
     };
     (sim_out, fin_geom)
+}
+
+fn eval_contour_to_cad(cont: &crate::expander::EvaluatedContour) -> Option<CadContour2D> {
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let (w, h) = match it.fields.get("size") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(40.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(40.0),
+                ),
+                _ => return None,
+            };
+            let cr = q_val(it.fields.get("corner_rad"), &[Dimension::Length]).unwrap_or(0.0);
+            return Some(CadContour2D::Rect {
+                cx: r2(cx),
+                cy: r2(cy),
+                w: r2(w),
+                h: r2(h),
+                corner_rad: r2(cr),
+            });
+        } else if it.kind == "circle" {
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let dia = q_val(it.fields.get("dia"), &[Dimension::Length, Dimension::Diameter])?;
+            return Some(CadContour2D::Circle {
+                cx: r2(cx),
+                cy: r2(cy),
+                dia: r2(dia),
+            });
+        }
+    }
+    None
+}
+
+fn extract_sim_pins(wh: &HashMap<String, EvalVal>, subplate_z_top: f64) -> Vec<SimSubplatePin> {
+    let mut out = Vec::new();
+    let Some(EvalVal::List(items)) = wh.get("pins") else {
+        return out;
+    };
+    for (idx, it) in items.iter().enumerate() {
+        if let EvalVal::Call { name, kwargs, .. } = it {
+            if name != "pin" {
+                continue;
+            }
+            let pname = kwargs
+                .get("name")
+                .and_then(EvalVal::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("pin_{}", idx + 1));
+            let (px, py) = match kwargs.get("at") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let dia = q_val(kwargs.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(8.0);
+            let height = q_val(kwargs.get("height"), &[Dimension::Length]).unwrap_or(14.0);
+            out.push(SimSubplatePin {
+                name: pname,
+                x: r2(px),
+                y: r2(py),
+                dia: r2(dia),
+                z_bottom: r2(subplate_z_top),
+                z_top: r2(subplate_z_top + height),
+            });
+        }
+    }
+    out
 }
 
 fn flip_xy(x: f64, y: f64, flip: &str) -> (f64, f64) {
@@ -2455,7 +2812,7 @@ setup "Op1" {
 
         let src = example("bearing_plate_two_sided_mill3.cnc");
 
-        // 1. Manual Pickup mode (has_probe: false)
+        // 1. Plan 1 Deck-and-Reseat in Manual Pickup mode (has_probe: false)
         let man = compile_program_with_all_options(
             &src,
             Some("mitsubishi_m80"),
@@ -2475,17 +2832,22 @@ setup "Op1" {
         };
         let op2_man_nc = &man_nc["setup_2"];
         assert!(op2_man_nc.contains("G55"), "Op 2 NC should use G55:\n{op2_man_nc}");
-        assert!(op2_man_nc.contains("M00 (CONFIRM G55 DATUM PICKUP BEFORE CUTTING OP 2)"), "Missing M00 pickup:\n{op2_man_nc}");
-        assert!(op2_man_nc.contains("(1. FLIP PLATE 180 DEG ABOUT X"), "Missing manual checklist:\n{op2_man_nc}");
+        assert!(op2_man_nc.contains("M00 (RECLAMP  RE-SEAT ON EXPOSED FINISHED WALLS)"), "Missing reclamp M00:\n{op2_man_nc}");
+        assert!(op2_man_nc.contains("M00 (CONFIRM G55 DATUM LOCATED BEFORE CUTTING OP 2)"), "Missing locate_datum M00:\n{op2_man_nc}");
         assert!(!op2_man_nc.contains("G65"), "Manual mode must NOT emit Renishaw G65 probe cycles:\n{op2_man_nc}");
 
         let op2_man_mill = man_sim.setups[1].mill.as_ref().expect("Op 2 mill data");
+        assert_eq!(op2_man_mill.work_offset, "G55");
+        assert!(op2_man_mill.reseat_at_segment.is_some(), "Plan 1 must emit reseat_at_segment");
+        assert_eq!(op2_man_mill.vise_stop_x_mm, Some(-75.0));
         let handoff_man = op2_man_mill.handoff.as_ref().expect("Op 2 manual handoff");
         assert_eq!(handoff_man.mode, "manual");
         assert_eq!(handoff_man.work_offset, "G55");
         assert_eq!(handoff_man.from_datum, "D_CENTER_BORE");
         assert!(handoff_man.checklist.len() >= 3);
         assert!(!man_sim.setups[1].segments.iter().any(|s| s.kind == "probe"));
+        let cps: Vec<_> = man_sim.setups[1].segments.iter().filter_map(|s| s.checkpoint.as_ref()).collect();
+        assert_eq!(cps.len(), 2, "Expected reclamp + locate_datum interactive checkpoints");
 
         let cad2 = op2_man_mill.cad.as_ref().expect("Op 2 CAD model");
         assert!(cad2.inherited_outer.is_some(), "Op 2 should inherit Op 1 outer_profile");
@@ -2501,7 +2863,7 @@ setup "Op1" {
             cad2.inherited_through_holes
         );
 
-        // 2. With Probe mode (has_probe: true)
+        // 2. Plan 1 Deck-and-Reseat in With Probe mode (has_probe: true)
         let prb = compile_program_with_all_options(
             &src,
             Some("mitsubishi_m80"),
@@ -2522,22 +2884,77 @@ setup "Op1" {
         assert!(op2_prb_nc.contains("G55"), "Op 2 probe NC should use G55:\n{op2_prb_nc}");
         assert!(op2_prb_nc.contains("G65 P9832"), "Missing Renishaw probe ON:\n{op2_prb_nc}");
         assert!(op2_prb_nc.contains("G65 P9814 D32. H0.05 S55"), "Missing Renishaw bore probe:\n{op2_prb_nc}");
-        assert!(op2_prb_nc.contains("G65 P9811 Z4.5 S55"), "Missing Renishaw Z surface probe:\n{op2_prb_nc}");
+        assert!(op2_prb_nc.contains("G65 P9811 Z0. S55"), "Missing Renishaw fresh-faced Z0 probe:\n{op2_prb_nc}");
         assert!(op2_prb_nc.contains("G65 P9833"), "Missing Renishaw probe OFF:\n{op2_prb_nc}");
 
         let probe_segs = prb_sim.setups[1]
             .segments
             .iter()
-            .filter(|s| s.kind == "probe" && s.op_kind == "datum_pickup")
+            .filter(|s| s.kind == "probe" && s.op_kind == "locate_datum")
             .count();
         assert!(probe_segs >= 8, "Expected 3D probe touch segments, got {probe_segs}");
         let op2_prb_mill = prb_sim.setups[1].mill.as_ref().expect("Op 2 probe mill data");
-        let handoff_prb = op2_prb_mill.handoff.as_ref().expect("Op 2 probe handoff");
-        assert_eq!(handoff_prb.mode, "probe");
-        assert_eq!(op2_prb_mill.cad.as_ref().unwrap().inherited_bottom_pockets.len(), 2);
-        assert!(!op2_prb_mill.cad.as_ref().unwrap().inherited_through_holes.is_empty());
+        assert_eq!(op2_prb_mill.handoff.as_ref().unwrap().mode, "probe");
 
-        // 3. Sensor_Bracket_VMC Op 2 also inherits Op 1 outer profile + underside pocket cleanly
+        // 3. Plan 2 (Manifold_Block_FlushWall), Plan 3 (Large_Plate_Strap_G68), Plan 4 (Curved_Link_DowelPins)
+        for ex_name in [
+            "manifold_flush_wall_mill3.cnc",
+            "large_plate_strap_g68_mill3.cnc",
+            "curved_link_dowel_pins_mill3.cnc",
+        ] {
+            for hp in [false, true] {
+                let s = example(ex_name);
+                let res = compile_program_with_all_options(
+                    &s,
+                    Some("mitsubishi_m80"),
+                    None,
+                    None,
+                    Some(true),
+                    Some("high"),
+                    Some(hp),
+                );
+                assert!(res.ok, "{ex_name} (has_probe={hp}) failed:\n{}", res.validation.format_human());
+                let sim = res.simulation.as_ref().expect("sim present");
+                assert!(
+                    sim.ok && sim.collision_count == 0,
+                    "{ex_name} (has_probe={hp}) had collisions: {:?}",
+                    sim.collisions
+                );
+                assert_eq!(sim.setups.len(), 2);
+                let m1 = sim.setups[0].mill.as_ref().unwrap();
+                let m2 = sim.setups[1].mill.as_ref().unwrap();
+                assert_eq!(m2.work_offset, "G55");
+
+                if ex_name == "manifold_flush_wall_mill3.cnc" {
+                    assert_eq!(m1.toe_clamps.len(), 2, "Plan 2 Op 1 must emit 2 toe_clamps");
+                    assert!(m1.clamps.is_empty(), "Plan 2 Op 1 toe_clamps should not duplicate into strap clamps");
+                    assert!(m2.reseat_at_segment.is_none(), "Plan 2 Op 2 needs zero re-clamp");
+                    assert!(!m2.cad.as_ref().unwrap().inherited_through_holes.is_empty());
+                } else if ex_name == "large_plate_strap_g68_mill3.cnc" {
+                    let Some(CompiledGcode::Setups(ref nc_map)) = res.gcode else { panic!("nc") };
+                    let nc2 = &nc_map["setup_2"];
+                    if hp {
+                        assert!(nc2.contains("G65 P9843"), "Plan 3 Probe must emit 2-pt angle probe:\n{nc2}");
+                        assert!(nc2.contains("G68 X0. Y0. R#189"), "Plan 3 Probe must emit G68 rotation:\n{nc2}");
+                        assert!(nc2.contains("G69 (CANCEL COORD ROTATION)"), "Plan 3 Probe must emit G69 cancel:\n{nc2}");
+                        assert!(
+                            m2.datum_markers.iter().any(|d| d.kind == "edge_angle" && d.g68_active),
+                            "Plan 3 Probe should emit active G68 edge_angle marker"
+                        );
+                    } else {
+                        assert!(!nc2.contains("\nG68 "), "Plan 3 Manual mode must NOT emit G68 command:\n{nc2}");
+                        assert!(!nc2.contains("\nG65 "), "Plan 3 Manual mode must NOT emit G65 command:\n{nc2}");
+                    }
+                } else if ex_name == "curved_link_dowel_pins_mill3.cnc" {
+                    let sp = m2.subplate.as_ref().expect("Plan 4 Op 2 must emit subplate");
+                    assert_eq!(sp.pins.len(), 2, "Plan 4 Op 2 must emit 2 dowel pins");
+                    assert!(m2.datum_markers.iter().filter(|d| d.kind == "dowel_pin").count() == 2);
+                    assert_eq!(m2.cad.as_ref().unwrap().inherited_through_holes.len(), 2);
+                }
+            }
+        }
+
+        // 4. Plan 5: Sensor_Bracket_VMC Op 2 emits stepped soft_jaw_contour + inherited underside pocket
         let brk = compile_program_with_all_options(
             &example("sensor_bracket_mill3.cnc"),
             Some("mitsubishi_m80"),
@@ -2548,10 +2965,172 @@ setup "Op1" {
             Some(false),
         );
         assert!(brk.ok, "{}", brk.validation.format_human());
-        let brk_cad2 = brk.simulation.unwrap().setups[1].mill.as_ref().unwrap().cad.clone().unwrap();
+        let brk_m2 = brk.simulation.unwrap().setups[1].mill.clone().unwrap();
+        assert!(brk_m2.soft_jaw_contour.is_some(), "Plan 5 must emit soft_jaw_contour");
+        assert_eq!(brk_m2.soft_jaw_depth_mm, Some(10.0));
+        let brk_cad2 = brk_m2.cad.unwrap();
         assert!(brk_cad2.inherited_outer.is_some());
         assert_eq!(brk_cad2.inherited_z_split, Some(0.0));
         assert_eq!(brk_cad2.inherited_bottom_pockets.len(), 1);
+    }
+
+    #[test]
+    fn safety_rules_m13_overhang_and_buried_bore_and_m14_unlocked_rotation() {
+        use crate::validate_source;
+
+        // 1. CNC-M13a: Overhanging raw carrier tab blocks reseat_on_finished_walls & fixed_jaw before decking
+        let bad_overhang = r#"clearnc v1
+program "OverhangCrash" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (156mm, 106mm, 26mm) }
+tools {
+  tool em12 { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 28mm, reach: 45mm, center_cutting: true }
+  tool prb  { type: touch_probe, tip_dia: 6mm, reach: 60mm }
+}
+contour outer { rect center: (0mm, 0mm), size: (150mm, 100mm), corner_rad: 8mm }
+contour bore_c { circle center: (0mm, 0mm), dia: 32mm }
+setup "Op 1" (axis: +Z) {
+  datum { x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "OuterAndBlindBore" {
+    profile_outside { tool: em12, contour: outer, datum_tags: ["D_REAR_WALL", "D_LEFT_WALL"], z_top: 0mm, z_bottom: -20.5mm, step_down: 5mm, speed: 8000 rpm, feed: 1400 mm/min }
+    pocket { tool: em12, boundary: bore_c, datum_tag: "D_BORE", z_top: 0mm, z_bottom: -21mm, step_down: 5mm, speed: 8000 rpm, feed: 1400 mm/min }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", parallels_top_z: -20mm }
+  datum { work_offset: "G55", part_thickness: 20mm, x_zero: datum_bore, y_zero: datum_bore, z_zero: top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "IllegalReseatBeforeDecking" {
+    reclamp { action: reseat_on_finished_walls, seats: [seat(feature: "D_REAR_WALL", against: fixed_jaw)], instruction: "Try to reseat with tab still on" }
+  }
+  step "IllegalLocateBeforeDecking" {
+    locate_datum { work_offset: "G55", xy: bore(datum: "D_BORE", dia: 32mm), rotation: fixed_jaw(datum: "D_REAR_WALL"), z: fresh_faced_top(z: 0mm), probe_tool: prb }
+  }
+}
+"#;
+        let (rep_m13, _) = validate_source(bad_overhang);
+        assert!(!rep_m13.ok());
+        let m13_errs: Vec<_> = rep_m13
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CNC-M13" && d.rule == "datum_not_accessible_or_overhang")
+            .collect();
+        assert!(
+            m13_errs.len() >= 3,
+            "Expected CNC-M13 for premature reseat, premature fixed_jaw, AND buried bore, got:\n{}",
+            rep_m13.format_human()
+        );
+
+        // 2. CNC-M14: rotation: none_axisymmetric with off-center pocket
+        let bad_m14 = r#"clearnc v1
+program "UnlockedRotation" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 120mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+  tool prb  { type: touch_probe, tip_dia: 6mm, reach: 60mm }
+}
+contour bore_c { circle center: (0mm, 0mm), dia: 32mm }
+contour off_pkt { rect center: (35mm, 0mm), size: (24mm, 24mm), corner_rad: 4mm }
+setup "Op 1" (axis: +Z) {
+  datum { x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Bore" {
+    pocket { tool: em10, boundary: bore_c, datum_tag: "D_BORE", z_top: 0mm, z_bottom: -21mm, step_down: 5mm, speed: 8000 rpm, feed: 1200 mm/min }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: strap_clamps, from_setup: 1, flip: "180deg_about_x" }
+  datum { work_offset: "G55", part_thickness: 20mm, x_zero: datum_bore, y_zero: datum_bore, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "LocateUnlocked" {
+    locate_datum { work_offset: "G55", xy: bore(datum: "D_BORE", dia: 32mm), rotation: none_axisymmetric, z: surface(at: (40mm, 0mm), expected_z: 0mm), probe_tool: prb }
+  }
+  step "OffCenterCut" {
+    pocket { tool: em10, boundary: off_pkt, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1200 mm/min }
+  }
+}
+"#;
+        let (rep_m14, _) = validate_source(bad_m14);
+        assert!(!rep_m14.ok());
+        assert!(
+            rep_m14.diagnostics.iter().any(|d| d.code == "CNC-M14" && d.rule == "rotation_not_locked"),
+            "Expected CNC-M14 rotation_not_locked, got:\n{}",
+            rep_m14.format_human()
+        );
+    }
+
+    #[test]
+    fn guided_macro_capture_mode_emits_custom_macro_b_g10_and_g68_with_zero_collisions() {
+        use crate::{compile_program_with_pickup_mode, CompiledGcode};
+
+        // 1. Bearing_Mount_Plate_DeckReseat in guided_macro mode
+        let brg_src = example("bearing_plate_two_sided_mill3.cnc");
+        let brg = compile_program_with_pickup_mode(
+            &brg_src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            None,
+            Some("guided_macro"),
+        );
+        assert!(brg.ok, "Bearing plate guided_macro failed:\n{}", brg.validation.format_human());
+        let brg_sim = brg.simulation.as_ref().expect("sim");
+        assert!(brg_sim.ok && brg_sim.collision_count == 0, "Collisions: {:?}", brg_sim.collisions);
+        let Some(CompiledGcode::Setups(ref brg_nc)) = brg.gcode else { panic!("nc") };
+        let op2_brg = &brg_nc["setup_2"];
+        for tok in ["#3006=1", "#5021", "#5022", "#5023", "G10 L2 P2", "#3000=1"] {
+            assert!(op2_brg.contains(tok), "Missing '{tok}' in Bearing guided_macro NC:\n{op2_brg}");
+        }
+        assert!(!op2_brg.contains("G65"), "Guided macro mode must not require Renishaw G65:\n{op2_brg}");
+        let brg_m2 = brg_sim.setups[1].mill.as_ref().unwrap();
+        assert_eq!(brg_m2.handoff.as_ref().unwrap().mode, "guided_macro");
+        assert!(
+            brg_sim.setups[1]
+                .segments
+                .iter()
+                .any(|s| s.checkpoint.as_ref().is_some_and(|c| c.kind == "guided_capture")),
+            "Expected guided_capture checkpoint segment"
+        );
+
+        // 2. Large_Plate_Strap_G68 in guided_macro mode (2-point ATAN + G68 + G69!)
+        let lg_src = example("large_plate_strap_g68_mill3.cnc");
+        let lg = compile_program_with_pickup_mode(
+            &lg_src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            None,
+            Some("guided_macro"),
+        );
+        assert!(lg.ok, "Large plate guided_macro failed:\n{}", lg.validation.format_human());
+        let lg_sim = lg.simulation.as_ref().expect("sim");
+        assert!(lg_sim.ok && lg_sim.collision_count == 0, "Collisions: {:?}", lg_sim.collisions);
+        let Some(CompiledGcode::Setups(ref lg_nc)) = lg.gcode else { panic!("nc") };
+        let op2_lg = &lg_nc["setup_2"];
+        for tok in [
+            "#3006=1",
+            "#5021",
+            "#5022",
+            "#5023",
+            "G10 L2 P2",
+            "#3000=1",
+            "#3000=2",
+            "ATAN",
+            "G68 X0. Y0. R#189",
+            "G69 (CANCEL COORD ROTATION)",
+        ] {
+            assert!(op2_lg.contains(tok), "Missing '{tok}' in Large Plate guided_macro NC:\n{op2_lg}");
+        }
+        let lg_m2 = lg_sim.setups[1].mill.as_ref().unwrap();
+        assert_eq!(lg_m2.handoff.as_ref().unwrap().mode, "guided_macro");
+        assert!(
+            lg_m2.datum_markers.iter().any(|d| d.kind == "edge_angle" && d.g68_active),
+            "Expected active G68 edge_angle marker in guided_macro mode"
+        );
     }
 
     #[test]
