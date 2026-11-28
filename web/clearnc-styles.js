@@ -398,7 +398,7 @@ export const STUDIO_CSS = /* css */ `
   background: var(--bg-surface);
   border-right: 1px solid var(--border);
   overflow: hidden;
-  padding: 12px 0;
+  padding: 12px 0 48px 0;
   user-select: none;
   font-family: var(--font-mono);
   font-size: var(--editor-font-size);
@@ -447,23 +447,27 @@ export const STUDIO_CSS = /* css */ `
 .editor-textarea {
   position: absolute;
   inset: 0;
+  box-sizing: border-box;
   margin: 0;
   padding: 12px 16px;
   border: 0;
   font-family: var(--font-mono);
   font-size: var(--editor-font-size);
+  font-weight: 400;
   line-height: var(--editor-line-height);
   tab-size: 2;
   white-space: pre;
   overflow-wrap: normal;
   word-break: normal;
   letter-spacing: 0;
+  font-kerning: none;
   font-variant-ligatures: none;
 }
 
 .editor-highlight {
   pointer-events: none;
   overflow: hidden;
+  padding: 12px 48px 48px 16px;
   color: var(--text-primary);
   z-index: 1;
 }
@@ -479,7 +483,7 @@ export const STUDIO_CSS = /* css */ `
   -webkit-text-fill-color: transparent;
 }
 .editor-textarea::selection {
-  background: rgba(56, 189, 248, 0.30);
+  background: rgba(56, 189, 248, 0.34);
 }
 
 /* Read-only viewer mode makes the highlighted layer directly scrollable and selectable */
@@ -495,7 +499,8 @@ export const STUDIO_CSS = /* css */ `
 .cnc-line {
   height: var(--editor-line-height);
   min-width: 100%;
-  padding: 0 2px;
+  width: max-content;
+  padding: 0;
   border-radius: 2px;
 }
 .cnc-line.is-active {
@@ -523,14 +528,14 @@ export const STUDIO_CSS = /* css */ `
   text-underline-offset: 3px;
 }
 
-/* Syntax tokens */
-.tok-kw { color: var(--tok-kw); font-weight: 600; }
-.tok-op { color: var(--tok-op); font-weight: 700; }
-.tok-unit { color: var(--tok-unit); font-weight: 600; }
+/* Syntax tokens (strictly 400 weight for exact 1:1 glyph advance width with <textarea>) */
+.tok-kw { color: var(--tok-kw); }
+.tok-op { color: var(--tok-op); }
+.tok-unit { color: var(--tok-unit); }
 .tok-key { color: var(--tok-key); }
 .tok-str { color: var(--tok-str); }
 .tok-num { color: var(--tok-num); }
-.tok-bool { color: var(--tok-bool); font-weight: 600; }
+.tok-bool { color: var(--tok-bool); }
 .tok-comment { color: var(--tok-comment); font-style: italic; }
 .tok-ident { color: var(--tok-ident); }
 .tok-punct { color: var(--tok-punct); }

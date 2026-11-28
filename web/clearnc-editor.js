@@ -11,14 +11,14 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-11';
+} from './clearnc-highlighter.js?v=20261128-12';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-11';
+} from './clearnc-schema.js?v=20261128-12';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
-} from './clearnc-context.js?v=20261128-11';
+} from './clearnc-context.js?v=20261128-12';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -381,6 +381,10 @@ export class ClearNCEditor {
         this.gutterEl.scrollTop = this.highlightEl.scrollTop;
       }
     });
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver(() => this._syncScroll());
+      this._resizeObserver.observe(this.viewportEl);
+    }
 
     // Clicking a line in Viewer mode notifies studio (for step tracing)
     this.highlightEl.addEventListener('click', (e) => {
@@ -1295,6 +1299,11 @@ export class ClearNCEditor {
       gutterParts.push(`<div class="${cls.join(' ')}">${dot}<span>${ln}</span></div>`);
     }
     this.gutterEl.innerHTML = gutterParts.join('');
+
+    // Keep highlight backdrop & gutter locked to textarea scroll position after DOM updates
+    if (this.mode === 'edit') {
+      this._syncScroll();
+    }
 
     // 3. Status bar
     this.sbCursorEl.textContent = `Ln ${this.activeLine}, Col ${this.activeCol}`;
