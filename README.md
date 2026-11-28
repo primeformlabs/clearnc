@@ -1,5 +1,7 @@
 # ClearNC
 
+**Live Studio (runs 100% in-browser via WebAssembly — no backend required):** https://primeformlabs.github.io/clearnc/
+
 **ClearNC** is a standalone, pure-Rust, human-readable, deterministic intermediate manufacturing language that compiles into controller-specific CNC G-code while enforcing strict compile-time safety rules, material-aware crash simulation, dependency-safe tool batching, multi-setup datum handoff, and full step-to-G-code traceability.
 
 Zero heavy runtime dependencies (`serde` and `serde_json` only) — compiles both to a native CLI/HTTP server and to a standalone zero-import WebAssembly (`wasm32-unknown-unknown`) studio.
