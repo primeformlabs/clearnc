@@ -39,6 +39,7 @@ pub const MILL3_OP_NAMES: &[&str] = &[
     "edge_break",
     "surface_finish",
     "clamp_swap",
+    "datum_pickup",
 ];
 
 pub const BLOCK_NAMES: &[&str] = &[
@@ -502,6 +503,7 @@ pub fn build_schema() -> ClearncSchema {
                 ),
                 p("leave_wall", "mm", false, Some("0.25mm"), "0.25mm", "Radial wall allowance left for finish profiling", &[]),
                 p("leave_floor", "mm", false, Some("0.15mm"), "0.15mm", "Axial floor allowance left for finish pass", &[]),
+                p("datum_tag", "string", false, None, "\"D_CENTER_BORE\"", "Optional named datum tag published for downstream setups", &[]),
                 p("speed", "rpm | m/min", true, Some("8000 rpm"), "8000 rpm", "Spindle speed", &[]),
                 p("feed", "mm/min | mm/tooth", true, Some("1800 mm/min"), "1800 mm/min", "Pocket cutting feed rate", &[]),
                 p_coolant(),
@@ -538,6 +540,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Final bottom Z level (must clear vise jaw_top_z)", &[]),
                 p("step_down", "mm", true, Some("4.5mm"), "4.5mm", "Axial step-down per profile pass", &[]),
                 p("leave_wall", "mm", false, Some("0mm"), "0mm", "Radial stock left on outer wall (0mm for finish)", &[]),
+                p("datum_tag", "string", false, None, "\"D_OUTER_WALL\"", "Optional named datum tag published for downstream setups", &[]),
                 p(
                     "lead_in",
                     "lead_in_call",
@@ -564,6 +567,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("z_bottom", "mm", true, Some("-12mm"), "-12mm", "Bottom Z level of internal wall", &[]),
                 p("step_down", "mm", true, Some("6.0mm"), "6.0mm", "Axial step-down per pass", &[]),
                 p("leave_wall", "mm", false, Some("0mm"), "0mm", "Radial wall allowance (0mm for finish)", &[]),
+                p("datum_tag", "string", false, None, "\"D_CENTER_BORE\"", "Optional named datum tag published for downstream setups", &[]),
                 p(
                     "lead_in",
                     "lead_in_call",
@@ -737,6 +741,24 @@ pub fn build_schema() -> ClearncSchema {
                 p("pause_reason", "string", true, Some("\"Move strap clamps to center tapped holes\""), "\"Move strap clamps to center tapped holes\"", "Plain-English M00 instruction shown to operator on HMI", &[]),
             ],
         ),
+        op(
+            "datum_pickup",
+            "mill_3axis",
+            "workholding",
+            "Establish work offset (G55+) from an earlier setup's datum_tag via manual pickup checklist or automatic 3D touch probe",
+            vec![
+                p("work_offset", "string", true, Some("\"G55\""), "\"G55\"", "Target work coordinate offset to establish", &["\"G54\"", "\"G55\"", "\"G56\"", "\"G57\""]),
+                p("from_datum", "string", true, Some("\"D_CENTER_BORE\""), "\"D_CENTER_BORE\"", "Named datum_tag published by an earlier setup", &[]),
+                p("feature_type", "enum", true, Some("bore"), "bore", "Datum geometry type to pick up", &["bore", "boss", "corner", "web", "surface_z"]),
+                p("nominal_dia", "mm", false, Some("32mm"), "32mm", "Nominal bore or boss diameter for probing", &[]),
+                p("tol_dia", "mm", false, Some("0.05mm"), "0.05mm", "Allowable diameter tolerance band during auto-probe", &[]),
+                p("z_surface", "mm", false, Some("4.5mm"), "4.5mm", "Expected Z height of top surface to probe", &[]),
+                p("probe_tool", "tool_ref", false, Some("probe_3d"), "probe_3d", "Touch probe tool (type: touch_probe) used when With Probe mode is active", &[]),
+                p("flip_note", "string", false, Some("\"Flip plate 180 deg about X (Op 1 finished face down on parallels)\""), "\"Flip plate 180 deg about X\"", "Physical part flip & clamping instruction for operator", &[]),
+                p("manual_method", "string", false, Some("\"dial_indicator_bore_and_parallels_z\""), "\"dial_indicator_bore_and_parallels_z\"", "Manual datum pickup method identifier", &[]),
+                p("manual_note", "string", false, Some("\"Dial-indicate Op 1 bore -> G55 X0 Y0; touch parallels -> G55 Z0\""), "\"Dial-indicate bore -> G55 X0 Y0\"", "Step-by-step manual pickup instruction printed on M00 pause", &[]),
+            ],
+        ),
     ];
 
     let blocks = vec![
@@ -804,9 +826,11 @@ pub fn build_schema() -> ClearncSchema {
                         "twist_drill",
                         "rigid_tap",
                         "reamer",
+                        "touch_probe",
                     ],
                 ),
                 p("dia", "mm", false, Some("10mm"), "10mm", "Cutter diameter", &[]),
+                p("tip_dia", "mm", false, Some("6mm"), "6mm", "Ruby stylus tip diameter for touch_probe tools", &[]),
                 p("flutes", "count", false, Some("3"), "3", "Number of cutting flutes", &[]),
                 p("flute_len", "mm", false, Some("24mm"), "24mm", "Maximum axial flute cutting length", &[]),
                 p("reach", "mm", false, Some("35mm"), "35mm", "Maximum holder-clear projection length", &[]),
@@ -887,6 +911,8 @@ pub fn build_schema() -> ClearncSchema {
                 p("jaw_face_z", "mm", false, Some("-95mm"), "-95mm", "Lathe chuck jaw front face Z for collision checking", &[]),
                 p("jaw_top_z", "mm", false, Some("-24mm"), "-24mm", "Milling vise jaw top Z for profile_outside collision checking", &[]),
                 p("parallels_top_z", "mm", false, None, "-22mm", "Optional parallels Z level for through-hole clearance warning", &[]),
+                p("from_setup", "count", false, None, "1", "Prior setup index to inherit finished CAD geometry from", &[]),
+                p("flip", "string", false, None, "\"180deg_about_x\"", "Workpiece flip orientation relative to from_setup", &["\"180deg_about_x\"", "\"180deg_about_y\""]),
                 p("keep_out", "clamp_list", false, None, "[clamp(name: \"c1\", center: (-85mm, 0mm), size: (30mm, 40mm), z_top: 18mm)]", "Active strap-clamp keep-out zones", &[]),
             ],
         ),
@@ -896,8 +922,11 @@ pub fn build_schema() -> ClearncSchema {
             "setup_section",
             "Work coordinate origin (G54/G55) definition for the setup",
             vec![
-                p("x_zero", "ident", false, Some("stock_center"), "stock_center", "X datum reference (mill_3axis)", &["stock_center", "center", "left_edge", "op1_front_face"]),
-                p("y_zero", "ident", false, Some("stock_center"), "stock_center", "Y datum reference (mill_3axis)", &["stock_center", "center", "front_edge", "shaft_centerline"]),
+                p("work_offset", "string", false, Some("\"G54\""), "\"G54\"", "Work coordinate offset (G54, G55, G56, ...)", &["\"G54\"", "\"G55\"", "\"G56\"", "\"G57\""]),
+                p("xy_from_datum", "string", false, None, "\"D_CENTER_BORE\"", "Published datum_tag from an earlier setup used to align XY", &[]),
+                p("part_thickness", "mm", false, None, "20mm", "Finished part thickness for two-sided carry-over & breakthrough checks", &[]),
+                p("x_zero", "ident", false, Some("stock_center"), "stock_center", "X datum reference (mill_3axis)", &["stock_center", "center", "left_edge", "op1_front_face", "datum_bore"]),
+                p("y_zero", "ident", false, Some("stock_center"), "stock_center", "Y datum reference (mill_3axis)", &["stock_center", "center", "front_edge", "shaft_centerline", "datum_bore"]),
                 p("z_zero", "ident", true, Some("finished_top_face"), "finished_top_face", "Z datum reference", &["finished_top_face", "finished_front_face", "finished_bottom_face", "stock_top", "shaft_centerline"]),
             ],
         ),

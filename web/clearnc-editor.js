@@ -11,11 +11,11 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-4';
+} from './clearnc-highlighter.js?v=20261128-5';
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-4';
+} from './clearnc-schema.js?v=20261128-5';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -48,6 +48,7 @@ const OP_TOOL_TYPE_PREFS = {
   bore: ['boring_bar', 'id_bore'],
   edge_break: ['chamfer_mill', 'corner_rounding_mill'],
   surface_finish: ['ball_end_mill'],
+  datum_pickup: ['touch_probe'],
 };
 
 export class ClearNCEditor {

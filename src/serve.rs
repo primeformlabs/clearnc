@@ -22,7 +22,7 @@ use crate::expander::EvalVal;
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_full, parse, simulate_source_full, validate_source};
+use crate::{compile_program_with_all_options, parse, simulate_source_with_all_options, validate_source};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -173,6 +173,8 @@ struct CompileRequest {
     optimize_tool_changes: Option<bool>,
     #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
+    has_probe: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,6 +184,8 @@ struct SimulateRequest {
     optimize_tool_changes: Option<bool>,
     #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
+    has_probe: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,13 +333,14 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let result = compile_program_full(
+            let result = compile_program_with_all_options(
                 &body_req.source,
                 ctrl,
                 body_req.tooling_map.as_ref(),
                 body_req.program_number,
                 body_req.optimize_tool_changes,
                 body_req.resolution.as_deref(),
+                body_req.has_probe,
             );
             HttpResponse::json(200, "OK", &result)
         }
@@ -344,10 +349,11 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_full(
+            let (report, sim_opt, exp_opt, opt_summary) = simulate_source_with_all_options(
                 &body_req.source,
                 body_req.optimize_tool_changes,
                 body_req.resolution.as_deref(),
+                body_req.has_probe,
             );
             let ok = report.ok() && sim_opt.as_ref().is_none_or(|s| s.ok);
             let resp = SimulateResponse {
@@ -644,9 +650,10 @@ mod tests {
         assert_eq!(e_res.status, 200);
         let e_json: serde_json::Value = serde_json::from_slice(&e_res.body).unwrap();
         let arr = e_json.as_array().unwrap();
-        assert_eq!(arr.len(), 4);
+        assert_eq!(arr.len(), 5);
         assert!(arr.iter().any(|x| x["id"] == "drive_shaft_lathe" && x["flavor"] == "lathe"));
         assert!(arr.iter().any(|x| x["id"] == "sensor_bracket_mill3" && x["flavor"] == "mill_3axis"));
+        assert!(arr.iter().any(|x| x["id"] == "bearing_plate_two_sided_mill3" && x["flavor"] == "mill_3axis"));
 
         let _ = fs::remove_dir_all(&web_dir);
     }

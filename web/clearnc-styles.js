@@ -1366,7 +1366,7 @@ export const STUDIO_CSS = /* css */ `
 .viz-hud-tl {
   top: 10px;
   left: 10px;
-  max-width: calc(100% - 210px);
+  max-width: min(310px, 46%);
 }
 .viz-hud-step {
   font-size: 12.5px;
@@ -1381,6 +1381,9 @@ export const STUDIO_CSS = /* css */ `
   font-size: 10.5px;
   color: var(--text-secondary);
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .viz-hud-coords {
   font-family: var(--font-mono);
@@ -1437,6 +1440,68 @@ export const STUDIO_CSS = /* css */ `
 }
 .viz-crash-pill:hover {
   background: #ef4444;
+}
+
+.viz-handoff-card {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  max-width: 300px;
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  backdrop-filter: blur(5px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  font-size: 11px;
+}
+.viz-handoff-card.has-crash {
+  top: 44px;
+}
+.viz-handoff-card.mode-probe {
+  border-color: rgba(232, 121, 249, 0.65);
+}
+.viz-handoff-card.mode-manual {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+.viz-handoff-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  cursor: pointer;
+  background: var(--bg-elevated);
+  border: none;
+  width: 100%;
+  text-align: left;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.viz-handoff-card.mode-probe .viz-handoff-hdr {
+  color: #e879f9;
+}
+.viz-handoff-card.mode-manual .viz-handoff-hdr {
+  color: var(--amber);
+}
+.viz-handoff-body {
+  padding: 6px 9px 7px;
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.viz-handoff-card.collapsed .viz-handoff-body {
+  display: none;
+}
+.viz-handoff-list {
+  margin: 0;
+  padding-left: 15px;
+}
+.viz-handoff-list li {
+  margin: 2px 0;
 }
 
 .viz-controls {

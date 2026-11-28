@@ -24,7 +24,7 @@ fn comment(text: &str) -> String {
         } else {
             out.push(' ');
         }
-        if out.len() >= 56 {
+        if out.len() >= 72 {
             break;
         }
     }
@@ -131,10 +131,63 @@ pub fn post_mill3(
                     lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
                 }
                 "pause" => {
+                    if let Some(items) = mv.meta.get("checklist").and_then(|v| v.as_array()) {
+                        for item in items {
+                            if let Some(txt) = item.as_str() {
+                                lines.push(format!("({})", comment(txt)));
+                            }
+                        }
+                    }
                     let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
                     lines.push("G91 G28 Z0.".into());
                     lines.push("G90".into());
                     lines.push(format!("M00 ({})", comment(reason)));
+                }
+                "probe" => {
+                    let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
+                    let wo_num = mv.meta["work_offset_num"].as_u64().unwrap_or(55);
+                    match cycle {
+                        "on" => {
+                            lines.push("G65 P9832 (RENISHAW PROBE ON)".into());
+                        }
+                        "protected" | "protected_xy" => {
+                            let mut w = vec!["G65".to_string(), "P9810".to_string()];
+                            if let Some(x) = mv.x { w.push(format!("X{}", fmt_num(x))); }
+                            if let Some(y) = mv.y { w.push(format!("Y{}", fmt_num(y))); }
+                            if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
+                            let f = mv.feed.unwrap_or(3000.0);
+                            w.push(format!("F{}", fmt_num(f)));
+                            lines.push(w.join(" "));
+                        }
+                        "bore" | "boss" => {
+                            let dia = mv.meta["dia_mm"].as_f64().unwrap_or(32.0);
+                            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.05);
+                            lines.push(format!(
+                                "G65 P9814 D{} H{} S{}",
+                                fmt_num(dia),
+                                fmt_num(tol),
+                                wo_num
+                            ));
+                        }
+                        "surface_z" => {
+                            let z_surf = mv.meta["z_surface_mm"]
+                                .as_f64()
+                                .or(mv.z)
+                                .unwrap_or(0.0);
+                            lines.push(format!(
+                                "G65 P9811 Z{} S{}",
+                                fmt_num(z_surf),
+                                wo_num
+                            ));
+                        }
+                        "off" => {
+                            lines.push("G65 P9833 (RENISHAW PROBE OFF)".into());
+                            if let Some(z) = mv.z {
+                                lines.push(format!("G00 Z{}", fmt_num(z)));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 "rapid" => {
                     let mut w = vec!["G00".to_string()];

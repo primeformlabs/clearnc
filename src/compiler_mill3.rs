@@ -17,9 +17,14 @@ const CORNER_ARC_SEGS: usize = 8;
 const CIRCLE_SEGS: usize = 32;
 
 pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
+    compile_mill3_with_options(prog, false)
+}
+
+pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> MotionPlan {
     let (sx, sy, _) = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
+    let mut published_datum_xy: HashMap<String, (f64, f64)> = HashMap::new();
 
     for setup in &prog.setups {
         let retract_z = q_or(setup.safety.get("retract_z"), 25.0);
@@ -29,9 +34,34 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
             .get("cut_direction")
             .and_then(EvalVal::as_str)
             .unwrap_or("climb");
+        let flip_mode = setup
+            .workholding
+            .get("flip")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("180deg_about_x");
+
+        let mut setup_work_offset = setup
+            .datum
+            .get("work_offset")
+            .and_then(EvalVal::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("G{}", 53 + setup.index));
+        for st in &setup.steps {
+            for op in &st.ops {
+                if op.kind == "datum_pickup" {
+                    if let Some(wo) = op.fields.get("work_offset").and_then(EvalVal::as_str) {
+                        if !wo.is_empty() && setup.datum.get("work_offset").is_none() {
+                            setup_work_offset = wo.to_string();
+                        }
+                    }
+                }
+            }
+        }
 
         let mut moves = Vec::new();
         let mut active_tool: Option<String> = None;
+        let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
 
         // Track pocket->islands & island->pocket relationships in this setup so
         // `profile_inside` preserves islands and `profile_outside` on an island
@@ -82,6 +112,331 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
                     moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
                     moves.push(Move { kind: "pause".into(), meta: json!({"reason": reason}), ..base });
                     continue;
+                }
+
+                if op.kind == "datum_pickup" {
+                    let work_offset = op
+                        .fields
+                        .get("work_offset")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&setup_work_offset)
+                        .to_string();
+                    let wo_num: u64 = work_offset
+                        .trim()
+                        .trim_start_matches('G')
+                        .trim_start_matches('g')
+                        .parse()
+                        .unwrap_or(53 + setup.index as u64);
+                    let from_datum = op
+                        .fields
+                        .get("from_datum")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let feature_type = op
+                        .fields
+                        .get("feature_type")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("bore");
+                    let nominal_dia = q_or(op.fields.get("nominal_dia"), 32.0);
+                    let tol_dia = q_or(op.fields.get("tol_dia"), 0.05);
+                    let z_surface = q_or(op.fields.get("z_surface"), 0.0);
+                    let flip_note = op
+                        .fields
+                        .get("flip_note")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("Flip workpiece and clamp securely in fixture")
+                        .to_string();
+                    let manual_method = op
+                        .fields
+                        .get("manual_method")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("manual_datum_pickup")
+                        .to_string();
+                    let manual_note = op
+                        .fields
+                        .get("manual_note")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let probe_tool = op
+                        .fields
+                        .get("probe_tool")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+
+                    let use_probe = has_probe && !probe_tool.is_empty();
+                    if !use_probe {
+                        let mut checklist = vec![format!("1. {flip_note}")];
+                        if !manual_note.is_empty() {
+                            checklist.push(format!("2. {manual_note}"));
+                        } else {
+                            checklist.push(format!(
+                                "2. Pick up {work_offset} XY/Z datum from {from_datum} ({feature_type})"
+                            ));
+                        }
+                        checklist.push(format!(
+                            "3. Verify {work_offset} active on controller before pressing Cycle Start"
+                        ));
+                        let reason = format!(
+                            "CONFIRM {} DATUM PICKUP BEFORE CUTTING OP {}",
+                            work_offset, setup.index
+                        );
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "manual",
+                                "work_offset": work_offset,
+                                "from_datum": from_datum,
+                                "flip_note": flip_note,
+                                "manual_method": manual_method,
+                                "manual_note": manual_note,
+                                "checklist": checklist,
+                                "reason": reason,
+                            }),
+                            ..base
+                        });
+                    } else {
+                        let checklist = vec![
+                            format!("1. {flip_note}"),
+                            format!(
+                                "2. Press Cycle Start to auto-probe {from_datum} ({feature_type} D{:.1}mm) & Z{:.1}mm -> {work_offset}",
+                                nominal_dia, z_surface
+                            ),
+                        ];
+                        let reason = format!(
+                            "FLIP AND CLAMP FOR OP {} THEN CYCLE START TO AUTO-PROBE {}",
+                            setup.index, work_offset
+                        );
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "mode": "probe",
+                                "work_offset": work_offset,
+                                "from_datum": from_datum,
+                                "flip_note": flip_note,
+                                "manual_method": manual_method,
+                                "manual_note": manual_note,
+                                "checklist": checklist,
+                                "reason": reason,
+                            }),
+                            ..base.clone()
+                        });
+
+                        if !tools_used.contains(&probe_tool) {
+                            tools_used.push(probe_tool.clone());
+                        }
+                        moves.push(Move {
+                            kind: "tool_change".into(),
+                            tool_name: Some(probe_tool.clone()),
+                            ..base.clone()
+                        });
+                        active_tool = Some(probe_tool.clone());
+
+                        // Resolve target datum XY (flipped from earlier setup)
+                        let (raw_cx, raw_cy) = published_datum_xy
+                            .get(&from_datum)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        let (cx, cy) = if flip_mode == "180deg_about_y" {
+                            (-raw_cx, raw_cy)
+                        } else {
+                            (raw_cx, -raw_cy)
+                        };
+                        let z_clear = (z_surface + 15.0).min(retract_z);
+                        let z_probe = (z_surface - 7.5).min(-3.0);
+                        let tip_rad = prog
+                            .tools
+                            .get(&probe_tool)
+                            .and_then(|tf| tf.get("tip_dia").or_else(|| tf.get("dia")))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value / 2.0)
+                            .unwrap_or(3.0);
+
+                        let pbase = Move {
+                            tool_name: Some(probe_tool.clone()),
+                            ..base.clone()
+                        };
+                        // 1. Probe ON
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(cx)),
+                            y: Some(r2(cy)),
+                            z: Some(r2(retract_z)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "on",
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase.clone()
+                        });
+                        // 2. Protected positioning above datum feature
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(cx)),
+                            y: Some(r2(cy)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "protected",
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase.clone()
+                        });
+
+                        if feature_type != "surface_z" {
+                            let r_touch = if feature_type == "boss" {
+                                nominal_dia / 2.0 + tip_rad
+                            } else {
+                                (nominal_dia / 2.0 - tip_rad).max(2.0)
+                            };
+                            // Protected plunge into bore center
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "protected",
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            // 4-point bore/boss probe touch (first move emits Renishaw G65 P9814)
+                            let cycle_tag = if feature_type == "boss" { "boss" } else { "bore" };
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx + r_touch)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": cycle_tag,
+                                    "dia_mm": r2(nominal_dia),
+                                    "tol_mm": tol_dia,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            for &(tx, ty) in &[
+                                (cx - r_touch, cy),
+                                (cx, cy),
+                                (cx, cy + r_touch),
+                                (cx, cy - r_touch),
+                                (cx, cy),
+                            ] {
+                                moves.push(Move {
+                                    kind: "probe".into(),
+                                    x: Some(r2(tx)),
+                                    y: Some(r2(ty)),
+                                    z: Some(r2(z_probe)),
+                                    feed: Some(600.0),
+                                    feed_mode: Some("mm_min".into()),
+                                    meta: json!({ "probe_cycle": "visual" }),
+                                    ..pbase.clone()
+                                });
+                            }
+                            // Retract clear of bore
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "protected",
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                        }
+
+                        // 3. Single-surface Z probe on solid face adjacent to datum
+                        let sx_z = (cx + nominal_dia / 2.0 + 14.0).clamp(-sx / 2.0 + 10.0, sx / 2.0 - 10.0);
+                        let sy_z = cy;
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "protected_xy",
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase.clone()
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_surface)),
+                            feed: Some(600.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "surface_z",
+                                "z_surface_mm": r2(z_surface),
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase.clone()
+                        });
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(z_clear)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({ "probe_cycle": "visual" }),
+                            ..pbase.clone()
+                        });
+                        // 4. Probe OFF & retract
+                        moves.push(Move {
+                            kind: "probe".into(),
+                            x: Some(r2(sx_z)),
+                            y: Some(r2(sy_z)),
+                            z: Some(r2(retract_z)),
+                            feed: Some(3000.0),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "probe_cycle": "off",
+                                "work_offset_num": wo_num,
+                            }),
+                            ..pbase
+                        });
+                    }
+                    continue;
+                }
+
+                // Track datum_tag center coordinates for downstream setup probing
+                if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
+                    if !dtag.is_empty() {
+                        let xy = op
+                            .fields
+                            .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
+                            .and_then(EvalVal::as_str)
+                            .and_then(|n| prog.contours.get(n))
+                            .and_then(|c| contour_center_xy(c, &op.transform))
+                            .or_else(|| resolve_op_points(op, prog).first().copied())
+                            .unwrap_or((0.0, 0.0));
+                        cur_setup_datums.insert(dtag.to_string(), xy);
+                    }
                 }
 
                 let tool_name = op
@@ -740,11 +1095,15 @@ pub fn compile_mill3(prog: &ExpandedProgram) -> MotionPlan {
             moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..tail });
         }
 
+        for (k, v) in cur_setup_datums {
+            published_datum_xy.insert(k, v);
+        }
+
         setups.push(SetupMotion {
             index: setup.index,
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
-            work_offset: format!("G{}", 53 + setup.index),
+            work_offset: setup_work_offset,
             moves,
         });
     }
@@ -1184,6 +1543,16 @@ fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
     if let Some(EvalVal::Tuple(t)) = v {
         if t.len() == 2 {
             return Some((t[0].as_qty()?.value, t[1].as_qty()?.value));
+        }
+    }
+    None
+}
+
+fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, f64)> {
+    for it in &cont.items {
+        if it.kind == "rect" || it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            return Some(tr.apply_xy(cx, cy));
         }
     }
     None

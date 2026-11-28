@@ -430,6 +430,24 @@ export const FALLBACK_SCHEMA = {
         p('pause_reason', 'string', true, '"Move strap clamps to center tapped holes"', '"Move strap clamps..."', 'Operator instruction comment printed at M00'),
       ],
     },
+    {
+      name: 'datum_pickup',
+      flavor: 'mill_3axis',
+      category: 'workholding',
+      summary: 'Cross-setup datum handoff: manual operator checklist (M00) or automated 3D touch-probe cycle (G65)',
+      params: [
+        p('work_offset', 'string', true, '"G55"', '"G55"', 'Work offset register set by this pickup (e.g. G55)'),
+        p('flip_note', 'string', true, '"Flip plate 180 deg about X onto parallels"', '"Flip part..."', 'Physical flip and clamping instruction'),
+        p('from_datum', 'string', true, '"D_CENTER_BORE"', '"D_CENTER_BORE"', 'Named datum_tag published by an earlier setup'),
+        p('feature_type', 'enum', true, 'bore', 'bore', 'Reference feature geometry for pickup', ['bore', 'boss', 'corner', 'web', 'surface_z']),
+        p('nominal_dia', 'mm', false, '32mm', '32mm', 'Nominal bore/boss diameter for probing'),
+        p('tol_dia', 'mm', false, '0.05mm', '0.05mm', 'Size verification tolerance during probe cycle'),
+        p('z_surface', 'mm', false, '4.5mm', '4.5mm', 'Expected Z height of top surface to probe'),
+        p('probe_tool', 'tool', false, 'probe_3d', 'probe_3d', '3D touch_probe tool used when With Probe is enabled'),
+        p('manual_method', 'string', false, '"dial_indicator_bore_and_parallels_z"', '"dial_indicator..."', 'Shop-floor manual pickup method'),
+        p('manual_note', 'string', false, '"Dial-indicate bore -> G55 X0 Y0; touch parallels -> G55 Z0"', '"Dial-indicate..."', 'Detailed manual pickup operator instruction'),
+      ],
+    },
 
     // --- SHARED CORE HOLEMAKING OPERATIONS (flavor-adaptive) ---
     {

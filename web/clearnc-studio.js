@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-4';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-5';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=20261128-4';
+} from './clearnc-schema.js?v=20261128-5';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-4';
-import { ClearNCEditor } from './clearnc-editor.js?v=20261128-4';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-4';
-import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-4';
+} from './clearnc-highlighter.js?v=20261128-5';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261128-5';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-5';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-5';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -31,7 +31,7 @@ function formatCycleTime(seconds) {
 
 export class ClearNCStudioElement extends HTMLElement {
   static get observedAttributes() {
-    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools'];
+    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools', 'has-probe'];
   }
 
   constructor() {
@@ -48,6 +48,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._apiBase = '';
     this._controller = '';
     this._optimizeToolChanges = true;
+    this._hasProbe = false;
     this._resolution = 'high';
     this._activeTab = 'timeline';
     this._selectedGcodeSetup = null;
@@ -73,9 +74,13 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.hasAttribute('optimize-tools')) {
       this._optimizeToolChanges = this.getAttribute('optimize-tools') !== 'false';
     }
+    if (this.hasAttribute('has-probe')) {
+      this._hasProbe = this.getAttribute('has-probe') === 'true';
+    }
 
     this._applyModeAndTheme();
     this._syncOptimizeToggle();
+    this._syncProbeToggle();
     this._initEditor();
     this._initVisualizer();
     this._initSplitter();
@@ -99,10 +104,24 @@ export class ClearNCStudioElement extends HTMLElement {
       this._optimizeToolChanges = newVal !== 'false';
       this._syncOptimizeToggle();
       this.compileNow();
+    } else if (name === 'has-probe') {
+      this._hasProbe = newVal === 'true';
+      this._syncProbeToggle();
+      this.compileNow();
     }
   }
 
   /* ===== PUBLIC EMBEDDER JS API ===== */
+  get hasProbe() {
+    return this._hasProbe;
+  }
+  set hasProbe(val) {
+    const next = Boolean(val);
+    if (next === this._hasProbe) return;
+    this._hasProbe = next;
+    this._syncProbeToggle();
+    this.compileNow();
+  }
   get optimizeToolChanges() {
     return this._optimizeToolChanges;
   }
@@ -171,6 +190,7 @@ export class ClearNCStudioElement extends HTMLElement {
           controller: controller || null,
           optimize_tool_changes: this._optimizeToolChanges,
           resolution: this._resolution,
+          has_probe: this._hasProbe,
         });
         if (seq !== this._reqSeq) return;
         sim = compJson?.simulation || null;
@@ -181,6 +201,7 @@ export class ClearNCStudioElement extends HTMLElement {
               source,
               optimize_tool_changes: this._optimizeToolChanges,
               resolution: this._resolution,
+              has_probe: this._hasProbe,
             });
             sim = simJson?.simulation || null;
             if (!opt && simJson?.optimization) opt = simJson.optimization;
@@ -201,6 +222,7 @@ export class ClearNCStudioElement extends HTMLElement {
               controller: controller || null,
               optimize_tool_changes: this._optimizeToolChanges,
               resolution: this._resolution,
+              has_probe: this._hasProbe,
             }),
           }),
         ]);
@@ -225,6 +247,7 @@ export class ClearNCStudioElement extends HTMLElement {
                 source,
                 optimize_tool_changes: this._optimizeToolChanges,
                 resolution: this._resolution,
+                has_probe: this._hasProbe,
               }),
             });
             if (simRes.ok) {
@@ -336,6 +359,11 @@ export class ClearNCStudioElement extends HTMLElement {
               <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
             </div>
 
+            <div class="segmented" data-el="probe-toggle" role="group" aria-label="Multi-Setup Datum Pickup Mode">
+              <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual Pickup</button>
+              <button type="button" data-probe-btn="probe" title="Emit automated 3D touch-probe macro cycles (G65 P9814/P9811)">With Probe</button>
+            </div>
+
             <div class="segmented" role="group" aria-label="Studio Mode">
               <button type="button" data-mode-btn="edit" class="active">Edit</button>
               <button type="button" data-mode-btn="view">View</button>
@@ -427,6 +455,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.flavorBadgeEl = q('.flavor-badge');
     this.exampleSelectEl = q('[data-el="examples"]');
     this.controllerSelectEl = q('[data-el="controller"]');
+    this.probeToggleEl = q('[data-el="probe-toggle"]');
     this.statusPillEl = q('[data-el="status"]');
     this.statusTextEl = q('.status-text');
     this.themeBtnEl = q('[data-action="theme"]');
@@ -479,6 +508,13 @@ export class ClearNCStudioElement extends HTMLElement {
     sr.querySelectorAll('[data-opt-btn]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.optimizeToolChanges = btn.dataset.optBtn === 'batched';
+      });
+    });
+
+    // Multi-Setup Datum Pickup toggle (Manual Pickup vs With Probe)
+    sr.querySelectorAll('[data-probe-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.hasProbe = btn.dataset.probeBtn === 'probe';
       });
     });
 
@@ -632,6 +668,13 @@ export class ClearNCStudioElement extends HTMLElement {
     this.shadowRoot.querySelectorAll('[data-opt-btn]').forEach((btn) => {
       const isBatchedBtn = btn.dataset.optBtn === 'batched';
       btn.classList.toggle('active', isBatchedBtn === this._optimizeToolChanges);
+    });
+  }
+
+  _syncProbeToggle() {
+    this.shadowRoot.querySelectorAll('[data-probe-btn]').forEach((btn) => {
+      const isProbeBtn = btn.dataset.probeBtn === 'probe';
+      btn.classList.toggle('active', isProbeBtn === this._hasProbe);
     });
   }
 
@@ -827,6 +870,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this.flavorBadgeEl.dataset.flavor = flavor;
     this.flavorBadgeEl.textContent =
       flavor === 'lathe' ? 'LATHE' : flavor === 'mill_3axis' ? '3-AXIS MILL' : flavor.toUpperCase();
+    if (this.probeToggleEl) {
+      this.probeToggleEl.style.display = flavor === 'lathe' ? 'none' : '';
+    }
 
     this.viewerTitleEl.textContent = name;
     const tags = [];

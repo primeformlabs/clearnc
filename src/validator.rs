@@ -17,7 +17,14 @@ const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
-    "edge_break", "surface_finish", "clamp_swap",
+    "edge_break", "surface_finish", "clamp_swap", "datum_pickup",
+];
+
+#[allow(dead_code)]
+const MILL_TOOL_TYPES: &[&str] = &[
+    "face_mill", "flat_end_mill", "ball_end_mill", "chamfer_mill",
+    "spot_drill", "twist_drill", "rigid_tap", "reamer", "bore_head",
+    "touch_probe",
 ];
 
 pub fn parse_iso_metric(spec: &str) -> Option<(f64, f64)> {
@@ -528,7 +535,85 @@ struct ClampBox {
     z_top: f64,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct DatumFeatureInfo {
+    setup_index: usize,
+    cx: f64,
+    cy: f64,
+    dia: Option<f64>,
+    z_top: f64,
+    z_bottom: f64,
+}
+
+#[derive(Debug, Clone)]
+struct SetupPocketBBox {
+    name: String,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    depth_mm: f64,
+}
+
+fn contour_xy_bbox(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -> Option<(f64, f64, f64, f64)> {
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let (w, h) = match it.fields.get("size") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => return None,
+            };
+            let corners = [
+                tr.apply_xy(cx - w / 2.0, cy - h / 2.0),
+                tr.apply_xy(cx + w / 2.0, cy - h / 2.0),
+                tr.apply_xy(cx + w / 2.0, cy + h / 2.0),
+                tr.apply_xy(cx - w / 2.0, cy + h / 2.0),
+            ];
+            let x_min = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let x_max = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            let y_min = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let y_max = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            return Some((x_min, x_max, y_min, y_max));
+        } else if it.kind == "circle" {
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let dia = it.fields.get("dia").and_then(EvalVal::as_qty)?.value;
+            let (wcx, wcy) = tr.apply_xy(cx, cy);
+            let r = dia / 2.0;
+            return Some((wcx - r, wcx + r, wcy - r, wcy + r));
+        }
+    }
+    None
+}
+
+fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
+    if flip == "180deg_about_y" {
+        (-b.x_max, -b.x_min, b.y_min, b.y_max)
+    } else {
+        // Default: 180deg_about_x (y -> -y)
+        (b.x_min, b.x_max, -b.y_max, -b.y_min)
+    }
+}
+
 fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    let mut published_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
+    let mut setup_pockets: HashMap<usize, Vec<SetupPocketBBox>> = HashMap::new();
+
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
         if setup.datum.is_empty() {
@@ -542,6 +627,40 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 None,
             );
         }
+
+        // Rule M10: Check setup.datum.xy_from_datum references an earlier setup's published datum_tag
+        if let Some(dtag) = setup.datum.get("xy_from_datum").and_then(EvalVal::as_str) {
+            if !published_datums.contains_key(dtag) {
+                report.add_error(
+                    "CNC-M10",
+                    "missing_datum_reference",
+                    format!(
+                        "Setup datum references xy_from_datum '{dtag}', which was not published by any earlier setup via 'datum_tag'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Add datum_tag: \"...\" on the machined feature in an earlier setup."),
+                );
+            }
+        }
+
+        let from_setup_idx = setup
+            .workholding
+            .get("from_setup")
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value.round() as usize);
+        let flip_mode = setup
+            .workholding
+            .get("flip")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("180deg_about_x");
+        let part_thickness = q_val(setup.datum.get("part_thickness"), &[Dimension::Length])
+            .or_else(|| {
+                q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length])
+                    .filter(|&z| z < 0.0)
+                    .map(f64::abs)
+            });
 
         let retract_z = q_val(setup.safety.get("retract_z"), &[Dimension::Length]);
         if retract_z.map_or(true, |r| r <= 0.0) {
@@ -577,6 +696,9 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
         let parallels_top_z = q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
         // (round(x*100), round(y*100)) -> (dia_mm, depth_mm)
         let mut drilled_holes: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
+        let mut seen_cutting_op = false;
+        let mut cur_setup_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
+        let mut cur_setup_pockets: Vec<SetupPocketBBox> = Vec::new();
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -607,6 +729,71 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 }
 
+                if op.kind == "datum_pickup" {
+                    if seen_cutting_op {
+                        report.add_error(
+                            "CNC-M12",
+                            "datum_pickup_order_or_probe",
+                            "Operation 'datum_pickup' must appear before any cutting operations in the setup.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Move the 'datum_pickup' step to the beginning of the setup before facing or milling."),
+                        );
+                    }
+                    if let Some(dtag) = op.fields.get("from_datum").and_then(EvalVal::as_str) {
+                        if !published_datums.contains_key(dtag) {
+                            report.add_error(
+                                "CNC-M10",
+                                "missing_datum_reference",
+                                format!(
+                                    "datum_pickup references from_datum '{dtag}', which was not published by any earlier setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add datum_tag: \"...\" to the reference feature in an earlier setup."),
+                            );
+                        }
+                    }
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-M12",
+                                        "datum_pickup_order_or_probe",
+                                        format!("datum_pickup probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-M12",
+                                            "datum_pickup_order_or_probe",
+                                            format!(
+                                                "datum_pickup probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                seen_cutting_op = true;
+
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let Some(tool) = prog.tools.get(tool_name) else {
                     report.add_error(
@@ -628,6 +815,102 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     (Some(zt), Some(zb)) => zt - zb,
                     _ => depth_f.unwrap_or(0.0),
                 };
+
+                // Track published cross-setup datum_tag features
+                if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
+                    if !dtag.is_empty() {
+                        let (cx, cy, dia_opt) = if let Some(cname) = op
+                            .fields
+                            .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
+                            .and_then(EvalVal::as_str)
+                        {
+                            if let Some(cont) = prog.contours.get(cname) {
+                                let bb = contour_xy_bbox(cont, &op.transform);
+                                let dia = cont.items.iter().find_map(|it| {
+                                    if it.kind == "circle" {
+                                        it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                bb.map(|(x0, x1, y0, y1)| ((x0 + x1) / 2.0, (y0 + y1) / 2.0, dia))
+                                    .unwrap_or((0.0, 0.0, dia))
+                            } else {
+                                (0.0, 0.0, None)
+                            }
+                        } else {
+                            let pts = resolve_op_points(op, prog);
+                            let td = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                            pts.first().map(|&(x, y)| (x, y, td)).unwrap_or((0.0, 0.0, td))
+                        };
+                        let zt = z_top.unwrap_or(0.0);
+                        let zb = z_bot.unwrap_or(zt - cut_depth);
+                        cur_setup_datums.insert(
+                            dtag.to_string(),
+                            DatumFeatureInfo {
+                                setup_index: setup.index,
+                                cx,
+                                cy,
+                                dia: dia_opt,
+                                z_top: zt,
+                                z_bottom: zb,
+                            },
+                        );
+                    }
+                }
+
+                // Track pockets for cross-setup breakthrough detection (CNC-M11)
+                if op.kind == "pocket" {
+                    let bname = op.fields.get("boundary").and_then(EvalVal::as_str).unwrap_or("");
+                    if let Some(cont) = prog.contours.get(bname) {
+                        if let Some((x_min, x_max, y_min, y_max)) = contour_xy_bbox(cont, &op.transform) {
+                            let cur_bbox = SetupPocketBBox {
+                                name: bname.to_string(),
+                                x_min,
+                                x_max,
+                                y_min,
+                                y_max,
+                                depth_mm: cut_depth,
+                            };
+                            if let (Some(src_idx), Some(pt_h)) = (from_setup_idx, part_thickness) {
+                                // Only check accidental breakthrough between two blind pockets
+                                // (intentional through-bores have depth >= part_thickness).
+                                if cut_depth < pt_h - 0.05 {
+                                    if let Some(prev_pockets) = setup_pockets.get(&src_idx) {
+                                        for prev in prev_pockets {
+                                            if prev.depth_mm >= pt_h - 0.05 {
+                                                continue;
+                                            }
+                                            let (px0, px1, py0, py1) = flip_bbox(prev, flip_mode);
+                                            let overlaps_xy = x_min < px1 - 1e-3
+                                                && x_max > px0 + 1e-3
+                                                && y_min < py1 - 1e-3
+                                                && y_max > py0 + 1e-3;
+                                            if overlaps_xy && (prev.depth_mm + cut_depth) >= pt_h - 0.5 {
+                                                report.add_error(
+                                                    "CNC-M11",
+                                                    "cross_setup_breakthrough",
+                                                    format!(
+                                                        "Pocket '{bname}' (depth {cut_depth:.2}mm) overlaps flipped Setup {src_idx} pocket '{}' (depth {:.2}mm) on {pt_h:.2}mm plate (combined {:.2}mm leaves < 0.5mm web — breakthrough risk!).",
+                                                        prev.name,
+                                                        prev.depth_mm,
+                                                        prev.depth_mm + cut_depth
+                                                    ),
+                                                    Some(op.span),
+                                                    Some(s_title),
+                                                    Some(st_title),
+                                                    Some("Reduce pocket depth or separate XY zones to preserve at least 0.5mm floor thickness."),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            cur_setup_pockets.push(cur_bbox);
+                        }
+                    }
+                }
 
                 let reach = q_val(tool.get("reach"), &[Dimension::Length])
                     .or_else(|| q_val(tool.get("max_depth"), &[Dimension::Length]));
@@ -835,6 +1118,10 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
             }
         }
+        for (k, v) in cur_setup_datums {
+            published_datums.insert(k, v);
+        }
+        setup_pockets.insert(setup.index, cur_setup_pockets);
     }
 }
 

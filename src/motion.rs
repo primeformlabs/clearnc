@@ -81,6 +81,7 @@ impl MotionPlan {
                 match mv.kind.as_str() {
                     "rapid" => total_s += (dist / rapid_mm_min.max(1.0)) * 60.0,
                     "linear" | "arc_cw" | "arc_ccw" => total_s += (dist / cur_feed.max(1.0)) * 60.0,
+                    "probe" => total_s += (dist / 1500.0) * 60.0 + 0.5,
                     "cycle_drill" | "cycle_peck" | "cycle_tap" => {
                         let d = mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs();
                         total_s += (2.0 * d / cur_feed.max(1.0)) * 60.0;

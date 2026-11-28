@@ -753,25 +753,49 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     [xMin, yMax],
   ];
 
-  // Outer part loop (if outer_profile has run)
-  const hasOuter = Boolean(outerProfile);
-  const outerLoop = hasOuter
-    ? tessellateContour2D(outerProfile.contour, outerProfile.wallAlw, { arcSegs: 14, circleSegs: 56 })
+  // Handle Op 2 inherited outer contour + un-faced top allowance split plane
+  const hasInheritedOuter = Boolean(cad.inherited_outer) && !outerProfile;
+  const inheritedSplitZ =
+    typeof cad.inherited_z_split === 'number'
+      ? clamp(cad.inherited_z_split, zMin + 0.1, zMax)
+      : 0.0;
+  const hasUnfacedCapOverInherited =
+    hasInheritedOuter && zTop > inheritedSplitZ + 0.05;
+
+  // Determine active upper & lower outer contours
+  const hasOuter = Boolean(outerProfile) || (hasInheritedOuter && !hasUnfacedCapOverInherited);
+  const activeOuterContour = outerProfile ? outerProfile.contour : (hasInheritedOuter ? cad.inherited_outer : null);
+  const activeOuterWallAlw = outerProfile ? outerProfile.wallAlw : 0;
+
+  const outerLoop = hasOuter && activeOuterContour
+    ? tessellateContour2D(activeOuterContour, activeOuterWallAlw, { arcSegs: 14, circleSegs: 56 })
     : stockRect;
-  const zOuterBot = hasOuter ? clamp(outerProfile.zBottom, zMin, zTop - 0.1) : zMin;
-  const hasCarrierTab = hasOuter && zOuterBot > zMin + 0.05;
+  const inheritedLowerLoop = hasUnfacedCapOverInherited
+    ? tessellateContour2D(cad.inherited_outer, 0, { arcSegs: 14, circleSegs: 56 })
+    : null;
+
+  const zOuterBot = outerProfile
+    ? clamp(outerProfile.zBottom, zMin, zTop - 0.1)
+    : hasUnfacedCapOverInherited
+      ? inheritedSplitZ
+      : zMin;
+  const hasCarrierTab = Boolean(outerProfile) && zOuterBot > zMin + 0.05;
 
   // Outer chamfer ribbon (45 deg bevel on outer silhouette)
-  const effOuterCh = hasOuter && outerEdgeBreak > 0.02 ? Math.min(outerEdgeBreak, (zTop - zOuterBot) * 0.45) : 0;
+  const effOuterCh = hasOuter && activeOuterContour && outerEdgeBreak > 0.02
+    ? Math.min(outerEdgeBreak, (zTop - zOuterBot) * 0.45)
+    : 0;
   const outerTopRimLoop = effOuterCh > 0
-    ? tessellateContour2D(outerProfile.contour, outerProfile.wallAlw - effOuterCh, { arcSegs: 14, circleSegs: 56 })
+    ? tessellateContour2D(activeOuterContour, activeOuterWallAlw - effOuterCh, { arcSegs: 14, circleSegs: 56 })
     : outerLoop;
 
-  // Build pocket loops & island loops
+  // Build pocket entries (supporting through-pockets and nested/concentric pockets!)
   const pocketEntries = [];
   for (const pkt of pocketsMap.values()) {
-    const zFloor = clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
+    const isThroughPkt = pkt.zFloor <= zMin + 0.05;
+    const zFloor = isThroughPkt ? zMin : clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
     const pktLoop = tessellateContour2D(pkt.boundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    const area = Math.abs(polygonSignedArea(pktLoop));
     const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (zTop - zFloor) * 0.45) : 0;
     const pktTopRimLoop = effInCh > 0
       ? tessellateContour2D(pkt.boundary, -pkt.wallAlw + effInCh, { arcSegs: 14, circleSegs: 56 })
@@ -780,46 +804,92 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     const islands = [];
     for (const isl of pkt.islands.values()) {
       const islLoop = tessellateContour2D(isl.contour, isl.wallAlw, { arcSegs: 14, circleSegs: 56 });
-      islands.push({ loop: islLoop, contour: isl.contour, holes: [] });
+      islands.push({ loop: islLoop, contour: isl.contour, holes: [], childPockets: [] });
     }
     pocketEntries.push({
       zFloor,
+      isThrough: isThroughPkt,
+      hostZ: zTop,
+      area,
       loop: pktLoop,
       topRimLoop: pktTopRimLoop,
       effInCh,
       islands,
       floorHoles: [],
+      floorPockets: [],
+      isTopLevel: true,
     });
   }
 
-  // Classify each composite hole onto its host horizontal surface (top face, island top, or pocket floor)
+  // Classify nested/concentric pockets (e.g., Ø48 bearing seat inside Ø52 island of Ø60 O-ring groove!)
+  pocketEntries.sort((a, b) => b.area - a.area);
+  for (let i = 0; i < pocketEntries.length; i++) {
+    const child = pocketEntries[i];
+    if (!child.loop.length) continue;
+    // Compute centroid of child pocket
+    let sx = 0, sy = 0;
+    for (const pt of child.loop) { sx += pt[0]; sy += pt[1]; }
+    const cxP = sx / child.loop.length;
+    const cyP = sy / child.loop.length;
+    const samplePt = pointInPolygon2D(cxP, cyP, child.loop) ? [cxP, cyP] : child.loop[0];
+
+    // Check smallest containing parent pocket (iterate backwards from i-1 down to 0)
+    for (let j = i - 1; j >= 0; j--) {
+      const parent = pocketEntries[j];
+      if (!pointInPolygon2D(samplePt[0], samplePt[1], parent.loop)) continue;
+      const hitIsl = parent.islands.find((isl) => pointInPolygon2D(samplePt[0], samplePt[1], isl.loop));
+      if (hitIsl) {
+        child.isTopLevel = false;
+        child.hostZ = parent.hostZ;
+        hitIsl.childPockets.push(child);
+      } else if (!parent.isThrough && child.zFloor < parent.zFloor - 0.05) {
+        child.isTopLevel = false;
+        child.hostZ = parent.zFloor;
+        parent.floorPockets.push(child);
+      } else {
+        child.isTopLevel = false;
+      }
+      break;
+    }
+  }
+
+  const topLevelPockets = pocketEntries.filter((pe) => pe.isTopLevel);
+
+  // Helper to locate the deepest horizontal surface covering (px, py)
+  const findTopHostAt = (px, py) => {
+    // Check smallest (innermost) pockets first
+    for (let i = pocketEntries.length - 1; i >= 0; i--) {
+      const pe = pocketEntries[i];
+      if (!pointInPolygon2D(px, py, pe.loop)) continue;
+      const hitIsl = pe.islands.find((isl) => pointInPolygon2D(px, py, isl.loop));
+      if (hitIsl) {
+        return { hostZ: pe.hostZ, targetHoleList: hitIsl.holes, insideThrough: false };
+      }
+      if (pe.isThrough) {
+        return { hostZ: pe.hostZ, targetHoleList: null, insideThrough: true };
+      }
+      return { hostZ: pe.zFloor, targetHoleList: pe.floorHoles, insideThrough: false };
+    }
+    return { hostZ: zTop, targetHoleList: topFaceHoles, insideThrough: false };
+  };
+
+  // Classify each composite hole onto its host horizontal surface
   const topFaceHoles = [];
-  const bottomThroughHoles = [];
+  const bottomCutouts = [];
   const holeMeshList = [];
 
+  for (const pe of pocketEntries) {
+    if (pe.isThrough) bottomCutouts.push(pe.loop);
+  }
+
   for (const h of holesMap.values()) {
-    // Determine effective top radius (countersink/spot top vs cylindrical bore)
     const rCyl = h.cylDia > 0 ? h.cylDia * 0.5 : 0;
     const rSpot = h.spotDia > 0 ? h.spotDia * 0.5 : 0;
     const rRim = Math.max(rCyl, rSpot, 0.5);
     if (rRim <= 0.1) continue;
 
-    // Find host surface elevation
-    let hostZ = zTop;
-    let targetHoleList = topFaceHoles;
-    for (const pe of pocketEntries) {
-      if (pointInPolygon2D(h.x, h.y, pe.loop)) {
-        const hitIsl = pe.islands.find((isl) => pointInPolygon2D(h.x, h.y, isl.loop));
-        if (hitIsl) {
-          hostZ = zTop;
-          targetHoleList = hitIsl.holes;
-        } else {
-          hostZ = pe.zFloor;
-          targetHoleList = pe.floorHoles;
-        }
-        break;
-      }
-    }
+    const { hostZ, targetHoleList, insideThrough } = findTopHostAt(h.x, h.y);
+    if (insideThrough || !targetHoleList) continue;
 
     const rimLoop = tessellateContour2D(
       { shape: 'circle', cx: h.x, cy: h.y, dia: rRim * 2 },
@@ -837,7 +907,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
         0,
         { circleSegs: 36 }
       );
-      bottomThroughHoles.push(botLoop);
+      bottomCutouts.push(botLoop);
     }
 
     holeMeshList.push({
@@ -857,8 +927,63 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     });
   }
 
-  // 2. Emit Top Face (z = zTop) minus pockets & top-face holes
-  const topHoles = [...pocketEntries.map((pe) => pe.topRimLoop), ...topFaceHoles];
+  // Classify Op 1 inherited bottom pockets (flipped onto underside zMin!)
+  const inheritedBottomPockets = [];
+  const rawBottomPkts = Array.isArray(cad.inherited_bottom_pockets) ? cad.inherited_bottom_pockets : [];
+  for (const bp of rawBottomPkts) {
+    if (!bp || !bp.boundary) continue;
+    const bpLoop = tessellateContour2D(bp.boundary, 0, { arcSegs: 14, circleSegs: 48 });
+    if (bpLoop.length < 3) continue;
+    const zCeil = clamp(typeof bp.z_top === 'number' ? bp.z_top : zMin + 5, zMin + 0.1, zTop - 0.1);
+    const bpIslands = (Array.isArray(bp.islands) ? bp.islands : [])
+      .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
+      .filter((l) => l.length >= 3);
+    bottomCutouts.push(bpLoop);
+    inheritedBottomPockets.push({
+      loop: bpLoop,
+      zCeil,
+      islands: bpIslands,
+      ceilHoles: [],
+    });
+  }
+
+  // Classify Op 1 inherited through-holes (punched through bottom, pocket floors, and faced top!)
+  const inheritedThroughMeshList = [];
+  const rawInheritedHoles = Array.isArray(cad.inherited_through_holes) ? cad.inherited_through_holes : [];
+  for (const th of rawInheritedHoles) {
+    if (!th || !(th.dia > 0.2)) continue;
+    const tx = th.x || 0;
+    const ty = th.y || 0;
+    const r = th.dia * 0.5;
+    // Skip if already covered by an Op 2 hole of >= dia at same XY
+    const dupHole = holeMeshList.some(
+      (hm) => Math.hypot(hm.x - tx, hm.y - ty) < 0.2 && hm.rCyl >= r - 0.05
+    );
+    if (dupHole) continue;
+
+    const thLoop = tessellateContour2D({ shape: 'circle', cx: tx, cy: ty, dia: th.dia }, 0, { circleSegs: 44 });
+
+    // Check if bottom opening falls inside an inherited bottom pocket ceiling or directly on bottom face
+    let zBotStart = zMin;
+    const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(tx, ty, bp.loop));
+    if (hitBotPkt) {
+      zBotStart = hitBotPkt.zCeil;
+      hitBotPkt.ceilHoles.push(thLoop);
+    } else {
+      bottomCutouts.push(thLoop);
+    }
+
+    const { hostZ, targetHoleList, insideThrough } = findTopHostAt(tx, ty);
+    if (insideThrough) continue;
+
+    // Punch Op 1 through-holes all the way through the current top surface (even pre-facing cap!)
+    // so datum bores are visibly open beneath the touch probe / dial indicator during Op 2 setup.
+    if (targetHoleList) targetHoleList.push(thLoop);
+    inheritedThroughMeshList.push({ loop: thLoop, zBot: zBotStart, zTop: hostZ, capped: false });
+  }
+
+  // 2. Emit Top Face (z = zTop) minus top-level pockets & top-face holes
+  const topHoles = [...topLevelPockets.map((pe) => pe.topRimLoop), ...topFaceHoles];
   mb.addHorizontalFace(outerTopRimLoop, topHoles, zTop, true, topColor);
   mb.addEdgeLoop2D(outerTopRimLoop, zTop);
 
@@ -870,38 +995,82 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
   mb.addExtrudedWall(outerLoop, zOuterBot, zTop - effOuterCh, true, hasOuter ? COL_WALL : COL_SKIRT, !hasOuter);
   mb.addEdgeLoop2D(outerLoop, zOuterBot);
 
-  // 4. Carrier Tab Lower Base & Step Shoulder (when outer profile stops above zMin)
+  // 4. Lower Body: Carrier Tab (Op 1) OR Pre-Machined Inherited Outer (Op 2 before facing) OR Clean Bottom Face
   if (hasCarrierTab) {
     mb.addHorizontalFace(stockRect, [outerLoop], zOuterBot, true, COL_TAB_TOP);
     mb.addEdgeLoop2D(stockRect, zOuterBot);
     mb.addExtrudedWall(stockRect, zMin, zOuterBot, true, COL_SKIRT, true);
-    mb.addHorizontalFace(stockRect, bottomThroughHoles, zMin, false, COL_BOTTOM);
+    mb.addHorizontalFace(stockRect, bottomCutouts, zMin, false, COL_BOTTOM);
     mb.addEdgeLoop2D(stockRect, zMin);
+  } else if (hasUnfacedCapOverInherited && inheritedLowerLoop) {
+    // Downward overhang shoulder where square un-faced allowance meets Op 1's finished rounded outer wall
+    mb.addHorizontalFace(stockRect, [inheritedLowerLoop], inheritedSplitZ, false, COL_TAB_TOP);
+    mb.addEdgeLoop2D(inheritedLowerLoop, inheritedSplitZ);
+    mb.addExtrudedWall(inheritedLowerLoop, zMin, inheritedSplitZ, true, COL_WALL, false);
+    mb.addHorizontalFace(inheritedLowerLoop, bottomCutouts, zMin, false, COL_BOTTOM);
+    mb.addEdgeLoop2D(inheritedLowerLoop, zMin);
   } else {
-    mb.addHorizontalFace(outerLoop, bottomThroughHoles, zMin, false, COL_BOTTOM);
+    mb.addHorizontalFace(outerLoop, bottomCutouts, zMin, false, COL_BOTTOM);
     mb.addEdgeLoop2D(outerLoop, zMin);
   }
 
-  // 5. Pockets, Inner Chamfer Ribbons, Floors, and Islands (e.g. Ø26mm center_boss)
+  // 5. Top & Nested Pockets, Inner Chamfer Ribbons, Floors, and Islands
   for (const pe of pocketEntries) {
-    mb.addEdgeLoop2D(pe.topRimLoop, zTop);
+    const pTopZ = pe.hostZ;
+    mb.addEdgeLoop2D(pe.topRimLoop, pTopZ);
     if (pe.effInCh > 0) {
-      mb.addChamferRibbon(pe.loop, zTop - pe.effInCh, pe.topRimLoop, zTop, false, COL_CHAMFER);
-      mb.addEdgeLoop2D(pe.loop, zTop - pe.effInCh);
+      mb.addChamferRibbon(pe.loop, pTopZ - pe.effInCh, pe.topRimLoop, pTopZ, false, COL_CHAMFER);
+      mb.addEdgeLoop2D(pe.loop, pTopZ - pe.effInCh);
     }
-    mb.addExtrudedWall(pe.loop, pe.zFloor, zTop - pe.effInCh, false, COL_WALL, false);
+    mb.addExtrudedWall(pe.loop, pe.zFloor, pTopZ - pe.effInCh, false, COL_WALL, false);
     mb.addEdgeLoop2D(pe.loop, pe.zFloor);
 
-    // Pocket floor minus islands and any floor holes
-    const floorCutouts = [...pe.islands.map((isl) => isl.loop), ...pe.floorHoles];
-    mb.addHorizontalFace(pe.loop, floorCutouts, pe.zFloor, true, COL_POCKET_FLOOR);
+    // Emit pocket floor only if NOT a through-pocket
+    if (!pe.isThrough) {
+      const floorCutouts = [
+        ...pe.islands.map((isl) => isl.loop),
+        ...pe.floorPockets.map((fp) => fp.topRimLoop),
+        ...pe.floorHoles,
+      ];
+      mb.addHorizontalFace(pe.loop, floorCutouts, pe.zFloor, true, COL_POCKET_FLOOR);
+    }
 
-    // Islands standing cleanly up to zTop
+    // Islands standing cleanly up to pTopZ (punching any holes OR nested child pockets like Ø48 bearing seat!)
     for (const isl of pe.islands) {
-      mb.addExtrudedWall(isl.loop, pe.zFloor, zTop, true, COL_BOSS_WALL, false);
-      mb.addHorizontalFace(isl.loop, isl.holes, zTop, true, topColor);
-      mb.addEdgeLoop2D(isl.loop, zTop);
+      mb.addExtrudedWall(isl.loop, pe.zFloor, pTopZ, true, COL_BOSS_WALL, false);
+      const islCutouts = [...isl.childPockets.map((cp) => cp.topRimLoop), ...isl.holes];
+      mb.addHorizontalFace(isl.loop, islCutouts, pTopZ, true, topColor);
+      mb.addEdgeLoop2D(isl.loop, pTopZ);
       mb.addEdgeLoop2D(isl.loop, pe.zFloor);
+    }
+  }
+
+  // 5b. Inherited Bottom Pockets (Op 1 flipped pockets visible on underside zMin of Op 2!)
+  for (const bp of inheritedBottomPockets) {
+    mb.addEdgeLoop2D(bp.loop, zMin);
+    mb.addExtrudedWall(bp.loop, zMin, bp.zCeil, false, COL_WALL, false);
+    mb.addEdgeLoop2D(bp.loop, bp.zCeil);
+    const ceilCutouts = [...bp.islands, ...bp.ceilHoles];
+    // Underside pocket ceiling faces DOWNWARD (-Z)
+    mb.addHorizontalFace(bp.loop, ceilCutouts, bp.zCeil, false, COL_POCKET_FLOOR);
+    for (const islLoop of bp.islands) {
+      mb.addExtrudedWall(islLoop, zMin, bp.zCeil, true, COL_BOSS_WALL, false);
+      mb.addHorizontalFace(islLoop, [], zMin, false, COL_BOTTOM);
+      mb.addEdgeLoop2D(islLoop, zMin);
+      mb.addEdgeLoop2D(islLoop, bp.zCeil);
+    }
+  }
+
+  // 5c. Inherited Through-Holes / Through-Bores (Op 1 Ø32 bore carried into Op 2!)
+  for (const ith of inheritedThroughMeshList) {
+    if (ith.zTop > ith.zBot + 0.02) {
+      mb.addExtrudedWall(ith.loop, ith.zBot, ith.zTop, false, COL_HOLE_WALL, false);
+      mb.addEdgeLoop2D(ith.loop, ith.zBot);
+      mb.addEdgeLoop2D(ith.loop, ith.zTop);
+      if (ith.capped) {
+        // Blind from underside until Op 2 faces away the allowance cap
+        mb.addHorizontalFace(ith.loop, [], ith.zTop, false, COL_HOLE_WALL);
+      }
     }
   }
 
@@ -979,10 +1148,10 @@ function addConicalHoleBottom(mb, cx, cy, rad, zTop, zTip, segs, col) {
     const am = (a0 + a1) * 0.5;
     const cm = Math.cos(am), sm = Math.sin(am);
 
-    // Inward-facing conical triangle (pointing upward & inward into hole)
+    // Inward-facing conical triangle (CCW looking down into hole -> normal points upward & inward)
     mb.addTri(
-      cx + c1 * rad, cy + s1 * rad, zTop, -c1 * nr, -s1 * nr, nz,
       cx + c0 * rad, cy + s0 * rad, zTop, -c0 * nr, -s0 * nr, nz,
+      cx + c1 * rad, cy + s1 * rad, zTop, -c1 * nr, -s1 * nr, nz,
       cx, cy, zTip, -cm * nr, -sm * nr, nz,
       col
     );

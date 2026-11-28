@@ -102,6 +102,20 @@ pub fn simulate_source_full(
     Option<ExpandedProgram>,
     Option<OptimizationSummary>,
 ) {
+    simulate_source_with_all_options(source, optimize_tool_changes, resolution, None)
+}
+
+pub fn simulate_source_with_all_options(
+    source: &str,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    Option<ExpandedProgram>,
+    Option<OptimizationSummary>,
+) {
     let (mut report, expanded_opt) = validate_source(source);
     let Some(expanded) = expanded_opt else {
         return (report, None, None, None);
@@ -113,7 +127,7 @@ pub fn simulate_source_full(
     let plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
     } else {
-        compiler_mill3::compile_mill3(&optimized)
+        compiler_mill3::compile_mill3_with_options(&optimized, has_probe.unwrap_or(false))
     };
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
@@ -126,7 +140,7 @@ pub fn compile_program(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: Option<u32>,
 ) -> CompileResult {
-    compile_program_full(source, controller, tooling_map, program_number, None, None)
+    compile_program_with_all_options(source, controller, tooling_map, program_number, None, None, None)
 }
 
 pub fn compile_program_with_options(
@@ -136,7 +150,15 @@ pub fn compile_program_with_options(
     program_number: Option<u32>,
     optimize_tool_changes: Option<bool>,
 ) -> CompileResult {
-    compile_program_full(source, controller, tooling_map, program_number, optimize_tool_changes, None)
+    compile_program_with_all_options(
+        source,
+        controller,
+        tooling_map,
+        program_number,
+        optimize_tool_changes,
+        None,
+        None,
+    )
 }
 
 pub fn compile_program_full(
@@ -146,6 +168,26 @@ pub fn compile_program_full(
     program_number: Option<u32>,
     optimize_tool_changes: Option<bool>,
     resolution: Option<&str>,
+) -> CompileResult {
+    compile_program_with_all_options(
+        source,
+        controller,
+        tooling_map,
+        program_number,
+        optimize_tool_changes,
+        resolution,
+        None,
+    )
+}
+
+pub fn compile_program_with_all_options(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
 ) -> CompileResult {
     let sim_res = SimResolution::from_opt(resolution);
     let (mut report, expanded_opt) = validate_source(source);
@@ -228,7 +270,7 @@ pub fn compile_program_full(
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
-            let plan = compiler_mill3::compile_mill3(&optimized);
+            let plan = compiler_mill3::compile_mill3_with_options(&optimized, has_probe.unwrap_or(false));
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let sim = if optimized.setups.is_empty() {
                 None

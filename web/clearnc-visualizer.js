@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261128-4';
+} from './clearnc-cad.js?v=20261128-5';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -546,10 +546,19 @@ export class ClearNCVisualizer {
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
 
+          <div class="viz-handoff-card" data-el="handoff-card" style="display:none;">
+            <button type="button" class="viz-handoff-hdr" data-el="handoff-hdr">
+              <span data-el="handoff-title">DATUM PICKUP</span>
+              <span data-el="handoff-caret">&#9662;</span>
+            </button>
+            <div class="viz-handoff-body" data-el="handoff-body"></div>
+          </div>
+
           <div class="viz-hud viz-hud-bl">
             <span class="viz-leg"><i style="background:#22c55e"></i>Cut</span>
             <span class="viz-leg"><i style="background:#f59e0b"></i>Rapid</span>
             <span class="viz-leg"><i style="background:#38bdf8"></i>Cycle</span>
+            <span class="viz-leg"><i style="background:#e879f9"></i>Probe</span>
             <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
           </div>
@@ -592,6 +601,11 @@ export class ClearNCVisualizer {
     this.hudCoordsEl = q('[data-el="hud-coords"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
+    this.handoffCardEl = q('[data-el="handoff-card"]');
+    this.handoffHdrEl = q('[data-el="handoff-hdr"]');
+    this.handoffTitleEl = q('[data-el="handoff-title"]');
+    this.handoffCaretEl = q('[data-el="handoff-caret"]');
+    this.handoffBodyEl = q('[data-el="handoff-body"]');
     this.playBtnEl = q('[data-action="play"]');
     this.speedEl = q('[data-el="speed"]');
     this.scrubberEl = q('[data-el="scrubber"]');
@@ -762,6 +776,11 @@ export class ClearNCVisualizer {
       this.onCollisionClick(next);
     });
 
+    this.handoffHdrEl.addEventListener('click', () => {
+      const collapsed = this.handoffCardEl.classList.toggle('collapsed');
+      this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
+    });
+
     // Pointer interaction on top overlay canvas
     this.canvas.addEventListener('mousedown', (e) => {
       const rect = this.canvas.getBoundingClientRect();
@@ -799,7 +818,7 @@ export class ClearNCVisualizer {
         this.millPanY += dy;
       } else {
         this.yaw += dx * 0.008;
-        this.pitch = clamp(this.pitch + dy * 0.008, -0.25, 1.54);
+        this.pitch = clamp(this.pitch + dy * 0.008, -1.54, 1.54);
       }
       this.render();
     });
@@ -1146,6 +1165,31 @@ export class ClearNCVisualizer {
       this.crashPillEl.textContent = `⚠ ${colls.length} CRASH${colls.length === 1 ? '' : 'ES'} DETECTED — Jump`;
     } else {
       this.crashPillEl.style.display = 'none';
+    }
+
+    // Datum Pickup Handoff Card (shown on multi-setup ops with M.handoff)
+    const handoff = setup?.mill?.handoff || null;
+    if (handoff && this.handoffCardEl) {
+      const isProbe = handoff.mode === 'probe';
+      const wo = handoff.work_offset || 'G55';
+      const tag = handoff.from_datum ? ` · ${handoff.from_datum}` : '';
+      this.handoffCardEl.style.display = 'block';
+      this.handoffCardEl.classList.toggle('mode-probe', isProbe);
+      this.handoffCardEl.classList.toggle('mode-manual', !isProbe);
+      this.handoffCardEl.classList.toggle('has-crash', colls.length > 0);
+      this.handoffTitleEl.textContent = isProbe
+        ? `AUTO PROBE · ${wo}${tag}`
+        : `MANUAL PICKUP · ${wo}${tag}`;
+
+      const lines = Array.isArray(handoff.checklist) && handoff.checklist.length > 0
+        ? handoff.checklist
+        : [handoff.flip_note, handoff.manual_note].filter(Boolean);
+      const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      this.handoffBodyEl.innerHTML = lines.length > 0
+        ? `<ol class="viz-handoff-list">${lines.map((l) => `<li>${esc(l.replace(/^\d+\.\s*/, ''))}</li>`).join('')}</ol>`
+        : `<div>${esc(handoff.manual_method || 'Confirm work offset before cutting.')}</div>`;
+    } else if (this.handoffCardEl) {
+      this.handoffCardEl.style.display = 'none';
     }
   }
 
@@ -2028,7 +2072,8 @@ export class ClearNCVisualizer {
       const gl = this.gl;
       if (useCadSolid) {
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
-        const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${this.theme}:${M.stock_min.join(',')}`;
+        const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}`;
+        const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildCadMillMesh(M.cad, M, fullCount, this.theme);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
@@ -2148,6 +2193,10 @@ export class ClearNCVisualizer {
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
+      } else if (s.kind === 'probe') {
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([6, 3]);
       } else if (s.kind === 'rapid') {
         ctx.strokeStyle = 'rgba(245, 158, 11, 0.62)';
         ctx.lineWidth = 1.05;
@@ -2164,50 +2213,114 @@ export class ClearNCVisualizer {
       ctx.moveTo(p0[0], p0[1]);
       ctx.lineTo(p1[0], p1[1]);
       ctx.stroke();
+
+      if (s.kind === 'probe') {
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.arc(p1[0], p1[1], 3.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
 
-    // 6. Animated Cylindrical Cutter + Flute + Shank + Holder (shown when playing, scrubbing, or toolpaths ON or collision)
-    if (activeSeg && (this.showToolpaths || this.playing || activeSeg.collision || fullCount < total)) {
+    // 6. Animated Cylindrical Cutter OR 3D Ruby-Tip Touch Probe
+    if (activeSeg && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
-      const dia = tInfo?.dia_mm || 10;
-      const fluteLen = tInfo?.flute_len_mm || Math.min(24, dia * 2.5);
-      const reach = tInfo?.reach_mm || Math.max(fluteLen + 14, 35);
-      const rPx = Math.max(3, (dia * 0.5) * scale);
+      const isProbeSeg = activeSeg.kind === 'probe' || activeSeg.op_kind === 'datum_pickup' || tInfo?.tool_type === 'touch_probe';
 
-      const pTip = project(toolPos[0], toolPos[1], toolPos[2]);
-      const pFluteTop = project(toolPos[0], toolPos[1], toolPos[2] + fluteLen);
-      const pShankTop = project(toolPos[0], toolPos[1], toolPos[2] + reach);
-      const pHolderTop = project(toolPos[0], toolPos[1], toolPos[2] + reach + 16);
+      if (isProbeSeg) {
+        // Realistic 3D Touch Probe (dark Renishaw body + slim ceramic stylus + glowing ruby-red ball tip)
+        const tipDia = tInfo?.dia_mm || 6;
+        const ballR = Math.max(4.5, (tipDia * 0.5) * scale);
+        const stylusLen = 34;
+        const bodyLen = 28;
+        const pTip = project(toolPos[0], toolPos[1], toolPos[2]);
+        const pStylusTop = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen);
+        const pBodyTop = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + bodyLen);
 
-      ctx.save();
-      ctx.strokeStyle = '#fbbf24';
-      ctx.lineWidth = Math.max(3, rPx * 1.8);
-      ctx.lineCap = 'butt';
-      ctx.beginPath();
-      ctx.moveTo(pTip[0], pTip[1]);
-      ctx.lineTo(pFluteTop[0], pFluteTop[1]);
-      ctx.stroke();
+        ctx.save();
+        // Slim ceramic/steel probe stem
+        ctx.strokeStyle = isDark ? '#e2e8f0' : '#475569';
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(pTip[0], pTip[1]);
+        ctx.lineTo(pStylusTop[0], pStylusTop[1]);
+        ctx.stroke();
 
-      ctx.strokeStyle = isDark ? '#94a3b8' : '#475569';
-      ctx.lineWidth = Math.max(3, rPx * 1.7);
-      ctx.beginPath();
-      ctx.moveTo(pFluteTop[0], pFluteTop[1]);
-      ctx.lineTo(pShankTop[0], pShankTop[1]);
-      ctx.stroke();
+        // Cylindrical Renishaw-style probe head body
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = Math.max(14, ballR * 3.0);
+        ctx.lineCap = 'butt';
+        ctx.beginPath();
+        ctx.moveTo(pStylusTop[0], pStylusTop[1]);
+        ctx.lineTo(pBodyTop[0], pBodyTop[1]);
+        ctx.stroke();
 
-      ctx.strokeStyle = isDark ? '#334155' : '#1e293b';
-      ctx.lineWidth = Math.max(10, rPx * 2.8);
-      ctx.beginPath();
-      ctx.moveTo(pShankTop[0], pShankTop[1]);
-      ctx.lineTo(pHolderTop[0], pHolderTop[1]);
-      ctx.stroke();
+        // Magenta/cyan status ring on probe head
+        const pRingA = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + 5);
+        const pRingB = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + 9);
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = Math.max(15, ballR * 3.1);
+        ctx.beginPath();
+        ctx.moveTo(pRingA[0], pRingA[1]);
+        ctx.lineTo(pRingB[0], pRingB[1]);
+        ctx.stroke();
 
-      ctx.fillStyle = activeSeg.collision ? '#ef4444' : '#38bdf8';
-      ctx.beginPath();
-      ctx.arc(pTip[0], pTip[1], 3.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+        // Ruby-red sphere stylus tip with specular highlight
+        ctx.fillStyle = '#f43f5e';
+        ctx.strokeStyle = '#fda4af';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(pTip[0], pTip[1], ballR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(pTip[0] - ballR * 0.3, pTip[1] - ballR * 0.3, Math.max(1.2, ballR * 0.28), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else {
+        const dia = tInfo?.dia_mm || 10;
+        const fluteLen = tInfo?.flute_len_mm || Math.min(24, dia * 2.5);
+        const reach = tInfo?.reach_mm || Math.max(fluteLen + 14, 35);
+        const rPx = Math.max(3, (dia * 0.5) * scale);
+
+        const pTip = project(toolPos[0], toolPos[1], toolPos[2]);
+        const pFluteTop = project(toolPos[0], toolPos[1], toolPos[2] + fluteLen);
+        const pShankTop = project(toolPos[0], toolPos[1], toolPos[2] + reach);
+        const pHolderTop = project(toolPos[0], toolPos[1], toolPos[2] + reach + 16);
+
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = Math.max(3, rPx * 1.8);
+        ctx.lineCap = 'butt';
+        ctx.beginPath();
+        ctx.moveTo(pTip[0], pTip[1]);
+        ctx.lineTo(pFluteTop[0], pFluteTop[1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = isDark ? '#94a3b8' : '#475569';
+        ctx.lineWidth = Math.max(3, rPx * 1.7);
+        ctx.beginPath();
+        ctx.moveTo(pFluteTop[0], pFluteTop[1]);
+        ctx.lineTo(pShankTop[0], pShankTop[1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = isDark ? '#334155' : '#1e293b';
+        ctx.lineWidth = Math.max(10, rPx * 2.8);
+        ctx.beginPath();
+        ctx.moveTo(pShankTop[0], pShankTop[1]);
+        ctx.lineTo(pHolderTop[0], pHolderTop[1]);
+        ctx.stroke();
+
+        ctx.fillStyle = activeSeg.collision ? '#ef4444' : '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(pTip[0], pTip[1], 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
     // 7. Pulsing Red 3D Crash Markers

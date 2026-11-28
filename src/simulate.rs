@@ -273,6 +273,21 @@ pub enum CadMillEvent {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CadInheritedPocket {
+    pub boundary: CadContour2D,
+    pub islands: Vec<CadContour2D>,
+    pub z_bottom: f64,
+    pub z_top: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CadInheritedHole {
+    pub x: f64,
+    pub y: f64,
+    pub dia: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CadMillModel {
     pub stock_form: String,
@@ -281,6 +296,25 @@ pub struct CadMillModel {
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
     pub events: Vec<CadMillEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_outer: Option<CadContour2D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_z_split: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_bottom_pockets: Vec<CadInheritedPocket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_through_holes: Vec<CadInheritedHole>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupHandoffInfo {
+    pub mode: String,
+    pub work_offset: String,
+    pub from_datum: String,
+    pub flip_note: String,
+    pub manual_method: String,
+    pub manual_note: String,
+    pub checklist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +334,8 @@ pub struct MillSimData {
     pub step_snapshots: Vec<MillStepSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad: Option<CadMillModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<SetupHandoffInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,6 +398,14 @@ pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> Simulation
     simulate_program_with_resolution(prog, plan, SimResolution::High)
 }
 
+#[derive(Debug, Clone)]
+struct FinishedMillSetupGeom {
+    outer: Option<CadContour2D>,
+    pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64)>, // (boundary, islands, z_top, z_bottom)
+    holes: Vec<(f64, f64, f64, f64)>,                          // (x, y, dia, depth)
+    removed_top_alw: f64,
+}
+
 pub fn simulate_program_with_resolution(
     prog: &ExpandedProgram,
     plan: &MotionPlan,
@@ -370,6 +414,7 @@ pub fn simulate_program_with_resolution(
     let tools = build_tool_info(prog);
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
+    let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
 
     for (idx, sm) in plan.setups.iter().enumerate() {
         let Some(exp_setup) = prog.setups.get(idx) else {
@@ -379,7 +424,16 @@ pub fn simulate_program_with_resolution(
             let s = simulate_lathe_setup(prog, exp_setup, sm, &tools, res, &mut all_collisions);
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
-            let s = simulate_mill_setup(prog, exp_setup, sm, &tools, res, &mut all_collisions);
+            let (s, fin) = simulate_mill_setup(
+                prog,
+                exp_setup,
+                sm,
+                &tools,
+                res,
+                &finished_mill,
+                &mut all_collisions,
+            );
+            finished_mill.insert(sm.index, fin);
             setups.push(s);
         }
     }
@@ -455,7 +509,9 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
             .and_then(EvalVal::as_str)
             .unwrap_or("tool")
             .to_string();
-        let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
+        let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+            .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+            .map(r2);
         let flute_len_mm = q_val(tf.get("flute_len"), &[Dimension::Length]).map(r2);
         let reach_mm = q_val(tf.get("reach"), &[Dimension::Length])
             .or_else(|| q_val(tf.get("max_depth"), &[Dimension::Length]))
@@ -996,9 +1052,29 @@ fn simulate_mill_setup(
     sm: &SetupMotion,
     tools: &BTreeMap<String, SimToolInfo>,
     res: SimResolution,
+    prev_finished: &HashMap<usize, FinishedMillSetupGeom>,
     all_collisions: &mut Vec<SimCollision>,
-) -> SetupSimulation {
-    let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm);
+) -> (SetupSimulation, FinishedMillSetupGeom) {
+    let from_setup_idx = exp_setup
+        .workholding
+        .get("from_setup")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round() as usize)
+        .or_else(|| {
+            if exp_setup.orientation == "-Z" && sm.index > 1 {
+                Some(sm.index - 1)
+            } else {
+                None
+            }
+        });
+    let prev_geom = from_setup_idx.and_then(|i| prev_finished.get(&i));
+    let flip_mode = exp_setup
+        .workholding
+        .get("flip")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("180deg_about_x");
+
+    let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm, prev_geom);
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
     let sy = (stock_max[1] - stock_min[1]).max(1.0);
     let max_n = res.mill_max_cells();
@@ -1055,6 +1131,7 @@ fn simulate_mill_setup(
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<MillStepSnapshot> = Vec::new();
     let mut cad_events: Vec<CadMillEvent> = Vec::new();
+    let mut handoff_info: Option<SetupHandoffInfo> = None;
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
 
@@ -1085,6 +1162,30 @@ fn simulate_mill_setup(
 
         if mv.kind == "pause" {
             let reason = mv.meta["reason"].as_str().map(str::to_string);
+            if mv.op_kind == "datum_pickup" && handoff_info.is_none() {
+                let checklist = mv
+                    .meta
+                    .get("checklist")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| it.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                handoff_info = Some(SetupHandoffInfo {
+                    mode: mv.meta["mode"].as_str().unwrap_or("manual").to_string(),
+                    work_offset: mv.meta["work_offset"]
+                        .as_str()
+                        .unwrap_or(&sm.work_offset)
+                        .to_string(),
+                    from_datum: mv.meta["from_datum"].as_str().unwrap_or("").to_string(),
+                    flip_note: mv.meta["flip_note"].as_str().unwrap_or("").to_string(),
+                    manual_method: mv.meta["manual_method"].as_str().unwrap_or("").to_string(),
+                    manual_note: mv.meta["manual_note"].as_str().unwrap_or("").to_string(),
+                    checklist,
+                });
+            }
             let mut released_names = Vec::new();
             if mv.op_kind == "clamp_swap" {
                 let rel_opt = swap_releases.get(swap_cursor).cloned().flatten();
@@ -1140,7 +1241,10 @@ fn simulate_mill_setup(
 
         let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
         let tool_dia = tool_fields
-            .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+            .and_then(|tf| {
+                q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                    .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+            })
             .unwrap_or(10.0);
         let tool_r = (tool_dia / 2.0).max(0.5);
         let tip_shape = ToolTipShape::from_tool_fields(tool_fields, tool_r);
@@ -1156,6 +1260,7 @@ fn simulate_mill_setup(
             "arc_cw" => "arc_cw",
             "arc_ccw" => "arc_ccw",
             "cycle_drill" | "cycle_peck" | "cycle_tap" => "drill",
+            "probe" => "probe",
             _ => continue,
         };
 
@@ -1497,15 +1602,73 @@ fn simulate_mill_setup(
     } else {
         ("block".to_string(), None)
     };
+    let (inherited_outer, inherited_z_split, inherited_bottom_pockets, inherited_through_holes) =
+        if let Some(pg) = prev_geom {
+            let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
+                .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
+                .unwrap_or_else(|| stock_min[2].abs().max(1.0));
+            let inh_outer = pg.outer.as_ref().map(|c| flip_cad_contour(c, flip_mode));
+            let inh_z_split = if inh_outer.is_some() { Some(0.0) } else { None };
+            let mut bottom_pockets = Vec::new();
+            let mut through_holes: Vec<CadInheritedHole> = Vec::new();
+            for (bnd, isls, z_top, z_bot) in &pg.pockets {
+                let depth = (z_top - z_bot).max(0.0);
+                if depth >= part_h - 0.1 {
+                    if let CadContour2D::Circle { cx, cy, dia } = bnd {
+                        if isls.is_empty() {
+                            let (fx, fy) = flip_xy(*cx, *cy, flip_mode);
+                            through_holes.push(CadInheritedHole {
+                                x: r2(fx),
+                                y: r2(fy),
+                                dia: r2(*dia),
+                            });
+                        }
+                    }
+                } else if depth > 0.1 {
+                    bottom_pockets.push(CadInheritedPocket {
+                        boundary: flip_cad_contour(bnd, flip_mode),
+                        islands: isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect(),
+                        z_bottom: r2(-part_h),
+                        z_top: r2(-part_h + depth),
+                    });
+                }
+            }
+            for &(hx, hy, dia, depth) in &pg.holes {
+                if depth >= part_h - 0.1 {
+                    let (fx, fy) = flip_xy(hx, hy, flip_mode);
+                    let dup = through_holes
+                        .iter()
+                        .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                    if !dup {
+                        through_holes.push(CadInheritedHole {
+                            x: r2(fx),
+                            y: r2(fy),
+                            dia: r2(dia),
+                        });
+                    }
+                }
+            }
+            (inh_outer, inh_z_split, bottom_pockets, through_holes)
+        } else {
+            (None, None, Vec::new(), Vec::new())
+        };
+
+    // Summarize finished geometry of this setup for downstream setups
+    let fin_geom = summarize_finished_mill_geom(stock_max[2], &cad_events);
+
     let cad_model = CadMillModel {
         stock_form: cad_stock_form,
         stock_dia_mm: cad_stock_dia,
         stock_min: [r2(stock_min[0]), r2(stock_min[1]), r2(stock_min[2])],
         stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
         events: cad_events,
+        inherited_outer,
+        inherited_z_split,
+        inherited_bottom_pockets,
+        inherited_through_holes,
     };
 
-    SetupSimulation {
+    let sim_out = SetupSimulation {
         setup_index: sm.index,
         title: sm.title.clone(),
         orientation: sm.orientation.clone(),
@@ -1527,7 +1690,126 @@ fn simulate_mill_setup(
             clamps,
             step_snapshots,
             cad: Some(cad_model),
+            handoff: handoff_info,
         }),
+    };
+    (sim_out, fin_geom)
+}
+
+fn flip_xy(x: f64, y: f64, flip: &str) -> (f64, f64) {
+    if flip == "180deg_about_y" {
+        (r2(-x), r2(y))
+    } else {
+        (r2(x), r2(-y))
+    }
+}
+
+fn flip_cad_contour(c: &CadContour2D, flip: &str) -> CadContour2D {
+    match c {
+        CadContour2D::Rect { cx, cy, w, h, corner_rad } => {
+            let (fx, fy) = flip_xy(*cx, *cy, flip);
+            CadContour2D::Rect {
+                cx: fx,
+                cy: fy,
+                w: *w,
+                h: *h,
+                corner_rad: *corner_rad,
+            }
+        }
+        CadContour2D::Circle { cx, cy, dia } => {
+            let (fx, fy) = flip_xy(*cx, *cy, flip);
+            CadContour2D::Circle {
+                cx: fx,
+                cy: fy,
+                dia: *dia,
+            }
+        }
+        CadContour2D::Polygon { pts } => {
+            let flipped: Vec<[f64; 2]> = pts
+                .iter()
+                .rev()
+                .map(|p| {
+                    let (fx, fy) = flip_xy(p[0], p[1], flip);
+                    [fx, fy]
+                })
+                .collect();
+            CadContour2D::Polygon { pts: flipped }
+        }
+    }
+}
+
+fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> FinishedMillSetupGeom {
+    let mut outer: Option<CadContour2D> = None;
+    let mut final_top_z = initial_z_top;
+    // Preserve pocket insertion order while deduplicating by boundary JSON
+    let mut pocket_order: Vec<String> = Vec::new();
+    let mut pocket_map: HashMap<String, (CadContour2D, Vec<CadContour2D>, f64, f64)> = HashMap::new();
+    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64)> = HashMap::new();
+
+    for ev in events {
+        match ev {
+            CadMillEvent::Face { z_new, .. } => {
+                if *z_new < final_top_z {
+                    final_top_z = *z_new;
+                }
+            }
+            CadMillEvent::OuterProfile { contour, .. } => {
+                outer = Some(contour.clone());
+            }
+            CadMillEvent::Pocket {
+                boundary,
+                islands,
+                z_top,
+                z_bottom,
+                ..
+            } => {
+                let key = serde_json::to_string(boundary).unwrap_or_default();
+                if let Some(entry) = pocket_map.get_mut(&key) {
+                    entry.2 = entry.2.max(*z_top);
+                    entry.3 = entry.3.min(*z_bottom);
+                    if !islands.is_empty() {
+                        entry.1 = islands.clone();
+                    }
+                } else {
+                    pocket_order.push(key.clone());
+                    pocket_map.insert(key, (boundary.clone(), islands.clone(), *z_top, *z_bottom));
+                }
+            }
+            CadMillEvent::Hole {
+                x,
+                y,
+                depth,
+                dia,
+                hole_kind,
+                ..
+            } => {
+                if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap") {
+                    let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                    hole_map
+                        .entry(key)
+                        .and_modify(|e| {
+                            e.2 = e.2.max(*dia);
+                            e.3 = e.3.max(*depth);
+                        })
+                        .or_insert((*x, *y, *dia, *depth));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pockets = pocket_order
+        .into_iter()
+        .filter_map(|k| pocket_map.remove(&k))
+        .collect();
+    let mut holes: Vec<(f64, f64, f64, f64)> = hole_map.into_values().collect();
+    holes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    FinishedMillSetupGeom {
+        outer,
+        pockets,
+        holes,
+        removed_top_alw: (initial_z_top - final_top_z).max(0.0),
     }
 }
 
@@ -1541,6 +1823,7 @@ fn infer_mill_stock_box(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
     sm: &SetupMotion,
+    prev_geom: Option<&FinishedMillSetupGeom>,
 ) -> ([f64; 3], [f64; 3]) {
     let mut face_top: Option<f64> = None;
     let mut op_z_top: Option<f64> = None;
@@ -1563,7 +1846,14 @@ fn infer_mill_stock_box(
             let sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
             let sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
-            return ([-sx / 2.0, -sy / 2.0, z_top - sz], [sx / 2.0, sy / 2.0, z_top]);
+            let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
+                -pt_h
+            } else if let Some(pg) = prev_geom {
+                z_top - (sz - pg.removed_top_alw).max(1.0)
+            } else {
+                z_top - sz
+            };
+            return ([-sx / 2.0, -sy / 2.0, z_min], [sx / 2.0, sy / 2.0, z_top]);
         }
     }
 
@@ -2157,5 +2447,216 @@ setup "Op1" {
         let pos_flats = flats_cad.events.iter().filter(|e| matches!(e, CadMillEvent::FlatCut { y_plane, .. } if (*y_plane - 15.0).abs() < 0.1)).count();
         let neg_flats = flats_cad.events.iter().filter(|e| matches!(e, CadMillEvent::FlatCut { y_plane, .. } if (*y_plane + 15.0).abs() < 0.1)).count();
         assert!(pos_flats >= 6 && neg_flats >= 6, "Expected progressive flat cuts on both sides, got +15:{pos_flats} -15:{neg_flats}");
+    }
+
+    #[test]
+    fn bearing_mount_plate_two_sided_manual_and_probe_modes_and_cad_carryover() {
+        use crate::{compile_program_with_all_options, CompiledGcode};
+
+        let src = example("bearing_plate_two_sided_mill3.cnc");
+
+        // 1. Manual Pickup mode (has_probe: false)
+        let man = compile_program_with_all_options(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            Some(false),
+        );
+        assert!(man.ok, "Manual mode failed:\n{}", man.validation.format_human());
+        let man_sim = man.simulation.as_ref().expect("manual simulation");
+        assert!(man_sim.ok && man_sim.collision_count == 0, "Manual collisions: {:?}", man_sim.collisions);
+        assert_eq!(man_sim.setups.len(), 2);
+
+        let Some(CompiledGcode::Setups(ref man_nc)) = man.gcode else {
+            panic!("expected VMC setups");
+        };
+        let op2_man_nc = &man_nc["setup_2"];
+        assert!(op2_man_nc.contains("G55"), "Op 2 NC should use G55:\n{op2_man_nc}");
+        assert!(op2_man_nc.contains("M00 (CONFIRM G55 DATUM PICKUP BEFORE CUTTING OP 2)"), "Missing M00 pickup:\n{op2_man_nc}");
+        assert!(op2_man_nc.contains("(1. FLIP PLATE 180 DEG ABOUT X"), "Missing manual checklist:\n{op2_man_nc}");
+        assert!(!op2_man_nc.contains("G65"), "Manual mode must NOT emit Renishaw G65 probe cycles:\n{op2_man_nc}");
+
+        let op2_man_mill = man_sim.setups[1].mill.as_ref().expect("Op 2 mill data");
+        let handoff_man = op2_man_mill.handoff.as_ref().expect("Op 2 manual handoff");
+        assert_eq!(handoff_man.mode, "manual");
+        assert_eq!(handoff_man.work_offset, "G55");
+        assert_eq!(handoff_man.from_datum, "D_CENTER_BORE");
+        assert!(handoff_man.checklist.len() >= 3);
+        assert!(!man_sim.setups[1].segments.iter().any(|s| s.kind == "probe"));
+
+        let cad2 = op2_man_mill.cad.as_ref().expect("Op 2 CAD model");
+        assert!(cad2.inherited_outer.is_some(), "Op 2 should inherit Op 1 outer_profile");
+        assert_eq!(cad2.inherited_z_split, Some(0.0));
+        assert_eq!(cad2.inherited_bottom_pockets.len(), 2, "Expected 2 flipped relief pockets on Op 2 underside");
+        for bp in &cad2.inherited_bottom_pockets {
+            assert!((bp.z_bottom - (-20.0)).abs() < 0.05);
+            assert!((bp.z_top - (-12.0)).abs() < 0.05);
+        }
+        assert!(
+            cad2.inherited_through_holes.iter().any(|h| (h.dia - 32.0).abs() < 0.1 && h.x.abs() < 0.1 && h.y.abs() < 0.1),
+            "Expected inherited Ø32mm central through-bore, got {:?}",
+            cad2.inherited_through_holes
+        );
+
+        // 2. With Probe mode (has_probe: true)
+        let prb = compile_program_with_all_options(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            Some(true),
+        );
+        assert!(prb.ok, "Probe mode failed:\n{}", prb.validation.format_human());
+        let prb_sim = prb.simulation.as_ref().expect("probe simulation");
+        assert!(prb_sim.ok && prb_sim.collision_count == 0, "Probe collisions: {:?}", prb_sim.collisions);
+
+        let Some(CompiledGcode::Setups(ref prb_nc)) = prb.gcode else {
+            panic!("expected VMC setups");
+        };
+        let op2_prb_nc = &prb_nc["setup_2"];
+        assert!(op2_prb_nc.contains("G55"), "Op 2 probe NC should use G55:\n{op2_prb_nc}");
+        assert!(op2_prb_nc.contains("G65 P9832"), "Missing Renishaw probe ON:\n{op2_prb_nc}");
+        assert!(op2_prb_nc.contains("G65 P9814 D32. H0.05 S55"), "Missing Renishaw bore probe:\n{op2_prb_nc}");
+        assert!(op2_prb_nc.contains("G65 P9811 Z4.5 S55"), "Missing Renishaw Z surface probe:\n{op2_prb_nc}");
+        assert!(op2_prb_nc.contains("G65 P9833"), "Missing Renishaw probe OFF:\n{op2_prb_nc}");
+
+        let probe_segs = prb_sim.setups[1]
+            .segments
+            .iter()
+            .filter(|s| s.kind == "probe" && s.op_kind == "datum_pickup")
+            .count();
+        assert!(probe_segs >= 8, "Expected 3D probe touch segments, got {probe_segs}");
+        let op2_prb_mill = prb_sim.setups[1].mill.as_ref().expect("Op 2 probe mill data");
+        let handoff_prb = op2_prb_mill.handoff.as_ref().expect("Op 2 probe handoff");
+        assert_eq!(handoff_prb.mode, "probe");
+        assert_eq!(op2_prb_mill.cad.as_ref().unwrap().inherited_bottom_pockets.len(), 2);
+        assert!(!op2_prb_mill.cad.as_ref().unwrap().inherited_through_holes.is_empty());
+
+        // 3. Sensor_Bracket_VMC Op 2 also inherits Op 1 outer profile + underside pocket cleanly
+        let brk = compile_program_with_all_options(
+            &example("sensor_bracket_mill3.cnc"),
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            Some(false),
+        );
+        assert!(brk.ok, "{}", brk.validation.format_human());
+        let brk_cad2 = brk.simulation.unwrap().setups[1].mill.as_ref().unwrap().cad.clone().unwrap();
+        assert!(brk_cad2.inherited_outer.is_some());
+        assert_eq!(brk_cad2.inherited_z_split, Some(0.0));
+        assert_eq!(brk_cad2.inherited_bottom_pockets.len(), 1);
+    }
+
+    #[test]
+    fn cross_setup_safety_rules_m10_m11_m12_block_invalid_programs() {
+        use crate::validate_source;
+
+        // 1. CNC-M10: missing datum_tag reference
+        let bad_m10 = r#"clearnc v1
+program "BadDatumRef" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+  tool prb  { type: touch_probe, tip_dia: 6mm, reach: 60mm }
+}
+contour p { rect center: (0mm, 0mm), size: (40mm, 40mm) }
+setup "Op 1" (axis: +Z) {
+  datum { x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Pocket" {
+    pocket { tool: em10, boundary: p, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1000 mm/min }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x" }
+  datum { work_offset: "G55", xy_from_datum: "NON_EXISTENT_DATUM", part_thickness: 20mm, x_zero: datum_bore, y_zero: datum_bore, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Pickup" {
+    datum_pickup { work_offset: "G55", from_datum: "NON_EXISTENT_DATUM", feature_type: bore, probe_tool: prb }
+  }
+}
+"#;
+        let (rep_m10, _) = validate_source(bad_m10);
+        assert!(!rep_m10.ok());
+        assert!(
+            rep_m10.diagnostics.iter().any(|d| d.code == "CNC-M10" && d.rule == "missing_datum_reference"),
+            "Expected CNC-M10 missing_datum_reference, got:\n{}",
+            rep_m10.format_human()
+        );
+
+        // 2. CNC-M11: two-sided pocket breakthrough (12mm Op1 + 9mm Op2 >= 20mm - 0.5mm at overlapping XY after flip)
+        let bad_m11 = r#"clearnc v1
+program "Breakthrough" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+}
+contour p_top { rect center: (0mm, 15mm), size: (40mm, 24mm) }
+contour p_bot { rect center: (0mm, -15mm), size: (40mm, 24mm) }
+setup "Op 1" (axis: +Z) {
+  datum { x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "TopPocket" {
+    pocket { tool: em10, boundary: p_top, datum_tag: "D_POCKET", z_top: 0mm, z_bottom: -12mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x" }
+  datum { work_offset: "G55", part_thickness: 20mm, x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "BackPocketCrash" {
+    pocket { tool: em10, boundary: p_bot, z_top: 0mm, z_bottom: -9mm, step_down: 3mm, speed: 8000 rpm, feed: 1000 mm/min }
+  }
+}
+"#;
+        let (rep_m11, _) = validate_source(bad_m11);
+        assert!(!rep_m11.ok());
+        assert!(
+            rep_m11.diagnostics.iter().any(|d| d.code == "CNC-M11" && d.rule == "cross_setup_breakthrough"),
+            "Expected CNC-M11 cross_setup_breakthrough, got:\n{}",
+            rep_m11.format_human()
+        );
+
+        // 3. CNC-M12: datum_pickup after cutting op + wrong probe_tool type
+        let bad_m12 = r#"clearnc v1
+program "BadPickupOrder" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 80mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+}
+contour p { rect center: (0mm, 0mm), size: (40mm, 40mm) }
+setup "Op 1" (axis: +Z) {
+  datum { x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Pocket" {
+    pocket { tool: em10, boundary: p, datum_tag: "D_A", z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1000 mm/min }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  datum { work_offset: "G55", x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "CutFirst" {
+    pocket { tool: em10, boundary: p, z_top: 0mm, z_bottom: -3mm, step_down: 3mm, speed: 8000 rpm, feed: 1000 mm/min }
+  }
+  step "LatePickup" {
+    datum_pickup { work_offset: "G55", from_datum: "D_A", feature_type: bore, probe_tool: em10 }
+  }
+}
+"#;
+        let (rep_m12, _) = validate_source(bad_m12);
+        assert!(!rep_m12.ok());
+        let m12_count = rep_m12
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CNC-M12" && d.rule == "datum_pickup_order_or_probe")
+            .count();
+        assert_eq!(m12_count, 2, "Expected both order and probe_tool type CNC-M12 errors:\n{}", rep_m12.format_human());
     }
 }

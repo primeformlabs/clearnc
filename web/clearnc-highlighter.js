@@ -11,7 +11,7 @@ export const KEYWORDS = new Set([
   // geometry / transform / modifiers
   'start', 'line', 'arc', 'rect', 'circle', 'from', 'to', 'cw', 'ccw',
   'chamfer', 'fillet', 'mirror_x', 'mirror_y', 'bolt_circle', 'grid',
-  'helix', 'ramp', 'plunge', 'clamp', 'touch_center',
+  'helix', 'ramp', 'plunge', 'clamp', 'touch_center', 'touch_probe',
 ]);
 
 export const OPERATIONS = new Set([
@@ -21,6 +21,7 @@ export const OPERATIONS = new Set([
   'face_mill', 'level_rough', 'pocket', 'rest_pocket',
   'profile_outside', 'profile_inside', 'slot', 'spot_drill',
   'countersink', 'bore', 'edge_break', 'surface_finish', 'clamp_swap',
+  'datum_pickup',
 ]);
 
 export const BOOLEANS = new Set(['true', 'false']);
