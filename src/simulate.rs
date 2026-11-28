@@ -3238,4 +3238,70 @@ setup "Op 2" (axis: -Z) {
             .count();
         assert_eq!(m12_count, 2, "Expected both order and probe_tool type CNC-M12 errors:\n{}", rep_m12.format_human());
     }
+
+    #[test]
+    fn concentric_annular_oring_groove_cuts_smooth_circular_rings_with_zero_mid_level_hops() {
+        use crate::compile_program_with_all_options;
+
+        let src = example("bearing_plate_two_sided_mill3.cnc");
+        let res = compile_program_with_all_options(
+            &src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("high"),
+            Some(false),
+        );
+        assert!(res.ok, "{}", res.validation.format_human());
+        let sim = res.simulation.as_ref().expect("sim");
+        assert!(sim.ok && sim.collision_count == 0, "Collisions: {:?}", sim.collisions);
+
+        let op2 = &sim.setups[1];
+        let oring_segs: Vec<_> = op2
+            .segments
+            .iter()
+            .filter(|s| s.step_title.contains("O-ring"))
+            .collect();
+        assert!(!oring_segs.is_empty(), "Expected O-ring groove segments");
+
+        // Group cutting moves by Z depth level and ensure zero rapid hops inside each Z level
+        let mut cut_count = 0usize;
+        let mut active_z: Option<f64> = None;
+        let mut z_levels_seen = 0usize;
+        let mut saw_cut_in_level = false;
+
+        for seg in &oring_segs {
+            if seg.kind == "cut" {
+                cut_count += 1;
+                let r_to = seg.to[0].hypot(seg.to[1]);
+                assert!(
+                    (27.4..=28.6).contains(&r_to),
+                    "O-ring cut endpoint ({:.2}, {:.2}) radius {:.2} outside [27.4, 28.6]",
+                    seg.to[0],
+                    seg.to[1],
+                    r_to
+                );
+                let z = seg.to[2];
+                if active_z.is_none() || (active_z.unwrap() - z).abs() > 0.1 {
+                    active_z = Some(z);
+                    z_levels_seen += 1;
+                }
+                saw_cut_in_level = true;
+            } else if seg.kind == "rapid" && saw_cut_in_level {
+                // Only an exit retract up to retract_z (>= 25mm) is allowed after cutting begins
+                if seg.to[2] >= 25.0 {
+                    saw_cut_in_level = false;
+                } else {
+                    panic!(
+                        "Unexpected mid-level rapid hop inside O-ring groove Z={:?}: {:?}",
+                        active_z, seg
+                    );
+                }
+            }
+        }
+        assert_eq!(z_levels_seen, 2, "Expected 2 Z levels (-1.5mm and -3.0mm)");
+        // 2 Z levels * (1 plunge + 48 inner segs + 1 radial step + 48 outer segs) = 196 cuts
+        assert!(cut_count >= 190 && cut_count <= 210, "Unexpected O-ring cut count: {cut_count}");
+    }
 }

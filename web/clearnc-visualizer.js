@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261128-6';
+} from './clearnc-cad.js?v=20261128-7';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -463,6 +463,7 @@ export class ClearNCVisualizer {
     this._confirmedCheckpoints = new Set();
     this._activeCheckpointSegIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
+    this._pendingNextSetupIdx = -1;
 
     // Camera state (3D Mill)
     this.yaw = -0.66;
@@ -768,6 +769,7 @@ export class ClearNCVisualizer {
       if (this.playPos <= 0.01) {
         this._confirmedCheckpoints.clear();
       }
+      this._pendingNextSetupIdx = -1;
       this._dismissedCheckpointSegIdx = -1;
       this._syncCheckpointPanel();
       this._notifyCurrentStep();
@@ -800,6 +802,7 @@ export class ClearNCVisualizer {
 
     this.cpConfirmBtnEl?.addEventListener('click', () => this._confirmActiveCheckpoint());
     this.cpDismissBtnEl?.addEventListener('click', () => {
+      this._pendingNextSetupIdx = -1;
       this._dismissedCheckpointSegIdx = this._activeCheckpointSegIdx;
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
     });
@@ -904,6 +907,7 @@ export class ClearNCVisualizer {
       this._confirmedCheckpoints.clear();
       this._activeCheckpointSegIdx = -1;
       this._dismissedCheckpointSegIdx = -1;
+      this._pendingNextSetupIdx = -1;
     }
 
     if (!this.simulation || !Array.isArray(this.simulation.setups) || this.simulation.setups.length === 0) {
@@ -977,6 +981,7 @@ export class ClearNCVisualizer {
     this._confirmedCheckpoints.clear();
     this._activeCheckpointSegIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
+    this._pendingNextSetupIdx = -1;
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
@@ -997,6 +1002,7 @@ export class ClearNCVisualizer {
     if (!setup) return;
 
     this.pause();
+    this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     const segs = setup.segments || [];
     let lastSegIdx = -1;
@@ -1018,6 +1024,7 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
     }
     this.pause();
+    this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this.focusedCollision = collision;
     const total = this._activeSetup()?.segments?.length || 0;
@@ -1032,17 +1039,31 @@ export class ClearNCVisualizer {
     if (this.playing) {
       this.pause();
     } else {
+      const setups = this.simulation?.setups || [];
+      if (setups.length === 0) return;
+
+      // Pressing Play while stopped on an inter-setup Cycle Start or segment checkpoint confirms & resumes
+      if (this._pendingNextSetupIdx >= 0 || this._activeCheckpointSegIdx >= 0) {
+        this._confirmActiveCheckpoint();
+        return;
+      }
+
       const total = this._activeSetup()?.segments?.length || 0;
       if (total === 0) return;
       if (this.playPos >= total - 0.01) {
+        const atLastSetup = this.setupIdx >= setups.length - 1;
+        if (atLastSetup && setups.length > 1) {
+          this.setupIdx = 0;
+          this._carveCacheKey = '';
+          this._glMeshKey = '';
+          this._glFixtureKey = '';
+        }
         this.playPos = 0;
         this._confirmedCheckpoints.clear();
         this._activeCheckpointSegIdx = -1;
         this._dismissedCheckpointSegIdx = -1;
-      } else if (this._activeCheckpointSegIdx >= 0) {
-        // Pressing Play directly while stopped on a checkpoint also confirms & resumes
-        this._confirmActiveCheckpoint();
-        return;
+        this._pendingNextSetupIdx = -1;
+        this._updateChrome();
       }
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
       this.playing = true;
@@ -1053,6 +1074,32 @@ export class ClearNCVisualizer {
   }
 
   _confirmActiveCheckpoint() {
+    // 1. Inter-setup transition confirmation (Op N complete -> Cycle Start Op N+1)
+    if (this._pendingNextSetupIdx >= 0 && this.simulation?.setups?.[this._pendingNextSetupIdx]) {
+      this.setupIdx = this._pendingNextSetupIdx;
+      this._pendingNextSetupIdx = -1;
+      this._carveCacheKey = '';
+      this._glMeshKey = '';
+      this._glFixtureKey = '';
+      this._confirmedCheckpoints.clear();
+      this._activeCheckpointSegIdx = -1;
+      this._dismissedCheckpointSegIdx = -1;
+      this.playPos = 0;
+      if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
+      this._updateChrome();
+      const nextTotal = this._activeSetup()?.segments?.length || 0;
+      if (nextTotal > 0) {
+        this.playing = true;
+        this._lastTs = performance.now();
+        this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
+        this.playBtnEl.classList.add('active');
+      }
+      this._notifyCurrentStep();
+      this.render();
+      return;
+    }
+
+    // 2. Intra-setup checkpoint confirmation (reclamp / locate_datum / guided_capture / clamp_swap)
     const setup = this._activeSetup();
     const segs = setup?.segments || [];
     const total = segs.length;
@@ -1068,7 +1115,12 @@ export class ClearNCVisualizer {
     this._dismissedCheckpointSegIdx = -1;
     if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
 
-    // Force immediate 3D fixture & solid refresh (e.g. jaws closing on reseat, clamps releasing)
+    // Advance past this checkpoint segment so fixture/datum changes apply RIGHT on click!
+    if (this.playPos < idx + 1) {
+      this.playPos = Math.min(total, idx + 1);
+    }
+
+    // Force immediate 3D fixture & solid refresh (jaws snap closed, clamps vanish, datum markers light up)
     this._glFixtureKey = '';
     this._glMeshKey = '';
 
@@ -1078,11 +1130,78 @@ export class ClearNCVisualizer {
       this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
       this.playBtnEl.classList.add('active');
     }
+    this.scrubberEl.value = String(Math.floor(this.playPos));
+    this._notifyCurrentStep();
     this.render();
+  }
+
+  _effectiveFixtureCount(setup, fullCount) {
+    const segs = setup?.segments || [];
+    const idx = Math.floor(this.playPos);
+    if (
+      idx >= 0 &&
+      idx < segs.length &&
+      fullCount === idx &&
+      segs[idx]?.checkpoint &&
+      !this._confirmedCheckpoints.has(`${this.setupIdx}:${idx}`)
+    ) {
+      return idx - 1;
+    }
+    return fullCount;
   }
 
   _syncCheckpointPanel() {
     if (!this.cpPanelEl) return;
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    // 1. Setup Transition / Cycle Start Panel between consecutive setups
+    if (this._pendingNextSetupIdx >= 0) {
+      const setups = this.simulation?.setups || [];
+      const curSetup = this._activeSetup();
+      const nextSetup = setups[this._pendingNextSetupIdx];
+      if (curSetup && nextSetup) {
+        const curWO = curSetup.mill?.work_offset || curSetup.mill?.handoff?.work_offset || `G5${3 + curSetup.setup_index}`;
+        const nextWO = nextSetup.mill?.work_offset || nextSetup.mill?.handoff?.work_offset || `G5${3 + nextSetup.setup_index}`;
+        const woSuffix = curWO && nextWO ? ` · ${curWO} → ${nextWO}` : '';
+
+        const whType = nextSetup.mill?.workholding_type || '';
+        const whNames = {
+          vise: 'hard vise jaws & parallels',
+          soft_jaws: 'milled stepped soft jaws',
+          strap_clamps: 'table strap clamps',
+          toe_clamps: 'low-profile end toe clamps',
+          dowel_subplate: 'dowel-pin grid fixture subplate',
+        };
+        const whLabel = whNames[whType] || (whType ? whType.replace(/_/g, ' ') : `Op ${nextSetup.setup_index} workholding`);
+        const flipInstruction = nextSetup.mill?.handoff?.flip_note
+          || `Flip and seat workpiece in ${whLabel} for Op ${nextSetup.setup_index}`;
+
+        const items = [
+          `Unclamp finished Op ${curSetup.setup_index} part and clear chips`,
+          flipInstruction,
+          `Confirm work offset (${nextWO}) and clear work zone`,
+          `Press Cycle Start to begin Op ${nextSetup.setup_index}`,
+        ];
+
+        this._activeCheckpointSegIdx = -1;
+        this.cpBadgeEl.textContent = `OP ${curSetup.setup_index} COMPLETE → OP ${nextSetup.setup_index} CYCLE START${woSuffix}`;
+        this.cpTitleEl.textContent = `Setup ${nextSetup.setup_index}: ${nextSetup.title || `Op ${nextSetup.setup_index}`}`;
+        this.cpListEl.innerHTML = items
+          .map((line) => (
+            `<li><label class="viz-cp-item"><input type="checkbox" checked /><span>${esc(String(line).replace(/^\d+\.\s*/, ''))}</span></label></li>`
+          ))
+          .join('');
+        this.cpPanelEl.classList.add('is-confirmed');
+        this.cpPanelEl.classList.remove('is-guided-capture');
+        this.cpStatusEl.textContent = `Ready for Op ${nextSetup.setup_index} Cycle Start`;
+        this.cpConfirmBtnEl.innerHTML = `&#9654; Confirm Flip &amp; Cycle Start (Op ${nextSetup.setup_index})`;
+        this.cpPanelEl.style.display = 'flex';
+        return;
+      }
+      this._pendingNextSetupIdx = -1;
+    }
+
+    // 2. Segment M00 / #3006 Checkpoint Panel
     const setup = this._activeSetup();
     const segs = setup?.segments || [];
     if (!setup || segs.length === 0 || this.playPos <= 0) {
@@ -1104,7 +1223,6 @@ export class ClearNCVisualizer {
     const key = `${this.setupIdx}:${idx}`;
     const isConfirmed = this._confirmedCheckpoints.has(key);
     const isGuidedCapture = cp.kind === 'guided_capture';
-    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const kindLabel = String(cp.kind || 'checkpoint').replace(/_/g, ' ').toUpperCase();
     const woLabel = cp.work_offset ? ` · ${cp.work_offset}` : '';
 
@@ -1170,6 +1288,7 @@ export class ClearNCVisualizer {
       const prevs = stepEnds.filter((p) => p < cur);
       this.playPos = prevs.length > 0 ? prevs[prevs.length - 1] : 0;
     }
+    this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this._updateChrome();
     this._notifyCurrentStep();
@@ -1218,28 +1337,53 @@ export class ClearNCVisualizer {
 
           let hitCheckpointIdx = -1;
           if (this.autoPause) {
-            const startIdx = clamp(Math.floor(prevPos), 0, total - 1);
-            const endIdx = clamp(Math.floor(nextPos), 0, total - 1);
+            const startIdx = Math.max(0, Math.floor(prevPos));
+            const endIdx = Math.min(total - 1, Math.floor(nextPos));
             for (let i = startIdx; i <= endIdx; i++) {
               if (segs[i]?.checkpoint && !this._confirmedCheckpoints.has(`${this.setupIdx}:${i}`)) {
-                if (nextPos >= i + 0.05) {
-                  hitCheckpointIdx = i;
-                  break;
-                }
+                hitCheckpointIdx = i;
+                break;
               }
             }
           }
 
           if (hitCheckpointIdx >= 0) {
-            this.playPos = hitCheckpointIdx + 1;
+            // Pause AT hitCheckpointIdx + 0.01 (floor === hitCheckpointIdx) so fixture changes stay BEFORE until confirmed!
+            this.playPos = hitCheckpointIdx + 0.01;
             this.pause();
             this._dismissedCheckpointSegIdx = -1;
             this._glFixtureKey = '';
             this._syncCheckpointPanel();
           } else if (nextPos >= total) {
-            this.playPos = total;
-            this.pause();
-            this._syncCheckpointPanel();
+            const setups = this.simulation?.setups || [];
+            const hasNextSetup = this.setupIdx + 1 < setups.length;
+            if (hasNextSetup) {
+              if (this.autoPause) {
+                this.playPos = total;
+                this.pause();
+                this._pendingNextSetupIdx = this.setupIdx + 1;
+                this._activeCheckpointSegIdx = -1;
+                this._dismissedCheckpointSegIdx = -1;
+                this._syncCheckpointPanel();
+              } else {
+                // Auto-Pause OFF: seamlessly advance to next setup and continue playing
+                this.setupIdx += 1;
+                this._carveCacheKey = '';
+                this._glMeshKey = '';
+                this._glFixtureKey = '';
+                this._confirmedCheckpoints.clear();
+                this._activeCheckpointSegIdx = -1;
+                this._dismissedCheckpointSegIdx = -1;
+                this._pendingNextSetupIdx = -1;
+                this.playPos = 0;
+                this._updateChrome();
+              }
+            } else {
+              this.playPos = total;
+              this.pause();
+              this._pendingNextSetupIdx = -1;
+              this._syncCheckpointPanel();
+            }
           } else {
             this.playPos = nextPos;
             if (this._activeCheckpointSegIdx >= 0) {
@@ -1310,6 +1454,7 @@ export class ClearNCVisualizer {
           this._confirmedCheckpoints.clear();
           this._activeCheckpointSegIdx = -1;
           this._dismissedCheckpointSegIdx = -1;
+          this._pendingNextSetupIdx = -1;
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
           this.render();
@@ -1415,8 +1560,11 @@ export class ClearNCVisualizer {
       return;
     }
 
+    const setupCount = this.simulation?.setups?.length || 0;
+    const opPrefix = setupCount > 1 ? `Op ${setup.setup_index}/${setupCount} · ` : '';
+
     if (!seg) {
-      this.hudStepEl.textContent = `${setup.title} — Raw Stock`;
+      this.hudStepEl.textContent = `${opPrefix}${setup.title} — Raw Stock`;
       this.hudSubEl.textContent = 'Press Play or drag scrubber to simulate cutting';
       this.hudCoordsEl.textContent = '';
       return;
@@ -1427,7 +1575,7 @@ export class ClearNCVisualizer {
       ? `${seg.tool_name} (${toolInfo.dia_mm ? `Ø${toolInfo.dia_mm}mm` : toolInfo.tool_type})`
       : (seg.tool_name || seg.op_kind);
 
-    this.hudStepEl.textContent = `S${seg.setup_index}.${seg.step_index} · ${seg.step_title}`;
+    this.hudStepEl.textContent = `${opPrefix}S${seg.setup_index}.${seg.step_index} · ${seg.step_title}`;
     this.hudSubEl.textContent = `${seg.op_kind.toUpperCase()} · Tool: ${toolMeta} · ${seg.kind.toUpperCase()}`;
 
     if (this.simulation.flavor === 'lathe') {
@@ -1580,6 +1728,7 @@ export class ClearNCVisualizer {
     const total = segs.length;
 
     const fullCount = Math.floor(this.playPos);
+    const fxCount = this._effectiveFixtureCount(setup, fullCount);
     const frac = this.playPos - fullCount;
     const activeIdx = total > 0 ? clamp(fullCount < total ? fullCount : total - 1, 0, total - 1) : -1;
     const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
@@ -2084,6 +2233,7 @@ export class ClearNCVisualizer {
     const total = segs.length;
 
     const fullCount = Math.floor(this.playPos);
+    const fxCount = this._effectiveFixtureCount(setup, fullCount);
     const frac = this.playPos - fullCount;
     const activeIdx = total > 0 ? clamp(fullCount < total ? fullCount : total - 1, 0, total - 1) : -1;
     const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
@@ -2215,6 +2365,7 @@ export class ClearNCVisualizer {
     const total = segs.length;
 
     const fullCount = Math.floor(this.playPos);
+    const fxCount = this._effectiveFixtureCount(setup, fullCount);
     const frac = this.playPos - fullCount;
     const activeIdx = total > 0 ? clamp(fullCount < total ? fullCount : total - 1, 0, total - 1) : -1;
     const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
@@ -2290,13 +2441,14 @@ export class ClearNCVisualizer {
       }
 
       // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (all 5 multi-setup plans)
+      // Uses fxCount so unconfirmed checkpoint transitions stay in their BEFORE state until confirmed!
       const activeClampMask = Array.isArray(M.clamps)
-        ? M.clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
+        ? M.clamps.map((cl) => (cl.released_at_segment != null && fxCount >= cl.released_at_segment ? '0' : '1')).join('')
         : '';
       const activeToeMask = Array.isArray(M.toe_clamps)
-        ? M.toe_clamps.map((cl) => (cl.released_at_segment != null && fullCount >= cl.released_at_segment ? '0' : '1')).join('')
+        ? M.toe_clamps.map((cl) => (cl.released_at_segment != null && fxCount >= cl.released_at_segment ? '0' : '1')).join('')
         : '';
-      const reseatedFlag = M.reseat_at_segment != null && fullCount >= M.reseat_at_segment ? '1' : '0';
+      const reseatedFlag = M.reseat_at_segment != null && fxCount >= M.reseat_at_segment ? '1' : '0';
       const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
       const softJawTag = M.soft_jaw_contour ? `sj:${M.soft_jaw_depth_mm ?? ''}` : '';
       const fixtureKey = [
@@ -2315,7 +2467,7 @@ export class ClearNCVisualizer {
         M.stock_max.join(','),
       ].join('|');
       if (this._glFixtureKey !== fixtureKey) {
-        const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fullCount, this.theme);
+        const fxBuilt = buildFixtureSolidAndEdgeMesh(M, fxCount, this.theme);
         gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
         gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.triData, gl.STATIC_DRAW);
         this._glFixtureVertexCount = fxBuilt.triCount;
@@ -2361,7 +2513,7 @@ export class ClearNCVisualizer {
     // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
     if (Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
-        const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
+        const released = cl.released_at_segment != null && fxCount >= cl.released_at_segment;
         if (!useWebGL && !released) {
           this._drawBox3D(
             ctx,
@@ -2385,7 +2537,7 @@ export class ClearNCVisualizer {
 
     if (Array.isArray(M.toe_clamps)) {
       for (const tc of M.toe_clamps) {
-        const released = tc.released_at_segment != null && fullCount >= tc.released_at_segment;
+        const released = tc.released_at_segment != null && fxCount >= tc.released_at_segment;
         if (released) continue;
         if (!useWebGL) {
           this._drawBox3D(
@@ -2560,7 +2712,7 @@ export class ClearNCVisualizer {
     }
 
     // 6b. 3D Work Offset Origin & Multi-Setup Datum Reference Markers (Bore, Edge/G68, Dowel Pin, Vise Stop, Soft Jaw)
-    this._drawMillDatumOverlays(ctx, project, M, fullCount, isDark);
+    this._drawMillDatumOverlays(ctx, project, M, fxCount, isDark);
 
     // 7. Pulsing Red 3D Crash Markers
     const setupColls = (this.simulation.collisions || []).filter(

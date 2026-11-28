@@ -1469,6 +1469,103 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                         z_cur = z_next;
                                     }
+                                } else if let Some((acx, acy, r_in, r_out)) =
+                                    concentric_annulus_params(cont, &island_contours)
+                                {
+                                    // Concentric annular ring pocket (e.g. O-ring seal groove):
+                                    // smooth 360-degree circular rings with zero retract hops inside each Z level.
+                                    const ANNULUS_SEGS: usize = 48;
+                                    let r_lo = (r_in + tr + leave_w).max(0.5);
+                                    let r_hi = (r_out - tr - leave_w).max(r_lo);
+                                    let mut ring_radii = Vec::new();
+                                    if r_hi - r_lo < 1e-3 {
+                                        ring_radii.push((r_lo + r_hi) * 0.5);
+                                    } else {
+                                        let mut cur_r = r_lo;
+                                        while cur_r < r_hi - 1e-3 && ring_radii.len() < 40 {
+                                            ring_radii.push(cur_r);
+                                            cur_r += step_over_mm;
+                                        }
+                                        ring_radii.push(r_hi);
+                                    }
+                                    let climb = cut_dir == "climb";
+                                    let refl_sign = if op.transform.is_reflected() { -1.0 } else { 1.0 };
+
+                                    let mut z_cur = z_top;
+                                    while z_cur > target_bot + 1e-6 {
+                                        let z_next = (z_cur - step_down).max(target_bot);
+                                        let first_r = ring_radii[0];
+                                        let (sx0, sy0) = op.transform.apply_xy(acx + first_r, acy);
+                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            z: Some(z_next),
+                                            feed: Some(plunge_feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
+
+                                        for (r_idx, &rad) in ring_radii.iter().enumerate() {
+                                            let (rx0, ry0) = op.transform.apply_xy(acx + rad, acy);
+                                            if r_idx > 0 {
+                                                // Radial step-out along angle 0 with zero retract
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    x: Some(rx0),
+                                                    y: Some(ry0),
+                                                    z: Some(z_next),
+                                                    feed: Some(feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    ..base.clone()
+                                                });
+                                            }
+                                            // Inner island ring climbs CW (-1); outer pocket wall climbs CCW (+1)
+                                            let base_dir = if r_idx == 0 && ring_radii.len() > 1 {
+                                                if climb { -1.0 } else { 1.0 }
+                                            } else if climb {
+                                                1.0
+                                            } else {
+                                                -1.0
+                                            };
+                                            let dir = base_dir * refl_sign;
+                                            for k in 1..=ANNULUS_SEGS {
+                                                let ang = dir * 2.0 * PI * (k as f64) / (ANNULUS_SEGS as f64);
+                                                let (px, py) = op.transform.apply_xy(
+                                                    acx + rad * ang.cos(),
+                                                    acy + rad * ang.sin(),
+                                                );
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    x: Some(px),
+                                                    y: Some(py),
+                                                    z: Some(z_next),
+                                                    feed: Some(feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    ..base.clone()
+                                                });
+                                            }
+                                        }
+
+                                        if let Some(ref cb) = cad_boundary {
+                                            attach_cad_to_last_cut(
+                                                &mut moves,
+                                                json!({
+                                                    "kind": "pocket",
+                                                    "boundary": cb,
+                                                    "islands": cad_islands,
+                                                    "z_top": r2(z_top),
+                                                    "z_bottom": r2(z_next),
+                                                    "wall_alw": r2(leave_w),
+                                                    "floor_alw": r2(leave_f),
+                                                }),
+                                            );
+                                        }
+
+                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        z_cur = z_next;
+                                    }
                                 } else {
                                     // Full interior raster clearing WITH island avoidance + climb-milled wall & island loops
                                     let entry_local = find_island_safe_entry(cont, tr + leave_w, &island_zones, req_helix_r);
@@ -2342,6 +2439,34 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
         }
     }
     None
+}
+
+fn contour_circle_params(cont: &EvaluatedContour) -> Option<(f64, f64, f64)> {
+    for it in &cont.items {
+        if it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let dia = q_opt(it.fields.get("dia"))?;
+            return Some((cx, cy, dia / 2.0));
+        }
+        return None;
+    }
+    None
+}
+
+fn concentric_annulus_params(
+    boundary: &EvaluatedContour,
+    islands: &[&EvaluatedContour],
+) -> Option<(f64, f64, f64, f64)> {
+    if islands.len() != 1 {
+        return None;
+    }
+    let (cx, cy, r_out) = contour_circle_params(boundary)?;
+    let (ix, iy, r_in) = contour_circle_params(islands[0])?;
+    if (cx - ix).hypot(cy - iy) < 0.05 && r_out > r_in {
+        Some((cx, cy, r_in, r_out))
+    } else {
+        None
+    }
 }
 
 fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
