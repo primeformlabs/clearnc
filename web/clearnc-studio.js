@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-12';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-13';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=20261128-12';
+} from './clearnc-schema.js?v=20261128-13';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-12';
-import { ClearNCEditor } from './clearnc-editor.js?v=20261128-12';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-12';
-import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-12';
+} from './clearnc-highlighter.js?v=20261128-13';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261128-13';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-13';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-13';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -1104,7 +1104,7 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
-  _selectStep(setupIndex, stepIndex, fallbackSourceLine, { openGcode = false } = {}) {
+  _selectStep(setupIndex, stepIndex, fallbackSourceLine, { openGcode = false, scrollEditor = true } = {}) {
     const entries = this.lastCompile?.source_map?.entries || [];
     const trace = entries.find(
       (e) => e.setup_index === setupIndex && e.step_index === stepIndex
@@ -1121,7 +1121,7 @@ export class ClearNCStudioElement extends HTMLElement {
     // Highlight exact ClearNC step block range in editor
     const range = this._findClearNCStepRange(setupIndex, stepIndex, this.selectedTrace.source_line);
     this.editor.setHighlightRange(range);
-    if (range) this.editor.scrollToLine(range.start);
+    if (scrollEditor && range) this.editor.scrollToLine(range.start);
 
     // Switch G-code setup tab if multi-setup
     if (this.lastCompile?.gcode && typeof this.lastCompile.gcode === 'object') {
@@ -1155,11 +1155,11 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _traceFromClearNCLine(lineNum) {
-    // Find which ClearNC step contains `lineNum`
+    // Find which ClearNC step contains `lineNum` (never scroll the editor on in-editor click!)
     for (const su of this.programCtx.setups) {
       for (const st of su.steps) {
         if (lineNum >= st.line && lineNum <= st.endLine) {
-          this._selectStep(su.index, st.index, st.line, { openGcode: false });
+          this._selectStep(su.index, st.index, st.line, { openGcode: false, scrollEditor: false });
           return;
         }
       }

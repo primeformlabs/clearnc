@@ -229,6 +229,7 @@ export function renderHighlightedClearNC(source, options = {}) {
     diagnosticsByLine = null,
     tabStops = null,
     activeTabIndex = -1,
+    jumpFlashLine = -1,
   } = options;
 
   const tokens = tokenizeClearNC(source);
@@ -259,6 +260,7 @@ export function renderHighlightedClearNC(source, options = {}) {
     const classes = ['cnc-line'];
     if (lineNum === activeLine) classes.push('is-active');
     if (isStepHighlight) classes.push('is-traced');
+    if (lineNum === jumpFlashLine) classes.push('is-jump-flash');
     if (hasError) classes.push('has-error');
     else if (hasWarn) classes.push('has-warning');
 

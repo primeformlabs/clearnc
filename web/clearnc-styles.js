@@ -510,6 +510,87 @@ export const STUDIO_CSS = /* css */ `
   background: var(--bg-traced);
   box-shadow: inset 3px 0 0 var(--amber);
 }
+.cnc-line.is-jump-flash {
+  animation: cncJumpFlash 0.9s ease-out;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+@keyframes cncJumpFlash {
+  0% { background: rgba(56, 189, 248, 0.36); }
+  100% { background: rgba(56, 189, 248, 0.04); }
+}
+
+.editor-textarea.is-def-pointer,
+.editor-highlight.is-def-pointer {
+  cursor: pointer !important;
+}
+
+.def-hover-underline {
+  position: absolute;
+  z-index: 3;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+  pointer-events: none;
+  display: none;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.def-hover-underline.visible {
+  display: block;
+}
+
+.def-peek-tooltip {
+  position: absolute;
+  z-index: 48;
+  max-width: min(440px, calc(100% - 20px));
+  padding: 7px 10px;
+  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  display: none;
+  flex-direction: column;
+  gap: 3px;
+}
+.def-peek-tooltip.visible {
+  display: flex;
+}
+.def-peek-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.def-peek-kind {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.def-peek-title {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.def-peek-detail {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.38;
+}
+.def-peek-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
 .cnc-line.has-error {
   background: rgba(248, 113, 113, 0.08);
 }

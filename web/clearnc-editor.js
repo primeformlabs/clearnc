@@ -11,14 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-12';
+} from './clearnc-highlighter.js?v=20261128-13';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-12';
+} from './clearnc-schema.js?v=20261128-13';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
-} from './clearnc-context.js?v=20261128-12';
+  extractDefinitions,
+  resolveDefinitionAtOffset,
+  resolveHoverInfo,
+} from './clearnc-context.js?v=20261128-13';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -95,6 +98,20 @@ export class ClearNCEditor {
     this._lastSelStart = 0;
     this._lastSelEnd = 0;
 
+    // Go to Definition, Hover Tooltip & Alt+Left/Right Navigation History
+    this._defsCacheSource = null;
+    this._defsCache = null;
+    this._navBackStack = [];
+    this._navForwardStack = [];
+    this._hoverTimer = null;
+    this._lastMouseXY = null;
+    this._activeHoverInfo = null;
+    this._suppressNextClick = false;
+    this._lastSyncedScrollTop = -1;
+    this._lastSyncedScrollLeft = -1;
+    this.jumpFlashLine = -1;
+    this._jumpFlashTimer = null;
+
     this._buildDom();
     this._measureCharWidth();
     this._bindEvents();
@@ -107,6 +124,7 @@ export class ClearNCEditor {
           <div class="editor-gutter" aria-hidden="true"></div>
           <div class="editor-viewport">
             <div class="editor-highlight" aria-hidden="true"></div>
+            <div class="def-hover-underline" aria-hidden="true"></div>
             <textarea
               class="editor-textarea"
               spellcheck="false"
@@ -116,6 +134,7 @@ export class ClearNCEditor {
               wrap="off"
               aria-label="ClearNC Program Editor"
             ></textarea>
+            <div class="def-peek-tooltip" role="tooltip"></div>
 
             <div class="ac-popup" role="listbox" aria-label="ClearNC Autocomplete">
               <div class="ac-header">
@@ -166,6 +185,8 @@ export class ClearNCEditor {
     this.viewportEl = this.hostEl.querySelector('.editor-viewport');
     this.highlightEl = this.hostEl.querySelector('.editor-highlight');
     this.textareaEl = this.hostEl.querySelector('.editor-textarea');
+    this.defUnderlineEl = this.hostEl.querySelector('.def-hover-underline');
+    this.defTooltipEl = this.hostEl.querySelector('.def-peek-tooltip');
     this.acPopupEl = this.hostEl.querySelector('.ac-popup');
     this.acHeaderTitleEl = this.hostEl.querySelector('.ac-header-title');
     this.acListEl = this.hostEl.querySelector('.ac-list');
@@ -187,15 +208,21 @@ export class ClearNCEditor {
   }
 
   _measureCharWidth() {
-    const probe = document.createElement('span');
-    probe.style.cssText =
-      'position:absolute;visibility:hidden;white-space:pre;font-family:var(--font-mono);font-size:var(--editor-font-size);letter-spacing:0;';
-    probe.textContent = '0000000000';
-    this.viewportEl.appendChild(probe);
-    const w = probe.getBoundingClientRect().width;
-    probe.remove();
-    if (w > 20) {
-      this.charWidth = w / 10;
+    const measure = () => {
+      const probe = document.createElement('span');
+      probe.style.cssText =
+        'position:absolute;visibility:hidden;white-space:pre;font-family:var(--font-mono);font-size:var(--editor-font-size);font-weight:400;letter-spacing:0;font-kerning:none;font-variant-ligatures:none;';
+      probe.textContent = '00000000000000000000';
+      this.viewportEl.appendChild(probe);
+      const w = probe.getBoundingClientRect().width;
+      probe.remove();
+      if (w > 40) {
+        this.charWidth = w / 20;
+      }
+    };
+    measure();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => measure()).catch(() => {});
     }
   }
 
@@ -230,6 +257,9 @@ export class ClearNCEditor {
     this.textareaEl.value = normalized;
     this._undoStack = [];
     this._redoStack = [];
+    this._navBackStack = [];
+    this._navForwardStack = [];
+    this._clearHoverTooltip();
     this._lastTypingSnapTs = 0;
     this._lastTypingDir = 0;
     this._lastSelStart = 0;
@@ -349,12 +379,30 @@ export class ClearNCEditor {
     this.render();
   }
 
+  _isLineComfortablyVisible(lineNum) {
+    if (!lineNum || lineNum < 1) return false;
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const curTop = scroller.scrollTop;
+    const vpH = this.viewportEl.clientHeight;
+    if (vpH <= 60) return false;
+    const lineTop = PAD_TOP + (lineNum - 1) * LINE_HEIGHT;
+    const lineBottom = lineTop + LINE_HEIGHT;
+    return lineTop >= curTop + 24 && lineBottom <= curTop + vpH - 32;
+  }
+
   scrollToLine(lineNum, { focus = false, col = 1 } = {}) {
     if (!lineNum || lineNum < 1) return;
-    const targetTop = Math.max(0, (lineNum - 1) * LINE_HEIGHT - this.viewportEl.clientHeight * 0.3);
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const alreadyVisible = this._isLineComfortablyVisible(lineNum);
+    const targetTop = alreadyVisible
+      ? scroller.scrollTop
+      : Math.max(0, (lineNum - 1) * LINE_HEIGHT - this.viewportEl.clientHeight * 0.3);
+
     if (this.mode === 'view') {
-      this.highlightEl.scrollTop = targetTop;
-      this.gutterEl.scrollTop = targetTop;
+      if (!alreadyVisible) {
+        this.highlightEl.scrollTop = targetTop;
+        this.gutterEl.scrollTop = targetTop;
+      }
     } else {
       if (focus) {
         const offset = this._lineColToOffset(lineNum, col);
@@ -363,12 +411,14 @@ export class ClearNCEditor {
         this._updateCursorMetrics();
         this.render();
       }
-      this.textareaEl.scrollTop = targetTop;
-      this._syncScroll();
-      requestAnimationFrame(() => {
+      if (!alreadyVisible || focus) {
         this.textareaEl.scrollTop = targetTop;
         this._syncScroll();
-      });
+        requestAnimationFrame(() => {
+          this.textareaEl.scrollTop = targetTop;
+          this._syncScroll();
+        });
+      }
     }
   }
 
@@ -386,9 +436,23 @@ export class ClearNCEditor {
       this._resizeObserver.observe(this.viewportEl);
     }
 
-    // Clicking a line in Viewer mode notifies studio (for step tracing)
+    // Clicking a line in Viewer mode notifies studio (for step tracing), or Ctrl+Click jumps to def
+    this.highlightEl.addEventListener('mousedown', (e) => {
+      if (this.mode !== 'view') return;
+      if ((e.ctrlKey || e.metaKey) && e.button === 0) {
+        if (this._tryCtrlClickAt(e.clientX, e.clientY)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._suppressNextClick = true;
+        }
+      }
+    });
     this.highlightEl.addEventListener('click', (e) => {
       if (this.mode !== 'view') return;
+      if (this._suppressNextClick) {
+        this._suppressNextClick = false;
+        return;
+      }
       const lineEl = e.target.closest('.cnc-line');
       if (lineEl) {
         const ln = Number(lineEl.dataset.line);
@@ -400,9 +464,80 @@ export class ClearNCEditor {
       }
     });
 
+    // Ctrl+Click / Cmd+Click Go to Definition in Edit mode
+    ta.addEventListener('mousedown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.button === 0) {
+        if (this._tryCtrlClickAt(e.clientX, e.clientY)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this._suppressNextClick = true;
+        }
+      }
+    });
+
+    // Plain mouse hover (160ms dwell) + instant Ctrl-hover Go to Definition peek
+    this.viewportEl.addEventListener('mousemove', (e) => {
+      this._lastMouseXY = { clientX: e.clientX, clientY: e.clientY };
+      if (this.acVisible) {
+        this._clearHoverTooltip();
+        return;
+      }
+      const ctrlHeld = e.ctrlKey || e.metaKey;
+      if (ctrlHeld) {
+        if (this._hoverTimer) { clearTimeout(this._hoverTimer); this._hoverTimer = null; }
+        this._showHoverAt(e.clientX, e.clientY, true);
+      } else {
+        this._setDefPointer(false);
+        this.defUnderlineEl?.classList.remove('visible');
+        if (this._hoverTimer) clearTimeout(this._hoverTimer);
+        const cx = e.clientX;
+        const cy = e.clientY;
+        this._hoverTimer = setTimeout(() => {
+          this._hoverTimer = null;
+          if (this._lastMouseXY && !this.acVisible) {
+            this._showHoverAt(cx, cy, false);
+          }
+        }, 160);
+      }
+    });
+
+    this.viewportEl.addEventListener('mouseleave', () => {
+      this._lastMouseXY = null;
+      this._clearHoverTooltip();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.key === 'Control' || e.key === 'Meta') && this._lastMouseXY && !this.acVisible) {
+        this._showHoverAt(this._lastMouseXY.clientX, this._lastMouseXY.clientY, true);
+      }
+      // Support Alt+Left / Alt+Right & F12 even in View mode
+      if (this.mode === 'view' && this.hostEl.offsetParent !== null) {
+        if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+          if (this.navigateBack()) e.preventDefault();
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+          if (this.navigateForward()) e.preventDefault();
+        }
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.key === 'Control' || e.key === 'Meta') {
+        this._setDefPointer(false);
+        this.defUnderlineEl?.classList.remove('visible');
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      this._clearHoverTooltip();
+    });
+
     ta.addEventListener('input', () => this._handleInput());
     ta.addEventListener('keydown', (e) => this._handleKeyDown(e));
     ta.addEventListener('click', () => {
+      if (this._suppressNextClick) {
+        this._suppressNextClick = false;
+        return;
+      }
       this._updateCursorMetrics();
       this._checkTabSessionBounds();
       this._hideAutocomplete();
@@ -465,14 +600,35 @@ export class ClearNCEditor {
   _syncScroll() {
     const st = this.textareaEl.scrollTop;
     const sl = this.textareaEl.scrollLeft;
+    const scrollChanged = st !== this._lastSyncedScrollTop || sl !== this._lastSyncedScrollLeft;
+    this._lastSyncedScrollTop = st;
+    this._lastSyncedScrollLeft = sl;
     this.highlightEl.scrollTop = st;
     this.highlightEl.scrollLeft = sl;
     this.gutterEl.scrollTop = st;
+    if (scrollChanged) this._clearHoverTooltip();
     if (this.tabSession) this._positionHintBar();
     if (this.acVisible) this._positionAutocomplete();
   }
 
   _handleKeyDown(e) {
+    // F12 Go to Definition & Alt+Left / Alt+Right Navigation History
+    if (e.key === 'F12' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.goToDefinitionAtCaret();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+      e.preventDefault();
+      this.navigateBack();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+      e.preventDefault();
+      this.navigateForward();
+      return;
+    }
+
     if (this.mode === 'view') return;
 
     // Unified Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z / Cmd+Z, Cmd+Shift+Z)
@@ -566,6 +722,7 @@ export class ClearNCEditor {
   }
 
   _handleInput() {
+    this._clearHoverTooltip();
     const newVal = this.textareaEl.value.replace(/\r\n/g, '\n');
     const prevVal = this.lastValue;
     const delta = newVal.length - prevVal.length;
@@ -978,6 +1135,7 @@ export class ClearNCEditor {
   }
 
   _showAutocomplete() {
+    this._clearHoverTooltip();
     this.acVisible = true;
     this._renderAutocompleteList();
     this.acPopupEl.classList.add('visible');
@@ -1217,6 +1375,226 @@ export class ClearNCEditor {
     this.onChange(this.value, this.programCtx);
   }
 
+  /* ===== GO TO DEFINITION, HOVER PEEK & NAVIGATION HISTORY ===== */
+
+  _getDefinitions() {
+    if (this._defsCacheSource !== this.value) {
+      this._defsCacheSource = this.value;
+      this._defsCache = extractDefinitions(this.value);
+    }
+    return this._defsCache;
+  }
+
+  _clientXYToOffset(clientX, clientY) {
+    const rect = this.viewportEl.getBoundingClientRect();
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const x = clientX - rect.left + scroller.scrollLeft - PAD_LEFT;
+    const y = clientY - rect.top + scroller.scrollTop - PAD_TOP;
+    if (x < 0 || y < 0) return -1;
+
+    const lineIdx = Math.floor(y / LINE_HEIGHT);
+    const lines = this.value.split('\n');
+    if (lineIdx < 0 || lineIdx >= lines.length) return -1;
+
+    const colIdx = Math.floor(x / Math.max(4, this.charWidth));
+    if (colIdx < 0 || colIdx > lines[lineIdx].length) return -1;
+
+    return this._lineColToOffset(lineIdx + 1, colIdx + 1);
+  }
+
+  _setDefPointer(on) {
+    this.textareaEl?.classList.toggle('is-def-pointer', Boolean(on));
+    this.highlightEl?.classList.toggle('is-def-pointer', Boolean(on));
+  }
+
+  _clearHoverTooltip() {
+    if (this._hoverTimer) {
+      clearTimeout(this._hoverTimer);
+      this._hoverTimer = null;
+    }
+    this._activeHoverInfo = null;
+    this._setDefPointer(false);
+    this.defUnderlineEl?.classList.remove('visible');
+    this.defTooltipEl?.classList.remove('visible');
+  }
+
+  _showHoverAt(clientX, clientY, ctrlHeld) {
+    const offset = this._clientXYToOffset(clientX, clientY);
+    if (offset < 0) {
+      this._clearHoverTooltip();
+      return;
+    }
+    const defs = this._getDefinitions();
+    const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
+    if (!info) {
+      this._clearHoverTooltip();
+      return;
+    }
+
+    this._activeHoverInfo = info;
+    const isLink = ctrlHeld && Boolean(info.navigable);
+    this._setDefPointer(isLink);
+
+    // Position link underline cleanly over the hovered token when Ctrl/Cmd is held
+    const { line, col } = this._offsetToLineCol(info.tokenStart);
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const topPx = PAD_TOP + (line - 1) * LINE_HEIGHT - scroller.scrollTop;
+    const leftPx = PAD_LEFT + (col - 1) * this.charWidth - scroller.scrollLeft;
+    const tokLen = Math.max(1, info.tokenEnd - info.tokenStart);
+
+    if (isLink && this.defUnderlineEl) {
+      this.defUnderlineEl.style.top = `${Math.round(topPx + LINE_HEIGHT - 2)}px`;
+      this.defUnderlineEl.style.left = `${Math.round(leftPx)}px`;
+      this.defUnderlineEl.style.width = `${Math.round(tokLen * this.charWidth)}px`;
+      this.defUnderlineEl.classList.add('visible');
+    } else {
+      this.defUnderlineEl?.classList.remove('visible');
+    }
+
+    if (this.defTooltipEl) {
+      this.defTooltipEl.innerHTML = `
+        <div class="def-peek-top">
+          <span class="def-peek-kind">${escapeHtml(info.kind)}</span>
+          <span class="def-peek-title">${escapeHtml(info.title)}</span>
+        </div>
+        ${info.detail ? `<div class="def-peek-detail">${escapeHtml(info.detail)}</div>` : ''}
+        ${info.meta ? `<div class="def-peek-meta">${escapeHtml(info.meta)}</div>` : ''}
+      `;
+      this.defTooltipEl.classList.add('visible');
+
+      const vpW = this.viewportEl.clientWidth;
+      const vpH = this.viewportEl.clientHeight;
+      const tipW = Math.min(440, this.defTooltipEl.offsetWidth || 300);
+      const tipH = this.defTooltipEl.offsetHeight || 64;
+      let tipTop = topPx - tipH - 6;
+      if (tipTop < 6) tipTop = Math.min(vpH - tipH - 6, topPx + LINE_HEIGHT + 6);
+      const tipLeft = Math.max(8, Math.min(leftPx, vpW - tipW - 8));
+      this.defTooltipEl.style.top = `${Math.round(Math.max(4, tipTop))}px`;
+      this.defTooltipEl.style.left = `${Math.round(tipLeft)}px`;
+    }
+  }
+
+  _tryCtrlClickAt(clientX, clientY) {
+    const offset = this._clientXYToOffset(clientX, clientY);
+    if (offset < 0) return false;
+    const hit = resolveDefinitionAtOffset(this.value, offset, this._getDefinitions());
+    if (hit && hit.def && !hit.isSelf) {
+      const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+      const { line, col } = this._offsetToLineCol(hit.tokenStart);
+      this._jumpToDefinition(hit.def, {
+        line,
+        col,
+        start: hit.tokenStart,
+        end: hit.tokenEnd,
+        scrollTop: scroller.scrollTop,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  goToDefinitionAtCaret() {
+    const offset = this.textareaEl.selectionStart || 0;
+    const hit = resolveDefinitionAtOffset(this.value, offset, this._getDefinitions());
+    if (hit && hit.def && !hit.isSelf) {
+      this._jumpToDefinition(hit.def);
+      return true;
+    }
+    return false;
+  }
+
+  _currentNavLocation() {
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    return {
+      line: this.activeLine,
+      col: this.activeCol,
+      start: this.textareaEl.selectionStart || 0,
+      end: this.textareaEl.selectionEnd || 0,
+      scrollTop: scroller.scrollTop,
+    };
+  }
+
+  _jumpToDefinition(def, originLoc = null) {
+    if (!def) return;
+    this._navBackStack.push(originLoc || this._currentNavLocation());
+    if (this._navBackStack.length > 50) this._navBackStack.shift();
+    this._navForwardStack = [];
+    this._navigateToLocation({
+      line: def.line,
+      col: def.col,
+      start: def.start,
+      end: def.end,
+      scrollTop: null,
+    }, { flash: true });
+  }
+
+  navigateBack() {
+    if (this._navBackStack.length === 0) return false;
+    this._navForwardStack.push(this._currentNavLocation());
+    if (this._navForwardStack.length > 50) this._navForwardStack.shift();
+    const target = this._navBackStack.pop();
+    this._navigateToLocation(target, { flash: true });
+    return true;
+  }
+
+  navigateForward() {
+    if (this._navForwardStack.length === 0) return false;
+    this._navBackStack.push(this._currentNavLocation());
+    if (this._navBackStack.length > 50) this._navBackStack.shift();
+    const target = this._navForwardStack.pop();
+    this._navigateToLocation(target, { flash: true });
+    return true;
+  }
+
+  _navigateToLocation(loc, { flash = false } = {}) {
+    if (!loc) return;
+    this._clearHoverTooltip();
+    this._hideAutocomplete();
+    this._exitTabSession(false);
+
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const alreadyVisible = loc.scrollTop == null && this._isLineComfortablyVisible(loc.line);
+    const targetTop = alreadyVisible
+      ? scroller.scrollTop
+      : loc.scrollTop != null
+        ? loc.scrollTop
+        : Math.max(0, (loc.line - 1) * LINE_HEIGHT - this.viewportEl.clientHeight * 0.35);
+
+    if (flash) {
+      this.jumpFlashLine = loc.line;
+      if (this._jumpFlashTimer) clearTimeout(this._jumpFlashTimer);
+      this._jumpFlashTimer = setTimeout(() => {
+        this.jumpFlashLine = -1;
+        this._jumpFlashTimer = null;
+        this.render();
+      }, 900);
+    }
+
+    if (this.mode === 'view') {
+      this.activeLine = loc.line;
+      this.activeCol = loc.col || 1;
+      if (!alreadyVisible) {
+        this.highlightEl.scrollTop = targetTop;
+        this.gutterEl.scrollTop = targetTop;
+      }
+      this.render();
+    } else {
+      const maxLen = this.value.length;
+      const s0 = Math.max(0, Math.min(loc.start ?? this._lineColToOffset(loc.line, loc.col || 1), maxLen));
+      const s1 = Math.max(s0, Math.min(loc.end ?? s0, maxLen));
+      this.textareaEl.focus({ preventScroll: true });
+      this.textareaEl.setSelectionRange(s0, s1);
+      this.textareaEl.scrollTop = targetTop;
+      this._updateCursorMetrics();
+      this.render();
+      this._syncScroll();
+      requestAnimationFrame(() => {
+        this.textareaEl.scrollTop = targetTop;
+        this._syncScroll();
+      });
+    }
+  }
+
   /* ===== COORDINATE & RENDER HELPERS ===== */
 
   _offsetToLineCol(offset) {
@@ -1276,6 +1654,7 @@ export class ClearNCEditor {
       diagnosticsByLine: this.diagnosticsByLine,
       tabStops: this.tabSession ? this.tabSession.stops : null,
       activeTabIndex: this.tabSession ? this.tabSession.activeIdx : -1,
+      jumpFlashLine: this.jumpFlashLine,
     });
 
     // 2. Line numbers gutter

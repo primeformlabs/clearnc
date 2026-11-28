@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-12';
+} from './clearnc-schema.js?v=20261128-13';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'params', 'stock', 'tools', 'tool',
@@ -167,6 +167,7 @@ function getToolFieldsForType(toolType, flavor) {
     { name: 'center_cutting', defaultVal: 'true', required: false, desc: 'Whether end mill supports plunge/helix entry', triggerValues: true },
     { name: 'corner_rad', defaultVal: '0mm', required: false, desc: 'Corner radius (bull/ball end mill)' },
     { name: 'tip_angle', defaultVal: '90deg', required: false, desc: 'Included angle (chamfer mill)' },
+    { name: 'max_step_over', defaultVal: '75%', required: false, desc: 'Maximum radial engagement (% of cutter diameter)' },
     { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
   ];
 }
@@ -2009,4 +2010,615 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     replaceStart: scope.replaceStart,
     replaceEnd: scope.replaceEnd,
   };
+}
+
+/* ===== GO TO DEFINITION & RICH HOVER INTELLIGENCE ===== */
+
+const KEYWORD_DOCS = {
+  clearnc: 'Language header declaring ClearNC specification version (e.g. clearnc v1).',
+  program: 'Top-level program metadata block (flavor, units, material, author, part_number).',
+  params: 'Parametric variables block — shared dimensions and formulas across geometry and steps.',
+  assert: 'Compile-time geometric/manufacturing safety assertion verified before G-code emission.',
+  stock: 'Raw workpiece billet, plate, or bar stock definition.',
+  tools: 'Tool crib block declaring all cutting tools and 3D touch probes used in the program.',
+  tool: 'Single cutting tool or touch probe declaration (type, diameter, flutes, reach, nose_rad).',
+  contour: '2D closed milling geometry (rect, circle, polygon, or start/line/arc path).',
+  profile: '2D axisymmetric lathe turning/boring profile (side: od | id | face).',
+  macro: 'Reusable parameterized operation group callable inside any step.',
+  setup: 'CNC machine setup defining spindle axis, workholding, datum offset, safety, and steps.',
+  workholding: 'Fixture & clamping model (vise, strap_clamps, toe_clamps, dowel_subplate, soft_jaws, chuck).',
+  datum: 'Work coordinate offset (G54–G59) and physical X/Y/Z zero references.',
+  safety: 'Safe retract planes, RPM ceilings, cut direction, and fixture collision guardrails.',
+  step: 'Named machining step grouping one or more ordered CNC operations.',
+  apply: 'Spatial pattern or symmetry transform (bolt_circle, grid, linear, mirror_x, mirror_y, rotate).',
+  for: 'Parametric loop repeating nested operations across a range.',
+  repeat: 'Repeats nested operations a fixed number of times.',
+  mirror_x: 'Mirror child operations symmetrically across the Y axis (negates X).',
+  mirror_y: 'Mirror child operations symmetrically across the X axis (negates Y).',
+};
+
+const VALUE_DOCS = {
+  known_rough: 'Bootstrap mode: part is seated against a known mechanical stop/vise/pins; probe starts immediately.',
+  none_axisymmetric: 'Rotation mode: axisymmetric part requiring no Z-axis angular alignment lock.',
+  climb: 'Climb (down) milling — cutter rotates with feed direction for superior finish & tool life.',
+  conventional: 'Conventional (up) milling — cutter rotates against feed direction.',
+  plunge: 'Direct vertical Z plunge entry (requires a center_cutting end mill).',
+  flood: 'High-volume flood coolant (M08).',
+  mist: 'Air-oil mist coolant (M07).',
+  air: 'Compressed air blast chip clearing.',
+  off: 'Dry machining / coolant off (M09).',
+  vise: 'Hard precision machine vise gripping stock/finished sidewalls on steel parallels.',
+  strap_clamps: 'Table strap clamps with explicit physical keep-out zones.',
+  toe_clamps: 'Low-profile end toe clamps gripping X-ends so Y sidewalls machine full height.',
+  dowel_subplate: 'Machined grid fixture subplate with ground steel cylindrical dowel pins.',
+  soft_jaws: 'Custom stepped soft jaws milled to cradle Op 1 finished outer walls.',
+  three_jaw_hard: 'Standard 3-jaw self-centering hard chuck.',
+  three_jaw_soft: 'Bored 3-jaw soft chuck jaws for concentric secondary turning.',
+  midpoint: 'Place XY work offset origin at the exact midpoint between Feature A and Feature B.',
+  hole_a: 'Place XY work offset origin directly on Feature A center.',
+  fixed_jaw: 'Hardened fixed rear vise jaw providing repeatable Y and angular alignment.',
+  vise_stop: 'Reusable mechanical vise work stop providing repeatable X alignment.',
+  dowel_pin: 'Ground cylindrical steel locating pin in fixture subplate.',
+};
+
+/**
+ * Replace // line comments and /* block comments *\/ with spaces of identical length
+ * (preserving newlines) so every regex offset & line/column matches `source` 1:1.
+ */
+function maskCommentsPreserveOffsets(source) {
+  let out = '';
+  const n = source.length;
+  let i = 0;
+  let inStr = false;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < n) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') { out += ' '; i++; }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Extract an indexed definition map of every declared symbol in a ClearNC program.
+ * Covers: param, tool, contour, profile, macro, datum_tag, clamp, pin, setup.
+ */
+export function extractDefinitions(source) {
+  const masked = maskCommentsPreserveOffsets(source || '');
+  const lineStarts = [0];
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === '\n') lineStarts.push(i + 1);
+  }
+
+  const offsetToLC = (off) => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return { line: lo + 1, col: off - lineStarts[lo] + 1 };
+  };
+
+  const byIdent = new Map();
+  const byString = new Map();
+  const bySetupIndex = new Map();
+  const all = [];
+
+  const register = (map, key, def, overwrite = false) => {
+    if (overwrite || !map.has(key)) {
+      map.set(key, def);
+    }
+    all.push(def);
+  };
+
+  let m;
+
+  // 1. Params inside params { ... }
+  const paramsBlockRe = /\bparams\s*\{([^}]*)\}/g;
+  while ((m = paramsBlockRe.exec(masked)) !== null) {
+    const bodyStart = m.index + m[0].indexOf('{') + 1;
+    const body = m[1];
+    const pRe = /^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([^\n]+)/gm;
+    let pm;
+    while ((pm = pRe.exec(body)) !== null) {
+      const name = pm[2];
+      const start = bodyStart + pm.index + pm[1].length;
+      const end = start + name.length;
+      const { line, col } = offsetToLC(start);
+      const rhs = pm[3].trim();
+      register(byIdent, name, {
+        kind: 'param',
+        name,
+        line,
+        col,
+        start,
+        end,
+        preview: `${name} = ${rhs}`,
+      });
+    }
+  }
+
+  // 2. Tools inside tools { ... }
+  const toolRe = /\btool\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g;
+  while ((m = toolRe.exec(masked)) !== null) {
+    const name = m[1];
+    const nameRel = m[0].indexOf(name, 4);
+    const start = m.index + nameRel;
+    const end = start + name.length;
+    const { line, col } = offsetToLC(start);
+    const body = m[2];
+    const grab = (k) => {
+      const km = body.match(new RegExp(`\\b${k}\\s*:\\s*([^\\n,}]+)`));
+      return km ? km[1].trim() : null;
+    };
+    const parts = [];
+    const tType = grab('type');
+    if (tType) parts.push(tType);
+    const dia = grab('dia');
+    if (dia) parts.push(`dia: ${dia}`);
+    const nose = grab('nose_rad');
+    if (nose) parts.push(`nose_rad: ${nose}`);
+    const wid = grab('width');
+    if (wid) parts.push(`width: ${wid}`);
+    const fl = grab('flutes');
+    if (fl) parts.push(`${fl} flutes`);
+    const loc = grab('flute_len');
+    if (loc) parts.push(`LOC ${loc}`);
+    const reach = grab('reach');
+    if (reach) parts.push(`reach ${reach}`);
+    const pitch = grab('pitch');
+    if (pitch) parts.push(`pitch ${pitch}`);
+    register(byIdent, name, {
+      kind: 'tool',
+      name,
+      line,
+      col,
+      start,
+      end,
+      preview: parts.length > 0 ? parts.join(' · ') : `tool ${name}`,
+    });
+  }
+
+  // 3. Contours
+  const contRe = /\bcontour\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g;
+  while ((m = contRe.exec(masked)) !== null) {
+    const name = m[1];
+    const start = m.index + m[0].indexOf(name, 7);
+    const end = start + name.length;
+    const { line, col } = offsetToLC(start);
+    const firstLine = (m[2].split('\n').map((s) => s.trim()).find(Boolean) || '2D contour').slice(0, 72);
+    register(byIdent, name, {
+      kind: 'contour',
+      name,
+      line,
+      col,
+      start,
+      end,
+      preview: firstLine,
+    });
+  }
+
+  // 4. Profiles (Lathe)
+  const profRe = /\bprofile\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))?\s*\{/g;
+  while ((m = profRe.exec(masked)) !== null) {
+    const name = m[1];
+    const start = m.index + m[0].indexOf(name, 7);
+    const end = start + name.length;
+    const { line, col } = offsetToLC(start);
+    const hdr = m[2] ? m[2].trim() : '';
+    register(byIdent, name, {
+      kind: 'profile',
+      name,
+      line,
+      col,
+      start,
+      end,
+      preview: hdr ? `lathe profile ${hdr}` : 'lathe profile',
+    });
+  }
+
+  // 5. Macros
+  const macRe = /\bmacro\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))/g;
+  while ((m = macRe.exec(masked)) !== null) {
+    const name = m[1];
+    const start = m.index + m[0].indexOf(name, 5);
+    const end = start + name.length;
+    const { line, col } = offsetToLC(start);
+    const sig = m[2].replace(/\s+/g, ' ').trim();
+    register(byIdent, name, {
+      kind: 'macro',
+      name,
+      line,
+      col,
+      start,
+      end,
+      preview: `macro ${name}${sig}`,
+    });
+  }
+
+  // 6. Datum tags
+  const dtRe = /\bdatum_tag\s*:\s*"([^"]+)"/g;
+  while ((m = dtRe.exec(masked)) !== null) {
+    const tag = m[1];
+    const qPos = m[0].indexOf('"');
+    const start = m.index + qPos + 1;
+    const end = start + tag.length;
+    const { line, col } = offsetToLC(start);
+    register(byString, tag, {
+      kind: 'datum_tag',
+      name: tag,
+      line,
+      col,
+      start,
+      end,
+      preview: `Datum tag "${tag}"`,
+    });
+  }
+
+  // 7. Clamps
+  const clampRe = /\bclamp\s*\([^)]*\bname\s*:\s*"([^"]+)"([^)]*)\)/g;
+  while ((m = clampRe.exec(masked)) !== null) {
+    const cname = m[1];
+    const qPos = m[0].indexOf(`"${cname}"`);
+    const start = m.index + qPos + 1;
+    const end = start + cname.length;
+    const { line, col } = offsetToLC(start);
+    const atM = m[0].match(/\bat\s*:\s*\([^)]*\)/);
+    register(byString, cname, {
+      kind: 'clamp',
+      name: cname,
+      line,
+      col,
+      start,
+      end,
+      preview: atM ? `Clamp "${cname}" (${atM[0]})` : `Clamp "${cname}"`,
+    });
+  }
+
+  // 8. Dowel pins
+  const pinRe = /\bpin\s*\([^)]*\bname\s*:\s*"([^"]+)"([^)]*)\)/g;
+  while ((m = pinRe.exec(masked)) !== null) {
+    const pname = m[1];
+    const qPos = m[0].indexOf(`"${pname}"`);
+    const start = m.index + qPos + 1;
+    const end = start + pname.length;
+    const { line, col } = offsetToLC(start);
+    const diaM = m[0].match(/\bdia\s*:\s*[^,)]+/);
+    register(byString, pname, {
+      kind: 'pin',
+      name: pname,
+      line,
+      col,
+      start,
+      end,
+      preview: diaM ? `Dowel pin "${pname}" (${diaM[0].trim()})` : `Dowel pin "${pname}"`,
+    });
+  }
+
+  // 9. Setups (1-based index for `from_setup: N`)
+  const setupRe = /\bsetup\s+"([^"]+)"/g;
+  let setupIdx = 0;
+  while ((m = setupRe.exec(masked)) !== null) {
+    setupIdx++;
+    const title = m[1];
+    const qPos = m[0].indexOf('"');
+    const start = m.index + qPos + 1;
+    const end = start + title.length;
+    const { line, col } = offsetToLC(start);
+    register(bySetupIndex, setupIdx, {
+      kind: 'setup',
+      name: `Setup ${setupIdx}`,
+      line,
+      col,
+      start,
+      end,
+      preview: `Setup ${setupIdx}: "${title}"`,
+    }, true);
+  }
+
+  return { byIdent, byString, bySetupIndex, all, masked };
+}
+
+/**
+ * Resolve the user-declared symbol definition referenced at character `offset`.
+ * Supports identifiers, quoted strings (datum_tag / clamp / pin), and `from_setup: N`.
+ */
+export function resolveDefinitionAtOffset(source, offset, defs = null) {
+  if (!source || offset < 0 || offset > source.length) return null;
+  const index = defs || extractDefinitions(source);
+  const masked = index.masked;
+
+  // Ignore comments
+  const probeIdx = Math.min(offset, Math.max(0, source.length - 1));
+  if (masked[probeIdx] === ' ' && source[probeIdx] !== ' ' && source[probeIdx] !== '\t' && source[probeIdx] !== '\n') {
+    return null;
+  }
+
+  const lineStart = source.lastIndexOf('\n', Math.max(0, offset - 1)) + 1;
+  const lineEndRaw = source.indexOf('\n', offset);
+  const lineEnd = lineEndRaw === -1 ? source.length : lineEndRaw;
+  const lineText = masked.slice(lineStart, lineEnd);
+  const rel = offset - lineStart;
+
+  // 1. Check if inside a quoted string on this line ("D_HOLE_A", "left_strap", etc.)
+  let inQ = false;
+  let qStart = -1;
+  for (let i = 0; i < lineText.length; i++) {
+    const ch = lineText[i];
+    if (inQ) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') {
+        const qEnd = i;
+        if (rel >= qStart && rel <= qEnd) {
+          const content = lineText.slice(qStart + 1, qEnd);
+          const def = index.byString.get(content);
+          if (def) {
+            const tokenStart = lineStart + qStart + 1;
+            const tokenEnd = lineStart + qEnd;
+            return {
+              tokenStart,
+              tokenEnd,
+              def,
+              isSelf: tokenStart === def.start && tokenEnd === def.end,
+            };
+          }
+          return null;
+        }
+        inQ = false;
+        qStart = -1;
+      }
+    } else if (ch === '"') {
+      inQ = true;
+      qStart = i;
+    }
+  }
+
+  // 2. Check `from_setup: N`
+  const fromSetupM = lineText.match(/\bfrom_setup\s*:\s*(\d+)/);
+  if (fromSetupM) {
+    const numStart = fromSetupM.index + fromSetupM[0].lastIndexOf(fromSetupM[1]);
+    const numEnd = numStart + fromSetupM[1].length;
+    if (rel >= numStart && rel <= numEnd) {
+      const def = index.bySetupIndex.get(Number(fromSetupM[1]));
+      if (def) {
+        return {
+          tokenStart: lineStart + numStart,
+          tokenEnd: lineStart + numEnd,
+          def,
+          isSelf: false,
+        };
+      }
+    }
+  }
+
+  // 3. Check identifier at offset (or immediately before offset for caret at end of word)
+  const isIdentChar = (c) => Boolean(c && /[A-Za-z0-9_]/.test(c));
+  let pos = offset;
+  if (!isIdentChar(masked[pos]) && pos > 0 && isIdentChar(masked[pos - 1])) {
+    pos -= 1;
+  }
+  if (!isIdentChar(masked[pos])) return null;
+
+  let s = pos;
+  while (s > 0 && isIdentChar(masked[s - 1])) s--;
+  let e = pos + 1;
+  while (e < masked.length && isIdentChar(masked[e])) e++;
+  const ident = masked.slice(s, e);
+  if (!/^[A-Za-z_]/.test(ident)) return null;
+
+  // Don't resolve a key name (like `depth:`) or an op header (`pocket {`) as a variable ref
+  const afterIdent = masked.slice(e, Math.min(masked.length, e + 6));
+  const def = index.byIdent.get(ident);
+  if (!def) return null;
+  const isSelf = s === def.start && e === def.end;
+  if (!isSelf && (/^\s*:/.test(afterIdent) || /^\s*\{/.test(afterIdent))) return null;
+
+  return { tokenStart: s, tokenEnd: e, def, isSelf };
+}
+
+/**
+ * Resolve rich IDE hover card info for BOTH user-declared symbols AND built-in ClearNC
+ * operations, parameter keys, nested constructors/transforms, and structural keywords.
+ */
+export function resolveHoverInfo(source, offset, schema = null, defs = null, flavor = null) {
+  if (!source || offset < 0 || offset > source.length) return null;
+  const index = defs || extractDefinitions(source);
+
+  // 1. User-declared symbol definition (navigable via Ctrl+Click / F12)
+  const defHit = resolveDefinitionAtOffset(source, offset, index);
+  if (defHit && defHit.def) {
+    const { def, isSelf, tokenStart, tokenEnd } = defHit;
+    return {
+      kind: def.kind,
+      title: def.name,
+      detail: def.preview,
+      meta: isSelf
+        ? `Line ${def.line} · Definition`
+        : `Line ${def.line} · Ctrl+Click or F12 to go to definition`,
+      navigable: !isSelf,
+      tokenStart,
+      tokenEnd,
+      def,
+    };
+  }
+
+  // 2. Built-in ClearNC language elements (identifier at offset)
+  const masked = index.masked;
+  const isIdentChar = (c) => Boolean(c && /[A-Za-z0-9_]/.test(c));
+  let pos = offset;
+  if (!isIdentChar(masked[pos]) && pos > 0 && isIdentChar(masked[pos - 1])) {
+    pos -= 1;
+  }
+  if (!isIdentChar(masked[pos])) return null;
+
+  let s = pos;
+  while (s > 0 && isIdentChar(masked[s - 1])) s--;
+  let e = pos + 1;
+  while (e < masked.length && isIdentChar(masked[e])) e++;
+  const ident = masked.slice(s, e);
+  if (!/^[A-Za-z_]/.test(ident)) return null;
+
+  const effFlavor = flavor || (masked.match(/\bflavor\s*:\s*(lathe|mill_3axis)/)?.[1]) || 'mill_3axis';
+  const isKeyHere = /^\s*:/.test(masked.slice(e, Math.min(masked.length, e + 6)));
+
+  // 2a. Parameter / field key (followed by ':')
+  if (isKeyHere) {
+    const scope = analyzeCursorScope(source, s, schema, effFlavor);
+    const af = scope.activeFrame;
+    if (af.kind === 'op' && af.opName) {
+      if (ident === 'datum_tag') {
+        return {
+          kind: 'param key',
+          title: `${af.opName}.datum_tag`,
+          detail: 'Publish this machined feature as a named datum tag for cross-setup referencing (Op 2 locate_datum).',
+          meta: 'Expected: string · Optional',
+          navigable: false,
+          tokenStart: s,
+          tokenEnd: e,
+        };
+      }
+      const opSchema = schema ? findOperationSchema(schema, af.opName, effFlavor) : null;
+      const pr = opSchema?.params?.find((p) => p.name === ident);
+      if (pr) {
+        return {
+          kind: 'param key',
+          title: `${af.opName}.${pr.name}`,
+          detail: pr.description || `Set ${pr.name} parameter.`,
+          meta: `Expected: ${pr.unit_type || 'value'} · ${pr.required ? 'Required' : 'Optional'}`,
+          navigable: false,
+          tokenStart: s,
+          tokenEnd: e,
+        };
+      }
+    }
+    if (af.kind === 'call' && af.callName && CALL_SCHEMAS[af.callName]) {
+      const pr = CALL_SCHEMAS[af.callName].params.find((p) => p.name === ident);
+      if (pr) {
+        return {
+          kind: 'arg',
+          title: `${af.callName}(${pr.name}: …)`,
+          detail: pr.desc,
+          meta: pr.required ? 'Required argument' : 'Optional argument',
+          navigable: false,
+          tokenStart: s,
+          tokenEnd: e,
+        };
+      }
+    }
+    const fieldLists = {
+      program: PROGRAM_FIELDS,
+      stock: effFlavor === 'lathe' ? STOCK_FIELDS_LATHE : STOCK_FIELDS_MILL,
+      tool: getToolFieldsForType(scope.braceFrame?.typeValue, effFlavor),
+      workholding: effFlavor === 'lathe' ? WORKHOLDING_FIELDS_LATHE : WORKHOLDING_FIELDS_MILL,
+      datum: DATUM_FIELDS,
+      safety: effFlavor === 'lathe' ? SAFETY_FIELDS_LATHE : SAFETY_FIELDS_MILL,
+    };
+    const fl = fieldLists[af.kind];
+    const fld = fl?.find((f) => f.name === ident);
+    if (fld) {
+      return {
+        kind: `${af.kind} field`,
+        title: `${af.kind}.${fld.name}`,
+        detail: fld.desc,
+        meta: fld.required ? 'Required field' : 'Optional field',
+        navigable: false,
+        tokenStart: s,
+        tokenEnd: e,
+      };
+    }
+  }
+
+  // 2b. ClearNC operation
+  const opSchema = schema ? findOperationSchema(schema, ident, effFlavor) : null;
+  if (opSchema) {
+    const pNames = (opSchema.params || []).map((p) => p.name).join(', ');
+    return {
+      kind: 'operation',
+      title: opSchema.name,
+      detail: opSchema.summary,
+      meta: `${opSchema.category || opSchema.flavor} · Params: ${pNames}`,
+      navigable: false,
+      tokenStart: s,
+      tokenEnd: e,
+    };
+  }
+
+  // 2c. Nested constructor / pattern transform call
+  if (CALL_SCHEMAS[ident]) {
+    const cs = CALL_SCHEMAS[ident];
+    return {
+      kind: 'constructor',
+      title: `${ident}(${cs.params.map((p) => p.name).join(', ')})`,
+      detail: cs.desc,
+      meta: 'ClearNC constructor / locator',
+      navigable: false,
+      tokenStart: s,
+      tokenEnd: e,
+    };
+  }
+
+  // 2d. Structural keyword
+  if (KEYWORD_DOCS[ident]) {
+    return {
+      kind: 'keyword',
+      title: ident,
+      detail: KEYWORD_DOCS[ident],
+      meta: 'ClearNC v1 syntax',
+      navigable: false,
+      tokenStart: s,
+      tokenEnd: e,
+    };
+  }
+
+  // 2e. Known enum/locator value
+  if (VALUE_DOCS[ident]) {
+    return {
+      kind: 'value',
+      title: ident,
+      detail: VALUE_DOCS[ident],
+      meta: 'ClearNC built-in option',
+      navigable: false,
+      tokenStart: s,
+      tokenEnd: e,
+    };
+  }
+
+  return null;
 }
