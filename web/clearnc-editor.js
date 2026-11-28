@@ -11,11 +11,14 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-8';
+} from './clearnc-highlighter.js?v=20261128-9';
 import {
-  getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-8';
+} from './clearnc-schema.js?v=20261128-9';
+import {
+  analyzeCursorScope,
+  getCompletionsAtCaret,
+} from './clearnc-context.js?v=20261128-9';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -76,6 +79,8 @@ export class ClearNCEditor {
     this.acVisible = false;
     this.acReplaceStart = 0;
     this.acReplaceEnd = 0;
+    this.acScope = null;
+    this.currentScopeBreadcrumb = 'root';
 
     // Tab-stop navigation session state
     // { opName, opSchema, blockStart, blockEnd, stops: [{ start, end, param }], activeIdx }
@@ -136,11 +141,13 @@ export class ClearNCEditor {
           <div class="editor-statusbar-left">
             <span class="sb-cursor">Ln 1, Col 1</span>
             <span class="sb-lines">1 line</span>
+            <span class="sb-scope" title="Current ClearNC structural scope">Scope: root</span>
             <span class="sb-tabmode"></span>
           </div>
           <div class="editor-statusbar-right">
-            <span class="sb-tip">Tip: Type <code>edge_break(</code> or <code>face_mill(</code> for Tab autofill</span>
-            <button type="button" class="insert-op-btn" title="Open operation autocomplete (Ctrl+Space)">+ Insert Op</button>
+            <span class="sb-tip">Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help</span>
+            <button type="button" class="ctx-help-btn" title="Open context-aware completions for current cursor scope (Ctrl+Space)">Context Help (Ctrl+Space)</button>
+            <button type="button" class="insert-op-btn" title="Insert machining operation block">+ Insert Op</button>
           </div>
         </div>
       </div>
@@ -163,8 +170,10 @@ export class ClearNCEditor {
     this.phChipsEl = this.hostEl.querySelector('.ph-chips');
     this.sbCursorEl = this.hostEl.querySelector('.sb-cursor');
     this.sbLinesEl = this.hostEl.querySelector('.sb-lines');
+    this.sbScopeEl = this.hostEl.querySelector('.sb-scope');
     this.sbTabmodeEl = this.hostEl.querySelector('.sb-tabmode');
     this.sbTipEl = this.hostEl.querySelector('.sb-tip');
+    this.ctxHelpBtn = this.hostEl.querySelector('.ctx-help-btn');
     this.insertOpBtn = this.hostEl.querySelector('.insert-op-btn');
   }
 
@@ -190,11 +199,13 @@ export class ClearNCEditor {
     if (mode === 'view') {
       this._hideAutocomplete();
       this._exitTabSession();
+      if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = 'none';
       this.insertOpBtn.style.display = 'none';
       this.sbTipEl.textContent = 'Read-Only Viewer — click any step to trace G-code';
     } else {
+      if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = '';
       this.insertOpBtn.style.display = '';
-      this.sbTipEl.innerHTML = 'Tip: Type <code>edge_break(</code> or <code>face_mill(</code> for Tab autofill';
+      this.sbTipEl.innerHTML = 'Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help';
     }
     this.render();
   }
@@ -328,6 +339,14 @@ export class ClearNCEditor {
       }
     });
 
+    // "Context Help (Ctrl+Space)" button — structural context completions at ANY cursor position
+    this.ctxHelpBtn?.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      if (this.mode === 'view') return;
+      ta.focus();
+      this._openContextAutocomplete(true);
+    });
+
     // "+ Insert Op" helper button
     this.insertOpBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -350,10 +369,10 @@ export class ClearNCEditor {
   _handleKeyDown(e) {
     if (this.mode === 'view') return;
 
-    // Ctrl+Space opens autocomplete anywhere
+    // Ctrl+Space opens full structural context help anywhere
     if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
       e.preventDefault();
-      this._openOperationAutocomplete(true);
+      this._openContextAutocomplete(true);
       return;
     }
 
@@ -458,9 +477,20 @@ export class ClearNCEditor {
       }
     }
 
-    // 3. Update live context-aware Autocomplete
+    // 3. Update live structural context-aware Autocomplete
     if (!this.tabSession) {
-      this._updateAutocompleteAtCaret(caret);
+      const beforeCaret = newVal.slice(Math.max(0, caret - 6), caret);
+      const triggerPunct = delta > 0 && (
+        /:\s$/.test(beforeCaret) ||
+        /\($/.test(beforeCaret) ||
+        /,\s$/.test(beforeCaret) ||
+        /[:\[]\s*"$/.test(beforeCaret)
+      );
+      if (delta > 0 || this.acVisible) {
+        this._updateAutocompleteAtCaret(caret, triggerPunct);
+      } else {
+        this._hideAutocomplete();
+      }
     }
 
     this._updateCursorMetrics();
@@ -770,129 +800,40 @@ export class ClearNCEditor {
     this.hintBarEl.style.left = `${Math.round(left)}px`;
   }
 
-  /* ===== AUTOCOMPLETE ===== */
+  /* ===== FULL STRUCTURAL CONTEXT HELP & AUTOCOMPLETE ===== */
 
-  _openOperationAutocomplete(forceAll = false) {
+  _openContextAutocomplete(forceAll = true) {
     const caret = this.textareaEl.selectionStart;
-    this._updateAutocompleteAtCaret(caret, forceAll);
+    this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: false });
   }
 
-  _updateAutocompleteAtCaret(caret, forceAll = false) {
-    const lineStart = this.value.lastIndexOf('\n', caret - 1) + 1;
-    const linePrefix = this.value.slice(lineStart, caret);
+  _openOperationAutocomplete(forceAll = true) {
+    const caret = this.textareaEl.selectionStart;
+    this._updateAutocompleteAtCaret(caret, forceAll, { forceOpsOnly: true });
+  }
 
-    // Case 1: Value suggestion after `<param>: <prefix>` (e.g. coolant: f -> flood, tool: -> declared tools)
-    const kvMatch = linePrefix.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_]*)$/);
-    if (kvMatch) {
-      const key = kvMatch[1];
-      const typed = kvMatch[2].toLowerCase();
-      const candidates = this._getValueSuggestionsForKey(key);
-      const filtered = candidates.filter((c) => !typed || c.name.toLowerCase().includes(typed));
-      if (filtered.length > 0 && (typed.length > 0 || forceAll)) {
-        this.acReplaceStart = caret - kvMatch[2].length;
-        this.acReplaceEnd = caret;
-        this.acItems = filtered;
-        this.acIndex = 0;
-        this.acHeaderTitleEl.textContent = `Values for "${key}"`;
-        this._showAutocomplete();
-        return;
-      }
-      if (!forceAll) {
-        this._hideAutocomplete();
-        return;
-      }
+  _updateAutocompleteAtCaret(caret, forceAll = false, { forceOpsOnly = false } = {}) {
+    const res = getCompletionsAtCaret(this.value, caret, this.schema, this.programCtx, {
+      forceAll,
+      forceOpsOnly,
+    });
+
+    if (res.scope) {
+      this.currentScopeBreadcrumb = res.scope.breadcrumb || 'root';
     }
 
-    // Case 2: Operation name autocomplete
-    const wordMatch = linePrefix.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
-    const prefix = wordMatch ? wordMatch[1].toLowerCase() : '';
-    if (!forceAll && prefix.length < 2) {
+    if (!res.items || res.items.length === 0) {
       this._hideAutocomplete();
       return;
     }
 
-    // Don't suggest ops inside comments or strings
-    if (linePrefix.includes('//') || (linePrefix.split('"').length - 1) % 2 === 1) {
-      this._hideAutocomplete();
-      return;
-    }
-
-    const flavor = this.programCtx.flavor;
-    const flavorOps = getOperationsForFlavor(this.schema, flavor);
-    const matches = flavorOps
-      .filter((op) => !prefix || op.name.toLowerCase().includes(prefix))
-      .sort((a, b) => {
-        const aStarts = a.name.toLowerCase().startsWith(prefix) ? 0 : 1;
-        const bStarts = b.name.toLowerCase().startsWith(prefix) ? 0 : 1;
-        if (aStarts !== bStarts) return aStarts - bStarts;
-        return a.name.localeCompare(b.name);
-      })
-      .map((op) => ({
-        kind: 'op',
-        name: op.name,
-        badge: op.category || op.flavor,
-        description: op.summary,
-        paramsPreview: (op.params || []).map((p) => p.name).join(', '),
-        opSchema: op,
-      }));
-
-    if (matches.length === 0) {
-      this._hideAutocomplete();
-      return;
-    }
-
-    this.acReplaceStart = caret - prefix.length;
-    this.acReplaceEnd = caret;
-    this.acItems = matches;
+    this.acScope = res.scope;
+    this.acReplaceStart = res.replaceStart;
+    this.acReplaceEnd = res.replaceEnd;
+    this.acItems = res.items;
     this.acIndex = 0;
-    const flvLabel = flavor === 'lathe' ? 'Lathe' : flavor === 'mill_3axis' ? '3-Axis Mill' : 'All';
-    this.acHeaderTitleEl.textContent = `${flvLabel} Operations (${matches.length})`;
+    this.acHeaderTitleEl.textContent = res.title || 'Context Help';
     this._showAutocomplete();
-  }
-
-  _getValueSuggestionsForKey(key) {
-    if (key === 'coolant') {
-      return ['flood', 'mist', 'air', 'off'].map((v) => ({
-        kind: 'choice',
-        name: v,
-        badge: 'coolant',
-        description: `Coolant mode: ${v}`,
-      }));
-    }
-    if (key === 'side') {
-      const vals = this.programCtx.flavor === 'lathe' ? ['od', 'id', 'face'] : ['outside', 'inside'];
-      return vals.map((v) => ({
-        kind: 'choice',
-        name: v,
-        badge: 'side',
-        description: `Machining side: ${v}`,
-      }));
-    }
-    if (key === 'tool' || key === 'from_tool') {
-      return this.programCtx.tools.map((t) => ({
-        kind: 'symbol',
-        name: t.name,
-        badge: t.type,
-        description: `Declared tool (${t.type})`,
-      }));
-    }
-    if (key === 'contour' || key === 'boundary') {
-      return this.programCtx.contours.map((c) => ({
-        kind: 'symbol',
-        name: c,
-        badge: 'contour',
-        description: 'Declared 2D milling contour',
-      }));
-    }
-    if (key === 'profile') {
-      return this.programCtx.profiles.map((p) => ({
-        kind: 'symbol',
-        name: p,
-        badge: 'profile',
-        description: 'Declared lathe profile',
-      }));
-    }
-    return [];
   }
 
   _showAutocomplete() {
@@ -911,13 +852,20 @@ export class ClearNCEditor {
     this.acListEl.innerHTML = this.acItems
       .map((item, idx) => {
         const sel = idx === this.acIndex ? 'selected' : '';
+        const setCls = item.isSet ? 'is-set' : '';
         const nameCls =
-          item.kind === 'symbol' ? 'kind-symbol' : item.kind === 'choice' ? 'kind-choice' : '';
+          item.kind === 'symbol' ? 'kind-symbol'
+            : item.kind === 'choice' ? 'kind-choice'
+              : item.kind === 'field' ? 'kind-field'
+                : item.kind === 'call' ? 'kind-call'
+                  : item.kind === 'snippet' || item.kind === 'block' ? 'kind-snippet'
+                    : item.kind === 'param' ? 'kind-param'
+                      : '';
         return `
-          <div class="ac-item ${sel}" role="option" aria-selected="${idx === this.acIndex}" data-index="${idx}">
+          <div class="ac-item ${sel} ${setCls}" role="option" aria-selected="${idx === this.acIndex}" data-index="${idx}">
             <div class="ac-item-top">
               <span class="ac-name ${nameCls}">${escapeHtml(item.name)}</span>
-              <span class="ac-badge">${escapeHtml(item.badge || item.kind)}</span>
+              <span class="ac-badge ${setCls}">${escapeHtml(item.badge || item.kind)}</span>
             </div>
             ${item.description ? `<div class="ac-desc">${escapeHtml(item.description)}</div>` : ''}
             ${item.paramsPreview ? `<div class="ac-params">${escapeHtml(item.paramsPreview)}</div>` : ''}
@@ -938,8 +886,8 @@ export class ClearNCEditor {
     const coords = this._lineColToViewportXY(line, col);
     const vpW = this.viewportEl.clientWidth;
     const vpH = this.viewportEl.clientHeight;
-    const popW = Math.min(390, vpW - 20);
-    const popH = Math.min(290, this.acPopupEl.offsetHeight || 240);
+    const popW = Math.min(410, vpW - 20);
+    const popH = Math.min(310, this.acPopupEl.offsetHeight || 240);
 
     let top = coords.top + LINE_HEIGHT + 4;
     if (top + popH > vpH - 8) {
@@ -952,29 +900,156 @@ export class ClearNCEditor {
   }
 
   _acceptAutocomplete(item) {
+    const lineStart = this.value.lastIndexOf('\n', this.acReplaceStart - 1) + 1;
+    const beforeWord = this.value.slice(lineStart, this.acReplaceStart);
+    const indentMatch = beforeWord.match(/^(\s*)/);
+    const indent = indentMatch ? indentMatch[1] : '';
+
+    // 1. Operation -> full Tab-Tab-Tab block expansion
     if (item.kind === 'op' && item.opSchema) {
-      const lineStart = this.value.lastIndexOf('\n', this.acReplaceStart - 1) + 1;
-      const beforeWord = this.value.slice(lineStart, this.acReplaceStart);
-      const indentMatch = beforeWord.match(/^(\s*)/);
-      const indent = indentMatch ? indentMatch[1] : '';
       this._expandOperation(item.opSchema, this.acReplaceStart, this.acReplaceEnd, indent);
-    } else {
+      return;
+    }
+
+    // 2. Multi-line / structural block snippet
+    if (item.kind === 'snippet' || item.kind === 'block') {
+      const raw = item.insertText ?? item.name;
+      const reindented = raw.includes('\n')
+        ? raw.split('\n').map((ln, idx) => (idx === 0 ? ln : indent + ln)).join('\n')
+        : raw;
       const newVal =
         this.value.slice(0, this.acReplaceStart) +
-        item.name +
+        reindented +
         this.value.slice(this.acReplaceEnd);
-      const nextCaret = this.acReplaceStart + item.name.length;
+
+      // Smart cursor placement: empty indented body line or quoted placeholder name
+      let selStart = this.acReplaceStart + reindented.length;
+      let selEnd = selStart;
+      const emptyBodyIdx = reindented.indexOf(`\n${indent}  \n`);
+      const quoteM = reindented.match(/"([^"]+)"/);
+      if (emptyBodyIdx !== -1) {
+        selStart = this.acReplaceStart + emptyBodyIdx + 1 + indent.length + 2;
+        selEnd = selStart;
+      } else if (quoteM && !reindented.includes('\n')) {
+        selStart = this.acReplaceStart + quoteM.index + 1;
+        selEnd = selStart + quoteM[1].length;
+      }
+
       this.value = newVal;
       this.lastValue = newVal;
       this.textareaEl.value = newVal;
       this.textareaEl.focus();
-      this.textareaEl.setSelectionRange(nextCaret, nextCaret);
+      this.textareaEl.setSelectionRange(selStart, selEnd);
       this.programCtx = extractProgramContext(newVal);
       this._hideAutocomplete();
       this._updateCursorMetrics();
       this.render();
       this.onChange(this.value, this.programCtx);
+      return;
     }
+
+    // 3. Field key -> inserts `key: defaultVal` (or `key: ` and auto-opens value menu!)
+    if (item.kind === 'field') {
+      const ins = item.insertText ?? `${item.name}: ${item.defaultVal || ''}`;
+      const newVal =
+        this.value.slice(0, this.acReplaceStart) +
+        ins +
+        this.value.slice(this.acReplaceEnd);
+
+      let selStart = this.acReplaceStart + ins.length;
+      let selEnd = selStart;
+      if (!item.triggerValues) {
+        const colonIdx = ins.indexOf(': ');
+        if (colonIdx !== -1 && ins.length > colonIdx + 2) {
+          selStart = this.acReplaceStart + colonIdx + 2;
+          selEnd = this.acReplaceStart + ins.length;
+        }
+      }
+
+      this.value = newVal;
+      this.lastValue = newVal;
+      this.textareaEl.value = newVal;
+      this.textareaEl.focus();
+      this.textareaEl.setSelectionRange(selStart, selEnd);
+      this.programCtx = extractProgramContext(newVal);
+      this._hideAutocomplete();
+      this._updateCursorMetrics();
+      this.render();
+      this.onChange(this.value, this.programCtx);
+
+      if (item.triggerValues) {
+        this._openContextAutocomplete(true);
+      }
+      return;
+    }
+
+    // 4. Constructor / function call -> inserts `call(...)` and selects first value (or opens args!)
+    if (item.kind === 'call') {
+      const ins = item.insertText ?? `${item.name}()`;
+      const newVal =
+        this.value.slice(0, this.acReplaceStart) +
+        ins +
+        this.value.slice(this.acReplaceEnd);
+
+      let selStart = this.acReplaceStart + ins.length;
+      let selEnd = selStart;
+      let openArgs = false;
+      if (ins.endsWith('()')) {
+        selStart = this.acReplaceStart + ins.length - 1;
+        selEnd = selStart;
+        openArgs = true;
+      } else {
+        // Select first argument value so user can immediately edit or press Ctrl+Space
+        const firstValM = ins.match(/:\s*([^,)\n]+)/);
+        if (firstValM) {
+          const valOffset = ins.indexOf(firstValM[1], firstValM.index);
+          selStart = this.acReplaceStart + valOffset;
+          selEnd = selStart + firstValM[1].length;
+        }
+      }
+
+      this.value = newVal;
+      this.lastValue = newVal;
+      this.textareaEl.value = newVal;
+      this.textareaEl.focus();
+      this.textareaEl.setSelectionRange(selStart, selEnd);
+      this.programCtx = extractProgramContext(newVal);
+      this._hideAutocomplete();
+      this._updateCursorMetrics();
+      this.render();
+      this.onChange(this.value, this.programCtx);
+
+      if (openArgs) {
+        this._openContextAutocomplete(true);
+      }
+      return;
+    }
+
+    // 5. Choice / Symbol / Param -> inserts value cleanly (strip outer quotes if already inside "...")
+    let ins = item.insertText ?? item.name;
+    const inStr = Boolean(this.acScope?.inString);
+    if (inStr) {
+      ins = ins.replace(/^"(.*)"$/, '$1');
+    }
+    const newVal =
+      this.value.slice(0, this.acReplaceStart) +
+      ins +
+      this.value.slice(this.acReplaceEnd);
+    let nextCaret = this.acReplaceStart + ins.length;
+    if (inStr && this.acScope?.hasClosingQuoteAfter) {
+      nextCaret += 1; // step cleanly past closing quote
+    }
+
+    this.value = newVal;
+    this.lastValue = newVal;
+    this.textareaEl.value = newVal;
+    this.textareaEl.focus();
+    this.textareaEl.setSelectionRange(nextCaret, nextCaret);
+    this.programCtx = extractProgramContext(newVal);
+    this._hideAutocomplete();
+    this._updateCursorMetrics();
+    this.render();
+    this.onChange(this.value, this.programCtx);
   }
 
   _insertRawText(str) {
@@ -1035,6 +1110,8 @@ export class ClearNCEditor {
     const { line, col } = this._offsetToLineCol(pos);
     this.activeLine = line;
     this.activeCol = col;
+    const sc = analyzeCursorScope(this.value, pos, this.schema, this.programCtx?.flavor);
+    this.currentScopeBreadcrumb = sc.breadcrumb || 'root';
   }
 
   render() {
@@ -1074,6 +1151,9 @@ export class ClearNCEditor {
     // 3. Status bar
     this.sbCursorEl.textContent = `Ln ${this.activeLine}, Col ${this.activeCol}`;
     this.sbLinesEl.textContent = `${linesCount} ${linesCount === 1 ? 'line' : 'lines'}`;
+    if (this.sbScopeEl) {
+      this.sbScopeEl.textContent = `Scope: ${this.currentScopeBreadcrumb || 'root'}`;
+    }
     if (this.tabSession) {
       this.sbTabmodeEl.textContent = `Tab-Fill: ${this.tabSession.opName} (${this.tabSession.activeIdx + 1}/${this.tabSession.stops.length})`;
       this.sbTabmodeEl.style.color = 'var(--accent)';

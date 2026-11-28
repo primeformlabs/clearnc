@@ -390,39 +390,75 @@ export function extractProgramContext(source) {
     contours: [],   // [name]
     params: [],     // [name]
     macros: [],     // [name]
+    datumTags: [],  // [tag]
+    clamps: [],     // [name]
+    pins: [],       // [name]
     setups: [],     // [{ index, title, line, steps: [{ index, title, line, endLine }] }]
   };
 
   if (!source) return ctx;
 
-  const progMatch = source.match(/\bprogram\s+"([^"]+)"/);
+  // Strip block and line comments (preserving string literals) for clean symbol extraction
+  const stripped = source
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, '');
+
+  const pushUnique = (arr, val) => {
+    if (val && !arr.includes(val)) arr.push(val);
+  };
+
+  const progMatch = stripped.match(/\bprogram\s+"([^"]+)"/);
   if (progMatch) ctx.programName = progMatch[1];
 
-  const flavorMatch = source.match(/\bflavor\s*:\s*(lathe|mill_3axis|mill_5axis)\b/);
+  const flavorMatch = stripped.match(/\bflavor\s*:\s*(lathe|mill_3axis|mill_5axis)\b/);
   if (flavorMatch) ctx.flavor = flavorMatch[1];
 
-  const matMatch = source.match(/\bmaterial\s*:\s*"([^"]+)"/);
+  const matMatch = stripped.match(/\bmaterial\s*:\s*"([^"]+)"/);
   if (matMatch) ctx.material = matMatch[1];
+
+  // Params declared inside params { ... }
+  const paramsBlockRe = /\bparams\s*\{([^}]*)\}/g;
+  let m;
+  while ((m = paramsBlockRe.exec(stripped)) !== null) {
+    const pLineRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/gm;
+    let pm;
+    while ((pm = pLineRe.exec(m[1])) !== null) {
+      pushUnique(ctx.params, pm[1]);
+    }
+  }
 
   // Tools
   const toolRe = /\btool\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g;
-  let m;
-  while ((m = toolRe.exec(source)) !== null) {
+  while ((m = toolRe.exec(stripped)) !== null) {
     const typeM = m[2].match(/\btype\s*:\s*([A-Za-z_][A-Za-z0-9_]*)/);
-    ctx.tools.push({ name: m[1], type: typeM ? typeM[1] : 'unknown' });
+    if (!ctx.tools.some((t) => t.name === m[1])) {
+      ctx.tools.push({ name: m[1], type: typeM ? typeM[1] : 'unknown' });
+    }
   }
 
   // Profiles
   const profRe = /\bprofile\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
-  while ((m = profRe.exec(source)) !== null) ctx.profiles.push(m[1]);
+  while ((m = profRe.exec(stripped)) !== null) pushUnique(ctx.profiles, m[1]);
 
   // Contours
   const contRe = /\bcontour\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
-  while ((m = contRe.exec(source)) !== null) ctx.contours.push(m[1]);
+  while ((m = contRe.exec(stripped)) !== null) pushUnique(ctx.contours, m[1]);
 
   // Macros
   const macRe = /\bmacro\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-  while ((m = macRe.exec(source)) !== null) ctx.macros.push(m[1]);
+  while ((m = macRe.exec(stripped)) !== null) pushUnique(ctx.macros, m[1]);
+
+  // Published datum_tag strings across all operations/setups
+  const datumTagRe = /\bdatum_tag\s*:\s*"([^"]+)"/g;
+  while ((m = datumTagRe.exec(stripped)) !== null) pushUnique(ctx.datumTags, m[1]);
+
+  // Named clamps declared in keep_out / toe_clamps
+  const clampRe = /\bclamp\s*\([^)]*\bname\s*:\s*"([^"]+)"/g;
+  while ((m = clampRe.exec(stripped)) !== null) pushUnique(ctx.clamps, m[1]);
+
+  // Named dowel pins declared in pins
+  const pinRe = /\bpin\s*\([^)]*\bname\s*:\s*"([^"]+)"/g;
+  while ((m = pinRe.exec(stripped)) !== null) pushUnique(ctx.pins, m[1]);
 
   // Setups and steps with exact line ranges by brace depth tracking
   const lines = source.split('\n');

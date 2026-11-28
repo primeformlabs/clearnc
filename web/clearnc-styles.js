@@ -582,6 +582,29 @@ export const STUDIO_CSS = /* css */ `
   color: var(--text-primary);
   font-family: var(--font-mono);
 }
+.sb-scope {
+  color: var(--accent);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+.ctx-help-btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  height: 22px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  background: var(--accent-bg);
+  color: var(--accent);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.ctx-help-btn:hover {
+  border-color: var(--accent);
+  filter: brightness(1.1);
+}
 .insert-op-btn {
   font-size: 11px;
   padding: 2px 8px;
@@ -642,6 +665,9 @@ export const STUDIO_CSS = /* css */ `
 .ac-item:hover, .ac-item.selected {
   background: var(--accent-bg);
 }
+.ac-item.is-set {
+  opacity: 0.62;
+}
 .ac-item-top {
   display: flex;
   align-items: center;
@@ -656,6 +682,10 @@ export const STUDIO_CSS = /* css */ `
 }
 .ac-name.kind-symbol { color: var(--accent); }
 .ac-name.kind-choice { color: var(--tok-unit); }
+.ac-name.kind-field { color: var(--tok-key); }
+.ac-name.kind-call { color: #e879f9; }
+.ac-name.kind-snippet { color: var(--tok-kw); }
+.ac-name.kind-param { color: var(--green); }
 .ac-badge {
   font-size: 10px;
   font-family: var(--font-mono);
@@ -665,6 +695,10 @@ export const STUDIO_CSS = /* css */ `
   background: var(--bg-elevated);
   color: var(--text-secondary);
   border: 1px solid var(--border);
+}
+.ac-badge.is-set {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 40%, transparent);
 }
 .ac-desc {
   font-size: 11.5px;
