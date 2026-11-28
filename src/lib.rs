@@ -574,4 +574,45 @@ mod tests {
         let Some(CompiledGcode::Setups(cmap)) = clamp.gcode else { panic!("expected clamp setups") };
         assert!(cmap["setup_1"].contains("M00 (MOVE STRAP CLAMPS TO CENTER TAPPED HOLES)"));
     }
+
+    #[test]
+    fn program_header_accepts_quoted_author_hardness_scales_and_metadata() {
+        for (mat_expr, exp_hb) in [
+            (r#""Ti-6Al-4V" (36 HRC)"#, None),
+            (r#""6061-T6" (95 HB)"#, Some(95.0)),
+            (r#""C360 Brass" (85 HRB)"#, None),
+            (r#""304 Stainless" (220 HV)"#, None),
+            (r#""POM / Delrin" (85 Shore D)"#, None),
+        ] {
+            let src = format!(
+                r#"clearnc v1
+program "HeaderPolishTest" {{
+  flavor:      mill_3axis
+  units:       metric
+  material:    {mat_expr}
+  author:      "Rajesh Kumar"
+  part_number: "PT-001234"
+  revision:    "B"
+  notes:       "Titanium bracket rev B"
+}}
+stock {{ form: block, size: (100mm, 80mm, 20mm) }}
+tools {{ tool em10 {{ type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }} }}
+contour p {{ rect center: (0mm, 0mm), size: (40mm, 30mm), corner_rad: 6mm }}
+setup "Op 1" (axis: +Z) {{
+  datum {{ x_zero: center, y_zero: center, z_zero: top }}
+  safety {{ retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Pocket" {{
+    pocket {{ tool: em10, boundary: p, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 6000 rpm, feed: 800 mm/min }}
+  }}
+}}
+"#
+            );
+            let ast = parser::parse(&src).expect("should parse header polish fields");
+            assert_eq!(ast.author, "Rajesh Kumar");
+            assert_eq!(ast.hardness_hb, exp_hb);
+            let (rep, exp_opt) = validate_source(&src);
+            assert!(rep.ok(), "Validation failed for {mat_expr}:\n{}", rep.format_human());
+            assert!(exp_opt.is_some());
+        }
+    }
 }

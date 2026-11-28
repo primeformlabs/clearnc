@@ -82,6 +82,18 @@ impl Parser {
         }
     }
 
+    fn expect_str_or_ident(&mut self) -> Result<String, ParseError> {
+        let t = self.peek(0).clone();
+        if matches!(t.kind, TokenKind::Str | TokenKind::Ident) {
+            Ok(self.advance().value)
+        } else {
+            Err(ParseError {
+                message: format!("Expected string or identifier, got '{}'", t.value),
+                span: t.span,
+            })
+        }
+    }
+
     fn parse_program(&mut self) -> Result<ProgramAst, ParseError> {
         let mut spec_version = "v1".to_string();
         if self.match_ident("clearnc").is_some() {
@@ -108,14 +120,44 @@ impl Parser {
                 "material" => {
                     material = self.expect(TokenKind::Str)?.value;
                     if self.match_kind(TokenKind::LParen).is_some() {
-                        let hb = self.expect(TokenKind::Number)?.value;
-                        self.expect_ident("HB")?;
+                        let val = self.expect(TokenKind::Number)?.value;
+                        let unit_tok = self.expect(TokenKind::Ident)?;
+                        match unit_tok.value.to_ascii_uppercase().as_str() {
+                            "HB" => {
+                                hardness_hb = val.parse::<f64>().ok();
+                            }
+                            "HRC" | "HRB" | "HV" => {}
+                            "SHORE" => {
+                                if self.peek(0).kind == TokenKind::Ident
+                                    && matches!(
+                                        self.peek(0).value.to_ascii_uppercase().as_str(),
+                                        "A" | "D" | "OO"
+                                    )
+                                {
+                                    self.advance();
+                                }
+                            }
+                            _ => {
+                                return Err(ParseError {
+                                    message: format!(
+                                        "Unknown material hardness scale '{}', expected HB, HRC, HRB, HV, or Shore D/A",
+                                        unit_tok.value
+                                    ),
+                                    span: unit_tok.span,
+                                });
+                            }
+                        }
                         self.expect(TokenKind::RParen)?;
-                        hardness_hb = hb.parse::<f64>().ok();
                     }
                 }
-                "author" => author = self.expect(TokenKind::Ident)?.value,
+                "author" => author = self.expect_str_or_ident()?,
                 "tool_order" => tool_order = Some(self.expect(TokenKind::Ident)?.value),
+                "part_number" | "revision" => {
+                    let _ = self.expect_str_or_ident()?;
+                }
+                "notes" => {
+                    let _ = self.expect(TokenKind::Str)?;
+                }
                 other => {
                     return Err(ParseError {
                         message: format!("Unknown program header field '{other}'"),

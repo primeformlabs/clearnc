@@ -11,14 +11,14 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-10';
+} from './clearnc-highlighter.js?v=20261128-11';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-10';
+} from './clearnc-schema.js?v=20261128-11';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
-} from './clearnc-context.js?v=20261128-10';
+} from './clearnc-context.js?v=20261128-11';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;

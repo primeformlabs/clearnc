@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-10';
+} from './clearnc-schema.js?v=20261128-11';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'params', 'stock', 'tools', 'tool',
@@ -36,10 +36,40 @@ const NUMERIC_UNIT_TYPES = new Set([
 const PROGRAM_FIELDS = [
   { name: 'flavor', defaultVal: 'mill_3axis', required: true, desc: 'Machine flavor (mill_3axis or lathe)', triggerValues: true },
   { name: 'units', defaultVal: 'mm', required: true, desc: 'Dimensional units (mm)', triggerValues: true },
-  { name: 'material', defaultVal: '"Aluminum 6061-T6"', required: true, desc: 'Workpiece alloy / material specification', triggerValues: true },
-  { name: 'author', defaultVal: '"CAM Engineer"', required: false, desc: 'Program author or team' },
+  { name: 'material', defaultVal: '"6061-T6" (95 HB)', required: true, desc: 'Workpiece alloy & hardness specification', triggerValues: true },
+  { name: 'author', defaultVal: 'auto_cam', required: false, desc: 'Program author (auto_cam, engineer, operator)', triggerValues: true },
   { name: 'part_number', defaultVal: '"PN-001"', required: false, desc: 'Drawing / part number identifier' },
   { name: 'revision', defaultVal: '"A"', required: false, desc: 'Part drawing revision' },
+];
+
+const MATERIAL_PRESETS = [
+  { alloy: '6061-T6', hardness: '95 HB', desc: 'Aluminum 6061-T6 (95 HB) — general CNC alloy' },
+  { alloy: '7075-T6', hardness: '150 HB', desc: 'Aluminum 7075-T6 (150 HB) — high-strength aerospace alloy' },
+  { alloy: 'EN8', hardness: '180 HB', desc: 'EN8 / 1045 Medium Carbon Steel (180 HB)' },
+  { alloy: '304 Stainless', hardness: '200 HB', desc: '304 Austenitic Stainless Steel (200 HB)' },
+  { alloy: 'Mild Steel', hardness: '140 HB', desc: 'Mild Steel / 1018 / MS (140 HB)' },
+  { alloy: 'C360 Brass', hardness: '120 HB', desc: 'Free-Machining Brass C360 (120 HB)' },
+  { alloy: 'POM / Delrin', hardness: '85 Shore D', desc: 'Acetal Copolymer / Delrin engineering plastic (85 Shore D)' },
+  { alloy: 'Ti-6Al-4V', hardness: '36 HRC', desc: 'Grade 5 Titanium Alloy (36 HRC)' },
+];
+
+const HARDNESS_UNITS = [
+  { name: 'HB', desc: 'Brinell hardness number (standard for aluminum & mild/medium steels)' },
+  { name: 'HRC', desc: 'Rockwell C hardness (hardened alloy/tool steels & titanium)' },
+  { name: 'HRB', desc: 'Rockwell B hardness (softer brass, aluminum & annealed steels)' },
+  { name: 'HV', desc: 'Vickers pyramid hardness number' },
+  { name: 'Shore D', desc: 'Durometer hardness for engineering plastics (Delrin/POM, Nylon, PEEK)' },
+];
+
+const HARDNESS_PRESETS = [
+  { name: '95 HB', desc: 'Aluminum 6061-T6 typical hardness' },
+  { name: '140 HB', desc: 'Mild Steel / 1018 typical hardness' },
+  { name: '150 HB', desc: 'Aluminum 7075-T6 typical hardness' },
+  { name: '180 HB', desc: 'EN8 / 1045 medium carbon steel typical hardness' },
+  { name: '200 HB', desc: '304 Stainless Steel typical hardness' },
+  { name: '280 HB', desc: 'Pre-hardened 4140 / P20 alloy steel' },
+  { name: '36 HRC', desc: 'Ti-6Al-4V / hardened stainless typical hardness' },
+  { name: '85 Shore D', desc: 'POM / Delrin engineering plastic hardness' },
 ];
 
 const STOCK_FIELDS_MILL = [
@@ -184,6 +214,8 @@ const SAFETY_FIELDS_MILL = [
 
 const SAFETY_FIELDS_LATHE = [
   { name: 'max_rpm', defaultVal: '3500 rpm', required: true, desc: 'G50 constant surface speed RPM ceiling' },
+  { name: 'max_spindle', defaultVal: '3500 rpm', required: false, desc: 'Maximum spindle RPM clamp (G50)' },
+  { name: 'safe_index', defaultVal: '(dia 180mm, z 50mm)', required: false, desc: 'Safe turret tool-index position (dia, z)' },
   { name: 'clearance_x', defaultVal: 'dia 56mm', required: false, desc: 'Safe radial rapid clearance diameter' },
   { name: 'clearance_z', defaultVal: '5mm', required: false, desc: 'Safe axial clearance in front of Z0 face' },
   { name: 'retract_x', defaultVal: 'dia 120mm', required: false, desc: 'Safe turret index X diameter' },
@@ -700,7 +732,9 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     }
 
     if (ch === '(') {
-      const before = source.slice(Math.max(0, i - 48), i);
+      const before = source.slice(Math.max(0, i - 64), i);
+      const parenLineStart = source.lastIndexOf('\n', i - 1) + 1;
+      const lineBeforeParen = source.slice(parenLineStart, i);
       const idMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/);
       const parentBrace = topBraceFrame();
       const headWord = parentBrace.stmtTokens?.[0]?.text || '';
@@ -708,18 +742,46 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
 
       let kind = 'tuple';
       let callName = null;
+      let tupleKind = 'expr_tuple';
+      let ownerKey = null;
+
       if (!inCallOrVal && headWord === 'setup' && /"\s*$/.test(before)) {
         kind = 'setup_header';
       } else if (!inCallOrVal && headWord === 'profile' && idMatch && idMatch[1] !== 'profile') {
         kind = 'profile_header';
       } else if (!inCallOrVal && headWord === 'macro' && idMatch && idMatch[1] !== 'macro') {
         kind = 'macro_header';
+      } else if (parentBrace.kind === 'program' && /\bmaterial\s*:\s*"[^"]*"\s*$/.test(lineBeforeParen)) {
+        kind = 'tuple';
+        tupleKind = 'material_hardness';
+        ownerKey = 'material';
+      } else if (idMatch && idMatch[1] === 'assert') {
+        kind = 'tuple';
+        tupleKind = 'assert';
+        ownerKey = 'assert';
+      } else if (idMatch && ['from', 'to', 'start'].includes(idMatch[1])) {
+        kind = 'tuple';
+        tupleKind = 'coord_tuple';
+        ownerKey = idMatch[1];
       } else if (idMatch) {
         kind = 'call';
         callName = idMatch[1];
+      } else {
+        // Unnamed tuple: detect owning key or list (e.g. safe_index: (, size: (, center: (, at: [( )])
+        const keyM = lineBeforeParen.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/);
+        if (keyM) {
+          tupleKind = 'key_tuple';
+          ownerKey = keyM[1];
+        } else if (frames[frames.length - 1].kind === 'list') {
+          tupleKind = 'key_tuple';
+          ownerKey = frames[frames.length - 1].listKey || 'list';
+        } else {
+          const lineKeyM = lineBeforeParen.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:/);
+          if (lineKeyM) ownerKey = lineKeyM[1];
+        }
       }
 
-      frames.push({ kind, openChar: '(', openOffset: i, callName, name: callName });
+      frames.push({ kind, openChar: '(', openOffset: i, callName, name: callName || ownerKey, tupleKind, ownerKey });
       i++;
       continue;
     }
@@ -821,6 +883,63 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     } else {
       mode = 'string_other';
     }
+  } else if (activeFrame.kind === 'tuple') {
+    const insideBefore = source.slice(activeFrame.openOffset + 1, safeCaret);
+    const closeIdx = source.indexOf(')', safeCaret);
+    const afterInParen = closeIdx !== -1 ? source.slice(safeCaret, closeIdx) : '';
+
+    if (activeFrame.tupleKind === 'material_hardness') {
+      const numUnitM = insideBefore.match(/^\s*\d+(?:\.\d+)?\s+([A-Za-z ]*)$/);
+      const numTightM = insideBefore.match(/^\s*\d+(?:\.\d+)?([A-Za-z]*)$/);
+      const aheadUnitM = afterInParen.match(/^(Shore\s+D|HB|HRC|HRB|HV)\b/i);
+      const aheadFullM = afterInParen.match(/^\d+(?:\.\d+)?\s*(?:Shore\s+D|HB|HRC|HRB|HV)?/i);
+
+      if (numUnitM) {
+        mode = 'hardness_unit';
+        activeKey = 'hardness';
+        prefix = numUnitM[1].trimStart();
+        replaceStart = safeCaret - numUnitM[1].length;
+        if (prefix.length === 0 && aheadUnitM) {
+          replaceEnd = safeCaret + aheadUnitM[0].length;
+        }
+      } else if (numTightM) {
+        mode = 'hardness_unit';
+        activeKey = 'hardness';
+        prefix = numTightM[1];
+        replaceStart = safeCaret - prefix.length;
+        if (prefix.length === 0 && aheadUnitM) {
+          replaceEnd = safeCaret + aheadUnitM[0].length;
+        }
+      } else {
+        mode = 'hardness_any';
+        activeKey = 'hardness';
+        const wm = insideBefore.match(/([A-Za-z0-9_]*)$/);
+        prefix = wm ? wm[1] : '';
+        replaceStart = safeCaret - prefix.length;
+        if (prefix.length === 0 && aheadUnitM) {
+          mode = 'hardness_unit';
+          replaceEnd = safeCaret + aheadUnitM[0].length;
+        } else if (prefix.length === 0 && aheadFullM && aheadFullM[0].length > 0) {
+          replaceEnd = safeCaret + aheadFullM[0].length;
+        }
+      }
+    } else {
+      // safe_index, size, center, at, from/to/start, assert, or generic expression parens
+      const afterComma = insideBefore.slice(insideBefore.lastIndexOf(',') + 1);
+      const numUnitM = afterComma.match(/(?:^|[\s(,+-])\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
+      if (numUnitM) {
+        mode = 'tuple_unit';
+        activeKey = activeFrame.ownerKey;
+        prefix = numUnitM[1];
+        replaceStart = safeCaret - prefix.length;
+      } else {
+        const wm = afterComma.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+        mode = 'tuple_expr';
+        activeKey = activeFrame.ownerKey;
+        prefix = wm ? wm[1] : '';
+        replaceStart = safeCaret - prefix.length;
+      }
+    }
   } else if (activeFrame.kind === 'list') {
     const afterComma = segText.slice(segText.lastIndexOf(',') + 1);
     const wm = afterComma.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
@@ -843,8 +962,14 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
       else if (c === ',' && d === 0) lastComma = k;
     }
     const argFrag = rawInside.slice(lastComma + 1);
+    const numUnitM = argFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
     const kvM = argFrag.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
-    if (kvM) {
+    if (numUnitM) {
+      mode = 'unit';
+      activeKey = numUnitM[1];
+      prefix = numUnitM[2];
+      replaceStart = safeCaret - prefix.length;
+    } else if (kvM) {
       mode = 'call_value';
       activeKey = kvM[1];
       prefix = kvM[2];
@@ -878,8 +1003,14 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     const stmtM = trimmed.match(/^(rect|circle|polygon|start|line|arc|arc_cw|arc_ccw)\b(.*)$/);
     if (stmtM && stmtM[2].length > 0) {
       const tail = stmtM[2];
+      const numUnitM = tail.match(/(?:^|[\s,:])\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
       const kvM = tail.match(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
-      if (kvM) {
+      if (numUnitM) {
+        mode = 'unit';
+        activeKey = stmtM[1];
+        prefix = numUnitM[1];
+        replaceStart = safeCaret - prefix.length;
+      } else if (kvM) {
         mode = 'value';
         activeKey = kvM[1];
         prefix = kvM[2];
@@ -898,8 +1029,14 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
       replaceStart = safeCaret - prefix.length;
     }
   } else if (['program', 'stock', 'tool', 'workholding', 'datum', 'safety', 'op'].includes(activeFrame.kind)) {
+    const numUnitM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:dia\s+|rad\s+)?[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
     const kvM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
-    if (kvM) {
+    if (numUnitM) {
+      mode = 'unit';
+      activeKey = numUnitM[1];
+      prefix = numUnitM[2];
+      replaceStart = safeCaret - prefix.length;
+    } else if (kvM) {
       mode = 'value';
       activeKey = kvM[1];
       prefix = kvM[2];
@@ -926,7 +1063,13 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
   const crumbs = [];
   for (const f of frames) {
     if (f.kind === 'root') continue;
-    if (f.kind === 'tuple') continue;
+    if (f.kind === 'tuple') {
+      if (f.tupleKind === 'material_hardness') crumbs.push('material › hardness');
+      else if (f.tupleKind === 'assert') crumbs.push('assert(…)');
+      else if (f.ownerKey) crumbs.push(`${f.ownerKey}(…)`);
+      else crumbs.push('(…)');
+      continue;
+    }
     if (f.kind === 'setup_header') { crumbs.push('setup(…)'); continue; }
     if (f.kind === 'profile_header') { crumbs.push('profile(…)'); continue; }
     if (f.kind === 'macro_header') { crumbs.push('macro(…)'); continue; }
@@ -936,7 +1079,7 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     if (f.kind === 'tool' && f.name) { crumbs.push(`tool ${f.name}`); continue; }
     crumbs.push(f.kind);
   }
-  if (activeKey && (mode === 'value' || mode === 'call_value')) {
+  if (activeKey && (mode === 'value' || mode === 'call_value' || mode === 'unit')) {
     crumbs.push(`${activeKey}:`);
   }
   const breadcrumb = crumbs.length > 0 ? crumbs.join(' › ') : 'root';
@@ -1085,9 +1228,21 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       return [{ kind: 'choice', name: 'mm', badge: 'units', description: 'Metric millimeters' }];
     }
     if (key === 'material') {
-      return ['Aluminum 6061-T6', 'Mild Steel 1018', 'Stainless 304', 'Tool Steel D2', 'Brass C360', 'Delrin / POM'].map((m) => ({
-        kind: 'choice', name: wrapStr(m), rawValue: m, badge: 'material', description: `Workpiece alloy: ${m}`,
+      return MATERIAL_PRESETS.map((m) => ({
+        kind: 'choice',
+        name: inQuotes ? m.alloy : `"${m.alloy}" (${m.hardness})`,
+        insertText: inQuotes ? m.alloy : `"${m.alloy}" (${m.hardness})`,
+        rawValue: m.alloy,
+        badge: m.hardness,
+        description: m.desc,
       }));
+    }
+    if (key === 'author') {
+      return [
+        { kind: 'choice', name: 'auto_cam', badge: 'author', description: 'Automated CAM generator' },
+        { kind: 'choice', name: 'engineer', badge: 'author', description: 'Manufacturing / CNC engineer' },
+        { kind: 'choice', name: 'operator', badge: 'author', description: 'Shop-floor CNC operator' },
+      ];
     }
   }
 
@@ -1197,7 +1352,10 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     if (key === 'dir') {
       return ['ccw', 'cw'].map((v) => ({ kind: 'choice', name: v, badge: 'arc', description: `Arc direction: ${v}` }));
     }
-    return liveSymbolItems('param', ctx, inQuotes);
+    return [
+      ...liveSymbolItems('param', ctx, inQuotes),
+      { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
+    ];
   }
 
   // Operation block values
@@ -1319,6 +1477,60 @@ function getCallValueItems(callName, key, ctx, inQuotes) {
   return liveSymbolItems('param', ctx, inQuotes);
 }
 
+const UNIT_DESCS = {
+  mm: 'Millimeters (linear / diameter / depth dimension)',
+  rpm: 'Spindle rotational speed (rev/min)',
+  'm/min': 'Constant surface cutting speed (CSS)',
+  'mm/min': 'Linear feed rate (mill_3axis)',
+  'mm/rev': 'Feed per spindle revolution (lathe)',
+  'mm/tooth': 'Chip load feed per flute',
+  deg: 'Angle in degrees',
+  '%': 'Percentage of cutter diameter',
+  rad: 'Radius value',
+  dia: 'Diameter value',
+};
+
+function getUnitItemsForKey(key, opName, schema, flavor) {
+  const k = (key || '').toLowerCase();
+  const units = [];
+  const addU = (u) => {
+    const clean = u.trim();
+    if (clean && !units.includes(clean)) units.push(clean);
+  };
+
+  if (opName && schema) {
+    const opSchema = findOperationSchema(schema, opName, flavor);
+    const pr = opSchema?.params?.find((p) => p.name === key);
+    if (pr?.unit_type) {
+      for (const part of String(pr.unit_type).split('|')) {
+        const u = part.trim();
+        if (UNIT_DESCS[u]) addU(u);
+      }
+    }
+  }
+
+  if (k === 'speed' || k === 'max_rpm' || k === 'max_spindle') {
+    if (flavor === 'lathe') { addU('m/min'); addU('rpm'); }
+    else { addU('rpm'); addU('m/min'); }
+  } else if (k === 'feed' || k === 'plunge_feed' || k === 'max_feed') {
+    if (flavor === 'lathe') { addU('mm/rev'); addU('mm/min'); }
+    else { addU('mm/min'); addU('mm/tooth'); addU('mm/rev'); }
+  } else if (k === 'step_over') {
+    addU('%'); addU('mm');
+  } else if (k.includes('angle') || k === 'ramp' || k.endsWith('_deg')) {
+    addU('deg');
+  } else {
+    addU('mm');
+  }
+
+  return units.map((u) => ({
+    kind: 'choice',
+    name: u,
+    badge: 'unit',
+    description: UNIT_DESCS[u] || `Physical unit: ${u}`,
+  }));
+}
+
 /* ===== MAIN PUBLIC API ===== */
 
 /**
@@ -1361,8 +1573,81 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
   let items = [];
   let title = `Context: ${scope.breadcrumb}`;
 
+  // 0. Numeric + Unit position anywhere (e.g. speed: 4000 |, depth: 12|, feed: 800 |, step_over: 50|)
+  if (mode === 'unit') {
+    title = `Units for "${activeKey || 'value'}"`;
+    items = getUnitItemsForKey(activeKey, braceFrame?.opName || null, schema, flavor);
+  }
+
+  // 0b. Unnamed parentheses / tuples: material hardness (95 HB), safe_index (dia ..., z ...), size/center/at, assert (...)
+  else if (activeFrame.kind === 'tuple') {
+    if (activeFrame.tupleKind === 'material_hardness') {
+      title = 'Material Hardness (HB / HRC / HRB / HV / Shore D)';
+      const unitItems = HARDNESS_UNITS.map((u) => ({
+        kind: 'choice', name: u.name, badge: 'unit', description: u.desc,
+      }));
+      const presetItems = HARDNESS_PRESETS.map((p) => ({
+        kind: 'choice', name: p.name, badge: 'hardness', description: p.desc,
+      }));
+      items = mode === 'hardness_unit' ? [...unitItems, ...presetItems] : [...presetItems, ...unitItems];
+
+      // If Ctrl+Space invoked on an already-complete unit (e.g. `(95 HB|)`), show all units with current match first
+      const exactHit = forceAll && prefix && unitItems.some((u) => u.name.toLowerCase() === prefix.toLowerCase());
+      if (exactHit) {
+        const sorted = items.slice().sort((a, b) => (
+          (a.name.toLowerCase() === prefix.toLowerCase() ? 0 : 1) -
+          (b.name.toLowerCase() === prefix.toLowerCase() ? 0 : 1)
+        ));
+        return { scope, title, items: sorted, replaceStart: scope.replaceStart, replaceEnd: scope.replaceEnd };
+      }
+    } else if (activeFrame.ownerKey === 'safe_index') {
+      title = 'Lathe Safe Index (dia, z)';
+      items = mode === 'tuple_unit'
+        ? [{ kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' }]
+        : [
+          { kind: 'snippet', name: 'dia', badge: 'coord', insertText: 'dia 180mm', description: 'Safe X index diameter' },
+          { kind: 'snippet', name: 'z', badge: 'coord', insertText: 'z 50mm', description: 'Safe Z index coordinate' },
+          ...liveSymbolItems('param', ctx, false),
+          { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
+        ];
+    } else if (activeFrame.tupleKind === 'assert') {
+      title = 'Assert Expression';
+      items = mode === 'tuple_unit'
+        ? [
+          { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
+          { kind: 'choice', name: 'deg', badge: 'unit', description: 'Degrees' },
+        ]
+        : [
+          ...liveSymbolItems('param', ctx, false),
+          { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
+          { kind: 'choice', name: 'deg', badge: 'unit', description: 'Degrees' },
+          { kind: 'choice', name: '>=', badge: 'op', description: 'Greater than or equal comparison' },
+          { kind: 'choice', name: '<=', badge: 'op', description: 'Less than or equal comparison' },
+          { kind: 'choice', name: '>', badge: 'op', description: 'Strictly greater than' },
+          { kind: 'choice', name: '<', badge: 'op', description: 'Strictly less than' },
+        ];
+    } else if (['size', 'center', 'at', 'origin', 'from', 'to', 'start', 'points', 'subplate_size'].includes(activeFrame.ownerKey)) {
+      title = `${activeFrame.ownerKey} Coordinate / Size`;
+      items = mode === 'tuple_unit'
+        ? [{ kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' }]
+        : [
+          ...liveSymbolItems('param', ctx, false),
+          { kind: 'choice', name: '0mm', badge: 'value', description: 'Zero coordinate / dimension' },
+          { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
+        ];
+    } else {
+      title = activeFrame.ownerKey ? `Expression (${activeFrame.ownerKey})` : 'Expression';
+      items = mode === 'tuple_unit'
+        ? getUnitItemsForKey(activeFrame.ownerKey, braceFrame?.opName || null, schema, flavor)
+        : [
+          ...liveSymbolItems('param', ctx, false),
+          ...getUnitItemsForKey(activeFrame.ownerKey, braceFrame?.opName || null, schema, flavor),
+        ];
+    }
+  }
+
   // 1. Setup header: setup "Op 1" (axis: +Z)
-  if (activeFrame.kind === 'setup_header') {
+  else if (activeFrame.kind === 'setup_header') {
     if (mode === 'call_value' && activeKey === 'axis') {
       title = 'Setup Spindle Axis';
       items = ['+Z', '-Z', '+X', '-X', '+Y', '-Y'].map((ax) => ({
@@ -1576,6 +1861,9 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
         { kind: 'snippet', name: 'z', badge: 'coord', insertText: 'z -25mm', description: 'Target axial Z coordinate' },
         { kind: 'snippet', name: 'chamfer', badge: 'blend', insertText: 'chamfer 1.0mm', description: '45-degree corner chamfer' },
         { kind: 'snippet', name: 'fillet rad', badge: 'blend', insertText: 'fillet rad 2.0mm', description: 'Corner blend fillet radius' },
+        { kind: 'snippet', name: 'rad', badge: 'arc', insertText: 'rad 5mm', description: 'Arc radius for arc_cw / arc_ccw' },
+        ...liveSymbolItems('param', ctx, false),
+        { kind: 'choice', name: 'mm', badge: 'unit', description: 'Millimeters' },
       ];
     } else {
       title = 'Lathe Profile Segments';
@@ -1706,7 +1994,11 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
   const ranked = filterAndRank(items, prefix);
 
   // If not forced via Ctrl+Space / trigger punctuation, require 2+ typed characters
-  if (!forceAll && prefix.length < 2 && mode !== 'value' && mode !== 'call_value' && mode !== 'call_key' && mode !== 'list_item') {
+  const immediateModes = new Set([
+    'value', 'call_value', 'call_key', 'list_item',
+    'unit', 'hardness_unit', 'hardness_any', 'tuple_unit', 'tuple_expr',
+  ]);
+  if (!forceAll && prefix.length < 2 && !immediateModes.has(mode)) {
     return { scope, title, items: [], replaceStart: scope.replaceStart, replaceEnd: scope.replaceEnd };
   }
 
