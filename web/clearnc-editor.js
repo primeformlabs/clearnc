@@ -11,17 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-13';
+} from './clearnc-highlighter.js?v=20261128-14';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261128-13';
+} from './clearnc-schema.js?v=20261128-14';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=20261128-13';
+} from './clearnc-context.js?v=20261128-14';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -697,10 +697,34 @@ export class ClearNCEditor {
       }
     }
 
-    // Standard Tab inserts 2 spaces (never leaves editor accidentally)
-    if (e.key === 'Tab' && !e.shiftKey) {
+    // Universal Tab / Shift+Tab: indent/un-indent in leading whitespace, else hop parameter values in scope
+    // Always preventDefault() so Tab / Shift+Tab never accidentally moves focus out of the editor!
+    if (e.key === 'Tab') {
       e.preventDefault();
-      this._insertRawText('  ');
+      const s0 = this.textareaEl.selectionStart || 0;
+      const s1 = this.textareaEl.selectionEnd || s0;
+      const lineStart = this.value.lastIndexOf('\n', s0 - 1) + 1;
+      const beforeCaret = this.value.slice(lineStart, s0);
+      const inLeadingWs = s0 === s1 && /^[ \t]*$/.test(beforeCaret);
+
+      if (inLeadingWs) {
+        if (e.shiftKey) {
+          this._unindentCurrentLine();
+        } else {
+          this._insertRawText('  ');
+        }
+        return;
+      }
+
+      if (this._jumpFieldValueInScope(e.shiftKey ? -1 : 1)) {
+        return;
+      }
+
+      if (e.shiftKey) {
+        this._unindentCurrentLine();
+      } else {
+        this._insertRawText('  ');
+      }
       return;
     }
 
@@ -1229,14 +1253,19 @@ export class ClearNCEditor {
         reindented +
         this.value.slice(this.acReplaceEnd);
 
-      // Smart cursor placement: empty indented body line or quoted placeholder name
+      // Smart cursor placement: empty indented body line, first field value, or quoted placeholder name
       let selStart = this.acReplaceStart + reindented.length;
       let selEnd = selStart;
       const emptyBodyIdx = reindented.indexOf(`\n${indent}  \n`);
+      const fieldValM = reindented.match(/[A-Za-z_][A-Za-z0-9_]*:\s*([^,\n}]+)/);
       const quoteM = reindented.match(/"([^"]+)"/);
       if (emptyBodyIdx !== -1) {
         selStart = this.acReplaceStart + emptyBodyIdx + 1 + indent.length + 2;
         selEnd = selStart;
+      } else if (fieldValM) {
+        const valOff = reindented.indexOf(fieldValM[1], fieldValM.index);
+        selStart = this.acReplaceStart + valOff;
+        selEnd = selStart + fieldValM[1].trimEnd().length;
       } else if (quoteM && !reindented.includes('\n')) {
         selStart = this.acReplaceStart + quoteM.index + 1;
         selEnd = selStart + quoteM[1].length;
@@ -1338,6 +1367,7 @@ export class ClearNCEditor {
     if (inStr) {
       ins = ins.replace(/^"(.*)"$/, '$1');
     }
+    const delta = ins.length - (this.acReplaceEnd - this.acReplaceStart);
     const newVal =
       this.value.slice(0, this.acReplaceStart) +
       ins +
@@ -1345,6 +1375,21 @@ export class ClearNCEditor {
     let nextCaret = this.acReplaceStart + ins.length;
     if (inStr && this.acScope?.hasClosingQuoteAfter) {
       nextCaret += 1; // step cleanly past closing quote
+    }
+
+    // Preserve active tabSession offsets when picking a value from Ctrl+Space!
+    if (this.tabSession) {
+      const curStop = this.tabSession.stops[this.tabSession.activeIdx];
+      if (curStop && this.acReplaceStart >= curStop.start && this.acReplaceEnd <= curStop.end + 1) {
+        curStop.end += delta;
+        for (let j = this.tabSession.activeIdx + 1; j < this.tabSession.stops.length; j++) {
+          this.tabSession.stops[j].start += delta;
+          this.tabSession.stops[j].end += delta;
+        }
+        this.tabSession.blockEnd += delta;
+      } else {
+        this._exitTabSession(false);
+      }
     }
 
     this.value = newVal;
@@ -1355,8 +1400,237 @@ export class ClearNCEditor {
     this.programCtx = extractProgramContext(newVal);
     this._hideAutocomplete();
     this._updateCursorMetrics();
+    if (this.tabSession) {
+      this._updateHintBarContent();
+      this._positionHintBar();
+    }
     this.render();
     this.onChange(this.value, this.programCtx);
+  }
+
+  _unindentCurrentLine() {
+    const start = this.textareaEl.selectionStart || 0;
+    const end = this.textareaEl.selectionEnd || start;
+    const lineStart = this.value.lastIndexOf('\n', start - 1) + 1;
+    const linePrefix = this.value.slice(lineStart, lineStart + 2);
+    let removeCount = 0;
+    if (linePrefix.startsWith('  ')) removeCount = 2;
+    else if (linePrefix.startsWith(' ') || linePrefix.startsWith('\t')) removeCount = 1;
+    if (removeCount === 0) return;
+
+    this._pushUndoSnapshot(this.value, start, end, { force: true });
+    const newVal = this.value.slice(0, lineStart) + this.value.slice(lineStart + removeCount);
+    const nextStart = Math.max(lineStart, start - removeCount);
+    const nextEnd = Math.max(nextStart, end - removeCount);
+    this.value = newVal;
+    this.lastValue = newVal;
+    this.textareaEl.value = newVal;
+    this.textareaEl.setSelectionRange(nextStart, nextEnd);
+    this.programCtx = extractProgramContext(newVal);
+    this._updateCursorMetrics();
+    this.render();
+    this.onChange(this.value, this.programCtx);
+  }
+
+  /**
+   * Extract all direct-level `key: value` (or `name = value` in params{}) ranges inside
+   * the innermost enclosing call `(...)` or `{ ... }` block for universal Tab/Shift+Tab hopping.
+   */
+  _extractFieldValueRangesInScope(source, pos) {
+    const n = source.length;
+    const stack = [];
+    let inStr = false;
+    let inLineComment = false;
+    let inBlockComment = false;
+
+    for (let i = 0; i < Math.min(pos, n); i++) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (inLineComment) { if (ch === '\n') inLineComment = false; continue; }
+      if (inBlockComment) { if (ch === '*' && next === '/') { inBlockComment = false; i++; } continue; }
+      if (inStr) { if (ch === '\\') { i++; continue; } if (ch === '"') inStr = false; continue; }
+      if (ch === '/' && next === '/') { inLineComment = true; i++; continue; }
+      if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{' || ch === '(') {
+        stack.push({ ch, openOffset: i });
+      } else if (ch === '}' || ch === ')') {
+        const matchOpen = ch === '}' ? '{' : '(';
+        for (let k = stack.length - 1; k >= 0; k--) {
+          if (stack[k].ch === matchOpen) { stack.length = k; break; }
+        }
+      }
+    }
+
+    const findMatchingClose = (openOffset, openCh) => {
+      const closeCh = openCh === '{' ? '}' : ')';
+      let depth = 0;
+      let q = false;
+      let lc = false;
+      let bc = false;
+      for (let i = openOffset + 1; i < n; i++) {
+        const ch = source[i];
+        const next = source[i + 1];
+        if (lc) { if (ch === '\n') lc = false; continue; }
+        if (bc) { if (ch === '*' && next === '/') { bc = false; i++; } continue; }
+        if (q) { if (ch === '\\') { i++; continue; } if (ch === '"') q = false; continue; }
+        if (ch === '/' && next === '/') { lc = true; i++; continue; }
+        if (ch === '/' && next === '*') { bc = true; i++; continue; }
+        if (ch === '"') { q = true; continue; }
+        if (ch === closeCh && depth === 0) return i;
+        if (ch === '{' || ch === '(' || ch === '[') depth++;
+        else if (ch === '}' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+      }
+      return n;
+    };
+
+    const extractNamedValues = (openOffset, closeOffset, sepChar = ':') => {
+      const ranges = [];
+      let depth = 0;
+      let q = false;
+      let lc = false;
+      let bc = false;
+      let i = openOffset + 1;
+
+      while (i < closeOffset) {
+        const ch = source[i];
+        const next = source[i + 1];
+        if (lc) { if (ch === '\n') lc = false; i++; continue; }
+        if (bc) { if (ch === '*' && next === '/') { bc = false; i += 2; continue; } i++; continue; }
+        if (q) { if (ch === '\\') { i += 2; continue; } if (ch === '"') q = false; i++; continue; }
+        if (ch === '/' && next === '/') { lc = true; i += 2; continue; }
+        if (ch === '/' && next === '*') { bc = true; i += 2; continue; }
+        if (ch === '"') { q = true; i++; continue; }
+
+        if (ch === '{' || ch === '(' || ch === '[') { depth++; i++; continue; }
+        if (ch === '}' || ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); i++; continue; }
+
+        if (depth === 0 && /[A-Za-z_]/.test(ch)) {
+          const ks = i;
+          while (i < closeOffset && /[A-Za-z0-9_]/.test(source[i])) i++;
+          const key = source.slice(ks, i);
+          let j = i;
+          while (j < closeOffset && (source[j] === ' ' || source[j] === '\t')) j++;
+          if (source[j] === sepChar && !(sepChar === '=' && source[j + 1] === '=')) {
+            let vs = j + 1;
+            while (vs < closeOffset && (source[vs] === ' ' || source[vs] === '\t')) vs++;
+            let ve = vs;
+            let vd = 0;
+            let vq = false;
+            while (ve < closeOffset) {
+              const vc = source[ve];
+              const vn = source[ve + 1];
+              if (vq) {
+                if (vc === '\\') { ve += 2; continue; }
+                if (vc === '"') vq = false;
+                ve++;
+                continue;
+              }
+              if (vc === '"') { vq = true; ve++; continue; }
+              if (vd === 0 && (vc === ',' || vc === '\n' || (vc === '/' && (vn === '/' || vn === '*')))) {
+                break;
+              }
+              if (vc === '{' || vc === '(' || vc === '[') vd++;
+              else if (vc === '}' || vc === ')' || vc === ']') {
+                if (vd === 0) break;
+                vd--;
+              }
+              ve++;
+            }
+            while (ve > vs && (source[ve - 1] === ' ' || source[ve - 1] === '\t' || source[ve - 1] === '\r')) ve--;
+            if (ve > vs) {
+              ranges.push({ key, start: vs, end: ve });
+            }
+            i = ve;
+            continue;
+          }
+          continue;
+        }
+        i++;
+      }
+      return ranges;
+    };
+
+    // Walk from innermost open delimiter outward: prefer enclosing call (...) with named args, else enclosing { ... }
+    for (let k = stack.length - 1; k >= 0; k--) {
+      const frame = stack[k];
+      const closeOffset = findMatchingClose(frame.openOffset, frame.ch);
+      if (frame.ch === '(') {
+        const ranges = extractNamedValues(frame.openOffset, closeOffset, ':');
+        if (ranges.length > 0) {
+          return { containerKind: 'call', openOffset: frame.openOffset, closeOffset, ranges };
+        }
+      } else if (frame.ch === '{') {
+        let ranges = extractNamedValues(frame.openOffset, closeOffset, ':');
+        if (ranges.length === 0) {
+          // Support `params { key = value }` blocks too!
+          ranges = extractNamedValues(frame.openOffset, closeOffset, '=');
+        }
+        if (ranges.length > 0) {
+          return { containerKind: 'block', openOffset: frame.openOffset, closeOffset, ranges };
+        }
+      }
+    }
+
+    return { containerKind: null, openOffset: -1, closeOffset: -1, ranges: [] };
+  }
+
+  _jumpFieldValueInScope(direction) {
+    const s0 = this.textareaEl.selectionStart || 0;
+    const s1 = this.textareaEl.selectionEnd || s0;
+    const info = this._extractFieldValueRangesInScope(this.value, s0);
+    const { ranges, containerKind, closeOffset } = info;
+    if (!ranges || ranges.length === 0) return false;
+
+    let targetStart = -1;
+    let targetEnd = -1;
+
+    if (direction > 0) {
+      const next = ranges.find((r) => r.start > s1);
+      if (next) {
+        targetStart = next.start;
+        targetEnd = next.end;
+      } else if (containerKind === 'call' && closeOffset >= 0 && closeOffset < this.value.length) {
+        // Past the last argument in a call (...): step cleanly right after closing ')'
+        targetStart = Math.min(this.value.length, closeOffset + 1);
+        targetEnd = targetStart;
+      } else {
+        // Wrap cleanly back to first field in block
+        targetStart = ranges[0].start;
+        targetEnd = ranges[0].end;
+      }
+    } else {
+      let prev = null;
+      for (let i = ranges.length - 1; i >= 0; i--) {
+        if (ranges[i].end < s0) {
+          prev = ranges[i];
+          break;
+        }
+      }
+      if (prev) {
+        targetStart = prev.start;
+        targetEnd = prev.end;
+      } else {
+        const last = ranges[ranges.length - 1];
+        targetStart = last.start;
+        targetEnd = last.end;
+      }
+    }
+
+    if (targetStart < 0) return false;
+    const { line } = this._offsetToLineCol(targetStart);
+    const keepTop = this._isLineComfortablyVisible(line) ? this.textareaEl.scrollTop : null;
+    this.textareaEl.focus({ preventScroll: true });
+    this.textareaEl.setSelectionRange(targetStart, targetEnd);
+    this._updateCursorMetrics();
+    if (keepTop !== null) {
+      this.textareaEl.scrollTop = keepTop;
+      this._syncScroll();
+    } else {
+      this._ensureLineVisible(line);
+    }
+    this.render();
+    return true;
   }
 
   _insertRawText(str) {
