@@ -270,6 +270,17 @@ fn main() -> ExitCode {
                     opt.time_saved_seconds
                 );
             }
+            if let Some(gv) = res.gcode_verification {
+                println!(
+                    "G-code  : {} ({} program(s), {} replayed moves, max dev {:.3}mm, {} crash(es), {} error(s))",
+                    if gv.ok { "VERIFIED" } else { "FAILED" },
+                    gv.programs_checked,
+                    gv.total_replayed_moves,
+                    gv.max_deviation_mm,
+                    gv.sim_collisions_total,
+                    gv.error_count
+                );
+            }
             if let Some(smap) = res.source_map {
                 println!("Steps   :");
                 for e in smap.entries {

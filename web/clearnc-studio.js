@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=20261128-14';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261130-15';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=20261128-14';
+} from './clearnc-schema.js?v=20261130-15';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261128-14';
-import { ClearNCEditor } from './clearnc-editor.js?v=20261128-14';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261128-14';
-import * as ClearNCWasm from './clearnc-wasm.js?v=20261128-14';
+} from './clearnc-highlighter.js?v=20261130-15';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261130-15';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261130-15';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261130-15';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -296,21 +296,26 @@ export class ClearNCStudioElement extends HTMLElement {
       const errCount = diags.filter((d) => d.severity === 'error').length;
       const warnCount = diags.filter((d) => d.severity === 'warning').length;
       const crashCount = sim?.collision_count || 0;
+      const gcVerify = compJson?.gcode_verification || null;
+      const gcFailed = gcVerify && !gcVerify.ok;
 
       this.editor.setDiagnostics(diags);
 
       if (crashCount > 0) {
         this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+      } else if (gcFailed) {
+        this._setStatus(`G-code verify failed · ${gcVerify.error_count || errCount} error${(gcVerify.error_count || errCount) === 1 ? '' : 's'}`, 'is-error');
       } else if (errCount > 0) {
         this._setStatus(`${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
       } else if (warnCount > 0) {
         this._setStatus(`Valid · ${warnCount} warning${warnCount === 1 ? '' : 's'}`, 'is-warn');
       } else {
         const cyc = compJson?.estimated_cycle_seconds;
+        const prefix = gcVerify?.ok ? 'Verified' : 'Valid';
         this._setStatus(
           cyc !== null && cyc !== undefined
-            ? `Valid · Est. ${formatCycleTime(cyc)}`
-            : 'Valid · 0 errors',
+            ? `${prefix} · Est. ${formatCycleTime(cyc)}`
+            : `${prefix} · 0 errors`,
           'is-ok'
         );
       }
@@ -361,6 +366,7 @@ export class ClearNCStudioElement extends HTMLElement {
       <div class="studio-root" data-theme="dark" data-mode="edit">
         <header class="toolbar">
           <div class="toolbar-group">
+            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial">&#8592; Docs &amp; Tutorial</a>
             <div class="brand">
               <span class="brand-mark">NC</span>
               <span>ClearNC Studio</span>
@@ -458,6 +464,7 @@ export class ClearNCStudioElement extends HTMLElement {
                     <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
                   </div>
                 </div>
+                <div class="gc-verify-banner" data-el="gc-verify-banner"></div>
                 <div class="trace-banner" data-el="trace-banner">
                   <span data-el="trace-banner-text"></span>
                   <button type="button" class="btn" style="height:22px;font-size:11px;" data-action="clear-trace">Clear</button>
@@ -492,6 +499,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.optMetaEl = q('[data-el="opt-meta"]');
     this.timelineListEl = q('[data-el="timeline-list"]');
     this.setupSwitcherEl = q('[data-el="setup-switcher"]');
+    this.gcVerifyBannerEl = q('[data-el="gc-verify-banner"]');
     this.gcodeViewerEl = q('[data-el="gcode-viewer"]');
     this.traceBannerEl = q('[data-el="trace-banner"]');
     this.traceBannerTextEl = q('[data-el="trace-banner-text"]');
@@ -827,8 +835,23 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Load initial source if embedder hasn't already set one
     if (!this.source.trim()) {
-      const preferred =
-        this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+      let requestedId = null;
+      try {
+        requestedId = new URLSearchParams(window.location.search).get('example');
+      } catch (_e) { /* ignore malformed URL */ }
+
+      let preferred = null;
+      if (requestedId) {
+        const cleanReq = requestedId.trim().replace(/\.cnc$/i, '');
+        preferred =
+          this.examples.find((e) => e.id === requestedId || e.id === cleanReq || e.id.replace(/\.cnc$/i, '') === cleanReq) ||
+          this.examples.find((e) => e.id.includes(cleanReq)) ||
+          null;
+      }
+      if (!preferred) {
+        preferred =
+          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+      }
       if (preferred) {
         this.loadExample(preferred.id);
       } else {
@@ -1221,13 +1244,86 @@ export class ClearNCStudioElement extends HTMLElement {
     return '';
   }
 
+  _getActiveGcodeProgramKey() {
+    const gc = this.lastCompile?.gcode;
+    if (!gc) return 'main';
+    if (typeof gc === 'string') return 'main';
+    if (typeof gc === 'object') {
+      return this._selectedGcodeSetup || Object.keys(gc)[0] || 'setup_1';
+    }
+    return 'main';
+  }
+
+  _jumpToGcodeIssue(programKey, gcodeLine) {
+    const gc = this.lastCompile?.gcode;
+    if (gc && typeof gc === 'object' && programKey && Object.prototype.hasOwnProperty.call(gc, programKey)) {
+      this._selectedGcodeSetup = programKey;
+    }
+    this._switchTab('gcode');
+    this._renderGcode();
+    if (gcodeLine > 0) {
+      requestAnimationFrame(() => this._scrollGcodeToLine(gcodeLine));
+    }
+  }
+
+  _renderGcodeVerificationBanner(gv) {
+    if (!this.gcVerifyBannerEl) return;
+    if (!gv) {
+      this.gcVerifyBannerEl.className = 'gc-verify-banner';
+      this.gcVerifyBannerEl.innerHTML = '';
+      return;
+    }
+
+    if (gv.ok) {
+      const devTxt = Number(gv.max_deviation_mm || 0).toFixed(3);
+      this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
+      this.gcVerifyBannerEl.innerHTML = `
+        <div class="gc-verify-head">
+          <span>&#10003; G-Code Verified (Modal Safety + Motion Replay + Crash Check)</span>
+          <span class="gc-verify-meta">${gv.programs_checked} program${gv.programs_checked === 1 ? '' : 's'} · ${gv.total_replayed_moves} replayed moves · max &Delta; ${devTxt}mm · 0 crashes</span>
+        </div>
+      `;
+      return;
+    }
+
+    const issues = gv.issues || [];
+    const itemsHtml = issues
+      .map(
+        (iss) => `
+          <div class="gc-verify-item" data-gc-iss-key="${escapeHtml(iss.program_key || 'main')}" data-gc-iss-line="${iss.gcode_line || 1}">
+            <span class="gc-verify-item-loc">${escapeHtml(iss.program_key || 'main')} L${iss.gcode_line || 1} [${escapeHtml(iss.code || 'CNC-GC')}]</span>
+            <span>${escapeHtml(iss.message || '')}</span>
+          </div>
+        `
+      )
+      .join('');
+
+    this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-error';
+    this.gcVerifyBannerEl.innerHTML = `
+      <div class="gc-verify-head">
+        <span>&#9888; G-Code Verification Failed (${gv.error_count || issues.length} error${(gv.error_count || issues.length) === 1 ? '' : 's'}) — Review Highlighted Lines Before Running</span>
+        <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'}</span>
+      </div>
+      <div class="gc-verify-issues">${itemsHtml}</div>
+    `;
+
+    this.gcVerifyBannerEl.querySelectorAll('.gc-verify-item').forEach((el) => {
+      el.addEventListener('click', () => {
+        this._jumpToGcodeIssue(el.dataset.gcIssKey, Number(el.dataset.gcIssLine));
+      });
+    });
+  }
+
   _renderGcode() {
     const badgeEl = this.shadowRoot.querySelector('[data-badge="gcode"]');
     const gc = this.lastCompile?.gcode;
+    const gv = this.lastCompile?.gcode_verification || null;
 
     if (!gc) {
       badgeEl.textContent = '—';
+      badgeEl.className = 'tab-badge';
       this.setupSwitcherEl.innerHTML = '';
+      this._renderGcodeVerificationBanner(null);
       this.traceBannerEl.classList.remove('visible');
       this.gcodeViewerEl.innerHTML = this.online
         ? '<div class="empty-state">Fix compile-time safety diagnostics to generate verified G-code.</div>'
@@ -1235,13 +1331,20 @@ export class ClearNCStudioElement extends HTMLElement {
       return;
     }
 
+    const failedKeys = new Set(
+      (gv?.issues || [])
+        .filter((i) => i.severity === 'error')
+        .map((i) => i.program_key)
+    );
+
     // Setup switcher buttons for multi-setup mill_3axis programs
     if (typeof gc === 'object') {
       const keys = Object.keys(gc);
       this.setupSwitcherEl.innerHTML = keys
         .map((k) => {
           const active = k === this._selectedGcodeSetup ? 'active' : '';
-          return `<button type="button" class="setup-switch-btn ${active}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}</button>`;
+          const errCls = failedKeys.has(k) ? 'has-gc-error' : '';
+          return `<button type="button" class="setup-switch-btn ${active} ${errCls}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}${failedKeys.has(k) ? ' !' : ''}</button>`;
         })
         .join('');
       this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
@@ -1254,9 +1357,31 @@ export class ClearNCStudioElement extends HTMLElement {
       this.setupSwitcherEl.innerHTML = `<span class="setup-pill">${escapeHtml(this.lastCompile?.controller || 'lathe')}</span>`;
     }
 
+    this._renderGcodeVerificationBanner(gv);
+
     const ncText = this._getActiveGcodeString();
     const lines = ncText.split('\n');
-    badgeEl.textContent = `${lines.length}L`;
+    badgeEl.className = 'tab-badge';
+    if (gv && !gv.ok) {
+      badgeEl.textContent = `${gv.error_count || 1} ERR`;
+      badgeEl.classList.add('has-errors');
+    } else if (gv && gv.ok) {
+      badgeEl.textContent = `${lines.length}L ✓`;
+      badgeEl.classList.add('is-clean');
+    } else {
+      badgeEl.textContent = `${lines.length}L`;
+    }
+
+    const activeProgKey = this._getActiveGcodeProgramKey();
+    const issuesByLine = new Map();
+    for (const iss of gv?.issues || []) {
+      if (iss.program_key === activeProgKey && iss.gcode_line > 0) {
+        if (!issuesByLine.has(iss.gcode_line)) {
+          issuesByLine.set(iss.gcode_line, []);
+        }
+        issuesByLine.get(iss.gcode_line).push(iss);
+      }
+    }
 
     const activeSetupIdx = this._getActiveGcodeSetupIndex();
     const allEntries = this.lastCompile?.source_map?.entries || [];
@@ -1286,7 +1411,21 @@ export class ClearNCStudioElement extends HTMLElement {
         const isTraced = tracedSpans.some(
           (s) => ln >= s.gcode_start_line && ln <= s.gcode_end_line
         );
-        return `<div class="gcode-row ${isTraced ? 'is-traced' : ''}" data-gc-line="${ln}"><span class="gcode-ln">${ln}</span><span class="gcode-code">${highlightGcodeLine(line)}</span></div>`;
+        const lineIssues = issuesByLine.get(ln) || [];
+        const hasErr = lineIssues.some((x) => x.severity === 'error');
+        const hasWarn = !hasErr && lineIssues.length > 0;
+        const cls = [
+          'gcode-row',
+          isTraced ? 'is-traced' : '',
+          hasErr ? 'is-gc-error' : '',
+          hasWarn ? 'is-gc-warn' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const errPill = lineIssues.length
+          ? `<span class="gcode-row-err" title="${escapeHtml(lineIssues.map((x) => `[${x.code}] ${x.message}`).join(' | '))}">&#9888; ${escapeHtml(lineIssues[0].code)}: ${escapeHtml(lineIssues[0].message)}</span>`
+          : '';
+        return `<div class="${cls}" data-gc-line="${ln}"><span class="gcode-ln">${ln}</span><span class="gcode-code">${highlightGcodeLine(line)}</span>${errPill}</div>`;
       })
       .join('');
 
@@ -1320,6 +1459,10 @@ export class ClearNCStudioElement extends HTMLElement {
     else badgeEl.classList.add('is-clean');
 
     if (diags.length === 0) {
+      const gv = this.lastCompile?.gcode_verification;
+      const gcBullet = gv?.ok
+        ? `<li>Post-G-code replay verified (${gv.total_replayed_moves} moves, 0 crashes, max &Delta; ${Number(gv.max_deviation_mm || 0).toFixed(3)}mm)</li>`
+        : '';
       this.diagListEl.innerHTML = `
         <div class="clean-card">
           <strong>All ClearNC safety &amp; unit checks passed (0 errors, 0 warnings)</strong>
@@ -1327,12 +1470,14 @@ export class ClearNCStudioElement extends HTMLElement {
             <li>Explicit physical unit dimensions verified (no mm/dia/rad/RPM mixups)</li>
             <li>Tool geometry, center-cutting entry, and workholding keep-out zones verified</li>
             <li>Spindle speed limits and controller post-processor invariants satisfied</li>
+            ${gcBullet}
           </ul>
         </div>
       `;
       return;
     }
 
+    const gcIssues = this.lastCompile?.gcode_verification?.issues || [];
     this.diagListEl.innerHTML = diags
       .map((d, idx) => {
         const sev = d.severity === 'warning' ? 'warning' : 'error';
@@ -1341,11 +1486,13 @@ export class ClearNCStudioElement extends HTMLElement {
         const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
         const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
         const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
+        const isGc = typeof d.code === 'string' && d.code.startsWith('CNC-GC');
+        const actionTag = isSim ? ' · View Crash ↗' : isGc ? ' · View G-Code Line ↗' : '';
         return `
-          <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}">
+          <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}" data-diag-setup="${escapeHtml(d.setup || '')}">
             <div class="diag-top">
               <span class="diag-code">${escapeHtml(sev.toUpperCase())} ${escapeHtml(d.code || '')}</span>
-              <span class="diag-loc">${escapeHtml(loc)}${isSim ? ' · View Crash ↗' : ''}</span>
+              <span class="diag-loc">${escapeHtml(loc)}${actionTag}</span>
             </div>
             <div class="diag-msg">${escapeHtml(d.message)}</div>
             ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
@@ -1362,6 +1509,20 @@ export class ClearNCStudioElement extends HTMLElement {
         const code = card.dataset.diagCode || '';
         if (ln > 0) {
           this.editor.scrollToLine(ln, { focus: this._mode === 'edit', col });
+        }
+        // Clicking a CNC-GC* diagnostic jumps straight to the failing G-code line!
+        if (code.startsWith('CNC-GC')) {
+          const setupTxt = card.dataset.diagSetup || '';
+          const m = setupTxt.match(/^(\S+)\s+\(NC L(\d+)\)$/);
+          if (m) {
+            this._jumpToGcodeIssue(m[1], Number(m[2]));
+            return;
+          }
+          const first = gcIssues.find((x) => x.code === code) || gcIssues[0];
+          if (first) {
+            this._jumpToGcodeIssue(first.program_key, first.gcode_line);
+            return;
+          }
         }
         // Clicking a CNC-SIM* collision diagnostic jumps the visualizer directly to that crash frame!
         if (code.startsWith('CNC-SIM') && this.visualizer && this.lastSimulation?.collisions?.length) {

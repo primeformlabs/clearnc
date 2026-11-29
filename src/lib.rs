@@ -5,6 +5,7 @@ pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod diagnostics;
 pub mod expander;
+pub mod gcode_verify;
 pub mod lexer;
 pub mod motion;
 pub mod optimizer;
@@ -25,6 +26,10 @@ use serde::{Deserialize, Serialize};
 
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
+pub use gcode_verify::{
+    verify_compiled_gcode, verify_lathe_gcode, verify_mill_gcode, GcodeProgramSummary,
+    GcodeVerificationReport, GcodeVerifyIssue,
+};
 pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};
@@ -59,6 +64,8 @@ pub struct CompileResult {
     pub simulation: Option<SimulationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimization: Option<OptimizationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcode_verification: Option<GcodeVerificationReport>,
 }
 
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
@@ -243,6 +250,7 @@ pub fn compile_program_with_pickup_mode(
             motion_plan: None,
             simulation: None,
             optimization: None,
+            gcode_verification: None,
         };
     };
 
@@ -272,22 +280,39 @@ pub fn compile_program_with_pickup_mode(
                     motion_plan: Some(plan),
                     simulation: sim,
                     optimization: Some(opt_summary),
+                    gcode_verification: None,
                 };
             }
             match post_lathe::post_lathe(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
-                Ok((nc, smap)) => CompileResult {
-                    ok: true,
-                    program_name: Some(optimized.name),
-                    flavor: Some(optimized.flavor),
-                    controller: Some(ctrl.into()),
-                    estimated_cycle_seconds: Some(est),
-                    validation: report,
-                    gcode: Some(CompiledGcode::Single(nc)),
-                    source_map: Some(smap),
-                    motion_plan: Some(plan),
-                    simulation: sim,
-                    optimization: Some(opt_summary),
-                },
+                Ok((nc, smap)) => {
+                    let gcode = CompiledGcode::Single(nc);
+                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                        &optimized,
+                        &plan,
+                        &gcode,
+                        ctrl,
+                        tooling_map,
+                        sim_res,
+                    );
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
+                    CompileResult {
+                        ok,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: Some(gcode),
+                        source_map: Some(smap),
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: Some(gc_verify),
+                    }
+                }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
                     CompileResult {
@@ -302,6 +327,7 @@ pub fn compile_program_with_pickup_mode(
                         motion_plan: Some(plan),
                         simulation: sim,
                         optimization: Some(opt_summary),
+                        gcode_verification: None,
                     }
                 }
             }
@@ -332,22 +358,39 @@ pub fn compile_program_with_pickup_mode(
                     motion_plan: Some(plan),
                     simulation: sim,
                     optimization: Some(opt_summary),
+                    gcode_verification: None,
                 };
             }
             match post_mill3::post_mill3(&plan, ctrl, tooling_map, program_number.unwrap_or(1001)) {
-                Ok((nc_map, smap)) => CompileResult {
-                    ok: true,
-                    program_name: Some(optimized.name),
-                    flavor: Some(optimized.flavor),
-                    controller: Some(ctrl.into()),
-                    estimated_cycle_seconds: Some(est),
-                    validation: report,
-                    gcode: Some(CompiledGcode::Setups(nc_map)),
-                    source_map: Some(smap),
-                    motion_plan: Some(plan),
-                    simulation: sim,
-                    optimization: Some(opt_summary),
-                },
+                Ok((nc_map, smap)) => {
+                    let gcode = CompiledGcode::Setups(nc_map);
+                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                        &optimized,
+                        &plan,
+                        &gcode,
+                        ctrl,
+                        tooling_map,
+                        sim_res,
+                    );
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
+                    CompileResult {
+                        ok,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: Some(gcode),
+                        source_map: Some(smap),
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: Some(gc_verify),
+                    }
+                }
                 Err(msg) => {
                     report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
                     CompileResult {
@@ -362,6 +405,7 @@ pub fn compile_program_with_pickup_mode(
                         motion_plan: Some(plan),
                         simulation: sim,
                         optimization: Some(opt_summary),
+                        gcode_verification: None,
                     }
                 }
             }
@@ -382,6 +426,7 @@ pub fn compile_program_with_pickup_mode(
                 motion_plan: None,
                 simulation: None,
                 optimization: None,
+                gcode_verification: None,
             }
         }
     }

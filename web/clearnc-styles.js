@@ -220,6 +220,8 @@ export const STUDIO_CSS = /* css */ `
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  text-decoration: none;
+  white-space: nowrap;
   transition: background 0.12s, border-color 0.12s;
   font-family: inherit;
 }
@@ -1217,6 +1219,80 @@ export const STUDIO_CSS = /* css */ `
   border-color: var(--accent-strong);
   color: #fff;
 }
+.setup-switch-btn.has-gc-error {
+  border-color: var(--red);
+  color: var(--red);
+}
+.setup-switch-btn.active.has-gc-error {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+.gc-verify-banner {
+  display: none;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+  flex-direction: column;
+  gap: 6px;
+}
+.gc-verify-banner.visible { display: flex; }
+.gc-verify-banner.is-ok {
+  background: var(--green-bg);
+  border-bottom-color: color-mix(in srgb, var(--green) 45%, transparent);
+  color: var(--green);
+}
+.gc-verify-banner.is-error {
+  background: var(--red-bg);
+  border-bottom-color: var(--red);
+  color: var(--text-primary);
+}
+.gc-verify-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 700;
+}
+.gc-verify-banner.is-error .gc-verify-head {
+  color: var(--red);
+}
+.gc-verify-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.9;
+}
+.gc-verify-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.gc-verify-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--bg-app) 75%, transparent);
+  border-left: 3px solid var(--red);
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.gc-verify-item:hover {
+  background: var(--bg-hover);
+}
+.gc-verify-item-loc {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--red);
+  white-space: nowrap;
+}
 
 .trace-banner {
   display: none;
@@ -1251,6 +1327,28 @@ export const STUDIO_CSS = /* css */ `
 }
 .gcode-row.is-traced {
   background: var(--bg-traced);
+}
+.gcode-row.is-gc-error {
+  background: color-mix(in srgb, var(--red-bg) 85%, transparent);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+.gcode-row.is-gc-warn {
+  background: color-mix(in srgb, var(--amber-bg) 75%, transparent);
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.gcode-row.is-gc-error .gcode-ln {
+  color: var(--red);
+  font-weight: 700;
+}
+.gcode-row-err {
+  margin-left: 12px;
+  font-size: 11px;
+  color: var(--red);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 48%;
 }
 .gcode-ln {
   width: 48px;

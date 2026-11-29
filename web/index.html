@@ -1,27 +1,1260 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ClearNC Studio — Manufacturing Language Editor &amp; Viewer</title>
+  <title>ClearNC — Human-Readable, Crash-Verified Manufacturing Language for CNC Milling &amp; Lathe</title>
+  <meta name="description" content="ClearNC is a pure-Rust, human-readable, crash-verified manufacturing language that compiles deterministic CNC G-code for 3-axis milling and turning with compile-time physical unit safety, 3D simulation, and post-G-code replay verification." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='800' font-size='14' fill='white'%3ENC%3C/text%3E%3C/svg%3E" />
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #0d1117;
-    }
-    clearnc-studio {
-      width: 100vw;
-      height: 100vh;
-    }
-  </style>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('clearnc-landing-theme');
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./landing.css?v=20261130-15" />
 </head>
 <body>
-  <clearnc-studio id="studio" mode="edit"></clearnc-studio>
-  <script type="module" src="./clearnc-studio.js?v=20261128-14"></script>
+
+  <!-- ===== TOP NAVIGATION BAR ===== -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="ClearNC Home">
+        <span class="brand-mark" aria-hidden="true">NC</span>
+        <span>ClearNC</span>
+        <span class="brand-tag">v1</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a class="nav-link" href="#why">Why ClearNC</a>
+        <a class="nav-link" href="#showcase">Features</a>
+        <a class="nav-link" href="#tutorial">Tutorial</a>
+        <a class="nav-link" href="#controllers">Controllers</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">
+          <!-- Sun (shown in dark mode) -->
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <!-- Moon (shown in light mode) -->
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a class="btn btn-primary" href="./studio.html">Launch Studio &rarr;</a>
+
+        <button id="mobile-menu-btn" class="mobile-menu-btn" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile Navigation">
+    <a class="nav-link" href="#why">Why ClearNC</a>
+    <a class="nav-link" href="#showcase">Features</a>
+    <a class="nav-link" href="#tutorial">Tutorial</a>
+    <a class="nav-link" href="#controllers">Controllers</a>
+    <a class="btn btn-primary" href="./studio.html">Launch ClearNC Studio &rarr;</a>
+  </nav>
+
+  <main id="top">
+
+    <!-- ===== HERO SECTION ===== -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-content">
+          <div class="hero-eyebrow">
+            <span class="status-dot" aria-hidden="true"></span>
+            Pure Rust Compiler &middot; Browser WebAssembly &middot; MIT Open Source
+          </div>
+          <h1>
+            The human-readable, <span class="text-accent">crash-verified</span> manufacturing language for CNC Milling &amp; Lathe
+          </h1>
+          <p class="hero-subtitle">
+            Write machining intent cleanly in plain text, enforce physical units and workholding clearance at compile time, simulate 3D material removal, and prove your final controller G-code before it ever touches metal.
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" href="./studio.html">Launch ClearNC Studio</a>
+            <a class="btn btn-secondary btn-lg" href="#tutorial">Start Learning &rarr;</a>
+          </div>
+
+          <div class="hero-badges" aria-label="Key capabilities">
+            <span class="cap-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+              Zero-Install Browser WASM
+            </span>
+            <span class="cap-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+              Physical Unit Safety
+            </span>
+            <span class="cap-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                <line x1="12" y1="22.08" x2="12" y2="12"></line>
+              </svg>
+              3D Crash Simulation
+            </span>
+            <span class="cap-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+              Post-G-Code Verification
+            </span>
+          </div>
+        </div>
+
+        <!-- Framed Hero Showcase -->
+        <div class="hero-showcase">
+          <div class="window-chrome">
+            <div class="chrome-left">
+              <div class="chrome-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="chrome-title">ClearNC Studio &mdash; Sensor_Bracket_VMC.cnc (WebAssembly)</span>
+            </div>
+            <div class="chrome-right">
+              <span class="verified-pill">&#10003; G-Code Verified</span>
+              <a class="btn btn-sm btn-ghost" href="./studio.html?example=sensor_bracket_mill3">Open Live &rarr;</a>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="hero-frame-trigger"
+            data-lightbox-src="./screenshots/studio-hero.png?v=20261130-15"
+            data-lightbox-title="ClearNC Studio — Sensor Bracket VMC"
+            data-lightbox-caption="Full browser IDE powered by pure-Rust WebAssembly: syntax-highlighted ClearNC editor alongside exact progressive 3D CAD solid simulation and toolpaths."
+            aria-label="Zoom ClearNC Studio hero screenshot"
+          >
+            <img
+              src="./screenshots/studio-hero.png?v=20261130-15"
+              alt="ClearNC Studio showing Sensor Bracket VMC code editor on the left and 3D CAD solid with toolpaths on the right"
+              loading="eager"
+            />
+            <span class="zoom-hint" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                <line x1="11" y1="8" x2="11" y2="14"></line>
+                <line x1="8" y1="11" x2="14" y2="11"></line>
+              </svg>
+              Click to zoom
+            </span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== WHY CLEARNC & PROBLEMS SOLVED ===== -->
+    <section id="why" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Why ClearNC</span>
+          <h2>Manufacturing code deserves a real compiler</h2>
+          <p>
+            Shop floors have been stuck between unreadable raw G-code and opaque binary CAM files. ClearNC bridges CAD intent and machine execution with deterministic, reviewable engineering code.
+          </p>
+        </div>
+
+        <!-- 3-Way Comparison -->
+        <div class="compare-grid">
+          <article class="compare-card">
+            <span class="compare-label bad">&#10005; Raw G-Code</span>
+            <h3>Assembly language for steel</h3>
+            <p>A wall of modal state flags and unnamed coordinates where a single decimal slip crashes a spindle.</p>
+            <ul class="compare-list">
+              <li><span class="mark x">&#10005;</span><span>Cryptic coordinates &amp; modal states (<code>G90/G91</code>, <code>G96/G97</code>, <code>G68</code>) with zero semantic intent</span></li>
+              <li><span class="mark x">&#10005;</span><span>Silent diameter vs. radius, <code>mm/min</code> vs. <code>mm/rev</code>, and unit mixup hazards</span></li>
+              <li><span class="mark x">&#10005;</span><span>Impossible to peer-review diffs or safely hand-edit across controller dialects</span></li>
+            </ul>
+            <pre class="mini-snippet"><code>G90 G54 G00 X-48.0 Y0.0
+G43 H03 Z30.0 M08
+G01 Z-12.0 F1800
+G03 X-43.0 I2.5 J0.0</code></pre>
+          </article>
+
+          <article class="compare-card">
+            <span class="compare-label warn">&#9888; Traditional CAM</span>
+            <h3>Heavyweight black-box GUIs</h3>
+            <p>Powerful toolpath kernels trapped inside click-driven binary projects that resist automation and version control.</p>
+            <ul class="compare-list">
+              <li><span class="mark w">&#9888;</span><span>Opaque binary files &mdash; no meaningful Git blame, pull-request diffs, or CI verification</span></li>
+              <li><span class="mark w">&#9888;</span><span>Hidden post-processor assumptions separate from what the GUI simulated</span></li>
+              <li><span class="mark w">&#9888;</span><span>Expensive per-seat desktop installs just to review or tweak a setup</span></li>
+            </ul>
+            <pre class="mini-snippet"><code>bracket_rev4_FINAL_v2.cam  (48.2 MB)
+Binary files differ — cannot diff
+Post: custom_m80_edit_old.cps (?)</code></pre>
+          </article>
+
+          <article class="compare-card featured">
+            <span class="compare-label good">&#10003; ClearNC</span>
+            <h3>Human-readable, verified CNC</h3>
+            <p>Explicit machining intent with compile-time physical safety, 3D crash simulation, and proved NC output.</p>
+            <ul class="compare-list">
+              <li><span class="mark ok">&#10003;</span><span>Readable parameters, assertions, tools, workholding, and named steps</span></li>
+              <li><span class="mark ok">&#10003;</span><span>Clean Git diffs, zero-install browser WASM Studio, and deterministic CLI builds</span></li>
+              <li><span class="mark ok">&#10003;</span><span>Independent post-G-code replay verifies the exact NC file sent to the machine</span></li>
+            </ul>
+            <pre class="mini-snippet"><code>pocket {
+  tool: rough_12, boundary: main_pocket,
+  islands: [center_boss], z_bottom: -12mm,
+  entry: helix(dia: 10mm, ramp: 3deg)
+}</code></pre>
+          </article>
+        </div>
+
+        <!-- Shop-Floor Problems Solved -->
+        <h3 class="problems-title">Concrete shop-floor problems eliminated at compile time</h3>
+        <div class="problems-grid">
+          <div class="problem-card">
+            <div class="problem-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 6H3"></path><path d="M21 18H3"></path><path d="M7 6v4"></path><path d="M12 6v6"></path><path d="M17 6v4"></path>
+              </svg>
+            </div>
+            <h4>Physical Unit Mixup Elimination</h4>
+            <p>Every dimension carries its unit (<code>mm</code>, <code>dia</code>, <code>rad</code>, <code>deg</code>, <code>rpm</code>, <code>m/min</code>, <code>mm/min</code>, <code>mm/rev</code>, <code>%</code>). Mixing diameter with radius or CSS without <code>max_spindle</code> is a compile error.</p>
+          </div>
+
+          <div class="problem-card">
+            <div class="problem-icon green">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+              </svg>
+            </div>
+            <h4>Dependency-Safe Tool Batching</h4>
+            <p>Slashes redundant ATC tool changes by batching independent operations while strictly honoring barriers (<code>face_mill</code>, <code>clamp_swap</code>, <code>reclamp</code>, <code>locate_datum</code>, <code>part_off</code>) and hole sequences (<code>spot_drill &rarr; drill &rarr; tap</code>).</p>
+          </div>
+
+          <div class="problem-card">
+            <div class="problem-icon amber">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+            </div>
+            <h4>Clamp, Jaw &amp; Shank Crash Prevention</h4>
+            <p>Material-aware 3D milling and 2D axisymmetric lathe simulation catches rapid-into-stock (<code>CNC-SIM01</code>), vise/chuck/clamp hits (<code>CNC-SIM02</code>), and flute-length/shank/boring-bar collisions (<code>CNC-SIM03</code>).</p>
+          </div>
+
+          <div class="problem-card">
+            <div class="problem-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"></circle><line x1="22" y1="12" x2="18" y2="12"></line><line x1="6" y1="12" x2="2" y2="12"></line><line x1="12" y1="6" x2="12" y2="2"></line><line x1="12" y1="22" x2="12" y2="18"></line>
+              </svg>
+            </div>
+            <h4>Multi-Setup Datum &amp; G68 Alignment</h4>
+            <p>Encode flips, <code>reclamp</code>, and <code>locate_datum</code> once, then compile cleanly for <strong>Manual</strong> (<code>M00</code> checklists), <strong>Guided Macro B</strong> (<code>#3006</code> + <code>G10 L2</code> + <code>G68</code>), or <strong>Renishaw Probe</strong> (<code>G65</code>).</p>
+          </div>
+
+          <div class="problem-card">
+            <div class="problem-icon green">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+              </svg>
+            </div>
+            <h4>Last-Mile Post-G-Code Verification</h4>
+            <p>ClearNC doesn't stop at simulating its own plan. An independent G-code parser checks controller modal invariants (<code>CNC-GC01..03</code>), proves motion equivalence (<code>CNC-GC04</code>), and crash-simulates the emitted NC file (<code>CNC-GC05</code>).</p>
+          </div>
+
+          <div class="problem-card">
+            <div class="problem-icon amber">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline>
+              </svg>
+            </div>
+            <h4>Bidirectional Traceability</h4>
+            <p>Every generated G-code block maps back to its exact ClearNC setup, step, and source line. Click any source line to highlight emitted NC blocks &mdash; or click NC blocks to jump straight to the machining intent.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== VISUAL SHOWCASE GALLERY ===== -->
+    <section id="showcase" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Visual Showcase</span>
+          <h2>See ClearNC Studio in action</h2>
+          <p>
+            Every screenshot below is captured live from ClearNC Studio running 100% locally in WebAssembly. Click any view to inspect full-resolution detail.
+          </p>
+        </div>
+
+        <div class="gallery-grid">
+          <!-- 1. 3-Axis Milling 3D B-Rep Solid -->
+          <article class="gallery-card featured">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/mill-3d-solid.png?v=20261130-15"
+              data-lightbox-title="3-Axis Milling 3D B-Rep Solid & Toolpath Simulation"
+              data-lightbox-caption="Progressive 3D CAD solid material removal for Sensor_Bracket_VMC with helical pocket entries, islands, outer contour profiling, and chamfer toolpaths."
+              aria-label="Zoom 3-Axis Milling 3D Solid screenshot"
+            >
+              <img src="./screenshots/mill-3d-solid.png?v=20261130-15" alt="3-Axis Milling 3D B-Rep Solid and toolpath simulation in ClearNC Studio" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag">mill_3axis &middot; 3D B-Rep Solid</span>
+              <h3>3-Axis Milling 3D B-Rep Solid &amp; Toolpath Simulation</h3>
+              <p>Inspect exact progressive machined geometry, helical entries, rest-machining passes, and climb-milled contours directly in the WebGL viewport.</p>
+              <a class="gallery-link" href="./studio.html?example=sensor_bracket_mill3">Open Sensor Bracket in Studio &rarr;</a>
+            </div>
+          </article>
+
+          <!-- 2. CNC Lathe Cutaway -->
+          <article class="gallery-card featured">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/lathe-cutaway.png?v=20261130-15"
+              data-lightbox-title="CNC Lathe 270° Revolved Cutaway & Chuck Jaw Clearance"
+              data-lightbox-caption="Drive_Shaft_Op1 rendered as a 270° cutaway solid inside 3-jaw chuck workholding, visualizing OD turning, O-ring grooves, M24x1.5 threading, internal bearing bore, and part-off."
+              aria-label="Zoom CNC Lathe 270-degree cutaway screenshot"
+            >
+              <img src="./screenshots/lathe-cutaway.png?v=20261130-15" alt="CNC Lathe 270 degree revolved cutaway with chuck jaws and turning toolpaths" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag">lathe &middot; 270&deg; Revolved Cutaway</span>
+              <h3>CNC Lathe 270&deg; Revolved Cutaway &amp; Chuck Jaw Clearance</h3>
+              <p>Visualize internal bearing bores, OD profiles, seal grooves, and hard 3-jaw chuck keep-out zones with real-time diameter/Z tool tracking.</p>
+              <a class="gallery-link" href="./studio.html?example=drive_shaft_lathe">Open Drive Shaft Lathe in Studio &rarr;</a>
+            </div>
+          </article>
+
+          <!-- 3. Multi-Setup Datum Handoff & G68 -->
+          <article class="gallery-card">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/multisetup-g68.png?v=20261130-15"
+              data-lightbox-title="Multi-Setup Datum Handoff, Fixtures & G68 Rotation"
+              data-lightbox-caption="Multi-setup flip with strap clamps, datum bore handoff, and two-hole G68 coordinate rotation verified across Op 1 (G54) and Op 2 (G55)."
+              aria-label="Zoom Multi-Setup Datum Handoff and G68 Rotation screenshot"
+            >
+              <img src="./screenshots/multisetup-g68.png?v=20261130-15" alt="Multi-setup 3D fixtures, strap clamps, and G68 coordinate rotation in ClearNC Studio" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag">Multi-Setup &middot; G54 &rarr; G55 + G68</span>
+              <h3>Multi-Setup Datum Handoff, Fixtures &amp; G68 Rotation</h3>
+              <p>Model vise-to-strap flips, clamp keep-out boxes, operator seed checkpoints, and automated two-hole <code>G68</code> angular alignment.</p>
+              <a class="gallery-link" href="./studio.html?example=curved_arm_two_hole_g68_mill3">Open Curved Arm G68 &rarr;</a>
+            </div>
+          </article>
+
+          <!-- 4. Post-G-Code Replay Verification -->
+          <article class="gallery-card">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/gcode-verified.png?v=20261130-15"
+              data-lightbox-title="Post-G-Code Replay, Modal Safety & Crash Verification"
+              data-lightbox-caption="Compiled controller G-code with green Verified banner showing replayed move count, zero collisions, max mathematical deviation, and syntax-highlighted NC blocks."
+              aria-label="Zoom Post-G-Code Verification screenshot"
+            >
+              <img src="./screenshots/gcode-verified.png?v=20261130-15" alt="Compiled G-code tab showing green G-Code Verified banner and colorized NC blocks" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag">CNC-GC01..05 &middot; Replay Proof</span>
+              <h3>Post-G-Code Replay, Modal Safety &amp; Crash Verification</h3>
+              <p>Independent G-code parser replays emitted NC lines, checks modal safety and arc math, and verifies zero collisions down to the exact line number.</p>
+              <a class="gallery-link" href="./studio.html?example=sensor_bracket_mill3">Inspect Verified G-Code &rarr;</a>
+            </div>
+          </article>
+
+          <!-- 5. Smart Editor & Traceability -->
+          <article class="gallery-card">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/editor-diagnostics.png?v=20261130-15"
+              data-lightbox-title="Smart Editor, Inline Context Help & Bidirectional Traceability"
+              data-lightbox-caption="Schema-driven ClearNC editor with syntax highlighting, step timeline, diagnostics panel, and instant source-to-G-code line highlighting."
+              aria-label="Zoom Smart Editor and Diagnostics screenshot"
+            >
+              <img src="./screenshots/editor-diagnostics.png?v=20261130-15" alt="ClearNC Smart Editor alongside Steps Timeline and Diagnostics" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag">IDE &middot; Schema &amp; Traceability</span>
+              <h3>Smart Editor, Inline Context Help &amp; Bidirectional Traceability</h3>
+              <p>Schema-aware autocomplete, Tab-stop parameter autofill, step-by-step timeline inspection, and instant bidirectional source &harr; NC line tracing.</p>
+              <a class="gallery-link" href="./studio.html?example=bearing_plate_two_sided_mill3">Try Interactive Editor &rarr;</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== INCREMENTAL INTERACTIVE TUTORIAL ===== -->
+    <section id="tutorial" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Incremental Tutorial</span>
+          <h2>Learn ClearNC from first principles to multi-setup G68</h2>
+          <p>
+            Seven progressive, shop-floor-grounded lessons using 100% authentic ClearNC v1 syntax. Every lesson links straight into a live, compilable program in ClearNC Studio.
+          </p>
+        </div>
+
+        <div class="tutorial-layout">
+          <!-- Sticky Sidebar Navigation -->
+          <aside class="tutorial-sidebar" aria-label="Tutorial Lessons">
+            <div class="sidebar-heading">
+              <span>Tutorial Path</span>
+              <span id="tutorial-step-label">1 / 7</span>
+            </div>
+            <div class="progress-track" aria-hidden="true">
+              <div id="tutorial-progress" class="progress-fill"></div>
+            </div>
+
+            <ol class="toc-list">
+              <li><a class="toc-link active" href="#lesson-1" data-lesson="lesson-1"><span class="toc-num">01</span><span>Program Structure, Units &amp; Assertions</span></a></li>
+              <li><a class="toc-link" href="#lesson-2" data-lesson="lesson-2"><span class="toc-num">02</span><span>Stock, Tooling &amp; Geometry</span></a></li>
+              <li><a class="toc-link" href="#lesson-3" data-lesson="lesson-3"><span class="toc-num">03</span><span>Your First 3-Axis Milling Setup</span></a></li>
+              <li><a class="toc-link" href="#lesson-4" data-lesson="lesson-4"><span class="toc-num">04</span><span>Drilling, Macros, Transforms &amp; Batching</span></a></li>
+              <li><a class="toc-link" href="#lesson-5" data-lesson="lesson-5"><span class="toc-num">05</span><span>CNC Lathe Turning Workflow</span></a></li>
+              <li><a class="toc-link" href="#lesson-6" data-lesson="lesson-6"><span class="toc-num">06</span><span>Multi-Setup, Clamp Swaps &amp; Datum Pickup</span></a></li>
+              <li><a class="toc-link" href="#lesson-7" data-lesson="lesson-7"><span class="toc-num">07</span><span>3D Simulation, Diagnostics &amp; G-Code Proof</span></a></li>
+            </ol>
+
+            <div class="sidebar-cta">
+              <a class="btn btn-primary btn-sm" href="./studio.html">Open Sandbox Studio &rarr;</a>
+            </div>
+          </aside>
+
+          <!-- Progressive Lesson Content -->
+          <div class="tutorial-content">
+
+            <!-- ========== LESSON 1 ========== -->
+            <article id="lesson-1" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 01 &middot; Foundations</span>
+                  <h3>Program Structure, Units &amp; Safety Assertions</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Open in Studio &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Every ClearNC file starts with a version header (<code>clearnc v1</code>) and a <code>program</code> block declaring the machine flavor (<code>mill_3axis</code> or <code>lathe</code>), unit system, and workpiece material. Shared dimensions live in <code>params</code> and are guarded by compile-time <code>assert</code> invariants.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> sensor_bracket_mill3.cnc &mdash; Header, Params &amp; Assertions</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">clearnc v1
+
+program "Sensor_Bracket_VMC" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   auto_cam
+}
+
+params {
+  part_x        = 140mm
+  part_y        = 90mm
+  part_h        = 22mm
+  stock_top_alw = 1.5mm
+  carrier_tab   = 5.0mm
+  pocket_depth  = 12mm
+  wall_alw      = 0.25mm
+  floor_alw     = 0.15mm
+}
+
+assert (part_h - pocket_depth) >= 6mm : "Pocket floor thickness must stay >= 6mm"</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">Physical Unit Literals</h4>
+              <p class="lesson-lead">
+                ClearNC refuses bare dimensionless numbers where physical units are required. The compiler checks dimensional algebra across expressions &mdash; so adding <code>mm</code> to <code>deg</code> or passing a <code>mm/min</code> feed to a lathe operation fails immediately.
+              </p>
+
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Unit Literal</th>
+                      <th>Dimension</th>
+                      <th>Example Usage</th>
+                      <th>Where Used</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>mm</code></td><td>Linear length</td><td><code>140mm</code>, <code>-12mm</code></td><td>Coordinates, depths, tool diameters, allowances</td></tr>
+                    <tr><td><code>dia</code></td><td>Lathe diameter</td><td><code>dia 24mm</code>, <code>dia 180mm</code></td><td>Explicit lathe diameter coordinates &amp; <code>safe_index</code></td></tr>
+                    <tr><td><code>rad</code></td><td>Radius</td><td><code>rad: 3mm</code>, <code>fillet rad 1.5mm</code></td><td>Lead-in arcs, fillets, radial clearances</td></tr>
+                    <tr><td><code>deg</code></td><td>Angle</td><td><code>90deg</code>, <code>ramp: 3deg</code>, <code>45deg</code></td><td>Tool tip angles, helical ramps, bolt-circle start angles</td></tr>
+                    <tr><td><code>rpm</code></td><td>Spindle speed (G97)</td><td><code>8000 rpm</code>, <code>max_spindle: 2500 rpm</code></td><td>Milling spindles, threading, drilling, lathe CSS clamp</td></tr>
+                    <tr><td><code>m/min</code></td><td>Surface speed (CSS G96)</td><td><code>180 m/min</code>, <code>220 m/min</code></td><td>Lathe turning, facing, grooving, boring</td></tr>
+                    <tr><td><code>mm/min</code></td><td>Linear feedrate (G94)</td><td><code>1600 mm/min</code></td><td>3-axis milling operations</td></tr>
+                    <tr><td><code>mm/rev</code></td><td>Feed per rev (G95)</td><td><code>0.22 mm/rev</code></td><td>Lathe turning, facing, drilling, part-off</td></tr>
+                    <tr><td><code>%</code></td><td>Tool-diameter ratio</td><td><code>step_over: 45%</code>, <code>max_step_over: 75%</code></td><td>Radial engagement &amp; tool safety limits</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="callout tip">
+                <span class="callout-title">Engineering Tip &mdash; Parametric Safety</span>
+                <p>Pair <code>params</code> with <code>assert</code> statements for critical wall or web thicknesses (e.g., <code>assert (part_h - 8mm - 3mm) &gt;= 6mm</code>). If a future revision deepens a pocket too far, compilation halts before a single G-code line is emitted.</p>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 2 ========== -->
+            <article id="lesson-2" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 02 &middot; Model &amp; Tooling</span>
+                  <h3>Stock, Tooling &amp; Geometry</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Mill Example &rarr;</a>
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=drive_shaft_lathe">Lathe Example &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Before any cutting step runs, ClearNC needs three physical definitions: the raw <code>stock</code> billet (or bar), the exact <code>tools</code> magazine with reach &amp; flute lengths, and reusable 2D geometry (<code>contour</code> for milling, <code>profile</code> for turning).
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Mill Stock, Tool Library &amp; Contours</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">stock {
+  form: block
+  size: (146mm, 96mm, part_h + stock_top_alw + carrier_tab)
+}
+
+tools {
+  tool face_50    { type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool rough_12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 28mm, reach: 45mm, center_cutting: true }
+  tool finish_6   { type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 24mm, reach: 30mm, center_cutting: true }
+  tool spot_10    { type: spot_drill,    dia: 10mm, angle: 90deg, reach: 30mm }
+  tool drill_5    { type: twist_drill,   dia: 5.0mm, max_depth: 35mm }
+  tool tap_m6     { type: rigid_tap,     spec: "M6x1.0", lead_threads: 2.5, max_depth: 20mm }
+  tool chamfer_10 { type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.2mm, reach: 25mm }
+  tool probe_3d   { type: touch_probe,   tip_dia: 6mm, reach: 60mm }
+}
+
+contour outer_profile {
+  rect center: (0mm, 0mm), size: (part_x, part_y), corner_rad: 8mm
+}
+
+contour center_boss {
+  circle center: (0mm, 0mm), dia: 26mm
+}</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">Lathe Round Bar Stock, Turning Tools &amp; OD/ID Profiles</h4>
+              <p class="lesson-lead">
+                For <code>flavor: lathe</code>, declare <code>round_bar</code> stock with <code>stick_out</code>, turning/grooving/threading/boring/part-off inserts, and axisymmetric <code>profile</code> blocks with automatic inline <code>chamfer</code> and <code>fillet rad</code> corner blending.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> drive_shaft_lathe.cnc &mdash; Bar Stock, Inserts &amp; Profiles</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">stock {
+  form:      round_bar
+  dia:       bar_dia
+  stick_out: part_len + face_allow + 12mm
+}
+
+tools {
+  tool od_rough  { type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove { type: od_groove, width: 3.0mm, max_depth: 10mm }
+  tool od_thread { type: od_thread, form: "ISO_60", pitch_range: 1.0mm..3.0mm }
+  tool bore_bar  { type: id_bore,   min_bore: 13mm, max_reach: 50mm, nose_rad: 0.4mm }
+  tool cutoff    { type: part_off,  width: 3.0mm, max_dia: 50mm }
+}
+
+profile od_shaft (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 24mm, z 0mm    chamfer 1.5mm
+  line  dia 24mm, z -26mm
+  line  dia 34mm, z -26mm  fillet rad 1.5mm
+  line  dia 34mm, z -58mm  chamfer 1.0mm
+  line  dia 42mm, z -58mm
+  line  dia 42mm, z -part_len
+}
+
+profile id_bearing_seat (side: id) {
+  start dia 18mm, z 0mm    chamfer 1.0mm
+  line  dia 18mm, z -32mm
+  line  dia 14mm, z -32mm
+}</code></pre>
+              </div>
+
+              <div class="callout">
+                <span class="callout-title">Cross-Machine Stock Handoff</span>
+                <p>Need to mill wrench flats onto a turned shaft? Reference the lathe part directly via <code>stock { from_program: "Drive_Shaft_Op1", orientation: spindle_axis_along_x }</code> and use inline open paths like <code>path: line from (-30mm, 15mm) to (-56mm, 15mm)</code> &mdash; see <a href="./studio.html?example=drive_shaft_op2_flats">Drive_Shaft_Op2_Flats</a>.</p>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 3 ========== -->
+            <article id="lesson-3" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 03 &middot; 3-Axis Milling</span>
+                  <h3>Your First 3-Axis Milling Setup</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Open Sensor Bracket &rarr;</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=manifold_flush_wall_mill3">Manifold Example &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Every milling setup begins with three mandatory declarations &mdash; <code>workholding</code> (vise, strap clamps, toe clamps, or soft jaws), <code>datum</code> (<code>G54</code>..<code>G59</code> origin), and <code>safety</code> (<code>retract_z</code>, <code>clearance_z</code>, <code>cut_direction</code>) &mdash; followed by named <code>step</code> blocks.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Setup Header + Core Milling Operations</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">setup "Op 1 - Top Side in Vise" (axis: +Z) {
+  workholding {
+    type:      vise
+    grip_z:    carrier_tab
+    jaw_top_z: -(part_h + 2.0mm)
+  }
+
+  datum {
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }
+
+  safety {
+    retract_z:     30mm
+    clearance_z:   2mm
+    cut_direction: climb
+  }
+
+  step "Face top surface to Z0" {
+    face_mill {
+      tool: face_50, from_z: stock_top_alw, to_z: 0mm,
+      step_down: 1.5mm, step_over: 65%,
+      speed: 4000 rpm, feed: 1600 mm/min, coolant: flood
+    }
+  }
+
+  step "Rough central pocket around boss" {
+    pocket {
+      tool: rough_12, boundary: main_pocket, islands: [center_boss],
+      z_top: 0mm, z_bottom: -pocket_depth,
+      step_down: 3.0mm, step_over: 45%,
+      entry: helix(dia: 10mm, ramp: 3deg),
+      leave_wall: wall_alw, leave_floor: floor_alw,
+      speed: 8000 rpm, feed: 1800 mm/min, coolant: flood
+    }
+  }
+
+  step "Rest-machine tight R4 corners &amp; finish walls" {
+    rest_pocket {
+      tool: finish_6, boundary: main_pocket, islands: [center_boss],
+      from_tool: rough_12, z_top: 0mm, z_bottom: -pocket_depth,
+      step_down: 3.0mm, leave_wall: wall_alw,
+      speed: 10000 rpm, feed: 1200 mm/min, coolant: flood
+    }
+
+    profile_inside {
+      tool: finish_6, contour: main_pocket,
+      z_top: 0mm, z_bottom: -pocket_depth, step_down: 6.0mm,
+      lead_in: arc(rad: 3mm),
+      speed: 10000 rpm, feed: 1100 mm/min, coolant: flood
+    }
+  }
+
+  step "Break sharp outer &amp; pocket edges" {
+    edge_break {
+      tool: chamfer_10, contour: outer_profile, z_face: 0mm, size: 0.8mm,
+      speed: 8000 rpm, feed: 1200 mm/min, coolant: flood
+    }
+  }
+}</code></pre>
+              </div>
+
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Operation</th>
+                      <th>Purpose</th>
+                      <th>Key Parameters</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>face_mill</code></td><td>Deck raw stock top to datum <code>Z0</code></td><td><code>from_z</code>, <code>to_z</code>, <code>step_down</code>, <code>step_over</code></td></tr>
+                    <tr><td><code>pocket</code></td><td>Rough closed cavities with optional boss islands</td><td><code>boundary</code>, <code>islands</code>, <code>entry: helix(...)</code>, <code>leave_wall</code></td></tr>
+                    <tr><td><code>rest_pocket</code></td><td>Clear corner material left behind by a larger rougher</td><td><code>from_tool</code>, <code>boundary</code>, <code>islands</code>, <code>leave_wall</code></td></tr>
+                    <tr><td><code>profile_outside</code> / <code>profile_inside</code></td><td>Rough or finish outer walls, bosses, bores, or open paths</td><td><code>contour</code> or <code>path</code>, <code>lead_in: arc(...)</code>, <code>datum_tag</code></td></tr>
+                    <tr><td><code>edge_break</code></td><td>Consistent deburring chamfers along outer or inner contours</td><td><code>contour</code>, <code>side: inside/outside</code>, <code>z_face</code>, <code>size</code></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 4 ========== -->
+            <article id="lesson-4" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 04 &middot; Reuse &amp; Optimization</span>
+                  <h3>Drilling, Macros, Transforms &amp; Tool Batching</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Open Sensor Bracket &rarr;</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=drive_shaft_op2_flats">Mirror Flats Example &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Instead of repeating hole sequences across dozens of coordinates, encapsulate <code>spot_drill &rarr; drill &rarr; tap</code> inside a parameterized <code>macro</code> and stamp it with climb-preserving <code>apply</code> transforms (<code>mirror_x</code>, <code>mirror_y</code>, <code>bolt_circle</code>, <code>grid</code>).
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Reusable Hole Macro + Symmetry &amp; Bolt-Circle Transforms</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">macro m6_tapped_hole(locations, depth) {
+  spot_drill {
+    tool: spot_10, at: locations, z_top: 0mm, depth: 3.3mm,
+    speed: 4500 rpm, feed: 350 mm/min, coolant: flood
+  }
+  drill {
+    tool: drill_5, at: locations, z_top: 0mm, depth: depth + 4mm, peck: 5mm,
+    speed: 5000 rpm, feed: 500 mm/min, coolant: flood
+  }
+  tap {
+    tool: tap_m6, at: locations, z_top: 0mm, depth: depth,
+    speed: 800 rpm, coolant: flood
+  }
+}
+
+// Inside setup: expand across 4 mirrored corners + 4-hole boss bolt circle
+step "Drill &amp; tap symmetric flange holes" {
+  apply mirror_x, mirror_y {
+    m6_tapped_hole(locations: [(58mm, 34mm)], depth: 14mm)
+  }
+}
+
+step "Drill &amp; tap 4-hole bolt circle on central boss" {
+  apply bolt_circle(center: (0mm, 0mm), dia: 18mm, count: 4, start_angle: 45deg) {
+    m6_tapped_hole(locations: [(0mm, 0mm)], depth: 12mm)
+  }
+}
+
+// Rectangular pattern example (from clamp_swap_plate_mill3.cnc)
+step "Drill &amp; tap inner grid" {
+  apply grid(origin: (-40mm, -25mm), nx: 2, ny: 2, dx: 80mm, dy: 50mm) {
+    drill { tool: drill_68, at: [(0mm, 0mm)], z_top: 0mm, depth: 18mm, peck: 4mm, speed: 1400 rpm, feed: 140 mm/min, coolant: flood }
+  }
+}</code></pre>
+              </div>
+
+              <div class="callout tip">
+                <span class="callout-title">Dependency-Safe Tool-Change Batching</span>
+                <p>Even though you wrote readable per-feature steps (flange holes, then boss bolt circle), ClearNC's optimizer automatically batches all <code>spot_10</code> hits, then all <code>drill_5</code> hits, then all <code>tap_m6</code> hits &mdash; slashing ATC tool changes while strictly preserving <code>spot_drill &rarr; drill &rarr; tap</code> order per hole and never crossing hard barriers (<code>face_mill</code>, <code>clamp_swap</code>, <code>reclamp</code>, <code>locate_datum</code>, <code>part_off</code>, or <code>(order: strict)</code>).</p>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 5 ========== -->
+            <article id="lesson-5" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 05 &middot; CNC Turning</span>
+                  <h3>CNC Lathe Turning Workflow</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=drive_shaft_lathe">Open Drive Shaft in Studio &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Lathe programs use explicit diameter coordinates (<code>dia</code>), mandatory <code>safe_index</code> turret positions, and <code>max_spindle</code> RPM clamps (<code>G50</code>) whenever Constant Surface Speed (<code>m/min</code> &rarr; <code>G96</code>) is used. Repeat loops make multi-groove spacing clean and bug-free.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> drive_shaft_lathe.cnc &mdash; Complete Turning Sequence</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">setup "Op 1 - Main Turning" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -(part_len + 10mm)
+  }
+
+  datum { z_zero: finished_front_face }
+
+  safety {
+    safe_index:    (dia 180mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   2500 rpm
+  }
+
+  step "Face raw bar end to Z0" {
+    face { tool: od_rough, from_z: face_allow, to_z: 0mm, doc: 1.0mm, speed: 180 m/min, feed: 0.22 mm/rev, coolant: flood }
+  }
+
+  step "Rough &amp; finish turn OD profile" {
+    turn_rough  { tool: od_rough,  profile: od_shaft, doc: 2.0mm, leave_dia: finish_dia_alw, leave_z: finish_z_alw, speed: 180 m/min, feed: 0.28 mm/rev, coolant: flood }
+    turn_finish { tool: od_finish, profile: od_shaft, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+  }
+
+  step "Cut thread undercut &amp; two O-ring seal grooves" {
+    seal_groove(at_z: -23mm, root_dia: dia 21.5mm, width: 3.0mm)
+    repeat 2 times as i {
+      seal_groove(at_z: -36mm - (i * groove_pitch), root_dia: dia 29.0mm, width: 3.5mm)
+    }
+  }
+
+  step "Cut M24x1.5 external thread" {
+    thread {
+      tool: od_thread, side: od, spec: "M24x1.5", class: "6g",
+      z_start: -1.5mm, z_end: -23mm, infeed: flank_29deg,
+      first_pass: 0.28mm, min_pass: 0.06mm, spring_passes: 2,
+      speed: 900 rpm, coolant: flood
+    }
+  }
+
+  step "Drill center through-hole &amp; finish bearing bore" {
+    drill       { tool: drill_14, depth: part_len + 4mm, peck: 6mm, speed: 1100 rpm, feed: 0.16 mm/rev, coolant: flood }
+    bore_rough  { tool: bore_bar, profile: id_bearing_seat, doc: 1.0mm, leave_dia: 0.3mm, speed: 140 m/min, feed: 0.16 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: id_bearing_seat, speed: 170 m/min, feed: 0.09 mm/rev, coolant: flood }
+  }
+
+  step "Part off finished shaft" {
+    part_off {
+      tool: cutoff, at_z: -part_len, to_dia: dia 12mm,
+      back_chamfer: 0.5mm, slow_feed_below: dia 18mm,
+      speed: 120 m/min, feed: 0.10 mm/rev, coolant: flood
+    }
+  }
+}</code></pre>
+              </div>
+
+              <div class="callout warn">
+                <span class="callout-title">Built-In Lathe Safety Rules (CNC-L01..L09)</span>
+                <p>ClearNC automatically checks that <code>max_spindle</code> is present with CSS, boring bars fit inside pre-drilled pilot diameters (<code>min_bore</code>), groove roots stay within the blade's <code>max_depth</code> against the local turned OD, and every toolpath clears <code>jaw_face_z</code>.</p>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 6 ========== -->
+            <article id="lesson-6" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 06 &middot; Production Workholding</span>
+                  <h3>Multi-Setup Machining, Clamp Swaps &amp; Datum Pickup</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-secondary btn-sm" href="./studio.html?example=curved_arm_two_hole_g68_mill3">Curved Arm G68 &rarr;</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=bearing_plate_two_sided_mill3">2-Sided Plate &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Real parts rarely finish in one clamping. ClearNC models mid-setup <code>clamp_swap</code> transitions, carrier-tab decking + <code>reclamp</code> reseating, datum feature handoff (<code>datum_tag</code> &rarr; <code>locate_datum</code>), and automatic two-feature <code>G68</code> coordinate rotation.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Mid-Setup Clamp Swap (clamp_swap_plate_mill3.cnc)</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">step "Pause to move strap clamps inward" {
+  clamp_swap {
+    release_clamps: ["left_strap", "right_strap"]
+    pause_reason:   "Move strap clamps to center tapped holes"
+  }
+}
+
+step "Drill outer edge holes under former clamp zones" {
+  drill {
+    tool: drill_68, at: [(-85mm, 0mm), (85mm, 0mm)],
+    z_top: 0mm, depth: 18mm, peck: 4mm,
+    speed: 1400 rpm, feed: 140 mm/min, coolant: flood
+  }
+}</code></pre>
+              </div>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Op 2 Flip, Re-Seat &amp; Two-Hole G68 Datum Pickup</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">// Tag Op 1 datum features (e.g. datum_tag: "D_HOLE_A" and "D_HOLE_B")
+// Then in Op 2, reference them for exact G55 origin + G68 rotation:
+setup "Op 2 - Freehand Strap Clamps (Operator Seed + Two-Hole G68)" (axis: -Z) {
+  workholding {
+    type: strap_clamps, from_setup: 1, flip: "180deg_about_x",
+    keep_out: [
+      clamp(name: "front_strap", center: (0mm, -22mm), size: (24mm, 14mm), z_top: 12mm),
+      clamp(name: "rear_strap",  center: (0mm, 22mm),  size: (24mm, 14mm), z_top: 12mm)
+    ]
+  }
+
+  datum {
+    work_offset: "G55", xy_from_datum: "D_HOLE_A", part_thickness: part_h,
+    x_zero: datum_bore, y_zero: datum_bore, z_zero: stock_top
+  }
+
+  step "Locate G55 via two-hole midpoint &amp; G68 angle" {
+    locate_datum {
+      work_offset:   "G55"
+      seed:          operator_seed(feature: "D_HOLE_A", note: "Jog stylus over Hole A (-48, 0) within +-2mm")
+      xy:            two_holes(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B", origin: midpoint, dia_a: 16mm, dia_b: 16mm, tol: 0.05mm)
+      rotation:      two_bores(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B")
+      z:             surface(at: (0mm, 0mm), expected_z: 0mm, tol: 0.3mm)
+      probe_tool:    probe_3d
+      manual_method: dial_indicator_two_holes
+      manual_note:   "Indicate Hole A and Hole B to set G55 midpoint &amp; angle, then touch top Z0"
+    }
+  }
+}</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">One Source, Three Shop-Floor Datum Pickup Modes</h4>
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Pickup Mode</th>
+                      <th>Hardware Needed</th>
+                      <th>What ClearNC Emits</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Manual</strong></td>
+                      <td>Edge finder / dial indicator</td>
+                      <td>Structured <code>M00</code> operator checklists &amp; verification prompts (zero probe cycles).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Guided Macro B</strong></td>
+                      <td>Mitsubishi M80 / Fanuc Macro B</td>
+                      <td><code>#3006=1</code> operator prompts capturing machine coords (<code>#5021..#5023</code>) into <code>G10 L2 P&lt;n&gt;</code>, span sanity alarms (<code>#3000</code>), and automatic <code>ATAN</code> + <code>G68</code>/<code>G69</code> rotation.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>With Probe</strong></td>
+                      <td>Renishaw Inspection Plus</td>
+                      <td>Full <code>G65</code> cycles (<code>P9832</code>, <code>P9810</code>, <code>P9814</code>, <code>P9843</code> + <code>G68</code>/<code>G69</code>, <code>P9811</code>, <code>P9833</code>) with 3D ruby-tip stylus simulation.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="lesson-footer-links">
+                <span class="lesson-meta" style="margin:0;">Explore all 5 multi-setup patterns:</span>
+                <div class="example-pills">
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=clamp_swap_plate_mill3">Clamp Swap</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=bearing_plate_two_sided_mill3">Deck &amp; Re-Seat</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=curved_arm_two_hole_g68_mill3">Two-Hole G68</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=curved_link_dowel_pins_mill3">Dowel Subplate</a>
+                  <a class="btn btn-ghost btn-sm" href="./studio.html?example=large_plate_strap_g68_mill3">Strap + Edge G68</a>
+                </div>
+              </div>
+            </article>
+
+            <!-- ========== LESSON 7 ========== -->
+            <article id="lesson-7" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 07 &middot; Verification &amp; Proof</span>
+                  <h3>3D Crash Simulation, Diagnostics &amp; Post-G-Code Verification</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-primary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Verify Live in Studio &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                Every compile runs two independent safety gates: first, material-aware crash simulation on the compiled motion plan (<code>CNC-SIM*</code>); second, an independent G-code parser that replays the emitted NC file itself (<code>CNC-GC*</code>) to guarantee no post-processor bug, modal hazard, or collision reaches the machine.
+              </p>
+
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Diagnostic Code</th>
+                      <th>Verification Stage</th>
+                      <th>What It Catches</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>CNC-SIM01</code></td><td>3D / 2D Material Sim</td><td><code>G00</code> rapid move plunging into uncut billet or bar stock</td></tr>
+                    <tr><td><code>CNC-SIM02</code></td><td>Workholding Sim</td><td>Tool or holder colliding with vise jaws, chuck jaws, tailstock, or active strap/toe clamps</td></tr>
+                    <tr><td><code>CNC-SIM03</code></td><td>Tool &amp; Shank Sim</td><td>Non-cutting shank rub, insufficient <code>flute_len</code>/<code>reach</code>, or boring-bar clearance violation</td></tr>
+                    <tr><td><code>CNC-GC01</code></td><td>Post-G-Code Parser</td><td>Malformed NC syntax, missing program delimiters, or invalid controller words</td></tr>
+                    <tr><td><code>CNC-GC02</code></td><td>Modal State Checker</td><td>Missing safety header, missing spindle/feed/<code>G43 H</code> offset, CSS without <code>G50</code>, or unbalanced <code>G68</code>/<code>G69</code></td></tr>
+                    <tr><td><code>CNC-GC03</code></td><td>Arc Geometry Proof</td><td>Degenerate arc radius or mismatched <code>I/J/K</code> start/end radii on <code>G02</code>/<code>G03</code> blocks</td></tr>
+                    <tr><td><code>CNC-GC04</code></td><td>Motion Equivalence</td><td>Any positional drift (&gt; 0.015 mm) between replayed NC moves and the compiled motion plan</td></tr>
+                    <tr><td><code>CNC-GC05</code></td><td>G-Code Replay Sim</td><td>Material/fixture/shank collision detected directly on the emitted NC file, pinned to exact 1-based NC line</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <h4 class="lesson-subhead">Workflow in ClearNC Studio &amp; CLI</h4>
+              <ul class="lesson-list">
+                <li><strong>Step through 3D Simulation:</strong> Open the <em>Visualize</em> tab, scrub the timeline or hit Play, and inspect progressive material removal, fixtures, and <code>Auto-Pause</code> operator checkpoints.</li>
+                <li><strong>Confirm the Green Verification Banner:</strong> Switch to the <em>Compiled G-Code</em> tab to inspect replayed move counts, max mathematical deviation (<code>0.000 mm</code>), and <code>0</code> replay collisions.</li>
+                <li><strong>Bidirectional Traceability:</strong> Click any ClearNC line in the editor to jump straight to its generated G-code lines &mdash; or click any G-code block to highlight the exact source step that produced it.</li>
+              </ul>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">CLI</span> Validate, Inspect &amp; Compile Locally with Cargo</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="bash"># Inspect setup plan, tool-batching savings, simulation &amp; G-code verification
+cargo run -- inspect examples/bearing_plate_two_sided_mill3.cnc
+
+# Compile verified controller-specific G-code
+cargo run -- compile examples/sensor_bracket_mill3.cnc --controller mitsubishi_m80
+cargo run -- compile examples/drive_shaft_lathe.cnc    --controller syntec_22ta</code></pre>
+              </div>
+            </article>
+
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== SUPPORTED CONTROLLERS & ALL 9 EXAMPLES ===== -->
+    <section id="controllers" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Targets &amp; Examples</span>
+          <h2>Deterministic post-processors for production controllers</h2>
+          <p>
+            Compile one verified ClearNC source program to multiple shop-floor CNC controls &mdash; with controller-specific modal headers, canned cycles, Macro B, and Renishaw probing verified automatically.
+          </p>
+        </div>
+
+        <div class="controllers-grid">
+          <div class="controller-card">
+            <span class="controller-flavor">mill_3axis</span>
+            <h3>Mitsubishi M80</h3>
+            <p>Full 3-axis milling with rigid tapping, Guided Macro B (<code>#3006</code> / <code>G10 L2</code>), Renishaw <code>G65</code> probing, and <code>G68</code>/<code>G69</code> rotation.</p>
+            <span class="controller-flag">--controller mitsubishi_m80</span>
+          </div>
+
+          <div class="controller-card">
+            <span class="controller-flavor">mill_3axis</span>
+            <h3>Fanuc ISO Mill</h3>
+            <p>Industry-standard Fanuc 0i/31i milling G-code with safe headers, <code>G43 H</code> tool lengths, peck/tap canned cycles, and multi-offset <code>G54&ndash;G59</code>.</p>
+            <span class="controller-flag">--controller fanuc_mill</span>
+          </div>
+
+          <div class="controller-card">
+            <span class="controller-flavor lathe">lathe</span>
+            <h3>Syntec 22TA</h3>
+            <p>Axisymmetric 2-axis turning with diameter programming, CSS <code>G96</code> + mandatory <code>G50</code> RPM clamps, grooving, threading, and part-off.</p>
+            <span class="controller-flag">--controller syntec_22ta</span>
+          </div>
+
+          <div class="controller-card">
+            <span class="controller-flavor lathe">lathe</span>
+            <h3>Fanuc ISO Lathe</h3>
+            <p>Standard Fanuc turning post with safe turret indexing, nose-radius profiling, synchronized flank threading, boring, and verified modal safety.</p>
+            <span class="controller-flag">--controller fanuc_lathe</span>
+          </div>
+        </div>
+
+        <h3 class="problems-title">Launch any of the 9 built-in examples straight in ClearNC Studio</h3>
+        <div class="examples-grid">
+          <a class="example-card" href="./studio.html?example=sensor_bracket_mill3">
+            <div>
+              <strong>Sensor Bracket VMC</strong>
+              <span>2-setup vise &amp; soft jaws, pocket islands, macros</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=drive_shaft_lathe">
+            <div>
+              <strong>Drive Shaft Op 1 (Lathe)</strong>
+              <span>OD turn, seal grooves, M24x1.5 thread, bore, part-off</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=drive_shaft_op2_flats">
+            <div>
+              <strong>Drive Shaft Op 2 Flats</strong>
+              <span>Cross-machine stock handoff &amp; mirrored wrench flats</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=clamp_swap_plate_mill3">
+            <div>
+              <strong>Fixture Plate Clamp Swap</strong>
+              <span>Grid drilling &amp; mid-setup strap clamp relocation</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=bearing_plate_two_sided_mill3">
+            <div>
+              <strong>Bearing Plate 2-Sided</strong>
+              <span>Deck carrier tab, reclamp reseat &amp; coaxial bearing seat</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=curved_arm_two_hole_g68_mill3">
+            <div>
+              <strong>Curved Arm Two-Hole G68</strong>
+              <span>Operator seed + two-bore midpoint &amp; G68 rotation</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=curved_link_dowel_pins_mill3">
+            <div>
+              <strong>Curved Link Dowel Subplate</strong>
+              <span>Reamed H7 dowel holes &amp; pinned Op 2 subplate</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=large_plate_strap_g68_mill3">
+            <div>
+              <strong>Large Plate Strap + G68</strong>
+              <span>Oversized plate on strap clamps with edge-tram G68</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
+          <a class="example-card" href="./studio.html?example=manifold_flush_wall_mill3">
+            <div>
+              <strong>Manifold Block Flush-Wall</strong>
+              <span>End toe clamps with full-height Y walls &amp; chambers</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ===== FOOTER ===== -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-cta-band">
+        <div>
+          <h2>Ready to write crash-verified CNC programs?</h2>
+          <p>Open ClearNC Studio right now in your browser &mdash; zero installation, 100% WebAssembly.</p>
+        </div>
+        <a class="btn btn-primary btn-lg" href="./studio.html">Launch ClearNC Studio &rarr;</a>
+      </div>
+
+      <div class="footer-bottom">
+        <div class="footer-meta">
+          <span class="brand">
+            <span class="brand-mark" aria-hidden="true">NC</span>
+            <span>ClearNC</span>
+          </span>
+          <span>MIT License &middot; Pure Rust &amp; WebAssembly</span>
+        </div>
+
+        <div class="footer-links">
+          <a href="#why">Why ClearNC</a>
+          <a href="#showcase">Features</a>
+          <a href="#tutorial">Tutorial</a>
+          <a href="#controllers">Controllers</a>
+          <a href="https://github.com/primeformlabs/clearnc" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ===== CLICK-TO-ZOOM LIGHTBOX MODAL ===== -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="lightbox-title">
+    <div class="lightbox-dialog">
+      <div class="lightbox-bar">
+        <div>
+          <span id="lightbox-title" class="lightbox-title">Screenshot</span>
+          <span id="lightbox-counter" class="lightbox-counter">1 / 6</span>
+        </div>
+        <div class="lightbox-controls">
+          <button id="lightbox-prev" type="button" class="lightbox-btn" aria-label="Previous screenshot">&larr; Prev</button>
+          <button id="lightbox-next" type="button" class="lightbox-btn" aria-label="Next screenshot">Next &rarr;</button>
+          <button id="lightbox-close" type="button" class="lightbox-btn" aria-label="Close lightbox">&times; Close</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" src="" alt="" />
+      </div>
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="./landing.js?v=20261130-15"></script>
 </body>
 </html>

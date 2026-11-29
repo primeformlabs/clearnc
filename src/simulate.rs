@@ -1651,30 +1651,34 @@ fn simulate_mill_setup(
 
         // 2. Rapid into uncut stock (CNC-SIM01)
         if mv.kind == "rapid" {
-            let check_r = (tool_r - cell_diag.max(0.75)).max(0.0);
-            for s in 1..=check_steps {
-                let t = (s as f64) / (check_steps as f64);
-                let sxp = cur_x + (next_x - cur_x) * t;
-                let syp = cur_y + (next_y - cur_y) * t;
-                let szp = cur_z + (next_z - cur_z) * t;
-                if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, sxp, syp, check_r) {
-                    if szp < max_h - 0.35 {
-                        push_collision(
-                            "CNC-SIM01",
-                            "rapid_into_stock",
-                            format!(
-                                "Rapid G00 move with '{}' collides with uncut stock at ({:.1}, {:.1}, {:.2})mm (stock top Z={:.2}mm).",
-                                cur_tool.as_deref().unwrap_or("tool"),
+            let xy_dist = ((next_x - cur_x).powi(2) + (next_y - cur_y).powi(2)).sqrt();
+            let pure_upward_retract = xy_dist < 1e-4 && next_z > cur_z;
+            if !pure_upward_retract {
+                let check_r = (tool_r - cell_diag.max(0.75)).max(0.0);
+                for s in 1..=check_steps {
+                    let t = (s as f64) / (check_steps as f64);
+                    let sxp = cur_x + (next_x - cur_x) * t;
+                    let syp = cur_y + (next_y - cur_y) * t;
+                    let szp = cur_z + (next_z - cur_z) * t;
+                    if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, sxp, syp, check_r) {
+                        if szp < max_h - 0.35 {
+                            push_collision(
+                                "CNC-SIM01",
+                                "rapid_into_stock",
+                                format!(
+                                    "Rapid G00 move with '{}' collides with uncut stock at ({:.1}, {:.1}, {:.2})mm (stock top Z={:.2}mm).",
+                                    cur_tool.as_deref().unwrap_or("tool"),
+                                    sxp,
+                                    syp,
+                                    szp,
+                                    max_h
+                                ),
                                 sxp,
                                 syp,
                                 szp,
-                                max_h
-                            ),
-                            sxp,
-                            syp,
-                            szp,
-                        );
-                        break;
+                            );
+                            break;
+                        }
                     }
                 }
             }
