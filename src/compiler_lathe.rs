@@ -605,7 +605,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
 }
 
 /// Sample a lathe profile (including explicit corner chamfers/fillets and arcs) into `(z_mm, dia_mm)` vertices.
-fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
+pub(crate) fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
     let poly = lathe_path::polyline(&lathe_path::explicit(prof));
     if poly.len() >= 2 {
         return poly.into_iter().map(|p| (p.z, p.r * 2.0)).collect();
@@ -615,7 +615,7 @@ fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
 
 /// Compute the minimum Z coordinate reached by any subsequent `turn_finish` pass on `profile_name`
 /// in this setup (accounting for tool-nose radius compensation on terminal back chamfers/tapers).
-fn profile_finish_min_z(
+pub(crate) fn profile_finish_min_z(
     setup: &ExpandedSetup,
     prog: &ExpandedProgram,
     profile_name: &str,
@@ -660,7 +660,7 @@ fn profile_finish_min_z(
 /// Compute exact cutting Z intervals `(z_right, z_left)` (with `z_right > z_left`) where the OD
 /// profile lies at or below `target_dia`, supporting non-monotonic / behind-flange valleys and
 /// terminal back-chamfer clearance (`z_back_clear`).
-fn od_rough_z_intervals(
+pub(crate) fn od_rough_z_intervals(
     sampled: &[(f64, f64)],
     target_dia: f64,
     leave_z: f64,

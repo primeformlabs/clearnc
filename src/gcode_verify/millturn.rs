@@ -665,7 +665,7 @@ pub fn verify_millturn_gcode(
                         "rapid"
                     } else if tool_type == "id_bore" {
                         "bore_finish"
-                    } else if tool_type == "od_groove" {
+                    } else if matches!(tool_type, "od_groove" | "id_groove") {
                         "groove"
                     } else if tool_type == "part_off" {
                         "part_off"

@@ -1691,13 +1691,23 @@ pub fn simulate_millturn_setup(
             let next_z = mv.z.unwrap_or(cur_pos[2]);
             let cur_z = cur_pos[2];
 
+            let tool_type = tool_fields
+                .and_then(|tf| tf.get("type"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            let is_id_groove = mv.op_kind == "groove"
+                && (tool_type == "id_groove"
+                    || mv.meta.get("groove_side").and_then(|v| v.as_str()) == Some("id"));
+
             let b_deg = mv.b.unwrap_or_else(|| {
                 if cur_spindle == "sub" {
                     180.0
-                } else if matches!(
-                    mv.op_kind.as_str(),
-                    "drill" | "bore_rough" | "bore_finish" | "tap"
-                ) {
+                } else if is_id_groove
+                    || matches!(
+                        mv.op_kind.as_str(),
+                        "drill" | "bore_rough" | "bore_finish" | "tap"
+                    )
+                {
                     0.0
                 } else {
                     90.0
@@ -1885,15 +1895,31 @@ pub fn simulate_millturn_setup(
                     } else if mv.op_kind == "groove" {
                         let gza = next_z - tool_width;
                         let gzb = next_z;
-                        for i in 0..n_bins {
-                            if z_bins[i] >= gza - 0.05 && z_bins[i] <= gzb + 0.05 && od_r[i] > 0.0 {
-                                if r1 < od_r[i] {
+                        let z_pad = bin_size * 0.55;
+                        if is_id_groove {
+                            for i in 0..n_bins {
+                                if z_bins[i] >= gza - z_pad && z_bins[i] <= gzb + z_pad && od_r[i] > 0.0 {
+                                    let rv = r1.min(od_r[i]);
+                                    if rv > id_r[i] {
+                                        id_r[i] = rv;
+                                        id_machined[i] = true;
+                                    }
+                                }
+                            }
+                            grid.carve_turn_id(gza, gzb, |_| r1);
+                        } else {
+                            for i in 0..n_bins {
+                                if z_bins[i] >= gza - 0.05
+                                    && z_bins[i] <= gzb + 0.05
+                                    && od_r[i] > 0.0
+                                    && r1 < od_r[i]
+                                {
                                     od_r[i] = r1;
                                     od_machined[i] = true;
                                 }
                             }
+                            grid.carve_turn_od(gza, gzb, |_| r1);
                         }
-                        grid.carve_turn_od(gza, gzb, |_| r1);
                         turn_dirty_for_cad = true;
                     } else if matches!(mv.op_kind.as_str(), "bore_rough" | "bore_finish") {
                         let r_fn = |z: f64| {

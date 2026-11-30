@@ -2849,6 +2849,25 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                     }
                     "groove" => {
+                        let is_id_groove = op.fields.get("side").and_then(EvalVal::as_str) == Some("id")
+                            || ttype == "id_groove";
+                        if is_id_groove {
+                            if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
+                                if current_bore_dia < mb - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_fit",
+                                        format!(
+                                            "ID grooving tool '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {current_bore_dia}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a prior centerline `drill` or `bore` wider than `min_bore` before ID grooving."),
+                                    );
+                                }
+                            }
+                        }
                         if !transferred_to_sub {
                             if let (Some(zs), Some(jfz)) = (
                                 q_val(op.fields.get("z_start"), &[Dimension::Length]),

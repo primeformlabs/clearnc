@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
+use crate::compiler_lathe::{od_rough_z_intervals, profile_finish_min_z, sample_profile_polyline};
 use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
 use crate::compiler_mill5::work_plane_basis;
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
@@ -69,6 +70,43 @@ fn profile_z_at_dia(prof: &EvaluatedProfile, target_dia: f64) -> f64 {
     best_z
 }
 
+/// True when `prof` is a strictly monotonic orthogonal-step OD profile whose corner modifiers
+/// (if any) only trim outer (convex) corners. Non-monotonic flanged/valley profiles, tapers,
+/// arc segments, and inner-corner fillets/chamfers use full `od_rough_z_intervals` roughing.
+fn is_simple_monotonic_stepped_od(prof: &EvaluatedProfile) -> bool {
+    let segs = &prof.segments;
+    if segs.len() < 2 {
+        return true;
+    }
+    for i in 1..segs.len() {
+        let prev = &segs[i - 1];
+        let cur = &segs[i];
+        if cur.kind == "arc" {
+            return false;
+        }
+        if cur.dia_mm < prev.dia_mm - 1e-4 || cur.z_mm > prev.z_mm + 1e-4 {
+            return false;
+        }
+        let dz = (cur.z_mm - prev.z_mm).abs();
+        let dd = (cur.dia_mm - prev.dia_mm).abs();
+        if dz > 1e-4 && dd > 1e-4 {
+            return false;
+        }
+        if (cur.chamfer_mm.is_some_and(|c| c > 1e-6) || cur.fillet_mm.is_some_and(|f| f > 1e-6))
+            && i + 1 < segs.len()
+        {
+            let next = &segs[i + 1];
+            let d_in = (cur.z_mm - prev.z_mm, (cur.dia_mm - prev.dia_mm) * 0.5);
+            let d_out = (next.z_mm - cur.z_mm, (next.dia_mm - cur.dia_mm) * 0.5);
+            let cross = d_in.0 * d_out.1 - d_in.1 * d_out.0;
+            if cross <= 1e-6 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_turning_op(op: &ExpandedOp) -> bool {
     match op.kind.as_str() {
         "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
@@ -112,6 +150,12 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
         let clr_z = q_or(setup.safety.get("clearance_z"), 2.0);
         let retract_z = q_or(setup.safety.get("retract_z"), 30.0);
         let max_rpm = q_or(setup.safety.get("max_spindle"), 3000.0);
+        let jaw_margin = q_or(setup.safety.get("jaw_margin"), 3.0);
+        let jaw_face_z = setup
+            .workholding
+            .get("jaw_face_z")
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value);
         let work_offset = setup
             .datum
             .get("work_offset")
@@ -127,6 +171,8 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
         let mut active_wp: Option<WorkPlaneSpec> = None;
         let mut active_wp_idx = 0usize;
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
+        let mut turned_id_profile: Option<&EvaluatedProfile> = None;
+        let mut drilled_bore_dia: f64 = 0.0;
         let mut rear_face_z: f64 = -80.0;
         let mut cur_global = [si_dia * 0.5, 0.0, si_z];
 
@@ -285,6 +331,8 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
 
                     active_spindle = "sub";
                     rear_face_z = at_z;
+                    turned_id_profile = None;
+                    drilled_bore_dia = 0.0;
                     active_tool = None; // Next Op 2 tool starts cleanly on G55 sub-spindle
                     cur_global = [si_dia * 0.5, 0.0, at_z - 30.0];
                     continue;
@@ -320,10 +368,20 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         tools_used.push(tool_name.clone());
                     }
 
-                    let is_axial_turn_op = matches!(
-                        op.kind.as_str(),
-                        "bore_rough" | "bore_finish" | "center_drill" | "drill" | "ream" | "tap"
-                    );
+                    let tool_type = prog
+                        .tools
+                        .get(&tool_name)
+                        .and_then(|t| t.get("type"))
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
+                    let is_id_groove_op = op.kind == "groove"
+                        && (op.fields.get("side").and_then(EvalVal::as_str) == Some("id")
+                            || tool_type == "id_groove");
+                    let is_axial_turn_op = is_id_groove_op
+                        || matches!(
+                            op.kind.as_str(),
+                            "bore_rough" | "bore_finish" | "center_drill" | "drill" | "ream" | "tap"
+                        );
                     let turn_b = if active_spindle == "sub" {
                         if is_axial_turn_op { 180.0 } else { 90.0 }
                     } else if is_axial_turn_op {
@@ -460,25 +518,137 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             }
                         }
                         "turn_rough" => {
-                            if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
-                                turned_od_profile = Some(prof);
-                                let doc = q_or(op.fields.get("doc"), 2.0).max(0.1);
-                                let leave_dia = q_or(op.fields.get("leave_dia"), 0.4);
-                                let leave_z = q_or(op.fields.get("leave_z"), 0.1);
-                                if prof.segments.len() >= 2 {
-                                    let min_d = prof.segments[1..].iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0) + leave_dia;
-                                    let mut cur_d = stock_dia;
-                                    let mut passes = 0;
-                                    while cur_d > min_d + 1e-6 && passes < 200 {
-                                        passes += 1;
-                                        let next_d = (cur_d - 2.0 * doc).max(min_d);
-                                        let z_stop = profile_z_at_dia(prof, next_d - leave_dia) + leave_z;
-                                        moves.push(make_turn_mv("rapid", Some(cur_d + 2.0 * clr_r), Some(clr_z), None, None, None, json!({})));
-                                        moves.push(make_turn_mv("rapid", Some(next_d), Some(clr_z), None, None, None, json!({})));
-                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_stop), None, Some(feed), Some(fmode.clone()), json!({})));
-                                        moves.push(make_turn_mv("linear", Some(next_d + 2.0 * clr_r), Some(z_stop + clr_r), None, Some(feed), Some(fmode.clone()), json!({})));
-                                        moves.push(make_turn_mv("rapid", Some(cur_d + 2.0 * clr_r), Some(clr_z), None, None, None, json!({})));
-                                        cur_d = next_d;
+                            if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                                if let Some(prof) = prog.profiles.get(pname) {
+                                    turned_od_profile = Some(prof);
+                                    let doc = q_or(op.fields.get("doc"), 2.0).max(0.1);
+                                    let leave_dia = q_or(op.fields.get("leave_dia"), 0.4);
+                                    let leave_z = q_or(op.fields.get("leave_z"), 0.1);
+                                    if is_simple_monotonic_stepped_od(prof) {
+                                        if prof.segments.len() >= 2 {
+                                            let min_d = prof.segments[1..]
+                                                .iter()
+                                                .map(|s| s.dia_mm)
+                                                .reduce(f64::min)
+                                                .unwrap_or(10.0)
+                                                + leave_dia;
+                                            let mut cur_d = stock_dia;
+                                            let mut passes = 0;
+                                            while cur_d > min_d + 1e-6 && passes < 200 {
+                                                passes += 1;
+                                                let next_d = (cur_d - 2.0 * doc).max(min_d);
+                                                let z_stop = profile_z_at_dia(prof, next_d - leave_dia) + leave_z;
+                                                moves.push(make_turn_mv("rapid", Some(cur_d + 2.0 * clr_r), Some(clr_z), None, None, None, json!({})));
+                                                moves.push(make_turn_mv("rapid", Some(next_d), Some(clr_z), None, None, None, json!({})));
+                                                moves.push(make_turn_mv("linear", Some(next_d), Some(z_stop), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                moves.push(make_turn_mv("linear", Some(next_d + 2.0 * clr_r), Some(z_stop + clr_r), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                moves.push(make_turn_mv("rapid", Some(cur_d + 2.0 * clr_r), Some(clr_z), None, None, None, json!({})));
+                                                cur_d = next_d;
+                                            }
+                                        }
+                                    } else {
+                                        let sampled = sample_profile_polyline(prof);
+                                        if sampled.len() >= 2 {
+                                            let min_d = sampled
+                                                .iter()
+                                                .skip(1)
+                                                .map(|&(_, d)| d)
+                                                .filter(|&d| d > 1e-3)
+                                                .reduce(f64::min)
+                                                .unwrap_or(10.0)
+                                                + leave_dia;
+                                            let safe_od = stock_dia + 2.0 * clr_r;
+                                            let z_prof_min = sampled
+                                                .iter()
+                                                .map(|&(z, _)| z)
+                                                .fold(f64::INFINITY, f64::min);
+                                            let mut z_back_clear =
+                                                profile_finish_min_z(setup, prog, pname, prof)
+                                                    .map_or(z_prof_min, |zf| zf.min(z_prof_min));
+                                            if let Some(jfz) = jaw_face_z {
+                                                z_back_clear = z_back_clear.max(jfz + jaw_margin + 0.15);
+                                            }
+                                            let mut step_levels: Vec<f64> = Vec::new();
+                                            for w in sampled.windows(2) {
+                                                if (w[0].0 - w[1].0).abs() > 1e-4
+                                                    && (w[0].1 - w[1].1).abs() < 1e-3
+                                                    && w[0].1 > 1e-3
+                                                {
+                                                    let lvl = w[0].1 + leave_dia;
+                                                    if lvl > min_d + 0.05 && lvl < stock_dia - 0.05 {
+                                                        step_levels.push(lvl);
+                                                    }
+                                                }
+                                            }
+                                            step_levels.sort_by(|a, b| {
+                                                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+                                            });
+                                            step_levels.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+
+                                            let mut cur_d = stock_dia;
+                                            let mut passes = 0;
+                                            let mut at_safe_od = false;
+                                            let mut at_front_clr_z = false;
+
+                                            while cur_d > min_d + 1e-6 && passes < 200 {
+                                                passes += 1;
+                                                let nominal_next = (cur_d - 2.0 * doc).max(min_d);
+                                                let next_d = step_levels
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|&lvl| lvl < cur_d - 0.05 && lvl > nominal_next + 0.05)
+                                                    .unwrap_or(nominal_next);
+                                                let target_d = next_d - leave_dia;
+                                                let intervals = od_rough_z_intervals(
+                                                    &sampled,
+                                                    target_d,
+                                                    leave_z,
+                                                    z_back_clear,
+                                                );
+                                                for (idx_iv, &(z_right, z_left)) in intervals.iter().enumerate() {
+                                                    if z_right <= z_left + 0.05 {
+                                                        continue;
+                                                    }
+                                                    let is_front_open =
+                                                        idx_iv == 0 && z_right >= sampled[0].0 - leave_z - 0.5;
+                                                    if is_front_open {
+                                                        if !at_front_clr_z {
+                                                            if !at_safe_od {
+                                                                moves.push(make_turn_mv("rapid", Some(safe_od), None, None, None, None, json!({})));
+                                                            }
+                                                            moves.push(make_turn_mv("rapid", Some(safe_od), Some(clr_z), None, None, None, json!({})));
+                                                        }
+                                                        moves.push(make_turn_mv("rapid", Some(next_d), Some(clr_z), None, None, None, json!({})));
+                                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_left), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                        let retract_d = (next_d + 2.0 * clr_r).min(safe_od);
+                                                        let retract_z = (z_left + clr_r).min(clr_z);
+                                                        moves.push(make_turn_mv("linear", Some(retract_d), Some(retract_z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                        moves.push(make_turn_mv("rapid", Some(retract_d), Some(clr_z), None, None, None, json!({})));
+                                                        at_front_clr_z = true;
+                                                        at_safe_od = retract_d >= safe_od - 1e-4;
+                                                    } else {
+                                                        if !at_safe_od {
+                                                            moves.push(make_turn_mv("rapid", Some(safe_od), None, None, None, None, json!({})));
+                                                        }
+                                                        let plunge_feed = (feed * 0.5 * 1000.0).round() / 1000.0;
+                                                        moves.push(make_turn_mv("rapid", Some(safe_od), Some(z_right), None, None, None, json!({})));
+                                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_right), None, Some(plunge_feed), Some(fmode.clone()), json!({})));
+                                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_left), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                        let pull_z = (z_left + clr_r.min((z_right - z_left) * 0.25)).min(z_right);
+                                                        moves.push(make_turn_mv("linear", Some(safe_od), Some(pull_z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                                        at_safe_od = true;
+                                                        at_front_clr_z = false;
+                                                    }
+                                                }
+                                                cur_d = next_d;
+                                            }
+                                            if !at_safe_od {
+                                                moves.push(make_turn_mv("rapid", Some(safe_od), None, None, None, None, json!({})));
+                                            }
+                                            if !at_front_clr_z {
+                                                moves.push(make_turn_mv("rapid", Some(safe_od), Some(clr_z), None, None, None, json!({})));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -522,6 +692,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         }
                         "bore_rough" => {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
+                                turned_id_profile = Some(prof);
                                 let doc = q_or(op.fields.get("doc"), 1.0).max(0.1);
                                 let leave_dia = q_or(op.fields.get("leave_dia"), 0.3);
                                 if prof.segments.len() >= 2 {
@@ -554,7 +725,30 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         }
                         "bore_finish" => {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
-                                if let Some(first) = prof.segments.first() {
+                                turned_id_profile = Some(prof);
+                                let segs = lathe_path::explicit(prof);
+                                if let Some(first_seg) = segs.first() {
+                                    let z_entry = if active_spindle == "sub" {
+                                        first_seg.a.z - clr_z
+                                    } else {
+                                        clr_z
+                                    };
+                                    let safe_bore_d = (2.0 * first_seg.a.r - 2.0 * clr_r).max(0.0);
+                                    moves.push(make_turn_mv("rapid", Some(safe_bore_d), Some(z_entry), None, None, None, json!({})));
+                                    moves.push(make_turn_mv("linear", Some(2.0 * first_seg.a.r), Some(first_seg.a.z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                    for seg in &segs {
+                                        let (kind, rad) = match seg.arc {
+                                            Some((_, r, true)) => ("arc_cw", Some(r)),
+                                            Some((_, r, false)) => ("arc_ccw", Some(r)),
+                                            None => ("linear", None),
+                                        };
+                                        moves.push(make_turn_mv(kind, Some(2.0 * seg.b.r), Some(seg.b.z), rad, Some(feed), Some(fmode.clone()), json!({})));
+                                    }
+                                    let last_pt = segs.last().unwrap().b;
+                                    let ret_d = (2.0 * last_pt.r - 2.0 * clr_r).max(0.0);
+                                    moves.push(make_turn_mv("linear", Some(ret_d), Some(last_pt.z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                    moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
+                                } else if let Some(first) = prof.segments.first() {
                                     let z_entry = if active_spindle == "sub" {
                                         first.z_mm - clr_z
                                     } else {
@@ -578,8 +772,6 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             let to_dia = q_or(op.fields.get("to_dia"), stock_dia - 6.0);
                             let tw = prog.tools.get(&tool_name).and_then(|t| t.get("width")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(3.0);
                             let peck = q_or(op.fields.get("peck"), 2.0).max(0.2);
-                            let local_od = od_dia_at_z(turned_od_profile, Some(z_start), stock_dia);
-                            let start_dia = local_od + 2.0 * clr_r;
                             let mut stations = vec![z_start];
                             if width > tw + 0.05 {
                                 let step_w = (tw * 0.75).max(0.5);
@@ -591,19 +783,73 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 }
                                 stations.push(end_z);
                             }
-                            let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia);
-                            for z_pos in stations {
-                                moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, json!({ "tool_width_mm": tw })));
-                                moves.push(make_turn_mv("rapid", None, Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
-                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
-                                let mut cur_d = local_od;
-                                while cur_d > to_dia + 1e-6 {
-                                    let next_d = (cur_d - 2.0 * peck).max(to_dia);
-                                    moves.push(make_turn_mv("linear", Some(next_d), Some(z_pos), None, Some(feed), Some(fmode.clone()), json!({ "tool_width_mm": tw })));
-                                    moves.push(make_turn_mv("rapid", Some((next_d + 2.0).min(start_dia)), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
-                                    cur_d = next_d;
+                            if is_id_groove_op {
+                                let from_rear = active_spindle == "sub";
+                                let z_entry = if from_rear { rear_face_z - clr_z } else { clr_z };
+                                let z_lo_st = stations.iter().copied().fold(z_start, f64::min);
+                                let z_hi_st = stations.iter().copied().fold(z_start, f64::max);
+                                let mut throat_id = if let Some(prof) = turned_id_profile {
+                                    let sampled = sample_profile_polyline(prof);
+                                    let mut min_d = f64::INFINITY;
+                                    for &(z, d) in &sampled {
+                                        let in_throat = if from_rear {
+                                            z >= rear_face_z - 0.1 && z <= z_hi_st + 0.1
+                                        } else {
+                                            z >= z_lo_st - 0.1 && z <= 0.1
+                                        };
+                                        if in_throat && d > 1e-3 {
+                                            min_d = min_d.min(d);
+                                        }
+                                    }
+                                    if min_d.is_finite() { min_d } else { drilled_bore_dia }
+                                } else {
+                                    drilled_bore_dia
+                                };
+                                if throat_id <= 1e-3 {
+                                    throat_id = (to_dia - 4.0).max(2.0);
                                 }
-                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                let clr_gap = (2.0 * clr_r).min((throat_id - 1.0).max(0.4));
+                                let safe_id_dia = (throat_id - clr_gap).max(0.5);
+                                let local_id = throat_id.min(to_dia);
+                                let id_meta = || json!({ "tool_width_mm": tw, "groove_side": "id" });
+
+                                moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_entry), None, None, None, id_meta()));
+                                for z_pos in stations {
+                                    moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_pos), None, None, None, id_meta()));
+                                    let mut cur_d = local_id;
+                                    if to_dia > cur_d + 1e-6 {
+                                        while cur_d < to_dia - 1e-6 {
+                                            let next_d = (cur_d + 2.0 * peck).min(to_dia);
+                                            moves.push(make_turn_mv("linear", Some(next_d), Some(z_pos), None, Some(feed), Some(fmode.clone()), id_meta()));
+                                            if next_d < to_dia - 1e-6 {
+                                                let chip_retract = (next_d - 2.0).max(safe_id_dia);
+                                                moves.push(make_turn_mv("rapid", Some(chip_retract), Some(z_pos), None, None, None, id_meta()));
+                                            }
+                                            cur_d = next_d;
+                                        }
+                                    } else {
+                                        moves.push(make_turn_mv("linear", Some(to_dia), Some(z_pos), None, Some(feed), Some(fmode.clone()), id_meta()));
+                                    }
+                                    moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_pos), None, None, None, id_meta()));
+                                }
+                                moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_entry), None, None, None, id_meta()));
+                            } else {
+                                let local_od = od_dia_at_z(turned_od_profile, Some(z_start), stock_dia);
+                                let start_dia = local_od + 2.0 * clr_r;
+                                let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia);
+                                for z_pos in stations {
+                                    moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, json!({ "tool_width_mm": tw })));
+                                    moves.push(make_turn_mv("rapid", None, Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                    let mut cur_d = local_od;
+                                    while cur_d > to_dia + 1e-6 {
+                                        let next_d = (cur_d - 2.0 * peck).max(to_dia);
+                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_pos), None, Some(feed), Some(fmode.clone()), json!({ "tool_width_mm": tw })));
+                                        moves.push(make_turn_mv("rapid", Some((next_d + 2.0).min(start_dia)), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                        cur_d = next_d;
+                                    }
+                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                }
                             }
                         }
                         "thread" => {
@@ -656,6 +902,17 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             moves.push(make_turn_mv("rapid", Some(major + 2.0 * clr_r), Some(lead_z + clr_z), None, None, None, json!({})));
                         }
                         "center_drill" | "drill" | "ream" | "tap" => {
+                            if op.kind == "drill" {
+                                if let Some(tdia) = prog
+                                    .tools
+                                    .get(&tool_name)
+                                    .and_then(|t| t.get("dia"))
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value)
+                                {
+                                    drilled_bore_dia = drilled_bore_dia.max(tdia);
+                                }
+                            }
                             let depth = q_or(op.fields.get("depth"), 20.0);
                             let peck = q_or(op.fields.get("peck"), 0.0);
                             let ckind = if peck > 0.0 {
