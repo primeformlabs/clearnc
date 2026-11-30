@@ -237,6 +237,10 @@ fn main() -> ExitCode {
         }
         "compile" => {
             let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                return if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;
