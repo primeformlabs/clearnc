@@ -1,0 +1,44 @@
+name: CI Quality & Safety Gate
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Test Engine, Golden Locks, 18 Machines & WASM Studio
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full Rust test suite (unit, golden locks, 18 machines, lathe & stepped-bore)
+        run: cargo test --all-targets
+
+      - name: Build release WebAssembly engine from source
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --lib
+          cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
+
+      - name: Bundle examples and verify Studio JS + all WASM examples
+        run: node scripts/ci_web_verify.mjs --bundle-examples

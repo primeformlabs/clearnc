@@ -1,0 +1,157 @@
+name: Cross-Platform Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach binaries to (e.g. v0.10.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
+
+  build-cli:
+    name: Build CLI (${{ matrix.asset }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: linux-x86_64
+            ext: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: macos-arm64
+            ext: tar.gz
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: macos-x86_64
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: windows-x86_64
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin clearnc --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          STAGE="clearnc-${{ steps.meta.outputs.tag }}-${{ matrix.asset }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/clearnc" "$STAGE/"
+          cp README.md LICENSE "$STAGE/" 2>/dev/null || cp README.md "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package Windows archive
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "clearnc-${{ steps.meta.outputs.tag }}-${{ matrix.asset }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/clearnc.exe" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$stage/" }
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset }}
+          path: clearnc-${{ steps.meta.outputs.tag }}-${{ matrix.asset }}.${{ matrix.ext }}
+
+  build-wasm-bundle:
+    name: Build WebAssembly Bundle
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & verify WASM bundle
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --lib
+          cp target/wasm32-unknown-unknown/release/clearnc.wasm web/clearnc.wasm
+          node scripts/ci_web_verify.mjs --bundle-examples
+          STAGE="clearnc-${{ steps.meta.outputs.tag }}-web-wasm"
+          mkdir -p "$STAGE"
+          cp web/clearnc.wasm web/examples.json "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Upload WASM bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-web-wasm
+          path: clearnc-${{ steps.meta.outputs.tag }}-web-wasm.tar.gz
+
+  publish-release:
+    name: Attach Binaries & Checksums to GitHub Release
+    needs: [build-cli, build-wasm-bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum clearnc-* > SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* --title "ClearNC $TAG" --generate-notes --repo "${{ github.repository }}"
+          fi
