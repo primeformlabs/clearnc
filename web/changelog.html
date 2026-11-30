@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.10.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.10.1" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span class="brand-mark" aria-hidden="true">NC</span>
         <span>ClearNC</span>
-        <span class="brand-tag">v0.10.0</span>
+        <span class="brand-tag">v0.10.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -76,7 +76,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.10.0
+            Release Notes &middot; ClearNC v0.10.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 10 of 10 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 11 of 11 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,64 @@
           </article>
           -->
 
-          <!-- ===== v0.10.0 (LATEST): 4-Layer Composable Machine Architecture, 18 Verified Machines, Studio Machine Picker + PR #3 & PR #4 ===== -->
-          <article id="v0.10.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.10.1 (LATEST): Finished-Part Gouge Verifier (CNC-GC06), Studio 3D Gouge Markers & Complex Polygon Toolpaths (PRs #5–#8) ===== -->
+          <article id="v0.10.1" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.1" target="_blank" rel="noopener noreferrer">v0.10.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Safety &amp; Geometry Milestone (Community PRs #5, #6, #7 &amp; #8)</span>
+                  <h2>Finished-Part Gouge Verifier (CNC-GC06), 3D Gouge Markers &amp; Exact Concave / Sharp-Corner Polygon Toolpaths</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.10.1 highlights">
+                <span class="metric-chip">Gouge Tolerance: <strong>0.025 mm Exact</strong></span>
+                <span class="metric-chip">Built-In Examples: <strong>14 Verified (0 Gouges)</strong></span>
+                <span class="metric-chip">Community PRs: <strong>#5, #6, #7 &amp; #8 (@warun7)</strong></span>
+                <span class="metric-chip">CI/CD: <strong>Automated Release &amp; Pages</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Finished-Part Gouge Verifier (<code>CNC-GC06</code>):</strong> Independently verifies both planned moves and directly replayed G-code against declared pocket walls, islands, floors, inside/outside profiles, lathe OD profiles, and stepped ID bores across 3-axis, 5-axis, lathe, and mill-turn — pinpointing exact NC line numbers, gouge depth (mm), and 3D coordinates.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>ClearNC Studio 3D Gouge Markers &amp; Inspect-NC Jump:</strong> Surfaces <code>0 crashes &middot; 0 gouges</code> on verified programs, and highlights any detected part gouge with a pulsing magenta 3D diamond callout on the workpiece plus one-click jump to the exact offending G-code line.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Exact concave, sharp-corner &amp; tight-island polygon toolpaths (PRs #5, #6, #7 &amp; #8 by @warun7):</strong> Clips island roughing loops against nearby pocket walls, handles sharp acute polygon corners cleanly with full inward miters and outward rolling arcs, preserves reflex inside corners without centroid collapse, and computes exact wall-safe insets, split-lobe clearing, safe floor links, and room-fitted helical entries for L-shapes, spikes, U-shapes, and narrow necks.</span>
+                </li>
+                <li>
+                  <span class="change-badge fixed">Fixed</span>
+                  <span><strong>Two real gouge bugs caught by <code>CNC-GC06</code>:</strong> Lathe OD roughing now expands corner chamfers and fillets (eliminating a 0.60 mm shoulder-chamfer gouge), and pocket outer perimeter passes now clip analytically around tight-clearance bosses.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>New Studio example &amp; automated open-source CI/CD:</strong> Added <strong>L-Bracket Complex Geometry (VMC)</strong> (14 built-in examples total) plus automated GitHub Actions PR gates, verified GitHub Pages deployment, and cross-platform CLI + WebAssembly release pipelines.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=l_bracket_complex_mill3">Open L-Bracket Example in Studio &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.1" target="_blank" rel="noopener noreferrer">GitHub Release v0.10.1 &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.10.0: 4-Layer Composable Machine Architecture, 18 Verified Machines, Studio Machine Picker + PR #3 & PR #4 ===== -->
+          <article id="v0.10.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.0" target="_blank" rel="noopener noreferrer">v0.10.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
@@ -149,7 +205,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Architecture Milestone &amp; Community PRs #3 &amp; #4</span>
+                  <span class="release-kicker">Architecture Milestone &amp; Community PRs #3 &amp; #4</span>
                   <h2>4-Layer Composable Machine Architecture, 18 Verified CNC Machines, OEM Machine Picker &amp; Datum / Stepped-Bore Safety</h2>
                 </div>
               </div>
@@ -634,7 +690,7 @@
             <span class="brand-mark" aria-hidden="true">NC</span>
             <span>ClearNC</span>
           </span>
-          <span>v0.10.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.10.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -649,6 +705,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.10.0"></script>
+  <script src="./landing.js?v=0.10.1"></script>
 </body>
 </html>

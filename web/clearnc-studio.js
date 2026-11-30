@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.10.0';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.10.1';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.10.0';
+} from './clearnc-schema.js?v=0.10.1';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.10.0';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.10.0';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.10.0';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.10.0';
+} from './clearnc-highlighter.js?v=0.10.1';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.10.1';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.10.1';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.10.1';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -376,7 +376,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span class="brand-mark">NC</span>
               <span>ClearNC Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.10.0 Release Notes">v0.10.0</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.10.1 Release Notes">v0.10.1</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 

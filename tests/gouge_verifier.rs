@@ -315,8 +315,8 @@ fn catches_injected_lathe_od_and_stepped_id_bore_gouges() {
 }
 
 #[test]
-fn catches_known_concave_l_shape_pocket_inner_ring_gouge() {
-    // Documents & proves CNC-GC06 catches concave L-shape inner pocket ring gouging automatically!
+fn concave_l_shape_pocket_passes_with_zero_gouges_after_exact_inset() {
+    // Verifies PR #8's exact polygon inset clears a concave L-shape pocket with 0 crashes & 0 gouges!
     let src = r#"clearnc v1
 program "Concave_L_Pocket_Probe" {
   flavor: mill_3axis
@@ -358,18 +358,19 @@ setup "Op 1" (axis: +Z) {
 }
 "#;
     let res = compile_and_check(src, "mitsubishi_m80");
-    assert!(!res.ok, "CNC-GC06 must block compile_program_full ok status on a real part gouge");
+    assert!(
+        res.ok,
+        "concave L-shape pocket should pass cleanly: {}",
+        res.validation.format_human()
+    );
+    let sim = res.simulation.as_ref().expect("simulation");
+    assert_eq!(sim.collision_count, 0, "expected 0 crashes: {:#?}", sim.collisions);
     let gv = res.gcode_verification.as_ref().expect("gcode_verification");
     assert!(
-        !gv.ok && gv.part_gouges_total > 0,
-        "expected CNC-GC06 to catch concave L-shape pocket inner-ring gouge!"
+        gv.ok && gv.part_gouges_total == 0,
+        "expected 0 gouges on concave L-shape pocket, got: {:#?}",
+        gv.issues
     );
-    let wall = gv
-        .gouges
-        .iter()
-        .find(|g| g.rule == "part_gouge_pocket_wall")
-        .expect("expected part_gouge_pocket_wall on concave L-pocket");
-    assert!(wall.depth_mm > 1.0, "expected >1mm gouge near reflex corner, got {:.3}", wall.depth_mm);
 }
 
 #[test]
