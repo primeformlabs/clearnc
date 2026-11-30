@@ -3204,10 +3204,23 @@ fn contour_path(
             } else {
                 let raw = extract_polygon_xy(it.fields.get("points"));
                 if raw.len() >= 3 {
-                    let poly = offset_polygon_ccw(&raw, offset);
-                    if poly.len() >= 3 {
-                        let start = poly[0];
-                        let mut segs: Vec<PathSeg2D> = poly[1..].iter().map(|&to| PathSeg2D::Line { to }).collect();
+                    let corners = offset_polygon_corners(&raw, offset);
+                    if corners.len() >= 3 {
+                        // Reach each corner in a line, then cut a rounded one as its true arc.
+                        let reach = |c: &OffsetCorner| match *c {
+                            OffsetCorner::Point(p) => p,
+                            OffsetCorner::Round { from, .. } => from,
+                        };
+                        let start = reach(&corners[0]);
+                        let mut segs: Vec<PathSeg2D> = Vec::with_capacity(corners.len() + 1);
+                        for (k, corner) in corners.iter().enumerate() {
+                            if k > 0 {
+                                segs.push(PathSeg2D::Line { to: reach(corner) });
+                            }
+                            if let OffsetCorner::Round { to, center, ccw, .. } = *corner {
+                                segs.push(PathSeg2D::Arc { to, center, ccw });
+                            }
+                        }
                         segs.push(PathSeg2D::Line { to: start });
                         local_path = Some(ContourPath2D { start, segs });
                     }
@@ -3520,10 +3533,31 @@ fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
     out
 }
 
-fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
+/// A corner of an offset polygon: where its offset edges meet, or, about a corner they are offset
+/// away from and too sharp for the miter limit, the arc that joins them.
+#[derive(Debug, Clone, Copy)]
+enum OffsetCorner {
+    Point((f64, f64)),
+    Round {
+        from: (f64, f64),
+        to: (f64, f64),
+        center: (f64, f64),
+        ccw: bool,
+    },
+}
+
+/// How many times the offset a miter may reach from its corner before the corner is rounded.
+const MITER_LIMIT: f64 = 2.2;
+
+/// The polygon offset outward by `offset` (inward when negative), counter-clockwise, corner by
+/// corner. Offset into a corner, its edges meet at the miter however far in that is: stopping short
+/// of it would cut into both. Offset away from a corner sharper than the miter limit, they are
+/// joined by an arc about it, so the cutter rolls around the corner instead of running out to a
+/// distant miter.
+fn offset_polygon_corners(raw: &[(f64, f64)], offset: f64) -> Vec<OffsetCorner> {
     let mut poly = raw.to_vec();
     if poly.len() < 3 {
-        return poly;
+        return poly.into_iter().map(OffsetCorner::Point).collect();
     }
     // Ensure CCW orientation before offsetting outward by +offset (inward by -offset)
     let area2: f64 = (0..poly.len())
@@ -3536,7 +3570,7 @@ fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
         poly.reverse();
     }
     if offset.abs() < 1e-6 {
-        return poly;
+        return poly.into_iter().map(OffsetCorner::Point).collect();
     }
     let n = poly.len();
     let cx = poly.iter().map(|p| p.0).sum::<f64>() / (n as f64);
@@ -3559,8 +3593,18 @@ fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
         let (dx, dy) = if bl > 1e-6 {
             let ux = bx / bl;
             let uy = by / bl;
-            let cos_half = (ux * n1.0 + uy * n1.1).max(0.35);
-            let scale = (offset / cos_half).clamp(-offset.abs() * 2.2, offset.abs() * 2.2);
+            let cos_half = ux * n1.0 + uy * n1.1;
+            let away = (e1.0 * e2.1 - e1.1 * e2.0) * offset > 0.0;
+            if away && cos_half * MITER_LIMIT < 1.0 {
+                out.push(OffsetCorner::Round {
+                    from: (curr.0 + n1.0 * offset, curr.1 + n1.1 * offset),
+                    to: (curr.0 + n2.0 * offset, curr.1 + n2.1 * offset),
+                    center: curr,
+                    ccw: offset > 0.0,
+                });
+                continue;
+            }
+            let scale = offset / cos_half;
             (ux * scale, uy * scale)
         } else {
             (n1.0 * offset, n1.1 * offset)
@@ -3572,11 +3616,50 @@ fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
             let new_r = (cand.0 - cx).hypot(cand.1 - cy);
             if new_r < 0.4 || (cand.0 - cx) * (curr.0 - cx) + (cand.1 - cy) * (curr.1 - cy) <= 0.0 {
                 let s = (0.4 / orig_r.max(1e-6)).min(0.2);
-                out.push((cx + (curr.0 - cx) * s, cy + (curr.1 - cy) * s));
+                out.push(OffsetCorner::Point((
+                    cx + (curr.0 - cx) * s,
+                    cy + (curr.1 - cy) * s,
+                )));
                 continue;
             }
         }
-        out.push(cand);
+        out.push(OffsetCorner::Point(cand));
+    }
+    out
+}
+
+/// The offset polygon as points. A rounded corner's arc becomes chords tangent to it, so no point
+/// on them comes nearer the corner than the arc does.
+fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for corner in offset_polygon_corners(raw, offset) {
+        match corner {
+            OffsetCorner::Point(p) => out.push(p),
+            OffsetCorner::Round {
+                from,
+                to,
+                center,
+                ccw,
+            } => {
+                let r = (from.0 - center.0).hypot(from.1 - center.1);
+                let a0 = (from.1 - center.1).atan2(from.0 - center.0);
+                let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                let sweep = if ccw {
+                    (a1 - a0).rem_euclid(2.0 * PI)
+                } else {
+                    -(a0 - a1).rem_euclid(2.0 * PI)
+                };
+                // The tangents at each step of the arc, met where they cross.
+                let step = sweep / CORNER_ARC_SEGS as f64;
+                let r_cross = r / (step / 2.0).cos();
+                out.push(from);
+                for k in 0..CORNER_ARC_SEGS {
+                    let a = a0 + step * (k as f64 + 0.5);
+                    out.push((center.0 + r_cross * a.cos(), center.1 + r_cross * a.sin()));
+                }
+                out.push(to);
+            }
+        }
     }
     out
 }
