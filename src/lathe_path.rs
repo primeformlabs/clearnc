@@ -4,6 +4,8 @@
 //! 2. The finishing path is offset so the insert's nose circle, not its imaginary tip, runs along
 //!    the profile. Faces and cylinders come out unchanged; chamfers, tapers and arcs no longer leave
 //!    stock (a 0.4 mm nose on a 45° chamfer leaves 0.234 mm of radius without this).
+//! 3. Rough boring stops each pass where the finished bore gets narrower than it, and takes a pass
+//!    at each of the bore's diameters, so a stepped bore is neither cut away nor left heavy.
 //!
 //! Geometry is in the (z, r) half-plane with z to the right and r (radius) up, the view in which
 //! `G02` is clockwise on a lathe. An OD profile runs from the front face toward the chuck with the
@@ -252,6 +254,90 @@ pub fn nose_compensated(segs: &[Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
     Some((start, moves))
 }
 
+/// The elements as points along them, each arc in steps of at most 5°.
+pub fn polyline(segs: &[Seg]) -> Vec<P> {
+    let mut pts: Vec<P> = segs.first().map(|s| vec![s.a]).unwrap_or_default();
+    for s in segs {
+        if let Some((c, rad, cw)) = s.arc {
+            let a0 = (s.a.r - c.r).atan2(s.a.z - c.z);
+            let a1 = (s.b.r - c.r).atan2(s.b.z - c.z);
+            let tau = std::f64::consts::TAU;
+            let sweep = if cw {
+                -(a0 - a1).rem_euclid(tau)
+            } else {
+                (a1 - a0).rem_euclid(tau)
+            };
+            let n = (sweep.abs() / 5f64.to_radians()).ceil().max(1.0) as usize;
+            for k in 1..n {
+                let t = a0 + sweep * k as f64 / n as f64;
+                pts.push(P {
+                    z: c.z + rad * t.cos(),
+                    r: c.r + rad * t.sin(),
+                });
+            }
+        }
+        pts.push(s.b);
+    }
+    pts
+}
+
+/// The diameters rough boring takes its passes at, from the drilled `start_dia` out to `max_dia`:
+/// steps of `2 * doc`, and a pass at each cylinder of the bore less `leave_dia`, so that a coarse
+/// step never skips one. `path` is the bore, as `polyline` gives it.
+pub fn bore_pass_diameters(
+    path: &[P],
+    start_dia: f64,
+    max_dia: f64,
+    doc: f64,
+    leave_dia: f64,
+) -> Vec<f64> {
+    let mut levels: Vec<f64> = path
+        .windows(2)
+        .filter(|w| (w[0].z - w[1].z).abs() > 1e-4 && (w[0].r - w[1].r).abs() < 1e-6)
+        .map(|w| 2.0 * w[0].r - leave_dia)
+        .filter(|&d| d > start_dia + 0.05 && d < max_dia - 0.05)
+        .collect();
+    levels.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    let mut cur = start_dia;
+    while cur < max_dia - 1e-6 && out.len() < 200 {
+        let nominal = (cur + 2.0 * doc).min(max_dia);
+        let next = levels
+            .iter()
+            .copied()
+            .find(|&d| d > cur + 0.05 && d <= nominal)
+            .unwrap_or(nominal);
+        out.push(next);
+        cur = next;
+    }
+    out
+}
+
+/// Where a boring pass of radius `r` has to stop, running in from the mouth at `path[0]`: the
+/// first z at which the finished bore is narrower than `r`, or the far end of the bore. Past it the
+/// pass would cut the smaller bore away. None if the pass cannot get in at all.
+pub fn bore_reach(path: &[P], r: f64) -> Option<f64> {
+    let mouth = path.first()?;
+    let mut reach = path.last()?.z;
+    for w in path.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a.r < r - 1e-6 {
+            reach = a.z;
+            break;
+        }
+        if b.r < r - 1e-6 {
+            let t = if (a.r - b.r).abs() > EPS {
+                (a.r - r) / (a.r - b.r)
+            } else {
+                0.0
+            };
+            reach = a.z + t.clamp(0.0, 1.0) * (b.z - a.z);
+            break;
+        }
+    }
+    ((reach - mouth.z).abs() > 0.05).then_some(reach)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +391,47 @@ mod tests {
         let (c, rad, cw) = e[1].arc.unwrap();
         assert!((rad - 0.5).abs() < 1e-9 && cw);
         assert!((c.z + 19.5).abs() < 1e-9 && (c.r - 6.5).abs() < 1e-9);
+    }
+
+    /// A Ø22 counterbore 10 deep, an R1 fillet in its floor corner, then Ø18 to z -32.
+    fn counterbore() -> Vec<P> {
+        let mut floor_corner = seg("line", 22.0, -10.0);
+        floor_corner.fillet_mm = Some(1.0);
+        let p = prof(vec![
+            seg("start", 22.0, 0.0),
+            floor_corner,
+            seg("line", 18.0, -10.0),
+            seg("line", 18.0, -32.0),
+            seg("line", 14.0, -32.0),
+        ]);
+        polyline(&explicit(&p))
+    }
+
+    #[test]
+    fn a_boring_pass_stops_where_the_bore_steps_down() {
+        let path = counterbore();
+        // The Ø18 bore takes passes to its full depth; anything wider stops at the counterbore's
+        // floor, and the widest, which runs its allowance off the wall, where the fillet begins.
+        assert!((bore_reach(&path, 17.7 / 2.0 + 0.15).unwrap() + 32.0).abs() < 1e-9);
+        assert!((bore_reach(&path, 19.7 / 2.0 + 0.15).unwrap() + 10.0).abs() < 1e-9);
+        assert!((bore_reach(&path, 21.7 / 2.0 + 0.15).unwrap() + 9.0).abs() < 1e-9);
+        // A pass wider than the mouth cannot go in at all.
+        assert_eq!(bore_reach(&path, 11.5), None);
+    }
+
+    #[test]
+    fn rough_boring_takes_a_pass_at_each_diameter_of_the_bore() {
+        let passes = bore_pass_diameters(&counterbore(), 14.0, 21.7, 1.0, 0.3);
+        assert_eq!(passes, vec![16.0, 17.7, 19.7, 21.7]);
+        // A bore without steps keeps its passes at 2 * doc.
+        let plain = prof(vec![
+            seg("start", 18.0, 0.0),
+            seg("line", 18.0, -32.0),
+            seg("line", 14.0, -32.0),
+        ]);
+        assert_eq!(
+            bore_pass_diameters(&polyline(&explicit(&plain)), 14.0, 17.7, 1.0, 0.3),
+            vec![16.0, 17.7]
+        );
     }
 }

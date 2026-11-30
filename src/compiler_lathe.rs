@@ -356,15 +356,20 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                             if prof.segments.len() >= 2 {
                                 let start_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0);
                                 let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(16.0) - leave_dia;
-                                let z_end = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(-20.0);
-                                let mut cur_d = start_d;
-                                while cur_d < max_d - 1e-6 {
-                                    let next_d = (cur_d + 2.0 * doc).min(max_d);
+                                // The bore from its mouth at the front face inward, its chamfers and
+                                // fillets cut in: each pass stops where the bore gets narrower.
+                                let mut path = lathe_path::polyline(&lathe_path::explicit(prof));
+                                if path.len() >= 2 && path[0].z < path[path.len() - 1].z {
+                                    path.reverse();
+                                }
+                                for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
+                                    let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) else {
+                                        continue;
+                                    };
                                     moves.push(Move { kind: "rapid".into(), dia: Some(next_d), z: Some(clr_z), ..base.clone() });
                                     moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                     moves.push(Move { kind: "linear".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                     moves.push(Move { kind: "rapid".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(clr_z), ..base.clone() });
-                                    cur_d = next_d;
                                 }
                             }
                         }
