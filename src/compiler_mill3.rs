@@ -3410,11 +3410,13 @@ fn offset_polygon_corners(raw: &[(f64, f64)], offset: f64) -> Vec<OffsetCorner> 
         let bx = n1.0 + n2.0;
         let by = n1.1 + n2.1;
         let bl = bx.hypot(by);
+        // Positive at a convex corner, where the polygon turns left; negative at an inside corner.
+        let turn = e1.0 * e2.1 - e1.1 * e2.0;
         let (dx, dy) = if bl > 1e-6 {
             let ux = bx / bl;
             let uy = by / bl;
             let cos_half = ux * n1.0 + uy * n1.1;
-            let away = (e1.0 * e2.1 - e1.1 * e2.0) * offset > 0.0;
+            let away = turn * offset > 0.0;
             if away && cos_half * MITER_LIMIT < 1.0 {
                 out.push(OffsetCorner::Round {
                     from: (curr.0 + n1.0 * offset, curr.1 + n1.1 * offset),
@@ -3430,8 +3432,10 @@ fn offset_polygon_corners(raw: &[(f64, f64)], offset: f64) -> Vec<OffsetCorner> 
             (n1.0 * offset, n1.1 * offset)
         };
         let cand = (curr.0 + dx, curr.1 + dy);
-        // Clamp inward offsets so polygon never inverts past its centroid
-        if offset < 0.0 {
+        // Clamp inward offsets so polygon never inverts past its centroid. Only a convex corner
+        // moves toward it: an inside corner, turning right, moves away from the walls that meet
+        // there and is left alone, however near the centroid it is.
+        if offset < 0.0 && turn >= 0.0 {
             let orig_r = (curr.0 - cx).hypot(curr.1 - cy);
             let new_r = (cand.0 - cx).hypot(cand.1 - cy);
             if new_r < 0.4 || (cand.0 - cx) * (curr.0 - cx) + (cand.1 - cy) * (curr.1 - cy) <= 0.0 {
