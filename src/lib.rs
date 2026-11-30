@@ -9,6 +9,7 @@ pub mod compiler_millturn;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
+pub mod gouge_verify;
 pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
@@ -37,12 +38,14 @@ pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
 pub use gcode_verify::{
     verify_compiled_gcode, verify_lathe_gcode, verify_mill5_gcode, verify_mill_gcode,
-    verify_millturn_gcode, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
+    verify_millturn_gcode, DialectSyntax, GcodeProgramSummary, GcodeVerificationReport,
+    GcodeVerifyIssue, PartGougeFinding,
 };
 pub use machines::{
     builtin_machines, default_machine_id, machines_for_flavor, resolve_machine,
     resolve_machine_for_flavor, validate_machine_profile, CertificationTier, ControllerDialect,
     CustomMachineHooks, MachineKinematics, MachineOptions, MachineProfile, RigidTapStyle,
+    SafeHomeStyle,
 };
 pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
 pub use optimizer::{optimize_program, OptimizationSummary};

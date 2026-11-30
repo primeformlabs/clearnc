@@ -1,0 +1,2720 @@
+//! 3-Axis Milling G-Code Replay, Equivalence & Crash Verification.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::json;
+
+use crate::diagnostics::Severity;
+use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
+use crate::machines::{ControllerDialect, RigidTapStyle};
+use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::simulate::{simulate_program_with_resolution, SimResolution};
+use crate::units::Dimension;
+use crate::CompiledGcode;
+
+use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax};
+use super::{
+    build_pocket_map, finalize_report, fmt_modal, parse_setup_key, parse_step_comment, q_val, r3,
+    resolve_tool_name, validate_mill_arc, GcodeProgramSummary, GcodeVerificationReport,
+    GcodeVerifyIssue, POS_TOL_MM,
+};
+
+#[derive(Debug, Clone)]
+enum SiemensMcallCycle {
+    Cycle81 {
+        rtp: f64,
+        rfp: f64,
+        sdis: f64,
+        dp: f64,
+    },
+    Cycle83 {
+        rtp: f64,
+        rfp: f64,
+        sdis: f64,
+        dp: f64,
+        peck: f64,
+    },
+    Cycle84 {
+        rtp: f64,
+        rfp: f64,
+        sdis: f64,
+        dp: f64,
+        pitch: f64,
+        sst: f64,
+    },
+}
+
+fn parse_cycle_arg_f64(args: &[String], idx: usize) -> Option<f64> {
+    args.get(idx)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+}
+
+#[derive(Debug, Clone)]
+enum MillReplayEvent {
+    ToolChange { line: usize, t: usize, h: Option<usize> },
+    Pause { line: usize },
+    GuidedDatum { line: usize },
+    ProbeOn { line: usize },
+    ProbeOff { line: usize },
+    ProbeMove { line: usize, x: f64, y: f64, z: f64 },
+    ProbeCycle { line: usize, p_code: i32 },
+    G68On { line: usize },
+    G69Cancel { line: usize },
+    Rapid { line: usize, x: f64, y: f64, z: f64 },
+    Linear { line: usize, x: f64, y: f64, z: f64 },
+    Arc { line: usize, cw: bool, x: f64, y: f64, z: f64 },
+    Tap { line: usize, x: f64, y: f64, z: f64, r: f64 },
+}
+
+impl MillReplayEvent {
+    fn line(&self) -> usize {
+        match *self {
+            Self::ToolChange { line, .. }
+            | Self::Pause { line }
+            | Self::GuidedDatum { line }
+            | Self::ProbeOn { line }
+            | Self::ProbeOff { line }
+            | Self::ProbeMove { line, .. }
+            | Self::ProbeCycle { line, .. }
+            | Self::G68On { line }
+            | Self::G69Cancel { line }
+            | Self::Rapid { line, .. }
+            | Self::Linear { line, .. }
+            | Self::Arc { line, .. }
+            | Self::Tap { line, .. } => line,
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ToolChange { .. } => "tool_change (M06)",
+            Self::Pause { .. } => "pause (M00)",
+            Self::GuidedDatum { .. } => "guided_datum (G10 L2)",
+            Self::ProbeOn { .. } => "probe_on (G65 P9832)",
+            Self::ProbeOff { .. } => "probe_off (G65 P9833)",
+            Self::ProbeMove { .. } => "probe_move (G65 P9810)",
+            Self::ProbeCycle { .. } => "probe_cycle (G65)",
+            Self::G68On { .. } => "coord_rotation (G68)",
+            Self::G69Cancel { .. } => "coord_rotation_cancel (G69)",
+            Self::Rapid { .. } => "rapid (G00)",
+            Self::Linear { .. } => "linear (G01)",
+            Self::Arc { cw: true, .. } => "arc_cw (G02)",
+            Self::Arc { cw: false, .. } => "arc_ccw (G03)",
+            Self::Tap { .. } => "rigid_tap (G84)",
+        }
+    }
+}
+
+pub fn verify_mill_gcode(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    resolution: SimResolution,
+) -> GcodeVerificationReport {
+    let pocket_map = build_pocket_map(plan, tooling_map);
+    let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
+
+    let nc_map: BTreeMap<String, String> = match gcode {
+        CompiledGcode::Setups(m) => m.clone(),
+        CompiledGcode::Single(s) => {
+            let mut m = BTreeMap::new();
+            m.insert("setup_1".into(), s.clone());
+            m
+        }
+    };
+
+    let mut all_issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut prog_summaries: Vec<GcodeProgramSummary> = Vec::new();
+    let mut replayed_setups: Vec<SetupMotion> = Vec::new();
+    let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut total_replayed_moves = 0usize;
+    let mut global_max_dev = 0.0f64;
+
+    for (prog_key, nc_text) in &nc_map {
+        let setup_idx = parse_setup_key(prog_key).unwrap_or(1);
+        setup_key_by_idx.insert(setup_idx, prog_key.clone());
+        let expected_setup = plan.setups.iter().find(|s| s.index == setup_idx);
+        let exp_setup = prog.setups.get(setup_idx.saturating_sub(1));
+
+        let (summary, mut issues, replayed_sm) = replay_and_verify_mill_setup(
+            prog_key,
+            nc_text,
+            controller,
+            setup_idx,
+            prog,
+            exp_setup,
+            expected_setup,
+            &pocket_map,
+            &all_tool_names,
+        );
+        total_replayed_moves += summary.replayed_moves;
+        global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+        prog_summaries.push(summary);
+        all_issues.append(&mut issues);
+        replayed_setups.push(replayed_sm);
+    }
+
+    replayed_setups.sort_by_key(|s| s.index);
+
+    let replayed_plan = MotionPlan {
+        program_name: plan.program_name.clone(),
+        flavor: plan.flavor.clone(),
+        material: plan.material.clone(),
+        tools_used: plan.tools_used.clone(),
+        setups: replayed_setups,
+    };
+
+    let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
+        let sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
+        for c in &sim.collisions {
+            let pkey = setup_key_by_idx
+                .get(&c.setup_index)
+                .cloned()
+                .unwrap_or_else(|| format!("setup_{}", c.setup_index));
+            if let Some(ps) = prog_summaries.iter_mut().find(|p| p.program_key == pkey) {
+                ps.sim_collisions += 1;
+                ps.ok = false;
+            }
+            all_issues.push(GcodeVerifyIssue {
+                code: "CNC-GC05".into(),
+                severity: Severity::Error,
+                rule: format!("gcode_{}", c.kind),
+                program_key: pkey,
+                gcode_line: c.source_line,
+                message: format!("[G-code Replay {}] {}", c.code, c.message),
+                hint: Some(
+                    "Emitted G-code caused a simulated crash against stock, tool shank, or workholding."
+                        .into(),
+                ),
+                setup_index: Some(c.setup_index),
+                source_line: None,
+            });
+        }
+        Some(sim)
+    } else {
+        None
+    };
+
+    finalize_report(
+        controller,
+        &prog.flavor,
+        total_replayed_moves,
+        global_max_dev,
+        prog_summaries,
+        all_issues,
+        gcode_sim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_and_verify_mill_setup(
+    program_key: &str,
+    nc_text: &str,
+    controller: &str,
+    setup_idx: usize,
+    prog: &ExpandedProgram,
+    exp_setup: Option<&ExpandedSetup>,
+    expected_setup: Option<&SetupMotion>,
+    pocket_map: &HashMap<String, usize>,
+    all_tool_names: &[String],
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, SetupMotion) {
+    let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let lines: Vec<&str> = nc_text.lines().collect();
+
+    let retract_z = exp_setup
+        .and_then(|s| q_val(s.safety.get("retract_z"), &[Dimension::Length]))
+        .unwrap_or(25.0);
+    let setup_has_clamp_swap = exp_setup.is_some_and(|s| {
+        s.steps
+            .iter()
+            .any(|st| st.ops.iter().any(|op| op.kind == "clamp_swap"))
+    });
+    let orientation = expected_setup
+        .map(|s| s.orientation.clone())
+        .or_else(|| exp_setup.map(|s| s.orientation.clone()))
+        .unwrap_or_else(|| "+Z".into());
+
+    let stock_half_xy: Option<(f64, f64)> = match prog.stock.get("size") {
+        Some(EvalVal::Tuple(t)) if t.len() == 3 => Some((
+            t[0].as_qty().map(|q| q.value / 2.0).unwrap_or(50.0),
+            t[1].as_qty().map(|q| q.value / 2.0).unwrap_or(50.0),
+        )),
+        _ => None,
+    };
+
+    let mut saw_o = false;
+    let mut saw_siemens_header = false;
+    let mut saw_m30 = false;
+    let mut metric_g21 = false;
+    let mut plane_g17 = false;
+    let mut abs_g90 = false;
+    let mut active_work_offset: Option<String> = None;
+    let mut active_g52: [f64; 3] = [0.0, 0.0, 0.0];
+    let mut saw_g52_cancel = false;
+    let mut g68_active = false;
+    let mut g05_active = false;
+    let mut probe_active = false;
+
+    let mut active_tool_t: Option<usize> = None;
+    let mut staged_tool_t: Option<usize> = None;
+    let mut active_tool_name: Option<String> = None;
+    let mut h_active = false;
+    let mut spindle_on = false;
+    let mut tsc_stopped_spindle: Option<i32> = None;
+    let mut feed: Option<f64> = None;
+    let mut motion_mode: Option<i32> = None;
+    let mut m29_pending = false;
+    let mut in_canned_cycle = false;
+    let mut active_siemens_mcall: Option<SiemensMcallCycle> = None;
+    let mut z_at_home = false;
+
+    let machine_profile = crate::machines::resolve_machine(controller);
+    let dialect = machine_profile
+        .as_ref()
+        .map(|m| m.dialect)
+        .unwrap_or(ControllerDialect::MitsubishiM80);
+    let is_siemens = dialect == ControllerDialect::Siemens840d;
+    let is_haas = dialect == ControllerDialect::HaasNgc;
+    let is_syntec = dialect == ControllerDialect::SyntecMill;
+    let smoothing_lbl = match dialect {
+        ControllerDialect::MazakEia => "G05 P2",
+        ControllerDialect::Siemens840d => "CYCLE832",
+        ControllerDialect::HaasNgc => "G187",
+        _ => "G05 / G05.1",
+    };
+    let syntax = DialectSyntax::from_dialect(dialect);
+    let require_g52_cancel = machine_profile
+        .as_ref()
+        .map(|m| m.options.emit_g52_reset)
+        .unwrap_or(controller == "mitsubishi_m80");
+    let tap_style = machine_profile
+        .as_ref()
+        .map(|m| m.options.rigid_tap_style)
+        .unwrap_or_else(|| {
+            if matches!(controller, "fanuc_mill" | "mazak_matrix_nexus2") {
+                RigidTapStyle::FanucM29
+            } else {
+                RigidTapStyle::MitsubishiCommaR1
+            }
+        });
+
+    let mut cur_x = 0.0f64;
+    let mut cur_y = 0.0f64;
+    let mut cur_z = retract_z;
+
+    let mut cur_step_index = 1usize;
+    let mut cur_step_title = String::from("G-code Replay");
+
+    let mut events: Vec<MillReplayEvent> = Vec::new();
+    let mut sim_moves: Vec<Move> = Vec::new();
+
+    for (idx0, raw) in lines.iter().enumerate() {
+        let line_no = idx0 + 1;
+        let pl = parse_gcode_line_with_syntax(
+            line_no,
+            raw,
+            program_key,
+            Some(setup_idx),
+            syntax,
+            &mut issues,
+        );
+
+        if let Some((si, st)) = parse_step_comment(&pl.comments) {
+            cur_step_index = si;
+            cur_step_title = st;
+        }
+        if pl.is_siemens_header {
+            saw_siemens_header = true;
+            continue;
+        }
+        if is_siemens && pl.has_paren_comment {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: line_no,
+                message: "Parenthetical comment '(...)' is illegal in native Siemens SINUMERIK mode; use ';' comments.".into(),
+                hint: Some("Replace '(...)' comments with semicolon '; ...' comments on Siemens SINUMERIK.".into()),
+                setup_index: Some(setup_idx),
+                source_line: None,
+            });
+        }
+        if pl.is_macro_b {
+            continue;
+        }
+        if pl.program_number.is_some() {
+            saw_o = true;
+        }
+        if is_siemens && !pl.comments.is_empty() && line_no <= 3 {
+            saw_siemens_header = true;
+        }
+
+        // Siemens native dialect forbidden ISO/Fanuc codes
+        if is_siemens {
+            if pl.has_g(21) || pl.has_g(20) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "ISO unit code G21/G20 is invalid in native Siemens SINUMERIK mode (use G71/G70).".into(),
+                    hint: Some("Emit G71 for metric mm on Siemens SINUMERIK 828D/840D.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_g(43) || pl.has_g(49) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc tool length offset G43/G49 is invalid in native Siemens SINUMERIK mode (use D1..D9 and D0).".into(),
+                    hint: Some("Activate tool offsets with D1 after T.. M6 and cancel with D0 on Siemens SINUMERIK.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_g(28) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc reference return G28 is invalid in native Siemens SINUMERIK mode (use SUPA G00 Z0. D0).".into(),
+                    hint: Some("Use SUPA G00 Z0. D0 for safe machine-coordinate Z retract on Siemens SINUMERIK.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_m(29) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc rigid tap sync M29 is invalid in native Siemens SINUMERIK mode (use MCALL CYCLE84).".into(),
+                    hint: Some("Use native MCALL CYCLE84(...) + MCALL for rigid tapping on Siemens SINUMERIK.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        }
+
+        if let Some(f) = pl.f {
+            feed = Some(f);
+        }
+
+        // Rigid tap M29 checks across dialects
+        if pl.has_m(29) {
+            if is_haas {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "M29 rigid tap synchronization is invalid on Haas NGC; Haas uses native synchronous G84 directly.".into(),
+                    hint: Some("Remove M29 before G84 on Haas NGC.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            } else if !is_siemens {
+                if pl.has_g(84) {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "M29 rigid tap synchronization must be on its own standalone block immediately before G84 (cannot be merged onto the G84 line).".into(),
+                        hint: Some("Emit M29 S<rpm> on a separate block immediately preceding G99 G84.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                m29_pending = true;
+                spindle_on = true;
+                tsc_stopped_spindle = None;
+            }
+        } else if is_syntec && m29_pending && !pl.has_g(84) && (!pl.g_codes.is_empty() || !pl.m_codes.is_empty() || pl.has_axis_word()) {
+            // Syntec 21MA requires M29 immediately preceding G84 with no intervening NC blocks
+            m29_pending = false;
+        }
+
+        if pl.has_m(3) || pl.has_m(4) {
+            if probe_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Spindle start (M03/M04) issued while touch probe is active!".into(),
+                    hint: Some("Turn off and unload the touch probe (G65 P9833 + M06) before starting spindle.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            spindle_on = true;
+            tsc_stopped_spindle = None;
+        }
+        if pl.has_m(5) {
+            spindle_on = false;
+            tsc_stopped_spindle = None;
+        }
+        // Haas NGC TSC spindle interlock: BOTH M88 and M89 stop the spindle!
+        if is_haas {
+            if pl.has_m(88) {
+                spindle_on = false;
+                tsc_stopped_spindle = Some(88);
+            }
+            if pl.has_m(89) {
+                spindle_on = false;
+                tsc_stopped_spindle = Some(89);
+            }
+        }
+
+        if pl.has_m(30) {
+            saw_m30 = true;
+            if in_canned_cycle {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Program ended (M30) while canned cycle G84 was still active (missing G80).".into(),
+                    hint: Some("Emit G80 to cancel the tapping/drilling cycle before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if active_siemens_mcall.is_some() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Program ended (M30) while Siemens MCALL modal cycle was still active (missing bare MCALL cancel).".into(),
+                    hint: Some("Cancel MCALL CYCLE81/83/84 with bare MCALL before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if probe_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Program ended (M30) while touch probe remained active (missing G65 P9833).".into(),
+                    hint: Some("Switch off probe with G65 P9833 before program end.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if g68_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Active G68 coordinate rotation was not cancelled with G69 before M30.".into(),
+                    hint: Some("Always cancel G68 rotation with G69 before ending the setup.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("High-speed contour smoothing ({smoothing_lbl}) was not cancelled before M30."),
+                    hint: Some("Always cancel high-speed smoothing (G05 P0, G05.1 Q0, G187, or CYCLE832()) before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if active_g52.iter().any(|&v| v.abs() > 1e-4) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Active G52 shift was not cancelled with G52 X0. Y0. Z0. before M30.".into(),
+                    hint: Some("Emit G52 X0. Y0. Z0. before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if require_g52_cancel && !saw_g52_cancel {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Mitsubishi M80 program is missing G52 X0. Y0. Z0. safety cancel.".into(),
+                    hint: Some("Emit G52 X0. Y0. Z0. at header and before M30 on Mitsubishi M80.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if spindle_on {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Spindle was not stopped with M05 before M30.".into(),
+                    hint: Some("Emit M05 before M30.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            continue;
+        }
+
+        // Siemens SUPA machine-coordinate safe home retract (`SUPA G00 Z0. D0`)
+        if pl.has_siemens_keyword("SUPA") {
+            if is_siemens {
+                if let Some(d_val) = pl.d {
+                    if d_val.round() as i32 == 0 {
+                        h_active = false;
+                    }
+                }
+            }
+            if pl.z.is_some() {
+                z_at_home = true;
+                cur_z = retract_z;
+            }
+            continue;
+        }
+
+        // Siemens CYCLE832 high-speed contour smoothing
+        if let Some((ref cname, ref cargs)) = pl.cycle_call {
+            if cname == "CYCLE832" {
+                let is_off = cargs.is_empty()
+                    || cargs.get(1).is_some_and(|a| a.eq_ignore_ascii_case("_OFF"))
+                    || cargs
+                        .first()
+                        .and_then(|a| a.parse::<f64>().ok())
+                        .is_some_and(|v| v <= 0.0);
+                g05_active = !is_off;
+                continue;
+            }
+        }
+
+        // Siemens MCALL modal drilling/peck/rigid-tap cycle invocation or bare MCALL cancel
+        if pl.has_siemens_keyword("MCALL") {
+            if let Some((ref cname, ref cargs)) = pl.cycle_call {
+                if g05_active {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Siemens modal cycle {cname} invoked while CYCLE832 smoothing is active."),
+                        hint: Some("Cancel smoothing with CYCLE832() before MCALL CYCLE81/83/84.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if !abs_g90 || !metric_g21 || !plane_g17 {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Siemens modal cycle {cname} executed without G71/G17/G90 safety modes active."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if active_tool_t.is_none() || !h_active {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Siemens modal cycle {cname} executed without active D1..D9 cutting edge offset."),
+                        hint: Some("Activate D1 after T.. M6 before calling Siemens machining cycles.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if !spindle_on {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Siemens modal cycle {cname} executed while spindle is stopped."),
+                        hint: Some("Start spindle (S.. M03) before MCALL CYCLE81/83/84.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                match cname.as_str() {
+                    "CYCLE81" => {
+                        let rtp = parse_cycle_arg_f64(cargs, 0).unwrap_or(2.0);
+                        let rfp = parse_cycle_arg_f64(cargs, 1).unwrap_or(0.0);
+                        let sdis = parse_cycle_arg_f64(cargs, 2).unwrap_or(2.0).abs();
+                        let dp = parse_cycle_arg_f64(cargs, 3)
+                            .or_else(|| parse_cycle_arg_f64(cargs, 4).map(|dpr| rfp - dpr.abs()))
+                            .unwrap_or(-5.0);
+                        active_siemens_mcall = Some(SiemensMcallCycle::Cycle81 { rtp, rfp, sdis, dp });
+                    }
+                    "CYCLE83" => {
+                        let rtp = parse_cycle_arg_f64(cargs, 0).unwrap_or(2.0);
+                        let rfp = parse_cycle_arg_f64(cargs, 1).unwrap_or(0.0);
+                        let sdis = parse_cycle_arg_f64(cargs, 2).unwrap_or(2.0).abs();
+                        let dp = parse_cycle_arg_f64(cargs, 3)
+                            .or_else(|| parse_cycle_arg_f64(cargs, 4).map(|dpr| rfp - dpr.abs()))
+                            .unwrap_or(-10.0);
+                        let peck = parse_cycle_arg_f64(cargs, 6)
+                            .or_else(|| parse_cycle_arg_f64(cargs, 5).map(|fdep| (rfp - fdep).abs()))
+                            .unwrap_or(3.0)
+                            .max(0.5);
+                        active_siemens_mcall = Some(SiemensMcallCycle::Cycle83 {
+                            rtp,
+                            rfp,
+                            sdis,
+                            dp,
+                            peck,
+                        });
+                    }
+                    "CYCLE84" => {
+                        let rtp = parse_cycle_arg_f64(cargs, 0).unwrap_or(2.0);
+                        let rfp = parse_cycle_arg_f64(cargs, 1).unwrap_or(0.0);
+                        let sdis = parse_cycle_arg_f64(cargs, 2).unwrap_or(2.0).abs();
+                        let dp = parse_cycle_arg_f64(cargs, 3)
+                            .or_else(|| parse_cycle_arg_f64(cargs, 4).map(|dpr| rfp - dpr.abs()))
+                            .unwrap_or(-10.0);
+                        let mpit = parse_cycle_arg_f64(cargs, 7).filter(|v| v.abs() > 1e-6);
+                        let pit = parse_cycle_arg_f64(cargs, 8).filter(|v| v.abs() > 1e-6);
+                        let sst = parse_cycle_arg_f64(cargs, 10).unwrap_or(0.0);
+                        if mpit.is_none() && pit.is_none() {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_unsafe_modal_state".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: "Siemens CYCLE84 rigid tap is missing a nonzero PIT or MPIT thread pitch.".into(),
+                                hint: Some("Provide signed PIT (mm/rev) or MPIT (ISO thread size) in CYCLE84.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if sst <= 0.0 {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_unsafe_modal_state".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: "Siemens CYCLE84 rigid tap requires positive SST tapping spindle RPM (> 0).".into(),
+                                hint: Some("Specify positive SST and SST1 spindle speeds in CYCLE84.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        let pitch = pit.or(mpit).unwrap_or(1.0);
+                        active_siemens_mcall = Some(SiemensMcallCycle::Cycle84 {
+                            rtp,
+                            rfp,
+                            sdis,
+                            dp,
+                            pitch,
+                            sst,
+                        });
+                    }
+                    _ => {}
+                }
+            } else {
+                // Bare `MCALL` cancels active modal cycle
+                active_siemens_mcall = None;
+            }
+            continue;
+        }
+
+        for &g in &pl.g_codes {
+            match g {
+                21 if !is_siemens => metric_g21 = true,
+                71 if is_siemens => metric_g21 = true,
+                17 => plane_g17 = true,
+                90 => abs_g90 = true,
+                91 => abs_g90 = false,
+                49 => h_active = false,
+                54..=59 => active_work_offset = Some(format!("G{g}")),
+                80 => {
+                    in_canned_cycle = false;
+                    motion_mode = Some(80);
+                }
+                0 | 1 | 2 | 3 | 84 => motion_mode = Some(g),
+                _ => {}
+            }
+        }
+
+        // G10 L2 P.. datum write (Guided Macro B or two-hole probe)
+        if pl.has_g(10) {
+            if pl.l == Some(2) {
+                events.push(MillReplayEvent::GuidedDatum { line: line_no });
+            }
+            continue;
+        }
+
+        // G68 / G69 coordinate rotation
+        if pl.has_g(68) {
+            g68_active = true;
+            events.push(MillReplayEvent::G68On { line: line_no });
+            continue;
+        }
+        if pl.has_g(69) {
+            g68_active = false;
+            events.push(MillReplayEvent::G69Cancel { line: line_no });
+            continue;
+        }
+
+        // G65 Renishaw touch-probe macro cycles
+        if pl.has_g(65) {
+            let p_code = pl.p.map(|v| v.round() as i32).unwrap_or(0);
+            if spindle_on {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Touch-probe macro G65 P{p_code} executed while spindle is spinning!"),
+                    hint: Some("Stop spindle (M05) before activating or running any touch-probe macro.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            match p_code {
+                9832 => {
+                    probe_active = true;
+                    events.push(MillReplayEvent::ProbeOn { line: line_no });
+                }
+                9833 => {
+                    probe_active = false;
+                    events.push(MillReplayEvent::ProbeOff { line: line_no });
+                }
+                9810 => {
+                    if !probe_active {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_unsafe_modal_state".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: "Protected probe move G65 P9810 executed before probe-on (G65 P9832).".into(),
+                            hint: None,
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    let nx = pl.x.unwrap_or(cur_x);
+                    let ny = pl.y.unwrap_or(cur_y);
+                    let nz = pl.z.unwrap_or(cur_z);
+                    cur_x = nx;
+                    cur_y = ny;
+                    cur_z = nz;
+                    z_at_home = false;
+                    events.push(MillReplayEvent::ProbeMove {
+                        line: line_no,
+                        x: nx,
+                        y: ny,
+                        z: nz,
+                    });
+                }
+                9811 | 9812 | 9814 | 9823 | 9843 => {
+                    if !probe_active {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_unsafe_modal_state".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: format!("Probe measurement G65 P{p_code} executed before probe-on (G65 P9832)."),
+                            hint: None,
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    events.push(MillReplayEvent::ProbeCycle {
+                        line: line_no,
+                        p_code,
+                    });
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // G52 local coordinate shift
+        if pl.has_g(52) {
+            let sx = pl.x.unwrap_or(0.0);
+            let sy = pl.y.unwrap_or(0.0);
+            let sz = pl.z.unwrap_or(0.0);
+            active_g52 = [sx, sy, sz];
+            if sx.abs() <= 1e-4 && sy.abs() <= 1e-4 && sz.abs() <= 1e-4 {
+                saw_g52_cancel = true;
+            }
+            continue;
+        }
+
+        // G28 home return & G53 machine-coordinate safe Z home (Haas NGC)
+        if pl.has_g(28) || pl.has_g(53) {
+            if pl.z.is_some() {
+                z_at_home = true;
+                cur_z = retract_z;
+            }
+            continue;
+        }
+
+        // High-speed contour control smoothing:
+        // - Mazak Matrix Nexus 2 / Syntec 21MA HPCC: G05 P2 / P10000 on, G05 P0 off
+        // - FANUC AICC / Makino SGI.5 / Syntec 21MA: G05.1 Q1 [E..] on, G05.1 Q0 off
+        // - Haas NGC: G187 P1/P2/P3 [E..] on, G187 (no P) off
+        if pl.has_g(5) {
+            let p_val = pl.p.map(|v| v.round() as i32).unwrap_or(0);
+            g05_active = p_val > 0;
+            continue;
+        }
+        if pl.has_g_sub(5, 1) {
+            let q_val = pl.q.map(|v| v.round() as i32).unwrap_or(0);
+            if let Some(e_tol) = pl.e {
+                if e_tol <= 0.0 {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "G05.1 E smoothing tolerance must be strictly positive.".into(),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+            g05_active = q_val > 0;
+            continue;
+        }
+        if pl.has_g(187) {
+            if let Some(e_tol) = pl.e {
+                if e_tol <= 0.0 {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "Haas G187 E corner-rounding tolerance must be strictly positive.".into(),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+            g05_active = pl.p.is_some();
+            continue;
+        }
+
+        // G04 dwell
+        if pl.has_g(4) {
+            let valid_dwell = pl.x.is_some_and(|v| v >= 0.0) || pl.p.is_some_and(|v| v >= 0.0);
+            if !valid_dwell {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "G04 dwell block is missing a non-negative X or P duration.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            continue;
+        }
+
+        // G43 tool length offset (ISO/Fanuc/Haas/Mazak/Mitsubishi/Syntec)
+        if pl.has_g(43) {
+            if !is_siemens {
+                if let Some(h) = pl.h.filter(|&v| v > 0) {
+                    h_active = true;
+                    if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events.last_mut() {
+                        if ev_h.is_none() {
+                            *ev_h = Some(h as usize);
+                        }
+                    }
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "G43 tool length compensation is missing a valid positive H register.".into(),
+                        hint: Some("Emit G43 H<offset> immediately after T<tool> M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Siemens standalone cutting edge offset activation (`D1`..`D9`) or cancel (`D0`)
+        if is_siemens && pl.d.is_some() && !pl.has_m(6) {
+            let d_int = pl.d.unwrap_or(0.0).round() as i32;
+            if d_int == 0 {
+                h_active = false;
+            } else if (1..=9).contains(&d_int) {
+                h_active = true;
+                if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events.last_mut() {
+                    if ev_h.is_none() {
+                        *ev_h = Some(d_int as usize);
+                    }
+                }
+            } else {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Invalid Siemens cutting edge offset D{d_int} (expected D0 or D1..D9)."),
+                    hint: Some("Activate cutting edge offset with D1 after T.. M6.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !pl.has_axis_word() && pl.g_codes.is_empty() && pl.m_codes.is_empty() {
+                continue;
+            }
+        }
+
+        // Pre-staged tool selection
+        if pl.t.is_some() && !pl.has_m(6) {
+            if let Some(t) = pl.t.filter(|&v| v > 0) {
+                staged_tool_t = Some(t as usize);
+            }
+        }
+
+        // M06 tool change
+        if pl.has_m(6) {
+            if active_siemens_mcall.is_some() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change M6 issued while Siemens MCALL modal cycle is still active (missing bare MCALL).".into(),
+                    hint: Some("Cancel MCALL CYCLE81/83/84 with bare MCALL before M6.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+                active_siemens_mcall = None;
+            }
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Tool change M06 issued while {smoothing_lbl} high-speed smoothing is still active."),
+                    hint: Some("Cancel high-speed smoothing (G05 P0, G05.1 Q0, G187, or CYCLE832()) before M06.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !z_at_home {
+                let retract_hint = if is_siemens {
+                    "SUPA G00 Z0. D0"
+                } else if is_haas {
+                    "G53 G00 Z0. or G91 G28 Z0."
+                } else {
+                    "G91 G28 Z0."
+                };
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Tool change M06 issued without preceding safe Z home retract ({retract_hint})."),
+                    hint: Some(format!("Retract spindle to machine home with {retract_hint} before M06.")),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            let t_num = pl
+                .t
+                .filter(|&v| v > 0)
+                .map(|v| v as usize)
+                .or(staged_tool_t.take())
+                .unwrap_or(0);
+            if t_num == 0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change M06 is missing a valid T<pocket> number.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            } else {
+                active_tool_t = Some(t_num);
+                h_active = false;
+                let mut inline_d_h: Option<usize> = None;
+                if is_siemens {
+                    if let Some(d_val) = pl.d {
+                        let d_int = d_val.round() as i32;
+                        if (1..=9).contains(&d_int) {
+                            h_active = true;
+                            inline_d_h = Some(d_int as usize);
+                        }
+                    }
+                }
+                active_tool_name = resolve_tool_name(t_num, &pl.comments, pocket_map, all_tool_names);
+                events.push(MillReplayEvent::ToolChange {
+                    line: line_no,
+                    t: t_num,
+                    h: inline_d_h,
+                });
+                sim_moves.push(Move {
+                    kind: "tool_change".into(),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "tool_change".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
+
+        // M00 operator pause / clamp swap / reclamp
+        if pl.has_m(0) {
+            if active_siemens_mcall.is_some() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Program pause M00 issued while Siemens MCALL modal cycle is still active (missing bare MCALL).".into(),
+                    hint: Some("Cancel MCALL CYCLE81/83/84 with bare MCALL before M00.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Program pause M00 issued while {smoothing_lbl} high-speed smoothing is still active."),
+                    hint: Some("Cancel high-speed smoothing before M00.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !z_at_home {
+                let retract_hint = if is_siemens { "SUPA G00 Z0. D0" } else { "G91 G28 Z0." };
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Program pause M00 issued without preceding safe Z retract ({retract_hint})."),
+                    hint: Some("Always retract Z to home before pausing for operator action.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            events.push(MillReplayEvent::Pause { line: line_no });
+            let reason = pl.comments.first().cloned().unwrap_or_else(|| "M00".into());
+            let is_clamp_swap = setup_has_clamp_swap
+                || reason.to_ascii_uppercase().contains("CLAMP")
+                || cur_step_title.to_ascii_uppercase().contains("CLAMP");
+            sim_moves.push(Move {
+                kind: "pause".into(),
+                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: if is_clamp_swap { "clamp_swap".into() } else { "pause".into() },
+                source_line: line_no,
+                meta: json!({ "reason": reason }),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        // Rigid tapping cycle (G84)
+        if pl.has_g(84) {
+            in_canned_cycle = true;
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Rigid tap cycle G84 executed while {smoothing_lbl} high-speed smoothing is active."),
+                    hint: Some("Cancel high-speed smoothing before canned cycles.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !abs_g90 || !metric_g21 || !plane_g17 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Rigid tap cycle G84 executed without G21/G17/G90 safety modes active.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !h_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Rigid tap cycle G84 executed without active G43 H.. tool length offset.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if is_haas && !spindle_on {
+                let reason = match tsc_stopped_spindle {
+                    Some(m) => format!("Haas M{m} stopped the spindle; restart spindle with S.. M03/M04 before G84."),
+                    None => "Start spindle (S.. M03) before rigid tap G84.".into(),
+                };
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Rigid tap cycle G84 executed while spindle is stopped. {reason}"),
+                    hint: Some("Emit S<rpm> M03 after M88/M89 before cutting or tapping on Haas NGC.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if tap_style == RigidTapStyle::FanucM29 && !m29_pending {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Rigid tap G84 is missing preceding standalone M29 S.. spindle synchronization.".into(),
+                    hint: Some("Emit standalone M29 S<rpm> immediately before G84 on Fanuc, Mazak EIA, and Syntec 21MA controllers.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if tap_style == RigidTapStyle::MitsubishiCommaR1 && pl.has_comma_word('R').is_none() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Mitsubishi M80 rigid tap G84 is missing ',R1' rigid sync word.".into(),
+                    hint: Some("Include ,R1 on G84 blocks for Mitsubishi M80 rigid tapping.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if feed.unwrap_or(0.0) <= 0.0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Rigid tap G84 has missing or zero feed/pitch F value.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            m29_pending = false;
+
+            let tx = pl.x.unwrap_or(cur_x);
+            let ty = pl.y.unwrap_or(cur_y);
+            let tz = pl.z.unwrap_or(cur_z);
+            let r_plane = pl.r.unwrap_or(cur_z);
+            z_at_home = false;
+
+            events.push(MillReplayEvent::Tap {
+                line: line_no,
+                x: tx,
+                y: ty,
+                z: tz,
+                r: r_plane,
+            });
+            sim_moves.push(Move {
+                kind: "cycle_tap".into(),
+                x: Some(tx),
+                y: Some(ty),
+                z: Some(tz),
+                feed,
+                tool_name: active_tool_name.clone(),
+                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "tap".into(),
+                source_line: line_no,
+                meta: json!({ "r_plane_mm": r_plane }),
+                ..Default::default()
+            });
+            cur_x = tx;
+            cur_y = ty;
+            cur_z = r_plane;
+            continue;
+        }
+
+        // Standard motion blocks: G00, G01, G02, G03 (and Siemens MCALL hole execution blocks)
+        let is_motion_g = pl.g_codes.iter().any(|g| matches!(g, 0 | 1 | 2 | 3));
+        if is_motion_g || (pl.has_axis_word() && matches!(motion_mode, Some(0 | 1 | 2 | 3))) {
+            let mode = pl
+                .g_codes
+                .iter()
+                .rev()
+                .find(|g| matches!(g, 0 | 1 | 2 | 3))
+                .copied()
+                .or(motion_mode)
+                .unwrap_or(0);
+
+            if let Some(ref cyc) = active_siemens_mcall {
+                let is_hole_xy_pos = mode == 0 && (pl.x.is_some() || pl.y.is_some()) && pl.z.is_none();
+                if is_hole_xy_pos {
+                    let next_x = if abs_g90 { pl.x.unwrap_or(cur_x) } else { cur_x + pl.x.unwrap_or(0.0) };
+                    let next_y = if abs_g90 { pl.y.unwrap_or(cur_y) } else { cur_y + pl.y.unwrap_or(0.0) };
+                    events.push(MillReplayEvent::Rapid {
+                        line: line_no,
+                        x: next_x,
+                        y: next_y,
+                        z: cur_z,
+                    });
+                    sim_moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(next_x),
+                        y: Some(next_y),
+                        z: Some(cur_z),
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "rapid".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+
+                    match *cyc {
+                        SiemensMcallCycle::Cycle81 { rtp, rfp, sdis, dp } => {
+                            if feed.unwrap_or(0.0) <= 0.0 {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "gcode_unsafe_modal_state".into(),
+                                    program_key: program_key.into(),
+                                    gcode_line: line_no,
+                                    message: "Siemens CYCLE81 hole executed with missing or zero feedrate F.".into(),
+                                    hint: Some("Command positive F<feed> before MCALL CYCLE81.".into()),
+                                    setup_index: Some(setup_idx),
+                                    source_line: None,
+                                });
+                            }
+                            let r_plane = rfp + sdis;
+                            events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: r_plane });
+                            events.push(MillReplayEvent::Linear { line: line_no, x: next_x, y: next_y, z: dp });
+                            events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: rtp });
+
+                            sim_moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(r_plane),
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "rapid".into(),
+                                source_line: line_no,
+                                ..Default::default()
+                            });
+                            sim_moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(dp),
+                                feed,
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "drill".into(),
+                                source_line: line_no,
+                                ..Default::default()
+                            });
+                            sim_moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(rtp),
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "rapid".into(),
+                                source_line: line_no,
+                                ..Default::default()
+                            });
+                            cur_z = rtp;
+                        }
+                        SiemensMcallCycle::Cycle83 { rtp, rfp, sdis, dp, peck } => {
+                            if feed.unwrap_or(0.0) <= 0.0 {
+                                issues.push(GcodeVerifyIssue {
+                                    code: "CNC-GC02".into(),
+                                    severity: Severity::Error,
+                                    rule: "gcode_unsafe_modal_state".into(),
+                                    program_key: program_key.into(),
+                                    gcode_line: line_no,
+                                    message: "Siemens CYCLE83 peck hole executed with missing or zero feedrate F.".into(),
+                                    hint: Some("Command positive F<feed> before MCALL CYCLE83.".into()),
+                                    setup_index: Some(setup_idx),
+                                    source_line: None,
+                                });
+                            }
+                            let r_plane = rfp + sdis;
+                            events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: r_plane });
+                            sim_moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(r_plane),
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "rapid".into(),
+                                source_line: line_no,
+                                ..Default::default()
+                            });
+                            let mut z_cur = r_plane;
+                            while z_cur > dp + 1e-6 {
+                                let z_next = (z_cur - peck).max(dp);
+                                events.push(MillReplayEvent::Linear { line: line_no, x: next_x, y: next_y, z: z_next });
+                                events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: r_plane });
+                                sim_moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(next_x),
+                                    y: Some(next_y),
+                                    z: Some(z_next),
+                                    feed,
+                                    tool_name: active_tool_name.clone(),
+                                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                    step_index: cur_step_index,
+                                    step_title: cur_step_title.clone(),
+                                    op_kind: "drill".into(),
+                                    source_line: line_no,
+                                    ..Default::default()
+                                });
+                                sim_moves.push(Move {
+                                    kind: "rapid".into(),
+                                    x: Some(next_x),
+                                    y: Some(next_y),
+                                    z: Some(r_plane),
+                                    tool_name: active_tool_name.clone(),
+                                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                    step_index: cur_step_index,
+                                    step_title: cur_step_title.clone(),
+                                    op_kind: "rapid".into(),
+                                    source_line: line_no,
+                                    ..Default::default()
+                                });
+                                z_cur = z_next;
+                            }
+                            cur_z = rtp;
+                        }
+                        SiemensMcallCycle::Cycle84 { rtp, rfp, sdis, dp, pitch, sst } => {
+                            let r_plane = rfp + sdis;
+                            events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: r_plane });
+                            events.push(MillReplayEvent::Tap {
+                                line: line_no,
+                                x: next_x,
+                                y: next_y,
+                                z: dp,
+                                r: r_plane,
+                            });
+                            sim_moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(r_plane),
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "rapid".into(),
+                                source_line: line_no,
+                                ..Default::default()
+                            });
+                            sim_moves.push(Move {
+                                kind: "cycle_tap".into(),
+                                x: Some(next_x),
+                                y: Some(next_y),
+                                z: Some(dp),
+                                feed: Some((sst * pitch.abs()).max(1.0)),
+                                tool_name: active_tool_name.clone(),
+                                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                                step_index: cur_step_index,
+                                step_title: cur_step_title.clone(),
+                                op_kind: "tap".into(),
+                                source_line: line_no,
+                                meta: json!({ "r_plane_mm": r_plane }),
+                                ..Default::default()
+                            });
+                            cur_z = rtp;
+                        }
+                    }
+
+                    cur_x = next_x;
+                    cur_y = next_y;
+                    z_at_home = false;
+                    continue;
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Non-hole motion G{mode:02} issued while Siemens MCALL modal cycle is still active (missing bare MCALL cancel)."),
+                        hint: Some("Cancel MCALL CYCLE81/83/84 with bare MCALL before issuing non-hole motion.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+
+            if in_canned_cycle {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Motion G{mode:02} issued while canned cycle G84 is still active (missing G80)."),
+                    hint: Some("Cancel canned cycles with G80 before issuing G00/G01/G02/G03.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
+            if !abs_g90 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Motion G{mode:02} executed in incremental G91 mode (missing G90 after G28)."),
+                    hint: Some("Restore G90 absolute positioning immediately after G91 G28 Z0.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
+            let next_x = if abs_g90 { pl.x.unwrap_or(cur_x) } else { cur_x + pl.x.unwrap_or(0.0) };
+            let next_y = if abs_g90 { pl.y.unwrap_or(cur_y) } else { cur_y + pl.y.unwrap_or(0.0) };
+            let next_z = if abs_g90 { pl.z.unwrap_or(cur_z) } else { cur_z + pl.z.unwrap_or(0.0) };
+
+            if pl.z.is_some() {
+                z_at_home = false;
+            }
+
+            if mode != 0 {
+                if probe_active {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Cutting move G{mode:02} issued while touch probe is active!"),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if !metric_g21 || !plane_g17 {
+                    let hdr_codes = if is_siemens { "G71/G17" } else { "G21/G17" };
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Cutting move G{mode:02} executed before {hdr_codes} safety header."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if active_tool_t.is_none() || !h_active {
+                    let (off_lbl, off_hint) = if is_siemens {
+                        ("D1..D9 cutting edge offset", "Activate cutting edge offset (D1) after T.. M6 before cutting on Siemens SINUMERIK.")
+                    } else {
+                        ("G43 tool length offset", "Activate tool length compensation (G43 H..) after tool change before cutting.")
+                    };
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Cutting move G{mode:02} executed without active {off_lbl}."),
+                        hint: Some(off_hint.into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if !spindle_on {
+                    let msg = if let Some(m_code) = tsc_stopped_spindle {
+                        format!(
+                            "Cutting move G{mode:02} executed while spindle is stopped after Haas M{m_code} (TSC interlock stops spindle; re-issue S.. M03/M04)."
+                        )
+                    } else {
+                        format!("Cutting move G{mode:02} executed while spindle is stopped.")
+                    };
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: msg,
+                        hint: Some("Start spindle (S.. M03) before any feed/arc cut.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if feed.unwrap_or(0.0) <= 0.0 {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Cutting move G{mode:02} has missing or zero feedrate F."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+
+            if mode == 2 || mode == 3 {
+                validate_mill_arc(
+                    line_no,
+                    program_key,
+                    setup_idx,
+                    cur_x,
+                    cur_y,
+                    next_x,
+                    next_y,
+                    pl.i,
+                    pl.j,
+                    pl.r.or(pl.cr),
+                    &mut issues,
+                );
+            }
+
+            match mode {
+                0 => events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: next_z }),
+                1 => events.push(MillReplayEvent::Linear { line: line_no, x: next_x, y: next_y, z: next_z }),
+                2 | 3 => events.push(MillReplayEvent::Arc {
+                    line: line_no,
+                    cw: mode == 2,
+                    x: next_x,
+                    y: next_y,
+                    z: next_z,
+                }),
+                _ => {}
+            }
+
+            let tool_type = active_tool_name
+                .as_deref()
+                .and_then(|n| prog.tools.get(n))
+                .and_then(|tf| tf.get("type"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            let tool_r = active_tool_name
+                .as_deref()
+                .and_then(|n| prog.tools.get(n))
+                .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                .unwrap_or(10.0)
+                / 2.0;
+
+            let near_stock_edge = stock_half_xy.is_some_and(|(hx, hy)| {
+                next_x.abs() >= (hx - tool_r - 2.0) || next_y.abs() >= (hy - tool_r - 2.0)
+            });
+
+            let op_kind = if mode == 0 {
+                "rapid"
+            } else if matches!(tool_type, "flat_end_mill" | "ball_end_mill") {
+                if near_stock_edge || cur_step_title.to_ascii_uppercase().contains("OUTER") {
+                    "profile_outside"
+                } else {
+                    "pocket"
+                }
+            } else if matches!(tool_type, "twist_drill" | "spot_drill") {
+                "drill"
+            } else if tool_type == "face_mill" {
+                "face_mill"
+            } else {
+                "cut"
+            };
+
+            let sim_kind = match mode {
+                0 => "rapid",
+                1 => "linear",
+                2 => "arc_cw",
+                3 => "arc_ccw",
+                _ => "linear",
+            };
+
+            // Skip simulating probe-stylus retract rapids as cutter rapids
+            let is_probe_tool = tool_type == "touch_probe" || tool_type == "probe";
+            if !is_probe_tool {
+                sim_moves.push(Move {
+                    kind: sim_kind.into(),
+                    x: Some(next_x),
+                    y: Some(next_y),
+                    z: Some(next_z),
+                    i: pl.i,
+                    j: pl.j,
+                    r: pl.r.or(pl.cr),
+                    feed,
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: op_kind.into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
+
+            cur_x = next_x;
+            cur_y = next_y;
+            cur_z = next_z;
+        }
+    }
+
+    if is_siemens {
+        if !saw_siemens_header && !saw_o {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: 1,
+                message: "Siemens SINUMERIK program is missing a '%_N_..._MPF' or ';' header.".into(),
+                hint: None,
+                setup_index: Some(setup_idx),
+                source_line: None,
+            });
+        }
+    } else if !saw_o {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC01".into(),
+            severity: Severity::Error,
+            rule: "gcode_syntax_error".into(),
+            program_key: program_key.into(),
+            gcode_line: 1,
+            message: "G-code program is missing an O<number> program header.".into(),
+            hint: None,
+            setup_index: Some(setup_idx),
+            source_line: None,
+        });
+    }
+    if !saw_m30 {
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC01".into(),
+            severity: Severity::Error,
+            rule: "gcode_syntax_error".into(),
+            program_key: program_key.into(),
+            gcode_line: lines.len().max(1),
+            message: "G-code program is missing an M30 program-end block.".into(),
+            hint: None,
+            setup_index: Some(setup_idx),
+            source_line: None,
+        });
+    }
+
+    let modal_errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+
+    let mut max_dev = 0.0f64;
+    let eq_start = issues.len();
+    if let Some(exp) = expected_setup {
+        if active_work_offset.as_deref() != Some(exp.work_offset.as_str()) {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC04".into(),
+                severity: Severity::Error,
+                rule: "gcode_motion_mismatch".into(),
+                program_key: program_key.into(),
+                gcode_line: 1,
+                message: format!(
+                    "Work offset mismatch: G-code selected {:?}, expected '{}'.",
+                    active_work_offset, exp.work_offset
+                ),
+                hint: Some("Verify setup work_offset in post-processor.".into()),
+                setup_index: Some(setup_idx),
+                source_line: None,
+            });
+        }
+
+        let expected_events = expand_expected_mill_events(exp, retract_z, pocket_map, is_siemens);
+        max_dev = compare_mill_events(program_key, setup_idx, &expected_events, &events, &mut issues);
+    }
+    let equivalence_errors = issues[eq_start..]
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .count();
+
+    let summary = GcodeProgramSummary {
+        program_key: program_key.to_string(),
+        kind: "mill_setup".into(),
+        ok: modal_errors == 0 && equivalence_errors == 0,
+        total_lines: lines.len(),
+        replayed_moves: events.len(),
+        modal_errors,
+        equivalence_errors,
+        sim_collisions: 0,
+        part_gouges: 0,
+        max_deviation_mm: r3(max_dev),
+    };
+
+    let replayed_sm = SetupMotion {
+        index: setup_idx,
+        title: expected_setup
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| format!("Setup {setup_idx}")),
+        orientation,
+        work_offset: active_work_offset.unwrap_or_else(|| "G54".into()),
+        moves: sim_moves,
+    };
+
+    (summary, issues, replayed_sm)
+}
+
+fn expand_expected_mill_events(
+    setup: &SetupMotion,
+    retract_z: f64,
+    pocket_map: &HashMap<String, usize>,
+    is_siemens: bool,
+) -> Vec<MillReplayEvent> {
+    let mut out = Vec::new();
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let mut cz = retract_z;
+    let mut mx: Option<String> = None;
+    let mut my: Option<String> = None;
+    let mut mz: Option<String> = None;
+
+    for mv in &setup.moves {
+        match mv.kind.as_str() {
+            "tool_change" => {
+                let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+                let pk = pocket_map.get(tn).copied().unwrap_or(1);
+                cz = retract_z;
+                mx = None;
+                my = None;
+                mz = None;
+                out.push(MillReplayEvent::ToolChange {
+                    line: mv.source_line,
+                    t: pk,
+                    h: if is_siemens { Some(1) } else { Some(pk) },
+                });
+            }
+            "pause" => {
+                cz = retract_z;
+                mx = None;
+                my = None;
+                mz = None;
+                if mv.meta["seed_kind"].as_str() == Some("operator_seed")
+                    && mv.meta["mode"].as_str() == Some("probe")
+                {
+                    // Operator seed bootstrap emits `#3006=1` + `#121/#122` Macro B lines (no M00 / G10 L2).
+                } else if mv.meta["mode"].as_str() == Some("guided_macro")
+                    || mv.meta["guided_macro"].as_bool().unwrap_or(false)
+                {
+                    let two_feat = mv.meta["two_feature_mode"].as_bool().unwrap_or(false);
+                    let g68_act = mv.meta["g68_active"].as_bool().unwrap_or(false);
+                    out.push(MillReplayEvent::GuidedDatum { line: mv.source_line });
+                    if two_feat || g68_act {
+                        out.push(MillReplayEvent::G68On { line: mv.source_line });
+                    }
+                } else {
+                    out.push(MillReplayEvent::Pause { line: mv.source_line });
+                }
+            }
+            "probe" => {
+                mx = None;
+                my = None;
+                mz = None;
+                let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
+                match cycle {
+                    "on" => out.push(MillReplayEvent::ProbeOn { line: mv.source_line }),
+                    "off" => {
+                        out.push(MillReplayEvent::ProbeOff { line: mv.source_line });
+                        if let Some(z) = mv.z {
+                            cz = z;
+                            out.push(MillReplayEvent::Rapid {
+                                line: mv.source_line,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                            });
+                        }
+                    }
+                    "protected" | "protected_xy" => {
+                        cx = mv.x.unwrap_or(cx);
+                        cy = mv.y.unwrap_or(cy);
+                        cz = mv.z.unwrap_or(cz);
+                        out.push(MillReplayEvent::ProbeMove {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                    }
+                    "coarse_outer" | "rect_web" | "rect_pocket" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                    }
+                    "bore" | "boss" | "two_hole_a" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9814 });
+                    }
+                    "two_hole_b" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9814 });
+                        out.push(MillReplayEvent::GuidedDatum { line: mv.source_line });
+                        out.push(MillReplayEvent::G68On { line: mv.source_line });
+                    }
+                    "slot_center" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                    }
+                    "arc_three_point" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9823 });
+                    }
+                    "edge_angle" | "slot_angle" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9843 });
+                        out.push(MillReplayEvent::G68On { line: mv.source_line });
+                    }
+                    "surface_z" | "shelf_z" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9811 });
+                    }
+                    _ => {}
+                }
+            }
+            "g69_cancel" => {
+                mx = None;
+                my = None;
+                mz = None;
+                out.push(MillReplayEvent::G69Cancel { line: mv.source_line });
+            }
+            "rapid" => {
+                let fx = mv.x.map(fmt_modal);
+                let fy = mv.y.map(fmt_modal);
+                let fz = mv.z.map(fmt_modal);
+                let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                    || fy.as_ref().is_some_and(|s| my.as_deref() != Some(s.as_str()))
+                    || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                if changed {
+                    cx = mv.x.unwrap_or(cx);
+                    cy = mv.y.unwrap_or(cy);
+                    cz = mv.z.unwrap_or(cz);
+                    if let Some(s) = fx { mx = Some(s); }
+                    if let Some(s) = fy { my = Some(s); }
+                    if let Some(s) = fz { mz = Some(s); }
+                    out.push(MillReplayEvent::Rapid {
+                        line: mv.source_line,
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                    });
+                }
+            }
+            "linear" => {
+                let fx = mv.x.map(fmt_modal);
+                let fy = mv.y.map(fmt_modal);
+                let fz = mv.z.map(fmt_modal);
+                let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                    || fy.as_ref().is_some_and(|s| my.as_deref() != Some(s.as_str()))
+                    || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                if changed {
+                    cx = mv.x.unwrap_or(cx);
+                    cy = mv.y.unwrap_or(cy);
+                    cz = mv.z.unwrap_or(cz);
+                    if let Some(s) = fx { mx = Some(s); }
+                    if let Some(s) = fy { my = Some(s); }
+                    if let Some(s) = fz { mz = Some(s); }
+                    out.push(MillReplayEvent::Linear {
+                        line: mv.source_line,
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                    });
+                }
+            }
+            "arc_cw" | "arc_ccw" => {
+                cx = mv.x.unwrap_or(cx);
+                cy = mv.y.unwrap_or(cy);
+                cz = mv.z.unwrap_or(cz);
+                if let Some(x) = mv.x { mx = Some(fmt_modal(x)); }
+                if let Some(y) = mv.y { my = Some(fmt_modal(y)); }
+                if let Some(z) = mv.z { mz = Some(fmt_modal(z)); }
+                out.push(MillReplayEvent::Arc {
+                    line: mv.source_line,
+                    cw: mv.kind == "arc_cw",
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                });
+            }
+            "cycle_drill" => {
+                let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let z_bot = mv.z.unwrap_or(-5.0);
+                out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_bot });
+                out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
+            }
+            "cycle_peck" => {
+                let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let z_bot = mv.z.unwrap_or(-10.0);
+                let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
+                out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                let mut z_cur = r_plane;
+                while z_cur > z_bot + 1e-6 {
+                    let z_next = (z_cur - peck).max(z_bot);
+                    out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_next });
+                    out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                    z_cur = z_next;
+                }
+                cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
+            }
+            "cycle_tap" => {
+                let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let z_bot = mv.z.unwrap_or(-10.0);
+                out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                out.push(MillReplayEvent::Tap {
+                    line: mv.source_line,
+                    x: cx,
+                    y: cy,
+                    z: z_bot,
+                    r: r_plane,
+                });
+                cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn compare_mill_events(
+    program_key: &str,
+    setup_idx: usize,
+    expected: &[MillReplayEvent],
+    actual: &[MillReplayEvent],
+    issues: &mut Vec<GcodeVerifyIssue>,
+) -> f64 {
+    let mut max_dev = 0.0f64;
+    let n = expected.len().min(actual.len());
+    let mut reported = 0usize;
+    const MAX_MISMATCH_ISSUES: usize = 8;
+
+    for idx in 0..n {
+        if reported >= MAX_MISMATCH_ISSUES {
+            break;
+        }
+        match (&expected[idx], &actual[idx]) {
+            (
+                MillReplayEvent::ToolChange { t: et, h: eh, line: src_ln },
+                MillReplayEvent::ToolChange { t: at, h: ah, line: gc_ln },
+            ) => {
+                if et != at || (*eh).is_some() && eh != ah {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Tool/offset mismatch: G-code called T{at:02}/H{:?}, expected T{et:02}/H{:?}.",
+                            ah, eh
+                        ),
+                        hint: Some("Check tooling register assignments in post-processor.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (MillReplayEvent::Pause { .. }, MillReplayEvent::Pause { .. })
+            | (MillReplayEvent::GuidedDatum { .. }, MillReplayEvent::GuidedDatum { .. })
+            | (MillReplayEvent::ProbeOn { .. }, MillReplayEvent::ProbeOn { .. })
+            | (MillReplayEvent::ProbeOff { .. }, MillReplayEvent::ProbeOff { .. })
+            | (MillReplayEvent::G68On { .. }, MillReplayEvent::G68On { .. })
+            | (MillReplayEvent::G69Cancel { .. }, MillReplayEvent::G69Cancel { .. }) => {}
+            (
+                MillReplayEvent::ProbeCycle { p_code: ep, line: src_ln },
+                MillReplayEvent::ProbeCycle { p_code: ap, line: gc_ln },
+            ) => {
+                if ep != ap {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!("Probe macro mismatch: G-code emitted P{ap}, expected P{ep}."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                MillReplayEvent::ProbeMove { x: ex, y: ey, z: ez, line: src_ln },
+                MillReplayEvent::ProbeMove { x: ax, y: ay, z: az, line: gc_ln },
+            )
+            | (
+                MillReplayEvent::Rapid { x: ex, y: ey, z: ez, line: src_ln },
+                MillReplayEvent::Rapid { x: ax, y: ay, z: az, line: gc_ln },
+            )
+            | (
+                MillReplayEvent::Linear { x: ex, y: ey, z: ez, line: src_ln },
+                MillReplayEvent::Linear { x: ax, y: ay, z: az, line: gc_ln },
+            ) => {
+                let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
+                max_dev = max_dev.max(d);
+                if d > POS_TOL_MM {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "{} endpoint diverged by {:.3}mm: G-code ({:.3}, {:.3}, {:.3}) vs ClearNC ({:.3}, {:.3}, {:.3}).",
+                            actual[idx].label(),
+                            d,
+                            ax,
+                            ay,
+                            az,
+                            ex,
+                            ey,
+                            ez
+                        ),
+                        hint: Some("Verify post-processor coordinate emission against ClearNC motion plan.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                MillReplayEvent::Arc { cw: ecw, x: ex, y: ey, z: ez, line: src_ln },
+                MillReplayEvent::Arc { cw: acw, x: ax, y: ay, z: az, line: gc_ln },
+            ) => {
+                if ecw != acw {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Arc direction mismatch: G-code emitted {}, expected {}.",
+                            if *acw { "G02 (CW)" } else { "G03 (CCW)" },
+                            if *ecw { "G02 (CW)" } else { "G03 (CCW)" }
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+                let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
+                max_dev = max_dev.max(d);
+                if d > POS_TOL_MM {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Arc endpoint diverged by {:.3}mm: G-code ({:.3}, {:.3}, {:.3}) vs ClearNC ({:.3}, {:.3}, {:.3}).",
+                            d, ax, ay, az, ex, ey, ez
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                MillReplayEvent::Tap { x: ex, y: ey, z: ez, r: er, line: src_ln },
+                MillReplayEvent::Tap { x: ax, y: ay, z: az, r: ar, line: gc_ln },
+            ) => {
+                let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
+                let dr = (er - ar).abs();
+                max_dev = max_dev.max(d).max(dr);
+                if d > POS_TOL_MM || dr > POS_TOL_MM {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Rigid tap G84 mismatch: G-code Z{:.3} R{:.3} at ({:.2},{:.2}) vs ClearNC Z{:.3} R{:.3}.",
+                            az, ar, ax, ay, ez, er
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (e, a) => {
+                reported += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC04".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_motion_mismatch".into(),
+                    program_key: program_key.into(),
+                    gcode_line: a.line(),
+                    message: format!(
+                        "Motion sequence mismatch at move #{}: G-code emitted {}, expected {}.",
+                        idx + 1,
+                        a.label(),
+                        e.label()
+                    ),
+                    hint: Some("Emitted G-code move order or motion type does not match compiled ClearNC plan.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: Some(e.line()),
+                });
+                break;
+            }
+        }
+    }
+
+    if expected.len() != actual.len() && reported == 0 {
+        let last_line = actual.last().map(MillReplayEvent::line).unwrap_or(1);
+        issues.push(GcodeVerifyIssue {
+            code: "CNC-GC04".into(),
+            severity: Severity::Error,
+            rule: "gcode_motion_mismatch".into(),
+            program_key: program_key.into(),
+            gcode_line: last_line,
+            message: format!(
+                "Motion count mismatch: G-code replayed {} move(s), expected {} from ClearNC motion plan.",
+                actual.len(),
+                expected.len()
+            ),
+            hint: Some("Post-processor dropped or injected extra motion blocks.".into()),
+            setup_index: Some(setup_idx),
+            source_line: None,
+        });
+    }
+
+    max_dev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile_program_full, validate_source};
+    use std::path::PathBuf;
+
+    fn read_example(name: &str) -> String {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name);
+        std::fs::read_to_string(p).expect("read example")
+    }
+
+    fn compile_mill3_fixture(src: &str, controller: &str) -> (ExpandedProgram, MotionPlan, BTreeMap<String, String>) {
+        let (_, exp_opt) = validate_source(src);
+        let exp = exp_opt.expect("valid example");
+        let (opt_prog, _) = crate::optimizer::optimize_program(&exp, Some(true));
+        let plan = crate::compiler_mill3::compile_mill3(&opt_prog);
+        let (nc_map, _) = crate::post_mill3::post_mill3(&plan, controller, None, 1001)
+            .unwrap_or_else(|e| panic!("post_mill3 failed for {controller}: {e}"));
+        (opt_prog, plan, nc_map)
+    }
+
+    #[test]
+    fn wave1_all_new_mill3_machines_compile_simulate_and_verify_cleanly() {
+        let new_ids = [
+            "haas_vf4ss",
+            "dmg_mori_cmx600v",
+            "dmg_mori_cmx600v_siemens",
+            "siemens_828d_mill",
+            "bfw_bmv45_plus",
+            "bfw_bmv60_plus",
+            "jyoti_px20",
+            "ace_micromatic_mcv450",
+            "lmw_jv55",
+            "syntec_21ma_vmc",
+        ];
+
+        for id in new_ids {
+            let m = crate::machines::resolve_machine_for_flavor(id, "mill_3axis")
+                .unwrap_or_else(|e| panic!("machine '{id}' missing: {e}"));
+            crate::machines::validate_machine_profile(&m)
+                .unwrap_or_else(|errs| panic!("machine '{id}' invalid: {errs:?}"));
+            assert_eq!(m.certification, crate::machines::CertificationTier::ControllerVerified);
+        }
+
+        let src = read_example("sensor_bracket_mill3.cnc");
+        for id in new_ids {
+            let res = compile_program_full(&src, Some(id), None, None, Some(true), Some("standard"));
+            assert!(
+                res.ok,
+                "Wave 1 machine '{id}' failed compilation:\n{}",
+                res.validation.format_human()
+            );
+            let sim = res.simulation.as_ref().expect("sim");
+            assert_eq!(sim.collision_count, 0, "machine '{id}' had sim collisions: {:?}", sim.collisions);
+            let gcv = res.gcode_verification.as_ref().expect("gcv");
+            assert!(
+                gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+                "machine '{id}' failed verification: {:?}",
+                gcv.issues
+            );
+            assert!(gcv.max_deviation_mm <= 0.005, "machine '{id}' deviation too high: {}", gcv.max_deviation_mm);
+
+            let nc = match res.gcode.as_ref().expect("gcode") {
+                CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+                CompiledGcode::Single(s) => s.clone(),
+            };
+            match id {
+                "dmg_mori_cmx600v_siemens" | "siemens_828d_mill" => {
+                    assert!(nc.contains("%_N_"), "{id} must emit %_N_..._MPF header");
+                    assert!(nc.contains("G71"), "{id} must emit Siemens G71 metric");
+                    assert!(!nc.contains("G21"), "{id} must NOT emit Fanuc G21");
+                    assert!(!nc.contains("G43"), "{id} must NOT emit Fanuc G43");
+                    assert!(nc.contains("SUPA G00 Z0. D0"), "{id} must emit SUPA G00 Z0. D0");
+                    assert!(nc.contains(" M6 ; "), "{id} must emit T.. M6 ; comment");
+                    assert!(nc.contains("\nD1\n"), "{id} must activate D1 cutting edge offset");
+                    assert!(nc.contains("CYCLE832(0.01, _FINISH, 1)"), "{id} must emit CYCLE832 ON");
+                    assert!(nc.contains("CYCLE832()"), "{id} must emit CYCLE832() OFF");
+                    assert!(nc.contains("MCALL CYCLE81("), "{id} must emit MCALL CYCLE81");
+                    assert!(nc.contains("MCALL CYCLE83("), "{id} must emit MCALL CYCLE83");
+                    assert!(nc.contains("MCALL CYCLE84("), "{id} must emit MCALL CYCLE84");
+                    assert!(nc.contains("\nMCALL\n"), "{id} must cancel MCALL");
+                }
+                "syntec_21ma_vmc" => {
+                    assert!(nc.contains("G05.1 Q1"), "Syntec 21MA must emit G05.1 Q1 smoothing");
+                    assert!(nc.contains("G05.1 Q0"), "Syntec 21MA must cancel G05.1 Q0");
+                    assert!(nc.contains("M29 S800\nG99 G84"), "Syntec 21MA must emit standalone M29 before G84");
+                }
+                "haas_vf4ss" => {
+                    assert!(nc.contains("G53 G00 Z0."), "Haas VF-4SS must emit G53 G00 Z0. safe home");
+                    assert!(nc.contains("G187 P2"), "Haas VF-4SS must emit G187 P2");
+                    assert!(nc.contains("G99 G84"), "Haas VF-4SS must emit direct G84");
+                    assert!(!nc.contains("M29 "), "Haas VF-4SS must NOT emit M29");
+                }
+                _ => {
+                    assert!(nc.contains("G05.1 Q1"), "{id} must emit FANUC AICC G05.1 Q1");
+                    assert!(nc.contains("M29 S"), "{id} must emit standalone M29 S..");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn siemens_3axis_defect_injection_catches_all_safety_violations() {
+        let src = read_example("sensor_bracket_mill3.cnc");
+        let (opt_prog, plan, nc_map) = compile_mill3_fixture(&src, "siemens_828d_mill");
+
+        // 1. G43 H01 leaked into Siemens 3-axis
+        let mut leaked_g43 = nc_map.clone();
+        leaked_g43.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("D1\n", "G43 H01\nD1\n", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_g43),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G43")),
+            "Expected G43 leak error, got: {:?}",
+            rep.issues
+        );
+
+        // 2. Parenthetical (COMMENT) leaked into Siemens 3-axis
+        let mut leaked_paren = nc_map.clone();
+        leaked_paren.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("; STEP 1:", "(ILLEGAL PAREN COMMENT)\n; STEP 1:", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_paren),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.message.contains("Parenthetical")),
+            "Expected paren comment error, got: {:?}",
+            rep.issues
+        );
+
+        // 3. T1 M6 without D1 before cutting
+        let mut missing_d1 = nc_map.clone();
+        missing_d1.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("\nD1\n", "\n", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_d1),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("D1..D9")),
+            "Expected missing D1 error, got: {:?}",
+            rep.issues
+        );
+
+        // 4. MCALL CYCLE81 missing closing bare MCALL
+        let mut missing_mcall_off = nc_map.clone();
+        missing_mcall_off.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("\nMCALL\n", "\n", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_mcall_off),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("MCALL")),
+            "Expected uncancelled MCALL error, got: {:?}",
+            rep.issues
+        );
+
+        // 5. CYCLE832 left active into MCALL CYCLE84 or M30
+        let mut uncancelled_832 = nc_map.clone();
+        uncancelled_832.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replace("\nCYCLE832()\n", "\n"),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(uncancelled_832),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("CYCLE832")),
+            "Expected uncancelled CYCLE832 error, got: {:?}",
+            rep.issues
+        );
+
+        // 6. CYCLE84 missing pitch (PIT & MPIT both empty)
+        let mut bad_c84 = nc_map.clone();
+        bad_c84.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen(", 0., 3, , 1., 0., 800., 800.)", ", 0., 3, , , 0., 800., 800.)", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(bad_c84),
+            "siemens_828d_mill",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("PIT or MPIT")),
+            "Expected CYCLE84 missing pitch error, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn syntec_21ma_defect_injection_catches_g05_and_merged_m29() {
+        let src = read_example("sensor_bracket_mill3.cnc");
+        let (opt_prog, plan, nc_map) = compile_mill3_fixture(&src, "syntec_21ma_vmc");
+
+        // 1. G05 P10000 left active into G84 / M30
+        let mut g05_left_on = nc_map.clone();
+        g05_left_on.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G05.1 Q1 (SYNTEC HSHP SMOOTHING ON)", "G05 P10000", 1)
+                .replace("G05.1 Q0 (CANCEL SYNTEC HSHP SMOOTHING)\n", ""),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(g05_left_on),
+            "syntec_21ma_vmc",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("smoothing")),
+            "Expected uncancelled G05 P10000 error, got: {:?}",
+            rep.issues
+        );
+
+        // 2. M29 merged onto G84 block
+        let mut merged_m29 = nc_map.clone();
+        merged_m29.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("M29 S800\nG99 G84", "M29 S800 G99 G84", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(merged_m29),
+            "syntec_21ma_vmc",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("standalone block")),
+            "Expected merged M29+G84 error, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn haas_tsc_m88_m89_spindle_interlock_post_and_defect_injection() {
+        // Test through-spindle coolant ordering on Haas NGC (M88 before S.. M03, M89 on off)
+        let tsc_src = read_example("sensor_bracket_mill3.cnc")
+            .replacen("coolant:     flood", "coolant:     through_spindle", 1);
+
+        for ctrl in ["haas_vf2ss", "haas_vf4ss"] {
+            let res = compile_program_full(&tsc_src, Some(ctrl), None, None, Some(true), Some("standard"));
+            assert!(
+                res.ok,
+                "Haas TSC compile failed for {ctrl}:\n{}",
+                res.validation.format_human()
+            );
+            let gcv = res.gcode_verification.as_ref().expect("gcv");
+            assert!(
+                gcv.ok && gcv.sim_collisions_total == 0,
+                "Haas TSC verify failed for {ctrl}: {:?}",
+                gcv.issues
+            );
+            let nc = match res.gcode.as_ref().expect("gcode") {
+                CompiledGcode::Setups(m) => m["setup_1"].clone(),
+                CompiledGcode::Single(s) => s.clone(),
+            };
+            assert!(
+                nc.contains("M88 (THROUGH-SPINDLE COOLANT ON)\nS8000 M03"),
+                "{ctrl} must emit M88 BEFORE S8000 M03:\n{nc}"
+            );
+            assert!(
+                nc.contains("M89 (THROUGH-SPINDLE COOLANT OFF)"),
+                "{ctrl} must emit M89 when turning off active TSC"
+            );
+        }
+
+        // Defect injections on Haas NGC
+        let (opt_prog, plan, nc_map) = compile_mill3_fixture(&tsc_src, "haas_vf4ss");
+
+        // 1. M88 AFTER S8000 M03 without restarting spindle -> caught!
+        let mut m88_after_s = nc_map.clone();
+        m88_after_s.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen(
+                "M88 (THROUGH-SPINDLE COOLANT ON)\nS8000 M03",
+                "S8000 M03\nM88 (THROUGH-SPINDLE COOLANT ON)",
+                1,
+            ),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(m88_after_s),
+            "haas_vf4ss",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("Haas M88")),
+            "Expected Haas M88 spindle-stop interlock error, got: {:?}",
+            rep.issues
+        );
+
+        // 2. M89 mid-cut without restarting spindle -> caught!
+        let mut m89_before_cut = nc_map.clone();
+        m89_before_cut.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G01 ", "M89\nG01 ", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(m89_before_cut),
+            "haas_vf4ss",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("Haas M89")),
+            "Expected Haas M89 spindle-stop interlock error, got: {:?}",
+            rep.issues
+        );
+
+        // 3. M29 injected before G84 on Haas NGC -> caught!
+        let mut injected_m29 = nc_map.clone();
+        injected_m29.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G99 G84", "M29 S800\nG99 G84", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(injected_m29),
+            "haas_vf4ss",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("M29")),
+            "Expected Haas M29 rejection error, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn siemens_and_syntec_pass_across_all_eight_mill3_examples_in_manual_mode() {
+        let mill_examples = [
+            "sensor_bracket_mill3.cnc",
+            "clamp_swap_plate_mill3.cnc",
+            "drive_shaft_op2_flats.cnc",
+            "bearing_plate_two_sided_mill3.cnc",
+            "curved_arm_two_hole_g68_mill3.cnc",
+            "curved_link_dowel_pins_mill3.cnc",
+            "large_plate_strap_g68_mill3.cnc",
+            "manifold_flush_wall_mill3.cnc",
+        ];
+        for file in mill_examples {
+            let src = read_example(file);
+            for ctrl in ["siemens_828d_mill", "syntec_21ma_vmc", "haas_vf4ss"] {
+                let res = compile_program_full(&src, Some(ctrl), None, None, Some(true), Some("standard"));
+                assert!(
+                    res.ok,
+                    "{file} on {ctrl} failed:\n{}",
+                    res.validation.format_human()
+                );
+                let gcv = res.gcode_verification.expect("gcv");
+                assert!(
+                    gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+                    "{file} on {ctrl} failed gcode_verify: {:?}",
+                    gcv.issues
+                );
+            }
+        }
+    }
+}

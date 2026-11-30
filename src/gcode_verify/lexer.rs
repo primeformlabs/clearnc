@@ -1,0 +1,839 @@
+//! Shared G-code line lexer & word parser across all flavors and controller dialects.
+//!
+//! Supports ISO RS274D (Fanuc, Mitsubishi M80 comma words, Mazak EIA, Syntec, Haas NGC)
+//! as well as Siemens SINUMERIK native syntax (`%_N_..._MPF`, `;` comments, `SUPA`,
+//! `DIAMON`/`DIAMOF`, `MCALL`, `TRAFOOF`, `CR=`, `LIMS=`, and `CYCLExxx(...)` / `TRAORI(...)`).
+
+use std::collections::HashMap;
+
+use crate::diagnostics::Severity;
+use crate::machines::ControllerDialect;
+
+use super::GcodeVerifyIssue;
+
+/// High-level lexical syntax family used by the independent G-code verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialectSyntax {
+    #[default]
+    Iso,
+    SiemensSinumerik,
+}
+
+impl DialectSyntax {
+    pub fn from_dialect(dialect: ControllerDialect) -> Self {
+        match dialect {
+            ControllerDialect::Siemens840d => Self::SiemensSinumerik,
+            _ => Self::Iso,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedLine {
+    pub is_percent: bool,
+    pub is_siemens_header: bool,
+    pub is_macro_b: bool,
+    pub has_paren_comment: bool,
+    pub program_number: Option<u32>,
+    pub comments: Vec<String>,
+    pub g_codes: Vec<i32>,
+    pub g_sub_codes: Vec<(i32, i32)>,
+    pub m_codes: Vec<i32>,
+    pub comma_words: Vec<(char, f64)>,
+    pub siemens_keywords: Vec<String>,
+    pub cycle_call: Option<(String, Vec<String>)>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub z: Option<f64>,
+    pub u: Option<f64>,
+    pub w: Option<f64>,
+    pub i: Option<f64>,
+    pub j: Option<f64>,
+    pub k: Option<f64>,
+    pub l: Option<i64>,
+    pub r: Option<f64>,
+    pub e: Option<f64>,
+    pub cr: Option<f64>,
+    pub lims: Option<f64>,
+    pub f: Option<f64>,
+    pub s: Option<f64>,
+    pub t: Option<i64>,
+    pub h: Option<i64>,
+    pub d: Option<f64>,
+    pub p: Option<f64>,
+    pub q: Option<f64>,
+    pub a: Option<f64>,
+    pub b: Option<f64>,
+    pub c: Option<f64>,
+    pub has_macro_ref: bool,
+}
+
+impl ParsedLine {
+    pub fn has_g(&self, code: i32) -> bool {
+        self.g_codes.contains(&code)
+    }
+    pub fn has_g_sub(&self, major: i32, minor: i32) -> bool {
+        self.g_sub_codes.contains(&(major, minor))
+    }
+    pub fn has_m(&self, code: i32) -> bool {
+        self.m_codes.contains(&code)
+    }
+    pub fn has_comma_word(&self, letter: char) -> Option<f64> {
+        let up = letter.to_ascii_uppercase();
+        self.comma_words
+            .iter()
+            .find(|(c, _)| *c == up)
+            .map(|(_, v)| *v)
+    }
+    pub fn has_axis_word(&self) -> bool {
+        self.x.is_some()
+            || self.y.is_some()
+            || self.z.is_some()
+            || self.u.is_some()
+            || self.w.is_some()
+    }
+    pub fn has_siemens_keyword(&self, kw: &str) -> bool {
+        self.siemens_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(kw))
+    }
+}
+
+/// If `code` currently ends with a Siemens cycle/transform identifier (`CYCLE81`..`CYCLE952`, `TRAORI`),
+/// pop that identifier from `code` and return its uppercase name.
+fn pop_trailing_siemens_call(code: &mut String) -> Option<String> {
+    let trimmed_end = code.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let bytes = trimmed_end.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == bytes.len() {
+        return None;
+    }
+    let ident = &trimmed_end[start..];
+    let upper = ident.to_ascii_uppercase();
+    let is_cycle = upper.starts_with("CYCLE")
+        && upper.len() > 5
+        && upper[5..].bytes().all(|b| b.is_ascii_digit());
+    if is_cycle || upper == "TRAORI" {
+        code.truncate(start);
+        Some(upper)
+    } else {
+        None
+    }
+}
+
+/// Decode a lathe tool word into `(station, offset)`:
+/// - 6-digit Okuma `Tttxxoo` (`>= 10000`) -> `((t / 100) % 100, t % 100)`
+/// - 4-digit Fanuc/Haas/Syntec `Txxoo` (`>= 100`) -> `(t / 100, t % 100)`
+/// - 1-2 digit Siemens `T<st>` (`< 100`) -> `(t, t)`
+pub fn decode_lathe_tool_word(t_raw: i64) -> (usize, usize) {
+    let t = t_raw.max(0) as usize;
+    if t >= 10_000 {
+        ((t / 100) % 100, t % 100)
+    } else if t >= 100 {
+        (t / 100, t % 100)
+    } else {
+        (t, t)
+    }
+}
+
+pub fn parse_gcode_line(
+    line_no: usize,
+    raw: &str,
+    program_key: &str,
+    setup_index: Option<usize>,
+    issues: &mut Vec<GcodeVerifyIssue>,
+) -> ParsedLine {
+    parse_gcode_line_with_syntax(
+        line_no,
+        raw,
+        program_key,
+        setup_index,
+        DialectSyntax::Iso,
+        issues,
+    )
+}
+
+pub fn parse_gcode_line_with_syntax(
+    line_no: usize,
+    raw: &str,
+    program_key: &str,
+    setup_index: Option<usize>,
+    syntax: DialectSyntax,
+    issues: &mut Vec<GcodeVerifyIssue>,
+) -> ParsedLine {
+    let mut pl = ParsedLine::default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return pl;
+    }
+    if trimmed == "%" {
+        pl.is_percent = true;
+        return pl;
+    }
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("%_N_") {
+        pl.is_siemens_header = true;
+        return pl;
+    }
+
+    // Separate comments (...) and ;... from active NC code, while preserving Siemens CYCLExxx(...) / TRAORI(...) calls.
+    let mut code = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '(' {
+            if let Some(call_name) = pop_trailing_siemens_call(&mut code) {
+                let mut inner = String::new();
+                let mut depth = 1i32;
+                let mut closed = false;
+                for c2 in chars.by_ref() {
+                    if c2 == '(' {
+                        depth += 1;
+                        inner.push(c2);
+                    } else if c2 == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                        inner.push(c2);
+                    } else {
+                        inner.push(c2);
+                    }
+                }
+                if !closed {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC01".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_syntax_error".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Unclosed parenthesis in Siemens cycle call '{call_name}('."),
+                        hint: Some("Close every cycle argument list with a matching ')'.".into()),
+                        setup_index,
+                        source_line: None,
+                    });
+                }
+                let inner_trim = inner.trim();
+                let args = if inner_trim.is_empty() {
+                    Vec::new()
+                } else {
+                    inner_trim.split(',').map(|s| s.trim().to_string()).collect()
+                };
+                pl.cycle_call = Some((call_name, args));
+                code.push(' ');
+            } else {
+                pl.has_paren_comment = true;
+                let mut comment = String::new();
+                let mut closed = false;
+                for c2 in chars.by_ref() {
+                    if c2 == ')' {
+                        closed = true;
+                        break;
+                    }
+                    comment.push(c2);
+                }
+                if !closed {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC01".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_syntax_error".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "Unclosed parenthetical comment '(' in G-code block.".into(),
+                        hint: Some("Close every '(' comment with a matching ')'.".into()),
+                        setup_index,
+                        source_line: None,
+                    });
+                }
+                pl.comments.push(comment.trim().to_string());
+                code.push(' ');
+            }
+        } else if ch == ';' {
+            let rest: String = chars.collect();
+            if !rest.trim().is_empty() {
+                pl.comments.push(rest.trim().to_string());
+            }
+            break;
+        } else {
+            code.push(ch);
+        }
+    }
+
+    let code_trim = code.trim();
+    if code_trim.is_empty() {
+        return pl;
+    }
+
+    // Macro B variable assignment (`#101=...`, `#3006=1`) or conditional (`IF [...] THEN ...`)
+    if code_trim.starts_with('#')
+        || code_trim.to_ascii_uppercase().starts_with("IF ")
+        || code_trim.to_ascii_uppercase().starts_with("IF[")
+    {
+        pl.is_macro_b = true;
+        return pl;
+    }
+
+    let bytes = code.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+
+        let is_comma_word = bytes[idx] == b',';
+        if is_comma_word {
+            idx += 1;
+            if idx >= bytes.len() || !bytes[idx].is_ascii_alphabetic() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_syntax_error".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Malformed comma-prefixed word in G-code block.".into(),
+                    hint: None,
+                    setup_index,
+                    source_line: None,
+                });
+                break;
+            }
+        }
+
+        if !bytes[idx].is_ascii_alphabetic() {
+            let bad = bytes[idx] as char;
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: line_no,
+                message: format!("Unexpected token starting with '{bad}' in G-code block."),
+                hint: Some("Every G-code word must start with an address letter followed by a number.".into()),
+                setup_index,
+                source_line: None,
+            });
+            break;
+        }
+
+        // Check multi-letter Siemens keywords (`SUPA`, `DIAMON`, `DIAMOF`, `MCALL`, `TRAFOOF`)
+        // and key=value words (`CR=<rad>`, `LIMS=<rpm>`).
+        if !is_comma_word {
+            let mut alpha_end = idx;
+            while alpha_end < bytes.len() && bytes[alpha_end].is_ascii_alphabetic() {
+                alpha_end += 1;
+            }
+            let alpha_len = alpha_end - idx;
+            if alpha_len >= 2 {
+                let ident = code[idx..alpha_end].to_ascii_uppercase();
+                if alpha_end < bytes.len() && bytes[alpha_end] == b'=' && (ident == "CR" || ident == "LIMS") {
+                    idx = alpha_end + 1;
+                    let num_start = idx;
+                    if idx < bytes.len() && (bytes[idx] == b'+' || bytes[idx] == b'-') {
+                        idx += 1;
+                    }
+                    let mut saw_digit = false;
+                    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                        saw_digit = true;
+                        idx += 1;
+                    }
+                    if idx < bytes.len() && bytes[idx] == b'.' {
+                        idx += 1;
+                        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                            saw_digit = true;
+                            idx += 1;
+                        }
+                    }
+                    if !saw_digit {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC01".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_syntax_error".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: format!("Siemens parameter '{ident}=' is missing a numeric value."),
+                            hint: None,
+                            setup_index,
+                            source_line: None,
+                        });
+                        continue;
+                    }
+                    let num_str = &code[num_start..idx];
+                    match num_str.parse::<f64>() {
+                        Ok(val) => {
+                            if ident == "CR" {
+                                pl.cr = Some(val);
+                            } else {
+                                pl.lims = Some(val);
+                            }
+                        }
+                        Err(_) => {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC01".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_syntax_error".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: format!("Invalid numeric value '{num_str}' on '{ident}='."),
+                                hint: None,
+                                setup_index,
+                                source_line: None,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if (alpha_end == bytes.len() || bytes[alpha_end].is_ascii_whitespace())
+                    && matches!(
+                        ident.as_str(),
+                        "SUPA" | "DIAMON" | "DIAMOF" | "MCALL" | "TRAFOOF"
+                    )
+                {
+                    pl.siemens_keywords.push(ident);
+                    idx = alpha_end;
+                    continue;
+                }
+            }
+        }
+
+        let letter = (bytes[idx] as char).to_ascii_uppercase();
+        idx += 1;
+
+        // Allow Siemens quoted named tool call (`T="ENDMILL_10"`) in SiemensSinumerik syntax.
+        if syntax == DialectSyntax::SiemensSinumerik
+            && !is_comma_word
+            && letter == 'T'
+            && idx < bytes.len()
+            && bytes[idx] == b'='
+        {
+            idx += 1;
+            if idx < bytes.len() && bytes[idx] == b'"' {
+                idx += 1;
+                while idx < bytes.len() && bytes[idx] != b'"' {
+                    idx += 1;
+                }
+                if idx < bytes.len() && bytes[idx] == b'"' {
+                    idx += 1;
+                }
+                continue;
+            }
+        }
+
+        // Allow Macro B variable reference on an address word (e.g., `X#101`, `R#189`)
+        if idx < bytes.len() && bytes[idx] == b'#' {
+            idx += 1;
+            let var_start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == var_start {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_syntax_error".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Malformed Macro B variable reference on '{letter}#'."),
+                    hint: None,
+                    setup_index,
+                    source_line: None,
+                });
+            } else {
+                pl.has_macro_ref = true;
+            }
+            continue;
+        }
+
+        let num_start = idx;
+        if idx < bytes.len() && (bytes[idx] == b'+' || bytes[idx] == b'-') {
+            idx += 1;
+        }
+        let mut saw_digit = false;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            saw_digit = true;
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'.' {
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                saw_digit = true;
+                idx += 1;
+            }
+        }
+        if !saw_digit {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: line_no,
+                message: format!("Address word '{letter}' is missing a numeric value."),
+                hint: None,
+                setup_index,
+                source_line: None,
+            });
+            continue;
+        }
+
+        let num_str = &code[num_start..idx];
+        let Ok(val) = num_str.parse::<f64>() else {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: line_no,
+                message: format!("Invalid numeric value '{num_str}' on address '{letter}'."),
+                hint: None,
+                setup_index,
+                source_line: None,
+            });
+            continue;
+        };
+
+        if is_comma_word {
+            pl.comma_words.push((letter, val));
+            continue;
+        }
+
+        match letter {
+            'O' => pl.program_number = Some(val.round().max(0.0) as u32),
+            'N' => {}
+            'G' => {
+                if (val - val.round()).abs() < 1e-4 {
+                    pl.g_codes.push(val.round() as i32);
+                } else if (val * 10.0 - (val * 10.0).round()).abs() < 1e-4 {
+                    let scaled = (val * 10.0).round() as i32;
+                    pl.g_sub_codes.push((scaled / 10, scaled % 10));
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC01".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_syntax_error".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!("Unsupported fractional G-code G{num_str}."),
+                        hint: None,
+                        setup_index,
+                        source_line: None,
+                    });
+                }
+            }
+            'M' => pl.m_codes.push(val.round() as i32),
+            'X' => pl.x = Some(val),
+            'Y' => pl.y = Some(val),
+            'Z' => pl.z = Some(val),
+            'U' => pl.u = Some(val),
+            'W' => pl.w = Some(val),
+            'I' => pl.i = Some(val),
+            'J' => pl.j = Some(val),
+            'K' => pl.k = Some(val),
+            'L' => pl.l = Some(val.round() as i64),
+            'R' => pl.r = Some(val),
+            'E' => pl.e = Some(val),
+            'F' => pl.f = Some(val),
+            'S' => pl.s = Some(val),
+            'T' => pl.t = Some(val.round() as i64),
+            'H' => pl.h = Some(val.round() as i64),
+            'D' => pl.d = Some(val),
+            'P' => pl.p = Some(val),
+            'Q' => pl.q = Some(val),
+            'A' => pl.a = Some(val),
+            'B' => pl.b = Some(val),
+            'C' => pl.c = Some(val),
+            _ => {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_syntax_error".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Unrecognized G-code address word '{letter}{num_str}'."),
+                    hint: None,
+                    setup_index,
+                    source_line: None,
+                });
+            }
+        }
+    }
+
+    pl
+}
+
+pub fn parse_word_map_5x(line: &str) -> (Vec<String>, HashMap<char, f64>) {
+    // Strip (...) comments and Siemens `; ...` comments
+    let mut cleaned = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for ch in line.chars() {
+        if ch == ';' && !in_paren {
+            break;
+        }
+        if ch == '(' {
+            in_paren = true;
+            continue;
+        }
+        if ch == ')' {
+            in_paren = false;
+            continue;
+        }
+        if !in_paren {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim();
+    let mut codes: Vec<String> = Vec::new();
+    let mut words: HashMap<char, f64> = HashMap::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let ch = (bytes[i] as char).to_ascii_uppercase();
+        if !ch.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        // Check multi-letter Siemens keywords (`CYCLExxx`, `TRAORI`, `TRAFOOF`, `SUPA`, `MCALL`, `DIAMON`, `DIAMOF`)
+        // and key=value words (`CR=`, `LIMS=`).
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let tok = &trimmed[start..i];
+        let upper = tok.to_ascii_uppercase();
+        if i < bytes.len() && bytes[i] == b'=' && (upper == "CR" || upper == "LIMS") {
+            let mut j = i + 1;
+            let num_start = j;
+            if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            if j > num_start {
+                if let Ok(v) = trimmed[num_start..j].parse::<f64>() {
+                    if upper == "CR" {
+                        words.insert('R', v);
+                    }
+                    codes.push(format!("{upper}={}", &trimmed[num_start..j]));
+                }
+            }
+            i = j;
+            continue;
+        }
+        if upper.starts_with("CYCLE")
+            || upper.starts_with("TRAORI")
+            || matches!(
+                upper.as_str(),
+                "TRAFOOF" | "SUPA" | "MCALL" | "DIAMON" | "DIAMOF"
+            )
+        {
+            codes.push(upper);
+            if i < bytes.len() && bytes[i] == b'(' {
+                let mut depth = 0i32;
+                while i < bytes.len() {
+                    if bytes[i] == b'(' {
+                        depth += 1;
+                    } else if bytes[i] == b')' {
+                        depth -= 1;
+                        if depth <= 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-letter G/M/axis word: e.g. G68.2, G43.4, G234, G254, G255, X10.5, A-35., E0.01
+        let mut j = start + 1;
+        let num_start = j;
+        if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+            j += 1;
+        }
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+            j += 1;
+        }
+        if j > num_start {
+            let num_str = &trimmed[num_start..j];
+            if ch == 'G' || ch == 'M' {
+                codes.push(format!("{ch}{num_str}"));
+            } else if let Ok(v) = num_str.parse::<f64>() {
+                words.insert(ch, v);
+            }
+            i = j;
+        }
+    }
+    (codes, words)
+}
+
+pub fn parse_cycle800_args(line: &str) -> Option<([f64; 3], f64, f64, f64)> {
+    let upper = line.to_ascii_uppercase();
+    let idx = upper.find("CYCLE800(")?;
+    let rest = &line[idx + "CYCLE800(".len()..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 10 {
+        return None;
+    }
+    let ox = parts[4].parse::<f64>().ok()?;
+    let oy = parts[5].parse::<f64>().ok()?;
+    let oz = parts[6].parse::<f64>().ok()?;
+    let c = parts[7].parse::<f64>().ok()?;
+    let b = parts[8].parse::<f64>().ok()?;
+    let a = parts[9].parse::<f64>().ok()?;
+    Some(([ox, oy, oz], a, b, c))
+}
+
+pub fn has_g_code(codes: &[String], target: &str) -> bool {
+    codes.iter().any(|c| {
+        if c == target {
+            return true;
+        }
+        // Handle leading-zero variants like G00 vs G0, G01 vs G1, M06 vs M6
+        if let (Some(cp), Some(tp)) = (c.chars().next(), target.chars().next()) {
+            if cp == tp && !c.contains('.') && !target.contains('.') {
+                if let (Ok(cn), Ok(tn)) = (c[1..].parse::<i32>(), target[1..].parse::<i32>()) {
+                    return cn == tn;
+                }
+            }
+        }
+        false
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexer_parses_siemens_cycles_keywords_cr_lims_and_comments() {
+        let mut issues = Vec::new();
+        let h = parse_gcode_line_with_syntax(
+            1,
+            "%_N_SENSOR_BRACKET_S1_MPF",
+            "setup_1",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(h.is_siemens_header);
+        assert!(issues.is_empty());
+
+        let c84 = parse_gcode_line_with_syntax(
+            2,
+            "MCALL CYCLE84(50., 0., 2., -20., , 0., 3, , 1.25, 0., 600., 1200.) ; TAP M8",
+            "setup_1",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(c84.has_siemens_keyword("MCALL"));
+        assert!(!c84.has_paren_comment);
+        assert_eq!(c84.comments, vec!["TAP M8"]);
+        let (cname, cargs) = c84.cycle_call.expect("cycle84 call");
+        assert_eq!(cname, "CYCLE84");
+        assert_eq!(cargs.len(), 12);
+        assert_eq!(cargs[8], "1.25");
+        assert!(issues.is_empty());
+
+        let c832_off = parse_gcode_line_with_syntax(
+            3,
+            "CYCLE832() ; CANCEL HSC",
+            "setup_1",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert_eq!(c832_off.cycle_call, Some(("CYCLE832".into(), vec![])));
+        assert!(!c832_off.has_paren_comment);
+
+        let arc = parse_gcode_line_with_syntax(
+            4,
+            "G02 X30. Z-15. CR=2.5 F0.12",
+            "main",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(arc.has_g(2));
+        assert_eq!(arc.x, Some(30.0));
+        assert_eq!(arc.z, Some(-15.0));
+        assert_eq!(arc.cr, Some(2.5));
+
+        let css = parse_gcode_line_with_syntax(
+            5,
+            "G96 S200 M3 LIMS=3000",
+            "main",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(css.has_g(96));
+        assert_eq!(css.lims, Some(3000.0));
+
+        let supa = parse_gcode_line_with_syntax(
+            6,
+            "SUPA G00 Z0. D0",
+            "setup_1",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(supa.has_siemens_keyword("SUPA"));
+        assert!(supa.has_g(0));
+        assert_eq!(supa.d, Some(0.0));
+
+        let paren = parse_gcode_line_with_syntax(
+            7,
+            "G00 X0. (ILLEGAL SIEMENS PAREN)",
+            "setup_1",
+            Some(1),
+            DialectSyntax::SiemensSinumerik,
+            &mut issues,
+        );
+        assert!(paren.has_paren_comment);
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn lexer_parses_haas_5axis_and_e_word_and_lathe_tool_decoder() {
+        let mut issues = Vec::new();
+        let pl = parse_gcode_line(1, "G187 P2 E0.015", "setup_1", Some(1), &mut issues);
+        assert!(pl.has_g(187));
+        assert_eq!(pl.p, Some(2.0));
+        assert_eq!(pl.e, Some(0.015));
+        assert!(issues.is_empty());
+
+        let (codes, words) = parse_word_map_5x("G234 H01 X10. Y20. Z30. B45. C90. (TCPC)");
+        assert!(has_g_code(&codes, "G234"));
+        assert_eq!(words.get(&'H'), Some(&1.0));
+        assert_eq!(words.get(&'B'), Some(&45.0));
+
+        let (codes2, _) = parse_word_map_5x("G254 ; DWO ON");
+        assert!(has_g_code(&codes2, "G254"));
+        let (codes3, _) = parse_word_map_5x("G255 (DWO OFF)");
+        assert!(has_g_code(&codes3, "G255"));
+
+        assert_eq!(decode_lathe_tool_word(101), (1, 1));
+        assert_eq!(decode_lathe_tool_word(1200), (12, 0));
+        assert_eq!(decode_lathe_tool_word(3), (3, 3));
+        assert_eq!(decode_lathe_tool_word(10503), (5, 3));
+    }
+}

@@ -39,8 +39,9 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x9125c8653f4574ed, 502),
         ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x81189e9a70d38490, 503),
         ("manifold_5sided_mill5.cnc", "siemens_840d", 0x4fda8d81e9db1321, 374),
-        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x29dee7f5e454b8f8, 195),
-        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0xbfb006cddfb0f318, 195),
+        // Updated after Finished-Part Gouge Verifier caught & fixed a 0.60mm turn_rough gouge into od_shaft's Z-58 chamfer
+        ("drive_shaft_lathe.cnc", "syntec_22ta", 0xef6de6121fe03dbc, 195),
+        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x168da9329162625c, 195),
         ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xd40c50db1a9b1622, 351),
     ];
 
