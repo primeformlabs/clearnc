@@ -350,6 +350,7 @@ export const STUDIO_CSS = /* css */ `
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-surface);
 }
 
@@ -1493,27 +1494,35 @@ export const STUDIO_CSS = /* css */ `
   display: flex;
   flex-direction: column;
   flex: 1;
+  min-width: 0;
+  width: 100%;
   min-height: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-app);
 }
 .viz-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 5px 6px;
+  padding: 5px 8px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
+  min-width: 0;
 }
 .viz-topbar-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
 }
 .viz-seg {
   display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
   gap: 2px;
   background: var(--bg-app);
   border: 1px solid var(--border-strong);
@@ -1522,19 +1531,26 @@ export const STUDIO_CSS = /* css */ `
 }
 .viz-seg .viz-btn {
   border: none;
-  height: 22px;
-  padding: 0 7px;
+  height: 21px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 .viz-btn, .viz-select {
-  height: 26px;
-  font-size: 11.5px;
+  height: 25px;
+  font-size: 11px;
   font-family: var(--font-mono);
-  padding: 0 8px;
+  padding: 0 6px;
   border-radius: 4px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.viz-select {
+  max-width: 152px;
 }
 .viz-btn:hover, .viz-select:hover {
   border-color: var(--accent);
@@ -1546,7 +1562,7 @@ export const STUDIO_CSS = /* css */ `
   color: #ffffff;
 }
 .viz-play-btn {
-  min-width: 78px;
+  min-width: 68px;
   font-weight: 700;
 }
 
@@ -1927,14 +1943,16 @@ export const STUDIO_CSS = /* css */ `
 }
 
 .viz-controls {
-  padding: 8px 10px;
+  padding: 7px 8px;
   background: var(--bg-surface);
   border-top: 1px solid var(--border);
+  min-width: 0;
 }
 .viz-ctrl-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 .viz-scrubber-wrap {
   flex: 1;

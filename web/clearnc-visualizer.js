@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261130-17';
+} from './clearnc-cad.js?v=20261130-18';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -449,6 +449,135 @@ export function decodeVoxelGrid(b64) {
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
+}
+
+/**
+ * Decode Base64 little-endian Float32 buffer -> Float32Array.
+ */
+function decodeFloat32LE(b64) {
+  if (!b64 || typeof b64 !== 'string') return new Float32Array(0);
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const count = len >> 2;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getFloat32(i * 4, true);
+  }
+  return out;
+}
+
+/**
+ * Decode a compact binary Mill5CadMesh (pos_f32_b64, norm_f32_b64, tag_u8_b64, edges_f32_b64)
+ * into interleaved WebGL1 buffers:
+ * - triData: Float32Array [x,y,z, nx,ny,nz, r,g,b] × (tri_count * 3)
+ * - edgeData: Float32Array [x,y,z, r,g,b] × (edge_count * 2)
+ * Maps face tags (0=raw stock, 1=machined cut, 2=drilled bore, 3=chamfer) to 3-axis CAD Solid palette.
+ */
+export function decodeMill5CadMesh(mesh, theme = 'dark') {
+  if (!mesh || !mesh.tri_count) {
+    return {
+      triData: new Float32Array(0),
+      triCount: 0,
+      edgeData: new Float32Array(0),
+      edgeCount: 0,
+      rawTriCount: 0,
+      rawEdgeCount: 0,
+    };
+  }
+
+  const pos = decodeFloat32LE(mesh.pos_f32_b64);
+  const norm = decodeFloat32LE(mesh.norm_f32_b64);
+  const tags = decodeVoxelGrid(mesh.tag_u8_b64);
+  const edges = decodeFloat32LE(mesh.edges_f32_b64);
+
+  const triCount = Math.min(mesh.tri_count, Math.floor(pos.length / 9), Math.floor(norm.length / 9));
+  const vertCount = triCount * 3;
+  const triData = new Float32Array(vertCount * 9);
+  const perVertTags = Boolean(tags && tags.length >= vertCount && tags.length !== triCount);
+
+  for (let t = 0; t < triCount; t++) {
+    const triTag = tags && !perVertTags && t < tags.length ? tags[t] : 0;
+    for (let k = 0; k < 3; k++) {
+      const vIdx = t * 3 + k;
+      const pOff = vIdx * 3;
+      const nx = norm[pOff];
+      const ny = norm[pOff + 1];
+      const nz = norm[pOff + 2];
+      const tag = perVertTags ? tags[vIdx] : triTag;
+
+      let r, g, b;
+      if (tag === 3) {
+        // Chamfer / edge-break highlight
+        r = 0.88; g = 0.93; b = 0.97;
+      } else if (tag === 2) {
+        // Precision drilled hole / bore tint
+        r = 0.45; g = 0.57; b = 0.69;
+      } else if (tag === 1) {
+        // Bright machined silver-blue surface
+        if (Math.abs(nz) > 0.72) {
+          r = 0.72; g = 0.82; b = 0.90;
+        } else {
+          r = 0.64; g = 0.76; b = 0.86;
+        }
+      } else {
+        // Raw stock exterior brushed aluminum-gray
+        if (nz > 0.72) {
+          r = 0.71; g = 0.75; b = 0.80;
+        } else if (nz < -0.72) {
+          r = 0.36; g = 0.41; b = 0.48;
+        } else {
+          r = 0.55; g = 0.61; b = 0.68;
+        }
+      }
+
+      const dOff = vIdx * 9;
+      triData[dOff]     = pos[pOff];
+      triData[dOff + 1] = pos[pOff + 1];
+      triData[dOff + 2] = pos[pOff + 2];
+      triData[dOff + 3] = nx;
+      triData[dOff + 4] = ny;
+      triData[dOff + 5] = nz;
+      triData[dOff + 6] = r;
+      triData[dOff + 7] = g;
+      triData[dOff + 8] = b;
+    }
+  }
+
+  const edgeCount = Math.min(mesh.edge_count || 0, Math.floor(edges.length / 6));
+  const edgeVertCount = edgeCount * 2;
+  const edgeData = new Float32Array(edgeVertCount * 6);
+  const er = theme === 'light' ? 0.12 : 0.09;
+  const eg = theme === 'light' ? 0.17 : 0.14;
+  const eb = theme === 'light' ? 0.24 : 0.21;
+
+  for (let e = 0; e < edgeCount; e++) {
+    const sOff = e * 6;
+    const dOff = e * 12;
+    edgeData[dOff]      = edges[sOff];
+    edgeData[dOff + 1]  = edges[sOff + 1];
+    edgeData[dOff + 2]  = edges[sOff + 2];
+    edgeData[dOff + 3]  = er;
+    edgeData[dOff + 4]  = eg;
+    edgeData[dOff + 5]  = eb;
+    edgeData[dOff + 6]  = edges[sOff + 3];
+    edgeData[dOff + 7]  = edges[sOff + 4];
+    edgeData[dOff + 8]  = edges[sOff + 5];
+    edgeData[dOff + 9]  = er;
+    edgeData[dOff + 10] = eg;
+    edgeData[dOff + 11] = eb;
+  }
+
+  return {
+    triData,
+    triCount: vertCount,
+    edgeData,
+    edgeCount: edgeVertCount,
+    rawTriCount: triCount,
+    rawEdgeCount: edgeCount,
+  };
 }
 
 /**
@@ -1083,6 +1212,7 @@ export class ClearNCVisualizer {
     this.theme = options.theme || 'dark';
     this.resolution = options.resolution || 'high';
     this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
+    this.mill5Mode = 'cad';  // 'cad' | 'voxel_standard' | 'voxel_high' | 'voxel_ultra'
     this.mill5View = 'machine'; // 'machine' | 'part'
     this.latheView = '2d';   // '2d' | '3d'
     this.setupIdx = 0;
@@ -1126,9 +1256,10 @@ export class ClearNCVisualizer {
     this._dragLastY = 0;
     this._hitCrashBoxes = [];
 
-    // Decoded height-grid & 5-axis volumetric voxel caches per simulation
+    // Decoded height-grid, 5-axis CAD Solid & volumetric voxel caches per simulation
     this._decodedMillCache = new WeakMap();
     this._decodedMill5Cache = new WeakMap();
+    this._decodedMill5CadCache = new WeakMap();
     this._carveCacheKey = '';
     this._carveCacheData = null;
 
@@ -1178,10 +1309,11 @@ export class ClearNCVisualizer {
               <option value="voxel_high">Voxel: High</option>
               <option value="voxel_ultra">Voxel: Ultra</option>
             </select>
-            <select class="viz-select" data-el="mill5-res" aria-label="5-Axis Volumetric Resolution" title="5-Axis 3D Volumetric Grid Resolution" style="display:none;">
-              <option value="standard">Volumetric: Standard</option>
-              <option value="high" selected>Volumetric: High</option>
-              <option value="ultra">Volumetric: Ultra</option>
+            <select class="viz-select" data-el="mill5-mode" aria-label="5-Axis Render Mode" title="5-Axis 3D Boolean CAD Solid or Volumetric Voxel Cross-Check" style="display:none;">
+              <option value="cad" selected>CAD Solid</option>
+              <option value="voxel_standard">Volumetric: Standard</option>
+              <option value="voxel_high">Volumetric: High</option>
+              <option value="voxel_ultra">Volumetric: Ultra</option>
             </select>
             <div class="viz-seg" data-el="mill5-view" role="group" aria-label="5-Axis Kinematics View Mode" style="display:none;">
               <button type="button" class="viz-btn active" data-m5view="machine" title="Machine Kinematics View: turntable tilts/spins under vertical spindle (Trunnion) or spins in C while head tilts in B (Head-Table)">Machine View</button>
@@ -1270,7 +1402,7 @@ export class ClearNCVisualizer {
     this.setupsEl = q('[data-el="viz-setups"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
     this.renderModeEl = q('[data-el="render-mode"]');
-    this.mill5ResEl = q('[data-el="mill5-res"]');
+    this.mill5ModeEl = q('[data-el="mill5-mode"]');
     this.mill5ViewEl = q('[data-el="mill5-view"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
     this.stageEl = q('.viz-stage');
@@ -1415,12 +1547,22 @@ export class ClearNCVisualizer {
       }
     });
 
-    this.mill5ResEl.addEventListener('change', () => {
-      const nextRes = this.mill5ResEl.value || 'high';
-      if (nextRes !== this.resolution) {
-        this.resolution = nextRes;
-        this._glMeshKey = '';
-        this.onResolutionChange(nextRes);
+    this.mill5ModeEl.addEventListener('change', () => {
+      const mode = this.mill5ModeEl.value || 'cad';
+      this.mill5Mode = mode;
+      this._glMeshKey = '';
+      if (mode === 'voxel_standard' && this.resolution !== 'standard') {
+        this.resolution = 'standard';
+        this.onResolutionChange('standard');
+      } else if (mode === 'voxel_high' && this.resolution !== 'high') {
+        this.resolution = 'high';
+        this.onResolutionChange('high');
+      } else if (mode === 'voxel_ultra' && this.resolution !== 'ultra') {
+        this.resolution = 'ultra';
+        this.onResolutionChange('ultra');
+      } else {
+        this._updateChrome();
+        this.render();
       }
     });
 
@@ -2141,10 +2283,12 @@ export class ClearNCVisualizer {
     const sideBtn = this.camerasEl.querySelector('[data-cam="side"]');
     if (sideBtn) sideBtn.style.display = is3D ? '' : 'none';
     this.renderModeEl.style.display = (!isLathe && !isMill5) ? '' : 'none';
-    if (this.mill5ResEl) {
-      this.mill5ResEl.style.display = isMill5 ? '' : 'none';
-      if (isMill5 && this.resolution) {
-        this.mill5ResEl.value = this.resolution;
+    if (this.mill5ModeEl) {
+      this.mill5ModeEl.style.display = isMill5 ? '' : 'none';
+      if (isMill5) {
+        const hasCad = Boolean(setup?.mill5?.cad);
+        const effMode = (this.mill5Mode === 'cad' && !hasCad) ? `voxel_${this.resolution || 'high'}` : this.mill5Mode;
+        this.mill5ModeEl.value = effMode;
       }
     }
     if (this.mill5ViewEl) {
@@ -2160,6 +2304,7 @@ export class ClearNCVisualizer {
     if (legRtcp) legRtcp.style.display = isMill5 ? 'inline-flex' : 'none';
 
     const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
+    const usingMill5Cad = isMill5 && this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
     const kinLabel = setup?.mill5?.kinematics === 'head_table_bc'
       ? 'Head-Table B/C'
       : setup?.mill5?.kinematics === 'trunnion_bc'
@@ -2170,15 +2315,17 @@ export class ClearNCVisualizer {
       ? (isMill5 ? `${kinLabel} · ${viewLabel} · ` : usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ')
       : '';
     const gridTag =
-      isMill5 && setup?.mill5
-        ? `${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
-        : usingCad
-          ? 'Exact B-Rep · '
-          : !isLathe && setup?.mill
-            ? `${setup.mill.nx}×${setup.mill.ny} · `
-            : isLathe && setup?.lathe?.bin_size_mm
-              ? `${setup.lathe.bin_size_mm}mm bins · `
-              : '';
+      usingMill5Cad
+        ? `CAD Solid (${setup.mill5.cad.final_mesh?.tri_count || 0} tris) · `
+        : isMill5 && setup?.mill5
+          ? `Volumetric ${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
+          : usingCad
+            ? 'Exact B-Rep · '
+            : !isLathe && setup?.mill
+              ? `${setup.mill.nx}×${setup.mill.ny} · `
+              : isLathe && setup?.lathe?.bin_size_mm
+                ? `${setup.lathe.bin_size_mm}mm bins · `
+                : '';
     this.hudHintEl.textContent = is3D
       ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
       : `${gridTag}Drag pan · Scroll zoom`;
@@ -3173,6 +3320,42 @@ export class ClearNCVisualizer {
 
   /* ===== 5-AXIS VOLUMETRIC MILLING: BIT-PACKED 3D VOXEL DECODING & WEBGL RENDERER ===== */
 
+  _getDecodedMill5CadMesh(cadMesh, theme) {
+    if (!cadMesh) return null;
+    let byTheme = this._decodedMill5CadCache.get(cadMesh);
+    if (!byTheme) {
+      byTheme = {};
+      this._decodedMill5CadCache.set(cadMesh, byTheme);
+    }
+    if (!byTheme[theme]) {
+      byTheme[theme] = decodeMill5CadMesh(cadMesh, theme);
+    }
+    return byTheme[theme];
+  }
+
+  _selectMill5CadMesh(cad, fullCount, totalSegs) {
+    if (!cad) return { mesh: null, tag: 'none' };
+    if (fullCount <= 0 && cad.initial_mesh) {
+      return { mesh: cad.initial_mesh, tag: 'init' };
+    }
+    if (fullCount >= totalSegs && cad.final_mesh) {
+      return { mesh: cad.final_mesh, tag: 'final' };
+    }
+    const steps = Array.isArray(cad.step_meshes) ? cad.step_meshes : [];
+    let best = null;
+    let bestTag = 'init';
+    for (let i = 0; i < steps.length; i++) {
+      const sm = steps[i];
+      if (sm && sm.mesh && (sm.after_segment ?? 0) <= fullCount) {
+        best = sm.mesh;
+        bestTag = `step_${sm.step_index ?? i}_${sm.after_segment ?? 0}`;
+      }
+    }
+    if (best) return { mesh: best, tag: bestTag };
+    if (cad.initial_mesh) return { mesh: cad.initial_mesh, tag: 'init' };
+    return { mesh: cad.final_mesh || null, tag: 'final' };
+  }
+
   _getDecodedMill5Voxels(M5) {
     let cached = this._decodedMill5Cache.get(M5);
     if (cached) return cached;
@@ -3423,20 +3606,43 @@ export class ClearNCVisualizer {
       return project(mp[0], mp[1], mp[2]);
     };
 
-    const decoded = this._getDecodedMill5Voxels(M5);
-    const curVoxels = this._getMill5VoxelsAt(setup, fullCount);
+    const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad');
+    const decoded = useMill5Cad ? null : this._getDecodedMill5Voxels(M5);
+    const curVoxels = useMill5Cad ? null : this._getMill5VoxelsAt(setup, fullCount);
 
-    // 1. Hardware WebGL 3D Volumetric Voxel Solid + Rotating Platter/Vise + Stationary Cradle/Bed
-    if (useWebGL && this.gl && curVoxels) {
+    // 1. Hardware WebGL 5-Axis True 3D Boolean CAD Solid (+ Crisp Crease Edges) OR Volumetric Voxel Solid
+    //    + Rotating Platter/Vise + Stationary Cradle/Bed
+    if (useWebGL && this.gl && (useMill5Cad || curVoxels)) {
       const gl = this.gl;
-      const meshKey = `m5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
-      if (this._glMeshKey !== meshKey) {
-        const built = buildVoxel5AxisMesh(curVoxels, decoded.initial, M5, this.theme);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
-        this._glVertexCount = built.triCount;
-        this._glEdgeCount = 0;
-        this._glMeshKey = meshKey;
+      if (useMill5Cad) {
+        const picked = this._selectMill5CadMesh(M5.cad, fullCount, total);
+        const cadMesh = picked.mesh;
+        const meshKey = `m5cad:${this.setupIdx}:${picked.tag}:${this.theme}:${cadMesh?.tri_count || 0}:${cadMesh?.edge_count || 0}:${cadMesh?.pos_f32_b64 ? cadMesh.pos_f32_b64.slice(0, 14) : ''}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = this._getDecodedMill5CadMesh(cadMesh, this.theme);
+          if (built && built.triCount > 0) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+            gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+            this._glVertexCount = built.triCount;
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+            gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+            this._glEdgeCount = built.edgeCount;
+          } else {
+            this._glVertexCount = 0;
+            this._glEdgeCount = 0;
+          }
+          this._glMeshKey = meshKey;
+        }
+      } else {
+        const meshKey = `m5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = buildVoxel5AxisMesh(curVoxels, decoded.initial, M5, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+          this._glVertexCount = built.triCount;
+          this._glEdgeCount = 0;
+          this._glMeshKey = meshKey;
+        }
       }
 
       const fixtureKey = [
@@ -3482,7 +3688,7 @@ export class ClearNCVisualizer {
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span, partRot, partPivot },
         this._glVbo, this._glVertexCount,
-        null, 0,
+        useMill5Cad ? this._glEdgeVbo : null, useMill5Cad ? this._glEdgeCount : 0,
         this._glFixtureVbo, this._glFixtureVertexCount,
         this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
         isMachineView ? this._glBaseVbo : null, isMachineView ? this._glBaseVertexCount : 0,

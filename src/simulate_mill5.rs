@@ -17,6 +17,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cad_csg3d::{
+    apply_cad5_event, box_solid, cylinder_solid, decode_cad5_event, dovetail_block_solid,
+    tube_solid, CsgSolid, Mill5CadModel, Mill5CadStepMesh, TAG_STOCK,
+};
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::motion::{Move, SetupMotion};
 use crate::simulate::{SetupSimulation, SimCollision, SimResolution, SimSegment, SimToolInfo};
@@ -70,6 +74,8 @@ pub struct Mill5SimData {
     pub fixture: Mill5FixtureInfo,
     pub work_planes: Vec<Mill5WorkPlaneInfo>,
     pub step_snapshots: Vec<Mill5StepSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad: Option<Mill5CadModel>,
 }
 
 // ============================================================================
@@ -1354,6 +1360,35 @@ fn record_work_plane(
     }
 }
 
+fn build_initial_stock_solid(spec: &StockSpec5) -> CsgSolid {
+    let center = [
+        0.5 * (spec.stock_min[0] + spec.stock_max[0]),
+        0.5 * (spec.stock_min[1] + spec.stock_max[1]),
+        0.5 * (spec.stock_min[2] + spec.stock_max[2]),
+    ];
+    let len = match spec.axis {
+        'x' => (spec.stock_max[0] - spec.stock_min[0]).max(1.0),
+        'y' => (spec.stock_max[1] - spec.stock_min[1]).max(1.0),
+        _ => (spec.stock_max[2] - spec.stock_min[2]).max(1.0),
+    };
+    if spec.is_cylindrical && spec.id > 0.1 {
+        tube_solid(center, spec.axis, spec.od * 0.5, spec.id * 0.5, len, 32, TAG_STOCK)
+    } else if spec.is_cylindrical {
+        cylinder_solid(center, spec.axis, spec.od * 0.5, len, 32, TAG_STOCK)
+    } else if spec.form == "dovetail_block" {
+        dovetail_block_solid(
+            spec.stock_min,
+            spec.stock_max,
+            spec.dovetail_height,
+            spec.dovetail_angle_deg,
+            spec.dovetail_neck_half_y,
+            TAG_STOCK,
+        )
+    } else {
+        box_solid(spec.stock_min, spec.stock_max, TAG_STOCK)
+    }
+}
+
 pub fn simulate_mill5_setup(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
@@ -1368,6 +1403,13 @@ pub fn simulate_mill5_setup(
     let mut grid = VoxelGrid::new(spec.stock_min, spec.stock_max, res);
     fill_initial_stock(&mut grid, &spec);
     let initial_voxels_b64 = grid.encode_b64();
+
+    // True 3D Boolean CSG CAD solid (always initialized; runs booleans for every `cad5_event`)
+    let mut cad_solid = build_initial_stock_solid(&spec);
+    let initial_cad_mesh = cad_solid.to_cad_mesh();
+    let mut cad_step_meshes: Vec<Mill5CadStepMesh> = Vec::new();
+    let mut last_cad_mesh = initial_cad_mesh.clone();
+    let mut cad_dirty = false;
 
     let retract_z = q_val(exp_setup.safety.get("retract_z"), &[Dimension::Length])
         .unwrap_or_else(|| (spec.stock_max[2] + 40.0).max(fixture.clearance_sphere_rad_mm * 0.85));
@@ -1481,11 +1523,22 @@ pub fn simulate_mill5_setup(
         if mv.op_kind != "setup_end" {
             if let Some((prev_idx, ref prev_title)) = last_step {
                 if prev_idx != mv.step_index {
+                    let after_seg = segments.len().saturating_sub(1);
                     step_snapshots.push(Mill5StepSnapshot {
                         step_index: prev_idx,
                         step_title: prev_title.clone(),
-                        after_segment: segments.len().saturating_sub(1),
+                        after_segment: after_seg,
                         voxels_b64: grid.encode_b64(),
+                    });
+                    if cad_dirty {
+                        last_cad_mesh = cad_solid.to_cad_mesh();
+                        cad_dirty = false;
+                    }
+                    cad_step_meshes.push(Mill5CadStepMesh {
+                        step_index: prev_idx,
+                        step_title: prev_title.clone(),
+                        after_segment: after_seg,
+                        mesh: last_cad_mesh.clone(),
                     });
                 }
             }
@@ -1848,6 +1901,11 @@ pub fn simulate_mill5_setup(
             }
         }
 
+        if let Some(cad5_ev) = decode_cad5_event(&mv.meta) {
+            cad_solid = apply_cad5_event(&cad_solid, &cad5_ev);
+            cad_dirty = true;
+        }
+
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -1881,12 +1939,24 @@ pub fn simulate_mill5_setup(
     }
 
     let final_voxels_b64 = grid.encode_b64();
+    let final_cad_mesh = if cad_dirty {
+        cad_solid.to_cad_mesh()
+    } else {
+        last_cad_mesh
+    };
     if let Some((prev_idx, prev_title)) = last_step {
+        let after_seg = segments.len().saturating_sub(1);
         step_snapshots.push(Mill5StepSnapshot {
             step_index: prev_idx,
-            step_title: prev_title,
-            after_segment: segments.len().saturating_sub(1),
+            step_title: prev_title.clone(),
+            after_segment: after_seg,
             voxels_b64: final_voxels_b64.clone(),
+        });
+        cad_step_meshes.push(Mill5CadStepMesh {
+            step_index: prev_idx,
+            step_title: prev_title,
+            after_segment: after_seg,
+            mesh: final_cad_mesh.clone(),
         });
     }
 
@@ -1912,6 +1982,11 @@ pub fn simulate_mill5_setup(
             fixture,
             work_planes,
             step_snapshots,
+            cad: Some(Mill5CadModel {
+                initial_mesh: initial_cad_mesh,
+                step_meshes: cad_step_meshes,
+                final_mesh: final_cad_mesh,
+            }),
         }),
     }
 }

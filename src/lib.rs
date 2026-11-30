@@ -1,6 +1,7 @@
 //! ClearNC v1 standalone pure-Rust compiler, static safety validator, and post-processor library.
 
 pub mod ast;
+pub mod cad_csg3d;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
@@ -567,7 +568,12 @@ mod tests {
                     "{ex_file} ({ctrl}) had collisions: {:?}",
                     sim.collisions
                 );
-                assert!(sim.setups[0].mill5.is_some(), "{ex_file} missing mill5 data");
+                let mill5 = sim.setups[0].mill5.as_ref().expect("5-axis mill5 data present");
+                let cad = mill5.cad.as_ref().expect("5-axis CSG CAD solid present");
+                assert!(cad.initial_mesh.tri_count > 0 && cad.initial_mesh.edge_count > 0, "{ex_file} empty initial CAD mesh");
+                assert!(!cad.step_meshes.is_empty(), "{ex_file} empty CAD step_meshes");
+                assert!(cad.final_mesh.tri_count > 0 && cad.final_mesh.edge_count > 0, "{ex_file} empty final CAD mesh");
+                assert!(cad.final_mesh.tri_count > cad.initial_mesh.tri_count, "{ex_file} final CAD mesh should have machined geometry");
                 let gv = res.gcode_verification.as_ref().expect("gcode_verification present");
                 assert!(gv.ok, "{ex_file} ({ctrl}) gcode verification failed: {:?}", gv.issues);
                 let Some(CompiledGcode::Setups(map)) = res.gcode.as_ref() else {

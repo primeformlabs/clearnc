@@ -345,6 +345,8 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                     let mut last_pt = cur_global;
                     let mut last_rot = cur_rotary;
                     let mut last_axis = cur_axis;
+                    let mut cut_segments: Vec<serde_json::Value> = Vec::new();
+                    let mut last_cut_move_idx: Option<usize> = None;
 
                     if let Some(EvalVal::List(raw_moves)) = op.fields.get("moves") {
                         for rm in raw_moves {
@@ -381,6 +383,17 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                                 None
                             };
 
+                            if mv_kind == "linear" {
+                                cut_segments.push(json!({
+                                    "from": [r4(last_pt[0]), r4(last_pt[1]), r4(last_pt[2])],
+                                    "to": [r4(nx), r4(ny), r4(nz)],
+                                    "axis": [axis[0], axis[1], axis[2]],
+                                    "from_axis": [last_axis[0], last_axis[1], last_axis[2]],
+                                    "to_axis": [axis[0], axis[1], axis[2]],
+                                }));
+                                last_cut_move_idx = Some(moves.len());
+                            }
+
                             moves.push(Move {
                                 kind: mv_kind.to_string(),
                                 x: Some(r4(nx)),
@@ -411,6 +424,39 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                             last_pt = [r4(nx), r4(ny), r4(nz)];
                             last_rot = [r4(na), r4(nb), r4(nc)];
                             last_axis = axis;
+                        }
+                    }
+
+                    // Attach cad5_event for simultaneous 5-axis cut on the last cutting move
+                    if let Some(ci) = last_cut_move_idx {
+                        if !cut_segments.is_empty() {
+                            let tf = prog.tools.get(&tname);
+                            let tdia = tf.and_then(|m| m.get("dia")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(8.0);
+                            let tflute = tf.and_then(|m| m.get("flute_len")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(18.0);
+                            let is_ball = tf.and_then(|m| m.get("type")).and_then(EvalVal::as_str) == Some("ball_end_mill");
+                            let tip_shape = if is_ball { "ball" } else { "flat" };
+                            if let Some(serde_json::Value::Object(ref mut m)) = moves.get_mut(ci).map(|mv| &mut mv.meta) {
+                                m.insert(
+                                    "cad5_event".into(),
+                                    json!({
+                                        "origin": [0.0, 0.0, 0.0],
+                                        "tilt_a_deg": 0.0,
+                                        "tilt_b_deg": 0.0,
+                                        "rotate_c_deg": 0.0,
+                                        "plane_u": [1.0, 0.0, 0.0],
+                                        "plane_v": [0.0, 1.0, 0.0],
+                                        "plane_w": [0.0, 0.0, 1.0],
+                                        "event": {
+                                            "kind": "sampled_5axis",
+                                            "tool_dia": r4(tdia),
+                                            "flute_len": r4(tflute),
+                                            "is_ball": is_ball,
+                                            "tip_shape": tip_shape,
+                                            "segments": cut_segments,
+                                        }
+                                    }),
+                                );
+                            }
                         }
                     }
 
@@ -592,6 +638,21 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                     meta_obj.insert("plane_w".into(), json!([r4(w[0]), r4(w[1]), r4(w[2])]));
                     if let Some(ref wn) = wp_label {
                         meta_obj.insert("work_plane".into(), json!(wn));
+                    }
+                    if let Some(cad_ev) = meta_obj.get("cad_event").cloned() {
+                        meta_obj.insert(
+                            "cad5_event".into(),
+                            json!({
+                                "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
+                                "tilt_a_deg": r4(a_deg),
+                                "tilt_b_deg": r4(b_deg),
+                                "rotate_c_deg": r4(c_deg),
+                                "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
+                                "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
+                                "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
+                                "event": cad_ev,
+                            }),
+                        );
                     }
 
                     if matches!(lm.kind.as_str(), "arc_cw" | "arc_ccw") {
