@@ -1208,6 +1208,27 @@ pub fn post_mill3(
                             ));
                             lines.push("MCALL".into());
                         }
+                        RigidTapStyle::BrotherG77 => {
+                            let mut cmd = format!(
+                                "G99 G77 Z{} R{} I{}",
+                                fmt_num(mv.z.unwrap_or(-10.0)),
+                                fmt_num(r_plane),
+                                fmt_num(pitch)
+                            );
+                            if peck > 0.0 {
+                                cmd.push_str(&format!(" Q{}", fmt_num(peck)));
+                            }
+                            lines.push(cmd);
+                        }
+                        RigidTapStyle::OkumaG284 => {
+                            lines.push(format!("G71 Z{}", fmt_num(r_plane)));
+                            lines.push(format!(
+                                "G284 Z{} R{} F{} M53",
+                                fmt_num(mv.z.unwrap_or(-10.0)),
+                                fmt_num(r_plane),
+                                fmt_num(mv.feed.unwrap_or((rpm as f64) * pitch))
+                            ));
+                        }
                     }
                     lines.push("G80".into());
                     modal.reset();

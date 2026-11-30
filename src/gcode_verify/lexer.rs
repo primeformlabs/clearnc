@@ -17,12 +17,16 @@ pub enum DialectSyntax {
     #[default]
     Iso,
     SiemensSinumerik,
+    BrotherSpeedio,
+    OkumaOsp,
 }
 
 impl DialectSyntax {
     pub fn from_dialect(dialect: ControllerDialect) -> Self {
         match dialect {
             ControllerDialect::Siemens840d => Self::SiemensSinumerik,
+            ControllerDialect::BrotherSpeedio => Self::BrotherSpeedio,
+            ControllerDialect::OkumaOsp => Self::OkumaOsp,
             _ => Self::Iso,
         }
     }
@@ -32,6 +36,7 @@ impl DialectSyntax {
 pub struct ParsedLine {
     pub is_percent: bool,
     pub is_siemens_header: bool,
+    pub is_okuma_header: bool,
     pub is_macro_b: bool,
     pub has_paren_comment: bool,
     pub program_number: Option<u32>,
@@ -42,6 +47,7 @@ pub struct ParsedLine {
     pub comma_words: Vec<(char, f64)>,
     pub siemens_keywords: Vec<String>,
     pub cycle_call: Option<(String, Vec<String>)>,
+    pub okuma_call: Option<(String, Vec<(String, f64)>)>,
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub z: Option<f64>,
@@ -128,7 +134,7 @@ fn pop_trailing_siemens_call(code: &mut String) -> Option<String> {
 }
 
 /// Decode a lathe tool word into `(station, offset)`:
-/// - 6-digit Okuma `Tttxxoo` (`>= 10000`) -> `((t / 100) % 100, t % 100)`
+/// - 6-digit Okuma `Tttxxoo` (`T<TNRC><Station><Offset>`, `>= 10000`) -> `((t / 100) % 100, t % 100)`
 /// - 4-digit Fanuc/Haas/Syntec `Txxoo` (`>= 100`) -> `(t / 100, t % 100)`
 /// - 1-2 digit Siemens `T<st>` (`< 100`) -> `(t, t)`
 pub fn decode_lathe_tool_word(t_raw: i64) -> (usize, usize) {
@@ -139,6 +145,73 @@ pub fn decode_lathe_tool_word(t_raw: i64) -> (usize, usize) {
         (t / 100, t % 100)
     } else {
         (t, t)
+    }
+}
+
+/// Decode an Okuma OSP-L tool word into `(tnrc_offset_opt, station, tool_offset)`:
+/// - 6-digit `Tttxxoo` (`>= 10000`) -> `(Some(t / 10000), (t / 100) % 100, t % 100)`
+/// - 4-digit `Txxoo` (`>= 100`) -> `(None, t / 100, t % 100)`
+/// - 1-2 digit `T<st>` -> `(None, t, t)`
+pub fn decode_okuma_tool_word(t_raw: i64) -> (Option<usize>, usize, usize) {
+    let t = t_raw.max(0) as usize;
+    if t >= 10_000 {
+        (Some(t / 10_000), (t / 100) % 100, t % 100)
+    } else {
+        let (st, off) = decode_lathe_tool_word(t_raw);
+        (None, st, off)
+    }
+}
+
+/// Parse Okuma 3D Coordinate Conversion macro `CALL OO88 PX=.. PY=.. PZ=.. PH=.. PA=.. PB=.. PC=..`.
+/// Returns `Some(([px, py, pz], pa, pb, pc, ph))` when parameters are present, or `None` for bare `CALL OO88` / non-OO88 lines.
+pub fn parse_okuma_oo88_args(line: &str) -> Option<([f64; 3], f64, f64, f64, Option<i32>)> {
+    let stripped = line.split(';').next().unwrap_or(line);
+    let mut cleaned = String::with_capacity(stripped.len());
+    let mut in_paren = false;
+    for ch in stripped.chars() {
+        if ch == '(' {
+            in_paren = true;
+            continue;
+        }
+        if ch == ')' {
+            in_paren = false;
+            continue;
+        }
+        if !in_paren {
+            cleaned.push(ch);
+        }
+    }
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("CALL") || !tokens[1].eq_ignore_ascii_case("OO88") {
+        return None;
+    }
+    if tokens.len() == 2 {
+        return None;
+    }
+    let (mut px, mut py, mut pz) = (0.0, 0.0, 0.0);
+    let (mut pa, mut pb, mut pc) = (0.0, 0.0, 0.0);
+    let mut ph: Option<i32> = None;
+    let mut saw_any = false;
+    for tok in &tokens[2..] {
+        if let Some((k, v)) = tok.split_once('=') {
+            if let Ok(val) = v.parse::<f64>() {
+                match k.to_ascii_uppercase().as_str() {
+                    "PX" => { px = val; saw_any = true; }
+                    "PY" => { py = val; saw_any = true; }
+                    "PZ" => { pz = val; saw_any = true; }
+                    "PA" => { pa = val; saw_any = true; }
+                    "PB" => { pb = val; saw_any = true; }
+                    "PC" => { pc = val; saw_any = true; }
+                    "PH" => { ph = Some(val.round() as i32); saw_any = true; }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if saw_any {
+        Some(([px, py, pz], pa, pb, pc, ph))
+    } else {
+        None
     }
 }
 
@@ -178,6 +251,12 @@ pub fn parse_gcode_line_with_syntax(
     }
     if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("%_N_") {
         pl.is_siemens_header = true;
+        return pl;
+    }
+    if trimmed.starts_with('$')
+        && (trimmed.to_ascii_uppercase().ends_with(".MIN%") || syntax == DialectSyntax::OkumaOsp)
+    {
+        pl.is_okuma_header = true;
         return pl;
     }
 
@@ -276,6 +355,36 @@ pub fn parse_gcode_line_with_syntax(
     {
         pl.is_macro_b = true;
         return pl;
+    }
+
+    // Okuma OSP subprogram / 3D coordinate conversion call (`CALL OO88 PX=.. PY=.. ...`)
+    if code_trim.len() >= 5 && code_trim[..5].eq_ignore_ascii_case("CALL ") {
+        let mut toks = code_trim.split_whitespace();
+        let _call = toks.next();
+        if let Some(target) = toks.next() {
+            let mut params = Vec::new();
+            for tok in toks {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if let Ok(val) = v.parse::<f64>() {
+                        params.push((k.to_ascii_uppercase(), val));
+                    } else {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC01".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_syntax_error".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: format!("Invalid numeric value '{v}' in Okuma CALL parameter '{tok}'."),
+                            hint: None,
+                            setup_index,
+                            source_line: None,
+                        });
+                    }
+                }
+            }
+            pl.okuma_call = Some((target.to_ascii_uppercase(), params));
+            return pl;
+        }
     }
 
     let bytes = code.as_bytes();
@@ -405,6 +514,19 @@ pub fn parse_gcode_line_with_syntax(
 
         let letter = (bytes[idx] as char).to_ascii_uppercase();
         idx += 1;
+
+        // Allow Okuma OSP alphanumeric main/subprogram labels (e.g. `OMAIN`, `OPART`) when not purely numeric.
+        if syntax == DialectSyntax::OkumaOsp
+            && !is_comma_word
+            && letter == 'O'
+            && idx < bytes.len()
+            && bytes[idx].is_ascii_alphabetic()
+        {
+            while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+                idx += 1;
+            }
+            continue;
+        }
 
         // Allow Siemens quoted named tool call (`T="ENDMILL_10"`) in SiemensSinumerik syntax.
         if syntax == DialectSyntax::SiemensSinumerik
@@ -588,8 +710,21 @@ pub fn parse_word_map_5x(line: &str) -> (Vec<String>, HashMap<char, f64>) {
         }
     }
     let trimmed = cleaned.trim();
+    if trimmed.starts_with('$') {
+        return (Vec::new(), HashMap::new());
+    }
     let mut codes: Vec<String> = Vec::new();
     let mut words: HashMap<char, f64> = HashMap::new();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("CALL ") {
+        let mut toks = trimmed.split_whitespace();
+        if let Some(c) = toks.next() {
+            codes.push(c.to_ascii_uppercase());
+        }
+        if let Some(target) = toks.next() {
+            codes.push(target.to_ascii_uppercase());
+        }
+        return (codes, words);
+    }
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -835,5 +970,197 @@ mod tests {
         assert_eq!(decode_lathe_tool_word(1200), (12, 0));
         assert_eq!(decode_lathe_tool_word(3), (3, 3));
         assert_eq!(decode_lathe_tool_word(10503), (5, 3));
+    }
+
+    #[test]
+    fn lexer_parses_okuma_osp_mill_5axis_lathe_and_millturn_constructs() {
+        assert_eq!(
+            DialectSyntax::from_dialect(ControllerDialect::OkumaOsp),
+            DialectSyntax::OkumaOsp
+        );
+        let mut issues = Vec::new();
+
+        let hdr = parse_gcode_line_with_syntax(
+            1,
+            "$SENSOR_BRACKET.MIN%",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(hdr.is_okuma_header);
+
+        let wcs = parse_gcode_line_with_syntax(
+            2,
+            "G15 H1 (WCS 1)",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(wcs.has_g(15));
+        assert_eq!(wcs.h, Some(1));
+
+        let tlo = parse_gcode_line_with_syntax(
+            3,
+            "G56 H01 Z50.",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(tlo.has_g(56));
+        assert_eq!(tlo.h, Some(1));
+        assert_eq!(tlo.z, Some(50.0));
+
+        let nurbs = parse_gcode_line_with_syntax(
+            4,
+            "G131 F5000. E0.01 J1",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(nurbs.has_g(131));
+        assert_eq!(nurbs.f, Some(5000.0));
+        assert_eq!(nurbs.e, Some(0.01));
+        assert_eq!(nurbs.j, Some(1.0));
+
+        let tap_ret = parse_gcode_line_with_syntax(
+            5,
+            "G71 Z50.",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(tap_ret.has_g(71));
+        assert_eq!(tap_ret.z, Some(50.0));
+
+        let tap = parse_gcode_line_with_syntax(
+            6,
+            "G284 X25. Y25. Z-20. R3. F1000. M53",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(tap.has_g(284));
+        assert!(tap.has_m(53));
+        assert_eq!(tap.f, Some(1000.0));
+
+        let tcp = parse_gcode_line_with_syntax(
+            7,
+            "G169 X10. Y20. Z30. A-30. C90. H1",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(tcp.has_g(169));
+        assert_eq!(tcp.h, Some(1));
+        assert_eq!(tcp.a, Some(-30.0));
+
+        let (codes_tcp, words_tcp) = parse_word_map_5x("G169 X10. Y20. Z30. A-30. C90. H1");
+        assert!(has_g_code(&codes_tcp, "G169"));
+        assert_eq!(words_tcp.get(&'H'), Some(&1.0));
+
+        let oo88 = parse_gcode_line_with_syntax(
+            8,
+            "CALL OO88 PX=10. PY=-5. PZ=2. PH=1 PA=0. PB=45. PC=90.",
+            "setup_1",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        let (target, params) = oo88.okuma_call.expect("CALL OO88 parsed");
+        assert_eq!(target, "OO88");
+        assert_eq!(params.len(), 7);
+        let parsed_oo88 =
+            parse_okuma_oo88_args("CALL OO88 PX=10. PY=-5. PZ=2. PH=1 PA=0. PB=45. PC=90.")
+                .expect("oo88 args");
+        assert_eq!(parsed_oo88, ([10.0, -5.0, 2.0], 0.0, 45.0, 90.0, Some(1)));
+        assert_eq!(parse_okuma_oo88_args("CALL OO88"), None);
+        let (codes_call, _) = parse_word_map_5x("CALL OO88 PX=0. PY=0. PZ=0. PH=1 PA=0. PB=45. PC=0.");
+        assert_eq!(codes_call, vec!["CALL", "OO88"]);
+
+        let lathe_t = parse_gcode_line_with_syntax(
+            9,
+            "G140 T010101 M02",
+            "main",
+            Some(1),
+            DialectSyntax::OkumaOsp,
+            &mut issues,
+        );
+        assert!(lathe_t.has_g(140));
+        assert!(lathe_t.has_m(2));
+        assert_eq!(lathe_t.t, Some(10101));
+        assert_eq!(decode_lathe_tool_word(10101), (1, 1));
+        assert_eq!(decode_okuma_tool_word(10101), (Some(1), 1, 1));
+        assert_eq!(decode_okuma_tool_word(20503), (Some(2), 5, 3));
+        assert_eq!(decode_okuma_tool_word(101), (None, 1, 1));
+
+        assert!(issues.is_empty(), "Unexpected Okuma lexer issues: {issues:?}");
+    }
+
+    #[test]
+    fn lexer_parses_brother_speedio_g77_m298_and_g100() {
+        assert_eq!(
+            DialectSyntax::from_dialect(ControllerDialect::BrotherSpeedio),
+            DialectSyntax::BrotherSpeedio
+        );
+        let mut issues = Vec::new();
+
+        let smooth_on = parse_gcode_line_with_syntax(
+            1,
+            "M298 L3",
+            "setup_1",
+            Some(1),
+            DialectSyntax::BrotherSpeedio,
+            &mut issues,
+        );
+        assert!(smooth_on.has_m(298));
+        assert_eq!(smooth_on.l, Some(3));
+
+        let smooth_off = parse_gcode_line_with_syntax(
+            2,
+            "M299",
+            "setup_1",
+            Some(1),
+            DialectSyntax::BrotherSpeedio,
+            &mut issues,
+        );
+        assert!(smooth_off.has_m(299));
+
+        let g77 = parse_gcode_line_with_syntax(
+            3,
+            "G99 G77 X10. Y20. Z-15. R2. I1.25 Q4. S1200",
+            "setup_1",
+            Some(1),
+            DialectSyntax::BrotherSpeedio,
+            &mut issues,
+        );
+        assert!(g77.has_g(99));
+        assert!(g77.has_g(77));
+        assert_eq!(g77.i, Some(1.25));
+        assert_eq!(g77.q, Some(4.0));
+        assert_eq!(g77.s, Some(1200.0));
+        assert_eq!(g77.f, None);
+
+        let g100 = parse_gcode_line_with_syntax(
+            4,
+            "G100 T02 X100. Y50. G43 H02 Z50. S12000 M03",
+            "setup_1",
+            Some(1),
+            DialectSyntax::BrotherSpeedio,
+            &mut issues,
+        );
+        assert!(g100.has_g(100));
+        assert!(g100.has_g(43));
+        assert!(g100.has_m(3));
+        assert_eq!(g100.t, Some(2));
+        assert_eq!(g100.h, Some(2));
+
+        assert!(issues.is_empty(), "Unexpected Brother lexer issues: {issues:?}");
     }
 }

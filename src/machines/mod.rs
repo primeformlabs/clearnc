@@ -40,6 +40,8 @@ pub enum ControllerDialect {
     SyntecTurn,
     HaasNgc,
     SyntecMill,
+    BrotherSpeedio,
+    OkumaOsp,
 }
 
 impl ControllerDialect {
@@ -52,6 +54,8 @@ impl ControllerDialect {
             Self::SyntecTurn => "syntec_turn",
             Self::HaasNgc => "haas_ngc",
             Self::SyntecMill => "syntec_mill",
+            Self::BrotherSpeedio => "brother_speedio",
+            Self::OkumaOsp => "okuma_osp",
         }
     }
 
@@ -64,6 +68,8 @@ impl ControllerDialect {
             Self::SyntecTurn => "Syntec ISO Turning",
             Self::HaasNgc => "Haas NGC",
             Self::SyntecMill => "Syntec 21MA ISO",
+            Self::BrotherSpeedio => "Brother CNC-D00",
+            Self::OkumaOsp => "Okuma OSP-P300/P500",
         }
     }
 
@@ -71,6 +77,7 @@ impl ControllerDialect {
     pub fn file_extension(&self) -> &'static str {
         match self {
             Self::Siemens840d => ".mpf",
+            Self::OkumaOsp => ".min",
             _ => ".nc",
         }
     }
@@ -107,6 +114,10 @@ pub enum RigidTapStyle {
     HaasDirectG84,
     /// Siemens SINUMERIK: native `MCALL CYCLE84(...)` + `MCALL` (no `M29`)
     SiemensCycle84,
+    /// Brother Speedio: native `G99 G77 ... I<pitch> [Q<peck>]` with `S > 0` + `G80` (NO `M29`, NO `F`)
+    BrotherG77,
+    /// Okuma OSP: `G71 Z<ret>` + `G284 ... F<feed> M53` + `G80` (no `M29`)
+    OkumaG284,
 }
 
 /// Controller-native safe Z / machine-home retract style.
@@ -381,6 +392,24 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
             p.id
         ));
     }
+    if p.dialect == ControllerDialect::OkumaOsp
+        && p.flavor == "lathe"
+        && p.options
+            .tsc_on_mcode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("M51"))
+    {
+        errs.push(format!(
+            "machine '{}' is an Okuma OSP-L lathe and must not set tsc_on_mcode to M51 (air blower/aux on OSP-L, not TSC)",
+            p.id
+        ));
+    }
+    if p.kinematics.archetype == "hmc_4axis_b" && !matches!(p.flavor.as_str(), "mill_3axis" | "mill_5axis") {
+        errs.push(format!(
+            "machine '{}' with archetype 'hmc_4axis_b' must belong to flavor 'mill_3axis' or 'mill_5axis'",
+            p.id
+        ));
+    }
     if p.flavor == "mill_5axis" {
         match p.kinematics.archetype.as_str() {
             "trunnion_ac" | "trunnion_ac_turn" => {
@@ -438,4 +467,94 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave2_dialects_metadata_and_validation_rules() {
+        assert_eq!(ControllerDialect::BrotherSpeedio.as_str(), "brother_speedio");
+        assert_eq!(ControllerDialect::BrotherSpeedio.display_name(), "Brother CNC-D00");
+        assert_eq!(ControllerDialect::BrotherSpeedio.file_extension(), ".nc");
+
+        assert_eq!(ControllerDialect::OkumaOsp.as_str(), "okuma_osp");
+        assert_eq!(ControllerDialect::OkumaOsp.display_name(), "Okuma OSP-P300/P500");
+        assert_eq!(ControllerDialect::OkumaOsp.file_extension(), ".min");
+
+        // hmc_4axis_b on mill_3axis with optional B-axis limits validates cleanly
+        let hmc = MachineProfile {
+            id: "test_hmc".into(),
+            name: "Test HMC".into(),
+            manufacturer: "Makino".into(),
+            model: "a51nx".into(),
+            controller_display: "FANUC 31i-B".into(),
+            flavor: "mill_3axis".into(),
+            default: false,
+            dialect: ControllerDialect::FanucIso,
+            file_extension: ".nc".into(),
+            certification: CertificationTier::ControllerVerified,
+            certification_label: CertificationTier::ControllerVerified.label().into(),
+            summary: "4-axis HMC test".into(),
+            kinematics: MachineKinematics {
+                archetype: "hmc_4axis_b".into(),
+                x_travel_mm: 560.0,
+                y_travel_mm: 640.0,
+                z_travel_mm: 640.0,
+                a_limits_deg: None,
+                b_limits_deg: Some([-360.0, 360.0]),
+                c_limits_deg: None,
+                max_spindle_rpm: 14000,
+                taper: "BT40".into(),
+                has_sub_spindle: false,
+                clearance_sphere_rad_mm: None,
+                tool_capacity: Some(60),
+                chuck_size_mm: None,
+                rapid_xyz_m_min: Some([60.0, 60.0, 60.0]),
+            },
+            options: MachineOptions::default(),
+            hooks: CustomMachineHooks::default(),
+        };
+        assert!(validate_machine_profile(&hmc).is_ok());
+
+        // Okuma OSP-L lathe must reject M51 as tsc_on_mcode
+        let bad_okuma_lathe = MachineProfile {
+            id: "test_okuma_lathe".into(),
+            name: "Test Okuma Lathe".into(),
+            manufacturer: "Okuma".into(),
+            model: "LB3000 EX II".into(),
+            controller_display: "Okuma OSP-P300L".into(),
+            flavor: "lathe".into(),
+            default: false,
+            dialect: ControllerDialect::OkumaOsp,
+            file_extension: ".min".into(),
+            certification: CertificationTier::ControllerVerified,
+            certification_label: CertificationTier::ControllerVerified.label().into(),
+            summary: "Okuma lathe M51 test".into(),
+            kinematics: MachineKinematics {
+                archetype: "lathe_2axis".into(),
+                x_travel_mm: 260.0,
+                y_travel_mm: 0.0,
+                z_travel_mm: 510.0,
+                a_limits_deg: None,
+                b_limits_deg: None,
+                c_limits_deg: None,
+                max_spindle_rpm: 5000,
+                taper: "V12".into(),
+                has_sub_spindle: false,
+                clearance_sphere_rad_mm: None,
+                tool_capacity: Some(12),
+                chuck_size_mm: Some(254.0),
+                rapid_xyz_m_min: Some([25.0, 0.0, 30.0]),
+            },
+            options: MachineOptions {
+                tsc_on_mcode: Some("M51".into()),
+                tsc_off_mcode: Some("M09".into()),
+                ..MachineOptions::default()
+            },
+            hooks: CustomMachineHooks::default(),
+        };
+        assert!(validate_machine_profile(&bad_okuma_lathe).is_err());
+    }
 }
