@@ -1920,15 +1920,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
                             let wall_pts = contour_polyline(cont, -(tr + leave_w), &op.transform, true, cut_dir);
                             if !wall_pts.is_empty() {
-                                let (use_helix, req_helix_r) = match op.fields.get("entry") {
-                                    Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => {
-                                        (true, q_or(kwargs.get("dia"), tdia * 0.8) / 2.0)
-                                    }
-                                    Some(EvalVal::Ident(name) | EvalVal::Str(name))
-                                        if name == "helix" =>
-                                    {
-                                        (true, (tdia * 0.8) / 2.0)
-                                    }
+                                let entry_strategy = parse_entry_strategy(op, tdia);
+                                let (use_helix, req_helix_r) = match entry_strategy {
+                                    EntryStrategy::Helix { req_r, .. } => (true, req_r),
                                     _ => (false, 0.0),
                                 };
 
@@ -2161,12 +2155,27 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         });
                                                         path
                                                     }
-                                                    None => {
-                                                        moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
-                                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                        ring.clone()
-                                                    }
+                                                    None => match entry_strategy {
+                                                        EntryStrategy::Ramp { angle_deg } => {
+                                                            emit_path_ramp_entry(
+                                                                &mut moves,
+                                                                &base,
+                                                                ring,
+                                                                z_cur,
+                                                                z_next,
+                                                                clearance_z,
+                                                                angle_deg,
+                                                                plunge_feed,
+                                                                feed,
+                                                            )
+                                                        }
+                                                        _ => {
+                                                            moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                            ring.clone()
+                                                        }
+                                                    },
                                                 };
                                                 emit_contour_path_moves(&mut moves, &path, z_next, feed, &base);
                                                 at = Some(path.end());
@@ -2216,15 +2225,38 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         let first_r = ring_radii[0];
                                         let (sx0, sy0) = op.transform.apply_xy(acx + first_r, acy);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                        moves.push(Move {
-                                            kind: "linear".into(),
-                                            z: Some(z_next),
-                                            feed: Some(plunge_feed),
-                                            feed_mode: Some("mm_min".into()),
-                                            ..base.clone()
-                                        });
+                                        if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                                            let (sx_neg, sy_neg) = op.transform.apply_xy(acx - first_r, acy);
+                                            let want_ccw = if ring_radii.len() > 1 { !climb } else { climb };
+                                            let ramp_ring = ContourPath2D {
+                                                start: (sx0, sy0),
+                                                segs: vec![
+                                                    PathSeg2D::Arc { to: (sx_neg, sy_neg), center: (wcx, wcy), ccw: want_ccw },
+                                                    PathSeg2D::Arc { to: (sx0, sy0), center: (wcx, wcy), ccw: want_ccw },
+                                                ],
+                                            };
+                                            emit_path_ramp_entry(
+                                                &mut moves,
+                                                &base,
+                                                &ramp_ring,
+                                                z_cur,
+                                                z_next,
+                                                clearance_z,
+                                                angle_deg,
+                                                plunge_feed,
+                                                feed,
+                                            );
+                                        } else {
+                                            moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                z: Some(z_next),
+                                                feed: Some(plunge_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                        }
 
                                         for (r_idx, &rad) in ring_radii.iter().enumerate() {
                                             let (p_pos_x, p_pos_y) = op.transform.apply_xy(acx + rad, acy);
@@ -2311,8 +2343,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 
-                                        // 1. Island-safe entry plunge (helical or vertical)
+                                        // 1. Island-safe entry plunge (helical or vertical; ramp enters along raster segments below)
                                         let mut cur_local: Option<(f64, f64)> = None;
+                                        let entry_local = if matches!(entry_strategy, EntryStrategy::Ramp { .. }) && !raster_segs.is_empty() {
+                                            None
+                                        } else {
+                                            entry_local
+                                        };
                                         if let Some((ex, ey, hr)) = entry_local {
                                             let (wx, wy) = op.transform.apply_xy(ex, ey);
                                             if use_helix && hr > 0.25 {
@@ -2361,9 +2398,24 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 if cur_local.is_some() {
                                                     moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                 }
-                                                moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                                                    emit_zigzag_ramp(
+                                                        &mut moves,
+                                                        &base,
+                                                        (w0x, w0y),
+                                                        (w1x, w1y),
+                                                        z_cur,
+                                                        z_next,
+                                                        clearance_z,
+                                                        angle_deg,
+                                                        plunge_feed,
+                                                        feed,
+                                                    );
+                                                } else {
+                                                    moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                }
                                             }
                                             moves.push(Move {
                                                 kind: "linear".into(),
@@ -2476,15 +2528,39 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         };
 
                         if !passes.is_empty() {
+                            let slot_entry = if op.kind == "slot" {
+                                parse_entry_strategy(op, tdia)
+                            } else {
+                                EntryStrategy::Plunge
+                            };
                             let mut z_cur = z_top;
                             while z_cur > z_bot + 1e-6 {
                                 let z_next = (z_cur - step_down).max(z_bot);
                                 for path in &passes {
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                    emit_contour_path_moves(&mut moves, path, z_next, feed, &base);
+                                    let cut_path = match slot_entry {
+                                        EntryStrategy::Ramp { angle_deg }
+                                        | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                                            emit_path_ramp_entry(
+                                                &mut moves,
+                                                &base,
+                                                path,
+                                                z_cur,
+                                                z_next,
+                                                clearance_z,
+                                                angle_deg,
+                                                plunge_feed,
+                                                feed,
+                                            )
+                                        }
+                                        EntryStrategy::Plunge => {
+                                            moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            path.clone()
+                                        }
+                                    };
+                                    emit_contour_path_moves(&mut moves, &cut_path, z_next, feed, &base);
                                 }
 
                                 // Emit progressive CAD event on the final cutting move of this Z pass
@@ -2669,11 +2745,39 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         }
                     }
                     "level_rough" | "surface_finish" => {
+                        let z_top = q_or(op.fields.get("z_top"), 0.0);
                         let z_bot = q_or(op.fields.get("z_bottom"), -5.0);
+                        let plunge_feed = (feed * 4.0).round() / 10.0;
+                        let p0 = (-sx / 4.0, -sy / 4.0);
+                        let p1 = (sx / 4.0, sy / 4.0);
                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), x: Some(-sx / 4.0), y: Some(-sy / 4.0), ..base.clone() });
-                        moves.push(Move { kind: "linear".into(), z: Some(z_bot), feed: Some((feed * 4.0).round() / 10.0), feed_mode: Some("mm_min".into()), ..base.clone() });
-                        moves.push(Move { kind: "linear".into(), x: Some(sx / 4.0), y: Some(sy / 4.0), z: Some(z_bot), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                        let lr_entry = if op.kind == "level_rough" {
+                            parse_entry_strategy(op, q_or(tool.get("dia"), 10.0))
+                        } else {
+                            EntryStrategy::Plunge
+                        };
+                        match lr_entry {
+                            EntryStrategy::Ramp { angle_deg }
+                            | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                                emit_zigzag_ramp(
+                                    &mut moves,
+                                    &base,
+                                    p0,
+                                    p1,
+                                    z_top,
+                                    z_bot,
+                                    clearance_z,
+                                    angle_deg,
+                                    plunge_feed,
+                                    feed,
+                                );
+                            }
+                            EntryStrategy::Plunge => {
+                                moves.push(Move { kind: "rapid".into(), x: Some(p0.0), y: Some(p0.1), ..base.clone() });
+                                moves.push(Move { kind: "linear".into(), z: Some(z_bot), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                            }
+                        }
+                        moves.push(Move { kind: "linear".into(), x: Some(p1.0), y: Some(p1.1), z: Some(z_bot), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                     }
                     _ => {}
@@ -2718,6 +2822,231 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         tools_used,
         setups,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EntryStrategy {
+    Plunge,
+    Helix { req_r: f64, ramp_deg: f64 },
+    Ramp { angle_deg: f64 },
+}
+
+fn parse_entry_strategy(op: &ExpandedOp, tdia: f64) -> EntryStrategy {
+    match op.fields.get("entry") {
+        Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => EntryStrategy::Helix {
+            req_r: q_or(kwargs.get("dia"), tdia * 0.8) / 2.0,
+            ramp_deg: q_or(kwargs.get("ramp"), 3.0).clamp(0.5, 45.0),
+        },
+        Some(EvalVal::Ident(name) | EvalVal::Str(name)) if name == "helix" => {
+            EntryStrategy::Helix {
+                req_r: (tdia * 0.8) / 2.0,
+                ramp_deg: 3.0,
+            }
+        }
+        Some(EvalVal::Call { name, kwargs, .. }) if name == "ramp" => EntryStrategy::Ramp {
+            angle_deg: q_or(kwargs.get("angle"), 3.0).clamp(0.5, 45.0),
+        },
+        Some(EvalVal::Ident(name) | EvalVal::Str(name)) if name == "ramp" => EntryStrategy::Ramp {
+            angle_deg: 3.0,
+        },
+        _ => EntryStrategy::Plunge,
+    }
+}
+
+/// Emit a linear zigzag ramp along `a <-> b` from `z_cur + clearance_z.min(0.5)` down to
+/// `z_next` at `<= angle_deg`, finishing flat back at `a` so the caller can cut straight from `a`.
+#[allow(clippy::too_many_arguments)]
+fn emit_zigzag_ramp(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    a: (f64, f64),
+    b: (f64, f64),
+    z_cur: f64,
+    z_next: f64,
+    clearance_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) {
+    let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+    let z_clear = z_cur + clearance_z;
+    let z_ramp_top = z_cur + clearance_z.min(0.5);
+    let dz = (z_ramp_top - z_next).max(0.0);
+    moves.push(Move { kind: "rapid".into(), x: Some(a.0), y: Some(a.1), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+    if seg_len < 0.5 || dz <= 1e-6 {
+        moves.push(Move {
+            kind: "linear".into(),
+            z: Some(z_next),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+        return;
+    }
+    if z_clear - z_ramp_top > 1e-6 {
+        moves.push(Move {
+            kind: "linear".into(),
+            z: Some(z_ramp_top),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+    let slope = angle_deg.clamp(0.5, 45.0).to_radians().tan();
+    let max_drop = (seg_len * slope).max(0.05);
+    let n_legs = (dz / max_drop).ceil().clamp(1.0, 200.0) as usize;
+    for leg in 1..=n_legs {
+        let z_leg = if leg == n_legs {
+            z_next
+        } else {
+            z_ramp_top - dz * (leg as f64) / (n_legs as f64)
+        };
+        let target = if leg % 2 == 1 { b } else { a };
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(target.0),
+            y: Some(target.1),
+            z: Some(z_leg),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+    // If we reached `z_next` at `b`, sweep flat back to `a` to clear the ramp wedge and align at `a`.
+    if n_legs % 2 == 1 {
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(a.0),
+            y: Some(a.1),
+            z: Some(z_next),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+}
+
+/// Enter `path` down to `z_next` by ramping smoothly at `<= angle_deg` without a vertical plunge.
+/// Returns the (possibly rotated) path starting right where the ramp reached `z_next`.
+#[allow(clippy::too_many_arguments)]
+fn emit_path_ramp_entry(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    path: &ContourPath2D,
+    z_cur: f64,
+    z_next: f64,
+    clearance_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) -> ContourPath2D {
+    let z_clear = z_cur + clearance_z;
+    let z_ramp_top = z_cur + clearance_z.min(0.5);
+    let elements = path.elements();
+    let is_closed = !elements.is_empty()
+        && (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+
+    // 1. Prefer zigzag ramping along a straight segment of `path` (>= 2mm for closed loops,
+    //    or >= 0.5mm for open paths like slots).
+    let best_line = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (from, seg))| match *seg {
+            PathSeg2D::Line { to } => Some((k, *from, to, (to.0 - from.0).hypot(to.1 - from.1))),
+            _ => None,
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3));
+
+    let min_line = if is_closed { 2.0 } else { 0.5 };
+    if let Some((k, a, b, _len)) = best_line.filter(|x| x.3 >= min_line) {
+        if is_closed {
+            let mut segs = Vec::with_capacity(path.segs.len());
+            segs.extend(path.segs[k..].iter().cloned());
+            segs.extend(path.segs[..k].iter().cloned());
+            emit_zigzag_ramp(moves, base, a, b, z_cur, z_next, clearance_z, angle_deg, plunge_feed, feed);
+            return ContourPath2D { start: a, segs };
+        } else if k == 0 {
+            emit_zigzag_ramp(moves, base, a, b, z_cur, z_next, clearance_z, angle_deg, plunge_feed, feed);
+            return path.clone();
+        }
+    }
+
+    // 2. Closed all-arc / short-segment loop (e.g. circle or annular groove):
+    //    helically ramp around `path`'s own segments at `<= angle_deg` until reaching `z_next`.
+    let perim: f64 = elements.iter().map(|(from, seg)| seg.length(*from)).sum();
+    let dz = (z_ramp_top - z_next).max(0.0);
+    if is_closed && perim >= 1.0 && dz > 1e-6 {
+        let slope = angle_deg.clamp(0.5, 45.0).to_radians().tan();
+        let max_drop_per_lap = (perim * slope).max(0.05);
+        let n_laps = (dz / max_drop_per_lap).ceil().clamp(1.0, 200.0) as usize;
+        let dz_per_lap = dz / (n_laps as f64);
+        moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+        moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+        if z_clear - z_ramp_top > 1e-6 {
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_ramp_top),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+        }
+        let mut cur_z = z_ramp_top;
+        for lap in 0..n_laps {
+            let lap_target_z = if lap + 1 == n_laps {
+                z_next
+            } else {
+                z_ramp_top - dz_per_lap * ((lap + 1) as f64)
+            };
+            let lap_start_z = cur_z;
+            let mut walked = 0.0;
+            for (s_idx, (from, seg)) in elements.iter().enumerate() {
+                walked += seg.length(*from);
+                let z_seg = if s_idx + 1 == elements.len() {
+                    lap_target_z
+                } else {
+                    lap_start_z - (lap_start_z - lap_target_z) * (walked / perim)
+                };
+                match *seg {
+                    PathSeg2D::Line { to } => moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_seg),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    }),
+                    PathSeg2D::Arc { to, center, ccw } => moves.push(Move {
+                        kind: if ccw { "arc_ccw" } else { "arc_cw" }.into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_seg),
+                        i: Some(center.0 - from.0),
+                        j: Some(center.1 - from.1),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    }),
+                }
+                cur_z = z_seg;
+            }
+        }
+        return path.clone();
+    }
+
+    // 3. Fallback when path is too short (< 0.5mm) to ramp.
+    moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+    moves.push(Move {
+        kind: "linear".into(),
+        z: Some(z_next),
+        feed: Some(plunge_feed),
+        feed_mode: Some("mm_min".into()),
+        ..base.clone()
+    });
+    path.clone()
 }
 
 #[allow(clippy::too_many_arguments)]
