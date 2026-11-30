@@ -795,6 +795,18 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     const isThroughPkt = pkt.zFloor <= zMin + 0.05;
     const zFloor = isThroughPkt ? zMin : clamp(pkt.zFloor, zMin + 0.05, zTop - 0.05);
     const pktLoop = tessellateContour2D(pkt.boundary, -pkt.wallAlw, { arcSegs: 14, circleSegs: 56 });
+    if (pktLoop.length < 3) continue;
+    // Skip exterior waste-clearing pockets (e.g., corner roughing outside an L-shaped outer profile)
+    // since their entire footprint lies outside the finished outer silhouette.
+    if (hasOuter && outerTopRimLoop.length >= 3) {
+      let sx0 = 0, sy0 = 0;
+      for (const pt of pktLoop) { sx0 += pt[0]; sy0 += pt[1]; }
+      const cPt = [sx0 / pktLoop.length, sy0 / pktLoop.length];
+      const probe = pointInPolygon2D(cPt[0], cPt[1], pktLoop) ? cPt : pktLoop[0];
+      const anyInside = pointInPolygon2D(probe[0], probe[1], outerTopRimLoop)
+        || pktLoop.some((pt) => pointInPolygon2D(pt[0], pt[1], outerTopRimLoop));
+      if (!anyInside) continue;
+    }
     const area = Math.abs(polygonSignedArea(pktLoop));
     const effInCh = pkt.edgeBreak > 0.02 ? Math.min(pkt.edgeBreak, (zTop - zFloor) * 0.45) : 0;
     const pktTopRimLoop = effInCh > 0

@@ -45,34 +45,39 @@ contour l_outer {
   ]
 }
 
+// Open-corner roughing pocket to clear the upper-right billet waste completely (no detached slug)
+contour upper_right_waste {
+  rect center: (47mm, 34mm), size: (72mm, 54mm)
+}
+
 // Lower-arm rectangular pocket with tight-clearance offset mounting boss
 contour lower_pocket {
-  rect center: (0mm, -22mm), size: (116mm, 34mm), corner_rad: 4mm
+  rect center: (20mm, -22mm), size: (76mm, 32mm), corner_rad: 4mm
 }
 
-// Ø20 boss placed just 4mm from the right wall of lower_pocket (wall at X=+58, boss right edge at X=+54)
+// Ø18 boss with a 7mm gap to top/bottom/right walls: tighter than Ø10 rougher, cleanly finished by Ø6 finisher
 contour tight_boss {
-  circle center: (44mm, -22mm), dia: 20mm
+  circle center: (42mm, -22mm), dia: 18mm
 }
 
-// Upper-arm 48-degree acute triangular weight-relief pocket
-contour acute_relief {
+// Left-arm concave L-shaped instrument pocket (exact inset + helical entry, zero overlap)
+contour l_pocket {
   polygon points: [
-    (-56mm, 14mm),
-    ( -4mm, 14mm),
-    (-30mm, 42mm)
+    (-60mm, -38mm),
+    (-24mm, -38mm),
+    (-24mm, -20mm),
+    (-42mm, -20mm),
+    (-42mm,   2mm),
+    (-60mm,   2mm)
   ]
 }
 
-// Concave L-shaped internal step shelf contour (verified with inside profile + rest cleanup)
-contour l_step_shelf {
+// Upper-arm 48-degree acute triangular weight-relief pocket (zero overlap)
+contour acute_relief {
   polygon points: [
-    (-60mm, -42mm),
-    (  2mm, -42mm),
-    (  2mm,   0mm),
-    (-26mm,   0mm),
-    (-26mm,  38mm),
-    (-60mm,  38mm)
+    (-56mm, 12mm),
+    ( -8mm, 12mm),
+    (-32mm, 40mm)
   ]
 }
 
@@ -108,7 +113,23 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
     }
   }
 
-  step "Rough L-shaped outer profile (concave reflex corner)" {
+  step "Clear upper-right billet waste before L-profiling" {
+    pocket {
+      tool:        rough_10
+      boundary:    upper_right_waste
+      z_top:       0mm
+      z_bottom:    -part_h
+      step_down:   5.0mm
+      step_over:   45%
+      leave_wall:  0mm
+      leave_floor: 0mm
+      speed:       7500 rpm
+      feed:        1800 mm/min
+      coolant:     flood
+    }
+  }
+
+  step "Rough & finish L-shaped outer profile" {
     profile_outside {
       tool:       rough_10
       contour:    l_outer
@@ -122,9 +143,7 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
       feed:       1600 mm/min
       coolant:    flood
     }
-  }
 
-  step "Finish L-shaped outer profile" {
     profile_outside {
       tool:      finish_6
       contour:   l_outer
@@ -139,7 +158,7 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
     }
   }
 
-  step "Rough lower pocket around tight-clearance boss (4mm wall gap)" {
+  step "Rough & finish lower pocket around tight-clearance boss (7mm gap)" {
     pocket {
       tool:        rough_10
       boundary:    lower_pocket
@@ -155,9 +174,20 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
       feed:        1700 mm/min
       coolant:     flood
     }
-  }
 
-  step "Finish tight-clearance boss OD & pocket wall" {
+    profile_inside {
+      tool:      finish_6
+      contour:   lower_pocket
+      z_top:     0mm
+      z_bottom:  -pocket_depth
+      step_down: 5.0mm
+      lead_in:   arc(rad: 2mm)
+      lead_out:  arc(rad: 2mm)
+      speed:     9500 rpm
+      feed:      1200 mm/min
+      coolant:   flood
+    }
+
     profile_outside {
       tool:      finish_6
       contour:   tight_boss
@@ -172,7 +202,37 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
     }
   }
 
-  step "Rough & finish acute triangular weight-relief pocket" {
+  step "Rough & finish concave L-shaped pocket (exact inset)" {
+    pocket {
+      tool:        finish_6
+      boundary:    l_pocket
+      z_top:       0mm
+      z_bottom:    -relief_depth
+      step_down:   3.0mm
+      step_over:   42%
+      leave_wall:  0.2mm
+      leave_floor: 0.1mm
+      entry:       helix(dia: 4mm, pitch: 1.2mm)
+      speed:       9000 rpm
+      feed:        1300 mm/min
+      coolant:     flood
+    }
+
+    profile_inside {
+      tool:      finish_6
+      contour:   l_pocket
+      z_top:     0mm
+      z_bottom:  -relief_depth
+      step_down: 6.0mm
+      lead_in:   arc(rad: 2mm)
+      lead_out:  arc(rad: 2mm)
+      speed:     9500 rpm
+      feed:      1150 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Rough & finish 48-degree acute triangular relief pocket" {
     pocket {
       tool:        finish_6
       boundary:    acute_relief
@@ -202,37 +262,10 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
     }
   }
 
-  step "Finish concave L-shelf contour & corner rest cleanup" {
-    profile_inside {
-      tool:      rough_10
-      contour:   l_step_shelf
-      z_top:     0mm
-      z_bottom:  -2.5mm
-      step_down: 2.5mm
-      lead_in:   arc(rad: 2.5mm)
-      lead_out:  arc(rad: 2.5mm)
-      speed:     8000 rpm
-      feed:      1400 mm/min
-      coolant:   flood
-    }
-
-    rest_pocket {
-      tool:             finish_6
-      boundary:         l_step_shelf
-      previous_tool:    rough_10
-      z_top:            0mm
-      z_bottom:         -2.5mm
-      step_down:        2.5mm
-      speed:            9500 rpm
-      feed:             1200 mm/min
-      coolant:          flood
-    }
-  }
-
   step "Drill & tap 4x M6 mounting holes" {
     spot_drill {
       tool:    spot_10
-      at:      [(-52mm, -22mm), (44mm, -22mm), (-56mm, 40mm), (-2mm, 40mm)]
+      at:      [(42mm, -22mm), (-56mm, 40mm), (0mm, 40mm), (-32mm, -8mm)]
       z_top:   0mm
       depth:   3.2mm
       speed:   4500 rpm
@@ -242,7 +275,7 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
 
     drill {
       tool:    drill_5
-      at:      [(-52mm, -22mm), (44mm, -22mm), (-56mm, 40mm), (-2mm, 40mm)]
+      at:      [(42mm, -22mm), (-56mm, 40mm), (0mm, 40mm), (-32mm, -8mm)]
       z_top:   0mm
       depth:   14mm
       peck:    4.5mm
@@ -253,7 +286,7 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
 
     tap {
       tool:    tap_m6
-      at:      [(-52mm, -22mm), (44mm, -22mm), (-56mm, 40mm), (-2mm, 40mm)]
+      at:      [(42mm, -22mm), (-56mm, 40mm), (0mm, 40mm), (-32mm, -8mm)]
       z_top:   0mm
       depth:   10mm
       speed:   800 rpm
