@@ -622,6 +622,41 @@ mod tests {
     }
 
     #[test]
+    fn edge_xy_datum_refused_not_ignored() {
+        // Block stock is programmed from its centre. An edge origin used to compile to the very same
+        // G-code as stock_center, so the datum block said one thing and the program did another.
+        let m15 = |source: &str| -> Vec<String> {
+            let (rep, _) = validate_source(source);
+            let found = rep.diagnostics.iter().filter(|d| d.code == "CNC-M15");
+            found.map(|d| d.message.clone()).collect()
+        };
+        let bracket = example("sensor_bracket_mill3.cnc");
+        let edged = bracket
+            .replacen("x_zero: stock_center", "x_zero: left_edge", 1)
+            .replacen("y_zero: stock_center", "y_zero: front_edge", 1);
+        let errors = m15(&edged);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("x_zero: left_edge") && errors[0].contains("73.0mm off in X"));
+        assert!(errors[1].contains("y_zero: front_edge") && errors[1].contains("48.0mm off in Y"));
+        assert!(!validate_source(&edged).0.ok());
+        let five = example("manifold_5sided_mill5.cnc");
+        let five = five.replacen("x_zero:      stock_center", "x_zero:      left_edge", 1);
+        assert_eq!(m15(&five).len(), 1);
+
+        // The centre, a touched-off outline (op 2 of the same part), a probed bore, dowel pins on a
+        // subplate and stock from another program stay valid.
+        assert_eq!(m15(&bracket), Vec::<String>::new());
+        for name in [
+            "manifold_flush_wall_mill3.cnc",
+            "curved_link_dowel_pins_mill3.cnc",
+            "drive_shaft_op2_flats.cnc",
+            "manifold_5sided_mill5.cnc",
+        ] {
+            assert_eq!(m15(&example(name)), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    #[test]
     fn reserved_5axis_keyword_rejected() {
         let src = r#"
             clearnc v1

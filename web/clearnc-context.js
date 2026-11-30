@@ -1373,7 +1373,8 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       }));
     }
     if (key === 'x_zero' || key === 'y_zero') {
-      return ['part_center', 'stock_center', 'left_edge', 'right_edge', 'front_edge', 'rear_edge', 'fixed_jaw', 'spindle_center'].map((v) => ({
+      // Block stock is programmed from its centre: CNC-M15 refuses an edge or jaw origin.
+      return ['stock_center', 'part_center', 'center', 'datum_bore'].map((v) => ({
         kind: 'choice', name: v, badge: 'origin', description: `Datum origin reference: ${v}`,
       }));
     }
