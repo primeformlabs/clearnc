@@ -1924,6 +1924,11 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => {
                                         (true, q_or(kwargs.get("dia"), tdia * 0.8) / 2.0)
                                     }
+                                    Some(EvalVal::Ident(name) | EvalVal::Str(name))
+                                        if name == "helix" =>
+                                    {
+                                        (true, (tdia * 0.8) / 2.0)
+                                    }
                                     _ => (false, 0.0),
                                 };
 
@@ -1986,6 +1991,52 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 .collect()
                                         });
                                     let wall = wall_poly.as_deref();
+                                    let inv_tf = |p: (f64, f64)| -> (f64, f64) {
+                                        let rx = p.0 - op.transform.tx;
+                                        let ry = p.1 - op.transform.ty;
+                                        let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+                                        if det.abs() < 1e-12 {
+                                            (rx, ry)
+                                        } else {
+                                            (
+                                                (op.transform.d * rx - op.transform.b * ry) / det,
+                                                (-op.transform.c * rx + op.transform.a * ry) / det,
+                                            )
+                                        }
+                                    };
+                                    enum ShapeFit {
+                                        Rect { cx: f64, cy: f64, hx: f64, hy: f64, cr: f64 },
+                                        Circle { cx: f64, cy: f64, rad: f64 },
+                                        Slot { p1: (f64, f64), p2: (f64, f64), rad: f64 },
+                                    }
+                                    let shape_fit = if wall.is_none() {
+                                        cont.items.iter().rev().find_map(|it| match it.kind.as_str() {
+                                            "rect" => {
+                                                let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+                                                let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+                                                let (hx, hy) = (w * 0.5, h * 0.5);
+                                                let cr = q_or(it.fields.get("corner_rad"), 0.0).clamp(0.0, hx.min(hy));
+                                                Some(ShapeFit::Rect { cx, cy, hx, hy, cr })
+                                            }
+                                            "circle" => {
+                                                let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+                                                let rad = q_opt(it.fields.get("dia"))
+                                                    .map(|d| d * 0.5)
+                                                    .or_else(|| q_opt(it.fields.get("rad")))
+                                                    .unwrap_or(10.0);
+                                                Some(ShapeFit::Circle { cx, cy, rad })
+                                            }
+                                            "polygon" => {
+                                                let p1 = tuple_xy(it.fields.get("from"))?;
+                                                let p2 = tuple_xy(it.fields.get("to"))?;
+                                                let width = q_opt(it.fields.get("width"))?;
+                                                Some(ShapeFit::Slot { p1, p2, rad: width * 0.5 })
+                                            }
+                                            _ => None,
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     // A helix into a ring: about its centroid where there is room
                                     // for it, else where in the ring there is most, narrowed to fit.
                                     let helix =
@@ -1995,6 +2046,37 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                             let c = ring.centroid();
                                             let Some(w) = wall else {
+                                                if let Some(ref fit) = shape_fit {
+                                                    let (lx, ly) = inv_tf(c);
+                                                    let (clr, center_local, room) = match *fit {
+                                                        ShapeFit::Rect { cx, cy, hx, hy, cr } => {
+                                                            let dx = (lx - cx).abs();
+                                                            let dy = (ly - cy).abs();
+                                                            let d = if cr > 1e-6 && dx > hx - cr && dy > hy - cr {
+                                                                cr - (dx - (hx - cr)).hypot(dy - (hy - cr))
+                                                            } else {
+                                                                (hx - dx).min(hy - dy)
+                                                            };
+                                                            (d, (cx, cy), hx.min(hy))
+                                                        }
+                                                        ShapeFit::Circle { cx, cy, rad } => {
+                                                            (rad - (lx - cx).hypot(ly - cy), (cx, cy), rad)
+                                                        }
+                                                        ShapeFit::Slot { p1, p2, rad } => {
+                                                            let d = rad - point_segment_distance((lx, ly), p1, p2);
+                                                            let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
+                                                            (d, mid, rad)
+                                                        }
+                                                    };
+                                                    if clr >= keep + req_helix_r - 1e-6 {
+                                                        return Some((c, req_helix_r));
+                                                    }
+                                                    let r = req_helix_r.min(room - keep - 0.05);
+                                                    return (r > 0.2).then_some((
+                                                        op.transform.apply_xy(center_local.0, center_local.1),
+                                                        r,
+                                                    ));
+                                                }
                                                 return Some((c, req_helix_r));
                                             };
                                             if point_inside_polygon(c, w)

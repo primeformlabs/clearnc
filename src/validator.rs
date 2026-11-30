@@ -2412,7 +2412,11 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
                 if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "slot") {
                     let cc = tool.get("center_cutting").and_then(EvalVal::as_bool).unwrap_or(true);
-                    let entry = op.fields.get("entry").and_then(EvalVal::as_str).unwrap_or("plunge");
+                    let entry = match op.fields.get("entry") {
+                        Some(EvalVal::Call { name, .. }) => name.as_str(),
+                        Some(v) => v.as_str().unwrap_or("plunge"),
+                        None => "plunge",
+                    };
                     if !cc && entry == "plunge" {
                         report.add_error(
                             "CNC-M01",

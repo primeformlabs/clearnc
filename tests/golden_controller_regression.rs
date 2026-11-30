@@ -36,9 +36,11 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x4a14cd438a8addf1, 980),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc9093ebe419a139f, 984),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x850d6dd564e5800e, 995),
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x9125c8653f4574ed, 502),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x81189e9a70d38490, 503),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x4fda8d81e9db1321, 374),
+        // Updated after bare `entry: helix` (without parentheses) was wired to emit actual
+        // wall-clamped helical entries instead of silently plunging vertically on all 6 pockets.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xb3bbd66ef3cd6f7d, 516),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xf0e2dd3b9a962614, 517),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0xb9d5ebaf229294bd, 388),
         // Updated after Finished-Part Gouge Verifier caught & fixed a 0.60mm turn_rough gouge into od_shaft's Z-58 chamfer
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0xef6de6121fe03dbc, 195),
         ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x168da9329162625c, 195),
