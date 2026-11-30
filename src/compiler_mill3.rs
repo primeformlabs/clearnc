@@ -2382,9 +2382,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     if op.kind == "profile_outside" && leave_w > 0.0 {
                                         let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
                                         for off in extra {
-                                            if let Some(rp) = contour_path(c, off, &op.transform, false, cut_dir) {
-                                                rings.push(rp);
-                                            }
+                                            rings.extend(contour_paths(c, off, &op.transform, false, cut_dir));
                                         }
                                     }
                                     rings.extend(contour_paths(c, offset, &op.transform, inside, cut_dir));
@@ -3269,13 +3267,15 @@ fn link_keeps_clear(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)], keep: f64
 
 /// Splits each segment, given with the point it starts at, wherever the cutter's centre comes to
 /// or leaves `d` from one of the polygon's edges: the two lines `d` either side of the edge, and
-/// the circles of radius `d` about its ends. Between those points a piece is all inside the
-/// polygon and `d` from every edge, or not at all, and its midpoint tells which: each piece comes
-/// with whether it is. Adjacent pieces of a segment that are both clear, or both not, are one.
+/// the circles of radius `d` about its ends. Between those points a piece is all on the `inside`
+/// (or outside, when `!inside`) of the polygon and `d` from every edge, or not at all, and its
+/// midpoint tells which: each piece comes with whether it is. Adjacent pieces of a segment that
+/// are both clear, or both not, are one.
 fn clearance_pieces(
     elements: &[((f64, f64), PathSeg2D)],
     poly: &[(f64, f64)],
     d: f64,
+    inside: bool,
 ) -> Vec<((f64, f64), PathSeg2D, bool)> {
     let n = poly.len();
     let mut out = Vec::new();
@@ -3307,7 +3307,8 @@ fn clearance_pieces(
             // Just past a nearly straight corner, an edge's offset is nearer the next edge than `d`
             // by only half `d` times the turn squared: the margin is small enough to catch that,
             // yet larger than rounding.
-            let clear = point_inside_polygon(mid, poly) && point_clearance(mid, poly) >= d - 1e-9;
+            let clear = (point_inside_polygon(mid, poly) == inside)
+                && point_clearance(mid, poly) >= d - 1e-9;
             match run {
                 Some((_, c)) if c == clear => {}
                 Some((t0, c)) => {
@@ -3326,19 +3327,21 @@ fn clearance_pieces(
     out
 }
 
-/// Whether the cutter's centre, following `path`, stays inside the polygon and `d` from every
-/// edge.
-fn keeps_clear(path: &ContourPath2D, poly: &[(f64, f64)], d: f64) -> bool {
-    clearance_pieces(&path.elements(), poly, d)
+/// Whether the cutter's centre, following `path`, stays on the `inside` (or outside, when
+/// `!inside`) of the polygon and `d` from every edge.
+fn keeps_clear(path: &ContourPath2D, poly: &[(f64, f64)], d: f64, inside: bool) -> bool {
+    clearance_pieces(&path.elements(), poly, d, inside)
         .iter()
         .all(|piece| piece.2)
 }
 
-/// The exact inset of a polygon by `d`: the loops along which the cutter's centre is inside it
-/// and `d` from its nearest edge, one for each part the inset splits it into, counter-clockwise.
-/// Each edge is moved `d` inward and each inside corner rounded by an arc about it; what of that
-/// stays `d` from every edge is joined end to end.
-fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
+/// The exact offset of a polygon by `d`, inward when `inside` and outward otherwise: the loops
+/// along which the cutter's centre stays on that side of the polygon and `d` from its nearest
+/// edge, joined end to end with the polygon's interior on the left (so `place_path` turns every
+/// loop into climb or conventional cutting). Each edge is moved `d` to that side and each corner
+/// the offset moves away from is rounded by an arc about it; what of that stays `d` from every
+/// edge is joined into closed loops.
+fn polygon_offset_loops(raw: &[(f64, f64)], d: f64, inside: bool) -> Vec<ContourPath2D> {
     let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
     let mut poly: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
     for &p in raw {
@@ -3359,10 +3362,14 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
     if area2 < 0.0 {
         poly.reverse();
     }
+    let side_sign = if inside { 1.0 } else { -1.0 };
     let shift = |k: usize| {
         let (a, b) = (poly[k], poly[(k + 1) % n]);
         let len = dist(a, b);
-        (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d)
+        (
+            -(b.1 - a.1) / len * d * side_sign,
+            (b.0 - a.0) / len * d * side_sign,
+        )
     };
     let mut elements = Vec::with_capacity(2 * n);
     for k in 0..n {
@@ -3370,20 +3377,25 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
         let (s, s_next) = (shift(k), shift((k + 1) % n));
         let end = (b.0 + s.0, b.1 + s.1);
         elements.push(((a.0 + s.0, a.1 + s.1), PathSeg2D::Line { to: end }));
-        // An inside corner, where the polygon turns right, is rounded about the corner.
-        if (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) < 0.0 {
+        // Round every corner the offset moves away from: reflex corners when offsetting inward
+        // (turning right, cross < 0), convex corners when offsetting outward (turning left,
+        // cross > 0).
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross * side_sign < 0.0 {
             let to = (b.0 + s_next.0, b.1 + s_next.1);
-            elements.push((
-                end,
-                PathSeg2D::Arc {
-                    to,
-                    center: b,
-                    ccw: false,
-                },
-            ));
+            if dist(end, to) > 1e-6 {
+                elements.push((
+                    end,
+                    PathSeg2D::Arc {
+                        to,
+                        center: b,
+                        ccw: !inside,
+                    },
+                ));
+            }
         }
     }
-    let pieces: Vec<((f64, f64), PathSeg2D)> = clearance_pieces(&elements, &poly, d)
+    let pieces: Vec<((f64, f64), PathSeg2D)> = clearance_pieces(&elements, &poly, d, inside)
         .into_iter()
         .filter(|piece| piece.2)
         .map(|(from, seg, _)| (from, seg))
@@ -3441,6 +3453,16 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
         if length > 0.05 {
             loops.push(ContourPath2D { start, segs });
         }
+    }
+    if !inside && loops.len() > 1 {
+        // Put the outer boundary (positive signed area) ahead of any enclosed cavity loops.
+        let signed_area2 = |p: &ContourPath2D| -> f64 {
+            let pts = p.outline();
+            (0..pts.len())
+                .map(|k| pts[k].0 * pts[(k + 1) % pts.len()].1 - pts[(k + 1) % pts.len()].0 * pts[k].1)
+                .sum()
+        };
+        loops.sort_by(|a, b| signed_area2(b).total_cmp(&signed_area2(a)));
     }
     loops
 }
@@ -3885,9 +3907,48 @@ fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
     (raw.len() >= 3).then_some(raw)
 }
 
+/// Whether every edge's corner-to-corner offset segment still runs forward along its original
+/// edge (fails when adjacent miters cross past each other into a self-intersecting bow-tie).
+fn offset_edges_keep_direction(raw: &[(f64, f64)], offset: f64) -> bool {
+    if raw.len() < 3 || offset.abs() < 1e-6 {
+        return true;
+    }
+    let mut poly = raw.to_vec();
+    let area2: f64 = (0..poly.len())
+        .map(|i| {
+            let j = (i + 1) % poly.len();
+            poly[i].0 * poly[j].1 - poly[j].0 * poly[i].1
+        })
+        .sum();
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+    let corners = offset_polygon_corners(&poly, offset);
+    if corners.len() != poly.len() {
+        return false;
+    }
+    let leave = |c: &OffsetCorner| match *c {
+        OffsetCorner::Point(p) => p,
+        OffsetCorner::Round { to, .. } => to,
+    };
+    let reach = |c: &OffsetCorner| match *c {
+        OffsetCorner::Point(p) => p,
+        OffsetCorner::Round { from, .. } => from,
+    };
+    let n = poly.len();
+    (0..n).all(|i| {
+        let j = (i + 1) % n;
+        let e = (poly[j].0 - poly[i].0, poly[j].1 - poly[i].1);
+        let a = leave(&corners[i]);
+        let b = reach(&corners[j]);
+        (b.0 - a.0) * e.0 + (b.1 - a.1) * e.1 >= -1e-6
+    })
+}
+
 /// The closed paths `offset` from the contour, as `contour_path` places them. Offset inward past
-/// a polygon's narrow parts, its corners' path turns back across the walls it should keep clear
-/// of: the exact inset is cut instead, a loop for each part the inset splits the polygon into.
+/// a polygon's narrow parts, or outward past a narrow notch or gap, its corners' path turns back
+/// across the walls it should keep clear of (or reverses an edge into a bow-tie): the exact offset
+/// is cut instead, a loop for each piece it separates into.
 fn contour_paths(
     cont: &EvaluatedContour,
     offset: f64,
@@ -3895,11 +3956,15 @@ fn contour_paths(
     inside: bool,
     cut_dir: &str,
 ) -> Vec<ContourPath2D> {
-    if offset < 0.0 {
+    if offset.abs() > 1e-6 {
         if let Some(raw) = plain_polygon(cont) {
+            let inward = offset < 0.0;
+            let d = offset.abs();
             if let Some(path) = polygon_offset_path(&raw, offset) {
-                if !keeps_clear(&path, &raw, -offset) {
-                    return polygon_inset_loops(&raw, -offset)
+                if !keeps_clear(&path, &raw, d, inward)
+                    || !offset_edges_keep_direction(&raw, offset)
+                {
+                    return polygon_offset_loops(&raw, d, inward)
                         .into_iter()
                         .map(|p| place_path(p, transform, inside, cut_dir))
                         .collect();
