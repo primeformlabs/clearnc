@@ -4221,6 +4221,17 @@ fn contour_path(
                         ],
                     });
                 }
+            } else if let Some(bulged) = extract_polygon_bulged(it.fields.get("points")) {
+                let tess = tessellate_bulged_polygon(&bulged);
+                if let Some(path) = bulged_polygon_offset_path(&bulged, offset)
+                    .filter(|p| bulged_offset_stays_clear(p, &tess, offset))
+                {
+                    local_path = Some(path);
+                } else if tess.len() >= 3 {
+                    if let Some(path) = polygon_offset_path(&tess, offset) {
+                        local_path = Some(path);
+                    }
+                }
             } else {
                 let raw = extract_polygon_xy(it.fields.get("points"));
                 if raw.len() >= 3 {
@@ -4357,6 +4368,21 @@ fn offset_edges_keep_direction(raw: &[(f64, f64)], offset: f64) -> bool {
     })
 }
 
+fn contour_bulged_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64, f64)>> {
+    let it = cont
+        .items
+        .iter()
+        .rev()
+        .find(|it| matches!(it.kind.as_str(), "rect" | "circle" | "polygon"))?;
+    let slot = tuple_xy(it.fields.get("from")).is_some()
+        && tuple_xy(it.fields.get("to")).is_some()
+        && q_opt(it.fields.get("width")).is_some();
+    if it.kind != "polygon" || slot {
+        return None;
+    }
+    extract_polygon_bulged(it.fields.get("points"))
+}
+
 /// The closed paths `offset` from the contour, as `contour_path` places them. Offset inward past
 /// a polygon's narrow parts, or outward past a narrow notch or gap, its corners' path turns back
 /// across the walls it should keep clear of (or reverses an edge into a bow-tie): the exact offset
@@ -4368,6 +4394,14 @@ fn contour_paths(
     inside: bool,
     cut_dir: &str,
 ) -> Vec<ContourPath2D> {
+    if let Some(bulged) = contour_bulged_polygon(cont) {
+        let tess = tessellate_bulged_polygon(&bulged);
+        if let Some(path) = bulged_polygon_offset_path(&bulged, offset)
+            .filter(|p| bulged_offset_stays_clear(p, &tess, offset))
+        {
+            return vec![place_path(path, transform, inside, cut_dir)];
+        }
+    }
     if offset.abs() > 1e-6 {
         if let Some(raw) = plain_polygon(cont) {
             let inward = offset < 0.0;
@@ -4728,7 +4762,76 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
     None
 }
 
+/// Parse polygon vertices when any vertex carries a non-zero bulge `(x, y, bulge)`.
+/// Returns `None` for ordinary unbulged polygons so existing paths stay untouched.
+fn extract_polygon_bulged(v: Option<&EvalVal>) -> Option<Vec<(f64, f64, f64)>> {
+    let EvalVal::List(items) = v? else {
+        return None;
+    };
+    let mut raw = Vec::with_capacity(items.len());
+    let mut has_bulge = false;
+    for item in items {
+        if let EvalVal::Tuple(t) = item {
+            if t.len() >= 2 {
+                if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
+                    let b = t.get(2).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
+                    if b.abs() > 1e-9 {
+                        has_bulge = true;
+                    }
+                    raw.push((x.value, y.value, b));
+                }
+            }
+        }
+    }
+    (has_bulge && raw.len() >= 2).then_some(raw)
+}
+
+/// Center, radius, signed sweep (rad), and `ccw` for a bulged arc from `p0` to `p1`.
+/// Uses `cot(sweep / 2) = (1 - b^2) / (2b)`, exact for minor and major arcs alike.
+fn bulge_arc_geom(p0: (f64, f64), p1: (f64, f64), bulge: f64) -> Option<((f64, f64), f64, f64, bool)> {
+    if bulge.abs() <= 1e-9 {
+        return None;
+    }
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    if dx.hypot(dy) <= 1e-9 {
+        return None;
+    }
+    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+    let cx = 0.5 * (p0.0 + p1.0) - dy * k;
+    let cy = 0.5 * (p0.1 + p1.1) + dx * k;
+    let r = (p0.0 - cx).hypot(p0.1 - cy);
+    let sweep = 4.0 * bulge.atan();
+    Some(((cx, cy), r, sweep, bulge > 0.0))
+}
+
+/// Tessellate a bulged polygon every ~3° along curved edges for clearance/inset/CAD queries.
+fn tessellate_bulged_polygon(raw: &[(f64, f64, f64)]) -> Vec<(f64, f64)> {
+    let n = raw.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let (x0, y0, b) = raw[i];
+        let (x1, y1, _) = raw[(i + 1) % n];
+        pts.push((x0, y0));
+        if let Some(((cx, cy), r, sweep, _)) = bulge_arc_geom((x0, y0), (x1, y1), b) {
+            let a0 = (y0 - cy).atan2(x0 - cx);
+            let steps = ((sweep.abs().to_degrees() / 3.0).ceil() as usize).max(4);
+            for k in 1..steps {
+                let ang = a0 + sweep * (k as f64) / (steps as f64);
+                pts.push((cx + r * ang.cos(), cy + r * ang.sin()));
+            }
+        }
+    }
+    pts
+}
+
 fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
+    if let Some(bulged) = extract_polygon_bulged(v) {
+        return tessellate_bulged_polygon(&bulged);
+    }
     let mut out = Vec::new();
     if let Some(EvalVal::List(items)) = v {
         for item in items {
@@ -4738,6 +4841,343 @@ fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum BulgeOffsetPrim {
+    Line {
+        start: (f64, f64),
+        end: (f64, f64),
+        tan: (f64, f64),
+    },
+    Arc {
+        start: (f64, f64),
+        end: (f64, f64),
+        center: (f64, f64),
+        r: f64,
+        a0: f64,
+        sweep: f64,
+        ccw: bool,
+    },
+}
+
+impl BulgeOffsetPrim {
+    fn start(self) -> (f64, f64) {
+        match self {
+            Self::Line { start, .. } | Self::Arc { start, .. } => start,
+        }
+    }
+
+    fn end(self) -> (f64, f64) {
+        match self {
+            Self::Line { end, .. } | Self::Arc { end, .. } => end,
+        }
+    }
+
+    fn start_tan(self) -> (f64, f64) {
+        match self {
+            Self::Line { tan, .. } => tan,
+            Self::Arc { start, center, r, ccw, .. } => {
+                let (ux, uy) = ((start.0 - center.0) / r, (start.1 - center.1) / r);
+                if ccw { (-uy, ux) } else { (uy, -ux) }
+            }
+        }
+    }
+
+    fn end_tan(self) -> (f64, f64) {
+        match self {
+            Self::Line { tan, .. } => tan,
+            Self::Arc { end, center, r, ccw, .. } => {
+                let (ux, uy) = ((end.0 - center.0) / r, (end.1 - center.1) / r);
+                if ccw { (-uy, ux) } else { (uy, -ux) }
+            }
+        }
+    }
+
+    fn point_at(self, t: f64) -> (f64, f64) {
+        match self {
+            Self::Line { start, end, .. } => (
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            ),
+            Self::Arc { center, r, a0, sweep, .. } => {
+                let ang = a0 + sweep * t;
+                (center.0 + r * ang.cos(), center.1 + r * ang.sin())
+            }
+        }
+    }
+
+    fn param_of(self, p: (f64, f64)) -> Option<f64> {
+        match self {
+            Self::Line { start, end, .. } => {
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                let len2 = dx * dx + dy * dy;
+                if len2 < 1e-18 {
+                    return None;
+                }
+                Some(((p.0 - start.0) * dx + (p.1 - start.1) * dy) / len2)
+            }
+            Self::Arc { center, a0, sweep, ccw, .. } => {
+                let ang = (p.1 - center.1).atan2(p.0 - center.0);
+                let delta = if ccw {
+                    (ang - a0).rem_euclid(2.0 * PI)
+                } else {
+                    (a0 - ang).rem_euclid(2.0 * PI)
+                };
+                Some(delta / sweep.abs().max(1e-12))
+            }
+        }
+    }
+}
+
+/// Find the intersection point between two offset primitives nearest `hint` that lies within
+/// both primitives' `[0, 1]` parameter spans.
+fn intersect_bulge_prims(
+    prev: BulgeOffsetPrim,
+    cur: BulgeOffsetPrim,
+    hint: (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let mut candidates: Vec<(f64, f64)> = Vec::new();
+    match (prev, cur) {
+        (
+            BulgeOffsetPrim::Line { start: a0, end: a1, .. },
+            BulgeOffsetPrim::Line { start: b0, end: b1, .. },
+        ) => {
+            let (dax, day) = (a1.0 - a0.0, a1.1 - a0.1);
+            let (dbx, dby) = (b1.0 - b0.0, b1.1 - b0.1);
+            let det = dax * dby - day * dbx;
+            if det.abs() > 1e-12 {
+                let t = ((b0.0 - a0.0) * dby - (b0.1 - a0.1) * dbx) / det;
+                candidates.push((a0.0 + t * dax, a0.1 + t * day));
+            }
+        }
+        (
+            BulgeOffsetPrim::Line { start: l0, end: l1, .. },
+            BulgeOffsetPrim::Arc { center: c, r, .. },
+        )
+        | (
+            BulgeOffsetPrim::Arc { center: c, r, .. },
+            BulgeOffsetPrim::Line { start: l0, end: l1, .. },
+        ) => {
+            let (dx, dy) = (l1.0 - l0.0, l1.1 - l0.1);
+            let (fx, fy) = (l0.0 - c.0, l0.1 - c.1);
+            let qa = dx * dx + dy * dy;
+            let qb = 2.0 * (fx * dx + fy * dy);
+            let qc = fx * fx + fy * fy - r * r;
+            let disc = qb * qb - 4.0 * qa * qc;
+            if qa > 1e-18 && disc >= -1e-7 {
+                let sq = disc.max(0.0).sqrt();
+                for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                    candidates.push((l0.0 + t * dx, l0.1 + t * dy));
+                }
+            }
+        }
+        (
+            BulgeOffsetPrim::Arc { center: c1, r: r1, .. },
+            BulgeOffsetPrim::Arc { center: c2, r: r2, .. },
+        ) => {
+            let dx = c2.0 - c1.0;
+            let dy = c2.1 - c1.1;
+            let d = dx.hypot(dy);
+            if d > 1e-9 && d <= r1 + r2 + 1e-6 && d >= (r1 - r2).abs() - 1e-6 {
+                let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+                let h = (r1 * r1 - a * a).max(0.0).sqrt();
+                let mx = c1.0 + a * dx / d;
+                let my = c1.1 + a * dy / d;
+                let rx = -dy * (h / d);
+                let ry = dx * (h / d);
+                candidates.push((mx + rx, my + ry));
+                candidates.push((mx - rx, my - ry));
+            }
+        }
+    }
+
+    let mut best: Option<(f64, (f64, f64, f64, f64))> = None;
+    for p in candidates {
+        let Some(tp) = prev.param_of(p) else { continue };
+        let Some(tc) = cur.param_of(p) else { continue };
+        if (-1e-4..=1.0 + 1e-4).contains(&tp) && (-1e-4..=1.0 + 1e-4).contains(&tc) {
+            let d = (p.0 - hint.0).hypot(p.1 - hint.1);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, (p.0, p.1, tp.clamp(0.0, 1.0), tc.clamp(0.0, 1.0))));
+            }
+        }
+    }
+    best.map(|(_, res)| res)
+}
+
+/// Exact parallel-line & concentric-arc offset of a bulged polygon `(x, y, bulge)`, oriented CCW
+/// (positive `offset` = outward, negative = inward). Returns `None` if any arc collapses or a
+/// trimmed edge inverts, allowing fallback to exact tessellated polygon offsetting.
+fn bulged_polygon_offset_path(raw: &[(f64, f64, f64)], offset: f64) -> Option<ContourPath2D> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let tess = tessellate_bulged_polygon(raw);
+    if tess.len() < 3 {
+        return None;
+    }
+    let area2: f64 = (0..tess.len())
+        .map(|i| {
+            let j = (i + 1) % tess.len();
+            tess[i].0 * tess[j].1 - tess[j].0 * tess[i].1
+        })
+        .sum();
+    let ccw_raw: Vec<(f64, f64, f64)> = if area2 < 0.0 {
+        let n = raw.len();
+        (0..n)
+            .map(|k| {
+                let src = (n - 1 - k) % n;
+                let prev = (src + n - 1) % n;
+                (raw[src].0, raw[src].1, -raw[prev].2)
+            })
+            .collect()
+    } else {
+        raw.to_vec()
+    };
+
+    let n = ccw_raw.len();
+    let mut prims: Vec<BulgeOffsetPrim> = Vec::with_capacity(n);
+    for k in 0..n {
+        let p0 = (ccw_raw[k].0, ccw_raw[k].1);
+        let p1 = (ccw_raw[(k + 1) % n].0, ccw_raw[(k + 1) % n].1);
+        let bulge = ccw_raw[k].2;
+        if let Some((center, r, sweep, ccw)) = bulge_arc_geom(p0, p1, bulge) {
+            let r_off = if ccw { r + offset } else { r - offset };
+            if r_off <= 0.05 {
+                return None;
+            }
+            let scale = r_off / r;
+            let start = (center.0 + (p0.0 - center.0) * scale, center.1 + (p0.1 - center.1) * scale);
+            let end = (center.0 + (p1.0 - center.0) * scale, center.1 + (p1.1 - center.1) * scale);
+            let a0 = (start.1 - center.1).atan2(start.0 - center.0);
+            prims.push(BulgeOffsetPrim::Arc {
+                start,
+                end,
+                center,
+                r: r_off,
+                a0,
+                sweep,
+                ccw,
+            });
+        } else {
+            let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+            let len = dx.hypot(dy);
+            if len <= 1e-9 {
+                return None;
+            }
+            let tan = (dx / len, dy / len);
+            let nrm = (dy / len, -dx / len); // outward right normal for CCW polygon
+            let start = (p0.0 + offset * nrm.0, p0.1 + offset * nrm.1);
+            let end = (p1.0 + offset * nrm.0, p1.1 + offset * nrm.1);
+            prims.push(BulgeOffsetPrim::Line { start, end, tan });
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BulgeCornerArc {
+        from: (f64, f64),
+        to: (f64, f64),
+        center: (f64, f64),
+        ccw: bool,
+    }
+    let mut t_start = vec![0.0f64; n];
+    let mut t_end = vec![1.0f64; n];
+    // Optional corner rounding arc emitted BEFORE primitive `k` (connecting `prev` to `k`).
+    let mut corner_arc: Vec<Option<BulgeCornerArc>> = vec![None; n];
+
+    if offset.abs() > 1e-9 {
+        for k in 0..n {
+            let prev_idx = (k + n - 1) % n;
+            let prev = prims[prev_idx];
+            let cur = prims[k];
+            let ep = prev.end();
+            let sc = cur.start();
+            if (ep.0 - sc.0).hypot(ep.1 - sc.1) < 1e-4 {
+                continue; // Tangent join
+            }
+            let tp = prev.end_tan();
+            let tc = cur.start_tan();
+            let turn = tp.0 * tc.1 - tp.1 * tc.0;
+            let v = (ccw_raw[k].0, ccw_raw[k].1);
+            if (offset > 0.0 && turn > 1e-6) || (offset < 0.0 && turn < -1e-6) {
+                // Offset diverges around vertex `v`: connect with exact tangent corner arc about `v`.
+                corner_arc[k] = Some(BulgeCornerArc {
+                    from: ep,
+                    to: sc,
+                    center: v,
+                    ccw: offset > 0.0,
+                });
+            } else {
+                // Offset converges into corner: trim both primitives to their exact intersection.
+                let hint = (0.5 * (ep.0 + sc.0), 0.5 * (ep.1 + sc.1));
+                let (_ix, _iy, t_p, t_c) = intersect_bulge_prims(prev, cur, hint)?;
+                t_end[prev_idx] = t_p;
+                t_start[k] = t_c;
+            }
+        }
+    }
+
+    for k in 0..n {
+        if t_start[k] >= t_end[k] - 1e-5 {
+            return None; // Edge/arc inverted or collapsed
+        }
+    }
+
+    let start = if let Some(ref ca) = corner_arc[0] {
+        ca.from
+    } else {
+        prims[0].point_at(t_start[0])
+    };
+    let mut segs: Vec<PathSeg2D> = Vec::with_capacity(n * 2);
+    for k in 0..n {
+        if let Some(ref ca) = corner_arc[k] {
+            segs.push(PathSeg2D::Arc {
+                to: ca.to,
+                center: ca.center,
+                ccw: ca.ccw,
+            });
+        }
+        let to = prims[k].point_at(t_end[k]);
+        match prims[k] {
+            BulgeOffsetPrim::Line { .. } => segs.push(PathSeg2D::Line { to }),
+            BulgeOffsetPrim::Arc { center, ccw, .. } => segs.push(PathSeg2D::Arc { to, center, ccw }),
+        }
+    }
+    if let Some(PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. }) = segs.last_mut() {
+        *to = start;
+    }
+    Some(ContourPath2D { start, segs })
+}
+
+/// Verify that a bulged offset path stays on the intended side of the tessellated boundary and
+/// maintains `|offset|` clearance (within 3°-tessellation sagitta tolerance).
+fn bulged_offset_stays_clear(path: &ContourPath2D, tess: &[(f64, f64)], offset: f64) -> bool {
+    let d = offset.abs();
+    if d < 1e-6 || tess.len() < 3 {
+        return true;
+    }
+    let want_inside = offset < 0.0;
+    let tol = 0.025;
+    for (from, seg) in path.elements() {
+        let n = match seg {
+            PathSeg2D::Line { to } => (((to.0 - from.0).hypot(to.1 - from.1) / 0.5).ceil() as usize).max(2),
+            PathSeg2D::Arc { to, center, ccw } => {
+                let sweep = PathSeg2D::arc_angles(from, center, to, ccw).2.abs();
+                ((sweep.to_degrees() / 3.0).ceil() as usize).max(4)
+            }
+        };
+        for k in 0..=n {
+            let p = seg.point_at(from, k as f64 / n as f64);
+            if point_inside_polygon(p, tess) != want_inside {
+                return false;
+            }
+            if point_clearance(p, tess) < d - tol {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// A corner of an offset polygon: where its offset edges meet, or, about a corner they are offset
