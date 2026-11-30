@@ -2140,6 +2140,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
                                         .filter_map(|ic| contour_path(ic, tr + leave_w, &op.transform, false, cut_dir))
+                                        .flat_map(|ip| island_loop_inside_wall(&ip, &wall_pts).unwrap_or_else(|| vec![ip]))
                                         .collect();
 
                                     let mut z_cur = z_top;
@@ -2909,6 +2910,185 @@ fn emit_contour_path_moves(
             }
         }
     }
+}
+
+impl PathSeg2D {
+    fn end(&self) -> (f64, f64) {
+        match *self {
+            PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+        }
+    }
+
+    /// An arc's radius, start angle and signed sweep, from the point it starts at.
+    fn arc_angles(
+        from: (f64, f64),
+        center: (f64, f64),
+        to: (f64, f64),
+        ccw: bool,
+    ) -> (f64, f64, f64) {
+        let r = (from.0 - center.0).hypot(from.1 - center.1);
+        let a0 = (from.1 - center.1).atan2(from.0 - center.0);
+        let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+        let mut sweep = (if ccw { a1 - a0 } else { a0 - a1 }).rem_euclid(2.0 * PI);
+        if sweep < 1e-9 {
+            sweep = 2.0 * PI;
+        }
+        (r, a0, if ccw { sweep } else { -sweep })
+    }
+
+    /// The point a fraction `t` of the way along the segment, which starts at `from`.
+    fn point_at(&self, from: (f64, f64), t: f64) -> (f64, f64) {
+        if t <= 0.0 {
+            return from;
+        }
+        if t >= 1.0 {
+            return self.end();
+        }
+        match *self {
+            PathSeg2D::Line { to } => (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
+            PathSeg2D::Arc { to, center, ccw } => {
+                let (r, a0, sweep) = Self::arc_angles(from, center, to, ccw);
+                let a = a0 + sweep * t;
+                (center.0 + r * a.cos(), center.1 + r * a.sin())
+            }
+        }
+    }
+
+    fn length(&self, from: (f64, f64)) -> f64 {
+        match *self {
+            PathSeg2D::Line { to } => (to.0 - from.0).hypot(to.1 - from.1),
+            PathSeg2D::Arc { to, center, ccw } => {
+                let (r, _, sweep) = Self::arc_angles(from, center, to, ccw);
+                r * sweep.abs()
+            }
+        }
+    }
+
+    /// Pushes the fractions along the segment, which starts at `from`, where it crosses the edge
+    /// from `a` to `b`.
+    fn crossings(&self, from: (f64, f64), a: (f64, f64), b: (f64, f64), ts: &mut Vec<f64>) {
+        let e = (b.0 - a.0, b.1 - a.1);
+        match *self {
+            PathSeg2D::Line { to } => {
+                let d = (to.0 - from.0, to.1 - from.1);
+                let den = d.0 * e.1 - d.1 * e.0;
+                if den.abs() < 1e-12 {
+                    return;
+                }
+                let w = (a.0 - from.0, a.1 - from.1);
+                let t = (w.0 * e.1 - w.1 * e.0) / den;
+                let s = (w.0 * d.1 - w.1 * d.0) / den;
+                if t > 0.0 && t < 1.0 && (0.0..=1.0).contains(&s) {
+                    ts.push(t);
+                }
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let (r, a0, sweep) = Self::arc_angles(from, center, to, ccw);
+                let f = (a.0 - center.0, a.1 - center.1);
+                let qa = e.0 * e.0 + e.1 * e.1;
+                let qb = 2.0 * (f.0 * e.0 + f.1 * e.1);
+                let qc = f.0 * f.0 + f.1 * f.1 - r * r;
+                let disc = qb * qb - 4.0 * qa * qc;
+                if qa < 1e-18 || disc < 0.0 {
+                    return;
+                }
+                let sq = disc.sqrt();
+                for s in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                    if (0.0..=1.0).contains(&s) {
+                        let ang = (a.1 + s * e.1 - center.1).atan2(a.0 + s * e.0 - center.0);
+                        let t = ((ang - a0) * sweep.signum()).rem_euclid(2.0 * PI) / sweep.abs();
+                        if t > 0.0 && t < 1.0 {
+                            ts.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `p` lies inside the polygon, or on its edge.
+fn point_inside_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    for k in 0..poly.len() {
+        let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+        let e = (b.0 - a.0, b.1 - a.1);
+        let len2 = (e.0 * e.0 + e.1 * e.1).max(1e-18);
+        let s = (((p.0 - a.0) * e.0 + (p.1 - a.1) * e.1) / len2).clamp(0.0, 1.0);
+        if (a.0 + s * e.0 - p.0).hypot(a.1 + s * e.1 - p.1) < 1e-4 {
+            return true;
+        }
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * e.0 / e.1 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The stretches of a closed island loop along which the cutter stays inside the pocket's wall,
+/// the polygon its wall pass follows, in cutting order; `None` when the whole loop is inside, so
+/// it is cut whole. An island closer to the wall than the cutter's diameter puts part of its loop
+/// past the wall, where it would cut into it: that part is left out, and the strip between island
+/// and wall, too narrow for this cutter, is left for a smaller one.
+fn island_loop_inside_wall(
+    path: &ContourPath2D,
+    wall: &[(f64, f64)],
+) -> Option<Vec<ContourPath2D>> {
+    if wall.len() < 3 {
+        return None;
+    }
+    // Split each segment where it crosses the wall, and mark each piece inside or not.
+    let mut pieces: Vec<((f64, f64), PathSeg2D, bool)> = Vec::new();
+    let mut cur = path.start;
+    for seg in &path.segs {
+        let mut ts = vec![0.0, 1.0];
+        for k in 0..wall.len() {
+            seg.crossings(cur, wall[k], wall[(k + 1) % wall.len()], &mut ts);
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        for t in ts.windows(2) {
+            let to = seg.point_at(cur, t[1]);
+            let piece = match *seg {
+                PathSeg2D::Line { .. } => PathSeg2D::Line { to },
+                PathSeg2D::Arc { center, ccw, .. } => PathSeg2D::Arc { to, center, ccw },
+            };
+            let inside = point_inside_polygon(seg.point_at(cur, (t[0] + t[1]) / 2.0), wall);
+            pieces.push((seg.point_at(cur, t[0]), piece, inside));
+        }
+        cur = seg.end();
+    }
+    // Start at a piece outside, so that no stretch inside runs across the loop's start.
+    let first_out = pieces.iter().position(|p| !p.2)?;
+    pieces.rotate_left(first_out);
+    let mut runs = Vec::new();
+    let mut run: Option<ContourPath2D> = None;
+    for (from, piece, inside) in pieces {
+        if inside {
+            match run.as_mut() {
+                Some(r) => r.segs.push(piece),
+                None => {
+                    run = Some(ContourPath2D {
+                        start: from,
+                        segs: vec![piece],
+                    })
+                }
+            }
+        } else if let Some(r) = run.take() {
+            runs.push(r);
+        }
+    }
+    runs.extend(run);
+    runs.retain(|r| {
+        let mut at = r.start;
+        let mut len = 0.0;
+        for seg in &r.segs {
+            len += seg.length(at);
+            at = seg.end();
+        }
+        len > 0.05
+    });
+    Some(runs)
 }
 
 fn contour_path(
