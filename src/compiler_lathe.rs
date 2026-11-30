@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram};
+use crate::lathe_path;
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::units::Dimension;
 use crate::validator::{od_dia_at_z, parse_iso_metric};
@@ -122,27 +123,40 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                     "turn_finish" => {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_od_profile = Some(prof);
-                            if let Some(first) = prof.segments.first() {
-                                moves.push(Move { kind: "rapid".into(), dia: Some(first.dia_mm + 2.0 * clr_r), z: Some(first.z_mm + clr_z), ..base.clone() });
-                                moves.push(Move { kind: "linear".into(), dia: Some(first.dia_mm), z: Some(first.z_mm), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                for seg in &prof.segments[1..] {
-                                    let kind = if seg.kind == "arc" && seg.radius_mm.is_some() {
-                                        if seg.direction.as_deref() == Some("ccw") { "arc_ccw" } else { "arc_cw" }
-                                    } else {
-                                        "linear"
+                            // The insert's nose, not its imaginary tip, runs along the profile, its
+                            // corner chamfers and fillets included (crate::lathe_path).
+                            let nose_r = prog
+                                .tools
+                                .get(&tool_name)
+                                .and_then(|t| t.get("nose_rad"))
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value)
+                                .unwrap_or(0.0);
+                            let segs = lathe_path::explicit(prof);
+                            let path = lathe_path::nose_compensated(&segs, nose_r)
+                                .or_else(|| lathe_path::nose_compensated(&segs, 0.0));
+                            if let Some((start, path_moves)) = path {
+                                let (d0, z0) = (2.0 * start.r, start.z);
+                                moves.push(Move { kind: "rapid".into(), dia: Some(d0 + 2.0 * clr_r), z: Some(z0 + clr_z), ..base.clone() });
+                                moves.push(Move { kind: "linear".into(), dia: Some(d0), z: Some(z0), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                for pm in &path_moves {
+                                    let (kind, r) = match pm.arc {
+                                        Some((rad, true)) => ("arc_cw", Some(rad)),
+                                        Some((rad, false)) => ("arc_ccw", Some(rad)),
+                                        None => ("linear", None),
                                     };
                                     moves.push(Move {
                                         kind: kind.into(),
-                                        dia: Some(seg.dia_mm),
-                                        z: Some(seg.z_mm),
-                                        r: seg.radius_mm,
+                                        dia: Some(2.0 * pm.to.r),
+                                        z: Some(pm.to.z),
+                                        r,
                                         feed: Some(feed),
                                         feed_mode: Some(fmode.clone()),
                                         ..base.clone()
                                     });
                                 }
-                                let last = prof.segments.last().unwrap();
-                                moves.push(Move { kind: "rapid".into(), dia: Some(last.dia_mm + 2.0 * clr_r), z: Some(last.z_mm + clr_z), ..base.clone() });
+                                let last = path_moves.last().map(|m| m.to).unwrap_or(start);
+                                moves.push(Move { kind: "rapid".into(), dia: Some(2.0 * last.r + 2.0 * clr_r), z: Some(last.z + clr_z), ..base.clone() });
                             }
                         }
                     }

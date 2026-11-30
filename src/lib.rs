@@ -8,6 +8,7 @@ pub mod compiler_mill5;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
+pub mod lathe_path;
 pub mod lexer;
 pub mod motion;
 pub mod optimizer;
