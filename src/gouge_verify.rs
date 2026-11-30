@@ -83,9 +83,25 @@ fn build_tool_number_lookup(
 }
 
 fn parse_step_comment(line: &str) -> Option<usize> {
-    let upper = line.to_ascii_uppercase();
-    let pos = upper.find("STEP ")?;
-    let rest = &upper[pos + 5..];
+    let trimmed = line.trim_start();
+    let comment_body = if let Some(rest) = trimmed.strip_prefix('(') {
+        rest.trim_start()
+    } else if let Some(rest) = trimmed.strip_prefix(';') {
+        rest.trim_start()
+    } else {
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(pos) = upper.find("(STEP ") {
+            &trimmed[pos + 1..]
+        } else if let Some(pos) = upper.find("; STEP ") {
+            &trimmed[pos + 2..]
+        } else if let Some(pos) = upper.find(";STEP ") {
+            &trimmed[pos + 1..]
+        } else {
+            return None;
+        }
+    };
+    let upper = comment_body.to_ascii_uppercase();
+    let rest = upper.strip_prefix("STEP ")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
@@ -93,52 +109,333 @@ fn parse_step_comment(line: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-fn parse_gcode_words(line: &str) -> Vec<(char, f64)> {
-    // Strip (...) comments and ;... comments
-    let mut clean = String::with_capacity(line.len());
-    let mut in_paren = false;
-    for ch in line.chars() {
-        if ch == ';' && !in_paren {
+#[derive(Debug, Default)]
+struct ParsedGougeLine {
+    words: Vec<(char, f64)>,
+    /// Fractional G-codes such as `(5, 1)` for `G05.1`, `(43, 4)` for `G43.4`, `(68, 2)` for `G68.2`.
+    g_sub_codes: Vec<(i32, i32)>,
+    /// Multi-letter Siemens keywords (`SUPA`, `DIAMON`, `DIAMOF`, `MCALL`, `TRAFOOF`).
+    siemens_keywords: Vec<String>,
+    /// Siemens cycle/transform calls (`CYCLE81`..`CYCLE84`, `CYCLE832`, `CYCLE800`, `CYCLE99`, `CYCLE951`, `CYCLE952`, `TRAORI`).
+    cycle_calls: Vec<String>,
+    /// Siemens `CR=<radius>` arc radius word.
+    cr: Option<f64>,
+    /// Siemens `LIMS=<rpm>` CSS clamp word.
+    lims: Option<f64>,
+    /// Siemens quoted named tool word (`T="ENDMILL_10"`).
+    named_tool: Option<String>,
+}
+
+impl ParsedGougeLine {
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+            && self.g_sub_codes.is_empty()
+            && self.siemens_keywords.is_empty()
+            && self.cycle_calls.is_empty()
+            && self.cr.is_none()
+            && self.lims.is_none()
+            && self.named_tool.is_none()
+    }
+
+    fn has_siemens_keyword(&self, kw: &str) -> bool {
+        self.siemens_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(kw))
+    }
+}
+
+fn pop_trailing_siemens_call(code: &mut String) -> Option<String> {
+    let trimmed_end = code.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let bytes = trimmed_end.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == bytes.len() {
+        return None;
+    }
+    let ident = &trimmed_end[start..];
+    let upper = ident.to_ascii_uppercase();
+    let is_cycle = upper.starts_with("CYCLE")
+        && upper.len() > 5
+        && upper[5..].bytes().all(|b| b.is_ascii_digit());
+    if is_cycle || upper == "TRAORI" {
+        code.truncate(start);
+        Some(upper)
+    } else {
+        None
+    }
+}
+
+fn is_siemens_drilling_cycle(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("CYCLE") {
+        if let Ok(num) = rest.parse::<u32>() {
+            return (81..=89).contains(&num);
+        }
+    }
+    false
+}
+
+fn resolve_named_tool(
+    prog: &ExpandedProgram,
+    tool_lookup: &HashMap<usize, String>,
+    name: &str,
+) -> Option<String> {
+    if prog.tools.contains_key(name) {
+        return Some(name.to_string());
+    }
+    if let Some(k) = prog.tools.keys().find(|k| k.eq_ignore_ascii_case(name)) {
+        return Some(k.clone());
+    }
+    let numeric = name.trim_start_matches(['T', 't']);
+    if let Ok(num) = numeric.parse::<usize>() {
+        if let Some(t) = tool_lookup.get(&num) {
+            return Some(t.clone());
+        }
+    }
+    None
+}
+
+fn decode_lathe_tool_station(raw_t: usize) -> usize {
+    if raw_t >= 10_000 {
+        (raw_t / 100) % 100
+    } else if raw_t >= 100 {
+        raw_t / 100
+    } else {
+        raw_t
+    }
+}
+
+fn arc_ij_from_radius(
+    from: (f64, f64),
+    to: (f64, f64),
+    ccw: bool,
+    r_val: f64,
+) -> Option<(f64, f64)> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let chord = dx.hypot(dy);
+    if chord < 1e-6 {
+        return None;
+    }
+    let rad = r_val.abs().max(chord * 0.5);
+    let h = (rad * rad - 0.25 * chord * chord).max(0.0).sqrt();
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let mx = 0.5 * (from.0 + to.0);
+    let my = 0.5 * (from.1 + to.1);
+    // CCW short arc (r > 0) has center to the left (+n); CW short arc to the right (-n).
+    // Negative R selects the complementary (> 180°) arc.
+    let sign = match (ccw, r_val >= 0.0) {
+        (true, true) | (false, false) => 1.0,
+        (true, false) | (false, true) => -1.0,
+    };
+    let cx = mx + sign * nx * h;
+    let cy = my + sign * ny * h;
+    Some((cx - from.0, cy - from.1))
+}
+
+fn parse_gouge_line(line: &str) -> ParsedGougeLine {
+    let mut out = ParsedGougeLine::default();
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('%')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('#')
+    {
+        return out;
+    }
+    let upper_prefix = trimmed.to_ascii_uppercase();
+    if upper_prefix.starts_with("IF ") || upper_prefix.starts_with("IF[") {
+        return out;
+    }
+
+    // Strip (...) comments and ;... comments while preserving Siemens CYCLExxx(...) / TRAORI(...)
+    // calls and quoted tool names like T="ENDMILL_10".
+    let mut code = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            code.push(ch);
+            if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quote = true;
+            code.push(ch);
+            continue;
+        }
+        if ch == ';' {
             break;
         }
         if ch == '(' {
-            in_paren = true;
-            continue;
-        }
-        if ch == ')' {
-            in_paren = false;
-            continue;
-        }
-        if !in_paren {
-            clean.push(ch);
-        }
-    }
-    let bytes = clean.as_bytes();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphabetic() {
-            let letter = (b as char).to_ascii_uppercase();
-            i += 1;
-            let start = i;
-            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                i += 1;
-            }
-            let mut has_digit = false;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                if bytes[i].is_ascii_digit() {
-                    has_digit = true;
+            if let Some(call_name) = pop_trailing_siemens_call(&mut code) {
+                let mut depth = 1i32;
+                let mut inner_quote = false;
+                for c2 in chars.by_ref() {
+                    if inner_quote {
+                        if c2 == '"' {
+                            inner_quote = false;
+                        }
+                        continue;
+                    }
+                    if c2 == '"' {
+                        inner_quote = true;
+                    } else if c2 == '(' {
+                        depth += 1;
+                    } else if c2 == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
                 }
-                i += 1;
-            }
-            if has_digit {
-                if let Ok(v) = clean[start..i].parse::<f64>() {
-                    out.push((letter, v));
+                out.cycle_calls.push(call_name);
+                code.push(' ');
+            } else {
+                for c2 in chars.by_ref() {
+                    if c2 == ')' {
+                        break;
+                    }
                 }
+                code.push(' ');
             }
         } else {
+            code.push(ch);
+        }
+    }
+
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        // Skip comma-prefixed words (e.g., Mitsubishi M80 `,R1`, `,S800`) so they never
+        // overwrite primary `R` or `S` words.
+        if bytes[i] == b',' {
+            i += 1;
+            if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+
+        // Check multi-letter Siemens keywords (`SUPA`, `DIAMON`, `DIAMOF`, `MCALL`, `TRAFOOF`)
+        // and key=value words (`CR=<rad>`, `LIMS=<rpm>`).
+        let mut alpha_end = i;
+        while alpha_end < bytes.len() && bytes[alpha_end].is_ascii_alphabetic() {
+            alpha_end += 1;
+        }
+        let alpha_len = alpha_end - i;
+        if alpha_len >= 2 {
+            let ident = code[i..alpha_end].to_ascii_uppercase();
+            if alpha_end < bytes.len() && bytes[alpha_end] == b'=' && (ident == "CR" || ident == "LIMS") {
+                let mut j = alpha_end + 1;
+                let num_start = j;
+                if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                    j += 1;
+                }
+                let mut has_digit = false;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                    if bytes[j].is_ascii_digit() {
+                        has_digit = true;
+                    }
+                    j += 1;
+                }
+                if has_digit {
+                    if let Ok(v) = code[num_start..j].parse::<f64>() {
+                        if ident == "CR" {
+                            out.cr = Some(v);
+                        } else {
+                            out.lims = Some(v);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+            if (alpha_end == bytes.len() || bytes[alpha_end].is_ascii_whitespace())
+                && matches!(
+                    ident.as_str(),
+                    "SUPA" | "DIAMON" | "DIAMOF" | "MCALL" | "TRAFOOF"
+                )
+            {
+                out.siemens_keywords.push(ident);
+                i = alpha_end;
+                continue;
+            }
+        }
+
+        let letter = (bytes[i] as char).to_ascii_uppercase();
+        i += 1;
+
+        // Siemens quoted named tool word: `T="ENDMILL_10"`
+        if letter == 'T' && i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let name_start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                let name = code[name_start..i].trim();
+                if !name.is_empty() {
+                    out.named_tool = Some(name.to_string());
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Skip Macro B variable reference (e.g. `X#101`) without misreading `#101`.
+        if i < bytes.len() && bytes[i] == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let start = i;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut has_digit = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            if bytes[i].is_ascii_digit() {
+                has_digit = true;
+            }
+            i += 1;
+        }
+        if has_digit {
+            if let Ok(v) = code[start..i].parse::<f64>() {
+                if letter == 'G' && (v - v.round()).abs() >= 1e-4 {
+                    let scaled = (v * 10.0).round() as i32;
+                    out.g_sub_codes.push((scaled / 10, scaled % 10));
+                } else {
+                    out.words.push((letter, v));
+                }
+            }
         }
     }
     out
@@ -412,8 +709,6 @@ fn find_gcode_line_in_step(
     coord_a: (&str, f64),
     coord_b: (&str, f64),
 ) -> usize {
-    let step_tag_paren = format!("(STEP {step_index}:");
-    let step_tag_semi = format!("; STEP {step_index}:");
     let mut in_step = false;
     let mut step_first_line = 1usize;
     let mut best_line = 1usize;
@@ -425,8 +720,8 @@ fn find_gcode_line_in_step(
     for (idx, raw) in nc_text.lines().enumerate() {
         let ln = idx + 1;
         let t = raw.trim();
-        if t.starts_with("(STEP ") || t.starts_with("; STEP ") {
-            in_step = t.starts_with(&step_tag_paren) || t.starts_with(&step_tag_semi);
+        if let Some(st) = parse_step_comment(t) {
+            in_step = st == step_index;
             if in_step && step_first_line == 1 {
                 step_first_line = ln;
             }
@@ -435,27 +730,40 @@ fn find_gcode_line_in_step(
         if !in_step {
             continue;
         }
-        // Strip comments
-        let code = t.split('(').next().unwrap_or("").split(';').next().unwrap_or("");
+        let parsed = parse_gouge_line(t);
+        if parsed.is_empty()
+            || parsed.has_siemens_keyword("SUPA")
+            || parsed.has_siemens_keyword("MCALL")
+            || !parsed.cycle_calls.is_empty()
+        {
+            continue;
+        }
         let mut saw_motion = false;
-        for tok in code.split_whitespace() {
-            if tok.starts_with("G01") || tok.starts_with("G1") || tok.starts_with("G02") || tok.starts_with("G2") || tok.starts_with("G03") || tok.starts_with("G3") {
-                saw_motion = true;
-            }
-            if let Some(rest) = tok.strip_prefix(coord_a.0) {
-                if let Ok(v) = rest.parse::<f64>() {
+        let mut skip = false;
+        let a_char = coord_a.0.chars().next().unwrap_or('X');
+        let b_char = coord_b.0.chars().next().unwrap_or('Y');
+        for &(letter, v) in &parsed.words {
+            match letter {
+                'G' => {
+                    let g = v.round() as i32;
+                    if matches!(g, 1 | 2 | 3) {
+                        saw_motion = true;
+                    } else if matches!(g, 5 | 28 | 30 | 53 | 187 | 234 | 254 | 255) {
+                        skip = true;
+                    }
+                }
+                c if c == a_char => {
                     cur_a = v;
                     saw_motion = true;
                 }
-            }
-            if let Some(rest) = tok.strip_prefix(coord_b.0) {
-                if let Ok(v) = rest.parse::<f64>() {
+                c if c == b_char => {
                     cur_b = v;
                     saw_motion = true;
                 }
+                _ => {}
             }
         }
-        if saw_motion && cur_a.is_finite() && cur_b.is_finite() {
+        if !skip && saw_motion && cur_a.is_finite() && cur_b.is_finite() {
             let err = (cur_a - coord_a.1).hypot(cur_b - coord_b.1);
             if err < best_err {
                 best_err = err;
@@ -1337,6 +1645,7 @@ fn replay_mill3_gcode_gouges(
     let mut motion_mode: i32 = 0;
     let mut abs_mode = true;
     let mut g68_active = false;
+    let mut mcall_active = false;
     let mut cur_x = 0.0f64;
     let mut cur_y = 0.0f64;
     let mut cur_z = 25.0f64;
@@ -1346,26 +1655,74 @@ fn replay_mill3_gcode_gouges(
         if let Some(st) = parse_step_comment(raw_line) {
             step_index = st;
         }
-        let words = parse_gcode_words(raw_line);
-        if words.is_empty() {
+        let parsed = parse_gouge_line(raw_line);
+        if parsed.is_empty() {
             continue;
         }
 
-        let mut skip_line = false;
+        let has_supa = parsed.has_siemens_keyword("SUPA");
+        let has_mcall = parsed.has_siemens_keyword("MCALL");
+        let has_trafoof = parsed.has_siemens_keyword("TRAFOOF");
+        let has_diam = parsed.has_siemens_keyword("DIAMON") || parsed.has_siemens_keyword("DIAMOF");
+
+        let mut skip_line = has_supa || has_trafoof || has_diam || parsed.lims.is_some();
+
+        // Siemens MCALL / CYCLE81–CYCLE89 / CYCLE832 / CYCLE800 / TRAORI handling
+        if parsed.cycle_calls.iter().any(|c| is_siemens_drilling_cycle(c)) {
+            if has_mcall {
+                mcall_active = true;
+                motion_mode = 81;
+            }
+            skip_line = true;
+        } else if !parsed.cycle_calls.is_empty() {
+            // CYCLE832, CYCLE800, CYCLE951, CYCLE952, CYCLE99, TRAORI, etc.
+            skip_line = true;
+        } else if has_mcall {
+            // Bare `MCALL` cancels modal Siemens drilling/tapping cycle
+            mcall_active = false;
+            motion_mode = 80;
+            skip_line = true;
+        }
+
+        // Fractional G-codes (Syntec/Fanuc/Brother G05.1, 5-axis G68.2/G53.1/G43.4/G43.5, Wave 3 G33.1/G84.2)
+        for &(major, minor) in &parsed.g_sub_codes {
+            match (major, minor) {
+                (5, 1) | (53, 1) | (43, 4) | (43, 5) => skip_line = true,
+                (68, 2) => {
+                    g68_active = true;
+                    skip_line = true;
+                }
+                (33, 1) | (84, 2) => {
+                    motion_mode = 84;
+                    skip_line = true;
+                }
+                _ => {}
+            }
+        }
+
         let mut has_m06 = false;
+        let mut has_d_positive = false;
         let mut x_w: Option<f64> = None;
         let mut y_w: Option<f64> = None;
         let mut z_w: Option<f64> = None;
         let mut i_w: Option<f64> = None;
         let mut j_w: Option<f64> = None;
+        let mut r_w: Option<f64> = parsed.cr;
 
-        for &(letter, val) in &words {
+        if let Some(ref tname) = parsed.named_tool {
+            if let Some(resolved) = resolve_named_tool(prog, tool_lookup, tname) {
+                staged_tool = Some(resolved);
+            }
+        }
+
+        for &(letter, val) in &parsed.words {
             match letter {
                 'G' => {
                     let g = val.round() as i32;
                     match g {
                         0 | 1 | 2 | 3 => motion_mode = g,
-                        4 | 10 | 28 | 30 | 53 => skip_line = true,
+                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 70 | 71 | 130 | 131 | 187
+                        | 234 | 254 | 255 => skip_line = true,
                         68 => {
                             g68_active = true;
                             skip_line = true;
@@ -1374,22 +1731,31 @@ fn replay_mill3_gcode_gouges(
                             g68_active = false;
                             skip_line = true;
                         }
+                        74 | 77 | 78 | 81..=89 | 274 | 284 => motion_mode = g,
                         80 => motion_mode = 80,
-                        81..=89 => motion_mode = g,
                         90 => abs_mode = true,
                         91 => abs_mode = false,
+                        100 => {
+                            has_m06 = true;
+                            skip_line = true;
+                        }
                         _ => {}
                     }
                 }
-                'M' => {
-                    if val.round() as i32 == 6 {
-                        has_m06 = true;
-                    }
-                }
+                'M' => match val.round() as i32 {
+                    6 => has_m06 = true,
+                    29 => skip_line = true,
+                    _ => {}
+                },
                 'T' => {
-                    let tnum = val.round() as usize;
+                    let tnum = val.round().max(0.0) as usize;
                     if let Some(name) = tool_lookup.get(&tnum) {
                         staged_tool = Some(name.clone());
+                    }
+                }
+                'D' => {
+                    if val > 0.0 {
+                        has_d_positive = true;
                     }
                 }
                 'X' => x_w = Some(val),
@@ -1397,10 +1763,11 @@ fn replay_mill3_gcode_gouges(
                 'Z' => z_w = Some(val),
                 'I' => i_w = Some(val),
                 'J' => j_w = Some(val),
+                'R' => r_w = Some(val),
                 _ => {}
             }
         }
-        if has_m06 {
+        if has_m06 || (cur_tool.is_none() && has_d_positive) {
             if let Some(st) = staged_tool.clone() {
                 cur_tool = Some(st);
             }
@@ -1423,7 +1790,7 @@ fn replay_mill3_gcode_gouges(
             None => cur_z,
         };
 
-        let is_cut = matches!(motion_mode, 1 | 2 | 3);
+        let is_cut = !mcall_active && matches!(motion_mode, 1 | 2 | 3);
         let xy_dist = (next_x - cur_x).hypot(next_y - cur_y);
         let pure_up_retract = xy_dist < 1e-3 && next_z > cur_z + 1e-4;
 
@@ -1464,12 +1831,27 @@ fn replay_mill3_gcode_gouges(
                             3 => "arc_ccw",
                             _ => "linear",
                         };
+                        let (eff_i, eff_j) = if matches!(motion_mode, 2 | 3)
+                            && i_w.is_none()
+                            && j_w.is_none()
+                        {
+                            if let Some(rv) = r_w {
+                                match arc_ij_from_radius((cur_x, cur_y), (next_x, next_y), motion_mode == 3, rv) {
+                                    Some((ii, jj)) => (Some(ii), Some(jj)),
+                                    None => (i_w, j_w),
+                                }
+                            } else {
+                                (i_w, j_w)
+                            }
+                        } else {
+                            (i_w, j_w)
+                        };
                         let samples = sample_mill_move_2d(
                             (cur_x, cur_y, cur_z),
                             (next_x, next_y, next_z),
                             kind,
-                            i_w,
-                            j_w,
+                            eff_i,
+                            eff_j,
                         );
 
                         // Conservative floor & allowance across all ops sharing this (step, tool)
@@ -1664,6 +2046,8 @@ fn replay_lathe_gcode_gouges(
     let mut step_index: usize = 0;
     let mut cur_tool: Option<String> = None;
     let mut motion_mode: i32 = 0;
+    let mut diameter_mode = true;
+    let mut mcall_active = false;
     let mut cur_r = 50.0f64;
     let mut cur_z = 20.0f64;
 
@@ -1672,29 +2056,85 @@ fn replay_lathe_gcode_gouges(
         if let Some(st) = parse_step_comment(raw_line) {
             step_index = st;
         }
-        let words = parse_gcode_words(raw_line);
-        if words.is_empty() {
+        let parsed = parse_gouge_line(raw_line);
+        if parsed.is_empty() {
             continue;
         }
 
-        let mut skip_line = false;
+        // Siemens diameter/radius programming mode
+        if parsed.has_siemens_keyword("DIAMON") {
+            diameter_mode = true;
+        }
+        if parsed.has_siemens_keyword("DIAMOF") {
+            diameter_mode = false;
+        }
+
+        let has_supa = parsed.has_siemens_keyword("SUPA");
+        let has_mcall = parsed.has_siemens_keyword("MCALL");
+        let mut skip_line = has_supa || parsed.has_siemens_keyword("TRAFOOF");
+
+        // Siemens MCALL / CYCLE81–CYCLE89 (centerline tapping/drilling) / CYCLE832 / CYCLE99 / CYCLE951 / CYCLE952
+        if parsed.cycle_calls.iter().any(|c| is_siemens_drilling_cycle(c)) {
+            if has_mcall {
+                mcall_active = true;
+                motion_mode = 84;
+            }
+            skip_line = true;
+        } else if !parsed.cycle_calls.is_empty() {
+            skip_line = true;
+        } else if has_mcall {
+            mcall_active = false;
+            motion_mode = 80;
+            skip_line = true;
+        }
+
+        for &(major, minor) in &parsed.g_sub_codes {
+            if matches!((major, minor), (5, 1) | (33, 1) | (84, 2)) {
+                skip_line = true;
+            }
+        }
+
+        if let Some(ref tname) = parsed.named_tool {
+            if let Some(resolved) = resolve_named_tool(prog, tool_lookup, tname) {
+                cur_tool = Some(resolved);
+            }
+        }
+
         let mut x_w: Option<f64> = None;
         let mut z_w: Option<f64> = None;
-        let mut r_w: Option<f64> = None;
+        let mut r_w: Option<f64> = parsed.cr;
 
-        for &(letter, val) in &words {
+        for &(letter, val) in &parsed.words {
             match letter {
                 'G' => {
                     let g = val.round() as i32;
                     match g {
                         0 | 1 | 2 | 3 => motion_mode = g,
-                        4 | 28 | 30 | 50 | 53 | 70..=76 | 92 => skip_line = true,
+                        // Single-pass threading (ISO G32 / Siemens G33)
+                        32 | 33 => {
+                            motion_mode = g;
+                            skip_line = true;
+                        }
+                        // Centerline lathe tapping/drilling canned cycles (G80..G89)
+                        80 => {
+                            motion_mode = 80;
+                            skip_line = true;
+                        }
+                        81..=89 => {
+                            motion_mode = g;
+                            skip_line = true;
+                        }
+                        // Non-contour/cycle/home/smoothing blocks (includes Haas 1-line G74,
+                        // G53 home, G187/G234/G254/G255, Siemens G71 metric / G75 home, Fanuc G70..G76/G92)
+                        4 | 5 | 28 | 30 | 50 | 53 | 70..=76 | 92 | 187 | 234 | 254 | 255 => {
+                            skip_line = true;
+                        }
                         _ => {}
                     }
                 }
                 'T' => {
-                    let raw_t = val.round() as usize;
-                    let station = if raw_t >= 100 { raw_t / 100 } else { raw_t };
+                    let raw_t = val.round().max(0.0) as usize;
+                    let station = decode_lathe_tool_station(raw_t);
                     if let Some(name) = tool_lookup.get(&station) {
                         cur_tool = Some(name.clone());
                     }
@@ -1710,10 +2150,12 @@ fn replay_lathe_gcode_gouges(
             continue;
         }
 
-        let next_r = x_w.map(|d| d * 0.5).unwrap_or(cur_r);
+        let next_r = x_w
+            .map(|x| if diameter_mode { x * 0.5 } else { x })
+            .unwrap_or(cur_r);
         let next_z = z_w.unwrap_or(cur_z);
 
-        let is_cut = matches!(motion_mode, 1 | 2 | 3);
+        let is_cut = !mcall_active && matches!(motion_mode, 1 | 2 | 3);
         if is_cut && step_index > 0 {
             if let Some(step) = exp_setup.steps.iter().find(|s| s.index == step_index) {
                 let ops: Vec<&ExpandedOp> = step
@@ -1860,5 +2302,87 @@ fn replay_lathe_gcode_gouges(
 
         cur_r = next_r;
         cur_z = next_z;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_siemens_haas_and_syntec_dialect_lines_cleanly() {
+        // Siemens program header must be ignored completely (no accidental S1/X10 words)
+        let hdr = parse_gouge_line("%_N_BRACKET_X10_S1_MPF");
+        assert!(hdr.is_empty());
+
+        // Siemens semicolon comment & step comment
+        assert_eq!(parse_step_comment("; STEP 2: ROUGH POCKET"), Some(2));
+        assert_eq!(parse_step_comment(";STEP 3: FINISH OD"), Some(3));
+        assert_eq!(parse_step_comment("(STEP 4: TAP HOLES)"), Some(4));
+        assert!(parse_gouge_line("; G01 X100. Z-50.").is_empty());
+
+        // Siemens SUPA, DIAMON/DIAMOF, LIMS=, CR=, T="name", MCALL CYCLE81..84, CYCLE832
+        let supa = parse_gouge_line("SUPA G00 Z0. D0 ; HOME");
+        assert!(supa.has_siemens_keyword("SUPA"));
+        assert!(supa.words.contains(&('Z', 0.0)));
+
+        let diam = parse_gouge_line("G18 G40 G90 G71 G95 DIAMON");
+        assert!(diam.has_siemens_keyword("DIAMON"));
+
+        let lims = parse_gouge_line("G96 S200 M3 LIMS=3000");
+        assert_eq!(lims.lims, Some(3000.0));
+
+        let cr = parse_gouge_line("G02 X30. Z-15. CR=2.5 F0.12");
+        assert_eq!(cr.cr, Some(2.5));
+        assert!(cr.words.contains(&('X', 30.0)));
+        assert!(cr.words.contains(&('Z', -15.0)));
+
+        let named_t = parse_gouge_line("T=\"EM10_X5\" M6 ; MUST NOT PARSE M10 OR X5");
+        assert_eq!(named_t.named_tool.as_deref(), Some("EM10_X5"));
+        assert_eq!(named_t.words, vec![('M', 6.0)]);
+
+        let mcall_c84 = parse_gouge_line(
+            "MCALL CYCLE84(50., 0., 2., -20., , 0., 3, , 1.25, 0., 600., 1200.) ; TAP",
+        );
+        assert!(mcall_c84.has_siemens_keyword("MCALL"));
+        assert_eq!(mcall_c84.cycle_calls, vec!["CYCLE84".to_string()]);
+        assert!(mcall_c84.words.is_empty());
+
+        let mcall_off = parse_gouge_line("MCALL");
+        assert!(mcall_off.has_siemens_keyword("MCALL"));
+        assert!(mcall_off.cycle_calls.is_empty());
+
+        let c832 = parse_gouge_line("CYCLE832(0.01, _FINISH, 1)");
+        assert_eq!(c832.cycle_calls, vec!["CYCLE832".to_string()]);
+        assert!(c832.words.is_empty());
+
+        // Syntec G05.1 Q1 E0.02 fractional G-code
+        let syntec = parse_gouge_line("G05.1 Q1 E0.02 (SYNTEC HSHP ON)");
+        assert_eq!(syntec.g_sub_codes, vec![(5, 1)]);
+        assert!(syntec.words.contains(&('Q', 1.0)));
+        assert!(syntec.words.contains(&('E', 0.02)));
+
+        // Mitsubishi comma words must not overwrite primary R
+        let m80 = parse_gouge_line("G99 G84 X10. Y20. Z-15. R2. F1000. ,R1 S800 ,S800");
+        assert!(m80.words.contains(&('R', 2.0)));
+        assert!(!m80.words.contains(&('R', 1.0)));
+
+        // Lathe tool station decoding: Siemens 1-digit, Fanuc/Haas 4-digit, Okuma 6-digit
+        assert_eq!(decode_lathe_tool_station(1), 1);
+        assert_eq!(decode_lathe_tool_station(101), 1);
+        assert_eq!(decode_lathe_tool_station(1204), 12);
+        assert_eq!(decode_lathe_tool_station(10201), 2);
+        assert_eq!(decode_lathe_tool_station(10101), 1);
+    }
+
+    #[test]
+    fn arc_ij_from_radius_computes_exact_quarter_circle_centers() {
+        let (i_ccw, j_ccw) = arc_ij_from_radius((1.0, 0.0), (0.0, 1.0), true, 1.0).unwrap();
+        assert!((i_ccw - (-1.0)).abs() < 1e-9);
+        assert!(j_ccw.abs() < 1e-9);
+
+        let (i_cw, j_cw) = arc_ij_from_radius((0.0, 1.0), (1.0, 0.0), false, 1.0).unwrap();
+        assert!(i_cw.abs() < 1e-9);
+        assert!((j_cw - (-1.0)).abs() < 1e-9);
     }
 }

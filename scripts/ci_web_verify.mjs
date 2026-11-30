@@ -87,9 +87,9 @@ async function verifyWasm() {
   const schema = JSON.parse(
     dec.decode(new Uint8Array(e.memory.buffer, e.clearnc_result_ptr(), e.clearnc_result_len()))
   );
-  if (!schema.engine_version || !Array.isArray(schema.machines) || schema.machines.length < 18) {
+  if (!schema.engine_version || !Array.isArray(schema.machines) || schema.machines.length < 42) {
     throw new Error(
-      `Invalid WASM schema: engine_version=${schema.engine_version}, machines=${schema.machines?.length}`
+      `Invalid WASM schema: engine_version=${schema.engine_version}, machines=${schema.machines?.length} (expected >= 42)`
     );
   }
 
@@ -124,8 +124,37 @@ async function verifyWasm() {
     passed++;
   }
 
+  const canonicalByFlavor = {
+    mill_3axis: examples.find((ex) => ex.id === 'sensor_bracket_mill3')?.source,
+    mill_5axis: examples.find((ex) => ex.id === 'manifold_5sided_mill5')?.source,
+    lathe: examples.find((ex) => ex.id === 'drive_shaft_lathe')?.source,
+    mill_turn: examples.find((ex) => ex.id === 'drive_hub_integrex_i200st')?.source,
+  };
+  let machinesVerified = 0;
+  for (const m of schema.machines) {
+    const src = canonicalByFlavor[m.flavor];
+    if (!src) {
+      throw new Error(`No canonical example found for machine '${m.id}' (flavor=${m.flavor})`);
+    }
+    const res = callJson('clearnc_compile', {
+      source: src,
+      controller: m.id,
+      optimize_tool_changes: true,
+      resolution: 'standard',
+    });
+    const gcOk = Boolean(res.gcode_verification?.ok);
+    const cols = res.simulation?.collision_count ?? -1;
+    const gouges = res.gcode_verification?.part_gouges_total ?? -1;
+    if (!res.ok || !gcOk || cols !== 0 || gouges !== 0) {
+      throw new Error(
+        `WASM verification failed for machine '${m.id}' (${m.flavor}): ok=${res.ok}, gcode_verify=${gcOk}, collisions=${cols}, gouges=${gouges}`
+      );
+    }
+    machinesVerified++;
+  }
+
   console.log(
-    `WASM v${schema.engine_version} verified: ${schema.machines.length} machines, ${passed}/${examples.length} examples (0 errors, 0 crashes, 0 gouges, ${(wasmBytes.length / 1024 / 1024).toFixed(2)} MB)`
+    `WASM v${schema.engine_version} verified: ${machinesVerified}/${schema.machines.length} machines, ${passed}/${examples.length} examples (0 errors, 0 crashes, 0 gouges, ${(wasmBytes.length / 1024 / 1024).toFixed(2)} MB)`
   );
 }
 

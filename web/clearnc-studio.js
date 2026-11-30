@@ -29,6 +29,43 @@ function formatCycleTime(seconds) {
   return m > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
 }
 
+const FLAVOR_META = [
+  { id: 'mill_3axis', shortLabel: '3-Axis', fullLabel: '3-Axis Milling' },
+  { id: 'mill_5axis', shortLabel: '5-Axis', fullLabel: '5-Axis Milling' },
+  { id: 'lathe', shortLabel: 'Lathe', fullLabel: 'CNC Lathe' },
+  { id: 'mill_turn', shortLabel: 'Mill-Turn', fullLabel: 'Multi-Tasking Mill-Turn' },
+];
+
+const DIALECT_ORDER = [
+  'fanuc',
+  'haas',
+  'siemens',
+  'mitsubishi',
+  'mazak',
+  'syntec',
+  'brother',
+  'okuma',
+  'heidenhain',
+  'linuxcnc',
+  'hurco',
+  'other',
+];
+
+const DIALECT_LABELS = {
+  fanuc: 'Fanuc',
+  haas: 'Haas',
+  siemens: 'Siemens',
+  mitsubishi: 'Mitsubishi',
+  mazak: 'Mazak',
+  syntec: 'Syntec',
+  brother: 'Brother',
+  okuma: 'Okuma',
+  heidenhain: 'Heidenhain',
+  linuxcnc: 'LinuxCNC',
+  hurco: 'Hurco',
+  other: 'Other',
+};
+
 export class ClearNCStudioElement extends HTMLElement {
   static get observedAttributes() {
     return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools', 'has-probe', 'pickup-mode'];
@@ -52,6 +89,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this._resolution = 'high';
     this._activeTab = 'timeline';
     this._selectedGcodeSetup = null;
+    this._machineDialectFilter = 'all';
+    this._pickerPreviewFlavor = null;
+    this._machineFocusIndex = -1;
 
     this.lastValidate = null;
     this.lastCompile = null;
@@ -401,11 +441,19 @@ export class ClearNCStudioElement extends HTMLElement {
                 <div class="machine-popover-head">
                   <div class="machine-popover-title">
                     <span data-el="machine-popover-heading">Target CNC Machine</span>
-                    <span data-el="machine-popover-count"></span>
+                    <span class="machine-popover-count" data-el="machine-popover-count"></span>
                   </div>
-                  <input type="search" class="machine-search" data-el="machine-search" placeholder="Search OEM, model, controller, G-code..." autocomplete="off" />
+                  <div class="machine-flavor-strip" data-el="machine-flavor-strip" role="tablist" aria-label="Machine Flavors"></div>
+                  <input type="search" class="machine-search" data-el="machine-search" placeholder="Search OEM, model, controller, G-code, taper..." autocomplete="off" />
+                  <div class="machine-dialect-pills" data-el="machine-dialect-pills" role="group" aria-label="Filter by Controller Dialect"></div>
                 </div>
+                <div class="machine-preview-notice" data-el="machine-preview-notice" style="display:none;"></div>
                 <div class="machine-popover-list" data-el="machine-popover-list" role="listbox"></div>
+                <div class="machine-popover-foot">
+                  <span><kbd class="kbd">&uarr;</kbd><kbd class="kbd">&darr;</kbd> navigate</span>
+                  <span><kbd class="kbd">Enter</kbd> select</span>
+                  <span><kbd class="kbd">Esc</kbd> close</span>
+                </div>
               </div>
             </div>
 
@@ -519,8 +567,12 @@ export class ClearNCStudioElement extends HTMLElement {
     this.machinePopoverEl = q('[data-el="machine-popover"]');
     this.machinePopoverHeadingEl = q('[data-el="machine-popover-heading"]');
     this.machinePopoverCountEl = q('[data-el="machine-popover-count"]');
+    this.machineFlavorStripEl = q('[data-el="machine-flavor-strip"]');
     this.machineSearchEl = q('[data-el="machine-search"]');
+    this.machineDialectPillsEl = q('[data-el="machine-dialect-pills"]');
+    this.machinePreviewNoticeEl = q('[data-el="machine-preview-notice"]');
     this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
+    this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
     this.statusPillEl = q('[data-el="status"]');
     this.statusTextEl = q('.status-text');
@@ -587,27 +639,70 @@ export class ClearNCStudioElement extends HTMLElement {
     });
 
     this.machineSearchEl.addEventListener('input', () => {
+      this._machineFocusIndex = -1;
       this._renderMachinePopoverList(this.machineSearchEl.value);
     });
 
-    this.machineSearchEl.addEventListener('keydown', (e) => {
+    this.machinePopoverEl.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         this._setMachinePickerOpen(false);
         this.machinePickerBtnEl.focus();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this._moveMachineFocus(1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        this._moveMachineFocus(-1);
+      } else if (e.key === 'Enter') {
+        const onFilterControl = e.target.closest('[data-dialect-filter], [data-flavor-tab]');
+        if (!onFilterControl) {
+          const items = this.machinePopoverListEl.querySelectorAll('.machine-item');
+          const target = items[this._machineFocusIndex] || items[0];
+          if (target?.dataset.machineId) {
+            e.preventDefault();
+            this._selectMachineFromPicker(target.dataset.machineId, target.dataset.machineFlavor);
+          }
+        }
+      }
+    });
+
+    this.machinePopoverListEl.addEventListener('mousemove', (e) => {
+      const item = e.target.closest('.machine-item');
+      if (!item) return;
+      const items = Array.from(this.machinePopoverListEl.querySelectorAll('.machine-item'));
+      const idx = items.indexOf(item);
+      if (idx !== -1 && idx !== this._machineFocusIndex) {
+        this._setMachineFocusIndex(idx, { scroll: false });
       }
     });
 
     this.machinePopoverEl.addEventListener('click', (e) => {
       e.stopPropagation();
+      const flavorTab = e.target.closest('[data-flavor-tab]');
+      if (flavorTab) {
+        const chosen = flavorTab.dataset.flavorTab;
+        const activeFlavor = this.programCtx.flavor || 'mill_3axis';
+        this._pickerPreviewFlavor = chosen === activeFlavor ? null : chosen;
+        this._machineDialectFilter = 'all';
+        this._machineFocusIndex = -1;
+        this._renderMachinePopoverList(this.machineSearchEl.value);
+        this.machineSearchEl.focus();
+        return;
+      }
+      const dialectBtn = e.target.closest('[data-dialect-filter]');
+      if (dialectBtn) {
+        this._machineDialectFilter = dialectBtn.dataset.dialectFilter || 'all';
+        this._machineFocusIndex = -1;
+        this._renderMachinePopoverList(this.machineSearchEl.value);
+        this.machineSearchEl.focus();
+        return;
+      }
       const item = e.target.closest('[data-machine-id]');
       if (!item) return;
       const id = item.dataset.machineId;
       if (id) {
-        this._controller = id;
-        this.controllerSelectEl.value = id;
-        this._renderMachinePickerButton();
-        this._setMachinePickerOpen(false);
-        this.compileNow();
+        this._selectMachineFromPicker(id, item.dataset.machineFlavor);
       }
     });
 
@@ -673,7 +768,8 @@ export class ClearNCStudioElement extends HTMLElement {
       if (!nc) return;
       const base = (this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
       const suffix = this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '';
-      this._downloadText(`${base}${suffix}.nc`, nc);
+      const ext = this._getActiveFileExtension();
+      this._downloadText(`${base}${suffix}${ext}`, nc);
     });
 
     // Clear trace
@@ -1081,13 +1177,153 @@ export class ClearNCStudioElement extends HTMLElement {
     return list.find((m) => m.id === id) || list.find((m) => m.default) || list[0] || null;
   }
 
+  _getDialectFamily(machine) {
+    const d = (machine?.dialect || '').toLowerCase();
+    if (d === 'fanuc_iso') return 'fanuc';
+    if (d === 'haas_ngc') return 'haas';
+    if (d === 'siemens_840d') return 'siemens';
+    if (d === 'mitsubishi_m80') return 'mitsubishi';
+    if (d === 'mazak_eia') return 'mazak';
+    if (d === 'syntec_turn' || d === 'syntec_mill') return 'syntec';
+    if (d === 'brother_speedio') return 'brother';
+    if (d === 'okuma_osp') return 'okuma';
+    if (d === 'heidenhain_tnc') return 'heidenhain';
+    if (d === 'linuxcnc') return 'linuxcnc';
+    if (d === 'hurco_winmax') return 'hurco';
+    const hay = `${machine?.id || ''} ${machine?.controller_display || ''} ${machine?.name || ''}`.toLowerCase();
+    if (hay.includes('fanuc')) return 'fanuc';
+    if (hay.includes('haas')) return 'haas';
+    if (hay.includes('siemens') || hay.includes('sinumerik')) return 'siemens';
+    if (hay.includes('mitsubishi')) return 'mitsubishi';
+    if (hay.includes('mazak') || hay.includes('mazatrol')) return 'mazak';
+    if (hay.includes('syntec')) return 'syntec';
+    if (hay.includes('brother') || hay.includes('speedio')) return 'brother';
+    if (hay.includes('okuma')) return 'okuma';
+    if (hay.includes('heidenhain')) return 'heidenhain';
+    if (hay.includes('linuxcnc') || hay.includes('pathpilot')) return 'linuxcnc';
+    if (hay.includes('hurco')) return 'hurco';
+    return 'other';
+  }
+
+  _getMachineFileExtension(machine) {
+    if (machine?.file_extension && typeof machine.file_extension === 'string' && machine.file_extension.startsWith('.')) {
+      return machine.file_extension;
+    }
+    const fam = this._getDialectFamily(machine);
+    if (fam === 'siemens') return '.mpf';
+    if (fam === 'okuma') return '.min';
+    if (fam === 'heidenhain') return '.h';
+    if (fam === 'linuxcnc') return '.ngc';
+    return '.nc';
+  }
+
+  _getActiveFileExtension() {
+    return this._getMachineFileExtension(this._getActiveMachineProfile());
+  }
+
+  _syncDownloadGcodeButton() {
+    if (!this.downloadGcodeBtnEl) return;
+    const ext = this._getActiveFileExtension();
+    this.downloadGcodeBtnEl.textContent = `Download ${ext}`;
+    this.downloadGcodeBtnEl.title = `Download compiled G-code (${ext})`;
+  }
+
+  _formatWorkEnvelope(kin) {
+    if (!kin || !kin.x_travel_mm || !kin.z_travel_mm) return null;
+    const fmt = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : String(Number(v.toFixed(1))));
+    if (kin.y_travel_mm > 0) {
+      return `${fmt(kin.x_travel_mm)}×${fmt(kin.y_travel_mm)}×${fmt(kin.z_travel_mm)} mm`;
+    }
+    return `X${fmt(kin.x_travel_mm)}×Z${fmt(kin.z_travel_mm)} mm`;
+  }
+
+  _formatKinematicsChip(kin) {
+    if (!kin || !kin.archetype) return null;
+    const fmtLim = (axis, lim) =>
+      Array.isArray(lim) && lim.length === 2 ? ` ${axis} ${lim[0]}°..${lim[1]}°` : '';
+    switch (kin.archetype) {
+      case 'trunnion_ac':
+        return `AC Trunnion${fmtLim('A', kin.a_limits_deg)}`;
+      case 'trunnion_bc':
+        return `BC Trunnion${fmtLim('B', kin.b_limits_deg)}`;
+      case 'head_table_bc':
+        return `BC Head-Table${fmtLim('B', kin.b_limits_deg)}`;
+      case 'integrex_mill_turn_bc':
+      case 'mill_turn_bc':
+        return `B/C Mill-Turn${fmtLim('B', kin.b_limits_deg)}`;
+      case 'hmc_4axis_b':
+        return '4-Ax HMC (B)';
+      case 'trunnion_ac_turn':
+        return `AC Trunnion+Turn${fmtLim('A', kin.a_limits_deg)}`;
+      default:
+        return null;
+    }
+  }
+
   _setMachinePickerOpen(open) {
     this.machinePickerEl.classList.toggle('is-open', open);
     this.machinePickerBtnEl.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) {
+      this._machineDialectFilter = 'all';
+      this._pickerPreviewFlavor = null;
+      this._machineFocusIndex = -1;
       this.machineSearchEl.value = '';
+      // Avoid clipping off the left edge when toolbar wraps on narrower viewports
+      const rect = this.machinePickerEl.getBoundingClientRect();
+      const popWidth = Math.min(460, window.innerWidth - 24);
+      const clipsLeft = rect.right - popWidth < 12;
+      this.machinePopoverEl.classList.toggle('align-left', clipsLeft);
       this._renderMachinePopoverList('');
       requestAnimationFrame(() => this.machineSearchEl.focus());
+    }
+  }
+
+  _setMachineFocusIndex(idx, { scroll = true } = {}) {
+    const items = this.machinePopoverListEl.querySelectorAll('.machine-item');
+    if (items.length === 0) {
+      this._machineFocusIndex = -1;
+      return;
+    }
+    const clamped = ((idx % items.length) + items.length) % items.length;
+    this._machineFocusIndex = clamped;
+    items.forEach((el, i) => {
+      el.classList.toggle('is-focused', i === clamped);
+    });
+    if (scroll) {
+      items[clamped].scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  _moveMachineFocus(delta) {
+    const items = this.machinePopoverListEl.querySelectorAll('.machine-item');
+    if (items.length === 0) return;
+    if (this._machineFocusIndex < 0) {
+      this._setMachineFocusIndex(delta > 0 ? 0 : items.length - 1, { scroll: true });
+    } else {
+      this._setMachineFocusIndex(this._machineFocusIndex + delta, { scroll: true });
+    }
+  }
+
+  _selectMachineFromPicker(id, targetFlavor) {
+    const activeFlavor = this.programCtx.flavor || 'mill_3axis';
+    if (!targetFlavor || targetFlavor === activeFlavor) {
+      this._controller = id;
+      this.controllerSelectEl.value = id;
+      this._renderMachinePickerButton();
+      this._setMachinePickerOpen(false);
+      this.compileNow();
+      return;
+    }
+    // Cross-flavor catalog selection: safely load a matching flavor example/template on the chosen machine
+    this._setMachinePickerOpen(false);
+    this._controller = id;
+    const matchEx = this.examples.find((ex) => ex.flavor === targetFlavor);
+    if (matchEx) {
+      this.exampleSelectEl.value = matchEx.id;
+      this.setSource(matchEx.source, { compile: true });
+    } else {
+      this.exampleSelectEl.value = '';
+      this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true });
     }
   }
 
@@ -1104,83 +1340,191 @@ export class ClearNCStudioElement extends HTMLElement {
           ? 'Shop-Proven'
           : 'Spec-Verified';
     this.machinePickerBtnEl.title = `${active.manufacturer} ${active.model} (${active.controller_display || active.id}) · ${active.certification_label || 'Verified'}`;
+    this._syncDownloadGcodeButton();
   }
 
   _renderMachinePopoverList(query) {
-    const flavor = this.programCtx.flavor || 'mill_3axis';
-    const list = this._getMachinesForFlavor(flavor);
-    const flavorLabel =
-      flavor === 'mill_5axis'
-        ? '5-Axis Milling'
-        : flavor === 'mill_turn'
-          ? 'Multi-Tasking Mill-Turn'
-          : flavor === 'lathe'
-            ? 'CNC Lathe'
-            : '3-Axis Milling';
-    this.machinePopoverHeadingEl.textContent = `${flavorLabel} Machines`;
-    this.machinePopoverCountEl.textContent = `${list.length} verified`;
+    const activeFlavor = this.programCtx.flavor || 'mill_3axis';
+    const targetFlavor = this._pickerPreviewFlavor || activeFlavor;
+    const isPreviewingOtherFlavor = targetFlavor !== activeFlavor;
+    const list = this._getMachinesForFlavor(targetFlavor);
+    const flavorMeta = FLAVOR_META.find((f) => f.id === targetFlavor) || FLAVOR_META[0];
+    const flavorLabel = flavorMeta.fullLabel;
 
+    // 1. Render compact 4-flavor catalog strip with live machine counts
+    if (this.machineFlavorStripEl) {
+      this.machineFlavorStripEl.innerHTML = FLAVOR_META.map((fm) => {
+        const count = this._getMachinesForFlavor(fm.id).length;
+        const isSelected = fm.id === targetFlavor;
+        const isCurrentProg = fm.id === activeFlavor;
+        return `<button type="button" class="machine-flavor-tab${isSelected ? ' active' : ''}${isCurrentProg ? ' is-current-program' : ''}" role="tab" aria-selected="${isSelected}" data-flavor-tab="${fm.id}" title="${escapeHtml(fm.fullLabel)} (${count} machines)">${escapeHtml(fm.shortLabel)} <span class="machine-flavor-count">${count}</span></button>`;
+      }).join('');
+    }
+
+    // 2. Compute dynamic controller dialect counts for targetFlavor
+    const dialectCounts = new Map();
+    for (const m of list) {
+      const fam = this._getDialectFamily(m);
+      dialectCounts.set(fam, (dialectCounts.get(fam) || 0) + 1);
+    }
+    if (this._machineDialectFilter !== 'all' && !dialectCounts.has(this._machineDialectFilter)) {
+      this._machineDialectFilter = 'all';
+    }
+    if (this.machineDialectPillsEl) {
+      const pills = [
+        `<button type="button" class="dialect-pill${this._machineDialectFilter === 'all' ? ' active' : ''}" data-dialect-filter="all">All <span class="dialect-pill-count">${list.length}</span></button>`,
+      ];
+      for (const fam of DIALECT_ORDER) {
+        const cnt = dialectCounts.get(fam);
+        if (!cnt) continue;
+        const isSel = this._machineDialectFilter === fam;
+        pills.push(
+          `<button type="button" class="dialect-pill${isSel ? ' active' : ''}" data-dialect-filter="${fam}">${escapeHtml(DIALECT_LABELS[fam] || fam)} <span class="dialect-pill-count">${cnt}</span></button>`
+        );
+      }
+      this.machineDialectPillsEl.innerHTML = pills.join('');
+    }
+
+    // 3. Cross-flavor preview notice
+    if (this.machinePreviewNoticeEl) {
+      if (isPreviewingOtherFlavor) {
+        this.machinePreviewNoticeEl.style.display = 'block';
+        this.machinePreviewNoticeEl.textContent = `Previewing ${flavorLabel} catalog — select a machine to load a ${flavorMeta.shortLabel} example on it.`;
+      } else {
+        this.machinePreviewNoticeEl.style.display = 'none';
+      }
+    }
+
+    // 4. Filter by dialect pill + search query
     const q = (query || '').trim().toLowerCase();
-    const matched = q
-      ? list.filter((m) => {
-          const hay = [
-            m.id,
-            m.name,
-            m.manufacturer,
-            m.model,
-            m.controller_display,
-            m.summary,
-            m.kinematics?.taper,
-            m.options?.work_plane_code,
-            m.options?.rtcp_code,
-            m.options?.tsc_on_mcode,
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          return hay.includes(q);
-        })
-      : list;
+    const matched = list.filter((m) => {
+      if (this._machineDialectFilter !== 'all' && this._getDialectFamily(m) !== this._machineDialectFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        m.id,
+        m.name,
+        m.manufacturer,
+        m.model,
+        m.controller_display,
+        m.dialect,
+        this._getDialectFamily(m),
+        this._getMachineFileExtension(m),
+        m.summary,
+        m.kinematics?.taper,
+        m.kinematics?.archetype,
+        m.options?.work_plane_code,
+        m.options?.rtcp_code,
+        m.options?.tsc_on_mcode,
+        m.options?.smoothing_on,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+
+    const isFiltered = Boolean(q) || this._machineDialectFilter !== 'all';
+    this.machinePopoverHeadingEl.textContent = `${flavorLabel} Machines`;
+    this.machinePopoverCountEl.textContent = isFiltered
+      ? `${matched.length} of ${list.length} matching`
+      : `${list.length} verified`;
 
     if (matched.length === 0) {
-      this.machinePopoverListEl.innerHTML = `<div class="machine-empty">No ${escapeHtml(flavorLabel)} machines match "${escapeHtml(query)}".</div>`;
+      this._machineFocusIndex = -1;
+      const filterDesc = [
+        this._machineDialectFilter !== 'all' ? DIALECT_LABELS[this._machineDialectFilter] : '',
+        q ? `"${query.trim()}"` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      this.machinePopoverListEl.innerHTML = `<div class="machine-empty">No ${escapeHtml(flavorLabel)} machines match ${escapeHtml(filterDesc)}.</div>`;
       return;
     }
 
-    // Group by OEM manufacturer
+    // 5. Group by OEM manufacturer (active machine's OEM first, then alphabetical)
     const groups = new Map();
     for (const m of matched) {
       const oem = m.manufacturer || 'Standard';
       if (!groups.has(oem)) groups.set(oem, []);
       groups.get(oem).push(m);
     }
-    const activeId = this._getEffectiveController();
+    const activeId = isPreviewingOtherFlavor ? null : this._getEffectiveController();
+    const activeMachine = activeId ? matched.find((m) => m.id === activeId) : null;
+    const activeOem = activeMachine?.manufacturer || null;
+    const sortedOems = Array.from(groups.keys()).sort((a, b) => {
+      if (activeOem && a === activeOem) return -1;
+      if (activeOem && b === activeOem) return 1;
+      if (a === 'Standard') return 1;
+      if (b === 'Standard') return -1;
+      return a.localeCompare(b);
+    });
+
     const html = [];
-    for (const [oem, items] of groups.entries()) {
-      html.push(`<div class="machine-oem-group">${escapeHtml(oem)}</div>`);
+    let flatIndex = 0;
+    let activeFlatIndex = -1;
+    for (const oem of sortedOems) {
+      const items = groups.get(oem);
+      html.push(
+        `<div class="machine-oem-group"><span class="machine-oem-name">${escapeHtml(oem)}</span><span class="machine-oem-count">${items.length}</span></div>`
+      );
       for (const m of items) {
-        const isActive = m.id === activeId;
-        const specs = [];
-        if (m.controller_display) specs.push(m.controller_display);
-        if (m.kinematics?.max_spindle_rpm) specs.push(`${m.kinematics.max_spindle_rpm.toLocaleString()} RPM`);
-        if (m.kinematics?.taper) specs.push(m.kinematics.taper);
-        if (m.options?.work_plane_code) specs.push(m.options.work_plane_code);
-        if (m.options?.tsc_on_mcode) specs.push(`${m.options.tsc_on_mcode} TSC`);
-        if (m.kinematics?.has_sub_spindle) specs.push('Sub-Spindle');
+        const isActive = Boolean(activeId) && m.id === activeId;
+        if (isActive) activeFlatIndex = flatIndex;
+        const ext = this._getMachineFileExtension(m);
+        const chips = [];
+        if (m.controller_display) {
+          chips.push({ text: m.controller_display, cls: 'is-ctrl' });
+        }
+        const env = this._formatWorkEnvelope(m.kinematics);
+        if (env) chips.push({ text: env, cls: '' });
+        const kinChip = this._formatKinematicsChip(m.kinematics);
+        if (kinChip) chips.push({ text: kinChip, cls: 'is-kin' });
+        const spindleParts = [];
+        if (m.kinematics?.max_spindle_rpm) spindleParts.push(`${m.kinematics.max_spindle_rpm.toLocaleString()} RPM`);
+        if (m.kinematics?.taper) spindleParts.push(m.kinematics.taper);
+        if (spindleParts.length > 0) chips.push({ text: spindleParts.join(' · '), cls: '' });
+        if (m.kinematics?.tool_capacity) {
+          const capLabel = m.flavor === 'lathe' ? `${m.kinematics.tool_capacity}-st Turret` : `${m.kinematics.tool_capacity} ATC`;
+          chips.push({ text: capLabel, cls: '' });
+        }
+        if (m.kinematics?.chuck_size_mm) {
+          chips.push({ text: `${Math.round(m.kinematics.chuck_size_mm)}mm Chuck`, cls: '' });
+        }
+        const codePair = [m.options?.work_plane_code, m.options?.rtcp_code].filter(Boolean).join('/');
+        if (codePair) chips.push({ text: codePair, cls: 'is-code' });
+        if (m.options?.tsc_on_mcode) chips.push({ text: `${m.options.tsc_on_mcode} TSC`, cls: 'is-code' });
+        if (m.kinematics?.has_sub_spindle) chips.push({ text: 'Sub-Spindle', cls: 'is-kin' });
+
         const tier = m.certification || 'spec_verified';
         const certLabel = m.certification_label || 'Spec-Verified';
+        const extBadge = ext !== '.nc' ? `<span class="machine-ext-pill">${escapeHtml(ext)}</span>` : '';
         html.push(`
-          <button type="button" class="machine-item${isActive ? ' active' : ''}" role="option" aria-selected="${isActive}" data-machine-id="${escapeHtml(m.id)}">
+          <button type="button" class="machine-item${isActive ? ' active' : ''}" role="option" aria-selected="${isActive}" data-machine-id="${escapeHtml(m.id)}" data-machine-flavor="${escapeHtml(m.flavor || targetFlavor)}">
             <div class="machine-item-top">
               <span class="machine-item-name">${isActive ? '&#10003; ' : ''}${escapeHtml(m.model || m.name)}</span>
-              <span class="cert-pill" data-tier="${escapeHtml(tier)}">${escapeHtml(certLabel)}</span>
+              <span class="machine-item-badges">
+                ${extBadge}
+                <span class="cert-pill" data-tier="${escapeHtml(tier)}">${escapeHtml(certLabel)}</span>
+              </span>
             </div>
-            <div class="machine-item-specs">${specs.map((s) => `<span>${escapeHtml(s)}</span>`).join('<span>&middot;</span>')}</div>
+            <div class="machine-item-chips">${chips.map((c) => `<span class="machine-spec-chip${c.cls ? ` ${c.cls}` : ''}">${escapeHtml(c.text)}</span>`).join('')}</div>
           </button>
         `);
+        flatIndex++;
       }
     }
     this.machinePopoverListEl.innerHTML = html.join('');
+
+    // Initialize keyboard focus highlight
+    const nextIdx =
+      this._machineFocusIndex >= 0 && this._machineFocusIndex < flatIndex
+        ? this._machineFocusIndex
+        : activeFlatIndex >= 0
+          ? activeFlatIndex
+          : 0;
+    this._setMachineFocusIndex(nextIdx, { scroll: false });
   }
 
   _syncControllerDropdown() {
@@ -1569,6 +1913,7 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _renderGcode() {
+    this._syncDownloadGcodeButton();
     const badgeEl = this.shadowRoot.querySelector('[data-badge="gcode"]');
     const gc = this.lastCompile?.gcode;
     const gv = this.lastCompile?.gcode_verification || null;

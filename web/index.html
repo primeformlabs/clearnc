@@ -1532,46 +1532,53 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
       <div class="container">
         <div class="section-header">
           <span class="section-kicker">4-Layer Composable Machine Architecture</span>
-          <h2>18 verified CNC machines across 9 OEMs &mdash; zero lowest-common-denominator compromises</h2>
+          <h2>42 verified CNC machines across 15 OEMs &mdash; zero lowest-common-denominator compromises</h2>
           <p>
-            One verified ClearNC source program compiles cleanly across <strong>6 native controller dialects</strong> and <strong>18 declarative machine profiles</strong> &mdash; each paired with an independent post-G-code safety verifier, native smoothing &amp; coolant codes, and transparent Certification Tiers.
+            One verified ClearNC source program compiles cleanly across <strong>7 native controller dialects</strong> and <strong>42 declarative machine profiles</strong> &mdash; each paired with an independent post-G-code safety verifier, native smoothing &amp; coolant codes, and transparent Certification Tiers.
           </p>
         </div>
 
         <div class="controllers-grid">
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 7 machines</span>
-            <h3>Haas VF-2SS (NGC)</h3>
-            <p>Super-speed CAT40 VMC with native <code>G187 P2</code> smoothing, <code>M88</code> through-spindle coolant, ATC pre-staging, and direct synchronous <code>G84</code> rigid tapping.</p>
-            <span class="controller-flag">--controller haas_vf2ss &middot; Spec-Verified</span>
+            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
+            <h3>Haas VF-2SS &amp; VF-4SS (NGC)</h3>
+            <p>Super-speed CAT40 VMCs with native <code>G187 P2</code> smoothing, <code>M88</code>/<code>M89</code> through-spindle coolant interlocks, ATC pre-staging, and direct synchronous <code>G84</code> rigid tapping.</p>
+            <span class="controller-flag">haas_vf2ss &middot; haas_vf4ss &middot; Controller-Verified</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 7 machines</span>
-            <h3>Mazak VCN-700D II (Matrix Nexus 2)</h3>
-            <p>Heavy CAT50 3-axis VMC with balanced <code>G05 P2</code>/<code>G05 P0</code> smoothing, <code>M51</code> TSC, next-tool ATC pre-staging, and <code>M29</code> + <code>G84</code> rigid tapping.</p>
-            <span class="controller-flag">--controller mazak_matrix_nexus2 &middot; Spec-Verified</span>
+            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
+            <h3>Siemens SINUMERIK 828D / 840D &amp; DMG MORI CMX 600 V</h3>
+            <p>Native <code>.mpf</code> SINUMERIK 3-axis milling with <code>G71</code> metric, <code>SUPA G00 Z0. D0</code> safe home, <code>CYCLE832</code> smoothing, and <code>MCALL CYCLE81/83/84</code> rigid tapping.</p>
+            <span class="controller-flag">siemens_828d_mill &middot; dmg_mori_cmx600v_siemens</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 7 machines</span>
-            <h3>FANUC ROBODRILL, DN Solutions DNM 5700 &amp; Makino F5</h3>
-            <p>High-speed FANUC ISO VMCs (plus Mitsubishi M80 &amp; FANUC 0i-MF Plus) with <code>G05.1 Q1</code> AICC/SGI.5 smoothing, <code>M07</code> TSC, and Macro B / Renishaw probing.</p>
-            <span class="controller-flag">fanuc_robodrill_d21lib5 &middot; dn_solutions_dnm5700 &middot; makino_f5</span>
+            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
+            <h3>FANUC, Mitsubishi M80, Mazak, Syntec 21MA &amp; Production VMCs</h3>
+            <p>FANUC ROBODRILL, DN Solutions DNM 5700, Makino F5, Mazak VCN-700D II, Syntec 21MA, BFW BMV 45+/60+, Jyoti PX 20, Ace Micromatic MCV-450 &amp; LMW JV 55 with native smoothing and rigid tap verification.</p>
+            <span class="controller-flag">syntec_21ma_vmc &middot; bfw_bmv45_plus &middot; makino_f5</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor mill5">mill_5axis &middot; 6 machines</span>
-            <h3>DMG MORI DMU 50 &amp; Siemens SINUMERIK 840D</h3>
+            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
+            <h3>Haas UMC-750 &amp; UMC-500 (NGC B/C Trunnion)</h3>
+            <p>Native Haas 5-axis <code>G254</code>/<code>G255</code> Dynamic Work Offset (zero nested <code>G52</code>), <code>G234 H..</code> TCPC, dual B/C rotary brakes (<code>M10</code>&ndash;<code>M13</code>), and <code>G187</code> smoothing.</p>
+            <span class="controller-flag">haas_umc750 &middot; haas_umc500 &middot; Controller-Verified</span>
+          </div>
+
+          <div class="controller-card">
+            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
+            <h3>DMG MORI DMU 50/65, Hermle C 250/C 400 &amp; SINUMERIK 840D</h3>
             <p>5-axis universal machining centers emitting native <code>CYCLE800(...)</code> swivel frames, <code>TRAORI</code>/<code>TRAFOOF</code> 5-axis tool-center-point control, and verified rotary limits.</p>
-            <span class="controller-flag">dmg_mori_dmu50_siemens &middot; siemens_840d</span>
+            <span class="controller-flag">dmg_mori_dmu65_monoblock &middot; hermle_c250 &middot; hermle_c400</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor mill5">mill_5axis &middot; 6 machines</span>
-            <h3>Mazak VARIAXIS i-600, Makino D500, FANUC &amp; M80 5-Axis</h3>
-            <p>3+2 tilted work planes (<code>G68.2</code>/<code>G53.1</code>/<code>G69</code>), simultaneous RTCP (<code>G43.4</code>), rotary brakes, <code>M51</code>/<code>M07</code> TSC, and <code>G93</code> inverse-time feed.</p>
-            <span class="controller-flag">mazak_variaxis_i600 &middot; makino_d500_fanuc &middot; fanuc_5axis</span>
+            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
+            <h3>DN Solutions DVF 5000, Makino D200Z/D500, Matsuura MX-520 &amp; Mazak</h3>
+            <p>A/C and B/C trunnion 5-axis centers with <code>G68.2</code>/<code>G53.1</code>/<code>G69</code> tilted planes, <code>G43.4</code> RTCP, asymmetric rotary limit remapping, and <code>G93</code> inverse-time feed.</p>
+            <span class="controller-flag">dn_solutions_dvf5000 &middot; makino_d200z &middot; matsuura_mx520</span>
           </div>
 
           <div class="controller-card">
@@ -1582,10 +1589,10 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor lathe">lathe &middot; 3 machines</span>
-            <h3>Syntec 22TA, FANUC ISO &amp; DN Solutions Lynx 2100</h3>
-            <p>2-axis turning centers with CSS <code>G96</code> + <code>G50</code> clamps, compiler-side TNRC chamfers/fillets, true ID grooving, Op 2 bore carryover, and stepped-bore roughing.</p>
-            <span class="controller-flag">syntec_22ta &middot; fanuc_lathe &middot; dn_solutions_lynx2100</span>
+            <span class="controller-flavor lathe">lathe &middot; 9 machines</span>
+            <h3>Haas ST-20/25, Siemens 828D, DMG MORI NLX, DN Solutions &amp; Jyoti</h3>
+            <p>2-axis turning centers spanning Haas NGC (1-line <code>G74</code>, <code>G53</code>), Siemens SINUMERIK (<code>DIAMON</code>, <code>LIMS=</code>, <code>CR=</code>, <code>G33</code>), FANUC 0i-TF Plus, and Syntec 22TA.</p>
+            <span class="controller-flag">haas_st20 &middot; siemens_828d_lathe &middot; dmg_mori_nlx2500_700</span>
           </div>
         </div>
 

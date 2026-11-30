@@ -1184,10 +1184,10 @@ mod tests {
         assert_eq!(json["spec_version"], "v1");
         assert!(json["operations"].as_array().unwrap().len() >= 30);
         assert!(json["blocks"].as_array().unwrap().len() >= 19);
-        assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 3);
-        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 7);
-        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 6);
+        assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 9);
+        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 17);
+        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 14);
         assert!(json["controllers"]["mill_turn"].as_array().unwrap().len() == 2);
-        assert_eq!(json["machines"].as_array().unwrap().len(), 18);
+        assert_eq!(json["machines"].as_array().unwrap().len(), 42);
     }
 }

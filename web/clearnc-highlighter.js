@@ -323,8 +323,55 @@ export function renderHighlightedClearNC(source, options = {}) {
   return htmlLines.join('');
 }
 
+const SPECIAL_GCODES = new Set([
+  'G234', 'G254', 'G255', 'G187',
+  'G68.2', 'G53.1', 'G43.4', 'G43.5',
+  'G05.1', 'G05',
+]);
+
+const SPECIAL_MCODES = new Set([
+  'M88', 'M89',
+]);
+
 /**
- * Highlight a single line of ISO G-code cleanly.
+ * Highlight balanced argument list (...) following a Siemens cycle/transform call
+ * such as CYCLE800(...), CYCLE832(0.01, _FINISH, 1), or MCALL CYCLE84(...).
+ */
+function highlightCycleArgs(argStr) {
+  let out = '';
+  let i = 0;
+  const n = argStr.length;
+  while (i < n) {
+    const ch = argStr[i];
+    if (ch === '"' || ch === '\'') {
+      const quote = ch;
+      const s = i++;
+      while (i < n && argStr[i] !== quote) i++;
+      if (i < n) i++;
+      out += `<span class="gc-str">${escapeHtml(argStr.slice(s, i))}</span>`;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const s = i++;
+      while (i < n && /[A-Za-z0-9_]/.test(argStr[i])) i++;
+      out += `<span class="gc-kw">${escapeHtml(argStr.slice(s, i))}</span>`;
+      continue;
+    }
+    if (/[0-9]/.test(ch) || ((ch === '-' || ch === '+') && /[0-9.]/.test(argStr[i + 1] || ''))) {
+      const s = i++;
+      while (i < n && /[0-9.]/.test(argStr[i])) i++;
+      out += `<span class="gc-coord">${escapeHtml(argStr.slice(s, i))}</span>`;
+      continue;
+    }
+    out += `<span class="gc-punct">${escapeHtml(ch)}</span>`;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Highlight a single line of ISO, Haas NGC, Siemens SINUMERIK, Okuma OSP,
+ * or Heidenhain Klartext G-code cleanly across dark and light themes.
  */
 export function highlightGcodeLine(line) {
   if (!line) return '';
@@ -332,10 +379,28 @@ export function highlightGcodeLine(line) {
   let i = 0;
   const n = line.length;
 
+  // Heidenhain Klartext multi-word statement keywords at start of line
+  const leadWs = line.match(/^\s*/)[0];
+  const trimmed = line.slice(leadWs.length);
+  const heidMatch = trimmed.match(
+    /^(BEGIN\s+PGM|END\s+PGM|BLK\s+FORM|TOOL\s+CALL|PLANE\s+SPATIAL|PLANE\s+RESET|FUNCTION\s+RESET\s+TCPM|FUNCTION\s+TCPM|CYCL\s+DEF|CYCL\s+CALL)(?![A-Za-z0-9_])/
+  );
+  if (heidMatch) {
+    out += escapeHtml(leadWs);
+    out += `<span class="gc-cycle">${escapeHtml(heidMatch[1])}</span>`;
+    i = leadWs.length + heidMatch[1].length;
+  }
+
   while (i < n) {
     const ch = line[i];
 
-    // Parenthetical comment (...)
+    // Semicolon comment (Siemens SINUMERIK / Heidenhain)
+    if (ch === ';') {
+      out += `<span class="gc-comment">${escapeHtml(line.slice(i))}</span>`;
+      break;
+    }
+
+    // Parenthetical comment (...) in ISO / Fanuc / Haas / Mitsubishi / Mazak / Syntec
     if (ch === '(') {
       const s = i;
       while (i < n && line[i] !== ')') i++;
@@ -344,19 +409,31 @@ export function highlightGcodeLine(line) {
       continue;
     }
 
-    // Semicolon comment
-    if (ch === ';') {
-      out += `<span class="gc-comment">${escapeHtml(line.slice(i))}</span>`;
-      break;
-    }
-
-    // Program header % or O1001
+    // Siemens SINUMERIK program header %_N_<PROG>_MPF or ISO % delimiter
     if (ch === '%') {
+      const siemHdr = line.slice(i).match(/^%_N_[A-Za-z0-9_]+/);
+      if (siemHdr) {
+        out += `<span class="gc-prog">${escapeHtml(siemHdr[0])}</span>`;
+        i += siemHdr[0].length;
+        continue;
+      }
       out += `<span class="gc-prog">%</span>`;
       i++;
       continue;
     }
-    if ((ch === 'O' || ch === 'N') && /[0-9]/.test(line[i + 1] || '')) {
+
+    // Okuma OSP program header $PROG.MIN%
+    if (ch === '$' && i === leadWs.length) {
+      const okHdr = line.slice(i).match(/^\$[A-Za-z0-9_.-]+%?/);
+      if (okHdr) {
+        out += `<span class="gc-prog">${escapeHtml(okHdr[0])}</span>`;
+        i += okHdr[0].length;
+        continue;
+      }
+    }
+
+    // ISO program number O1001 or sequence number N100
+    if ((ch === 'O' || ch === 'N') && (i === 0 || !/[A-Za-z_]/.test(line[i - 1])) && /[0-9]/.test(line[i + 1] || '')) {
       const s = i;
       i++;
       while (i < n && /[0-9]/.test(line[i])) i++;
@@ -365,28 +442,97 @@ export function highlightGcodeLine(line) {
       continue;
     }
 
-    // Siemens 840D 5-axis keywords (CYCLE800, TRAORI, TRAFOOF)
+    // Multi-character controller keywords, cycles & parameter assignments
     if (/[A-Za-z]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
-      const siem = line.slice(i).match(/^(CYCLE800|TRAORI|TRAFOOF)(?![A-Za-z0-9_])/);
-      if (siem) {
-        out += `<span class="gc-g">${escapeHtml(siem[1])}</span>`;
-        i += siem[1].length;
+      const rest = line.slice(i);
+
+      // Siemens named tool assignment: T="TOOL_NAME"
+      const siemTool = rest.match(/^T\s*=\s*"[^"]*"/);
+      if (siemTool) {
+        out += `<span class="gc-t">${escapeHtml(siemTool[0])}</span>`;
+        i += siemTool[0].length;
+        continue;
+      }
+
+      // Siemens spindle speed limit: LIMS=3500
+      const limsMatch = rest.match(/^(LIMS\s*=)([-+0-9.]+)/);
+      if (limsMatch) {
+        out += `<span class="gc-sf">${escapeHtml(limsMatch[1])}${escapeHtml(limsMatch[2])}</span>`;
+        i += limsMatch[0].length;
+        continue;
+      }
+
+      // Siemens radius/chamfer/polar assignments: CR=2.5, RND=1., CHF=0.5, CHR=0.5, AP=..., RP=...
+      const assignMatch = rest.match(/^(CR|RND|CHF|CHR|AP|RP)(\s*=)([-+0-9.]+)/);
+      if (assignMatch) {
+        out += `<span class="gc-kw">${escapeHtml(assignMatch[1])}${escapeHtml(assignMatch[2])}</span><span class="gc-coord">${escapeHtml(assignMatch[3])}</span>`;
+        i += assignMatch[0].length;
+        continue;
+      }
+
+      // Siemens canned/kinematic cycles (CYCLE81..84, CYCLE800, CYCLE832, CYCLE951, CYCLE952, CYCLE99, etc.)
+      // and TRAORI / TRAFOOF / MCALL
+      const cycleMatch = rest.match(/^(CYCLE\d+|TRAORI|TRAFOOF|MCALL)(?![A-Za-z0-9_])/);
+      if (cycleMatch) {
+        out += `<span class="gc-cycle">${escapeHtml(cycleMatch[1])}</span>`;
+        i += cycleMatch[1].length;
+        // Highlight attached parenthetical arguments as cycle parameters rather than comments
+        if (line[i] === '(') {
+          const argStart = i;
+          let depth = 0;
+          let inQuote = null;
+          while (i < n) {
+            const c = line[i];
+            if (inQuote) {
+              if (c === inQuote) inQuote = null;
+            } else if (c === '"' || c === '\'') {
+              inQuote = c;
+            } else if (c === '(') {
+              depth++;
+            } else if (c === ')') {
+              depth--;
+              if (depth === 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          out += highlightCycleArgs(line.slice(argStart, i));
+        }
+        continue;
+      }
+
+      // Siemens system/coordinate mode keywords & Okuma / Heidenhain keywords
+      const kwMatch = rest.match(
+        /^(SUPA|DIAMON|DIAMOF|TRANS|ATRANS|ROT|AROT|CALL|OO\d+|FMAX)(?![A-Za-z0-9_])/
+      );
+      if (kwMatch) {
+        const cls = kwMatch[1].startsWith('OO') || kwMatch[1] === 'CALL' ? 'gc-cycle' : 'gc-kw';
+        out += `<span class="${cls}">${escapeHtml(kwMatch[1])}</span>`;
+        i += kwMatch[1].length;
         continue;
       }
     }
 
-    // G-code / M-code / T-code / S-code / F-code / Coordinates
-    if (/[A-Za-z]/.test(ch) && /[-+0-9.]/.test(line[i + 1] || '')) {
+    // G-code / M-code / T-code / H-code / D-code / S-code / F-code / Coordinates
+    if (/[A-Za-z]/.test(ch) && (i === 0 || !/[A-Za-z_]/.test(line[i - 1])) && /[-+0-9.]/.test(line[i + 1] || '')) {
       const s = i;
       const letter = ch.toUpperCase();
       i++;
       while (i < n && /[-+0-9.]/.test(line[i])) i++;
       const word = line.slice(s, i);
+      const upper = word.toUpperCase();
       let cls = 'gc-coord';
-      if (letter === 'G') cls = 'gc-g';
-      else if (letter === 'M') cls = 'gc-m';
-      else if (letter === 'T' || letter === 'H' || letter === 'D') cls = 'gc-t';
-      else if (letter === 'S' || letter === 'F') cls = 'gc-sf';
+      if (letter === 'G') {
+        cls = SPECIAL_GCODES.has(upper) ? 'gc-g gc-special' : 'gc-g';
+      } else if (letter === 'M') {
+        cls = SPECIAL_MCODES.has(upper) ? 'gc-m gc-special' : 'gc-m';
+      } else if (letter === 'T' || letter === 'H' || letter === 'D') {
+        cls = 'gc-t';
+      } else if (letter === 'S' || letter === 'F') {
+        cls = 'gc-sf';
+      }
       out += `<span class="${cls}">${escapeHtml(word)}</span>`;
       continue;
     }

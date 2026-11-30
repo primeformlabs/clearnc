@@ -1,7 +1,17 @@
-//! Syntec 22TA & Fanuc ISO Lathe post-processor + exact step-to-G-code SourceMap.
+//! 2-Axis CNC Lathe post-processor + exact step-to-G-code SourceMap.
+//!
+//! Supported dialects:
+//! - `SyntecTurn` / `FanucIso`: Legacy golden-locked ISO RS274D (`G21 G40 G99 G18`, `Txxoo`,
+//!   `G50`/`G96`/`G97`, 2-line `G74 R1.` / `G74 Z.. Q<microns>`, `G84`/`G80`, `G92`, `M30`).
+//! - `HaasNgc`: Native Haas NGC Lathe (`O00001`, `G21 G18 G40 G80 G99`, `Txxoo`, `G50`/`G96`/`G97`,
+//!   1-line `G74 Z.. K<mm> F..`, `M88`/`M89` HPC spindle-interlock, `G53` safe index, NO `G187`).
+//! - `Siemens840d`: Native Siemens SINUMERIK 828D / 840D sl / ONE Turning (`%_N_..._MPF`,
+//!   `;` comments only, `G18 G40 G90 G71 G95 DIAMON`, `T.. D1`, `G96 S.. M3 LIMS=..`,
+//!   `CR=` arcs, explicit peck drilling, `G33` threading, `MCALL CYCLE84`, `SUPA` safe retract).
 
 use std::collections::HashMap;
 
+use crate::machines::{ControllerDialect, MachineProfile};
 use crate::motion::{MotionPlan, Move, SourceMap, TraceEntry};
 
 fn fmt_num(v: f64) -> String {
@@ -30,6 +40,32 @@ fn comment(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
+fn siemens_prog_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in name.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn is_hpc_coolant(c: &str) -> bool {
+    matches!(
+        c.to_ascii_lowercase().as_str(),
+        "through_spindle" | "tsc" | "hpc" | "high_pressure"
+    )
+}
+
 /// ISO modal state tracker per lathe setup.
 #[derive(Default)]
 struct LatheModalState {
@@ -42,6 +78,63 @@ struct LatheModalState {
 impl LatheModalState {
     fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HaasSpindleCmd {
+    Css { vc: i64, max_rpm: i64 },
+    Rpm(i64),
+}
+
+#[derive(Default)]
+struct HaasLatheState {
+    tsc_active: bool,
+    flood_active: bool,
+    spindle_running: bool,
+    needs_spindle_restart: bool,
+    last_spindle: Option<HaasSpindleCmd>,
+    skip_next_coolant: bool,
+}
+
+impl HaasLatheState {
+    fn emit_spindle_start(&mut self, lines: &mut Vec<String>, cmd: HaasSpindleCmd) {
+        match cmd {
+            HaasSpindleCmd::Css { vc, max_rpm } => {
+                lines.push(format!("G50 S{max_rpm}"));
+                lines.push(format!("G96 S{vc} M03"));
+            }
+            HaasSpindleCmd::Rpm(rpm) => {
+                lines.push(format!("G97 S{rpm} M03"));
+            }
+        }
+        self.spindle_running = true;
+        self.needs_spindle_restart = false;
+        self.last_spindle = Some(cmd);
+    }
+
+    fn ensure_spindle_before_cut(&mut self, lines: &mut Vec<String>) {
+        if self.needs_spindle_restart && !self.spindle_running {
+            if let Some(cmd) = self.last_spindle {
+                self.emit_spindle_start(lines, cmd);
+            }
+        }
+    }
+}
+
+struct SiemensLatheState {
+    cur_dia: Option<f64>,
+    cur_z: Option<f64>,
+    last_rpm: f64,
+}
+
+impl Default for SiemensLatheState {
+    fn default() -> Self {
+        Self {
+            cur_dia: None,
+            cur_z: None,
+            last_rpm: 500.0,
+        }
     }
 }
 
@@ -59,6 +152,25 @@ pub fn post_lathe(
         station_map.insert(tname.clone(), st);
     }
 
+    match machine.dialect {
+        ControllerDialect::HaasNgc => {
+            post_lathe_haas(plan, controller, &machine, &station_map, program_number)
+        }
+        ControllerDialect::Siemens840d => {
+            post_lathe_siemens(plan, controller, &machine, &station_map)
+        }
+        _ => post_lathe_iso(plan, controller, &machine, &station_map, program_number),
+    }
+}
+
+/// Legacy golden-locked Syntec 22TA & Fanuc ISO lathe post-processor.
+fn post_lathe_iso(
+    plan: &MotionPlan,
+    controller: &str,
+    machine: &MachineProfile,
+    station_map: &HashMap<String, usize>,
+    program_number: u32,
+) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
 
@@ -111,7 +223,7 @@ pub fn post_lathe(
                     tools.push(tn.clone());
                 }
             }
-            emit_lathe_move(&mut lines, mv, &station_map, &mut modal);
+            emit_lathe_move_iso(&mut lines, mv, station_map, &mut modal);
         }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -141,7 +253,7 @@ pub fn post_lathe(
     ))
 }
 
-fn emit_lathe_move(
+fn emit_lathe_move_iso(
     lines: &mut Vec<String>,
     mv: &Move,
     station_map: &HashMap<String, usize>,
@@ -170,91 +282,13 @@ fn emit_lathe_move(
             lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
         }
         "rapid" => {
-            let fx = mv.dia.map(fmt_num);
-            let fz = mv.z.map(fmt_num);
-            let mut axis_words: Vec<String> = Vec::new();
-            if let Some(ref s) = fx {
-                if modal.x.as_deref() != Some(s.as_str()) {
-                    axis_words.push(format!("X{s}"));
-                }
-            }
-            if let Some(ref s) = fz {
-                if modal.z.as_deref() != Some(s.as_str()) {
-                    axis_words.push(format!("Z{s}"));
-                }
-            }
-            if !axis_words.is_empty() {
-                let mut w: Vec<String> = Vec::new();
-                if modal.g_mode != Some(0) {
-                    w.push("G00".to_string());
-                    modal.g_mode = Some(0);
-                }
-                w.extend(axis_words);
-                if let Some(s) = fx { modal.x = Some(s); }
-                if let Some(s) = fz { modal.z = Some(s); }
-                lines.push(w.join(" "));
-            }
+            emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
-            let fx = mv.dia.map(fmt_num);
-            let fz = mv.z.map(fmt_num);
-            let mut axis_words: Vec<String> = Vec::new();
-            if let Some(ref s) = fx {
-                if modal.x.as_deref() != Some(s.as_str()) {
-                    axis_words.push(format!("X{s}"));
-                }
-            }
-            if let Some(ref s) = fz {
-                if modal.z.as_deref() != Some(s.as_str()) {
-                    axis_words.push(format!("Z{s}"));
-                }
-            }
-            if !axis_words.is_empty() {
-                let mut w: Vec<String> = Vec::new();
-                if modal.g_mode != Some(1) {
-                    w.push("G01".to_string());
-                    modal.g_mode = Some(1);
-                }
-                w.extend(axis_words);
-                if let Some(f) = mv.feed {
-                    let fs = fmt_num(f);
-                    if modal.f.as_deref() != Some(fs.as_str()) {
-                        w.push(format!("F{fs}"));
-                        modal.f = Some(fs);
-                    }
-                }
-                if let Some(s) = fx { modal.x = Some(s); }
-                if let Some(s) = fz { modal.z = Some(s); }
-                lines.push(w.join(" "));
-            }
+            emit_modal_linear(lines, mv, modal);
         }
         "arc_cw" | "arc_ccw" => {
-            let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
-            let code = if code_num == 2 { "G02" } else { "G03" };
-            let fx = mv.dia.map(fmt_num);
-            let fz = mv.z.map(fmt_num);
-            let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
-            let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
-            let force_xz = !x_changed && !z_changed;
-            let mut w = vec![code.to_string()];
-            if let Some(s) = fx {
-                if x_changed || force_xz { w.push(format!("X{s}")); }
-                modal.x = Some(s);
-            }
-            if let Some(s) = fz {
-                if z_changed || force_xz { w.push(format!("Z{s}")); }
-                modal.z = Some(s);
-            }
-            if let Some(r) = mv.r { w.push(format!("R{}", fmt_num(r))); }
-            if let Some(f) = mv.feed {
-                let fs = fmt_num(f);
-                if modal.f.as_deref() != Some(fs.as_str()) {
-                    w.push(format!("F{fs}"));
-                    modal.f = Some(fs);
-                }
-            }
-            modal.g_mode = Some(code_num);
-            lines.push(w.join(" "));
+            emit_modal_arc(lines, mv, modal, false);
         }
         "cycle_drill" | "cycle_peck" => {
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
@@ -293,4 +327,651 @@ fn emit_lathe_move(
         }
         _ => {}
     }
+}
+
+/// Native Haas NGC Lathe post-processor (ST-20 / ST-25).
+fn post_lathe_haas(
+    plan: &MotionPlan,
+    controller: &str,
+    machine: &MachineProfile,
+    station_map: &HashMap<String, usize>,
+    program_number: u32,
+) -> Result<(String, SourceMap), String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut entries: Vec<TraceEntry> = Vec::new();
+
+    lines.push("%".into());
+    lines.push(format!("O{program_number:05} ({})", comment(&plan.program_name)));
+    lines.push(format!("(GENERATED BY CLEARNC V1 - CONTROLLER: {})", machine.header_label()));
+    for hook in &machine.hooks.program_header_lines {
+        lines.push(hook.clone());
+    }
+    lines.push("G21 G18 G40 G80 G99".into());
+
+    let mut haas = HaasLatheState::default();
+    let tsc_on = machine.options.tsc_on_mcode.as_deref().unwrap_or("M88");
+    let tsc_off = machine.options.tsc_off_mcode.as_deref().unwrap_or("M89");
+    let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
+
+    for setup in &plan.setups {
+        lines.push(String::new());
+        lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
+        lines.push(setup.work_offset.clone());
+
+        let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
+        let mut modal = LatheModalState::default();
+
+        for (mv_idx, mv) in setup.moves.iter().enumerate() {
+            if mv.op_kind != "setup_end" {
+                let same = cur_step
+                    .as_ref()
+                    .is_some_and(|(idx, ttl, _, _, _)| *idx == mv.step_index && ttl == &mv.step_title);
+                if !same {
+                    if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+                        entries.push(TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: si,
+                            step_title: st,
+                            source_line: src_ln,
+                            gcode_start_line: start_ln,
+                            gcode_end_line: lines.len(),
+                            tools,
+                        });
+                    }
+                    lines.push(format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title)));
+                    cur_step = Some((
+                        mv.step_index,
+                        mv.step_title.clone(),
+                        mv.source_line,
+                        lines.len(),
+                        Vec::new(),
+                    ));
+                }
+            }
+            if let (Some(tn), Some((_, _, _, _, ref mut tools))) = (&mv.tool_name, &mut cur_step) {
+                if !tools.contains(tn) {
+                    tools.push(tn.clone());
+                }
+            }
+
+            let next_mv = setup.moves.get(mv_idx + 1);
+            emit_lathe_move_haas(
+                &mut lines,
+                mv,
+                next_mv,
+                machine,
+                station_map,
+                &mut modal,
+                &mut haas,
+                tsc_on,
+                tsc_off,
+                max_machine_rpm,
+            );
+        }
+
+        if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+            entries.push(TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: si,
+                step_title: st,
+                source_line: src_ln,
+                gcode_start_line: start_ln,
+                gcode_end_line: lines.len(),
+                tools,
+            });
+        }
+    }
+
+    if haas.tsc_active {
+        lines.push(tsc_off.into());
+    }
+    lines.push("G53 G00 X0.".into());
+    lines.push("G53 G00 Z0.".into());
+    for hook in &machine.hooks.program_footer_lines {
+        lines.push(hook.clone());
+    }
+    lines.push("M30".into());
+    lines.push("%".into());
+
+    Ok((
+        format!("{}\n", lines.join("\n")),
+        SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.into(),
+            entries,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_lathe_move_haas(
+    lines: &mut Vec<String>,
+    mv: &Move,
+    next_mv: Option<&Move>,
+    machine: &MachineProfile,
+    station_map: &HashMap<String, usize>,
+    modal: &mut LatheModalState,
+    haas: &mut HaasLatheState,
+    tsc_on: &str,
+    tsc_off: &str,
+    max_machine_rpm: f64,
+) {
+    match mv.kind.as_str() {
+        "tool_change" => {
+            if haas.tsc_active {
+                lines.push(tsc_off.into());
+                haas.tsc_active = false;
+                haas.spindle_running = false;
+            }
+            haas.needs_spindle_restart = false;
+            for hook in &machine.hooks.tool_change_prefix_lines {
+                lines.push(hook.clone());
+            }
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let st = station_map.get(tn).copied().unwrap_or(1);
+            lines.push(format!("T{st:02}{st:02} ({})", comment(tn)));
+            modal.reset();
+        }
+        "spindle" => {
+            if mv.spindle_dir.as_deref() == Some("stop") {
+                if haas.tsc_active {
+                    lines.push(tsc_off.into());
+                    haas.tsc_active = false;
+                }
+                lines.push("M05".into());
+                haas.spindle_running = false;
+                haas.needs_spindle_restart = false;
+            } else {
+                // On Haas NGC, M88 stops the spindle during HPC pump engagement.
+                // When an op requests HPC coolant right after spindle start, emit M88 FIRST.
+                let next_is_hpc = next_mv.is_some_and(|n| {
+                    n.kind == "coolant"
+                        && n.coolant.as_deref().is_some_and(is_hpc_coolant)
+                });
+                if next_is_hpc {
+                    if !haas.tsc_active {
+                        lines.push(tsc_on.into());
+                        haas.tsc_active = true;
+                        haas.spindle_running = false;
+                    }
+                    haas.skip_next_coolant = true;
+                }
+
+                if let Some(vc) = mv.surface_speed_m_min {
+                    let max_r = mv
+                        .max_rpm
+                        .unwrap_or(max_machine_rpm)
+                        .min(max_machine_rpm)
+                        .round() as i64;
+                    haas.emit_spindle_start(
+                        lines,
+                        HaasSpindleCmd::Css {
+                            vc: vc.round() as i64,
+                            max_rpm: max_r,
+                        },
+                    );
+                } else if let Some(rpm) = mv.spindle_rpm {
+                    let r = rpm.min(max_machine_rpm).round() as i64;
+                    haas.emit_spindle_start(lines, HaasSpindleCmd::Rpm(r));
+                }
+            }
+        }
+        "coolant" => {
+            if haas.skip_next_coolant {
+                haas.skip_next_coolant = false;
+                return;
+            }
+            let c = mv.coolant.as_deref().unwrap_or("flood");
+            if c == "off" {
+                if haas.tsc_active {
+                    lines.push(tsc_off.into());
+                    haas.tsc_active = false;
+                    if haas.spindle_running {
+                        haas.spindle_running = false;
+                        haas.needs_spindle_restart = true;
+                    }
+                    if haas.flood_active {
+                        lines.push("M09".into());
+                        haas.flood_active = false;
+                    }
+                } else {
+                    lines.push("M09".into());
+                    haas.flood_active = false;
+                }
+            } else if is_hpc_coolant(c) {
+                if !haas.tsc_active {
+                    lines.push(tsc_on.into());
+                    haas.tsc_active = true;
+                    if haas.spindle_running {
+                        haas.spindle_running = false;
+                        haas.needs_spindle_restart = true;
+                    }
+                }
+            } else {
+                if haas.tsc_active {
+                    lines.push(tsc_off.into());
+                    haas.tsc_active = false;
+                    if haas.spindle_running {
+                        haas.spindle_running = false;
+                        haas.needs_spindle_restart = true;
+                    }
+                }
+                lines.push("M08".into());
+                haas.flood_active = true;
+            }
+        }
+        "rapid" => {
+            emit_modal_rapid(lines, mv, modal);
+        }
+        "linear" => {
+            haas.ensure_spindle_before_cut(lines);
+            emit_modal_linear(lines, mv, modal);
+        }
+        "arc_cw" | "arc_ccw" => {
+            haas.ensure_spindle_before_cut(lines);
+            emit_modal_arc(lines, mv, modal, false);
+        }
+        "cycle_drill" | "cycle_peck" => {
+            haas.ensure_spindle_before_cut(lines);
+            let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
+            let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
+            let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+            if peck > 0.0 {
+                // Native Haas NGC 1-line G74 centerline peck drill: decimal K in mm,
+                // NO Fanuc 2-line `G74 R1.`, NO micron `Q`, NO lateral `D` shift.
+                lines.push(format!(
+                    "G74 Z{} K{}{}",
+                    fmt_num(-depth),
+                    fmt_num(peck),
+                    fword
+                ));
+            } else {
+                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G00 Z{}", fmt_num(retract)));
+            }
+            modal.reset();
+        }
+        "cycle_tap" => {
+            haas.ensure_spindle_before_cut(lines);
+            let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+            // Native Haas synchronous rigid tap (no M29)
+            lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
+            lines.push("G80".into());
+            modal.reset();
+        }
+        "cycle_thread" => {
+            haas.ensure_spindle_before_cut(lines);
+            let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+            let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
+                for d in arr {
+                    if let Some(dv) = d.as_f64() {
+                        let pass_dia = major - 2.0 * dv;
+                        lines.push(format!(
+                            "G92 X{} Z{} F{}",
+                            fmt_num(pass_dia),
+                            fmt_num(z_end),
+                            fmt_num(pitch)
+                        ));
+                    }
+                }
+            }
+            modal.reset();
+        }
+        _ => {}
+    }
+}
+
+/// Native Siemens SINUMERIK 828D / 840D sl / ONE Turning post-processor (`.mpf`).
+fn post_lathe_siemens(
+    plan: &MotionPlan,
+    controller: &str,
+    machine: &MachineProfile,
+    station_map: &HashMap<String, usize>,
+) -> Result<(String, SourceMap), String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut entries: Vec<TraceEntry> = Vec::new();
+
+    lines.push(format!("%_N_{}_MPF", siemens_prog_ident(&plan.program_name)));
+    lines.push(format!(
+        "; GENERATED BY CLEARNC V1 - CONTROLLER: {}",
+        machine.header_label()
+    ));
+    for hook in &machine.hooks.program_header_lines {
+        lines.push(hook.clone());
+    }
+    lines.push("G18 G40 G90 G71 G95 DIAMON".into());
+
+    let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
+
+    for setup in &plan.setups {
+        lines.push(String::new());
+        lines.push(format!("; SETUP {}: {}", setup.index, comment(&setup.title)));
+        lines.push(setup.work_offset.clone());
+
+        let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
+        let mut modal = LatheModalState::default();
+        let mut st_state = SiemensLatheState::default();
+
+        for mv in &setup.moves {
+            if mv.op_kind != "setup_end" {
+                let same = cur_step
+                    .as_ref()
+                    .is_some_and(|(idx, ttl, _, _, _)| *idx == mv.step_index && ttl == &mv.step_title);
+                if !same {
+                    if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+                        entries.push(TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: si,
+                            step_title: st,
+                            source_line: src_ln,
+                            gcode_start_line: start_ln,
+                            gcode_end_line: lines.len(),
+                            tools,
+                        });
+                    }
+                    lines.push(format!("; STEP {}: {}", mv.step_index, comment(&mv.step_title)));
+                    cur_step = Some((
+                        mv.step_index,
+                        mv.step_title.clone(),
+                        mv.source_line,
+                        lines.len(),
+                        Vec::new(),
+                    ));
+                }
+            }
+            if let (Some(tn), Some((_, _, _, _, ref mut tools))) = (&mv.tool_name, &mut cur_step) {
+                if !tools.contains(tn) {
+                    tools.push(tn.clone());
+                }
+            }
+            emit_lathe_move_siemens(
+                &mut lines,
+                mv,
+                machine,
+                station_map,
+                &mut modal,
+                &mut st_state,
+                max_machine_rpm,
+            );
+        }
+
+        if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+            entries.push(TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: si,
+                step_title: st,
+                source_line: src_ln,
+                gcode_start_line: start_ln,
+                gcode_end_line: lines.len(),
+                tools,
+            });
+        }
+    }
+
+    lines.push("SUPA G00 X300. Z300. D0".into());
+    for hook in &machine.hooks.program_footer_lines {
+        lines.push(hook.clone());
+    }
+    lines.push("M30".into());
+
+    Ok((
+        format!("{}\n", lines.join("\n")),
+        SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.into(),
+            entries,
+        },
+    ))
+}
+
+fn emit_lathe_move_siemens(
+    lines: &mut Vec<String>,
+    mv: &Move,
+    machine: &MachineProfile,
+    station_map: &HashMap<String, usize>,
+    modal: &mut LatheModalState,
+    st_state: &mut SiemensLatheState,
+    max_machine_rpm: f64,
+) {
+    match mv.kind.as_str() {
+        "tool_change" => {
+            for hook in &machine.hooks.tool_change_prefix_lines {
+                lines.push(hook.clone());
+            }
+            let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+            let st = station_map.get(tn).copied().unwrap_or(1);
+            lines.push(format!("T{st} D1 ; {}", comment(tn)));
+            modal.reset();
+        }
+        "spindle" => {
+            if mv.spindle_dir.as_deref() == Some("stop") {
+                lines.push("M05".into());
+            } else if let Some(vc) = mv.surface_speed_m_min {
+                let max_r = mv
+                    .max_rpm
+                    .unwrap_or(max_machine_rpm)
+                    .min(max_machine_rpm)
+                    .round() as i64;
+                lines.push(format!("G96 S{} M3 LIMS={}", vc.round() as i64, max_r));
+            } else if let Some(rpm) = mv.spindle_rpm {
+                let r = rpm.min(max_machine_rpm);
+                st_state.last_rpm = r;
+                lines.push(format!("G97 S{} M3", r.round() as i64));
+            }
+        }
+        "coolant" => {
+            let c = mv.coolant.as_deref().unwrap_or("flood");
+            if c == "off" {
+                lines.push("M09".into());
+            } else if is_hpc_coolant(c) {
+                lines.push(machine.options.tsc_on_mcode.as_deref().unwrap_or("M08").into());
+            } else {
+                lines.push("M08".into());
+            }
+        }
+        "rapid" => {
+            if let Some(d) = mv.dia {
+                st_state.cur_dia = Some(d);
+            }
+            if let Some(z) = mv.z {
+                st_state.cur_z = Some(z);
+            }
+            emit_modal_rapid(lines, mv, modal);
+        }
+        "linear" => {
+            if let Some(d) = mv.dia {
+                st_state.cur_dia = Some(d);
+            }
+            if let Some(z) = mv.z {
+                st_state.cur_z = Some(z);
+            }
+            emit_modal_linear(lines, mv, modal);
+        }
+        "arc_cw" | "arc_ccw" => {
+            if let Some(d) = mv.dia {
+                st_state.cur_dia = Some(d);
+            }
+            if let Some(z) = mv.z {
+                st_state.cur_z = Some(z);
+            }
+            emit_modal_arc(lines, mv, modal, true);
+        }
+        "cycle_drill" | "cycle_peck" => {
+            let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
+            let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
+            let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+            if peck > 0.0 {
+                // Deterministic explicit peck strokes (portable across 828D / 840D sl / ONE)
+                let mut z_cur = 0.0f64;
+                let clearance = 1.0f64;
+                let mut first = true;
+                while z_cur < depth - 1e-6 {
+                    let z_next = (z_cur + peck).min(depth);
+                    if !first {
+                        let z_app = -(z_cur - clearance).max(0.0);
+                        lines.push(format!("G00 Z{}", fmt_num(z_app)));
+                    }
+                    if first {
+                        lines.push(format!("G01 Z{}{}", fmt_num(-z_next), fword));
+                        first = false;
+                    } else {
+                        lines.push(format!("G01 Z{}", fmt_num(-z_next)));
+                    }
+                    lines.push(format!("G00 Z{}", fmt_num(retract)));
+                    z_cur = z_next;
+                }
+            } else {
+                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G00 Z{}", fmt_num(retract)));
+            }
+            st_state.cur_z = Some(retract);
+            modal.reset();
+        }
+        "cycle_tap" => {
+            let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
+            let pitch = mv.feed.unwrap_or(1.25);
+            let rpm = st_state.last_rpm.max(100.0);
+            lines.push(format!(
+                "MCALL CYCLE84({}, 0., {}, {}, , 0., 3, , {}, 0., {}, {})",
+                fmt_num(retract.max(5.0)),
+                fmt_num(retract.max(2.0)),
+                fmt_num(-depth),
+                fmt_num(pitch),
+                fmt_num(rpm),
+                fmt_num(rpm),
+            ));
+            lines.push("G00 X0.".into());
+            lines.push("MCALL".into());
+            st_state.cur_z = Some(retract);
+            modal.reset();
+        }
+        "cycle_thread" => {
+            let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+            let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            let z_start = mv.meta["z_start_mm"].as_f64().or(st_state.cur_z).unwrap_or(2.0);
+            let clear_dia = st_state.cur_dia.unwrap_or(major + 4.0).max(major + 2.0);
+            if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
+                for d in arr {
+                    if let Some(dv) = d.as_f64() {
+                        let pass_dia = major - 2.0 * dv;
+                        lines.push(format!("G00 X{}", fmt_num(pass_dia)));
+                        lines.push(format!("G33 Z{} K{}", fmt_num(z_end), fmt_num(pitch)));
+                        lines.push(format!("G00 X{}", fmt_num(clear_dia)));
+                        lines.push(format!("G00 Z{}", fmt_num(z_start)));
+                    }
+                }
+            }
+            st_state.cur_dia = Some(clear_dia);
+            st_state.cur_z = Some(z_start);
+            modal.reset();
+        }
+        _ => {}
+    }
+}
+
+fn emit_modal_rapid(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalState) {
+    let fx = mv.dia.map(fmt_num);
+    let fz = mv.z.map(fmt_num);
+    let mut axis_words: Vec<String> = Vec::new();
+    if let Some(ref s) = fx {
+        if modal.x.as_deref() != Some(s.as_str()) {
+            axis_words.push(format!("X{s}"));
+        }
+    }
+    if let Some(ref s) = fz {
+        if modal.z.as_deref() != Some(s.as_str()) {
+            axis_words.push(format!("Z{s}"));
+        }
+    }
+    if !axis_words.is_empty() {
+        let mut w: Vec<String> = Vec::new();
+        if modal.g_mode != Some(0) {
+            w.push("G00".to_string());
+            modal.g_mode = Some(0);
+        }
+        w.extend(axis_words);
+        if let Some(s) = fx { modal.x = Some(s); }
+        if let Some(s) = fz { modal.z = Some(s); }
+        lines.push(w.join(" "));
+    }
+}
+
+fn emit_modal_linear(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalState) {
+    let fx = mv.dia.map(fmt_num);
+    let fz = mv.z.map(fmt_num);
+    let mut axis_words: Vec<String> = Vec::new();
+    if let Some(ref s) = fx {
+        if modal.x.as_deref() != Some(s.as_str()) {
+            axis_words.push(format!("X{s}"));
+        }
+    }
+    if let Some(ref s) = fz {
+        if modal.z.as_deref() != Some(s.as_str()) {
+            axis_words.push(format!("Z{s}"));
+        }
+    }
+    if !axis_words.is_empty() {
+        let mut w: Vec<String> = Vec::new();
+        if modal.g_mode != Some(1) {
+            w.push("G01".to_string());
+            modal.g_mode = Some(1);
+        }
+        w.extend(axis_words);
+        if let Some(f) = mv.feed {
+            let fs = fmt_num(f);
+            if modal.f.as_deref() != Some(fs.as_str()) {
+                w.push(format!("F{fs}"));
+                modal.f = Some(fs);
+            }
+        }
+        if let Some(s) = fx { modal.x = Some(s); }
+        if let Some(s) = fz { modal.z = Some(s); }
+        lines.push(w.join(" "));
+    }
+}
+
+fn emit_modal_arc(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalState, siemens_cr: bool) {
+    let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
+    let code = if code_num == 2 { "G02" } else { "G03" };
+    let fx = mv.dia.map(fmt_num);
+    let fz = mv.z.map(fmt_num);
+    let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
+    let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
+    let force_xz = !x_changed && !z_changed;
+    let mut w = vec![code.to_string()];
+    if let Some(s) = fx {
+        if x_changed || force_xz { w.push(format!("X{s}")); }
+        modal.x = Some(s);
+    }
+    if let Some(s) = fz {
+        if z_changed || force_xz { w.push(format!("Z{s}")); }
+        modal.z = Some(s);
+    }
+    if let Some(r) = mv.r {
+        if siemens_cr {
+            w.push(format!("CR={}", fmt_num(r)));
+        } else {
+            w.push(format!("R{}", fmt_num(r)));
+        }
+    }
+    if let Some(f) = mv.feed {
+        let fs = fmt_num(f);
+        if modal.f.as_deref() != Some(fs.as_str()) {
+            w.push(format!("F{fs}"));
+            modal.f = Some(fs);
+        }
+    }
+    modal.g_mode = Some(code_num);
+    lines.push(w.join(" "));
 }

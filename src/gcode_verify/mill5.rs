@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::diagnostics::Severity;
 use crate::expander::{EvalVal, ExpandedProgram};
+use crate::machines::ControllerDialect;
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::CompiledGcode;
@@ -24,11 +25,46 @@ pub fn verify_mill5_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
+    let machine_profile = crate::machines::resolve_machine(controller);
+    let dialect = machine_profile.as_ref().map(|m| m.dialect);
+    let is_haas = dialect == Some(ControllerDialect::HaasNgc);
+    let has_c_brake = machine_profile
+        .as_ref()
+        .is_some_and(|m| m.options.c_axis_clamp_mcode.is_some());
+    // Gate machine-profile rotary limits strictly behind `trunnion_bc || remap_rotary_to_limits`
+    // so legacy `trunnion_ac` machines continue using `eval_machine_range(prog, ...)`.
+    let use_machine_rot_limits = machine_profile.as_ref().is_some_and(|m| {
+        m.kinematics.archetype == "trunnion_bc" || m.options.remap_rotary_to_limits
+    });
+
     let pocket_map = build_pocket_map(plan, tooling_map);
     let pocket_to_tool: HashMap<usize, String> = pocket_map.iter().map(|(k, &v)| (v, k.clone())).collect();
-    let a_lim = eval_machine_range(prog, "a_limits", (-120.0, 120.0));
-    let b_lim = eval_machine_range(prog, "b_limits", (-120.0, 120.0));
-    let c_lim = eval_machine_range(prog, "c_limits", (-360.0, 360.0));
+    let (a_lim, b_lim, c_lim) = if use_machine_rot_limits {
+        let k = &machine_profile.as_ref().unwrap().kinematics;
+        (
+            k.a_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
+            k.b_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
+            k.c_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((-360.0, 360.0)),
+        )
+    } else {
+        (
+            eval_machine_range(prog, "a_limits", (-120.0, 120.0)),
+            eval_machine_range(prog, "b_limits", (-120.0, 120.0)),
+            eval_machine_range(prog, "c_limits", (-360.0, 360.0)),
+        )
+    };
+
+    let clr_sphere = prog
+        .machine
+        .get("clearance_sphere_rad")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .or_else(|| {
+            machine_profile
+                .as_ref()
+                .and_then(|m| m.kinematics.clearance_sphere_rad_mm)
+        })
+        .unwrap_or(140.0);
 
     let nc_map: BTreeMap<String, String> = match gcode {
         CompiledGcode::Setups(m) => m.clone(),
@@ -54,6 +90,7 @@ pub fn verify_mill5_gcode(
             .and_then(EvalVal::as_qty)
             .map(|q| q.value)
             .unwrap_or(30.0);
+        let safe_home_z = clr_sphere.max(retract_z + 100.0);
 
         let mut modal_errors = 0usize;
         let mut eq_errors = 0usize;
@@ -64,10 +101,21 @@ pub fn verify_mill5_gcode(
         let mut twp_origin = [0.0f64; 3];
         let mut twp_basis = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
         let mut rtcp_active = false;
+        let mut h_active = false;
         let mut g93_active = false;
+        let mut g91_active = false;
+        let mut crc_active = false;
+        let mut g187_active = false;
+        let mut fanuc_smooth_active = false;
+        let mut b_brake_clamped = true;
+        let mut c_brake_clamped = has_c_brake;
+        let mut active_s = 0.0f64;
+        let mut spindle_on = false;
+        let mut reported_spindle_stop = false;
         let mut safe_retracted = true;
         let mut motion_mode = 0i32; // 0=G00, 1=G01, 2=G02, 3=G03, 81, 83, 84
         let mut active_tool: Option<String> = None;
+        let mut active_pocket: Option<usize> = None;
         let mut cur_local = [0.0, 0.0, retract_z];
         let mut cur_rot = [0.0, 0.0, 0.0];
         let mut cur_axis = [0.0, 0.0, 1.0];
@@ -150,11 +198,132 @@ pub fn verify_mill5_gcode(
             }
             let (codes, words) = parse_word_map_5x(trim);
 
-            if has_g_code(&codes, "G28") || has_g_code(&codes, "SUPA") {
-                safe_retracted = true;
-                cur_local[2] = retract_z;
+            // Track incremental/absolute and CRC modal states before any early continue
+            if has_g_code(&codes, "G91") {
+                g91_active = true;
+            }
+            if has_g_code(&codes, "G90") {
+                g91_active = false;
+            }
+            if has_g_code(&codes, "G41") || has_g_code(&codes, "G42") {
+                crc_active = true;
+            }
+            if has_g_code(&codes, "G40") {
+                crc_active = false;
+            }
+
+            // Track spindle speed / state and Haas M88/M89 spindle-stop interlock
+            if let Some(&s) = words.get(&'S') {
+                active_s = s;
+            }
+            if has_g_code(&codes, "M03") || has_g_code(&codes, "M04") {
+                if active_s > 0.0 {
+                    spindle_on = true;
+                    reported_spindle_stop = false;
+                }
+            }
+            if has_g_code(&codes, "M05") {
+                spindle_on = false;
+            }
+            if is_haas && (has_g_code(&codes, "M88") || has_g_code(&codes, "M89")) {
+                // CRITICAL Haas NGC interlock: BOTH M88 and M89 stop the spindle!
+                spindle_on = false;
+                reported_spindle_stop = false;
+            }
+
+            // Track rotary brake clamp/unclamp M-codes
+            if has_g_code(&codes, "M11") {
+                b_brake_clamped = false;
+            }
+            if has_g_code(&codes, "M10") {
+                b_brake_clamped = true;
+            }
+            if has_g_code(&codes, "M13") {
+                c_brake_clamped = false;
+            }
+            if has_g_code(&codes, "M12") {
+                c_brake_clamped = true;
+            }
+
+            // Track Haas G187 smoothing & Fanuc/Syntec G05.1 / G05 smoothing
+            if has_g_code(&codes, "G187") {
+                if words.contains_key(&'P') || words.contains_key(&'E') {
+                    g187_active = true;
+                } else {
+                    g187_active = false;
+                }
                 continue;
             }
+            if has_g_code(&codes, "G05.1") || has_g_code(&codes, "G5.1") {
+                if let Some(&q) = words.get(&'Q') {
+                    fanuc_smooth_active = q > 0.0;
+                }
+                continue;
+            }
+            if has_g_code(&codes, "G05") {
+                if let Some(&p) = words.get(&'P') {
+                    fanuc_smooth_active = p > 0.0;
+                }
+                continue;
+            }
+
+            // CRITICAL Haas NGC safety check: G52 is FORBIDDEN while G254 DWO is active!
+            if is_haas && has_g_code(&codes, "G52") && twp_active {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_haas_g52_under_g254".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: ln,
+                    message: "G52 work coordinate shift is forbidden while Haas G254 DWO is active (corrupts MRZP kinematics).".into(),
+                    hint: Some("Bake the rotated work-plane origin directly into posted (X, Y, Z, R) coordinates instead of emitting G52 under G254.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+                continue;
+            }
+
+            // Forbid M29 before G84 on Haas NGC
+            if is_haas && has_g_code(&codes, "M29") {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_haas_m29_forbidden".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: ln,
+                    message: "M29 rigid-tap sync code must NOT be emitted on Haas NGC (Haas G84 is natively synchronous).".into(),
+                    hint: Some("Remove M29 and command native G99 G84 directly.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+                continue;
+            }
+
+            // Machine-home / safe retract moves (G28 / G53 / SUPA)
+            if has_g_code(&codes, "G28") || has_g_code(&codes, "G53") || has_g_code(&codes, "SUPA") {
+                if is_haas && twp_active && (has_g_code(&codes, "G53") || has_g_code(&codes, "G28")) {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_dwo_active_at_home".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Machine-home move (G53/G28) commanded while Haas G254 DWO is still active.".into(),
+                        hint: Some("Emit G255 to cancel Haas DWO before G53/G28 machine-home retract.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if words.contains_key(&'Z') || has_g_code(&codes, "G28") || has_g_code(&codes, "SUPA") {
+                    safe_retracted = true;
+                    cur_local[2] = if is_haas { safe_home_z } else { retract_z };
+                }
+                continue;
+            }
+
             if has_g_code(&codes, "G93") {
                 g93_active = true;
             }
@@ -163,6 +332,39 @@ pub fn verify_mill5_gcode(
             }
             if has_g_code(&codes, "G80") {
                 motion_mode = 0;
+            }
+
+            // Program pause smoothing checks (M00)
+            if has_g_code(&codes, "M00") {
+                if is_haas && g187_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g187_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G187 smoothing override left active across M00 program pause.".into(),
+                        hint: Some("Emit bare G187 before M00.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if fanuc_smooth_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_smoothing_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "High-speed smoothing (G05.1/G05) left active across M00 program pause.".into(),
+                        hint: Some("Cancel smoothing with G05.1 Q0 / G05 P0 before M00.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                continue;
             }
 
             // Tool change modal safety checks
@@ -175,8 +377,8 @@ pub fn verify_mill5_gcode(
                         rule: "gcode_twp_active_at_tool_change".into(),
                         program_key: prog_key.clone(),
                         gcode_line: ln,
-                        message: "Tool change (M06) commanded while tilted work plane (G68.2/CYCLE800) is still active.".into(),
-                        hint: Some("Cancel tilted work plane with G69 / CYCLE800() before tool change.".into()),
+                        message: "Tool change (M06) commanded while tilted work plane (G68.2/CYCLE800/G254) is still active.".into(),
+                        hint: Some("Cancel tilted work plane with G69 / CYCLE800() / G255 before tool change.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -189,8 +391,8 @@ pub fn verify_mill5_gcode(
                         rule: "gcode_rtcp_active_at_tool_change".into(),
                         program_key: prog_key.clone(),
                         gcode_line: ln,
-                        message: "Tool change (M06) commanded while 5-axis RTCP (G43.4/TRAORI) is still active.".into(),
-                        hint: Some("Cancel RTCP with G49 / TRAFOOF before tool change.".into()),
+                        message: "Tool change (M06) commanded while 5-axis RTCP/TCPC (G43.4/TRAORI/G234) is still active.".into(),
+                        hint: Some("Cancel RTCP/TCPC with G49 / TRAFOOF before tool change.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -209,8 +411,55 @@ pub fn verify_mill5_gcode(
                         source_line: None,
                     });
                 }
+                if is_haas && g187_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g187_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change (M06) commanded while Haas G187 smoothing override is still active.".into(),
+                        hint: Some("Emit bare G187 to reset smoothing before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if fanuc_smooth_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_smoothing_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change (M06) commanded while high-speed smoothing (G05.1/G05) is still active.".into(),
+                        hint: Some("Emit G05.1 Q0 / G05 P0 before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if matches!(motion_mode, 81 | 83 | 84) {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_canned_cycle_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change (M06) commanded while canned cycle (G81/G83/G84) is still active.".into(),
+                        hint: Some("Emit G80 before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if is_haas {
+                    spindle_on = false;
+                    reported_spindle_stop = false;
+                }
                 if let Some(&t_num) = words.get(&'T') {
                     let pk = t_num.round() as usize;
+                    active_pocket = Some(pk);
                     let tname = pocket_to_tool
                         .get(&pk)
                         .cloned()
@@ -240,8 +489,8 @@ pub fn verify_mill5_gcode(
                         rule: "gcode_twp_uncancelled_at_end".into(),
                         program_key: prog_key.clone(),
                         gcode_line: ln,
-                        message: "Program ended (M30) with tilted work plane (G68.2/CYCLE800) still active.".into(),
-                        hint: Some("Emit G69 or CYCLE800() before M30.".into()),
+                        message: "Program ended (M30) with tilted work plane (G68.2/CYCLE800/G254) still active.".into(),
+                        hint: Some("Emit G69, CYCLE800(), or G255 before M30.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -254,7 +503,7 @@ pub fn verify_mill5_gcode(
                         rule: "gcode_rtcp_uncancelled_at_end".into(),
                         program_key: prog_key.clone(),
                         gcode_line: ln,
-                        message: "Program ended (M30) with 5-axis RTCP (G43.4/TRAORI) still active.".into(),
+                        message: "Program ended (M30) with 5-axis RTCP/TCPC (G43.4/TRAORI/G234) still active.".into(),
                         hint: Some("Emit G49 or TRAFOOF before M30.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
@@ -274,10 +523,147 @@ pub fn verify_mill5_gcode(
                         source_line: None,
                     });
                 }
+                if is_haas && g187_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g187_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with Haas G187 smoothing override still active.".into(),
+                        hint: Some("Emit bare G187 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if fanuc_smooth_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_smoothing_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with high-speed smoothing (G05.1/G05) still active.".into(),
+                        hint: Some("Emit G05.1 Q0 / G05 P0 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if matches!(motion_mode, 81 | 83 | 84) {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_canned_cycle_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with canned cycle (G81/G83/G84) still active.".into(),
+                        hint: Some("Emit G80 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 continue;
             }
 
-            // Tilted work plane ON / OFF
+            // Haas NGC 5-Axis DWO ON (G254) / OFF (G255)
+            if has_g_code(&codes, "G254") {
+                if rtcp_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g234_g254_conflict".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G254 DWO cannot be activated while G234 TCPC is active (mutually exclusive).".into(),
+                        hint: Some("Cancel G234 TCPC with G49 before activating G254 DWO.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if h_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g254_with_h_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G254 DWO activated while tool length offset (G43/G234) is still active.".into(),
+                        hint: Some("Cancel tool length offset with G49 before G254.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if !safe_retracted {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_index_without_retract".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G254 DWO activated without a prior G53 G00 Z0. safe retract.".into(),
+                        hint: Some("Retract to machine Z home (G53 G00 Z0.) before indexing and activating G254.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                check_rot_limits(ln, cur_rot[0], cur_rot[1], cur_rot[2], &mut modal_errors, &mut issues);
+                twp_active = true;
+                twp_origin = [0.0, 0.0, 0.0];
+                twp_basis = crate::compiler_mill5::work_plane_basis(cur_rot[0], cur_rot[1], cur_rot[2]);
+                cur_axis = twp_basis.2;
+                cur_local = [0.0, 0.0, safe_home_z];
+                sim_moves.push(Move {
+                    kind: "work_plane_on".into(),
+                    x: Some(0.0),
+                    y: Some(0.0),
+                    z: Some(0.0),
+                    a: Some(cur_rot[0]),
+                    b: Some(cur_rot[1]),
+                    c: Some(cur_rot[2]),
+                    tx: Some(cur_axis[0]),
+                    ty: Some(cur_axis[1]),
+                    tz: Some(cur_axis[2]),
+                    meta: json!({
+                        "origin": [0.0, 0.0, 0.0],
+                        "tilt_a_deg": cur_rot[0],
+                        "tilt_b_deg": cur_rot[1],
+                        "rotate_c_deg": cur_rot[2],
+                        "axis": cur_axis,
+                    }),
+                    source_line: ln,
+                    setup_title: prog_key.clone(),
+                    step_index: 1,
+                    step_title: prog_key.clone(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            if has_g_code(&codes, "G255") {
+                let was_active = twp_active;
+                twp_active = false;
+                twp_origin = [0.0, 0.0, 0.0];
+                twp_basis = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+                cur_axis = [0.0, 0.0, 1.0];
+                if was_active {
+                    sim_moves.push(Move {
+                        kind: "work_plane_off".into(),
+                        source_line: ln,
+                        setup_title: prog_key.clone(),
+                        step_index: 1,
+                        step_title: prog_key.clone(),
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
+
+            // Tilted work plane ON / OFF (Fanuc G68.2 / G69)
             if has_g_code(&codes, "G68.2") {
                 if !safe_retracted {
                     modal_errors += 1;
@@ -413,9 +799,157 @@ pub fn verify_mill5_gcode(
                 continue;
             }
 
-            // RTCP ON / OFF
-            if has_g_code(&codes, "G43.4") || codes.iter().any(|c| c.starts_with("TRAORI")) {
+            // Haas NGC 5-Axis TCPC ON (G234 H..)
+            if has_g_code(&codes, "G234") {
+                if twp_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g234_g254_conflict".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G234 TCPC commanded while G254 DWO is still active (mutually exclusive).".into(),
+                        hint: Some("Emit G255 to cancel Haas DWO before enabling G234 TCPC.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                let h_val = words.get(&'H').copied().unwrap_or(0.0);
+                if h_val < 0.5 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g234_missing_h".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G234 TCPC block is missing a mandatory positive H<n> tool-length offset word on the same line.".into(),
+                        hint: Some("Specify matching H<n> on the G234 block (e.g., G234 H01).".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                } else if let Some(pk) = active_pocket {
+                    if (h_val.round() as usize) != pk {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_haas_g234_h_mismatch".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Haas G234 H{} does not match active tool pocket T{pk:02}.",
+                                h_val.round() as usize
+                            ),
+                            hint: Some(format!("Use G234 H{pk:02} matching active tool T{pk:02}.")),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
+                if cur_rot[0].abs() > 0.01 || cur_rot[1].abs() > 0.01 || cur_rot[2].abs() > 0.01 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g234_nonzero_rotary".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: format!(
+                            "Haas G234 TCPC activated while rotary axes are non-zero (A={:.2}, B={:.2}, C={:.2}).",
+                            cur_rot[0], cur_rot[1], cur_rot[2]
+                        ),
+                        hint: Some("Zero rotary axes (G00 B0. C0.) before activating G234 TCPC.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if b_brake_clamped || c_brake_clamped {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g234_brake_clamped".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G234 TCPC activated while rotary brake(s) (M10/M12) are still clamped.".into(),
+                        hint: Some("Unclamp rotary brakes (M11 / M13) before enabling G234 TCPC.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 rtcp_active = true;
+                h_active = true;
+                sim_moves.push(Move {
+                    kind: "rtcp_on".into(),
+                    tool_name: active_tool.clone(),
+                    source_line: ln,
+                    setup_title: prog_key.clone(),
+                    step_index: 1,
+                    step_title: prog_key.clone(),
+                    ..Default::default()
+                });
+                let has_motion = words.contains_key(&'X')
+                    || words.contains_key(&'Y')
+                    || words.contains_key(&'Z')
+                    || words.contains_key(&'A')
+                    || words.contains_key(&'B')
+                    || words.contains_key(&'C');
+                if !has_motion {
+                    continue;
+                }
+            }
+
+            // RTCP ON / OFF (Fanuc G43.4 / G43.5, Siemens TRAORI)
+            let is_fanuc_rtcp = has_g_code(&codes, "G43.4") || has_g_code(&codes, "G43.5");
+            if is_fanuc_rtcp || codes.iter().any(|c| c.starts_with("TRAORI")) {
+                if is_fanuc_rtcp && g91_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rtcp_in_g91".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "5-axis RTCP (G43.4/G43.5) commanded while G91 incremental mode is active.".into(),
+                        hint: Some("Switch to G90 absolute mode before activating G43.4/G43.5.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if is_fanuc_rtcp && crc_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rtcp_with_crc".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "5-axis RTCP (G43.4/G43.5) commanded while cutter radius compensation (G41/G42) is active.".into(),
+                        hint: Some("Cancel cutter radius compensation with G40 before activating G43.4/G43.5.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if is_fanuc_rtcp && twp_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rtcp_with_twp".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "5-axis RTCP (G43.4/G43.5) commanded while tilted work plane (G68.2) is still active.".into(),
+                        hint: Some("Cancel tilted work plane with G69 before activating G43.4/G43.5.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                rtcp_active = true;
+                if is_fanuc_rtcp {
+                    h_active = true;
+                }
                 sim_moves.push(Move {
                     kind: "rtcp_on".into(),
                     tool_name: active_tool.clone(),
@@ -428,6 +962,9 @@ pub fn verify_mill5_gcode(
                 continue;
             }
             if has_g_code(&codes, "G49") || codes.iter().any(|c| c == "TRAFOOF") {
+                if has_g_code(&codes, "G49") {
+                    h_active = false;
+                }
                 if rtcp_active {
                     rtcp_active = false;
                     sim_moves.push(Move {
@@ -453,7 +990,37 @@ pub fn verify_mill5_gcode(
             else if has_g_code(&codes, "G03") { motion_mode = 3; }
             else if has_g_code(&codes, "G81") { motion_mode = 81; }
             else if has_g_code(&codes, "G83") { motion_mode = 83; }
-            else if has_g_code(&codes, "G84") { motion_mode = 84; }
+            else if has_g_code(&codes, "G84") {
+                motion_mode = 84;
+                if is_haas && g187_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_g187_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Haas G187 smoothing override left active into G84 rigid tapping cycle.".into(),
+                        hint: Some("Emit bare G187 before G84 rigid tap.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if fanuc_smooth_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_smoothing_active".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "High-speed smoothing (G05.1/G05) left active into G84 rigid tapping cycle.".into(),
+                        hint: Some("Cancel smoothing with G05.1 Q0 / G05 P0 before G84.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
 
             if let Some(&f) = words.get(&'F') {
                 cur_feed = f;
@@ -467,7 +1034,41 @@ pub fn verify_mill5_gcode(
                 continue;
             }
 
-            // Pure rotary unwind/home (G00 A0. B0. C0.) outside RTCP
+            // Haas rotary brake & DWO exclusion checks whenever a rotary axis word is commanded
+            if is_haas && has_rot {
+                if twp_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_rotary_while_dwo".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Rotary axis motion commanded while Haas G254 DWO is active.".into(),
+                        hint: Some("Emit G255 to cancel DWO before commanding rotary A/B/C motion.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                let ab_cmd = words.contains_key(&'A') || words.contains_key(&'B');
+                let c_cmd = words.contains_key(&'C');
+                if (ab_cmd && b_brake_clamped) || (c_cmd && c_brake_clamped) {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_haas_rotary_brake_clamped".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Rotary axis motion commanded while Haas rotary brake (M10/M12) is clamped.".into(),
+                        hint: Some("Unclamp rotary brakes with M11 (B-axis) and M13 (C-axis) before indexing.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+
+            // Pure rotary unwind/home (G00 A0. B0. C0. or G00 B90. C-90.) outside RTCP
             if has_rot && !has_xyz && !rtcp_active {
                 let na = *words.get(&'A').unwrap_or(&cur_rot[0]);
                 let nb = *words.get(&'B').unwrap_or(&cur_rot[1]);
@@ -499,12 +1100,30 @@ pub fn verify_mill5_gcode(
             // Ignore pure tool-length-pickup G43 Z line if we already know it's safe air
             let is_g43 = has_g_code(&codes, "G43");
             if is_g43 {
+                h_active = true;
                 cur_local = [nx, ny, nz];
                 safe_retracted = false;
                 continue;
             }
 
             safe_retracted = false;
+
+            // Haas NGC spindle-running guard (catches cutting after M88/M89 without S.. M03/M04 restart)
+            if is_haas && motion_mode != 0 && !spindle_on && !reported_spindle_stop {
+                reported_spindle_stop = true;
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_haas_spindle_stopped_after_tsc".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: ln,
+                    message: "Cutting motion commanded while Haas spindle is stopped (M88/M89 stops the spindle and requires a fresh S.. M03/M04 restart).".into(),
+                    hint: Some("Emit M88 before S.. M03, and re-issue S.. M03 after M89 before resuming cutting.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
 
             if g93_active && matches!(motion_mode, 1 | 2 | 3) && !words.contains_key(&'F') {
                 modal_errors += 1;
@@ -859,5 +1478,316 @@ pub fn verify_mill5_gcode(
         issues,
         gouges: Vec::new(),
         gcode_simulation: Some(gc_sim),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machines::mill5::machines as mill5_machines;
+    use crate::{compile_program_full, validate_machine_profile, validate_source};
+
+    fn load_example(name: &str) -> String {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(name);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed reading {name}: {e}"))
+    }
+
+    fn flatten_nc(gc: &CompiledGcode) -> String {
+        match gc {
+            CompiledGcode::Single(s) => s.clone(),
+            CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+        }
+    }
+
+    fn verify_mutated(
+        example_file: &str,
+        controller: &str,
+        mutate: impl FnOnce(&str) -> String,
+    ) -> GcodeVerificationReport {
+        let src = load_example(example_file);
+        let (_, prog_opt) = validate_source(&src);
+        let prog = prog_opt.expect("parse example");
+        let res = compile_program_full(&src, Some(controller), None, None, Some(false), Some("standard"));
+        assert!(res.ok, "base compile failed on {controller}");
+        let plan = res.motion_plan.expect("motion plan");
+        let mut map = match res.gcode.expect("gcode") {
+            CompiledGcode::Setups(m) => m,
+            CompiledGcode::Single(s) => {
+                let mut m = BTreeMap::new();
+                m.insert("setup_1".into(), s);
+                m
+            }
+        };
+        let s1 = map.get("setup_1").expect("setup_1").clone();
+        map.insert("setup_1".into(), mutate(&s1));
+        verify_mill5_gcode(
+            &prog,
+            &plan,
+            &CompiledGcode::Setups(map),
+            controller,
+            None,
+            SimResolution::Standard,
+        )
+    }
+
+    #[test]
+    fn all_wave1_mill5_machines_validate_and_pass_manifold_impeller_and_rib() {
+        let machines = mill5_machines();
+        assert_eq!(machines.len(), 14, "Expected 6 legacy + 8 Wave 1 = 14 5-axis machines");
+
+        let manifold_src = load_example("manifold_5sided_mill5.cnc");
+        let impeller_src = load_example("impeller_hub_tube_mill5.cnc");
+        let rib_src = load_example("aerospace_rib_head_table_mill5.cnc");
+
+        for m in &machines {
+            validate_machine_profile(m)
+                .unwrap_or_else(|e| panic!("{} failed validate_machine_profile: {:?}", m.id, e));
+
+            // Every registered 5-axis machine must compile, simulate & verify cleanly on manifold_5sided_mill5.cnc
+            let res = compile_program_full(&manifold_src, Some(&m.id), None, None, Some(true), Some("standard"));
+            assert!(res.ok, "{} failed manifold compile: {}", m.id, res.validation.format_human());
+            let sim = res.simulation.as_ref().expect("sim");
+            assert_eq!(sim.collision_count, 0, "{} manifold sim collisions: {:?}", m.id, sim.collisions);
+            let gcv = res.gcode_verification.as_ref().expect("gcv");
+            assert!(
+                gcv.ok && gcv.sim_collisions_total == 0,
+                "{} manifold gcode_verify failed: {:?}",
+                m.id,
+                gcv.issues
+            );
+            assert!(
+                gcv.max_deviation_mm <= 0.01,
+                "{} manifold max_deviation_mm too high: {}",
+                m.id,
+                gcv.max_deviation_mm
+            );
+
+            let nc = flatten_nc(res.gcode.as_ref().expect("gcode"));
+            if m.dialect == ControllerDialect::HaasNgc {
+                assert!(nc.contains("G254 (ENABLE HAAS DWO)"), "{} missing G254", m.id);
+                assert!(nc.contains("G255 (CANCEL HAAS DWO)"), "{} missing G255", m.id);
+                assert!(!nc.contains("G52"), "{} MUST NEVER emit G52 under Haas G254 DWO!", m.id);
+                assert!(nc.contains("G187 P2"), "{} missing G187 P2 smoothing", m.id);
+                assert!(nc.contains("G187 (RESET HAAS SMOOTHING)"), "{} missing bare G187 reset", m.id);
+                assert!(nc.contains("G53 G00 Z0."), "{} missing Haas G53 Z0 safe home", m.id);
+                assert!(nc.contains("M11") && nc.contains("M10"), "{} missing B-axis brakes M11/M10", m.id);
+                assert!(nc.contains("M13") && nc.contains("M12"), "{} missing C-axis brakes M13/M12", m.id);
+                assert!(nc.contains("G99 G84"), "{} missing native G84 rigid tap", m.id);
+                assert!(!nc.contains("M29"), "{} must NOT emit Fanuc M29", m.id);
+            }
+            if m.id == "matsuura_mx520" {
+                // Asymmetric A [-125, +10] must flip A=+90 into A=-90!
+                assert!(nc.contains("K-90."), "Matsuura MX-520 must remap A=+90 to A=-90");
+                assert!(!nc.contains("K90."), "Matsuura MX-520 must not emit out-of-limit A=+90");
+                assert!(nc.contains("G05.1 Q1"), "Matsuura MX-520 must emit AICC II G05.1 Q1");
+            }
+            if matches!(m.id.as_str(), "dn_solutions_dvf5000" | "makino_d200z") {
+                assert!(nc.contains("G68.2") && nc.contains("J90.") && nc.contains("K0."), "{} must solve trunnion_bc B=90", m.id);
+                assert!(nc.contains("G05.1 Q1") && nc.contains("G05.1 Q0"), "{} must emit G05.1 smoothing", m.id);
+            }
+        }
+
+        // Verify simultaneous 5-axis RTCP (`impeller_hub_tube_mill5.cnc`) + head-table BC (`aerospace_rib_head_table_mill5.cnc`)
+        // across Haas NGC 5-axis, Fanuc trunnion_bc, Matsuura asymmetric AC, and Wave 1 Siemens 5-axis machines!
+        for id in [
+            "haas_umc750",
+            "haas_umc500",
+            "dn_solutions_dvf5000",
+            "makino_d200z",
+            "matsuura_mx520",
+            "dmg_mori_dmu65_monoblock",
+            "hermle_c250",
+            "hermle_c400",
+        ] {
+            for (ex_name, ex_src) in [
+                ("impeller_hub_tube_mill5.cnc", &impeller_src),
+                ("aerospace_rib_head_table_mill5.cnc", &rib_src),
+            ] {
+                let res = compile_program_full(ex_src, Some(id), None, None, Some(true), Some("standard"));
+                assert!(res.ok, "{id} failed {ex_name}: {}", res.validation.format_human());
+                let gcv = res.gcode_verification.as_ref().expect("gcv");
+                assert!(
+                    gcv.ok && gcv.sim_collisions_total == 0,
+                    "{id} failed gcode_verify on {ex_name}: {:?}",
+                    gcv.issues
+                );
+                if id.starts_with("haas_umc") && ex_name == "impeller_hub_tube_mill5.cnc" {
+                    let nc = flatten_nc(res.gcode.as_ref().expect("gcode"));
+                    assert!(nc.contains("G234 H"), "{id} must emit G234 H.. TCPC on impeller");
+                    assert!(nc.contains("G49 (CANCEL HAAS TCPC)"), "{id} must cancel G234 with G49");
+                    assert!(!nc.contains("G52"), "{id} must never emit G52");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn haas_umc750_tsc_m88_m89_spindle_interlock_emits_safe_order_and_verifies() {
+        let src = load_example("manifold_5sided_mill5.cnc")
+            .replacen("coolant:   flood", "coolant:   through_spindle", 1);
+        let res = compile_program_full(&src, Some("haas_umc750"), None, None, Some(true), Some("standard"));
+        assert!(res.ok, "Haas UMC-750 TSC compile failed: {}", res.validation.format_human());
+        let gcv = res.gcode_verification.as_ref().expect("gcv");
+        assert!(gcv.ok, "Haas UMC-750 TSC failed verification: {:?}", gcv.issues);
+        let nc = flatten_nc(res.gcode.as_ref().expect("gcode"));
+        let m88_pos = nc.find("M88 (THROUGH-SPINDLE COOLANT ON)").expect("M88 missing");
+        let s_after = nc[m88_pos..].find("S9000 M03").expect("S9000 M03 must follow M88");
+        assert!(s_after > 0);
+        assert!(nc.contains("M89 (THROUGH-SPINDLE COOLANT OFF)"), "M89 shutoff missing");
+    }
+
+    #[test]
+    fn defect_haas_g234_without_h_is_rejected() {
+        let rep = verify_mutated("impeller_hub_tube_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("G234 H03 (ENABLE HAAS TCPC)", "G234 (MISSING H WORD)", 1)
+                .replacen("G234 H02 (ENABLE HAAS TCPC)", "G234 (MISSING H WORD)", 1)
+        });
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g234_missing_h"),
+            "expected gcode_haas_g234_missing_h, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_g254_active_at_g234_and_m06_is_rejected() {
+        let rep_g234 = verify_mutated("impeller_hub_tube_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("G234 H", "G254\nG234 H", 1)
+        });
+        assert!(!rep_g234.ok);
+        assert!(
+            rep_g234.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g234_g254_conflict"),
+            "expected gcode_haas_g234_g254_conflict, got: {:?}",
+            rep_g234.issues
+        );
+
+        let rep_m06 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("G255 (CANCEL HAAS DWO)\nG53 G00 Z0.\nM11", "G53 G00 Z0.\nM11", 1)
+        });
+        assert!(!rep_m06.ok);
+        assert!(
+            rep_m06.issues.iter().any(|i| i.code == "CNC-GC02"
+                && matches!(
+                    i.rule.as_str(),
+                    "gcode_haas_dwo_active_at_home" | "gcode_haas_rotary_while_dwo" | "gcode_twp_active_at_tool_change"
+                )),
+            "expected DWO active error, got: {:?}",
+            rep_m06.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_g52_under_active_g254_is_rejected() {
+        let rep = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen(
+                "G254 (ENABLE HAAS DWO)",
+                "G254 (ENABLE HAAS DWO)\nG52 X0. Y-38. Z-24.",
+                1,
+            )
+        });
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g52_under_g254"),
+            "expected gcode_haas_g52_under_g254, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_rotary_move_with_brake_clamped_is_rejected() {
+        let rep = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("M11 (UNCLAMP B-AXIS BRAKE)\nM13 (UNCLAMP C-AXIS BRAKE)", "(MISSING UNCLAMP)", 1)
+        });
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_rotary_brake_clamped"),
+            "expected gcode_haas_rotary_brake_clamped, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_m29_before_g84_is_rejected() {
+        let rep = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("G99 G84 ", "M29 S700\nG99 G84 ", 1)
+        });
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_m29_forbidden"),
+            "expected gcode_haas_m29_forbidden, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_g187_left_active_into_g84_or_m30_is_rejected() {
+        let rep_g84 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("G99 G84 ", "G187 P2\nG99 G84 ", 1)
+        });
+        assert!(!rep_g84.ok);
+        assert!(
+            rep_g84.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g187_active"),
+            "expected gcode_haas_g187_active at G84, got: {:?}",
+            rep_g84.issues
+        );
+
+        let rep_m30 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("M30", "G187 P3\nM30", 1)
+        });
+        assert!(!rep_m30.ok);
+        assert!(
+            rep_m30.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_g187_active"),
+            "expected gcode_haas_g187_active at M30, got: {:?}",
+            rep_m30.issues
+        );
+    }
+
+    #[test]
+    fn defect_haas_cut_after_m88_or_m89_without_spindle_restart_is_rejected() {
+        let rep_m88 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("M08", "M88", 1)
+        });
+        assert!(!rep_m88.ok);
+        assert!(
+            rep_m88.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_spindle_stopped_after_tsc"),
+            "expected gcode_haas_spindle_stopped_after_tsc after M88, got: {:?}",
+            rep_m88.issues
+        );
+
+        let rep_m89 = verify_mutated("manifold_5sided_mill5.cnc", "haas_umc750", |nc| {
+            nc.replacen("M08", "M89", 1)
+        });
+        assert!(!rep_m89.ok);
+        assert!(
+            rep_m89.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_haas_spindle_stopped_after_tsc"),
+            "expected gcode_haas_spindle_stopped_after_tsc after M89, got: {:?}",
+            rep_m89.issues
+        );
+    }
+
+    #[test]
+    fn defect_fanuc_g43_5_in_g91_and_g05_1_active_at_m06_are_rejected() {
+        let rep_g91 = verify_mutated("impeller_hub_tube_mill5.cnc", "dn_solutions_dvf5000", |nc| {
+            nc.replacen("G43.4 H", "G91\nG43.5 H", 1)
+        });
+        assert!(!rep_g91.ok);
+        assert!(
+            rep_g91.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_rtcp_in_g91"),
+            "expected gcode_rtcp_in_g91, got: {:?}",
+            rep_g91.issues
+        );
+
+        let rep_smooth = verify_mutated("manifold_5sided_mill5.cnc", "makino_d200z", |nc| {
+            nc.replacen("G05.1 Q0 (MAKINO SGI.5 OFF)", "(REMOVED SMOOTH CANCEL)", 1)
+        });
+        assert!(!rep_smooth.ok);
+        assert!(
+            rep_smooth.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_smoothing_active"),
+            "expected gcode_smoothing_active, got: {:?}",
+            rep_smooth.issues
+        );
     }
 }
