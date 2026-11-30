@@ -35,11 +35,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: linux-x86_64
             ext: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: macos-arm64
             ext: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: macos-x86_64
             ext: tar.gz
