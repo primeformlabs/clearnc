@@ -1,0 +1,396 @@
+use clearnc::{compile_program_full, validate_source, CompiledGcode};
+
+#[test]
+fn lathe_op2_flipped_bore_carryover_passes_with_through_drill_and_blocks_without() {
+    let build_src = |op1_drill: Option<(f64, f64)>, with_part_off: bool| -> String {
+        let drill_step = match op1_drill {
+            Some((dia, depth)) => {
+                let bore_op = if dia >= 14.0 && depth >= 30.0 {
+                    r#"
+    bore_finish { tool: bb16, profile: id_op1, speed: 160 m/min, feed: 0.10 mm/rev, coolant: flood }"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"
+  step "Drill & Bore Op 1" {{
+    drill {{ tool: dr_pilot, depth: {depth}mm, speed: 1400 rpm, feed: 0.18 mm/rev, coolant: flood }}{bore_op}
+  }}"#
+                )
+            }
+            None => String::new(),
+        };
+        let part_off_step = if with_part_off {
+            r#"
+  step "Part Off" {
+    part_off { tool: cutoff, at_z: -30mm, to_dia: dia 0mm, speed: 100 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }"#
+        } else {
+            ""
+        };
+        let drill_dia = op1_drill.map(|(d, _)| d).unwrap_or(16.0);
+        format!(
+            r#"clearnc v1
+program "Flanged_Bearing_Op1_Op2" {{
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}}
+stock {{
+  form: round_bar
+  dia: 50mm
+  stick_out: 50mm
+}}
+tools {{
+  tool od_r {{ type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }}
+  tool dr_pilot {{ type: twist_drill, dia: {drill_dia}mm, max_depth: 60mm }}
+  tool bb16 {{ type: id_bore, min_bore: 14mm, max_reach: 40mm, nose_rad: 0.4mm }}
+  tool cutoff {{ type: part_off, width: 3mm, max_dia: 55mm }}
+}}
+profile od_op1 (side: od) {{
+  start dia 0mm, z 0mm
+  line  dia 28mm, z 0mm
+  line  dia 28mm, z -25mm
+  line  dia 42mm, z -25mm
+  line  dia 42mm, z -30mm
+}}
+profile id_op1 (side: id) {{
+  start dia 18mm, z 0mm
+  line  dia 18mm, z -30mm
+}}
+profile id_op2 (side: id) {{
+  start dia 20mm, z 0mm
+  line  dia 18mm, z -1mm
+  line  dia 18mm, z -8mm
+}}
+setup "Op 1 - Main" {{
+  workholding {{ type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -37mm }}
+  datum {{ z0: finished_front_face }}
+  safety {{ safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }}
+  step "Face & Turn OD" {{
+    face {{ tool: od_r, from_z: 1.5mm, to_z: 0mm, doc: 1.5mm, speed: 200 m/min, feed: 0.22 mm/rev, coolant: flood }}
+    turn_rough {{ tool: od_r, profile: od_op1, doc: 2mm, leave_dia: 0.5mm, leave_z: 0.2mm, speed: 200 m/min, feed: 0.22 mm/rev, coolant: flood }}
+  }}{drill_step}{part_off_step}
+}}
+setup "Op 2 - Flip Bore" {{
+  workholding {{ type: soft_jaws, grip_len: 18mm, jaw_face_z: -12mm, flipped: true }}
+  datum {{ z0: op2_back_face }}
+  safety {{ safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }}
+  step "Bore Op 2 Back Chamfer" {{
+    bore_rough {{ tool: bb16, profile: id_op2, doc: 1mm, leave_dia: 0.2mm, speed: 150 m/min, feed: 0.15 mm/rev, coolant: flood }}
+    bore_finish {{ tool: bb16, profile: id_op2, speed: 170 m/min, feed: 0.09 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Case A: Op 1 through-drill (Ø16, depth 32mm) + Op 1 bore (Ø18) + part_off -> Op 2 flipped bore PASSES
+    let res_a = compile_program_full(&build_src(Some((16.0, 32.0)), true), Some("syntec_22ta"), None, Some(6101), Some(false), Some("standard"));
+    assert!(res_a.ok, "Op 2 flipped bore with Op 1 through-drill + part_off failed:\n{}", res_a.validation.format_human());
+    let sim_a = res_a.simulation.as_ref().expect("sim present");
+    assert!(sim_a.ok && sim_a.collision_count == 0, "Unexpected collisions: {:?}", sim_a.collisions);
+    let gcv_a = res_a.gcode_verification.as_ref().expect("gcode_verify present");
+    assert!(gcv_a.ok && gcv_a.sim_collisions_total == 0, "G-code verify failed: {:?}", gcv_a.issues);
+    let op2_lathe_a = sim_a.setups[1].lathe.as_ref().unwrap();
+    let z3_idx = op2_lathe_a
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a) - (-3.0)).abs().partial_cmp(&((*b) - (-3.0)).abs()).unwrap())
+        .unwrap()
+        .0;
+    assert!(
+        op2_lathe_a.initial_id_r[z3_idx] >= 8.5,
+        "Expected Op 2 initial_id_r at Z=-3mm to carry over Op 1 Ø18mm bore, got {}",
+        op2_lathe_a.initial_id_r[z3_idx]
+    );
+
+    // Case B: Op 1 through-drill WITHOUT part_off -> Op 2 flipped bore PASSES
+    let res_b = compile_program_full(&build_src(Some((16.0, 32.0)), false), Some("syntec_22ta"), None, Some(6102), Some(false), Some("standard"));
+    assert!(res_b.ok, "Op 2 flipped bore without part_off failed:\n{}", res_b.validation.format_human());
+    assert!(res_b.simulation.as_ref().unwrap().ok);
+    assert!(res_b.gcode_verification.as_ref().unwrap().ok);
+
+    // Case C: Un-drilled solid bar -> MUST still trigger CNC-L04
+    let res_c = compile_program_full(&build_src(None, true), Some("syntec_22ta"), None, Some(6103), Some(false), Some("standard"));
+    assert!(!res_c.ok && res_c.validation.diagnostics.iter().any(|d| d.code == "CNC-L04"));
+
+    // Case D: Blind Op 1 drill (12mm on 30mm part) -> Op 2 face solid, MUST trigger CNC-L04
+    let res_d = compile_program_full(&build_src(Some((16.0, 12.0)), true), Some("syntec_22ta"), None, Some(6104), Some(false), Some("standard"));
+    assert!(!res_d.ok && res_d.validation.diagnostics.iter().any(|d| d.code == "CNC-L04"));
+
+    // Case E: Undersized Op 1 through-drill (Ø10 < min_bore Ø14) -> MUST trigger CNC-L04
+    let res_e = compile_program_full(&build_src(Some((10.0, 32.0)), true), Some("syntec_22ta"), None, Some(6105), Some(false), Some("standard"));
+    assert!(!res_e.ok && res_e.validation.diagnostics.iter().any(|d| d.code == "CNC-L04"));
+}
+
+#[test]
+fn lathe_non_monotonic_flanged_shaft_valve_spool_and_rising_shoulder_pass_cleanly() {
+    let sample_od_r = |lathe: &clearnc::simulate::LatheSimData, zq: f64| -> f64 {
+        let idx = lathe
+            .z_bins
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| ((*a) - zq).abs().partial_cmp(&((*b) - zq).abs()).unwrap())
+            .unwrap()
+            .0;
+        lathe.final_od_r[idx]
+    };
+
+    // Case A: Flanged pin with recessed Ø40 valley behind larger Ø44 mid-flange
+    let pin_src = r#"clearnc v1
+program "Flanged_Pin_NonMonotonic" {
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}
+stock { form: round_bar, dia: 50mm, stick_out: 141.1mm }
+tools {
+  tool od_r { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm }
+}
+profile od_pin (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 30mm, z 0mm
+  line  dia 30mm, z -30mm
+  line  dia 44mm, z -30mm
+  line  dia 44mm, z -35mm
+  line  dia 40mm, z -35mm
+  line  dia 40mm, z -115mm
+}
+setup "Op 1 - Flanged Pin" {
+  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -141.1mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 70mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3500 rpm }
+  step "Face & Turn" {
+    face { tool: od_r, from_z: 2mm, to_z: 0mm, doc: 2mm, speed: 215 m/min, feed: 0.25 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_pin, doc: 3mm, leave_dia: 0.8mm, leave_z: 0.4mm, speed: 215 m/min, feed: 0.25 mm/rev, coolant: flood }
+    turn_finish { tool: od_f, profile: od_pin, speed: 230 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res_pin = compile_program_full(pin_src, Some("syntec_22ta"), None, Some(6201), Some(false), Some("standard"));
+    assert!(res_pin.ok, "Flanged pin failed:\n{}", res_pin.validation.format_human());
+    let sim_pin = res_pin.simulation.as_ref().unwrap();
+    assert!(sim_pin.ok && sim_pin.collision_count == 0, "Pin collisions: {:?}", sim_pin.collisions);
+    let gcv_pin = res_pin.gcode_verification.as_ref().unwrap();
+    assert!(gcv_pin.ok && gcv_pin.sim_collisions_total == 0, "Pin gcode_verify failed: {:?}", gcv_pin.issues);
+    let pin_lathe = sim_pin.setups[0].lathe.as_ref().unwrap();
+    assert!((sample_od_r(pin_lathe, -20.0) - 15.0).abs() < 0.6);
+    assert!((sample_od_r(pin_lathe, -32.5) - 22.0).abs() < 0.6);
+    assert!((sample_od_r(pin_lathe, -70.0) - 20.0).abs() < 0.6);
+
+    // Case B: Multi-flange valve spool (4 recessed Ø8 valleys behind Ø12 lands + rear back-chamfer)
+    let spool_src = r#"clearnc v1
+program "Valve_Spool_12_NonMonotonic" {
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}
+stock { form: round_bar, dia: 20mm, stick_out: 113.7mm }
+tools {
+  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm }
+  tool cutoff { type: part_off, width: 3mm, max_dia: 40mm }
+}
+profile od_spool (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 7.2mm, z 0mm
+  line  dia 8mm, z -0.4mm
+  line  dia 8mm, z -6mm
+  line  dia 12mm, z -6mm
+  line  dia 12mm, z -14mm
+  line  dia 8mm, z -14mm
+  line  dia 8mm, z -21mm
+  line  dia 12mm, z -21mm
+  line  dia 12mm, z -27mm
+  line  dia 8mm, z -27mm
+  line  dia 8mm, z -34mm
+  line  dia 12mm, z -34mm
+  line  dia 12mm, z -44mm
+  line  dia 8mm, z -44mm
+  line  dia 8mm, z -51mm
+  line  dia 12mm, z -51mm
+  line  dia 12mm, z -57mm
+  line  dia 8mm, z -57mm
+  line  dia 8mm, z -64mm
+  line  dia 12mm, z -64mm
+  line  dia 12mm, z -72mm
+  line  dia 8mm, z -72mm
+  line  dia 8mm, z -77.6mm
+  line  dia 7.2mm, z -78mm
+}
+setup "Op 1 - Valve Spool" {
+  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -113.7mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 40mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3500 rpm }
+  step "Turn & Part" {
+    face { tool: od_f, from_z: 2mm, to_z: 0mm, doc: 2mm, speed: 220 m/min, feed: 0.15 mm/rev, coolant: flood }
+    turn_rough { tool: od_f, profile: od_spool, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.2mm, speed: 220 m/min, feed: 0.15 mm/rev, coolant: flood }
+    turn_finish { tool: od_f, profile: od_spool, speed: 240 m/min, feed: 0.08 mm/rev, coolant: flood }
+    part_off { tool: cutoff, at_z: -78mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res_spool = compile_program_full(spool_src, Some("syntec_22ta"), None, Some(6202), Some(false), Some("standard"));
+    assert!(res_spool.ok, "Valve spool failed:\n{}", res_spool.validation.format_human());
+    let sim_spool = res_spool.simulation.as_ref().unwrap();
+    assert!(sim_spool.ok && sim_spool.collision_count == 0, "Spool collisions: {:?}", sim_spool.collisions);
+    let gcv_spool = res_spool.gcode_verification.as_ref().unwrap();
+    assert!(gcv_spool.ok && gcv_spool.sim_collisions_total == 0, "Spool gcode_verify failed: {:?}", gcv_spool.issues);
+    let spool_lathe = sim_spool.setups[0].lathe.as_ref().unwrap();
+    assert!((sample_od_r(spool_lathe, -17.5) - 4.0).abs() < 0.6);
+    assert!((sample_od_r(spool_lathe, -39.0) - 6.0).abs() < 0.6);
+    assert!((sample_od_r(spool_lathe, -60.5) - 4.0).abs() < 0.6);
+
+    // Case C: Terminal vertical rising shoulder at z_min must preserve leave_z (never gouge shoulder!)
+    let shoulder_src = r#"clearnc v1
+program "Terminal_Rising_Shoulder" {
+  flavor: lathe
+  units: metric
+  material: "AL6061-T6"
+}
+stock { form: round_bar, dia: 40mm, stick_out: 60mm }
+tools {
+  tool od_r { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+}
+profile od_sh (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 20mm, z 0mm
+  line  dia 20mm, z -30mm
+  line  dia 40mm, z -30mm
+}
+setup "Op 1" {
+  workholding { type: chuck_3jaw, grip_len: 20mm, jaw_face_z: -50mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 80mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Rough" {
+    turn_rough { tool: od_r, profile: od_sh, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.5mm, speed: 220 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res_sh = compile_program_full(shoulder_src, Some("syntec_22ta"), None, Some(6203), Some(false), Some("standard"));
+    assert!(res_sh.ok, "Terminal rising shoulder failed:\n{}", res_sh.validation.format_human());
+    let gcode = match res_sh.gcode.as_ref().unwrap() {
+        CompiledGcode::Single(s) => s.as_str(),
+        CompiledGcode::Setups(map) => map.values().next().unwrap().as_str(),
+    };
+    assert!(!gcode.contains("Z-30"), "turn_rough must preserve leave_z=0.5mm on terminal rising shoulder at Z=-30, got:\n{gcode}");
+}
+
+#[test]
+fn lathe_id_groove_enters_bore_safely_cuts_outward_and_enforces_min_bore() {
+    let build_id_groove = |min_bore_mm: f64| -> String {
+        format!(
+            r#"clearnc v1
+program "ID_Groove_Bearing" {{
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}}
+stock {{ form: round_bar, dia: 40mm, stick_out: 50mm }}
+tools {{
+  tool od_r {{ type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }}
+  tool dr22 {{ type: twist_drill, dia: 22mm, max_depth: 60mm }}
+  tool bb18 {{ type: id_bore, min_bore: 18mm, max_reach: 45mm, nose_rad: 0.4mm }}
+  tool idg {{ type: id_groove, width: 2mm, min_bore: {min_bore_mm}mm, max_depth: 5mm, max_reach: 40mm }}
+}}
+profile od_main (side: od) {{
+  start dia 0mm, z 0mm
+  line  dia 36mm, z 0mm
+  line  dia 36mm, z -35mm
+}}
+profile id_main (side: id) {{
+  start dia 24mm, z 0mm
+  line  dia 24mm, z -35mm
+}}
+setup "Op 1 - Bearing with ID Groove" {{
+  workholding {{ type: chuck_3jaw, grip_len: 15mm, jaw_face_z: -40mm }}
+  datum {{ z0: finished_front_face }}
+  safety {{ safe_index: (dia 100mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }}
+  step "Turn, Bore & ID Groove" {{
+    face {{ tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }}
+    turn_rough {{ tool: od_r, profile: od_main, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }}
+    turn_finish {{ tool: od_r, profile: od_main, speed: 220 m/min, feed: 0.1 mm/rev, coolant: flood }}
+    drill {{ tool: dr22, depth: 36mm, speed: 1200 rpm, feed: 0.15 mm/rev, coolant: flood }}
+    bore_finish {{ tool: bb18, profile: id_main, speed: 160 m/min, feed: 0.1 mm/rev, coolant: flood }}
+    groove {{ tool: idg, side: id, z_start: -15mm, width: 3mm, to_dia: dia 27mm, peck: 1mm, speed: 100 m/min, feed: 0.06 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Valid ID groove: Ø24mm bore -> Ø27mm groove with min_bore Ø20mm
+    let res = compile_program_full(&build_id_groove(20.0), Some("syntec_22ta"), None, Some(6301), Some(false), Some("standard"));
+    assert!(res.ok, "Valid ID groove failed:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().unwrap();
+    assert!(sim.ok && sim.collision_count == 0, "ID groove collisions: {:?}", sim.collisions);
+    let gcv = res.gcode_verification.as_ref().unwrap();
+    assert!(gcv.ok && gcv.sim_collisions_total == 0, "ID groove gcode_verify failed: {:?}", gcv.issues);
+
+    let lathe = sim.setups[0].lathe.as_ref().unwrap();
+    let idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a) - (-16.0)).abs().partial_cmp(&((*b) - (-16.0)).abs()).unwrap())
+        .unwrap()
+        .0;
+    // OD must remain intact at Ø36mm (r=18mm)
+    assert!(
+        (lathe.final_od_r[idx] - 18.0).abs() < 0.3,
+        "ID groove must NOT gouge OD wall (expected r=18.0mm, got {})",
+        lathe.final_od_r[idx]
+    );
+    // ID at groove Z must enlarge to Ø27mm (r=13.5mm)
+    assert!(
+        (lathe.final_id_r[idx] - 13.5).abs() < 0.4,
+        "ID groove must enlarge ID to r=13.5mm, got {}",
+        lathe.final_id_r[idx]
+    );
+
+    // Undersized bore for ID grooving tool (min_bore Ø26mm > Ø24mm bore) -> MUST trigger CNC-L04
+    let res_bad = compile_program_full(&build_id_groove(26.0), Some("syntec_22ta"), None, Some(6302), Some(false), Some("standard"));
+    assert!(!res_bad.ok && res_bad.validation.diagnostics.iter().any(|d| d.code == "CNC-L04"));
+}
+
+#[test]
+fn closed_two_vertex_bulged_polygon_accepted_while_unbulged_rejected() {
+    let valid_circle_poly = r#"clearnc v1
+program "Bulged_Two_Vertex_Circle" {
+  flavor: mill_3axis
+  units: metric
+  material: "AL6061-T6"
+}
+stock { form: block, size: (100mm, 100mm, 20mm) }
+tools {
+  tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 22mm, reach: 35mm, center_cutting: true }
+}
+contour circ_pocket {
+  polygon points: [(-15mm, 0mm, 1), (15mm, 0mm, 1)]
+}
+setup "S1" (axis: +Z) {
+  workholding { type: vise, jaw_height: 8mm, jaw_top_z: -12mm }
+  datum { origin: stock_center, z0: stock_top }
+  safety { clearance_z: 25mm, retract_z: 5mm, max_spindle: 12000 rpm }
+  step "Cut Circular Pocket" {
+    pocket { tool: em8, contour: circ_pocket, depth: 5mm, step_down: 2.5mm, step_over: 4mm, speed: 8000 rpm, feed: 1000 mm/min, plunge_feed: 300 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (rep_ok, _) = validate_source(valid_circle_poly);
+    assert!(
+        !rep_ok.diagnostics.iter().any(|d| d.code == "CNC-G01"),
+        "2-vertex bulged circle polygon should not fail CNC-G01:\n{}",
+        rep_ok.format_human()
+    );
+
+    let invalid_two_pt = valid_circle_poly.replace("[(-15mm, 0mm, 1), (15mm, 0mm, 1)]", "[(-15mm, 0mm), (15mm, 0mm)]");
+    let (rep_bad, _) = validate_source(&invalid_two_pt);
+    assert!(
+        rep_bad.diagnostics.iter().any(|d| d.code == "CNC-G01"),
+        "Unbulged 2-vertex polygon must still trigger CNC-G01:\n{}",
+        rep_bad.format_human()
+    );
+}
