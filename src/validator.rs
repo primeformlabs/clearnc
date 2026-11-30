@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::diagnostics::ValidationReport;
-use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram};
+use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::units::Dimension;
 
 const LATHE_OPS: &[&str] = &[
@@ -168,9 +168,225 @@ pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
     }
 }
 
+/// Whether a lathe setup flips the workpiece end-for-end (180°) relative to the prior setup.
+pub(crate) fn lathe_setup_flipped(setup: &ExpandedSetup) -> bool {
+    setup
+        .workholding
+        .get("flipped")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(setup.index > 1)
+}
+
+/// Infer the finished axial flip length `L_fin` (mm) between `prev_setup` and `cur_setup`
+/// such that `z_prev = -L_fin - z_cur` (i.e. `cur_setup`'s Z=0 finished front face lies at
+/// `z_prev = -L_fin`).
+pub(crate) fn infer_lathe_flip_length(
+    prog: &ExpandedProgram,
+    prev_setup: &ExpandedSetup,
+    cur_setup: &ExpandedSetup,
+) -> Option<f64> {
+    let mut op2_face_from: Option<f64> = None;
+    let mut op2_face_to: Option<f64> = None;
+    for step in &cur_setup.steps {
+        for op in &step.ops {
+            if op.kind == "face" {
+                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                    op2_face_from = Some(op2_face_from.map_or(fz, |cur| cur.max(fz)));
+                }
+                if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                    op2_face_to = Some(op2_face_to.map_or(tz, |cur| cur.min(tz)));
+                }
+            }
+        }
+    }
+    let op2_face_alw = match (op2_face_from, op2_face_to) {
+        (Some(f), Some(t)) if f > t => f - t,
+        _ => 0.0,
+    };
+
+    // 1. Explicit part_length if declared on workholding or stock
+    if let Some(pl) = q_val(cur_setup.workholding.get("part_length"), &[Dimension::Length])
+        .or_else(|| q_val(prog.stock.get("part_length"), &[Dimension::Length]))
+    {
+        if pl > 1e-3 {
+            return Some(pl);
+        }
+    }
+
+    // 2. Exact part_off plane from previous setup: parted blank spans [at_z, 0]
+    let mut prev_part_off_z: Option<f64> = None;
+    for step in &prev_setup.steps {
+        for op in &step.ops {
+            if op.kind == "part_off" {
+                if let Some(az) = q_val(op.fields.get("at_z"), &[Dimension::Length]) {
+                    prev_part_off_z = Some(az);
+                }
+            }
+        }
+    }
+    if let Some(az) = prev_part_off_z {
+        let raw_len = (-az).max(0.0);
+        if raw_len > 1e-3 {
+            return Some((raw_len - op2_face_alw).max(0.5));
+        }
+    }
+
+    // 3. Op 2 chuck workholding envelope: (-jaw_face_z) + grip_len == flipped workpiece length from Z=0
+    let cur_jfz = q_val(cur_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
+    let cur_grip = q_val(cur_setup.workholding.get("grip_len"), &[Dimension::Length]);
+    if let (Some(jfz), Some(grip)) = (cur_jfz, cur_grip) {
+        let len = (-jfz).max(0.0) + grip.max(0.0);
+        if len > 1e-3 {
+            return Some(len);
+        }
+    }
+
+    // 4. Fallback when no part_off or Op 2 workholding length: declared stock length, prev workholding, or stick_out
+    if let Some(sl) = q_val(prog.stock.get("length"), &[Dimension::Length]) {
+        if sl > 1e-3 {
+            return Some((sl - op2_face_alw).max(0.5));
+        }
+    }
+    let prev_jfz = q_val(prev_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
+    let prev_grip = q_val(prev_setup.workholding.get("grip_len"), &[Dimension::Length]);
+    if let (Some(jfz), Some(grip)) = (prev_jfz, prev_grip) {
+        let len = (-jfz).max(0.0) + grip.max(0.0);
+        if len > 1e-3 {
+            return Some((len - op2_face_alw).max(0.5));
+        }
+    }
+    q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .filter(|&v| v > 1e-3)
+        .map(|v| (v - op2_face_alw).max(0.5))
+}
+
+#[derive(Debug, Clone)]
+struct BoreSegment {
+    z_lo: f64,
+    z_hi: f64,
+    dia_at_lo: f64,
+    dia_at_hi: f64,
+}
+
+#[derive(Debug, Clone)]
+struct LatheBoreProfile {
+    base_dia: f64,
+    cuts: Vec<BoreSegment>,
+}
+
+impl LatheBoreProfile {
+    fn new(base_dia: f64) -> Self {
+        Self {
+            base_dia: base_dia.max(0.0),
+            cuts: Vec::new(),
+        }
+    }
+
+    fn add_axial_hole(&mut self, z_a: f64, z_b: f64, dia: f64) {
+        if dia <= 0.0 {
+            return;
+        }
+        self.cuts.push(BoreSegment {
+            z_lo: z_a.min(z_b),
+            z_hi: z_a.max(z_b),
+            dia_at_lo: dia,
+            dia_at_hi: dia,
+        });
+    }
+
+    fn add_bore_profile(&mut self, prof: &EvaluatedProfile) {
+        if prof.segments.len() == 1 {
+            let s = &prof.segments[0];
+            self.add_axial_hole(s.z_mm, 0.0, s.dia_mm);
+            return;
+        }
+        for w in prof.segments.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            let (z_lo, dia_at_lo, z_hi, dia_at_hi) = if a.z_mm <= b.z_mm {
+                (a.z_mm, a.dia_mm, b.z_mm, b.dia_mm)
+            } else {
+                (b.z_mm, b.dia_mm, a.z_mm, a.dia_mm)
+            };
+            self.cuts.push(BoreSegment {
+                z_lo,
+                z_hi,
+                dia_at_lo,
+                dia_at_hi,
+            });
+        }
+    }
+
+    fn dia_at_z(&self, z: f64) -> f64 {
+        let mut best = self.base_dia;
+        for seg in &self.cuts {
+            if z >= seg.z_lo - 1e-4 && z <= seg.z_hi + 1e-4 {
+                let d = if (seg.z_hi - seg.z_lo).abs() > 1e-6 {
+                    let t = ((z - seg.z_lo) / (seg.z_hi - seg.z_lo)).clamp(0.0, 1.0);
+                    seg.dia_at_lo + t * (seg.dia_at_hi - seg.dia_at_lo)
+                } else {
+                    seg.dia_at_lo.max(seg.dia_at_hi)
+                };
+                if d > best {
+                    best = d;
+                }
+            }
+        }
+        best
+    }
+
+    /// Exact minimum pre-existing bore diameter across the boring bar entry path `[z_a, z_b]`.
+    fn min_dia_on_range(&self, z_a: f64, z_b: f64) -> f64 {
+        let lo = z_a.min(z_b);
+        let hi = z_a.max(z_b);
+        if (hi - lo).abs() < 1e-6 {
+            return self.dia_at_z(lo);
+        }
+        let mut pts = vec![lo, hi];
+        for seg in &self.cuts {
+            if seg.z_lo > lo + 1e-5 && seg.z_lo < hi - 1e-5 {
+                pts.push(seg.z_lo);
+            }
+            if seg.z_hi > lo + 1e-5 && seg.z_hi < hi - 1e-5 {
+                pts.push(seg.z_hi);
+            }
+        }
+        pts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        pts.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+
+        let mut min_d = f64::INFINITY;
+        for &z in &pts {
+            min_d = min_d.min(self.dia_at_z(z));
+        }
+        for w in pts.windows(2) {
+            let mid = 0.5 * (w[0] + w[1]);
+            min_d = min_d.min(self.dia_at_z(mid));
+        }
+        if min_d.is_finite() { min_d } else { self.base_dia }
+    }
+
+    /// Map bore segments from previous setup to a flipped (180°) setup via `z_new = -flip_len - z_old`.
+    fn flip(&self, flip_len: f64) -> Self {
+        let cuts = self
+            .cuts
+            .iter()
+            .map(|seg| BoreSegment {
+                z_lo: -flip_len - seg.z_hi,
+                z_hi: -flip_len - seg.z_lo,
+                dia_at_lo: seg.dia_at_hi,
+                dia_at_hi: seg.dia_at_lo,
+            })
+            .collect();
+        Self {
+            base_dia: self.base_dia,
+            cuts,
+        }
+    }
+}
+
 fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]);
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+    let mut prev_setup_bore: Option<(&ExpandedSetup, LatheBoreProfile)> = None;
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
@@ -222,7 +438,30 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
         let tailstock_active = setup.workholding.get("tailstock_active").and_then(EvalVal::as_bool).unwrap_or(false);
         let tailstock_z = q_val(setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
 
-        let mut current_bore_dia = stock_bore;
+        let mut bore_profile = match &prev_setup_bore {
+            Some((prev_setup, prev_bore)) => {
+                if lathe_setup_flipped(setup) {
+                    if let Some(flip_len) = infer_lathe_flip_length(prog, prev_setup, setup) {
+                        prev_bore.flip(flip_len)
+                    } else {
+                        LatheBoreProfile::new(stock_bore)
+                    }
+                } else {
+                    prev_bore.clone()
+                }
+            }
+            None => LatheBoreProfile::new(stock_bore),
+        };
+        let mut current_front_z = 0.0f64;
+        for st in &setup.steps {
+            for op in &st.ops {
+                if op.kind == "face" {
+                    if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                        current_front_z = current_front_z.max(fz);
+                    }
+                }
+            }
+        }
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
         let mut part_off_seen = false;
 
@@ -301,6 +540,11 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 match op.kind.as_str() {
+                    "face" => {
+                        if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                            current_front_z = current_front_z.min(tz);
+                        }
+                    }
                     "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" => {
                         let pname = op.fields.get("profile").and_then(EvalVal::as_str).unwrap_or("");
                         let Some(prof) = prog.profiles.get(pname) else {
@@ -347,12 +591,21 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         if op.kind.starts_with("bore_") {
                             let min_bore = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]);
                             let max_reach = q_val(tool.get("max_reach"), &[Dimension::Length]);
+                            let bore_z_lo = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0);
+                            let bore_z_hi = prof
+                                .segments
+                                .iter()
+                                .map(|s| s.z_mm)
+                                .reduce(f64::max)
+                                .unwrap_or(0.0)
+                                .max(current_front_z);
+                            let available_bore_dia = bore_profile.min_dia_on_range(bore_z_lo, bore_z_hi);
                             if let Some(mb) = min_bore {
-                                if current_bore_dia < mb - 1e-6 {
+                                if available_bore_dia < mb - 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
                                         "lathe_boring_bar_fit",
-                                        format!("Boring bar '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {current_bore_dia}mm."),
+                                        format!("Boring bar '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {available_bore_dia}mm."),
                                         Some(op.span),
                                         Some(s_title),
                                         Some(st_title),
@@ -361,7 +614,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 }
                             }
                             if let Some(mr) = max_reach {
-                                let depth = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0).abs();
+                                let depth = bore_z_lo.abs();
                                 if depth > mr + 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
@@ -374,9 +627,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                     );
                                 }
                             }
-                            if let Some(max_d) = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max) {
-                                current_bore_dia = current_bore_dia.max(max_d);
-                            }
+                            bore_profile.add_bore_profile(prof);
                         }
                     }
                     "center_drill" | "drill" | "ream" | "tap" => {
@@ -421,7 +672,8 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                         if let Some(td) = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]) {
                             if op.kind != "tap" {
-                                current_bore_dia = current_bore_dia.max(td);
+                                let d = depth.unwrap_or(20.0).max(0.0);
+                                bore_profile.add_axial_hole(current_front_z.max(0.0), -d, td);
                             }
                         }
                     }
@@ -431,6 +683,13 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         let tmd = q_val(tool.get("max_depth"), &[Dimension::Length]);
                         let to_dia = q_val(op.fields.get("to_dia"), &[Dimension::Length, Dimension::Diameter]);
                         let z_start = q_val(op.fields.get("z_start"), &[Dimension::Length]).map(|z| z + op.transform.dz);
+                        let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                        let side = op
+                            .fields
+                            .get("side")
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or(if tool_type == "id_groove" { "id" } else { "od" });
+                        let is_id = side == "id" || tool_type == "id_groove";
                         if let (Some(g), Some(t)) = (gw, tw) {
                             if g + 1e-6 < t {
                                 report.add_error(
@@ -444,7 +703,57 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 );
                             }
                         }
-                        if let (Some(sd), Some(td), Some(md)) = (stock_dia, to_dia, tmd) {
+                        if is_id {
+                            let groove_z_hi = z_start.unwrap_or(0.0);
+                            let groove_z_lo = groove_z_hi - gw.or(tw).unwrap_or(0.0).max(0.0);
+                            let available_bore_dia =
+                                bore_profile.min_dia_on_range(groove_z_lo, current_front_z.max(0.0));
+                            if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
+                                if available_bore_dia < mb - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_fit",
+                                        format!("ID grooving bar '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {available_bore_dia}mm."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a prior centerline 'drill' or 'bore' step wider than min_bore before ID grooving."),
+                                    );
+                                }
+                            }
+                            if let Some(mr) = q_val(tool.get("max_reach"), &[Dimension::Length]) {
+                                let depth = groove_z_lo.abs();
+                                if depth > mr + 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_reach",
+                                        format!("ID groove depth ({depth}mm) exceeds grooving bar '{tool_name}' max_reach ({mr}mm)."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                            if let (Some(td), Some(md)) = (to_dia, tmd) {
+                                let local_id = bore_profile.min_dia_on_range(groove_z_lo, groove_z_hi);
+                                let radial_depth = (td - local_id).max(0.0) / 2.0;
+                                if radial_depth > md + 1e-6 {
+                                    report.add_error(
+                                        "CNC-L07",
+                                        "lathe_groove_depth",
+                                        format!("ID groove radial depth ({radial_depth}mm from local Ø{local_id}mm to Ø{td}mm) exceeds insert '{tool_name}' max_depth ({md}mm)."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                            if let Some(td) = to_dia {
+                                bore_profile.add_axial_hole(groove_z_hi, groove_z_lo, td);
+                            }
+                        } else if let (Some(sd), Some(td), Some(md)) = (stock_dia, to_dia, tmd) {
                             let local_od = od_dia_at_z(turned_od_profile, z_start, sd);
                             let radial_depth = (local_od - td).abs() / 2.0;
                             if radial_depth > md + 1e-6 {
@@ -551,6 +860,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
             }
         }
+        prev_setup_bore = Some((setup, bore_profile));
     }
 }
 

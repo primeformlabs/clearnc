@@ -1658,7 +1658,12 @@ fn normalize_contour_item(
         }
         "polygon" => {
             if let Some(EvalVal::List(pts)) = fields.get("points") {
-                if pts.len() < 3 {
+                // D2O v2 supports closed 2-vertex bulged contours (e.g., two 180-deg arcs forming a circle).
+                let has_bulge = pts.iter().any(|p| {
+                    matches!(p, EvalVal::Tuple(items) if items.len() == 3
+                        && items[2].as_qty().is_some_and(|q| q.value.abs() > 1e-9))
+                });
+                if pts.len() < 2 || (pts.len() == 2 && !has_bulge) {
                     report.add_error(
                         "CNC-G01",
                         "degenerate_polygon",

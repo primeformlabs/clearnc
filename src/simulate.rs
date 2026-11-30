@@ -493,6 +493,38 @@ pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> Simulation
 }
 
 #[derive(Debug, Clone)]
+struct FinishedLatheSetupState {
+    z_min: f64,
+    z_max: f64,
+    bin_size: f64,
+    od_r: Vec<f64>,
+    id_r: Vec<f64>,
+    part_off_z: Option<f64>,
+}
+
+impl FinishedLatheSetupState {
+    fn sample_at_z(&self, z: f64) -> Option<(f64, f64)> {
+        if self.od_r.is_empty() {
+            return None;
+        }
+        let z_eff = if let Some(po_z) = self.part_off_z {
+            if z < po_z - self.bin_size * 1.5 {
+                return None;
+            }
+            z.max(po_z + 1e-4)
+        } else {
+            z
+        };
+        if z_eff < self.z_min - self.bin_size || z_eff > self.z_max + self.bin_size {
+            return None;
+        }
+        let idx = ((z_eff - self.z_min) / self.bin_size).floor() as isize;
+        let clamped = idx.clamp(0, (self.od_r.len() - 1) as isize) as usize;
+        Some((self.od_r[clamped], self.id_r[clamped]))
+    }
+}
+
+#[derive(Debug, Clone)]
 struct FinishedMillSetupGeom {
     outer: Option<CadContour2D>,
     pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64)>, // (boundary, islands, z_top, z_bottom)
@@ -509,13 +541,26 @@ pub fn simulate_program_with_resolution(
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
     let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
+    let mut prev_lathe: Option<(usize, FinishedLatheSetupState)> = None;
 
     for (idx, sm) in plan.setups.iter().enumerate() {
         let Some(exp_setup) = prog.setups.get(idx) else {
             continue;
         };
         if prog.flavor == "lathe" {
-            let s = simulate_lathe_setup(prog, exp_setup, sm, &tools, res, &mut all_collisions);
+            let prev_ref = prev_lathe
+                .as_ref()
+                .and_then(|(pidx, pst)| prog.setups.get(*pidx).map(|ps| (ps, pst)));
+            let (s, fin_lathe) = simulate_lathe_setup(
+                prog,
+                exp_setup,
+                sm,
+                &tools,
+                res,
+                prev_ref,
+                &mut all_collisions,
+            );
+            prev_lathe = Some((idx, fin_lathe));
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
             let (s, fin) = simulate_mill_setup(
@@ -665,8 +710,9 @@ fn simulate_lathe_setup(
     sm: &SetupMotion,
     tools: &BTreeMap<String, SimToolInfo>,
     res: SimResolution,
+    prev_lathe: Option<(&ExpandedSetup, &FinishedLatheSetupState)>,
     all_collisions: &mut Vec<SimCollision>,
-) -> SetupSimulation {
+) -> (SetupSimulation, FinishedLatheSetupState) {
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length]).unwrap_or(80.0);
@@ -708,11 +754,34 @@ fn simulate_lathe_setup(
     let z_bins: Vec<f64> = (0..n_bins)
         .map(|i| r2(z_min + (i as f64 + 0.5) * bin_size))
         .collect();
-    let initial_od_r: Vec<f64> = vec![r2(stock_dia / 2.0); n_bins];
-    let initial_id_r: Vec<f64> = vec![r2(pre_bore / 2.0); n_bins];
+    let mut initial_od_r: Vec<f64> = vec![r2(stock_dia / 2.0); n_bins];
+    let mut initial_id_r: Vec<f64> = vec![r2(pre_bore / 2.0); n_bins];
+
+    // Carry over machined OD/ID workpiece profile from previous setup (e.g., Op 1 -> Op 2 flip)
+    if let Some((prev_exp_setup, prev_state)) = prev_lathe {
+        let flipped = crate::validator::lathe_setup_flipped(exp_setup);
+        let flip_len = if flipped {
+            crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
+        } else {
+            None
+        };
+        if !flipped || flip_len.is_some() {
+            let l_fin = flip_len.unwrap_or(0.0);
+            for i in 0..n_bins {
+                let z_prev = if flipped { -l_fin - z_bins[i] } else { z_bins[i] };
+                if let Some((prev_od, prev_id)) = prev_state.sample_at_z(z_prev) {
+                    if prev_od > 0.05 {
+                        initial_od_r[i] = r2(prev_od.min(stock_dia / 2.0));
+                        initial_id_r[i] = r2(prev_id.max(pre_bore / 2.0).min(initial_od_r[i]));
+                    }
+                }
+            }
+        }
+    }
 
     let mut od_r = initial_od_r.clone();
     let mut id_r = initial_id_r.clone();
+    let mut pre_partoff_state: Option<(Vec<f64>, Vec<f64>, f64)> = None;
 
     let (si_dia, si_z) = match exp_setup.safety.get("safe_index") {
         Some(EvalVal::Tuple(t)) if t.len() == 2 => (
@@ -769,6 +838,11 @@ fn simulate_lathe_setup(
 
         let tname = cur_tool.as_deref();
         let tool_fields = tname.and_then(|n| prog.tools.get(n));
+        let tool_type = tool_fields
+            .and_then(|tf| tf.get("type"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        let is_id_groove = mv.op_kind == "groove" && tool_type == "id_groove";
         let tool_width = tool_fields
             .and_then(|tf| q_val(tf.get("width"), &[Dimension::Length]))
             .unwrap_or(3.0);
@@ -918,7 +992,7 @@ fn simulate_lathe_setup(
                 let r0 = (cur_dia / 2.0).max(0.0);
                 let r1 = (next_dia / 2.0).max(0.0);
 
-                if matches!(mv.op_kind.as_str(), "bore_rough" | "bore_finish") {
+                if matches!(mv.op_kind.as_str(), "bore_rough" | "bore_finish") || is_id_groove {
                     if let Some(mb) = tool_min_bore {
                         if let Some(bi) = z_to_bin(next_z.min(cur_z)) {
                             if od_r[bi] > 0.05 && id_r[bi] * 2.0 < mb - 0.1 {
@@ -980,7 +1054,11 @@ fn simulate_lathe_setup(
                 if mv.op_kind == "groove" {
                     if let Some(md) = tool_max_depth {
                         if let Some(bi) = z_to_bin(next_z) {
-                            let radial_depth = (stock_dia / 2.0).min(od_r[bi].max(r0)) - r1;
+                            let radial_depth = if is_id_groove {
+                                (r1 - id_r[bi].max(r0)).max(0.0)
+                            } else {
+                                (stock_dia / 2.0).min(od_r[bi].max(r0)) - r1
+                            };
                             if radial_depth > md + 0.1 {
                                 push_collision(
                                     "CNC-SIM03",
@@ -1010,14 +1088,29 @@ fn simulate_lathe_setup(
                         }
                     }
                     "groove" | "part_off" => {
+                        if mv.op_kind == "part_off" && pre_partoff_state.is_none() {
+                            pre_partoff_state = Some((od_r.clone(), id_r.clone(), next_z));
+                        }
                         let z_lo = next_z - tool_width - 0.05;
                         let z_hi = next_z + bin_size * 0.6;
-                        for i in 0..n_bins {
-                            if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
-                                od_r[i] = od_r[i].min(r1);
-                                if od_r[i] <= id_r[i] {
-                                    od_r[i] = 0.0;
-                                    id_r[i] = 0.0;
+                        if is_id_groove {
+                            for i in 0..n_bins {
+                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                    id_r[i] = id_r[i].max(r1.min(od_r[i]));
+                                    if id_r[i] >= od_r[i] {
+                                        od_r[i] = 0.0;
+                                        id_r[i] = 0.0;
+                                    }
+                                }
+                            }
+                        } else {
+                            for i in 0..n_bins {
+                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                    od_r[i] = od_r[i].min(r1);
+                                    if od_r[i] <= id_r[i] {
+                                        od_r[i] = 0.0;
+                                        id_r[i] = 0.0;
+                                    }
                                 }
                             }
                         }
@@ -1141,33 +1234,55 @@ fn simulate_lathe_setup(
         });
     }
 
-    SetupSimulation {
-        setup_index: sm.index,
-        title: sm.title.clone(),
-        orientation: sm.orientation.clone(),
-        tools: tools.clone(),
-        segments,
-        lathe: Some(LatheSimData {
-            resolution: res.as_str().into(),
-            stock_dia_mm: r2(stock_dia),
-            pre_bore_mm: r2(pre_bore),
-            z_min_mm: r2(z_min),
-            z_max_mm: r2(z_max),
-            jaw_face_z_mm: jaw_face_z.map(r2),
-            grip_len_mm: r2(grip_len),
-            tailstock_active,
-            tailstock_center_z_mm: tailstock_center_z.map(r2),
-            bin_size_mm: r2(bin_size),
-            z_bins,
-            initial_od_r,
-            initial_id_r,
-            final_od_r: od_r.iter().map(|&v| r2(v)).collect(),
-            final_id_r: id_r.iter().map(|&v| r2(v)).collect(),
-            step_snapshots,
-        }),
-        mill: None,
-        mill5: None,
-    }
+    let finished_state = match pre_partoff_state {
+        Some((po_od, po_id, po_z)) => FinishedLatheSetupState {
+            z_min,
+            z_max,
+            bin_size,
+            od_r: po_od,
+            id_r: po_id,
+            part_off_z: Some(po_z),
+        },
+        None => FinishedLatheSetupState {
+            z_min,
+            z_max,
+            bin_size,
+            od_r: od_r.clone(),
+            id_r: id_r.clone(),
+            part_off_z: None,
+        },
+    };
+
+    (
+        SetupSimulation {
+            setup_index: sm.index,
+            title: sm.title.clone(),
+            orientation: sm.orientation.clone(),
+            tools: tools.clone(),
+            segments,
+            lathe: Some(LatheSimData {
+                resolution: res.as_str().into(),
+                stock_dia_mm: r2(stock_dia),
+                pre_bore_mm: r2(pre_bore),
+                z_min_mm: r2(z_min),
+                z_max_mm: r2(z_max),
+                jaw_face_z_mm: jaw_face_z.map(r2),
+                grip_len_mm: r2(grip_len),
+                tailstock_active,
+                tailstock_center_z_mm: tailstock_center_z.map(r2),
+                bin_size_mm: r2(bin_size),
+                z_bins,
+                initial_od_r,
+                initial_id_r,
+                final_od_r: od_r.iter().map(|&v| r2(v)).collect(),
+                final_id_r: id_r.iter().map(|&v| r2(v)).collect(),
+                step_snapshots,
+            }),
+            mill: None,
+            mill5: None,
+        },
+        finished_state,
+    )
 }
 
 // ============================================================================
