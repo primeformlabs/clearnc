@@ -412,10 +412,10 @@ export class ClearNCStudioElement extends HTMLElement {
       <div class="studio-root" data-theme="dark" data-mode="edit">
         <header class="toolbar">
           <div class="toolbar-group">
-            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial">&#8592; Docs &amp; Tutorial</a>
+            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial"><svg class="icon-left" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.7 12.3 2.9 8.5 15 8.5 15 7.5 2.9 7.5 6.7 3.7 6 3 1 8 6 13z"/></svg><span>Docs &amp; Tutorial</span></a>
             <div class="brand">
-              <span class="brand-mark">NC</span>
-              <span>ClearNC Studio</span>
+              <span>ClearNC</span>
+              <span class="brand-sub">Studio</span>
               <a class="version-pill" href="./changelog.html" title="ClearNC v0.11.0 Release Notes">v0.11.0</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -458,7 +458,7 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
 
             <div class="segmented" role="group" aria-label="Tool-Change Order">
-              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">&#9889; Batch Tools</button>
+              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">Batch Tools</button>
               <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
             </div>
 
@@ -473,7 +473,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <button type="button" data-mode-btn="view">View</button>
             </div>
 
-            <button type="button" class="btn" data-action="theme" title="Toggle Dark/Light theme">Light</button>
+            <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
             <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-text">Ready</span></span>
           </div>
@@ -920,11 +920,11 @@ export class ClearNCStudioElement extends HTMLElement {
       this.optMetaEl.textContent = 'Original feature-by-feature order';
     } else if (saved > 0) {
       this.optPillEl.classList.add('is-saved');
-      this.optPillEl.textContent = `⚡ Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
+      this.optPillEl.textContent = `Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
       this.optMetaEl.textContent = `${reordered} op${reordered === 1 ? '' : 's'} reordered · Dependency-safe`;
     } else {
       this.optPillEl.classList.add('is-optimal');
-      this.optPillEl.textContent = `⚡ Tool changes: ${after} (already optimal)`;
+      this.optPillEl.textContent = `Tool changes: ${after} (already optimal)`;
       this.optMetaEl.textContent = 'Dependency-safe batching active';
     }
   }
@@ -1075,7 +1075,9 @@ export class ClearNCStudioElement extends HTMLElement {
   _applyModeAndTheme() {
     this.rootEl.dataset.mode = this._mode;
     this.rootEl.dataset.theme = this._theme;
-    this.themeBtnEl.textContent = this._theme === 'dark' ? 'Light' : 'Dark';
+    const themeLabel = this._theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+    this.themeBtnEl.title = themeLabel;
+    this.themeBtnEl.setAttribute('aria-label', themeLabel);
 
     this.shadowRoot.querySelectorAll('[data-mode-btn]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.modeBtn === this._mode);
@@ -1142,7 +1144,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     if (this.lastOptimization?.tool_changes_saved > 0) {
       const o = this.lastOptimization;
-      tags.push(`⚡ Tool changes: ${o.tool_changes_before} → ${o.tool_changes_after} (-${o.tool_changes_saved})`);
+      tags.push(`Tool changes: ${o.tool_changes_before} → ${o.tool_changes_after} (-${o.tool_changes_saved})`);
     }
     this.viewerMetaEl.innerHTML = tags
       .map((t) => `<span class="viewer-tag">${escapeHtml(t)}</span>`)
@@ -2154,7 +2156,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _readSavedTheme() {
     try {
-      return localStorage.getItem('clearnc-studio-theme');
+      return localStorage.getItem('clearnc-studio-theme') || localStorage.getItem('clearnc-landing-theme');
     } catch (_e) {
       return null;
     }

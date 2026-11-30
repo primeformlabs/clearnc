@@ -2818,7 +2818,7 @@ export class ClearNCVisualizer {
 
     this.glCanvas.style.display = useWebGLNow ? 'block' : 'none';
     if (!useWebGLNow) {
-      ctx.fillStyle = isDark ? '#0a0f16' : '#f1f5f9';
+      ctx.fillStyle = isDark ? '#0a0a0b' : '#fbfbfa';
       ctx.fillRect(0, 0, W, H);
       this._drawBackdropGrid(ctx, W, H, isDark);
     } else if (this.gl) {
@@ -2846,7 +2846,7 @@ export class ClearNCVisualizer {
 
   _drawBackdropGrid(ctx, W, H, isDark) {
     ctx.save();
-    ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.05)';
+    ctx.strokeStyle = isDark ? 'rgba(237, 237, 236, 0.035)' : 'rgba(12, 12, 13, 0.04)';
     ctx.lineWidth = 1;
     const step = 32;
     ctx.beginPath();
