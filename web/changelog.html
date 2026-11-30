@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.10.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.11.0" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span class="brand-mark" aria-hidden="true">NC</span>
         <span>ClearNC</span>
-        <span class="brand-tag">v0.10.1</span>
+        <span class="brand-tag">v0.11.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -76,7 +76,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.10.1
+            Release Notes &middot; ClearNC v0.11.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 11 of 11 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 12 of 12 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,70 @@
           </article>
           -->
 
-          <!-- ===== v0.10.1 (LATEST): Finished-Part Gouge Verifier (CNC-GC06), Studio 3D Gouge Markers & Complex Polygon Toolpaths (PRs #5–#8) ===== -->
-          <article id="v0.10.1" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.11.0 (LATEST): Global CNC Controllers & Machines Expansion (42 Machines, 15 OEMs, 7 Dialects) ===== -->
+          <article id="v0.11.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.11.0" target="_blank" rel="noopener noreferrer">v0.11.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Global CNC Controllers &amp; Machines Expansion (Wave 1)</span>
+                  <h2>42 Controller-Verified CNC Machines Across 15 OEMs &amp; 7 Native Dialects + Studio 40+ Picker</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.11.0 highlights">
+                <span class="metric-chip">Verified Catalog: <strong>42 Machines (15 OEMs)</strong></span>
+                <span class="metric-chip">Native Dialects: <strong>7 Controller Families</strong></span>
+                <span class="metric-chip">Test Suite: <strong>114/114 Passing &middot; 9/9 Golden Locks</strong></span>
+                <span class="metric-chip">WASM Gate: <strong>42/42 Machines &middot; 0 Gouges</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>24 New Controller-Verified CNC Machines (18 &rarr; 42 Total across 15 OEMs):</strong> Expanded catalog to 17 3-axis VMCs, 14 5-axis trunnions (A/C &amp; B/C), 9 2-axis lathes, and 2 mill-turn centers — adding Haas VF-4SS/UMC-750/UMC-500/ST-20/ST-25, Siemens 828D Mill &amp; Lathe, DMG MORI CMX 600 V (Fanuc &amp; Siemens)/DMU 65 monoBLOCK/NLX 2500|700, Hermle C 250 &amp; C 400, DN Solutions DVF 5000 &amp; PUMA 2600 II, Makino D200Z, Matsuura MX-520, Syntec 21MA VMC, plus India/Asia job-shop flagships (BFW BMV 45+/60+, Jyoti PX 20 &amp; DX 200, Ace Micromatic MCV-450, LMW JV 55).</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Haas NGC 5-Axis (DWO/TCPC) &amp; Lathe Dialects:</strong> Native 5-axis <code>G254</code>/<code>G255</code> Dynamic Work Offset (baking work-plane origin cleanly with zero nested <code>G52</code>), <code>G234 H..</code> TCPC, dual B/C rotary brakes (<code>M10</code>&ndash;<code>M13</code>), <code>trunnion_bc</code> kinematics &amp; asymmetric A/C rotary limit remapping, Haas native 1-line <code>G74</code> lathe peck drilling, and strict <code>M88</code>/<code>M89</code> TSC spindle-interlock verification.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Siemens SINUMERIK 828D/840D 3-Axis &amp; Turning (<code>.mpf</code>) + Syntec 21MA:</strong> Authentic native <code>%_N_..._MPF</code> programs with semicolon comments, <code>G71</code> metric, <code>SUPA G00 Z0. D0</code>, <code>T.. M6 D1</code>, <code>CYCLE832</code> smoothing, <code>MCALL CYCLE81/83/84</code> drilling &amp; rigid tapping, turning <code>DIAMON</code>/<code>G95</code>/<code>LIMS=</code>/<code>CR=</code>/<code>G33</code>, plus dedicated <code>SyntecMill</code> (21MA) HSHP smoothing and standalone <code>M29</code> rigid tapping.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>ClearNC Studio 40+ Machine Picker &amp; Dialect UX:</strong> Upgraded the Studio machine picker with controller dialect filter pills, 4-flavor catalog preview with 1-click cross-flavor example switching, sticky OEM headers, work-envelope/kinematics/RPM/taper spec chips, full keyboard navigation, native <code>.nc</code>/<code>.mpf</code> NC downloads, and Siemens/Okuma/Heidenhain syntax highlighting.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>L-Bracket Complex VMC CAD-vs-Voxel 1:1 Parity &amp; <code>CNC-GC06</code> Dialect Upgrade:</strong> Fixed exterior pocket handling in the 3D CSG CAD Solid builder so CAD Solid and Volumetric Voxel views match 1:1 on open/exterior pockets, and upgraded the Finished-Part Gouge Verifier (<code>CNC-GC06</code>) with full Siemens <code>.mpf</code>, Haas NGC, and Syntec 21MA direct-NC replay and gouge-injection tests.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Zero-Regression Proof Across All 42 Machines &amp; 14 Examples:</strong> All 114 Rust tests pass with 0 warnings, all 9 legacy golden controller hashes remain byte-for-byte identical, and the rebuilt release WebAssembly binary passes 42/42 machines and 14/14 examples with 0 errors, 0 crashes, and 0 gouges.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=manifold_5sided_mill5">Try 5-Axis in Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=l_bracket_complex_mill3">Try L-Bracket VMC &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.11.0" target="_blank" rel="noopener noreferrer">GitHub Release v0.11.0 &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.10.1: Finished-Part Gouge Verifier (CNC-GC06), Studio 3D Gouge Markers & Complex Polygon Toolpaths (PRs #5–#8) ===== -->
+          <article id="v0.10.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.1" target="_blank" rel="noopener noreferrer">v0.10.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
@@ -148,7 +210,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Safety &amp; Geometry Milestone (Community PRs #5, #6, #7 &amp; #8)</span>
+                  <span class="release-kicker">Safety &amp; Geometry Milestone (Community PRs #5, #6, #7 &amp; #8)</span>
                   <h2>Finished-Part Gouge Verifier (CNC-GC06), 3D Gouge Markers &amp; Exact Concave / Sharp-Corner Polygon Toolpaths</h2>
                 </div>
               </div>
@@ -690,7 +752,7 @@
             <span class="brand-mark" aria-hidden="true">NC</span>
             <span>ClearNC</span>
           </span>
-          <span>v0.10.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.11.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -705,6 +767,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.10.1"></script>
+  <script src="./landing.js?v=0.11.0"></script>
 </body>
 </html>
