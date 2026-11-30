@@ -1741,6 +1741,29 @@ export const STUDIO_CSS = /* css */ `
   background: #ef4444;
 }
 
+.viz-gouge-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  border: 1.5px solid #f472b6;
+  background: rgba(190, 24, 93, 0.94);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 0 14px rgba(236, 72, 153, 0.55);
+}
+.viz-gouge-pill.below-crash {
+  top: 44px;
+}
+.viz-gouge-pill:hover {
+  background: #db2777;
+}
+
 .viz-handoff-card {
   position: absolute;
   top: 10px;

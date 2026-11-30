@@ -115,16 +115,17 @@ async function verifyWasm() {
     });
     const gcOk = Boolean(res.gcode_verification?.ok);
     const cols = res.simulation?.collision_count ?? -1;
-    if (!res.ok || !gcOk || cols !== 0) {
+    const gouges = res.gcode_verification?.part_gouges_total ?? -1;
+    if (!res.ok || !gcOk || cols !== 0 || gouges !== 0) {
       throw new Error(
-        `WASM verification failed for example '${item.id}': ok=${res.ok}, gcode_verify=${gcOk}, collisions=${cols}`
+        `WASM verification failed for example '${item.id}': ok=${res.ok}, gcode_verify=${gcOk}, collisions=${cols}, gouges=${gouges}`
       );
     }
     passed++;
   }
 
   console.log(
-    `WASM v${schema.engine_version} verified: ${schema.machines.length} machines, ${passed}/${examples.length} examples (0 errors, 0 crashes, ${(wasmBytes.length / 1024 / 1024).toFixed(2)} MB)`
+    `WASM v${schema.engine_version} verified: ${schema.machines.length} machines, ${passed}/${examples.length} examples (0 errors, 0 crashes, 0 gouges, ${(wasmBytes.length / 1024 / 1024).toFixed(2)} MB)`
   );
 }
 

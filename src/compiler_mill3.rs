@@ -2211,7 +2211,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     // Full interior raster clearing WITH island avoidance + climb-milled wall & island arc loops
                                     let entry_local = find_island_safe_entry(cont, tr + leave_w, &island_zones, req_helix_r);
                                     let raster_segs = build_island_clipped_raster(cont, tr + leave_w, step_over_mm, &island_zones);
-                                    let wall_path = contour_path(cont, -(tr + leave_w), &op.transform, true, cut_dir);
+                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                        .iter()
+                                        .filter_map(|ic| build_island_keepout(ic, tr + leave_w, &op.transform, cut_dir))
+                                        .collect();
+                                    let wall_paths: Vec<ContourPath2D> = contour_path(cont, -(tr + leave_w), &op.transform, true, cut_dir)
+                                        .map(|wp| wall_loop_outside_islands(&wp, &island_keepouts).unwrap_or_else(|| vec![wp]))
+                                        .unwrap_or_default();
                                     let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
                                         .filter_map(|ic| contour_path(ic, tr + leave_w, &op.transform, false, cut_dir))
@@ -2289,8 +2295,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             cur_local = Some(p1);
                                         }
 
-                                        // 3. Climb-milled outer pocket perimeter pass (true G02/G03 arcs!)
-                                        if let Some(ref wp) = wall_path {
+                                        // 3. Climb-milled outer pocket perimeter pass(es) clipped clear of islands (true G02/G03 arcs!)
+                                        for wp in &wall_paths {
                                             moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
@@ -3497,6 +3503,154 @@ fn island_loop_inside_wall(
     let mut run: Option<ContourPath2D> = None;
     for (from, piece, inside) in pieces {
         if inside {
+            match run.as_mut() {
+                Some(r) => r.segs.push(piece),
+                None => {
+                    run = Some(ContourPath2D {
+                        start: from,
+                        segs: vec![piece],
+                    })
+                }
+            }
+        } else if let Some(r) = run.take() {
+            runs.push(r);
+        }
+    }
+    runs.extend(run);
+    runs.retain(|r| {
+        let mut at = r.start;
+        let mut len = 0.0;
+        for seg in &r.segs {
+            len += seg.length(at);
+            at = seg.end();
+        }
+        len > 0.05
+    });
+    Some(runs)
+}
+
+enum IslandKeepout2D {
+    Circle { cx: f64, cy: f64, r: f64 },
+    Poly(Vec<(f64, f64)>),
+}
+
+fn build_island_keepout(
+    ic: &EvaluatedContour,
+    offset: f64,
+    tf: &Transform2D,
+    cut_dir: &str,
+) -> Option<IslandKeepout2D> {
+    if ic.items.len() == 1 && ic.items[0].kind == "circle" {
+        let it = &ic.items[0];
+        let (lx, ly) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+        let r_base = q_opt(it.fields.get("dia"))
+            .map(|d| d * 0.5)
+            .or_else(|| q_opt(it.fields.get("rad")))
+            .unwrap_or(0.0);
+        if r_base > 1e-6 {
+            let (cx, cy) = tf.apply_xy(lx, ly);
+            return Some(IslandKeepout2D::Circle { cx, cy, r: r_base + offset });
+        }
+    }
+    let poly = contour_polyline(ic, offset, tf, false, cut_dir);
+    (poly.len() >= 3).then_some(IslandKeepout2D::Poly(poly))
+}
+
+impl IslandKeepout2D {
+    fn contains(&self, p: (f64, f64)) -> bool {
+        match self {
+            Self::Circle { cx, cy, r } => (p.0 - cx).hypot(p.1 - cy) < *r - 1e-4,
+            Self::Poly(poly) => point_inside_polygon(p, poly),
+        }
+    }
+
+    fn crossings(&self, seg: &PathSeg2D, from: (f64, f64), ts: &mut Vec<f64>) {
+        match self {
+            Self::Poly(poly) => {
+                for k in 0..poly.len() {
+                    seg.crossings(from, poly[k], poly[(k + 1) % poly.len()], ts);
+                }
+            }
+            Self::Circle { cx, cy, r } => match *seg {
+                PathSeg2D::Line { to } => {
+                    let dx = to.0 - from.0;
+                    let dy = to.1 - from.1;
+                    let fx = from.0 - cx;
+                    let fy = from.1 - cy;
+                    let qa = dx * dx + dy * dy;
+                    let qb = 2.0 * (fx * dx + fy * dy);
+                    let qc = fx * fx + fy * fy - r * r;
+                    let disc = qb * qb - 4.0 * qa * qc;
+                    if qa > 1e-18 && disc >= 0.0 {
+                        let sq = disc.sqrt();
+                        for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                            if t > 0.0 && t < 1.0 {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+                PathSeg2D::Arc { to, center, ccw } => {
+                    let (ra, a0, sweep) = PathSeg2D::arc_angles(from, center, to, ccw);
+                    let d = (cx - center.0).hypot(cy - center.1);
+                    if d > 1e-9 && d < ra + r && d > (ra - r).abs() {
+                        let a_dist = (ra * ra - r * r + d * d) / (2.0 * d);
+                        let h = (ra * ra - a_dist * a_dist).max(0.0).sqrt();
+                        let mx = center.0 + a_dist * (cx - center.0) / d;
+                        let my = center.1 + a_dist * (cy - center.1) / d;
+                        let rx = -(cy - center.1) * (h / d);
+                        let ry = (cx - center.0) * (h / d);
+                        for (ix, iy) in [(mx + rx, my + ry), (mx - rx, my - ry)] {
+                            let ang = (iy - center.1).atan2(ix - center.0);
+                            let t = ((ang - a0) * sweep.signum()).rem_euclid(2.0 * PI) / sweep.abs();
+                            if t > 0.0 && t < 1.0 {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Mirror of `island_loop_inside_wall`: clips the pocket's outer wall cleanup loop so it never
+/// slices through any island whose offset zone overlaps the pocket wall. Returns `None` when the
+/// entire wall loop stays outside all islands (preserving byte-identical paths on open pockets).
+fn wall_loop_outside_islands(
+    path: &ContourPath2D,
+    islands: &[IslandKeepout2D],
+) -> Option<Vec<ContourPath2D>> {
+    if islands.is_empty() {
+        return None;
+    }
+    let mut pieces: Vec<((f64, f64), PathSeg2D, bool)> = Vec::new();
+    let mut cur = path.start;
+    for seg in &path.segs {
+        let mut ts = vec![0.0, 1.0];
+        for isl in islands {
+            isl.crossings(seg, cur, &mut ts);
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        for t in ts.windows(2) {
+            let to = seg.point_at(cur, t[1]);
+            let piece = match *seg {
+                PathSeg2D::Line { .. } => PathSeg2D::Line { to },
+                PathSeg2D::Arc { center, ccw, .. } => PathSeg2D::Arc { to, center, ccw },
+            };
+            let mid = seg.point_at(cur, (t[0] + t[1]) * 0.5);
+            let inside_any_island = islands.iter().any(|isl| isl.contains(mid));
+            pieces.push((seg.point_at(cur, t[0]), piece, !inside_any_island));
+        }
+        cur = seg.end();
+    }
+    let first_blocked = pieces.iter().position(|p| !p.2)?;
+    pieces.rotate_left(first_blocked);
+    let mut runs = Vec::new();
+    let mut run: Option<ContourPath2D> = None;
+    for (from, piece, outside_all) in pieces {
+        if outside_all {
             match run.as_mut() {
                 Some(r) => r.segs.push(piece),
                 None => {

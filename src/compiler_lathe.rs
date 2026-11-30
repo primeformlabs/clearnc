@@ -1,7 +1,5 @@
 //! Lathe flavor compiler: lowers validated ClearNC lathe setups into neutral MotionPlan.
 
-use std::f64::consts::PI;
-
 use serde_json::json;
 
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
@@ -606,63 +604,13 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
     }
 }
 
-/// Sample a lathe profile (including arc segments) into `(z_mm, dia_mm)` vertices.
+/// Sample a lathe profile (including explicit corner chamfers/fillets and arcs) into `(z_mm, dia_mm)` vertices.
 fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
-    let mut pts = Vec::new();
-    for (i, seg) in prof.segments.iter().enumerate() {
-        if i > 0 && seg.kind == "arc" {
-            if let Some(rad) = seg.radius_mm {
-                let prev = &prof.segments[i - 1];
-                let p0 = (prev.z_mm, prev.dia_mm / 2.0);
-                let p1 = (seg.z_mm, seg.dia_mm / 2.0);
-                let cw = seg.direction.as_deref() != Some("ccw");
-                let arc_pts = sample_zr_arc(p0, p1, rad, cw, 10);
-                for (az, ar) in arc_pts.into_iter().skip(1) {
-                    pts.push((az, ar * 2.0));
-                }
-                pts.push((seg.z_mm, seg.dia_mm));
-                continue;
-            }
-        }
-        pts.push((seg.z_mm, seg.dia_mm));
+    let poly = lathe_path::polyline(&lathe_path::explicit(prof));
+    if poly.len() >= 2 {
+        return poly.into_iter().map(|p| (p.z, p.r * 2.0)).collect();
     }
-    pts
-}
-
-fn sample_zr_arc(p0: (f64, f64), p1: (f64, f64), radius: f64, cw: bool, segs: usize) -> Vec<(f64, f64)> {
-    let dz = p1.0 - p0.0;
-    let dr = p1.1 - p0.1;
-    let chord = (dz * dz + dr * dr).sqrt();
-    let r = radius.abs().max(chord * 0.5);
-    if chord < 1e-6 {
-        return vec![p0];
-    }
-    let h = (r * r - 0.25 * chord * chord).max(0.0).sqrt();
-    let mz = 0.5 * (p0.0 + p1.0);
-    let mr = 0.5 * (p0.1 + p1.1);
-    let uz = dz / chord;
-    let ur = dr / chord;
-    let sign = if cw { -1.0 } else { 1.0 };
-    let cz = mz - sign * ur * h;
-    let cr = mr + sign * uz * h;
-    let a0 = (p0.1 - cr).atan2(p0.0 - cz);
-    let a1 = (p1.1 - cr).atan2(p1.0 - cz);
-    let mut sweep = a1 - a0;
-    if cw {
-        while sweep >= 0.0 {
-            sweep -= 2.0 * PI;
-        }
-    } else {
-        while sweep <= 0.0 {
-            sweep += 2.0 * PI;
-        }
-    }
-    (0..segs)
-        .map(|k| {
-            let ang = a0 + sweep * (k as f64) / (segs as f64);
-            (cz + r * ang.cos(), (cr + r * ang.sin()).max(0.0))
-        })
-        .collect()
+    prof.segments.iter().map(|s| (s.z_mm, s.dia_mm)).collect()
 }
 
 /// Compute the minimum Z coordinate reached by any subsequent `turn_finish` pass on `profile_name`

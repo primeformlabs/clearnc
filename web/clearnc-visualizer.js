@@ -1393,9 +1393,12 @@ export class ClearNCVisualizer {
     this.hostEl = hostEl;
     this.onStepActive = options.onStepActive || (() => {});
     this.onCollisionClick = options.onCollisionClick || (() => {});
+    this.onGougeClick = options.onGougeClick || (() => {});
     this.onResolutionChange = options.onResolutionChange || (() => {});
 
     this.simulation = null;
+    this.gouges = [];
+    this.focusedGouge = null;
     this.theme = options.theme || 'dark';
     this.resolution = options.resolution || 'high';
     this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
@@ -1442,6 +1445,7 @@ export class ClearNCVisualizer {
     this._dragLastX = 0;
     this._dragLastY = 0;
     this._hitCrashBoxes = [];
+    this._hitGougeBoxes = [];
 
     // Decoded height-grid, 5-axis CAD Solid & volumetric voxel caches per simulation
     this._decodedMillCache = new WeakMap();
@@ -1529,6 +1533,7 @@ export class ClearNCVisualizer {
           </div>
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
+          <button type="button" class="viz-gouge-pill" data-el="gouge-pill" style="display:none;"></button>
 
           <div class="viz-handoff-card" data-el="handoff-card" style="display:none;">
             <button type="button" class="viz-handoff-hdr" data-el="handoff-hdr">
@@ -1559,6 +1564,7 @@ export class ClearNCVisualizer {
             <span class="viz-leg" data-leg="rtcp" style="display:none;"><i style="background:#a78bfa"></i>5X RTCP</span>
             <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
+            <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
           </div>
 
           <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
@@ -1602,6 +1608,7 @@ export class ClearNCVisualizer {
     this.hudRotaryEl = q('[data-el="hud-rotary"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
+    this.gougePillEl = q('[data-el="gouge-pill"]');
     this.handoffCardEl = q('[data-el="handoff-card"]');
     this.handoffHdrEl = q('[data-el="handoff-hdr"]');
     this.handoffTitleEl = q('[data-el="handoff-title"]');
@@ -1839,6 +1846,27 @@ export class ClearNCVisualizer {
       this.onCollisionClick(next);
     });
 
+    this.gougePillEl?.addEventListener('click', () => {
+      const list = this.gouges || [];
+      if (list.length === 0) return;
+      const curIdx = this.focusedGouge ? list.findIndex((g) => g === this.focusedGouge) : -1;
+      const next = list[(curIdx + 1) % list.length];
+      this.focusedGouge = next;
+      const targetIdx = (this.simulation?.setups || []).findIndex(
+        (s) => s.setup_index === next.setup_index
+      );
+      if (targetIdx >= 0 && targetIdx !== this.setupIdx) {
+        this.setupIdx = targetIdx;
+        this._carveCacheKey = '';
+        this._glMeshKey = '';
+        this._glFixtureKey = '';
+        this.playPos = this._activeSetup()?.segments?.length || 0;
+        this._updateChrome();
+        this.render();
+      }
+      this.onGougeClick(next);
+    });
+
     this.handoffHdrEl.addEventListener('click', () => {
       const collapsed = this.handoffCardEl.classList.toggle('collapsed');
       this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
@@ -1853,6 +1881,13 @@ export class ClearNCVisualizer {
         if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
           this.jumpToCollision(hit.collision);
           this.onCollisionClick(hit.collision);
+          return;
+        }
+      }
+      for (const hit of this._hitGougeBoxes) {
+        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
+          this.focusedGouge = hit.gouge;
+          this.onGougeClick(hit.gouge);
           return;
         }
       }
@@ -1917,10 +1952,18 @@ export class ClearNCVisualizer {
     }
   }
 
-  setSimulation(sim, { preservePosition = false } = {}) {
+  setSimulation(sim, { preservePosition = false, gouges = null } = {}) {
     const prevFlavor = this.simulation?.flavor;
     const prevKin = this._activeSetup()?.mill5?.kinematics;
     this.simulation = sim || null;
+    if (Array.isArray(gouges)) {
+      this.gouges = gouges;
+    } else if (Array.isArray(sim?.gouges)) {
+      this.gouges = sim.gouges;
+    } else if (!sim) {
+      this.gouges = [];
+    }
+    this.focusedGouge = null;
     this._carveCacheKey = '';
     this._carveCacheData = null;
     this._glMeshKey = '';
@@ -2450,7 +2493,7 @@ export class ClearNCVisualizer {
         }
       }
 
-      if (!needsDraw && this.simulation?.collision_count > 0 && this.hostEl.offsetParent !== null) {
+      if (!needsDraw && ((this.simulation?.collision_count > 0) || (this.gouges && this.gouges.length > 0)) && this.hostEl.offsetParent !== null) {
         needsDraw = true;
       }
 
@@ -2587,6 +2630,20 @@ export class ClearNCVisualizer {
       this.crashPillEl.textContent = `⚠ ${colls.length} CRASH${colls.length === 1 ? '' : 'ES'} DETECTED — Jump`;
     } else {
       this.crashPillEl.style.display = 'none';
+    }
+
+    const gouges = this.gouges || [];
+    const legGouge = this.hostEl.querySelector('[data-leg="gouge"]');
+    if (legGouge) legGouge.style.display = gouges.length > 0 ? 'inline-flex' : 'none';
+    if (this.gougePillEl) {
+      if (gouges.length > 0) {
+        const worst = Math.max(...gouges.map((g) => Number(g.depth_mm) || 0));
+        this.gougePillEl.style.display = 'inline-flex';
+        this.gougePillEl.classList.toggle('below-crash', colls.length > 0);
+        this.gougePillEl.textContent = `⚠ ${gouges.length} PART GOUGE${gouges.length === 1 ? '' : 'S'} (${worst.toFixed(2)}mm) — Inspect NC`;
+      } else {
+        this.gougePillEl.style.display = 'none';
+      }
     }
 
     // Datum Pickup Handoff Card (shown on multi-setup ops with M.handoff)
@@ -2752,6 +2809,7 @@ export class ClearNCVisualizer {
     ctx.clearRect(0, 0, W, H);
 
     this._hitCrashBoxes = [];
+    this._hitGougeBoxes = [];
     const setup = this._activeSetup();
     const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
     const isMill5WebGL = Boolean(setup && setup.mill5 && this.gl);
@@ -3202,6 +3260,15 @@ export class ClearNCVisualizer {
       const cz = c.z || 0;
       this._drawCrashMarker(ctx, W, H, toX(cz), toY(cr), c, isDark);
     }
+
+    // 7b. Pulsing Magenta Finished-Part Gouge Callouts
+    const setupGouges = (this.gouges || []).filter(
+      (g) => g.setup_index === setup.setup_index
+    );
+    for (const g of setupGouges) {
+      const pos = g.position_xyz || [0, 0, 0];
+      this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
+    }
   }
 
   /* ===== 3-AXIS MILLING: DECODING & PROGRESSIVE CARVE ===== */
@@ -3541,6 +3608,16 @@ export class ClearNCVisualizer {
       const czCoord = c.z || 0;
       const p = project(czCoord, 0, cr);
       this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+    }
+
+    // Pulsing magenta 3D finished-part gouge markers
+    const setupGouges = (this.gouges || []).filter(
+      (g) => g.setup_index === setup.setup_index
+    );
+    for (const g of setupGouges) {
+      const pos = g.position_xyz || [0, 0, 0];
+      const p = project(pos[2] || 0, 0, Math.abs(pos[0] || 0));
+      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
 
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
@@ -4068,6 +4145,16 @@ export class ClearNCVisualizer {
     for (const c of setupColls) {
       const p = projectPart(c.x || 0, c.y || 0, c.z || 0);
       this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+    }
+
+    // 6b. Pulsing Magenta 3D Finished-Part Gouge Markers (rotates with workpiece!)
+    const setupGouges = (this.gouges || []).filter(
+      (g) => g.setup_index === setup.setup_index
+    );
+    for (const g of setupGouges) {
+      const pos = g.position_xyz || [0, 0, 0];
+      const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
 
     // 7. Mini XYZ Triad (horizontal Z left-to-right & vertical X up for INTEGREX!)
@@ -4718,6 +4805,16 @@ export class ClearNCVisualizer {
       this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
     }
 
+    // 7b. Pulsing Magenta 3D Finished-Part Gouge Markers
+    const setupGouges = (this.gouges || []).filter(
+      (g) => g.setup_index === setup.setup_index
+    );
+    for (const g of setupGouges) {
+      const pos = g.position_xyz || [0, 0, 0];
+      const p = project(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+      this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+    }
+
     // 8. Mini XYZ Triad
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
   }
@@ -5212,6 +5309,77 @@ export class ClearNCVisualizer {
     ctx.font = '700 11px monospace';
     ctx.fillText(title, bx + 8, by + 14);
     ctx.fillStyle = isDark ? '#e2e8f0' : '#450a0a';
+    ctx.font = '10.5px monospace';
+    ctx.fillText(sub, bx + 8, by + 27);
+    ctx.restore();
+  }
+
+  _drawGougeMarker(ctx, W, H, x, y, gouge, isDark) {
+    const pulse = 0.5 + 0.5 * Math.sin(this._pulsePhase + 1.2);
+    const outerR = 11 + pulse * 10;
+
+    this._hitGougeBoxes.push({ x, y, r: 16, gouge });
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(236, 72, 153, ${(0.88 - pulse * 0.5).toFixed(2)})`;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(x, y, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Diamond core (visually distinct from circular crash dot)
+    ctx.fillStyle = '#ec4899';
+    ctx.beginPath();
+    ctx.moveTo(x, y - 7);
+    ctx.lineTo(x + 7, y);
+    ctx.lineTo(x, y + 7);
+    ctx.lineTo(x - 7, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    const depth = Number(gouge.depth_mm || 0).toFixed(2);
+    const ruleNice = String(gouge.rule || 'part_gouge')
+      .replace(/^part_gouge_/, '')
+      .replace(/_/g, ' ');
+    const title = `CNC-GC06 · GOUGE -${depth}mm`;
+    const sub = `NC L${gouge.gcode_line || 1} · ${ruleNice}`;
+
+    ctx.font = '700 11px monospace';
+    const w1 = ctx.measureText(title).width;
+    ctx.font = '10.5px monospace';
+    const w2 = ctx.measureText(sub).width;
+    const boxW = Math.max(w1, w2) + 16;
+    const boxH = 34;
+
+    let bx = x + 16;
+    let by = y - boxH - 10;
+    if (bx + boxW > W - 10) bx = x - boxW - 16;
+    if (by < 48) by = y + 14;
+    bx = clamp(bx, 10, W - boxW - 10);
+    by = clamp(by, 48, H - boxH - 36);
+
+    ctx.strokeStyle = '#ec4899';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(bx + (bx > x ? 0 : boxW), by + boxH * 0.5);
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? 'rgba(36, 10, 28, 0.95)' : 'rgba(253, 242, 248, 0.96)';
+    ctx.strokeStyle = '#ec4899';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? '#f9a8d4' : '#9d174d';
+    ctx.font = '700 11px monospace';
+    ctx.fillText(title, bx + 8, by + 14);
+    ctx.fillStyle = isDark ? '#e2e8f0' : '#500724';
     ctx.font = '10.5px monospace';
     ctx.fillText(sub, bx + 8, by + 27);
     ctx.restore();

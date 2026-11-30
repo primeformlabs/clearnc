@@ -297,12 +297,18 @@ export class ClearNCStudioElement extends HTMLElement {
       const warnCount = diags.filter((d) => d.severity === 'warning').length;
       const crashCount = sim?.collision_count || 0;
       const gcVerify = compJson?.gcode_verification || null;
+      const gouges = Array.isArray(gcVerify?.gouges) ? gcVerify.gouges : [];
+      const gougeCount = gcVerify?.part_gouges_total || gouges.length || 0;
       const gcFailed = gcVerify && !gcVerify.ok;
 
       this.editor.setDiagnostics(diags);
 
-      if (crashCount > 0) {
+      if (crashCount > 0 && gougeCount > 0) {
+        this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${gougeCount} gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
+      } else if (crashCount > 0) {
         this._setStatus(`${crashCount} crash${crashCount === 1 ? '' : 'es'} · ${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+      } else if (gougeCount > 0) {
+        this._setStatus(`${gougeCount} part gouge${gougeCount === 1 ? '' : 's'}`, 'is-error');
       } else if (gcFailed) {
         this._setStatus(`G-code verify failed · ${gcVerify.error_count || errCount} error${(gcVerify.error_count || errCount) === 1 ? '' : 's'}`, 'is-error');
       } else if (errCount > 0) {
@@ -331,10 +337,10 @@ export class ClearNCStudioElement extends HTMLElement {
       }
 
       this._updateProgramHeader();
-      this._updateVisualizeBadge(sim);
+      this._updateVisualizeBadge(sim, gougeCount);
       this._renderOptimizationBanner(opt);
       if (this.visualizer) {
-        this.visualizer.setSimulation(sim);
+        this.visualizer.setSimulation(sim, { gouges });
       }
       this._renderTimeline();
       this._renderGcode();
@@ -755,10 +761,15 @@ export class ClearNCStudioElement extends HTMLElement {
           });
         }
       },
+      onGougeClick: (gouge) => {
+        if (gouge?.gcode_line > 0) {
+          this._jumpToGcodeIssue(gouge.program_key || 'main', gouge.gcode_line);
+        }
+      },
     });
   }
 
-  _updateVisualizeBadge(sim) {
+  _updateVisualizeBadge(sim, gougeCount = 0) {
     const badgeEl = this.shadowRoot.querySelector('[data-badge="visualize"]');
     if (!badgeEl) return;
     badgeEl.className = 'tab-badge';
@@ -768,7 +779,10 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     const crashes = sim.collision_count || 0;
     if (crashes > 0) {
-      badgeEl.textContent = `${crashes} CRASH`;
+      badgeEl.textContent = gougeCount > 0 ? `${crashes} CRASH · ${gougeCount} GOUGE` : `${crashes} CRASH`;
+      badgeEl.classList.add('has-errors');
+    } else if (gougeCount > 0) {
+      badgeEl.textContent = `${gougeCount} GOUGE`;
       badgeEl.classList.add('has-errors');
     } else {
       badgeEl.textContent = 'OK';
@@ -1518,8 +1532,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
       this.gcVerifyBannerEl.innerHTML = `
         <div class="gc-verify-head">
-          <span>&#10003; G-Code Verified (Modal Safety + Motion Replay + Crash Check)</span>
-          <span class="gc-verify-meta">${gv.programs_checked} program${gv.programs_checked === 1 ? '' : 's'} · ${gv.total_replayed_moves} replayed moves · max &Delta; ${devTxt}mm · 0 crashes</span>
+          <span>&#10003; G-Code Verified (Modal Safety + Motion Replay + Crash &amp; Gouge Check)</span>
+          <span class="gc-verify-meta">${gv.programs_checked} program${gv.programs_checked === 1 ? '' : 's'} · ${gv.total_replayed_moves} replayed moves · max &Delta; ${devTxt}mm · 0 crashes · 0 gouges</span>
         </div>
       `;
       return;
@@ -1537,11 +1551,12 @@ export class ClearNCStudioElement extends HTMLElement {
       )
       .join('');
 
+    const gougeTotal = gv.part_gouges_total || (gv.gouges ? gv.gouges.length : 0);
     this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-error';
     this.gcVerifyBannerEl.innerHTML = `
       <div class="gc-verify-head">
         <span>&#9888; G-Code Verification Failed (${gv.error_count || issues.length} error${(gv.error_count || issues.length) === 1 ? '' : 's'}) — Review Highlighted Lines Before Running</span>
-        <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'}</span>
+        <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'} · ${gougeTotal} part gouge${gougeTotal === 1 ? '' : 's'}</span>
       </div>
       <div class="gc-verify-issues">${itemsHtml}</div>
     `;

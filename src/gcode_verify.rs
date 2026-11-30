@@ -43,6 +43,18 @@ pub struct GcodeVerifyIssue {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartGougeFinding {
+    pub setup_index: usize,
+    pub program_key: String,
+    pub gcode_line: usize,
+    pub source_line: usize,
+    pub rule: String,
+    pub depth_mm: f64,
+    pub position_xyz: [f64; 3],
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcodeProgramSummary {
     pub program_key: String,
     pub kind: String,
@@ -52,6 +64,8 @@ pub struct GcodeProgramSummary {
     pub modal_errors: usize,
     pub equivalence_errors: usize,
     pub sim_collisions: usize,
+    #[serde(default)]
+    pub part_gouges: usize,
     pub max_deviation_mm: f64,
 }
 
@@ -66,8 +80,12 @@ pub struct GcodeVerificationReport {
     pub error_count: usize,
     pub warning_count: usize,
     pub sim_collisions_total: usize,
+    #[serde(default)]
+    pub part_gouges_total: usize,
     pub programs: Vec<GcodeProgramSummary>,
     pub issues: Vec<GcodeVerifyIssue>,
+    #[serde(default)]
+    pub gouges: Vec<PartGougeFinding>,
     #[serde(skip)]
     pub gcode_simulation: Option<SimulationResult>,
 }
@@ -526,7 +544,7 @@ pub fn verify_compiled_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
-    match prog.flavor.as_str() {
+    let mut report = match prog.flavor.as_str() {
         "mill_3axis" => verify_mill_gcode(prog, plan, gcode, controller, tooling_map, resolution),
         "mill_5axis" => verify_mill5_gcode(prog, plan, gcode, controller, tooling_map, resolution),
         "mill_turn" => verify_millturn_gcode(prog, plan, gcode, controller, tooling_map, resolution),
@@ -541,11 +559,33 @@ pub fn verify_compiled_gcode(
             error_count: 0,
             warning_count: 0,
             sim_collisions_total: 0,
+            part_gouges_total: 0,
             programs: Vec::new(),
             issues: Vec::new(),
+            gouges: Vec::new(),
             gcode_simulation: None,
         },
+    };
+
+    // Run Finished-Part Gouge Verification (`CNC-GC06`) across all supported flavors.
+    let (gouge_issues, gouge_findings) =
+        crate::gouge_verify::verify_finished_part_gouges(prog, plan, gcode, tooling_map);
+    if !gouge_findings.is_empty() {
+        for f in &gouge_findings {
+            if let Some(ps) = report.programs.iter_mut().find(|p| p.program_key == f.program_key) {
+                ps.part_gouges += 1;
+                ps.ok = false;
+            }
+        }
+        report.part_gouges_total = gouge_findings.len();
+        report.gouges = gouge_findings;
+        report.issues.extend(gouge_issues);
+        report.error_count = report.issues.iter().filter(|i| i.severity == Severity::Error).count();
+        report.warning_count = report.issues.iter().filter(|i| i.severity == Severity::Warning).count();
+        report.ok = report.error_count == 0 && report.programs.iter().all(|p| p.ok);
     }
+
+    report
 }
 
 // ============================================================================
@@ -1650,6 +1690,7 @@ fn replay_and_verify_mill_setup(
         modal_errors,
         equivalence_errors,
         sim_collisions: 0,
+        part_gouges: 0,
         max_deviation_mm: r3(max_dev),
     };
 
@@ -2918,6 +2959,7 @@ fn replay_and_verify_lathe_program(
         modal_errors,
         equivalence_errors,
         sim_collisions: 0,
+        part_gouges: 0,
         max_deviation_mm: r3(max_dev),
     };
 
@@ -4241,6 +4283,7 @@ pub fn verify_mill5_gcode(
             modal_errors,
             equivalence_errors: eq_errors,
             sim_collisions: 0,
+            part_gouges: 0,
             max_deviation_mm: (prog_max_dev * 10000.0).round() / 10000.0,
         });
     }
@@ -4288,8 +4331,10 @@ pub fn verify_mill5_gcode(
         error_count,
         warning_count,
         sim_collisions_total,
+        part_gouges_total: 0,
         programs,
         issues,
+        gouges: Vec::new(),
         gcode_simulation: Some(gc_sim),
     }
 }
@@ -5161,6 +5206,7 @@ pub fn verify_millturn_gcode(
             modal_errors,
             equivalence_errors: eq_errors,
             sim_collisions: 0,
+            part_gouges: 0,
             max_deviation_mm: (prog_max_dev * 10000.0).round() / 10000.0,
         });
     }
@@ -5207,8 +5253,10 @@ pub fn verify_millturn_gcode(
         error_count,
         warning_count,
         sim_collisions_total,
+        part_gouges_total: 0,
         programs,
         issues,
+        gouges: Vec::new(),
         gcode_simulation: Some(gc_sim),
     }
 }
@@ -5236,8 +5284,10 @@ fn finalize_report(
         error_count,
         warning_count,
         sim_collisions_total,
+        part_gouges_total: 0,
         programs,
         issues,
+        gouges: Vec::new(),
         gcode_simulation,
     }
 }
