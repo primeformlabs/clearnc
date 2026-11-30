@@ -498,6 +498,15 @@ fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn fmt_modal(v: f64) -> String {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r == 0.0 {
+        return "0.".into();
+    }
+    let s = format!("{r:.3}");
+    s.trim_end_matches('0').to_string()
+}
+
 // ============================================================================
 // TOP-LEVEL ORCHESTRATOR
 // ============================================================================
@@ -1656,6 +1665,9 @@ fn expand_expected_mill_events(
     let mut cx = 0.0f64;
     let mut cy = 0.0f64;
     let mut cz = retract_z;
+    let mut mx: Option<String> = None;
+    let mut my: Option<String> = None;
+    let mut mz: Option<String> = None;
 
     for mv in &setup.moves {
         match mv.kind.as_str() {
@@ -1663,6 +1675,9 @@ fn expand_expected_mill_events(
                 let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                 let pk = pocket_map.get(tn).copied().unwrap_or(1);
                 cz = retract_z;
+                mx = None;
+                my = None;
+                mz = None;
                 out.push(MillReplayEvent::ToolChange {
                     line: mv.source_line,
                     t: pk,
@@ -1671,6 +1686,9 @@ fn expand_expected_mill_events(
             }
             "pause" => {
                 cz = retract_z;
+                mx = None;
+                my = None;
+                mz = None;
                 if mv.meta["seed_kind"].as_str() == Some("operator_seed")
                     && mv.meta["mode"].as_str() == Some("probe")
                 {
@@ -1689,6 +1707,9 @@ fn expand_expected_mill_events(
                 }
             }
             "probe" => {
+                mx = None;
+                my = None;
+                mz = None;
                 let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
                 match cycle {
                     "on" => out.push(MillReplayEvent::ProbeOn { line: mv.source_line }),
@@ -1744,34 +1765,62 @@ fn expand_expected_mill_events(
                 }
             }
             "g69_cancel" => {
+                mx = None;
+                my = None;
+                mz = None;
                 out.push(MillReplayEvent::G69Cancel { line: mv.source_line });
             }
             "rapid" => {
-                cx = mv.x.unwrap_or(cx);
-                cy = mv.y.unwrap_or(cy);
-                cz = mv.z.unwrap_or(cz);
-                out.push(MillReplayEvent::Rapid {
-                    line: mv.source_line,
-                    x: cx,
-                    y: cy,
-                    z: cz,
-                });
+                let fx = mv.x.map(fmt_modal);
+                let fy = mv.y.map(fmt_modal);
+                let fz = mv.z.map(fmt_modal);
+                let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                    || fy.as_ref().is_some_and(|s| my.as_deref() != Some(s.as_str()))
+                    || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                if changed {
+                    cx = mv.x.unwrap_or(cx);
+                    cy = mv.y.unwrap_or(cy);
+                    cz = mv.z.unwrap_or(cz);
+                    if let Some(s) = fx { mx = Some(s); }
+                    if let Some(s) = fy { my = Some(s); }
+                    if let Some(s) = fz { mz = Some(s); }
+                    out.push(MillReplayEvent::Rapid {
+                        line: mv.source_line,
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                    });
+                }
             }
             "linear" => {
-                cx = mv.x.unwrap_or(cx);
-                cy = mv.y.unwrap_or(cy);
-                cz = mv.z.unwrap_or(cz);
-                out.push(MillReplayEvent::Linear {
-                    line: mv.source_line,
-                    x: cx,
-                    y: cy,
-                    z: cz,
-                });
+                let fx = mv.x.map(fmt_modal);
+                let fy = mv.y.map(fmt_modal);
+                let fz = mv.z.map(fmt_modal);
+                let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                    || fy.as_ref().is_some_and(|s| my.as_deref() != Some(s.as_str()))
+                    || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                if changed {
+                    cx = mv.x.unwrap_or(cx);
+                    cy = mv.y.unwrap_or(cy);
+                    cz = mv.z.unwrap_or(cz);
+                    if let Some(s) = fx { mx = Some(s); }
+                    if let Some(s) = fy { my = Some(s); }
+                    if let Some(s) = fz { mz = Some(s); }
+                    out.push(MillReplayEvent::Linear {
+                        line: mv.source_line,
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                    });
+                }
             }
             "arc_cw" | "arc_ccw" => {
                 cx = mv.x.unwrap_or(cx);
                 cy = mv.y.unwrap_or(cy);
                 cz = mv.z.unwrap_or(cz);
+                if let Some(x) = mv.x { mx = Some(fmt_modal(x)); }
+                if let Some(y) = mv.y { my = Some(fmt_modal(y)); }
+                if let Some(z) = mv.z { mz = Some(fmt_modal(z)); }
                 out.push(MillReplayEvent::Arc {
                     line: mv.source_line,
                     cw: mv.kind == "arc_cw",
@@ -1787,6 +1836,9 @@ fn expand_expected_mill_events(
                 out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_bot });
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                 cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
             }
             "cycle_peck" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
@@ -1801,6 +1853,9 @@ fn expand_expected_mill_events(
                     z_cur = z_next;
                 }
                 cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
             }
             "cycle_tap" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
@@ -1814,6 +1869,9 @@ fn expand_expected_mill_events(
                     r: r_plane,
                 });
                 cz = r_plane;
+                mx = None;
+                my = None;
+                mz = None;
             }
             _ => {}
         }
@@ -2823,12 +2881,16 @@ fn expand_expected_lathe_events(
             ),
             _ => (stock_dia + 80.0, 50.0),
         };
+        let mut mx: Option<String> = None;
+        let mut mz: Option<String> = None;
 
         for mv in &setup.moves {
             match mv.kind.as_str() {
                 "tool_change" => {
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let st = pocket_map.get(tn).copied().unwrap_or(1);
+                    mx = None;
+                    mz = None;
                     out.push(LatheReplayEvent::ToolChange {
                         line: mv.source_line,
                         station: st,
@@ -2836,18 +2898,36 @@ fn expand_expected_lathe_events(
                     });
                 }
                 "rapid" => {
-                    cd = mv.dia.unwrap_or(cd);
-                    cz = mv.z.unwrap_or(cz);
-                    out.push(LatheReplayEvent::Rapid { line: mv.source_line, dia: cd, z: cz });
+                    let fx = mv.dia.map(fmt_modal);
+                    let fz = mv.z.map(fmt_modal);
+                    let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                        || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                    if changed {
+                        cd = mv.dia.unwrap_or(cd);
+                        cz = mv.z.unwrap_or(cz);
+                        if let Some(s) = fx { mx = Some(s); }
+                        if let Some(s) = fz { mz = Some(s); }
+                        out.push(LatheReplayEvent::Rapid { line: mv.source_line, dia: cd, z: cz });
+                    }
                 }
                 "linear" => {
-                    cd = mv.dia.unwrap_or(cd);
-                    cz = mv.z.unwrap_or(cz);
-                    out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: cz });
+                    let fx = mv.dia.map(fmt_modal);
+                    let fz = mv.z.map(fmt_modal);
+                    let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                        || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
+                    if changed {
+                        cd = mv.dia.unwrap_or(cd);
+                        cz = mv.z.unwrap_or(cz);
+                        if let Some(s) = fx { mx = Some(s); }
+                        if let Some(s) = fz { mz = Some(s); }
+                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: cz });
+                    }
                 }
                 "arc_cw" | "arc_ccw" => {
                     cd = mv.dia.unwrap_or(cd);
                     cz = mv.z.unwrap_or(cz);
+                    if let Some(d) = mv.dia { mx = Some(fmt_modal(d)); }
+                    if let Some(z) = mv.z { mz = Some(fmt_modal(z)); }
                     out.push(LatheReplayEvent::Arc {
                         line: mv.source_line,
                         cw: mv.kind == "arc_cw",
@@ -2871,10 +2951,14 @@ fn expand_expected_lathe_events(
                         out.push(LatheReplayEvent::Rapid { line: mv.source_line, dia: cd, z: retract });
                     }
                     cz = retract;
+                    mx = None;
+                    mz = None;
                 }
                 "cycle_tap" => {
                     let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
                     out.push(LatheReplayEvent::Tap { line: mv.source_line, z: -depth });
+                    mx = None;
+                    mz = None;
                 }
                 "cycle_thread" => {
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
@@ -2893,6 +2977,8 @@ fn expand_expected_lathe_events(
                             }
                         }
                     }
+                    mx = None;
+                    mz = None;
                 }
                 _ => {}
             }
@@ -3715,7 +3801,8 @@ pub fn verify_mill5_gcode(
             // Skip pure G43 H.. Z.. tool-length pickup if it's just rapid Z
             let has_xyz = words.contains_key(&'X') || words.contains_key(&'Y') || words.contains_key(&'Z');
             let has_rot = words.contains_key(&'A') || words.contains_key(&'B') || words.contains_key(&'C');
-            if !has_xyz && !has_rot {
+            let has_ij = words.contains_key(&'I') || words.contains_key(&'J');
+            if !has_xyz && !has_rot && !has_ij {
                 continue;
             }
 
@@ -3758,6 +3845,21 @@ pub fn verify_mill5_gcode(
 
             safe_retracted = false;
 
+            if g93_active && matches!(motion_mode, 1 | 2 | 3) && !words.contains_key(&'F') {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_g93_missing_feed".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: ln,
+                    message: "G93 inverse-time feed cutting move is missing a required non-modal F word.".into(),
+                    hint: Some("In G93 mode, every cutting block must include an explicit F word.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
             let kind = match motion_mode {
                 0 => "rapid",
                 1 => "linear",
@@ -3783,6 +3885,23 @@ pub fn verify_mill5_gcode(
                 }
                 post_local_z = r_pl;
             } else if matches!(motion_mode, 2 | 3) {
+                let before_issues = issues.len();
+                validate_mill_arc(
+                    ln,
+                    prog_key,
+                    setup_idx,
+                    cur_local[0],
+                    cur_local[1],
+                    nx,
+                    ny,
+                    words.get(&'I').copied(),
+                    words.get(&'J').copied(),
+                    words.get(&'R').copied(),
+                    &mut issues,
+                );
+                if issues.len() > before_issues {
+                    modal_errors += issues.len() - before_issues;
+                }
                 let ii = *words.get(&'I').unwrap_or(&0.0);
                 let jj = *words.get(&'J').unwrap_or(&0.0);
                 let gc = to_global(twp_active, twp_origin, twp_basis, [cur_local[0] + ii, cur_local[1] + jj, nz]);
@@ -3840,12 +3959,108 @@ pub fn verify_mill5_gcode(
         // Compare replayed cutting endpoints against expected MotionPlan cutting endpoints
         let mut prog_max_dev = 0.0f64;
         if let Some(sp) = setup_plan {
-            let expected: Vec<(usize, &str, [f64; 3])> = sp
-                .moves
-                .iter()
-                .filter(|m| matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap"))
-                .filter_map(|m| Some((m.source_line, m.kind.as_str(), [m.x?, m.y?, m.z?])))
-                .collect();
+            let mut expected: Vec<(usize, &str, [f64; 3])> = Vec::new();
+            let mut exp_rtcp = false;
+            let mut emx: Option<String> = None;
+            let mut emy: Option<String> = None;
+            let mut emz: Option<String> = None;
+            let mut ema: Option<String> = None;
+            let mut emb: Option<String> = None;
+            let mut emc: Option<String> = None;
+            for m in &sp.moves {
+                match m.kind.as_str() {
+                    "tool_change" | "work_plane_on" | "work_plane_off" => {
+                        emx = None; emy = None; emz = None; ema = None; emb = None; emc = None;
+                    }
+                    "rtcp_on" => {
+                        exp_rtcp = true;
+                        emx = None; emy = None; emz = None; ema = None; emb = None; emc = None;
+                    }
+                    "rtcp_off" => {
+                        exp_rtcp = false;
+                        emx = None; emy = None; emz = None; ema = None; emb = None; emc = None;
+                    }
+                    "rapid" => {
+                        let (px, py, pz) = if exp_rtcp {
+                            (m.x, m.y, m.z)
+                        } else {
+                            (
+                                m.meta["local_x"].as_f64().or(m.x),
+                                m.meta["local_y"].as_f64().or(m.y),
+                                m.meta["local_z"].as_f64().or(m.z),
+                            )
+                        };
+                        if let Some(v) = px { emx = Some(fmt_modal(v)); }
+                        if let Some(v) = py { emy = Some(fmt_modal(v)); }
+                        if let Some(v) = pz { emz = Some(fmt_modal(v)); }
+                        if exp_rtcp {
+                            if let Some(a) = m.a.filter(|&a| a.abs() > 1e-4 || m.b.map_or(true, |b| b.abs() <= 1e-4) || ema.is_some()) {
+                                ema = Some(fmt_modal(a));
+                            }
+                            if let Some(b) = m.b.filter(|&b| b.abs() > 1e-4 || emb.is_some()) {
+                                emb = Some(fmt_modal(b));
+                            }
+                            if let Some(c) = m.c { emc = Some(fmt_modal(c)); }
+                        }
+                    }
+                    "linear" => {
+                        let (px, py, pz) = if exp_rtcp {
+                            (m.x, m.y, m.z)
+                        } else {
+                            (
+                                m.meta["local_x"].as_f64().or(m.x),
+                                m.meta["local_y"].as_f64().or(m.y),
+                                m.meta["local_z"].as_f64().or(m.z),
+                            )
+                        };
+                        let fx = px.map(fmt_modal);
+                        let fy = py.map(fmt_modal);
+                        let fz = pz.map(fmt_modal);
+                        let fa = if exp_rtcp {
+                            m.a.filter(|&a| a.abs() > 1e-4 || m.b.map_or(true, |b| b.abs() <= 1e-4) || ema.is_some()).map(fmt_modal)
+                        } else { None };
+                        let fb = if exp_rtcp {
+                            m.b.filter(|&b| b.abs() > 1e-4 || emb.is_some()).map(fmt_modal)
+                        } else { None };
+                        let fc = if exp_rtcp { m.c.map(fmt_modal) } else { None };
+                        let changed = fx.as_ref().is_some_and(|s| emx.as_deref() != Some(s.as_str()))
+                            || fy.as_ref().is_some_and(|s| emy.as_deref() != Some(s.as_str()))
+                            || fz.as_ref().is_some_and(|s| emz.as_deref() != Some(s.as_str()))
+                            || fa.as_ref().is_some_and(|s| ema.as_deref() != Some(s.as_str()))
+                            || fb.as_ref().is_some_and(|s| emb.as_deref() != Some(s.as_str()))
+                            || fc.as_ref().is_some_and(|s| emc.as_deref() != Some(s.as_str()));
+                        if changed {
+                            if let Some(s) = fx { emx = Some(s); }
+                            if let Some(s) = fy { emy = Some(s); }
+                            if let Some(s) = fz { emz = Some(s); }
+                            if let Some(s) = fa { ema = Some(s); }
+                            if let Some(s) = fb { emb = Some(s); }
+                            if let Some(s) = fc { emc = Some(s); }
+                            if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
+                                expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                            }
+                        }
+                    }
+                    "arc_cw" | "arc_ccw" => {
+                        let px = m.meta["local_x"].as_f64().or(m.x);
+                        let py = m.meta["local_y"].as_f64().or(m.y);
+                        let pz = m.meta["local_z"].as_f64().or(m.z);
+                        if let Some(v) = px { emx = Some(fmt_modal(v)); }
+                        if let Some(v) = py { emy = Some(fmt_modal(v)); }
+                        if let Some(v) = pz { emz = Some(fmt_modal(v)); }
+                        if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
+                            expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                        }
+                    }
+                    "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                        emx = None; emy = None; emz = None; ema = None; emb = None; emc = None;
+                        if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
+                            expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
 
             let n_cmp = expected.len().min(replayed_endpoints.len());
             let mut reported = 0usize;

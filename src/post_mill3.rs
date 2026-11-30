@@ -32,6 +32,22 @@ fn comment(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
+/// ISO modal state tracker per setup for shop-floor-grade G-code output.
+#[derive(Default)]
+struct Mill3ModalState {
+    g_mode: Option<u8>,
+    x: Option<String>,
+    y: Option<String>,
+    z: Option<String>,
+    f: Option<String>,
+}
+
+impl Mill3ModalState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub fn post_mill3(
     plan: &MotionPlan,
     controller: &str,
@@ -75,6 +91,7 @@ pub fn post_mill3(
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut active_rpm: i64 = 800;
+        let mut modal = Mill3ModalState::default();
 
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
@@ -118,6 +135,7 @@ pub fn post_mill3(
                     lines.push("G90".into());
                     lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                     lines.push(format!("G43 H{pk:02}"));
+                    modal.reset();
                 }
                 "spindle" => {
                     if mv.spindle_dir.as_deref() == Some("stop") {
@@ -254,6 +272,7 @@ pub fn post_mill3(
                         lines.push("G90".into());
                         lines.push(format!("M00 ({})", comment(reason)));
                     }
+                    modal.reset();
                 }
                 "probe" => {
                     let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
@@ -401,35 +420,126 @@ pub fn post_mill3(
                         }
                         _ => {}
                     }
+                    modal.reset();
                 }
                 "g69_cancel" => {
                     lines.push("G69 (CANCEL COORD ROTATION)".into());
+                    modal.reset();
                 }
                 "rapid" => {
-                    let mut w = vec!["G00".to_string()];
-                    if let Some(x) = mv.x { w.push(format!("X{}", fmt_num(x))); }
-                    if let Some(y) = mv.y { w.push(format!("Y{}", fmt_num(y))); }
-                    if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
-                    lines.push(w.join(" "));
+                    let fx = mv.x.map(fmt_num);
+                    let fy = mv.y.map(fmt_num);
+                    let fz = mv.z.map(fmt_num);
+                    let mut axis_words: Vec<String> = Vec::new();
+                    if let Some(ref s) = fx {
+                        if modal.x.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("X{s}"));
+                        }
+                    }
+                    if let Some(ref s) = fy {
+                        if modal.y.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("Y{s}"));
+                        }
+                    }
+                    if let Some(ref s) = fz {
+                        if modal.z.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("Z{s}"));
+                        }
+                    }
+                    if !axis_words.is_empty() {
+                        let mut w: Vec<String> = Vec::new();
+                        if modal.g_mode != Some(0) {
+                            w.push("G00".to_string());
+                            modal.g_mode = Some(0);
+                        }
+                        w.extend(axis_words);
+                        if let Some(s) = fx { modal.x = Some(s); }
+                        if let Some(s) = fy { modal.y = Some(s); }
+                        if let Some(s) = fz { modal.z = Some(s); }
+                        lines.push(w.join(" "));
+                    }
                 }
                 "linear" => {
-                    let mut w = vec!["G01".to_string()];
-                    if let Some(x) = mv.x { w.push(format!("X{}", fmt_num(x))); }
-                    if let Some(y) = mv.y { w.push(format!("Y{}", fmt_num(y))); }
-                    if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
-                    if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
-                    lines.push(w.join(" "));
+                    let fx = mv.x.map(fmt_num);
+                    let fy = mv.y.map(fmt_num);
+                    let fz = mv.z.map(fmt_num);
+                    let mut axis_words: Vec<String> = Vec::new();
+                    if let Some(ref s) = fx {
+                        if modal.x.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("X{s}"));
+                        }
+                    }
+                    if let Some(ref s) = fy {
+                        if modal.y.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("Y{s}"));
+                        }
+                    }
+                    if let Some(ref s) = fz {
+                        if modal.z.as_deref() != Some(s.as_str()) {
+                            axis_words.push(format!("Z{s}"));
+                        }
+                    }
+                    if !axis_words.is_empty() {
+                        let mut w: Vec<String> = Vec::new();
+                        if modal.g_mode != Some(1) {
+                            w.push("G01".to_string());
+                            modal.g_mode = Some(1);
+                        }
+                        w.extend(axis_words);
+                        if let Some(f) = mv.feed {
+                            let fs = fmt_num(f);
+                            if modal.f.as_deref() != Some(fs.as_str()) {
+                                w.push(format!("F{fs}"));
+                                modal.f = Some(fs);
+                            }
+                        }
+                        if let Some(s) = fx { modal.x = Some(s); }
+                        if let Some(s) = fy { modal.y = Some(s); }
+                        if let Some(s) = fz { modal.z = Some(s); }
+                        lines.push(w.join(" "));
+                    }
                 }
                 "arc_cw" | "arc_ccw" => {
-                    let code = if mv.kind == "arc_cw" { "G02" } else { "G03" };
+                    let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
+                    let code = if code_num == 2 { "G02" } else { "G03" };
                     let mut w = vec![code.to_string()];
-                    if let Some(x) = mv.x { w.push(format!("X{}", fmt_num(x))); }
-                    if let Some(y) = mv.y { w.push(format!("Y{}", fmt_num(y))); }
-                    if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
+                    let fx = mv.x.map(fmt_num);
+                    let fy = mv.y.map(fmt_num);
+                    let fz = mv.z.map(fmt_num);
+                    let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
+                    let y_changed = fy.as_ref().is_some_and(|s| modal.y.as_deref() != Some(s.as_str()));
+                    let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
+                    // On full 360-deg planar circles with unchanged X/Y/Z, emit X/Y explicitly
+                    let force_xy = !x_changed && !y_changed && !z_changed;
+                    if let Some(s) = fx {
+                        if x_changed || force_xy {
+                            w.push(format!("X{s}"));
+                        }
+                        modal.x = Some(s);
+                    }
+                    if let Some(s) = fy {
+                        if y_changed || force_xy {
+                            w.push(format!("Y{s}"));
+                        }
+                        modal.y = Some(s);
+                    }
+                    if let Some(s) = fz {
+                        if z_changed {
+                            w.push(format!("Z{s}"));
+                        }
+                        modal.z = Some(s);
+                    }
                     if let Some(i) = mv.i { w.push(format!("I{}", fmt_num(i))); }
                     if let Some(j) = mv.j { w.push(format!("J{}", fmt_num(j))); }
                     if let Some(r) = mv.r { w.push(format!("R{}", fmt_num(r))); }
-                    if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
+                    if let Some(f) = mv.feed {
+                        let fs = fmt_num(f);
+                        if modal.f.as_deref() != Some(fs.as_str()) {
+                            w.push(format!("F{fs}"));
+                            modal.f = Some(fs);
+                        }
+                    }
+                    modal.g_mode = Some(code_num);
                     lines.push(w.join(" "));
                 }
                 "cycle_drill" => {
@@ -439,6 +549,7 @@ pub fn post_mill3(
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     lines.push(format!("G01 Z{} F{}", fmt_num(z_bot), fmt_num(f)));
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
+                    modal.reset();
                 }
                 "cycle_peck" => {
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
@@ -447,12 +558,19 @@ pub fn post_mill3(
                     let f = mv.feed.unwrap_or(300.0);
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     let mut z_cur = r_plane;
+                    let mut first_peck = true;
                     while z_cur > z_bot + 1e-6 {
                         let z_next = (z_cur - peck).max(z_bot);
-                        lines.push(format!("G01 Z{} F{}", fmt_num(z_next), fmt_num(f)));
+                        if first_peck {
+                            lines.push(format!("G01 Z{} F{}", fmt_num(z_next), fmt_num(f)));
+                            first_peck = false;
+                        } else {
+                            lines.push(format!("G01 Z{}", fmt_num(z_next)));
+                        }
                         lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                         z_cur = z_next;
                     }
+                    modal.reset();
                 }
                 "cycle_tap" => {
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
@@ -482,6 +600,7 @@ pub fn post_mill3(
                         ));
                     }
                     lines.push("G80".into());
+                    modal.reset();
                 }
                 _ => {}
             }

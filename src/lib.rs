@@ -926,4 +926,190 @@ setup "Op 1" (axis: +Z) {{
             assert!(exp_opt.is_some());
         }
     }
+
+    #[test]
+    fn iso_modal_suppression_safety_resets_and_g93_explicit_feed() {
+        // 1. 3-axis mill: sensor_bracket + clamp_swap_plate
+        let sb = compile_program(&example("sensor_bracket_mill3.cnc"), Some("mitsubishi_m80"), None, None);
+        assert!(sb.ok, "{}", sb.validation.format_human());
+        let Some(CompiledGcode::Setups(sb_map)) = sb.gcode.as_ref() else { panic!("expected setups") };
+        let sb_nc = &sb_map["setup_1"];
+        // Modal continuation lines (starting with X/Y/Z without repeating G00/G01) must exist
+        let modal_cont_3x = sb_nc
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                (t.starts_with('X') || t.starts_with('Y') || t.starts_with('Z')) && !t.contains("G00") && !t.contains("G01")
+            })
+            .count();
+        assert!(modal_cont_3x >= 10, "Expected >=10 modal continuation lines in sensor_bracket_mill3, got {modal_cont_3x}");
+        // Must have G00/G01 explicitly emitted immediately after every tool change (G43 H..)
+        let sb_lines: Vec<&str> = sb_nc.lines().collect();
+        for (i, &ln) in sb_lines.iter().enumerate() {
+            if ln.starts_with("G43 H") {
+                let next_motion = sb_lines[i + 1..].iter().find(|l| {
+                    let t = l.trim();
+                    t.starts_with("G00") || t.starts_with("G01") || t.starts_with("G02") || t.starts_with("G03")
+                        || t.starts_with('X') || t.starts_with('Y') || t.starts_with('Z')
+                });
+                if let Some(&nm) = next_motion {
+                    assert!(
+                        nm.starts_with("G00") || nm.starts_with("G01") || nm.starts_with("G02") || nm.starts_with("G03"),
+                        "Expected explicit G00/G01 after tool change G43 at line {}, got '{nm}'",
+                        i + 1
+                    );
+                }
+            }
+        }
+
+        // Verify modal reset after M00 pause in clamp_swap_plate_mill3
+        let cs = compile_program(&example("clamp_swap_plate_mill3.cnc"), Some("mitsubishi_m80"), None, None);
+        assert!(cs.ok, "{}", cs.validation.format_human());
+        let Some(CompiledGcode::Setups(cs_map)) = cs.gcode.as_ref() else { panic!("expected setups") };
+        let cs_lines: Vec<&str> = cs_map["setup_1"].lines().collect();
+        let m00_idx = cs_lines.iter().position(|l| l.starts_with("M00 ")).expect("M00 present");
+        let after_m00 = cs_lines[m00_idx + 1..].iter().find(|l| {
+            let t = l.trim();
+            t.starts_with("G00") || t.starts_with("G01") || t.starts_with('X') || t.starts_with('Y') || t.starts_with('Z')
+        }).expect("motion after M00");
+        assert!(
+            after_m00.starts_with("G00") || after_m00.starts_with("G01"),
+            "Expected explicit G-code after M00 pause, got '{after_m00}'"
+        );
+
+        // 2. Lathe: drive_shaft_lathe
+        let lathe = compile_program(&example("drive_shaft_lathe.cnc"), Some("syntec_22ta"), None, None);
+        assert!(lathe.ok, "{}", lathe.validation.format_human());
+        let Some(CompiledGcode::Single(l_nc)) = lathe.gcode.as_ref() else { panic!("expected lathe NC") };
+        let modal_cont_lathe = l_nc
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                (t.starts_with('X') || t.starts_with('Z')) && !t.contains("G00") && !t.contains("G01")
+            })
+            .count();
+        assert!(modal_cont_lathe >= 10, "Expected >=10 modal continuation lines in drive_shaft_lathe, got {modal_cont_lathe}");
+
+        // 3. 5-axis G93 inverse-time feed: EVERY cutting line while G93 is active MUST carry explicit F
+        let imp_src = example("impeller_hub_tube_mill5.cnc");
+        for ctrl in ["fanuc_5axis", "siemens_840d"] {
+            let res = compile_program_full(&imp_src, Some(ctrl), None, None, None, Some("standard"));
+            assert!(res.ok, "impeller ({ctrl}) failed: {}", res.validation.format_human());
+            let Some(CompiledGcode::Setups(map)) = res.gcode.as_ref() else { panic!("expected setups") };
+            let nc = &map["setup_1"];
+            let mut in_g93 = false;
+            let mut in_g01 = false;
+            let mut g93_cut_blocks = 0usize;
+            for (i, raw) in nc.lines().enumerate() {
+                let t = raw.trim();
+                let code = t.split('(').next().unwrap_or("").split(';').next().unwrap_or("").trim();
+                if code.contains("G93") { in_g93 = true; continue; }
+                if code.contains("G94") { in_g93 = false; in_g01 = false; continue; }
+                if !in_g93 { continue; }
+                if code.starts_with("G00") { in_g01 = false; continue; }
+                if code.starts_with("G01") { in_g01 = true; }
+                let has_axis = code.contains('X') || code.contains('Y') || code.contains('Z')
+                    || code.contains('A') || code.contains('B') || code.contains('C');
+                if in_g01 && has_axis {
+                    g93_cut_blocks += 1;
+                    assert!(
+                        code.contains('F'),
+                        "G93 block at line {} ({ctrl}) is missing mandatory explicit F word: '{raw}'",
+                        i + 1
+                    );
+                }
+            }
+            assert!(g93_cut_blocks >= 10, "Expected >=10 G93 cut blocks in impeller ({ctrl}), got {g93_cut_blocks}");
+        }
+
+        // Defect injection: stripping F from a G93 cut block must trigger CNC-GC02
+        let (_, exp_opt) = validate_source(&imp_src);
+        let exp = exp_opt.expect("expand impeller");
+        let plan = compiler_mill5::compile_mill5(&exp);
+        let (nc_map, _) = post_mill5::post_mill5(&plan, "fanuc_5axis", None, 5001).expect("post");
+        let mut bad_lines: Vec<String> = nc_map["setup_1"].lines().map(String::from).collect();
+        let mut in_g93 = false;
+        let mut stripped = false;
+        for line in &mut bad_lines {
+            if line.starts_with("G93") { in_g93 = true; continue; }
+            if line.starts_with("G94") { in_g93 = false; continue; }
+            if in_g93 && !stripped && line.contains(" F") && (line.starts_with("G01") || line.starts_with('X') || line.starts_with('Y') || line.starts_with('Z') || line.starts_with('A') || line.starts_with('C')) {
+                if let Some(pos) = line.rfind(" F") {
+                    line.truncate(pos);
+                    stripped = true;
+                }
+            }
+        }
+        assert!(stripped, "Failed to find a G93 cut block to strip F from");
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert("setup_1".into(), bad_lines.join("\n"));
+        let rep = verify_mill5_gcode(&exp, &plan, &CompiledGcode::Setups(bad_map), "fanuc_5axis", None, SimResolution::Standard);
+        assert!(
+            !rep.ok && rep.issues.iter().any(|i| i.rule == "gcode_g93_missing_feed"),
+            "Expected gcode_g93_missing_feed defect detection, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn true_g02_g03_circular_arcs_for_corners_circles_slots_and_mirror() {
+        let src = r#"
+            clearnc v1
+            program "TrueArcsTest" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            stock { form: block, size: (180mm, 120mm, 25mm) }
+            tools {
+              tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 35mm, center_cutting: true }
+            }
+            contour r_pkt  { rect center: (38mm, 22mm), size: (46mm, 28mm), corner_rad: 6mm }
+            contour c_pkt  { circle center: (-45mm, 22mm), dia: 26mm }
+            contour s_slot { slot center: (0mm, -26mm), length: 50mm, width: 14mm }
+            contour outer  { rect center: (0mm, 0mm), size: (170mm, 110mm), corner_rad: 10mm }
+            setup "Op1" (axis: +Z) {
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+              step "RoundedPocketAndMirror" {
+                apply mirror_x {
+                  pocket { tool: em8, boundary: r_pkt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min, coolant: flood }
+                }
+              }
+              step "CircularPocket" {
+                pocket { tool: em8, boundary: c_pkt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min, coolant: flood }
+              }
+              step "ObroundSlot" {
+                pocket { tool: em8, boundary: s_slot, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min, coolant: flood }
+              }
+              step "OuterRoundedProfile" {
+                profile_outside { tool: em8, contour: outer, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1000 mm/min, coolant: flood }
+              }
+            }
+        "#;
+        let res = compile_program(src, Some("mitsubishi_m80"), None, None);
+        assert!(res.ok, "{}", res.validation.format_human());
+        let gv = res.gcode_verification.as_ref().expect("gcode verification");
+        assert!(gv.ok, "gcode verify failed: {:?}", gv.issues);
+        let sim = res.simulation.as_ref().expect("sim");
+        assert_eq!(sim.collision_count, 0, "unexpected collisions: {:?}", sim.collisions);
+
+        let Some(CompiledGcode::Setups(map)) = res.gcode.as_ref() else { panic!("expected setups") };
+        let nc = &map["setup_1"];
+        let g02_count = nc.lines().filter(|l| l.starts_with("G02 ")).count();
+        let g03_count = nc.lines().filter(|l| l.starts_with("G03 ")).count();
+        // Outside climb profile emits G02 CW corners (4 corners)
+        assert!(g02_count >= 4, "Expected >=4 G02 CW corner arcs on outside profile, got {g02_count}");
+        // Inside climb pockets (2 mirrored rounded rects + circle + slot) emit G03 CCW arcs
+        assert!(g03_count >= 16, "Expected >=16 G03 CCW arcs on pockets/circle/slot, got {g03_count}");
+
+        // Also check golden examples sensor_bracket_mill3 & manifold_5sided_mill5 emit true G02/G03 arcs!
+        let sb = compile_program(&example("sensor_bracket_mill3.cnc"), Some("mitsubishi_m80"), None, None);
+        assert!(sb.ok);
+        let Some(CompiledGcode::Setups(sb_map)) = sb.gcode.as_ref() else { panic!("expected setups") };
+        let sb_arcs = sb_map["setup_1"].lines().filter(|l| l.starts_with("G02 ") || l.starts_with("G03 ")).count();
+        assert!(sb_arcs >= 20, "Expected >=20 G02/G03 arcs in sensor_bracket_mill3, got {sb_arcs}");
+
+        let mf = compile_program(&example("manifold_5sided_mill5.cnc"), Some("fanuc_5axis"), None, None);
+        assert!(mf.ok);
+        let Some(CompiledGcode::Setups(mf_map)) = mf.gcode.as_ref() else { panic!("expected setups") };
+        let mf_arcs = mf_map["setup_1"].lines().filter(|l| l.starts_with("G02 ") || l.starts_with("G03 ")).count();
+        assert!(mf_arcs >= 10, "Expected >=10 G02/G03 arcs in manifold_5sided_mill5, got {mf_arcs}");
+    }
 }

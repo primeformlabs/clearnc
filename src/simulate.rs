@@ -1830,22 +1830,44 @@ fn simulate_mill_setup(
                     z_floor,
                 );
             } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some()) {
-                // Helical arc entry (full 360° circle around (cur_x + i, cur_y + j))
+                // Exact 2D/helical circular arc sweep (partial 90°/180° or full 360° circle)
                 let acx = cur_x + mv.i.unwrap_or(0.0);
                 let acy = cur_y + mv.j.unwrap_or(0.0);
                 let hr = ((cur_x - acx).powi(2) + (cur_y - acy).powi(2)).sqrt();
-                let segs = 16usize;
-                let dir = if mv.kind == "arc_cw" { -1.0 } else { 1.0 };
                 let a0 = (cur_y - acy).atan2(cur_x - acx);
+                let a1 = (next_y - acy).atan2(next_x - acx);
+                let same_xy = (next_x - cur_x).hypot(next_y - cur_y) < 1e-3;
+                let sweep = if same_xy {
+                    if mv.kind == "arc_cw" {
+                        -2.0 * std::f64::consts::PI
+                    } else {
+                        2.0 * std::f64::consts::PI
+                    }
+                } else if mv.kind == "arc_cw" {
+                    let mut d = a1 - a0;
+                    while d >= 0.0 {
+                        d -= 2.0 * std::f64::consts::PI;
+                    }
+                    d
+                } else {
+                    let mut d = a1 - a0;
+                    while d <= 0.0 {
+                        d += 2.0 * std::f64::consts::PI;
+                    }
+                    d
+                };
+                let segs = ((sweep.abs() * hr / 1.5).ceil() as usize).clamp(6, 32);
                 let mut px = cur_x;
                 let mut py = cur_y;
                 let mut pz = cur_z;
                 for k in 1..=segs {
                     let frac = (k as f64) / (segs as f64);
-                    let ang = a0 + dir * 2.0 * std::f64::consts::PI * frac;
-                    let nx_p = acx + hr * ang.cos();
-                    let ny_p = acy + hr * ang.sin();
-                    let nz_p = cur_z + (next_z - cur_z) * frac;
+                    let (nx_p, ny_p, nz_p) = if k == segs && !same_xy {
+                        (next_x, next_y, next_z)
+                    } else {
+                        let ang = a0 + sweep * frac;
+                        (acx + hr * ang.cos(), acy + hr * ang.sin(), cur_z + (next_z - cur_z) * frac)
+                    };
                     carve_shaped_capsule(
                         &mut heights,
                         stock_min,
@@ -3461,13 +3483,17 @@ setup "Op 2" (axis: -Z) {
 
         // Group cutting moves by Z depth level and ensure zero rapid hops inside each Z level
         let mut cut_count = 0usize;
+        let mut arc_count = 0usize;
         let mut active_z: Option<f64> = None;
         let mut z_levels_seen = 0usize;
         let mut saw_cut_in_level = false;
 
         for seg in &oring_segs {
-            if seg.kind == "cut" {
+            if matches!(seg.kind.as_str(), "cut" | "arc_cw" | "arc_ccw") {
                 cut_count += 1;
+                if matches!(seg.kind.as_str(), "arc_cw" | "arc_ccw") {
+                    arc_count += 1;
+                }
                 let r_to = seg.to[0].hypot(seg.to[1]);
                 assert!(
                     (27.4..=28.6).contains(&r_to),
@@ -3495,8 +3521,8 @@ setup "Op 2" (axis: -Z) {
             }
         }
         assert_eq!(z_levels_seen, 2, "Expected 2 Z levels (-1.5mm and -3.0mm)");
-        // 2 Z levels * (1 plunge + 48 inner segs + 1 radial step + 48 outer segs) = 196 cuts
-        assert!(cut_count >= 190 && cut_count <= 210, "Unexpected O-ring cut count: {cut_count}");
+        assert!(arc_count >= 8, "Expected true G02/G03 arcs on O-ring groove, got {arc_count}");
+        assert!(cut_count >= 10 && cut_count <= 24, "Unexpected O-ring cut count: {cut_count}");
     }
 
     #[test]

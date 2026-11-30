@@ -30,6 +30,21 @@ fn comment(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
+/// ISO modal state tracker per lathe setup.
+#[derive(Default)]
+struct LatheModalState {
+    g_mode: Option<u8>,
+    x: Option<String>,
+    z: Option<String>,
+    f: Option<String>,
+}
+
+impl LatheModalState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub fn post_lathe(
     plan: &MotionPlan,
     controller: &str,
@@ -60,6 +75,7 @@ pub fn post_lathe(
         lines.push(setup.work_offset.clone());
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
+        let mut modal = LatheModalState::default();
 
         for mv in &setup.moves {
             if mv.op_kind != "setup_end" {
@@ -94,7 +110,7 @@ pub fn post_lathe(
                     tools.push(tn.clone());
                 }
             }
-            emit_lathe_move(&mut lines, mv, &station_map);
+            emit_lathe_move(&mut lines, mv, &station_map, &mut modal);
         }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -124,12 +140,18 @@ pub fn post_lathe(
     ))
 }
 
-fn emit_lathe_move(lines: &mut Vec<String>, mv: &Move, station_map: &HashMap<String, usize>) {
+fn emit_lathe_move(
+    lines: &mut Vec<String>,
+    mv: &Move,
+    station_map: &HashMap<String, usize>,
+    modal: &mut LatheModalState,
+) {
     match mv.kind.as_str() {
         "tool_change" => {
             let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
             let st = station_map.get(tn).copied().unwrap_or(1);
             lines.push(format!("T{st:02}{st:02} ({})", comment(tn)));
+            modal.reset();
         }
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
@@ -147,25 +169,90 @@ fn emit_lathe_move(lines: &mut Vec<String>, mv: &Move, station_map: &HashMap<Str
             lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
         }
         "rapid" => {
-            let mut w = vec!["G00".to_string()];
-            if let Some(d) = mv.dia { w.push(format!("X{}", fmt_num(d))); }
-            if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
-            lines.push(w.join(" "));
+            let fx = mv.dia.map(fmt_num);
+            let fz = mv.z.map(fmt_num);
+            let mut axis_words: Vec<String> = Vec::new();
+            if let Some(ref s) = fx {
+                if modal.x.as_deref() != Some(s.as_str()) {
+                    axis_words.push(format!("X{s}"));
+                }
+            }
+            if let Some(ref s) = fz {
+                if modal.z.as_deref() != Some(s.as_str()) {
+                    axis_words.push(format!("Z{s}"));
+                }
+            }
+            if !axis_words.is_empty() {
+                let mut w: Vec<String> = Vec::new();
+                if modal.g_mode != Some(0) {
+                    w.push("G00".to_string());
+                    modal.g_mode = Some(0);
+                }
+                w.extend(axis_words);
+                if let Some(s) = fx { modal.x = Some(s); }
+                if let Some(s) = fz { modal.z = Some(s); }
+                lines.push(w.join(" "));
+            }
         }
         "linear" => {
-            let mut w = vec!["G01".to_string()];
-            if let Some(d) = mv.dia { w.push(format!("X{}", fmt_num(d))); }
-            if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
-            if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
-            lines.push(w.join(" "));
+            let fx = mv.dia.map(fmt_num);
+            let fz = mv.z.map(fmt_num);
+            let mut axis_words: Vec<String> = Vec::new();
+            if let Some(ref s) = fx {
+                if modal.x.as_deref() != Some(s.as_str()) {
+                    axis_words.push(format!("X{s}"));
+                }
+            }
+            if let Some(ref s) = fz {
+                if modal.z.as_deref() != Some(s.as_str()) {
+                    axis_words.push(format!("Z{s}"));
+                }
+            }
+            if !axis_words.is_empty() {
+                let mut w: Vec<String> = Vec::new();
+                if modal.g_mode != Some(1) {
+                    w.push("G01".to_string());
+                    modal.g_mode = Some(1);
+                }
+                w.extend(axis_words);
+                if let Some(f) = mv.feed {
+                    let fs = fmt_num(f);
+                    if modal.f.as_deref() != Some(fs.as_str()) {
+                        w.push(format!("F{fs}"));
+                        modal.f = Some(fs);
+                    }
+                }
+                if let Some(s) = fx { modal.x = Some(s); }
+                if let Some(s) = fz { modal.z = Some(s); }
+                lines.push(w.join(" "));
+            }
         }
         "arc_cw" | "arc_ccw" => {
-            let code = if mv.kind == "arc_cw" { "G02" } else { "G03" };
+            let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
+            let code = if code_num == 2 { "G02" } else { "G03" };
+            let fx = mv.dia.map(fmt_num);
+            let fz = mv.z.map(fmt_num);
+            let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
+            let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
+            let force_xz = !x_changed && !z_changed;
             let mut w = vec![code.to_string()];
-            if let Some(d) = mv.dia { w.push(format!("X{}", fmt_num(d))); }
-            if let Some(z) = mv.z { w.push(format!("Z{}", fmt_num(z))); }
+            if let Some(s) = fx {
+                if x_changed || force_xz { w.push(format!("X{s}")); }
+                modal.x = Some(s);
+            }
+            if let Some(s) = fz {
+                if z_changed || force_xz { w.push(format!("Z{s}")); }
+                modal.z = Some(s);
+            }
             if let Some(r) = mv.r { w.push(format!("R{}", fmt_num(r))); }
-            if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
+            if let Some(f) = mv.feed {
+                let fs = fmt_num(f);
+                if modal.f.as_deref() != Some(fs.as_str()) {
+                    w.push(format!("F{fs}"));
+                    modal.f = Some(fs);
+                }
+            }
+            modal.g_mode = Some(code_num);
             lines.push(w.join(" "));
         }
         "cycle_drill" | "cycle_peck" => {
@@ -180,12 +267,14 @@ fn emit_lathe_move(lines: &mut Vec<String>, mv: &Move, station_map: &HashMap<Str
                 lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
                 lines.push(format!("G00 Z{}", fmt_num(retract)));
             }
+            modal.reset();
         }
         "cycle_tap" => {
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
             lines.push("G80".into());
+            modal.reset();
         }
         "cycle_thread" => {
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
@@ -199,6 +288,7 @@ fn emit_lathe_move(lines: &mut Vec<String>, mv: &Move, station_map: &HashMap<Str
                     }
                 }
             }
+            modal.reset();
         }
         _ => {}
     }

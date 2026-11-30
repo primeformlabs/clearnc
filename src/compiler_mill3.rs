@@ -1967,8 +1967,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         z_cur = z_next;
                                     }
                                 } else if island_zones.is_empty() {
-                                    // No islands: concentric climb-milled offset rings (guarantees climb order under mirror!)
-                                    let rings = build_concentric_pocket_rings(
+                                    // No islands: concentric climb-milled offset rings with true G02/G03 corner & circle arcs
+                                    let rings = build_concentric_pocket_paths(
                                         cont,
                                         tr + leave_w,
                                         step_over_mm,
@@ -1980,8 +1980,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                         if let Some(first_ring) = rings.first() {
-                                            let cx = first_ring.iter().map(|p| p.0).sum::<f64>() / (first_ring.len() as f64);
-                                            let cy = first_ring.iter().map(|p| p.1).sum::<f64>() / (first_ring.len() as f64);
+                                            let (cx, cy) = first_ring.centroid();
                                             if use_helix && req_helix_r > 0.2 {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(cx + req_helix_r), y: Some(cy), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
@@ -1997,15 +1996,23 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     ..base.clone()
                                                 });
                                             } else {
-                                                moves.push(Move { kind: "rapid".into(), x: Some(first_ring[0].0), y: Some(first_ring[0].1), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), x: Some(first_ring.start.0), y: Some(first_ring.start.1), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                             }
-                                            for ring in &rings {
-                                                for &(px, py) in ring {
-                                                    moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            for (r_idx, ring) in rings.iter().enumerate() {
+                                                if r_idx > 0 || (use_helix && req_helix_r > 0.2) {
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(ring.start.0),
+                                                        y: Some(ring.start.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        ..base.clone()
+                                                    });
                                                 }
-                                                moves.push(Move { kind: "linear".into(), x: Some(ring[0].0), y: Some(ring[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                emit_contour_path_moves(&mut moves, ring, z_next, feed, &base);
                                             }
                                             if let Some(ref cb) = cad_boundary {
                                                 attach_cad_to_last_cut(
@@ -2029,8 +2036,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     concentric_annulus_params(cont, &island_contours)
                                 {
                                     // Concentric annular ring pocket (e.g. O-ring seal groove):
-                                    // smooth 360-degree circular rings with zero retract hops inside each Z level.
-                                    const ANNULUS_SEGS: usize = 48;
+                                    // true G02/G03 180° circular arcs with zero retract hops inside each Z level.
                                     let r_lo = (r_in + tr + leave_w).max(0.5);
                                     let r_hi = (r_out - tr - leave_w).max(r_lo);
                                     let mut ring_radii = Vec::new();
@@ -2045,7 +2051,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         ring_radii.push(r_hi);
                                     }
                                     let climb = cut_dir == "climb";
-                                    let refl_sign = if op.transform.is_reflected() { -1.0 } else { 1.0 };
+                                    let (wcx, wcy) = op.transform.apply_xy(acx, acy);
 
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
@@ -2064,44 +2070,48 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         });
 
                                         for (r_idx, &rad) in ring_radii.iter().enumerate() {
-                                            let (rx0, ry0) = op.transform.apply_xy(acx + rad, acy);
+                                            let (p_pos_x, p_pos_y) = op.transform.apply_xy(acx + rad, acy);
+                                            let (p_neg_x, p_neg_y) = op.transform.apply_xy(acx - rad, acy);
                                             if r_idx > 0 {
-                                                // Radial step-out along angle 0 with zero retract
                                                 moves.push(Move {
                                                     kind: "linear".into(),
-                                                    x: Some(rx0),
-                                                    y: Some(ry0),
+                                                    x: Some(p_pos_x),
+                                                    y: Some(p_pos_y),
                                                     z: Some(z_next),
                                                     feed: Some(feed),
                                                     feed_mode: Some("mm_min".into()),
                                                     ..base.clone()
                                                 });
                                             }
-                                            // Inner island ring climbs CW (-1); outer pocket wall climbs CCW (+1)
-                                            let base_dir = if r_idx == 0 && ring_radii.len() > 1 {
-                                                if climb { -1.0 } else { 1.0 }
-                                            } else if climb {
-                                                1.0
+                                            // Inner island ring climbs CW; outer pocket wall climbs CCW (preserved across mirror)
+                                            let want_ccw = if r_idx == 0 && ring_radii.len() > 1 {
+                                                !climb
                                             } else {
-                                                -1.0
+                                                climb
                                             };
-                                            let dir = base_dir * refl_sign;
-                                            for k in 1..=ANNULUS_SEGS {
-                                                let ang = dir * 2.0 * PI * (k as f64) / (ANNULUS_SEGS as f64);
-                                                let (px, py) = op.transform.apply_xy(
-                                                    acx + rad * ang.cos(),
-                                                    acy + rad * ang.sin(),
-                                                );
-                                                moves.push(Move {
-                                                    kind: "linear".into(),
-                                                    x: Some(px),
-                                                    y: Some(py),
-                                                    z: Some(z_next),
-                                                    feed: Some(feed),
-                                                    feed_mode: Some("mm_min".into()),
-                                                    ..base.clone()
-                                                });
-                                            }
+                                            let arc_kind = if want_ccw { "arc_ccw" } else { "arc_cw" };
+                                            moves.push(Move {
+                                                kind: arc_kind.into(),
+                                                x: Some(p_neg_x),
+                                                y: Some(p_neg_y),
+                                                z: Some(z_next),
+                                                i: Some(wcx - p_pos_x),
+                                                j: Some(wcy - p_pos_y),
+                                                feed: Some(feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                            moves.push(Move {
+                                                kind: arc_kind.into(),
+                                                x: Some(p_pos_x),
+                                                y: Some(p_pos_y),
+                                                z: Some(z_next),
+                                                i: Some(wcx - p_neg_x),
+                                                j: Some(wcy - p_neg_y),
+                                                feed: Some(feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
                                         }
 
                                         if let Some(ref cb) = cad_boundary {
@@ -2123,13 +2133,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         z_cur = z_next;
                                     }
                                 } else {
-                                    // Full interior raster clearing WITH island avoidance + climb-milled wall & island loops
+                                    // Full interior raster clearing WITH island avoidance + climb-milled wall & island arc loops
                                     let entry_local = find_island_safe_entry(cont, tr + leave_w, &island_zones, req_helix_r);
                                     let raster_segs = build_island_clipped_raster(cont, tr + leave_w, step_over_mm, &island_zones);
-                                    let island_loops: Vec<Vec<(f64, f64)>> = island_contours
+                                    let wall_path = contour_path(cont, -(tr + leave_w), &op.transform, true, cut_dir);
+                                    let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
-                                        .map(|ic| contour_polyline(ic, tr + leave_w, &op.transform, false, cut_dir))
-                                        .filter(|lp| !lp.is_empty())
+                                        .filter_map(|ic| contour_path(ic, tr + leave_w, &op.transform, false, cut_dir))
                                         .collect();
 
                                     let mut z_cur = z_top;
@@ -2203,26 +2213,22 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             cur_local = Some(p1);
                                         }
 
-                                        // 3. Climb-milled outer pocket perimeter pass
-                                        moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), x: Some(wall_pts[0].0), y: Some(wall_pts[0].1), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                        for &(px, py) in &wall_pts[1..] {
-                                            moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                        }
-                                        moves.push(Move { kind: "linear".into(), x: Some(wall_pts[0].0), y: Some(wall_pts[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-
-                                        // 4. Climb-milled island perimeter pass(es)
-                                        for iloop in &island_loops {
+                                        // 3. Climb-milled outer pocket perimeter pass (true G02/G03 arcs!)
+                                        if let Some(ref wp) = wall_path {
                                             moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), x: Some(iloop[0].0), y: Some(iloop[0].1), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                            for &(px, py) in &iloop[1..] {
-                                                moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                            }
-                                            moves.push(Move { kind: "linear".into(), x: Some(iloop[0].0), y: Some(iloop[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            emit_contour_path_moves(&mut moves, wp, z_next, feed, &base);
+                                        }
+
+                                        // 4. Climb-milled island perimeter pass(es) (true G02/G03 arcs!)
+                                        for ipath in &island_paths {
+                                            moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), x: Some(ipath.start.0), y: Some(ipath.start.1), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            emit_contour_path_moves(&mut moves, ipath, z_next, feed, &base);
                                         }
 
                                         if let Some(ref cb) = cad_boundary {
@@ -2267,7 +2273,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         };
 
                         let contour_name = op.fields.get("contour").and_then(EvalVal::as_str);
-                        let (passes, closed, line_flat_info) = match op.fields.get("path") {
+                        let (passes, line_flat_info): (Vec<ContourPath2D>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
@@ -2276,33 +2282,34 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 } else {
                                     None
                                 };
+                                let (a, b) = if op.transform.is_reflected() { (p2, p1) } else { (p1, p2) };
                                 (
-                                    vec![if op.transform.is_reflected() { vec![p2, p1] } else { vec![p1, p2] }],
-                                    false,
+                                    vec![ContourPath2D {
+                                        start: a,
+                                        segs: vec![PathSeg2D::Line { to: b }],
+                                    }],
                                     flat_meta,
                                 )
                             }
                             _ => {
                                 let cont = contour_name.and_then(|n| prog.contours.get(n));
-                                let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
+                                let mut rings: Vec<ContourPath2D> = Vec::new();
                                 if let Some(c) = cont {
                                     // For outer profile roughing on oversized stock, add radial step-in passes
                                     // from stock perimeter inward so outer waste is completely removed.
                                     if op.kind == "profile_outside" && leave_w > 0.0 {
                                         let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
                                         for off in extra {
-                                            let rpts = contour_polyline(c, off, &op.transform, false, cut_dir);
-                                            if !rpts.is_empty() {
-                                                rings.push(rpts);
+                                            if let Some(rp) = contour_path(c, off, &op.transform, false, cut_dir) {
+                                                rings.push(rp);
                                             }
                                         }
                                     }
-                                    let main_pts = contour_polyline(c, offset, &op.transform, inside, cut_dir);
-                                    if !main_pts.is_empty() {
-                                        rings.push(main_pts);
+                                    if let Some(mp) = contour_path(c, offset, &op.transform, inside, cut_dir) {
+                                        rings.push(mp);
                                     }
                                 }
-                                (rings, true, None)
+                                (rings, None)
                             }
                         };
 
@@ -2310,17 +2317,12 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let mut z_cur = z_top;
                             while z_cur > z_bot + 1e-6 {
                                 let z_next = (z_cur - step_down).max(z_bot);
-                                for pts in &passes {
+                                for path in &passes {
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), x: Some(pts[0].0), y: Some(pts[0].1), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
                                     moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                    for &(px, py) in &pts[1..] {
-                                        moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                    }
-                                    if closed {
-                                        moves.push(Move { kind: "linear".into(), x: Some(pts[0].0), y: Some(pts[0].1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                    }
+                                    emit_contour_path_moves(&mut moves, path, z_next, feed, &base);
                                 }
 
                                 // Emit progressive CAD event on the final cutting move of this Z pass
@@ -2811,6 +2813,309 @@ fn segment_clear_of_islands(a: (f64, f64), b: (f64, f64), islands: &[IslandZone]
     true
 }
 
+#[derive(Debug, Clone)]
+enum PathSeg2D {
+    Line { to: (f64, f64) },
+    Arc { to: (f64, f64), center: (f64, f64), ccw: bool },
+}
+
+#[derive(Debug, Clone)]
+struct ContourPath2D {
+    start: (f64, f64),
+    segs: Vec<PathSeg2D>,
+}
+
+impl ContourPath2D {
+    fn centroid(&self) -> (f64, f64) {
+        let mut sx = self.start.0;
+        let mut sy = self.start.1;
+        let mut n = 1.0;
+        for seg in &self.segs {
+            let to = match *seg {
+                PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+            };
+            sx += to.0;
+            sy += to.1;
+            n += 1.0;
+        }
+        (sx / n, sy / n)
+    }
+
+    fn reversed(&self) -> Self {
+        let mut prev_pts = Vec::with_capacity(self.segs.len());
+        let mut cur = self.start;
+        for seg in &self.segs {
+            prev_pts.push(cur);
+            cur = match *seg {
+                PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+            };
+        }
+        let new_start = cur;
+        let mut new_segs = Vec::with_capacity(self.segs.len());
+        for (seg, start_pt) in self.segs.iter().zip(prev_pts.into_iter()).rev() {
+            match *seg {
+                PathSeg2D::Line { .. } => new_segs.push(PathSeg2D::Line { to: start_pt }),
+                PathSeg2D::Arc { center, ccw, .. } => new_segs.push(PathSeg2D::Arc {
+                    to: start_pt,
+                    center,
+                    ccw: !ccw,
+                }),
+            }
+        }
+        Self {
+            start: new_start,
+            segs: new_segs,
+        }
+    }
+}
+
+fn emit_contour_path_moves(
+    moves: &mut Vec<Move>,
+    path: &ContourPath2D,
+    z_next: f64,
+    feed: f64,
+    base: &Move,
+) {
+    let mut cur = path.start;
+    for seg in &path.segs {
+        match *seg {
+            PathSeg2D::Line { to } => {
+                if (to.0 - cur.0).hypot(to.1 - cur.1) > 1e-4 {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_next),
+                        feed: Some(feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    cur = to;
+                }
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                moves.push(Move {
+                    kind: if ccw { "arc_ccw".into() } else { "arc_cw".into() },
+                    x: Some(to.0),
+                    y: Some(to.1),
+                    z: Some(z_next),
+                    i: Some(center.0 - cur.0),
+                    j: Some(center.1 - cur.1),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                cur = to;
+            }
+        }
+    }
+}
+
+fn contour_path(
+    cont: &EvaluatedContour,
+    offset: f64,
+    transform: &Transform2D,
+    inside: bool,
+    cut_dir: &str,
+) -> Option<ContourPath2D> {
+    let mut local_path: Option<ContourPath2D> = None;
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+            let hx = (w / 2.0 + offset).max(0.5);
+            let hy = (h / 2.0 + offset).max(0.5);
+            let cr_raw = q_or(it.fields.get("corner_rad"), 0.0);
+            let cr = if cr_raw > 0.01 {
+                (cr_raw + offset).clamp(0.0, (hx.min(hy) - 0.05).max(0.0))
+            } else {
+                0.0
+            };
+            if cr > 0.25 {
+                // Exact 8-segment CCW rounded rectangle (4 straight edges + 4 true 90° arcs)
+                let start = (cx - hx + cr, cy - hy);
+                let mut segs = Vec::with_capacity(8);
+                let push_line = |s: &mut Vec<PathSeg2D>, from: (f64, f64), to: (f64, f64)| {
+                    if (to.0 - from.0).hypot(to.1 - from.1) > 1e-4 {
+                        s.push(PathSeg2D::Line { to });
+                    }
+                };
+                let p1 = (cx + hx - cr, cy - hy);
+                let p2 = (cx + hx, cy - hy + cr);
+                let p3 = (cx + hx, cy + hy - cr);
+                let p4 = (cx + hx - cr, cy + hy);
+                let p5 = (cx - hx + cr, cy + hy);
+                let p6 = (cx - hx, cy + hy - cr);
+                let p7 = (cx - hx, cy - hy + cr);
+                push_line(&mut segs, start, p1);
+                segs.push(PathSeg2D::Arc { to: p2, center: (cx + hx - cr, cy - hy + cr), ccw: true });
+                push_line(&mut segs, p2, p3);
+                segs.push(PathSeg2D::Arc { to: p4, center: (cx + hx - cr, cy + hy - cr), ccw: true });
+                push_line(&mut segs, p4, p5);
+                segs.push(PathSeg2D::Arc { to: p6, center: (cx - hx + cr, cy + hy - cr), ccw: true });
+                push_line(&mut segs, p6, p7);
+                segs.push(PathSeg2D::Arc { to: start, center: (cx - hx + cr, cy - hy + cr), ccw: true });
+                local_path = Some(ContourPath2D { start, segs });
+            } else {
+                let p0 = (cx - hx, cy - hy);
+                let p1 = (cx + hx, cy - hy);
+                let p2 = (cx + hx, cy + hy);
+                let p3 = (cx - hx, cy + hy);
+                local_path = Some(ContourPath2D {
+                    start: p0,
+                    segs: vec![
+                        PathSeg2D::Line { to: p1 },
+                        PathSeg2D::Line { to: p2 },
+                        PathSeg2D::Line { to: p3 },
+                        PathSeg2D::Line { to: p0 },
+                    ],
+                });
+            }
+        } else if it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let rad = (q_or(it.fields.get("dia"), 20.0) / 2.0 + offset).max(0.5);
+            let p_pos = (cx + rad, cy);
+            let p_neg = (cx - rad, cy);
+            local_path = Some(ContourPath2D {
+                start: p_pos,
+                segs: vec![
+                    PathSeg2D::Arc { to: p_neg, center: (cx, cy), ccw: true },
+                    PathSeg2D::Arc { to: p_pos, center: (cx, cy), ccw: true },
+                ],
+            });
+        } else if it.kind == "polygon" {
+            // Obround slot (preserves `from`, `to`, `width` from expander) -> 2 lines + 2 exact 180° end arcs!
+            if let (Some(p1), Some(p2), Some(width)) = (
+                tuple_xy(it.fields.get("from")),
+                tuple_xy(it.fields.get("to")),
+                q_opt(it.fields.get("width")),
+            ) {
+                let rad = (width / 2.0 + offset).max(0.5);
+                let dx = p2.0 - p1.0;
+                let dy = p2.1 - p1.1;
+                let len = dx.hypot(dy);
+                if len < 1e-4 {
+                    let p_pos = (p1.0 + rad, p1.1);
+                    let p_neg = (p1.0 - rad, p1.1);
+                    local_path = Some(ContourPath2D {
+                        start: p_pos,
+                        segs: vec![
+                            PathSeg2D::Arc { to: p_neg, center: p1, ccw: true },
+                            PathSeg2D::Arc { to: p_pos, center: p1, ccw: true },
+                        ],
+                    });
+                } else {
+                    let nx = dy / len;
+                    let ny = -dx / len;
+                    let a1 = (p1.0 + rad * nx, p1.1 + rad * ny);
+                    let a2 = (p2.0 + rad * nx, p2.1 + rad * ny);
+                    let b2 = (p2.0 - rad * nx, p2.1 - rad * ny);
+                    let b1 = (p1.0 - rad * nx, p1.1 - rad * ny);
+                    local_path = Some(ContourPath2D {
+                        start: a1,
+                        segs: vec![
+                            PathSeg2D::Line { to: a2 },
+                            PathSeg2D::Arc { to: b2, center: p2, ccw: true },
+                            PathSeg2D::Line { to: b1 },
+                            PathSeg2D::Arc { to: a1, center: p1, ccw: true },
+                        ],
+                    });
+                }
+            } else {
+                let raw = extract_polygon_xy(it.fields.get("points"));
+                if raw.len() >= 3 {
+                    let poly = offset_polygon_ccw(&raw, offset);
+                    if poly.len() >= 3 {
+                        let start = poly[0];
+                        let mut segs: Vec<PathSeg2D> = poly[1..].iter().map(|&to| PathSeg2D::Line { to }).collect();
+                        segs.push(PathSeg2D::Line { to: start });
+                        local_path = Some(ContourPath2D { start, segs });
+                    }
+                }
+            }
+        }
+    }
+
+    let path = local_path?;
+    let reflected = transform.is_reflected();
+    let t_start = transform.apply_xy(path.start.0, path.start.1);
+    let t_segs: Vec<PathSeg2D> = path
+        .segs
+        .into_iter()
+        .map(|s| match s {
+            PathSeg2D::Line { to } => PathSeg2D::Line {
+                to: transform.apply_xy(to.0, to.1),
+            },
+            PathSeg2D::Arc { to, center, ccw } => PathSeg2D::Arc {
+                to: transform.apply_xy(to.0, to.1),
+                center: transform.apply_xy(center.0, center.1),
+                ccw: if reflected { !ccw } else { ccw },
+            },
+        })
+        .collect();
+    let transformed = ContourPath2D {
+        start: t_start,
+        segs: t_segs,
+    };
+
+    // Local paths are constructed CCW; reflection flips orientation to CW
+    let is_ccw = !reflected;
+    let want_ccw = if cut_dir == "climb" { inside } else { !inside };
+    if is_ccw != want_ccw {
+        Some(transformed.reversed())
+    } else {
+        Some(transformed)
+    }
+}
+
+fn build_concentric_pocket_paths(
+    cont: &EvaluatedContour,
+    base_inset: f64,
+    step_over: f64,
+    transform: &Transform2D,
+    cut_dir: &str,
+) -> Vec<ContourPath2D> {
+    let mut max_half = 0.0f64;
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+            max_half = (w.min(h) / 2.0 - base_inset).max(0.0);
+        } else if it.kind == "circle" {
+            let dia = q_or(it.fields.get("dia"), 20.0);
+            max_half = (dia / 2.0 - base_inset).max(0.0);
+        } else if it.kind == "polygon" {
+            if let Some(width) = q_opt(it.fields.get("width")) {
+                max_half = (width / 2.0 - base_inset).max(0.0);
+            } else {
+                let raw = extract_polygon_xy(it.fields.get("points"));
+                if raw.len() >= 3 {
+                    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for (x, y) in &raw {
+                        x0 = x0.min(*x);
+                        x1 = x1.max(*x);
+                        y0 = y0.min(*y);
+                        y1 = y1.max(*y);
+                    }
+                    let span = (x1 - x0).min(y1 - y0);
+                    max_half = (span / 2.0 - base_inset).max(0.0);
+                }
+            }
+        }
+    }
+    let mut offsets = vec![base_inset];
+    let mut cur = base_inset + step_over;
+    while cur < base_inset + max_half - 0.5 && offsets.len() < 40 {
+        offsets.push(cur);
+        cur += step_over;
+    }
+    offsets.reverse();
+    offsets
+        .into_iter()
+        .filter_map(|ins| contour_path(cont, -ins, transform, true, cut_dir))
+        .collect()
+}
+
+#[allow(dead_code)]
 fn build_concentric_pocket_rings(
     cont: &EvaluatedContour,
     base_inset: f64,
