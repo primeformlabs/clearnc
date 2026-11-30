@@ -1935,21 +1935,63 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     .collect();
 
                                 if op.kind == "rest_pocket" {
-                                    // Rest-pocket traces the tight rounded wall contour (and island contours if any)
+                                    // Rest-pocket traces the tight rounded wall contour, using exact
+                                    // polygon insets where corner-offsetting would self-intersect,
+                                    // and clipping around any tight-clearance islands.
+                                    let keep = tr + leave_w;
+                                    let raw_poly = plain_polygon(cont);
+                                    let needs_exact_poly = raw_poly.as_ref().is_some_and(|raw| {
+                                        polygon_offset_path(raw, -keep).is_none_or(|p| {
+                                            !keeps_clear(&p, raw, keep, true)
+                                                || !offset_edges_keep_direction(raw, -keep)
+                                        })
+                                    });
+                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                        .iter()
+                                        .filter_map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
+                                        .collect();
+                                    let clipped_paths: Option<Vec<ContourPath2D>> = if needs_exact_poly {
+                                        Some(
+                                            contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                                .into_iter()
+                                                .flat_map(|wp| {
+                                                    wall_loop_outside_islands(&wp, &island_keepouts)
+                                                        .unwrap_or_else(|| vec![wp])
+                                                })
+                                                .collect(),
+                                        )
+                                    } else if !island_keepouts.is_empty() {
+                                        contour_path(cont, -keep, &op.transform, true, cut_dir)
+                                            .and_then(|wp| wall_loop_outside_islands(&wp, &island_keepouts))
+                                    } else {
+                                        None
+                                    };
+
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
-                                        emit_closed_loop(
-                                            &mut moves,
-                                            &base,
-                                            &wall_pts,
-                                            z_cur,
-                                            z_next,
-                                            retract_z,
-                                            clearance_z,
-                                            feed,
-                                            plunge_feed,
-                                        );
+                                        if let Some(ref paths) = clipped_paths {
+                                            for wp in paths {
+                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                emit_contour_path_moves(&mut moves, wp, z_next, feed, &base);
+                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                            }
+                                        } else {
+                                            emit_closed_loop(
+                                                &mut moves,
+                                                &base,
+                                                &wall_pts,
+                                                z_cur,
+                                                z_next,
+                                                retract_z,
+                                                clearance_z,
+                                                feed,
+                                                plunge_feed,
+                                            );
+                                        }
                                         if let Some(ref cb) = cad_boundary {
                                             attach_cad_to_last_cut(
                                                 &mut moves,
@@ -2209,19 +2251,57 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     }
                                 } else {
                                     // Full interior raster clearing WITH island avoidance + climb-milled wall & island arc loops
-                                    let entry_local = find_island_safe_entry(cont, tr + leave_w, &island_zones, req_helix_r);
-                                    let raster_segs = build_island_clipped_raster(cont, tr + leave_w, step_over_mm, &island_zones);
-                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                    let keep = tr + leave_w;
+                                    let local_wall_poly = plain_polygon(cont);
+                                    let world_wall_poly: Option<Vec<(f64, f64)>> = local_wall_poly
+                                        .as_ref()
+                                        .map(|raw| {
+                                            raw.iter()
+                                                .map(|&(x, y)| op.transform.apply_xy(x, y))
+                                                .collect()
+                                        });
+                                    let entry_local = find_island_safe_entry(cont, keep, &island_zones, req_helix_r);
+                                    let raster_segs = build_island_clipped_raster(cont, keep, step_over_mm, &island_zones);
+                                    let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
                                         .iter()
-                                        .filter_map(|ic| build_island_keepout(ic, tr + leave_w, &op.transform, cut_dir))
+                                        .map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
                                         .collect();
-                                    let wall_paths: Vec<ContourPath2D> = contour_path(cont, -(tr + leave_w), &op.transform, true, cut_dir)
-                                        .map(|wp| wall_loop_outside_islands(&wp, &island_keepouts).unwrap_or_else(|| vec![wp]))
-                                        .unwrap_or_default();
+                                    let all_island_keepouts: Vec<&IslandKeepout2D> =
+                                        island_keepouts.iter().flatten().collect();
+                                    let wall_paths: Vec<ContourPath2D> =
+                                        contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                            .into_iter()
+                                            .flat_map(|wp| {
+                                                wall_loop_outside_island_refs(&wp, &all_island_keepouts)
+                                                    .unwrap_or_else(|| vec![wp])
+                                            })
+                                            .collect();
                                     let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
-                                        .filter_map(|ic| contour_path(ic, tr + leave_w, &op.transform, false, cut_dir))
-                                        .flat_map(|ip| island_loop_inside_wall(&ip, &wall_pts).unwrap_or_else(|| vec![ip]))
+                                        .enumerate()
+                                        .flat_map(|(idx, ic)| {
+                                            let others: Vec<&IslandKeepout2D> = island_keepouts
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|&(j, _)| j != idx)
+                                                .filter_map(|(_, k)| k.as_ref())
+                                                .collect();
+                                            contour_paths(ic, keep, &op.transform, false, cut_dir)
+                                                .into_iter()
+                                                .flat_map(|ip| {
+                                                    if let Some(ref wp) = world_wall_poly {
+                                                        path_inside_polygon_clearance(&ip, wp, keep)
+                                                            .unwrap_or_else(|| vec![ip])
+                                                    } else {
+                                                        island_loop_inside_wall(&ip, &wall_pts)
+                                                            .unwrap_or_else(|| vec![ip])
+                                                    }
+                                                })
+                                                .flat_map(move |ip| {
+                                                    wall_loop_outside_island_refs(&ip, &others)
+                                                        .unwrap_or_else(|| vec![ip])
+                                                })
+                                        })
                                         .collect();
 
                                     let mut z_cur = z_top;
@@ -2234,15 +2314,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         if let Some((ex, ey, hr)) = entry_local {
                                             let (wx, wy) = op.transform.apply_xy(ex, ey);
                                             if use_helix && hr > 0.25 {
-                                                moves.push(Move { kind: "rapid".into(), x: Some(wx + hr), y: Some(wy), ..base.clone() });
+                                                let (hx, hy) = op.transform.apply_xy(ex + hr, ey);
+                                                moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                                 moves.push(Move {
                                                     kind: "arc_ccw".into(),
-                                                    x: Some(wx + hr),
-                                                    y: Some(wy),
+                                                    x: Some(hx),
+                                                    y: Some(hy),
                                                     z: Some(z_next),
-                                                    i: Some(-hr),
-                                                    j: Some(0.0),
+                                                    i: Some(wx - hx),
+                                                    j: Some(wy - hy),
                                                     feed: Some(plunge_feed),
                                                     feed_mode: Some("mm_min".into()),
                                                     ..base.clone()
@@ -2264,6 +2345,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 let d = ((p0.0 - prev.0).powi(2) + (p0.1 - prev.1).powi(2)).sqrt();
                                                 d <= step_over_mm * 2.5
                                                     && segment_clear_of_islands(prev, p0, &island_zones)
+                                                    && local_wall_poly
+                                                        .as_deref()
+                                                        .is_none_or(|w| link_keeps_clear(prev, p0, w, keep))
                                             });
                                             if can_link {
                                                 moves.push(Move {
@@ -2662,10 +2746,102 @@ fn emit_closed_loop(
     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 }
 
+/// Horizontal scanline interior X-intervals of `poly` at `y` (even-odd rule).
+fn polygon_x_intervals_at_y(poly: &[(f64, f64)], y: f64) -> Vec<(f64, f64)> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut xs = Vec::new();
+    for k in 0..n {
+        let (a, b) = (poly[k], poly[(k + 1) % n]);
+        if (a.1 > y) != (b.1 > y) {
+            let x = a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            xs.push(x);
+        }
+    }
+    xs.sort_by(f64::total_cmp);
+    let mut out = Vec::with_capacity(xs.len() / 2);
+    for &[a, b] in xs.as_chunks::<2>().0 {
+        if b > a + 1e-9 {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Exact X-interval where horizontal line `Y = y` stays within distance `r` of segment `a..b`.
+fn segment_capsule_x_interval(a: (f64, f64), b: (f64, f64), r: f64, y: f64) -> Option<(f64, f64)> {
+    if y < a.1.min(b.1) - r - 1e-12 || y > a.1.max(b.1) + r + 1e-12 {
+        return None;
+    }
+    let mut x_lo = f64::INFINITY;
+    let mut x_hi = f64::NEG_INFINITY;
+    let mut include = |x: f64| {
+        x_lo = x_lo.min(x);
+        x_hi = x_hi.max(x);
+    };
+    for p in [a, b] {
+        let dy = y - p.1;
+        if dy.abs() <= r {
+            let dx = (r * r - dy * dy).max(0.0).sqrt();
+            include(p.0 - dx);
+            include(p.0 + dx);
+        }
+    }
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len > 1e-12 {
+        let nx = -dy / len * r;
+        let ny = dx / len * r;
+        let rect = [
+            (a.0 + nx, a.1 + ny),
+            (b.0 + nx, b.1 + ny),
+            (b.0 - nx, b.1 - ny),
+            (a.0 - nx, a.1 - ny),
+        ];
+        for k in 0..4 {
+            let (u, v) = (rect[k], rect[(k + 1) % 4]);
+            if (u.1 - y).abs() < 1e-12 && (v.1 - y).abs() < 1e-12 {
+                include(u.0);
+                include(v.0);
+            } else if (u.1 <= y && v.1 >= y) || (v.1 <= y && u.1 >= y) {
+                let denom = v.1 - u.1;
+                if denom.abs() > 1e-12 {
+                    let t = (y - u.1) / denom;
+                    include(u.0 + t * (v.0 - u.0));
+                }
+            }
+        }
+    }
+    (x_lo < x_hi).then_some((x_lo, x_hi))
+}
+
+fn subtract_interval(intervals: Vec<(f64, f64)>, cut: (f64, f64), min_len: f64) -> Vec<(f64, f64)> {
+    let (ia, ib) = cut;
+    let mut next = Vec::with_capacity(intervals.len() + 1);
+    for (a, b) in intervals {
+        if ib <= a || ia >= b {
+            next.push((a, b));
+        } else {
+            if ia > a + min_len {
+                next.push((a, ia));
+            }
+            if ib < b - min_len {
+                next.push((ib, b));
+            }
+        }
+    }
+    next
+}
+
 #[derive(Debug, Clone)]
 enum IslandZone {
     Circle { cx: f64, cy: f64, r_excl: f64 },
     Rect { cx: f64, cy: f64, hx_excl: f64, hy_excl: f64 },
+    Slot { p1: (f64, f64), p2: (f64, f64), r_excl: f64 },
+    Poly { raw: Vec<(f64, f64)>, expand: f64 },
 }
 
 impl IslandZone {
@@ -2673,11 +2849,14 @@ impl IslandZone {
         for it in &cont.items {
             if it.kind == "circle" {
                 let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-                let dia = q_or(it.fields.get("dia"), 20.0);
+                let r_base = q_opt(it.fields.get("dia"))
+                    .map(|d| d * 0.5)
+                    .or_else(|| q_opt(it.fields.get("rad")))
+                    .unwrap_or(10.0);
                 return Some(Self::Circle {
                     cx,
                     cy,
-                    r_excl: dia / 2.0 + expand,
+                    r_excl: r_base + expand,
                 });
             } else if it.kind == "rect" {
                 let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -2688,34 +2867,63 @@ impl IslandZone {
                     hx_excl: w / 2.0 + expand,
                     hy_excl: h / 2.0 + expand,
                 });
+            } else if it.kind == "polygon" {
+                if let (Some(p1), Some(p2), Some(width)) = (
+                    tuple_xy(it.fields.get("from")),
+                    tuple_xy(it.fields.get("to")),
+                    q_opt(it.fields.get("width")),
+                ) {
+                    return Some(Self::Slot {
+                        p1,
+                        p2,
+                        r_excl: width * 0.5 + expand,
+                    });
+                }
             }
+        }
+        if let Some(raw) = plain_polygon(cont) {
+            return Some(Self::Poly { raw, expand });
         }
         None
     }
 
-    fn x_interval_at_y(&self, y: f64) -> Option<(f64, f64)> {
-        match *self {
+    fn x_intervals_at_y(&self, y: f64) -> Vec<(f64, f64)> {
+        match self {
             Self::Circle { cx, cy, r_excl } => {
-                let dy = y - cy;
-                if dy.abs() < r_excl {
+                let dy = y - *cy;
+                if dy.abs() < *r_excl {
                     let dx = (r_excl * r_excl - dy * dy).max(0.0).sqrt();
-                    Some((cx - dx, cx + dx))
+                    vec![(cx - dx, cx + dx)]
                 } else {
-                    None
+                    Vec::new()
                 }
             }
             Self::Rect { cx, cy, hx_excl, hy_excl } => {
-                if (y - cy).abs() < hy_excl {
-                    Some((cx - hx_excl, cx + hx_excl))
+                if (y - *cy).abs() < *hy_excl {
+                    vec![(cx - hx_excl, cx + hx_excl)]
                 } else {
-                    None
+                    Vec::new()
                 }
+            }
+            Self::Slot { p1, p2, r_excl } => segment_capsule_x_interval(*p1, *p2, *r_excl, y)
+                .into_iter()
+                .collect(),
+            Self::Poly { raw, expand } => {
+                let mut blocked = polygon_x_intervals_at_y(raw, y);
+                for k in 0..raw.len() {
+                    if let Some(iv) =
+                        segment_capsule_x_interval(raw[k], raw[(k + 1) % raw.len()], *expand, y)
+                    {
+                        blocked.push(iv);
+                    }
+                }
+                blocked
             }
         }
     }
 
     fn signed_dist(&self, x: f64, y: f64) -> f64 {
-        match *self {
+        match self {
             Self::Circle { cx, cy, r_excl } => ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r_excl,
             Self::Rect { cx, cy, hx_excl, hy_excl } => {
                 let dx = (x - cx).abs() - hx_excl;
@@ -2726,11 +2934,33 @@ impl IslandZone {
                     dx.max(dy)
                 }
             }
+            Self::Slot { p1, p2, r_excl } => point_segment_distance((x, y), *p1, *p2) - r_excl,
+            Self::Poly { raw, expand } => {
+                let d = point_clearance((x, y), raw);
+                if point_inside_polygon((x, y), raw) {
+                    -d - expand
+                } else {
+                    d - expand
+                }
+            }
         }
     }
 }
 
-fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Option<(f64, f64)> {
+fn slot_contour_geom(cont: &EvaluatedContour) -> Option<((f64, f64), (f64, f64), f64)> {
+    cont.items.iter().find_map(|it| {
+        if it.kind == "polygon" {
+            let p1 = tuple_xy(it.fields.get("from"))?;
+            let p2 = tuple_xy(it.fields.get("to"))?;
+            let width = q_opt(it.fields.get("width"))?;
+            Some((p1, p2, width * 0.5))
+        } else {
+            None
+        }
+    })
+}
+
+fn pocket_local_x_spans_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Vec<(f64, f64)> {
     for it in &cont.items {
         if it.kind == "rect" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -2740,7 +2970,7 @@ fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Opti
             let cr = (q_or(it.fields.get("corner_rad"), 0.0) - inset).clamp(0.0, hx.min(hy));
             let dy = (y - cy).abs();
             if dy > hy + 1e-6 {
-                return None;
+                return Vec::new();
             }
             let x_half = if cr > 0.2 && dy > hy - cr {
                 let cdy = dy - (hy - cr);
@@ -2748,19 +2978,44 @@ fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Opti
             } else {
                 hx
             };
-            return Some((cx - x_half, cx + x_half));
+            return vec![(cx - x_half, cx + x_half)];
         } else if it.kind == "circle" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             let r = (q_or(it.fields.get("dia"), 20.0) / 2.0 - inset).max(0.5);
             let dy = (y - cy).abs();
             if dy > r + 1e-6 {
-                return None;
+                return Vec::new();
             }
             let dx = (r * r - dy * dy).max(0.0).sqrt();
-            return Some((cx - dx, cx + dx));
+            return vec![(cx - dx, cx + dx)];
         }
     }
-    None
+    if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
+        let r_in = r_half - inset;
+        if r_in <= 0.1 {
+            return Vec::new();
+        }
+        return segment_capsule_x_interval(p1, p2, r_in, y)
+            .into_iter()
+            .filter(|&(a, b)| b - a >= 0.2)
+            .collect();
+    }
+    if let Some(raw) = plain_polygon(cont) {
+        let mut spans = polygon_x_intervals_at_y(&raw, y);
+        for k in 0..raw.len() {
+            if let Some(cap) =
+                segment_capsule_x_interval(raw[k], raw[(k + 1) % raw.len()], inset, y)
+            {
+                spans = subtract_interval(spans, cap, 1e-9);
+                if spans.is_empty() {
+                    break;
+                }
+            }
+        }
+        spans.retain(|&(a, b)| b - a >= 0.2);
+        return spans;
+    }
+    Vec::new()
 }
 
 fn pocket_local_bounds(cont: &EvaluatedContour, inset: f64) -> Option<(f64, f64, f64, f64)> {
@@ -2777,6 +3032,34 @@ fn pocket_local_bounds(cont: &EvaluatedContour, inset: f64) -> Option<(f64, f64,
             return Some((cx - r, cx + r, cy - r, cy + r));
         }
     }
+    if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
+        let r_in = r_half - inset;
+        if r_in > 0.1 {
+            return Some((
+                p1.0.min(p2.0) - r_in,
+                p1.0.max(p2.0) + r_in,
+                p1.1.min(p2.1) - r_in,
+                p1.1.max(p2.1) + r_in,
+            ));
+        }
+    }
+    if let Some(raw) = plain_polygon(cont) {
+        let (mut x0, mut x1, mut y0, mut y1) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for (x, y) in raw {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        if x1 - x0 > 2.0 * inset && y1 - y0 > 2.0 * inset {
+            return Some((x0 + inset, x1 - inset, y0 + inset, y1 - inset));
+        }
+    }
     None
 }
 
@@ -2787,26 +3070,33 @@ fn find_island_safe_entry(
     req_helix_r: f64,
 ) -> Option<(f64, f64, f64)> {
     let (_x0, _x1, y0, y1) = pocket_local_bounds(cont, inset)?;
+    let raw_poly = plain_polygon(cont);
+    let slot_geom = slot_contour_geom(cont);
     let mut best: Option<(f64, f64, f64)> = None;
     let nx = 13usize;
     let ny = 9usize;
     for iy in 0..ny {
         let fy = (iy as f64 + 0.5) / (ny as f64);
         let y = y0 + fy * (y1 - y0);
-        let Some((sx0, sx1)) = pocket_local_x_span_at_y(cont, inset, y) else {
-            continue;
-        };
-        for ix in 0..nx {
-            let fx = (ix as f64 + 0.5) / (nx as f64);
-            let x = sx0 + fx * (sx1 - sx0);
-            let wall_clr = (x - sx0).min(sx1 - x).min(y - y0).min(y1 - y);
-            let isl_clr = islands
-                .iter()
-                .map(|z| z.signed_dist(x, y))
-                .fold(f64::INFINITY, f64::min);
-            let clr = wall_clr.min(isl_clr);
-            if clr > 0.25 && best.map_or(true, |b| clr > b.2) {
-                best = Some((x, y, clr));
+        for (sx0, sx1) in pocket_local_x_spans_at_y(cont, inset, y) {
+            for ix in 0..nx {
+                let fx = (ix as f64 + 0.5) / (nx as f64);
+                let x = sx0 + fx * (sx1 - sx0);
+                let wall_clr = if let Some(poly) = raw_poly.as_deref() {
+                    point_clearance((x, y), poly) - inset
+                } else if let Some((p1, p2, r_half)) = slot_geom {
+                    r_half - inset - point_segment_distance((x, y), p1, p2)
+                } else {
+                    (x - sx0).min(sx1 - x).min(y - y0).min(y1 - y)
+                };
+                let isl_clr = islands
+                    .iter()
+                    .map(|z| z.signed_dist(x, y))
+                    .fold(f64::INFINITY, f64::min);
+                let clr = wall_clr.min(isl_clr);
+                if clr > 0.25 && best.is_none_or(|b| clr > b.2) {
+                    best = Some((x, y, clr));
+                }
             }
         }
     }
@@ -2839,29 +3129,20 @@ fn build_island_clipped_raster(
 
     let mut out = Vec::new();
     for (row_idx, y) in ys.into_iter().enumerate() {
-        let Some((xa, xb)) = pocket_local_x_span_at_y(cont, inset, y) else {
-            continue;
-        };
-        if xb - xa < 0.2 {
+        let mut intervals = pocket_local_x_spans_at_y(cont, inset, y);
+        intervals.retain(|&(a, b)| b - a >= 0.2);
+        if intervals.is_empty() {
             continue;
         }
-        let mut intervals = vec![(xa, xb)];
         for isl in islands {
-            if let Some((ia, ib)) = isl.x_interval_at_y(y) {
-                let mut next = Vec::new();
-                for (a, b) in intervals {
-                    if ib <= a || ia >= b {
-                        next.push((a, b));
-                    } else {
-                        if ia > a + 0.2 {
-                            next.push((a, ia));
-                        }
-                        if ib < b - 0.2 {
-                            next.push((ib, b));
-                        }
-                    }
+            for cut in isl.x_intervals_at_y(y) {
+                intervals = subtract_interval(intervals, cut, 0.2);
+                if intervals.is_empty() {
+                    break;
                 }
-                intervals = next;
+            }
+            if intervals.is_empty() {
+                break;
             }
         }
         if row_idx % 2 == 1 {
@@ -2879,12 +3160,20 @@ fn build_island_clipped_raster(
 }
 
 fn segment_clear_of_islands(a: (f64, f64), b: (f64, f64), islands: &[IslandZone]) -> bool {
-    let steps = 8usize;
+    let exact_sampling = islands
+        .iter()
+        .any(|z| matches!(z, IslandZone::Poly { .. } | IslandZone::Slot { .. }));
+    let steps = if exact_sampling {
+        (((b.0 - a.0).hypot(b.1 - a.1) / 0.5).ceil() as usize).clamp(8, 128)
+    } else {
+        8usize
+    };
+    let tol = if exact_sampling { 0.0 } else { -0.05 };
     for s in 0..=steps {
         let t = (s as f64) / (steps as f64);
         let x = a.0 + (b.0 - a.0) * t;
         let y = a.1 + (b.1 - a.1) * t;
-        if islands.iter().any(|z| z.signed_dist(x, y) < -0.05) {
+        if islands.iter().any(|z| z.signed_dist(x, y) < tol) {
             return false;
         }
     }
@@ -3520,7 +3809,58 @@ fn island_loop_inside_wall(
     }
     // Start at a piece outside, so that no stretch inside runs across the loop's start.
     let first_out = pieces.iter().position(|p| !p.2)?;
-    pieces.rotate_left(first_out);
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_out);
+    }
+    let mut runs = Vec::new();
+    let mut run: Option<ContourPath2D> = None;
+    for (from, piece, inside) in pieces {
+        if inside {
+            match run.as_mut() {
+                Some(r) => r.segs.push(piece),
+                None => {
+                    run = Some(ContourPath2D {
+                        start: from,
+                        segs: vec![piece],
+                    })
+                }
+            }
+        } else if let Some(r) = run.take() {
+            runs.push(r);
+        }
+    }
+    runs.extend(run);
+    runs.retain(|r| {
+        let mut at = r.start;
+        let mut len = 0.0;
+        for seg in &r.segs {
+            len += seg.length(at);
+            at = seg.end();
+        }
+        len > 0.05
+    });
+    Some(runs)
+}
+
+/// Mirror of `island_loop_inside_wall` for a plain polygon pocket: splits `path` analytically
+/// wherever it comes nearer than `keep` to any edge or corner of `wall_poly`, keeping only the
+/// runs that stay inside `wall_poly` and at least `keep` from every edge. Returns `None` when the
+/// entire loop stays clear.
+fn path_inside_polygon_clearance(
+    path: &ContourPath2D,
+    wall_poly: &[(f64, f64)],
+    keep: f64,
+) -> Option<Vec<ContourPath2D>> {
+    if wall_poly.len() < 3 {
+        return None;
+    }
+    let mut pieces = clearance_pieces(&path.elements(), wall_poly, keep, true);
+    let first_out = pieces.iter().position(|p| !p.2)?;
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_out);
+    }
     let mut runs = Vec::new();
     let mut run: Option<ContourPath2D> = None;
     for (from, piece, inside) in pieces {
@@ -3553,7 +3893,9 @@ fn island_loop_inside_wall(
 
 enum IslandKeepout2D {
     Circle { cx: f64, cy: f64, r: f64 },
+    Slot { p1: (f64, f64), p2: (f64, f64), r: f64 },
     Poly(Vec<(f64, f64)>),
+    ExactPoly { raw: Vec<(f64, f64)>, offset: f64 },
 }
 
 fn build_island_keepout(
@@ -3574,6 +3916,23 @@ fn build_island_keepout(
             return Some(IslandKeepout2D::Circle { cx, cy, r: r_base + offset });
         }
     }
+    if let Some((p1, p2, r_half)) = slot_contour_geom(ic) {
+        let r = r_half + offset;
+        if r > 1e-6 {
+            return Some(IslandKeepout2D::Slot {
+                p1: tf.apply_xy(p1.0, p1.1),
+                p2: tf.apply_xy(p2.0, p2.1),
+                r,
+            });
+        }
+    }
+    if let Some(raw) = plain_polygon(ic) {
+        let world_raw: Vec<(f64, f64)> = raw.iter().map(|&(x, y)| tf.apply_xy(x, y)).collect();
+        return Some(IslandKeepout2D::ExactPoly {
+            raw: world_raw,
+            offset,
+        });
+    }
     let poly = contour_polyline(ic, offset, tf, false, cut_dir);
     (poly.len() >= 3).then_some(IslandKeepout2D::Poly(poly))
 }
@@ -3582,7 +3941,11 @@ impl IslandKeepout2D {
     fn contains(&self, p: (f64, f64)) -> bool {
         match self {
             Self::Circle { cx, cy, r } => (p.0 - cx).hypot(p.1 - cy) < *r - 1e-4,
+            Self::Slot { p1, p2, r } => point_segment_distance(p, *p1, *p2) < *r - 1e-4,
             Self::Poly(poly) => point_inside_polygon(p, poly),
+            Self::ExactPoly { raw, offset } => {
+                point_inside_polygon(p, raw) || point_clearance(p, raw) < *offset - 1e-4
+            }
         }
     }
 
@@ -3591,6 +3954,44 @@ impl IslandKeepout2D {
             Self::Poly(poly) => {
                 for k in 0..poly.len() {
                     seg.crossings(from, poly[k], poly[(k + 1) % poly.len()], ts);
+                }
+            }
+            Self::Slot { p1, p2, r } => {
+                let len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+                if len > 1e-12 {
+                    let s = (-(p2.1 - p1.1) / len * r, (p2.0 - p1.0) / len * r);
+                    for side in [1.0, -1.0] {
+                        let o = (side * s.0, side * s.1);
+                        seg.crossings(
+                            from,
+                            (p1.0 + o.0, p1.1 + o.1),
+                            (p2.0 + o.0, p2.1 + o.1),
+                            ts,
+                        );
+                    }
+                }
+                seg.circle_crossings(from, *p1, *r, ts);
+                seg.circle_crossings(from, *p2, *r, ts);
+            }
+            Self::ExactPoly { raw, offset } => {
+                let n = raw.len();
+                let d = *offset;
+                for k in 0..n {
+                    let (a, b) = (raw[k], raw[(k + 1) % n]);
+                    let len = (b.0 - a.0).hypot(b.1 - a.1);
+                    if len > 1e-12 {
+                        let s = (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d);
+                        for side in [1.0, -1.0] {
+                            let o = (side * s.0, side * s.1);
+                            seg.crossings(
+                                from,
+                                (a.0 + o.0, a.1 + o.1),
+                                (b.0 + o.0, b.1 + o.1),
+                                ts,
+                            );
+                        }
+                    }
+                    seg.circle_crossings(from, a, d, ts);
                 }
             }
             Self::Circle { cx, cy, r } => match *seg {
@@ -3643,6 +4044,14 @@ fn wall_loop_outside_islands(
     path: &ContourPath2D,
     islands: &[IslandKeepout2D],
 ) -> Option<Vec<ContourPath2D>> {
+    let refs: Vec<&IslandKeepout2D> = islands.iter().collect();
+    wall_loop_outside_island_refs(path, &refs)
+}
+
+fn wall_loop_outside_island_refs(
+    path: &ContourPath2D,
+    islands: &[&IslandKeepout2D],
+) -> Option<Vec<ContourPath2D>> {
     if islands.is_empty() {
         return None;
     }
@@ -3668,7 +4077,10 @@ fn wall_loop_outside_islands(
         cur = seg.end();
     }
     let first_blocked = pieces.iter().position(|p| !p.2)?;
-    pieces.rotate_left(first_blocked);
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_blocked);
+    }
     let mut runs = Vec::new();
     let mut run: Option<ContourPath2D> = None;
     for (from, piece, outside_all) in pieces {
