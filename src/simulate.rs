@@ -539,6 +539,16 @@ pub fn simulate_program_with_resolution(
                 &mut all_collisions,
             );
             setups.push(s);
+        } else if prog.flavor == "mill_turn" {
+            let s = crate::simulate_millturn::simulate_millturn_setup(
+                prog,
+                exp_setup,
+                sm,
+                &tools,
+                res,
+                &mut all_collisions,
+            );
+            setups.push(s);
         }
     }
 

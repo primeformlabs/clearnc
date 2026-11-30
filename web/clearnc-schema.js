@@ -11,15 +11,19 @@ export const CONTROLLERS_BY_FLAVOR = {
   mill_3axis: [
     { id: 'mitsubishi_m80', label: 'Mitsubishi M80 (VMC)' },
     { id: 'fanuc_mill', label: 'Fanuc ISO Mill' },
+    { id: 'mazak_matrix_nexus2', label: 'Mazak VCN-700D II (Matrix Nexus 2)' },
   ],
   mill_5axis: [
     { id: 'fanuc_5axis', label: 'Fanuc 5-Axis (G68.2 / G43.4)', default: true },
     { id: 'mitsubishi_m80_5axis', label: 'Mitsubishi M80 5-Axis' },
     { id: 'siemens_840d', label: 'Siemens 840D (CYCLE800 / TRAORI)' },
   ],
+  mill_turn: [
+    { id: 'mazak_integrex_i200st', label: 'Mazak INTEGREX i-200ST (Matrix 2)', default: true },
+  ],
 };
 
-export const COOLANT_CHOICES = ['flood', 'mist', 'air', 'off'];
+export const COOLANT_CHOICES = ['flood', 'through_spindle', 'mist', 'air', 'off'];
 
 function p(name, unit_type, required, default_value, placeholder, description, choices = null) {
   return { name, unit_type, required, default_value, placeholder, description, choices };
@@ -27,22 +31,23 @@ function p(name, unit_type, required, default_value, placeholder, description, c
 
 export const FALLBACK_SCHEMA = {
   version: 'v1',
-  flavors: ['lathe', 'mill_3axis', 'mill_5axis'],
+  flavors: ['lathe', 'mill_3axis', 'mill_5axis', 'mill_turn'],
   units: ['mm', 'dia', 'rad', 'deg', 'rpm', 'm/min', 'mm/rev', 'mm/min', 'mm/tooth', '%'],
   blocks: [
     { name: 'program', flavor: 'core', category: 'structure', summary: 'Program header metadata (flavor, units, material, author)', params: [
-      p('flavor', 'enum', true, 'mill_3axis', 'mill_3axis', 'Machine architecture flavor', ['mill_3axis', 'mill_5axis', 'lathe']),
+      p('flavor', 'enum', true, 'mill_3axis', 'mill_3axis', 'Machine architecture flavor', ['mill_3axis', 'mill_5axis', 'mill_turn', 'lathe']),
       p('units', 'enum', true, 'metric', 'metric', 'Measurement system', ['metric']),
       p('material', 'string', true, '"6061-T6"', '"6061-T6"', 'Workpiece alloy/material specification'),
       p('author', 'ident', false, 'engineer', 'engineer', 'Program author or CAM source', ['engineer', 'auto_cam']),
     ]},
-    { name: 'machine', flavor: 'mill_5axis', category: 'structure', summary: '5-axis machine kinematics, rotary axis travel limits, and clearance sphere', params: [
-      p('kinematics', 'enum', true, 'trunnion_ac', 'trunnion_ac', '5-axis rotary kinematics architecture', ['trunnion_ac', 'trunnion_bc', 'head_table_bc']),
+    { name: 'machine', flavor: 'mill_5axis', category: 'structure', summary: '5-axis & Mill-Turn machine kinematics, rotary travel limits, sub-spindle, and clearance sphere', params: [
+      p('kinematics', 'enum', true, 'trunnion_ac', 'trunnion_ac', 'Multi-axis kinematics architecture', ['trunnion_ac', 'trunnion_bc', 'head_table_bc', 'integrex_mill_turn_bc']),
       p('a_limits', 'range', false, '-120deg..120deg', '-120deg..120deg', 'A-axis tilt travel limits (min..max)'),
-      p('b_limits', 'range', false, '-30deg..30deg', '-30deg..30deg', 'B-axis tilt travel limits (min..max)'),
-      p('c_limits', 'range', false, '-360deg..360deg', '-360deg..360deg', 'C-axis rotary table limits (min..max)'),
-      p('clearance_sphere_rad', 'mm', false, '130mm', '130mm', 'Safe rotary indexing clearance sphere radius'),
-      p('trunnion_dia', 'mm', false, '200mm', '200mm', 'Rotary trunnion platter diameter'),
+      p('b_limits', 'range', false, '-30deg..210deg', '-30deg..210deg', 'B-axis tilt travel limits (min..max)'),
+      p('c_limits', 'range', false, '-360deg..360deg', '-360deg..360deg', 'C-axis rotary table/spindle limits (min..max)'),
+      p('has_sub_spindle', 'bool', false, 'true', 'true', 'Opposing sub-spindle enabled for automated part transfer (INTEGREX)', ['true', 'false']),
+      p('clearance_sphere_rad', 'mm', false, '150mm', '150mm', 'Safe rotary indexing clearance sphere radius'),
+      p('trunnion_dia', 'mm', false, '200mm', '200mm', 'Rotary trunnion / chuck diameter'),
     ]},
     { name: 'params', flavor: 'core', category: 'structure', summary: 'Named dimensional parameters evaluated at compile time', params: [] },
     { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (block, round_bar, cylinder, tube, dovetail_block, near_net_shape)', params: [
@@ -546,6 +551,38 @@ export const FALLBACK_SCHEMA = {
       ],
     },
 
+    // --- MILL-TURN OPERATIONS (MAZAK INTEGREX) ---
+    {
+      name: 'back_face',
+      flavor: 'mill_turn',
+      category: 'turning',
+      summary: 'Face rear cutoff face in opposing sub-spindle (Op 2 back-working)',
+      params: [
+        p('tool', 'tool', true, 'od_finish', 'od_finish', 'Facing turning tool'),
+        p('from_z', 'mm', true, '-80mm', '-80mm', 'Starting rear Z position'),
+        p('to_z', 'mm', true, '-79mm', '-79mm', 'Finished rear face Z position'),
+        p('doc', 'mm', true, '1.0mm', '1.0mm', 'Axial depth of cut per pass'),
+        p('speed', 'm/min | rpm', true, '200 m/min', '200 m/min', 'Surface speed or fixed RPM'),
+        p('feed', 'mm/rev', true, '0.14 mm/rev', '0.14 mm/rev', 'Feed rate per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+    {
+      name: 'part_transfer',
+      flavor: 'mill_turn',
+      category: 'workholding',
+      summary: 'Automated synchronized main-to-sub-spindle part transfer & cut-off for Op 2 back-working',
+      params: [
+        p('sub_grip_len', 'mm', true, '22mm', '22mm', 'Axial grip length inside sub-spindle jaws'),
+        p('sync_rpm', 'rpm', true, '600 rpm', '600 rpm', 'Synchronized main + sub-spindle rotation speed during transfer'),
+        p('part_off_tool', 'tool', true, 'cutoff', 'cutoff', 'Part-off grooving blade tool'),
+        p('at_z', 'mm', true, '-72mm', '-72mm', 'Axial cutoff Z coordinate'),
+        p('speed', 'm/min | rpm', true, '120 m/min', '120 m/min', 'Cutoff cutting speed or RPM'),
+        p('feed', 'mm/rev', true, '0.08 mm/rev', '0.08 mm/rev', 'Cutoff feed per revolution'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+
     // --- SHARED CORE HOLEMAKING OPERATIONS (flavor-adaptive) ---
     {
       name: 'drill',
@@ -801,6 +838,141 @@ setup "Op 1 - 5-Sided Indexed Block" (axis: +Z) {
 }
 `,
 
+  mill_turn: `clearnc v1
+
+program "New_Integrex_MillTurn" {
+  flavor:   mill_turn
+  units:    metric
+  material: "4140" (220 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           integrex_mill_turn_bc
+  b_limits:             -30deg..210deg
+  c_limits:             -360deg..360deg
+  has_sub_spindle:      true
+  clearance_sphere_rad: 150mm
+}
+
+stock {
+  form:      round_bar
+  dia:       52mm
+  stick_out: 92mm
+}
+
+tools {
+  tool od_rough  { type: od_turn,       insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,       insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool cutoff    { type: part_off,      width: 3.0mm, max_dia: 60mm }
+  tool em10      { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 40mm, shank_dia: 10mm, holder_dia: 36mm, holder_len: 44mm, center_cutting: true }
+  tool drill_6   { type: twist_drill,   dia: 6mm, flute_len: 32mm, reach: 44mm, max_depth: 36mm, shank_dia: 6mm, holder_dia: 32mm, holder_len: 42mm }
+}
+
+profile od_hub (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 34mm, z 0mm,   chamfer 1.0mm
+  line  dia 34mm, z -28mm
+  line  dia 48mm, z -28mm, fillet 1.5mm
+  line  dia 48mm, z -70mm
+}
+
+contour radial_flat {
+  rect center: (0mm, 0mm), size: (18mm, 24mm), corner_rad: 2mm
+}
+
+setup "Op 1 & 2 - INTEGREX Turning + B/C Milling" {
+  workholding {
+    main_chuck:     hard_3jaw
+    grip_len:       25mm
+    jaw_face_z:     -90mm
+    sub_spindle:    true
+    sub_jaw_face_z: 115mm
+  }
+
+  datum {
+    work_offset: G54
+  }
+
+  safety {
+    safe_index:    (dia 150mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    retract_z:     25mm
+    max_spindle:   2800 rpm
+    jaw_margin:    3mm
+    cut_direction: climb
+  }
+
+  step "Face & Turn OD Hub Profile" {
+    face {
+      tool:    od_rough
+      from_z:  1.5mm
+      to_z:    0mm
+      doc:     0.75mm
+      speed:   180 m/min
+      feed:    0.22 mm/rev
+      coolant: flood
+    }
+    turn_rough {
+      tool:      od_rough
+      profile:   od_hub
+      doc:       2.0mm
+      leave_dia: 0.5mm
+      leave_z:   0.15mm
+      speed:     180 m/min
+      feed:      0.26 mm/rev
+      coolant:   flood
+    }
+    turn_finish {
+      tool:    od_finish
+      profile: od_hub
+      speed:   220 m/min
+      feed:    0.12 mm/rev
+      coolant: flood
+    }
+  }
+
+  step "B=90° Radial Wrench Flat & Cross-Hole (C=0°)" {
+    work_plane "OD_Flat_C0" (tilt_b: 90deg, rotate_c: 0deg, origin: (24mm, 0mm, -48mm)) {
+      pocket {
+        tool:      em10
+        boundary:  radial_flat
+        z_top:     0mm
+        z_bottom:  -3mm
+        step_down: 1.5mm
+        step_over: 55%
+        speed:     4800 rpm
+        feed:      780 mm/min
+        coolant:   through_spindle
+      }
+      drill {
+        tool:    drill_6
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   14mm
+        peck:    4mm
+        speed:   3600 rpm
+        feed:    320 mm/min
+        coolant: through_spindle
+      }
+    }
+  }
+
+  step "Sub-Spindle Sync Transfer & Part-Off" {
+    part_transfer {
+      sub_grip_len:  20mm
+      sync_rpm:      600 rpm
+      part_off_tool: cutoff
+      at_z:          -70mm
+      speed:         120 m/min
+      feed:          0.08 mm/rev
+      coolant:       flood
+    }
+  }
+}
+`,
+
   lathe: `clearnc v1
 
 program "New_Lathe_Shaft" {
@@ -923,6 +1095,12 @@ export const FALLBACK_EXAMPLES = [
     flavor: 'lathe',
     source: NEW_TEMPLATES.lathe,
   },
+  {
+    id: 'drive_hub_integrex_i200st',
+    name: 'Drive Hub (INTEGREX Mill-Turn)',
+    flavor: 'mill_turn',
+    source: NEW_TEMPLATES.mill_turn,
+  },
 ];
 
 /**
@@ -1010,7 +1188,7 @@ export function normalizeSchema(remote) {
 }
 
 /**
- * Get the ordered operations relevant for a given program flavor ('lathe' | 'mill_3axis' | 'mill_5axis' | null).
+ * Get the ordered operations relevant for a given program flavor ('lathe' | 'mill_3axis' | 'mill_5axis' | 'mill_turn' | null).
  */
 export function getOperationsForFlavor(schema, flavor) {
   const ops = schema?.operations || FALLBACK_SCHEMA.operations;
@@ -1023,7 +1201,8 @@ export function getOperationsForFlavor(schema, flavor) {
       f === flavor ||
       f === 'core' ||
       f === 'both' ||
-      (flavor === 'mill_5axis' && f === 'mill_3axis');
+      (flavor === 'mill_5axis' && f === 'mill_3axis') ||
+      (flavor === 'mill_turn' && (f === 'lathe' || f === 'mill_3axis'));
     if (!matches) {
       continue;
     }

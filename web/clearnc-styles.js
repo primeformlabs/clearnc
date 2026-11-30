@@ -48,6 +48,9 @@ export const STUDIO_CSS = /* css */ `
   --indigo: #a78bfa;
   --indigo-bg: rgba(139, 92, 246, 0.18);
   --indigo-border: rgba(167, 139, 250, 0.36);
+  --copper: #fb923c;
+  --copper-bg: linear-gradient(135deg, rgba(251, 146, 60, 0.20), rgba(34, 211, 238, 0.16));
+  --copper-border: rgba(251, 146, 60, 0.45);
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
 
   /* Syntax colors - Dark */
@@ -104,6 +107,9 @@ export const STUDIO_CSS = /* css */ `
   --indigo: #6d28d9;
   --indigo-bg: rgba(124, 58, 237, 0.12);
   --indigo-border: rgba(109, 40, 217, 0.28);
+  --copper: #c2410c;
+  --copper-bg: linear-gradient(135deg, rgba(234, 88, 12, 0.13), rgba(8, 145, 178, 0.12));
+  --copper-border: rgba(194, 65, 12, 0.34);
   --shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
 
   /* Syntax colors - Light */
@@ -217,6 +223,11 @@ export const STUDIO_CSS = /* css */ `
   background: var(--indigo-bg);
   border-color: var(--indigo-border);
 }
+.flavor-badge[data-flavor="mill_turn"] {
+  color: var(--copper);
+  background: var(--copper-bg);
+  border-color: var(--copper-border);
+}
 
 .ctrl-select, .btn {
   height: 30px;
@@ -239,6 +250,10 @@ export const STUDIO_CSS = /* css */ `
 .ctrl-select:hover, .btn:hover {
   background: var(--bg-hover);
   border-color: var(--accent);
+}
+.btn-tpl {
+  padding: 0 7px;
+  font-size: 12px;
 }
 .btn-primary {
   background: var(--accent-strong);

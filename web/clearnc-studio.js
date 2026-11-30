@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=20261130-21';
+import { STUDIO_CSS } from './clearnc-styles.js?v=20261130-22';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=20261130-21';
+} from './clearnc-schema.js?v=20261130-22';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261130-21';
-import { ClearNCEditor } from './clearnc-editor.js?v=20261130-21';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261130-21';
-import * as ClearNCWasm from './clearnc-wasm.js?v=20261130-21';
+} from './clearnc-highlighter.js?v=20261130-22';
+import { ClearNCEditor } from './clearnc-editor.js?v=20261130-22';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=20261130-22';
+import * as ClearNCWasm from './clearnc-wasm.js?v=20261130-22';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -376,9 +376,10 @@ export class ClearNCStudioElement extends HTMLElement {
             <select class="ctrl-select" data-el="examples" aria-label="Load Example">
               <option value="">Examples…</option>
             </select>
-            <button type="button" class="btn" data-action="new-mill" title="Start a new 3-Axis Milling template">+ New 3-Axis</button>
-            <button type="button" class="btn" data-action="new-mill5" title="Start a new 5-Axis Milling template">+ New 5-Axis</button>
-            <button type="button" class="btn" data-action="new-lathe" title="Start a new Lathe template">+ New Lathe</button>
+            <button type="button" class="btn btn-tpl" data-action="new-mill" title="Start a new 3-Axis Milling template">+ New 3-Axis</button>
+            <button type="button" class="btn btn-tpl" data-action="new-mill5" title="Start a new 5-Axis Milling template">+ New 5-Axis</button>
+            <button type="button" class="btn btn-tpl" data-action="new-lathe" title="Start a new Lathe template">+ New Lathe</button>
+            <button type="button" class="btn btn-tpl" data-action="new-millturn" title="Start a new Mazak INTEGREX Mill-Turn template">+ New Mill-Turn</button>
           </div>
 
           <div class="toolbar-group">
@@ -533,6 +534,10 @@ export class ClearNCStudioElement extends HTMLElement {
     sr.querySelector('[data-action="new-lathe"]').addEventListener('click', () => {
       this.exampleSelectEl.value = '';
       this.setSource(NEW_TEMPLATES.lathe, { compile: true });
+    });
+    sr.querySelector('[data-action="new-millturn"]').addEventListener('click', () => {
+      this.exampleSelectEl.value = '';
+      this.setSource(NEW_TEMPLATES.mill_turn, { compile: true });
     });
 
     // Controller selector
@@ -874,7 +879,14 @@ export class ClearNCStudioElement extends HTMLElement {
       '<option value="">Examples…</option>' +
       this.examples
         .map((ex) => {
-          const tag = ex.flavor === 'lathe' ? 'Lathe' : ex.flavor === 'mill_5axis' ? '5-Axis' : '3-Axis';
+          const tag =
+            ex.flavor === 'lathe'
+              ? 'Lathe'
+              : ex.flavor === 'mill_5axis'
+                ? '5-Axis'
+                : ex.flavor === 'mill_turn'
+                  ? 'Mill-Turn'
+                  : '3-Axis';
           return `<option value="${escapeHtml(ex.id)}">[${tag}] ${escapeHtml(ex.name)}</option>`;
         })
         .join('');
@@ -894,6 +906,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.shadowRoot.querySelector('[data-action="new-mill"]').style.display = hideInView ? 'none' : '';
     this.shadowRoot.querySelector('[data-action="new-mill5"]').style.display = hideInView ? 'none' : '';
     this.shadowRoot.querySelector('[data-action="new-lathe"]').style.display = hideInView ? 'none' : '';
+    this.shadowRoot.querySelector('[data-action="new-millturn"]').style.display = hideInView ? 'none' : '';
 
     if (this.editor) {
       this.editor.setMode(this._mode);
@@ -925,11 +938,13 @@ export class ClearNCStudioElement extends HTMLElement {
         ? 'LATHE'
         : flavor === 'mill_5axis'
           ? '5-AXIS MILL'
-          : flavor === 'mill_3axis'
-            ? '3-AXIS MILL'
-            : flavor.toUpperCase();
+          : flavor === 'mill_turn'
+            ? 'MILL-TURN'
+            : flavor === 'mill_3axis'
+              ? '3-AXIS MILL'
+              : flavor.toUpperCase();
     if (this.probeToggleEl) {
-      this.probeToggleEl.style.display = (flavor === 'lathe' || flavor === 'mill_5axis') ? 'none' : '';
+      this.probeToggleEl.style.display = (flavor === 'lathe' || flavor === 'mill_5axis' || flavor === 'mill_turn') ? 'none' : '';
     }
 
     this.viewerTitleEl.textContent = name;
@@ -974,6 +989,7 @@ export class ClearNCStudioElement extends HTMLElement {
     const flavor = this.programCtx.flavor || 'mill_3axis';
     if (flavor === 'lathe') return 'syntec_22ta';
     if (flavor === 'mill_5axis') return 'fanuc_5axis';
+    if (flavor === 'mill_turn') return 'mazak_integrex_i200st';
     return 'mitsubishi_m80';
   }
 

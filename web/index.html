@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ClearNC — Human-Readable, Crash-Verified Manufacturing Language for 3-Axis, 5-Axis &amp; CNC Lathe</title>
-  <meta name="description" content="ClearNC is a pure-Rust, human-readable, crash-verified manufacturing language that compiles deterministic CNC G-code for 3-axis milling, 5-axis (3+2 &amp; simultaneous RTCP), and turning with compile-time physical unit safety, 3D volumetric simulation, and post-G-code replay verification." />
+  <title>ClearNC — Human-Readable, Crash-Verified Manufacturing Language for 3-Axis, 5-Axis, Mill-Turn &amp; CNC Lathe</title>
+  <meta name="description" content="ClearNC is a pure-Rust, human-readable, crash-verified manufacturing language that compiles deterministic CNC G-code for 3-axis milling, 5-axis (3+2 &amp; simultaneous RTCP), multi-tasking mill-turn (Mazak INTEGREX), and turning with compile-time physical unit safety, 3D CAD solid simulation, and post-G-code replay verification." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='800' font-size='14' fill='white'%3ENC%3C/text%3E%3C/svg%3E" />
   <script>
     (function () {
@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=20261130-21" />
+  <link rel="stylesheet" href="./landing.css?v=20261130-22" />
 </head>
 <body>
 
@@ -83,10 +83,10 @@
             Pure Rust Compiler &middot; Browser WebAssembly &middot; MIT Open Source
           </div>
           <h1>
-            The human-readable, <span class="text-accent">crash-verified</span> manufacturing language for 3-Axis, 5-Axis &amp; CNC Lathe
+            The human-readable, <span class="text-accent">crash-verified</span> manufacturing language for 3-Axis, 5-Axis, Mill-Turn &amp; Lathe
           </h1>
           <p class="hero-subtitle">
-            Write 3-axis milling, 5-axis (3+2 indexed &amp; simultaneous RTCP pass-through), and lathe intent cleanly in plain text. Model <code>block</code>, <code>tube</code>, <code>cylinder</code>, <code>dovetail_block</code>, and <code>near_net_shape</code> stock, verify 3D volumetric material removal and stepped holder clearance, and prove final controller G-code before it ever touches metal.
+            Write 3-axis milling, 5-axis (3+2 indexed &amp; simultaneous RTCP), multi-tasking mill-turn (turning + B-axis milling + sub-spindle transfer), and lathe intent cleanly in plain text. Verify true 3D boolean CAD solids, machine kinematics, and final controller G-code before it ever touches metal.
           </p>
 
           <div class="hero-cta">
@@ -105,7 +105,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
               </svg>
-              3-Axis, 5-Axis (3+2 &amp; RTCP) &amp; Lathe
+              3-Axis, 5-Axis, Mill-Turn &amp; Lathe
             </span>
             <span class="cap-badge">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -141,13 +141,13 @@
           <button
             type="button"
             class="hero-frame-trigger"
-            data-lightbox-src="./screenshots/studio-hero.png?v=20261130-21"
+            data-lightbox-src="./screenshots/studio-hero.png?v=20261130-22"
             data-lightbox-title="ClearNC Studio — Sensor Bracket VMC"
             data-lightbox-caption="Full browser IDE powered by pure-Rust WebAssembly: syntax-highlighted ClearNC editor alongside exact progressive 3D CAD solid simulation and toolpaths."
             aria-label="Zoom ClearNC Studio hero screenshot"
           >
             <img
-              src="./screenshots/studio-hero.png?v=20261130-21"
+              src="./screenshots/studio-hero.png?v=20261130-22"
               alt="ClearNC Studio showing Sensor Bracket VMC code editor on the left and 3D CAD solid with toolpaths on the right"
               loading="eager"
             />
@@ -303,16 +303,16 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
 
         <div class="gallery-grid">
           <!-- 1. 5-Axis 3D Boolean CAD Solid + Machine Kinematics View -->
-          <article class="gallery-card featured">
+          <article class="gallery-card wide featured">
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/mill5-volumetric.png?v=20261130-21"
+              data-lightbox-src="./screenshots/mill5-volumetric.png?v=20261130-22"
               data-lightbox-title="5-Axis 3D Boolean CAD Solid + Machine Kinematics View"
               data-lightbox-caption="Single-setup 5-sided hydraulic manifold rendered as a razor-sharp 3D CSG boolean CAD solid with crisp dark feature edges, volumetric crash cross-check, and Machine Kinematics View (tilting trunnion under vertical spindle)."
               aria-label="Zoom 5-Axis 3D Boolean CAD Solid and Machine Kinematics View screenshot"
             >
-              <img src="./screenshots/mill5-volumetric.png?v=20261130-21" alt="5-Axis 3D Boolean CAD Solid and Machine Kinematics View showing crisp CSG 5-sided manifold, dark feature edges, tilting trunnion table, and vertical spindle" loading="lazy" />
+              <img src="./screenshots/mill5-volumetric.png?v=20261130-22" alt="5-Axis 3D Boolean CAD Solid and Machine Kinematics View showing crisp CSG 5-sided manifold, dark feature edges, tilting trunnion table, and vertical spindle" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -325,17 +325,40 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
             </div>
           </article>
 
+          <!-- 2. Mazak INTEGREX i-200ST Multi-Tasking Mill-Turn -->
+          <article class="gallery-card wide featured-millturn">
+            <button
+              type="button"
+              class="gallery-media"
+              data-lightbox-src="./screenshots/millturn-integrex.png?v=20261130-22"
+              data-lightbox-title="Mazak INTEGREX i-200ST Multi-Tasking Mill-Turn (3D CAD Solid & Machine View)"
+              data-lightbox-caption="Unified OD/ID turning, B-axis 3+2 milling (B90° wrench flats & oil port, B45° grease port, B0° front bolt circle), and automated sub-spindle handoff in 3D CAD Solid & Machine View."
+              aria-label="Zoom Mazak INTEGREX i-200ST Multi-Tasking Mill-Turn screenshot"
+            >
+              <img src="./screenshots/millturn-integrex.png?v=20261130-22" alt="Mazak INTEGREX i-200ST multi-tasking mill-turn 3D CAD solid showing main chuck, sub-spindle, turned and milled drive hub, and tilting B-axis head" loading="lazy" />
+              <span class="gallery-zoom-badge" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </span>
+            </button>
+            <div class="gallery-body">
+              <span class="gallery-tag millturn">mill_turn &middot; Mazak INTEGREX i-200ST</span>
+              <h3>Multi-Tasking Mill-Turn: Turning, B-Axis Milling &amp; Sub-Spindle Handoff</h3>
+              <p>Turn stepped profiles with chamfers and threads, mill radial flats and 45&deg; angled ports with the upper B-axis head, and transfer cleanly to the sub-spindle in one verified setup.</p>
+              <a class="gallery-link" href="./studio.html?example=drive_hub_integrex_i200st">Open INTEGREX Drive Hub in Studio &rarr;</a>
+            </div>
+          </article>
+
           <!-- 2. 3-Axis Milling 3D B-Rep Solid -->
           <article class="gallery-card">
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/mill-3d-solid.png?v=20261130-21"
+              data-lightbox-src="./screenshots/mill-3d-solid.png?v=20261130-22"
               data-lightbox-title="3-Axis Milling 3D B-Rep Solid & Toolpath Simulation"
               data-lightbox-caption="Progressive 3D CAD solid material removal for Sensor_Bracket_VMC with helical pocket entries, islands, outer contour profiling, and chamfer toolpaths."
               aria-label="Zoom 3-Axis Milling 3D Solid screenshot"
             >
-              <img src="./screenshots/mill-3d-solid.png?v=20261130-21" alt="3-Axis Milling 3D B-Rep Solid and toolpath simulation in ClearNC Studio" loading="lazy" />
+              <img src="./screenshots/mill-3d-solid.png?v=20261130-22" alt="3-Axis Milling 3D B-Rep Solid and toolpath simulation in ClearNC Studio" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -353,12 +376,12 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/lathe-cutaway.png?v=20261130-21"
+              data-lightbox-src="./screenshots/lathe-cutaway.png?v=20261130-22"
               data-lightbox-title="CNC Lathe 270° Revolved Cutaway & Chuck Jaw Clearance"
               data-lightbox-caption="Drive_Shaft_Op1 rendered as a 270° cutaway solid inside 3-jaw chuck workholding, visualizing OD turning, O-ring grooves, M24x1.5 threading, internal bearing bore, and part-off."
               aria-label="Zoom CNC Lathe 270-degree cutaway screenshot"
             >
-              <img src="./screenshots/lathe-cutaway.png?v=20261130-21" alt="CNC Lathe 270 degree revolved cutaway with chuck jaws and turning toolpaths" loading="lazy" />
+              <img src="./screenshots/lathe-cutaway.png?v=20261130-22" alt="CNC Lathe 270 degree revolved cutaway with chuck jaws and turning toolpaths" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -376,12 +399,12 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/multisetup-g68.png?v=20261130-21"
+              data-lightbox-src="./screenshots/multisetup-g68.png?v=20261130-22"
               data-lightbox-title="Multi-Setup Datum Handoff, Fixtures & G68 Rotation"
               data-lightbox-caption="Multi-setup flip with strap clamps, datum bore handoff, and two-hole G68 coordinate rotation verified across Op 1 (G54) and Op 2 (G55)."
               aria-label="Zoom Multi-Setup Datum Handoff and G68 Rotation screenshot"
             >
-              <img src="./screenshots/multisetup-g68.png?v=20261130-21" alt="Multi-setup 3D fixtures, strap clamps, and G68 coordinate rotation in ClearNC Studio" loading="lazy" />
+              <img src="./screenshots/multisetup-g68.png?v=20261130-22" alt="Multi-setup 3D fixtures, strap clamps, and G68 coordinate rotation in ClearNC Studio" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -394,17 +417,17 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
             </div>
           </article>
 
-          <!-- 5. Post-G-Code Replay Verification -->
-          <article class="gallery-card">
+          <!-- 6. Post-G-Code Replay Verification -->
+          <article class="gallery-card wide">
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/gcode-verified.png?v=20261130-21"
+              data-lightbox-src="./screenshots/gcode-verified.png?v=20261130-22"
               data-lightbox-title="Post-G-Code Replay, Modal Safety & Crash Verification"
               data-lightbox-caption="Compiled controller G-code with green Verified banner showing replayed move count, zero collisions, max mathematical deviation, and syntax-highlighted NC blocks."
               aria-label="Zoom Post-G-Code Verification screenshot"
             >
-              <img src="./screenshots/gcode-verified.png?v=20261130-21" alt="Compiled G-code tab showing green G-Code Verified banner and colorized NC blocks" loading="lazy" />
+              <img src="./screenshots/gcode-verified.png?v=20261130-22" alt="Compiled G-code tab showing green G-Code Verified banner and colorized NC blocks" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -417,17 +440,17 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
             </div>
           </article>
 
-          <!-- 6. Smart Editor & Traceability -->
-          <article class="gallery-card">
+          <!-- 7. Smart Editor & Traceability -->
+          <article class="gallery-card wide">
             <button
               type="button"
               class="gallery-media"
-              data-lightbox-src="./screenshots/editor-diagnostics.png?v=20261130-21"
+              data-lightbox-src="./screenshots/editor-diagnostics.png?v=20261130-22"
               data-lightbox-title="Smart Editor, Inline Context Help & Bidirectional Traceability"
               data-lightbox-caption="Schema-driven ClearNC editor with syntax highlighting, step timeline, diagnostics panel, and instant source-to-G-code line highlighting."
               aria-label="Zoom Smart Editor and Diagnostics screenshot"
             >
-              <img src="./screenshots/editor-diagnostics.png?v=20261130-21" alt="ClearNC Smart Editor alongside Steps Timeline and Diagnostics" loading="lazy" />
+              <img src="./screenshots/editor-diagnostics.png?v=20261130-22" alt="ClearNC Smart Editor alongside Steps Timeline and Diagnostics" loading="lazy" />
               <span class="gallery-zoom-badge" aria-hidden="true">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
               </span>
@@ -448,9 +471,9 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
       <div class="container">
         <div class="section-header">
           <span class="section-kicker">Incremental Tutorial</span>
-          <h2>Learn ClearNC from first principles to 5-axis RTCP</h2>
+          <h2>Learn ClearNC from first principles to 5-axis &amp; mill-turn</h2>
           <p>
-            Eight progressive, shop-floor-grounded lessons using 100% authentic ClearNC v1 syntax &mdash; from units and multi-way 2D geometry to 3-axis milling, lathe turning, multi-setup G68, and full 5-axis machining.
+            Nine progressive, shop-floor-grounded lessons using 100% authentic ClearNC v1 syntax &mdash; from units and multi-way 2D geometry to 3-axis milling, lathe turning, multi-setup G68, 5-axis RTCP, and multi-tasking mill-turn.
           </p>
         </div>
 
@@ -459,7 +482,7 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
           <aside class="tutorial-sidebar" aria-label="Tutorial Lessons">
             <div class="sidebar-heading">
               <span>Tutorial Path</span>
-              <span id="tutorial-step-label">1 / 8</span>
+              <span id="tutorial-step-label">1 / 9</span>
             </div>
             <div class="progress-track" aria-hidden="true">
               <div id="tutorial-progress" class="progress-fill"></div>
@@ -474,6 +497,7 @@ Post: custom_m80_edit_old.cps (?)</code></pre>
               <li><a class="toc-link" href="#lesson-6" data-lesson="lesson-6"><span class="toc-num">06</span><span>Multi-Setup, Clamp Swaps &amp; Datum Pickup</span></a></li>
               <li><a class="toc-link" href="#lesson-7" data-lesson="lesson-7"><span class="toc-num">07</span><span>3D Simulation, Diagnostics &amp; G-Code Proof</span></a></li>
               <li><a class="toc-link" href="#lesson-8" data-lesson="lesson-8"><span class="toc-num">08</span><span>5-Axis Machining (3+2 &amp; RTCP)</span></a></li>
+              <li><a class="toc-link" href="#lesson-9" data-lesson="lesson-9"><span class="toc-num">09</span><span>Multi-Tasking Mill-Turn (INTEGREX)</span></a></li>
             </ol>
 
             <div class="sidebar-cta">
@@ -1368,6 +1392,136 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
               </div>
             </article>
 
+            <!-- ========== LESSON 9 ========== -->
+            <article id="lesson-9" class="lesson-card">
+              <div class="lesson-header">
+                <div>
+                  <span class="lesson-meta">Lesson 09 &middot; Multi-Tasking Mill-Turn</span>
+                  <h3>Multi-Tasking Mill-Turn (Mazak INTEGREX i-200ST)</h3>
+                </div>
+                <div class="lesson-actions">
+                  <a class="btn btn-primary btn-sm" href="./studio.html?example=drive_hub_integrex_i200st">Open INTEGREX Drive Hub &rarr;</a>
+                </div>
+              </div>
+
+              <p class="lesson-lead">
+                With <code>flavor: mill_turn</code>, ClearNC unifies lathe turning, B/C-axis 3+2 milling, and automated sub-spindle part transfer inside a single verified program. Write OD/ID turning steps and tilted B-axis <code>work_plane</code> features in sequence &mdash; ClearNC automatically inserts safe turning/milling mode switches (<code>M202</code> &harr; <code>M200</code>), <code>G68.2</code>/<code>G69</code> tilted planes, synchronized sub-spindle handoff (<code>M511</code>/<code>M306</code>), and full horizontal-Z 3D CAD Solid &amp; crash verification.
+              </p>
+
+              <h4 class="lesson-subhead">1. Dual-Chuck Machine Setup, Unified Turning &amp; B-Axis Milling</h4>
+              <p class="lesson-lead">
+                Declare <code>kinematics: integrex_mill_turn_bc</code> with <code>has_sub_spindle: true</code>, configure both <code>main_chuck</code> and <code>sub_spindle</code> jaw positions, then combine turning operations (<code>face</code>, <code>turn_rough</code>, <code>turn_finish</code>, <code>groove</code>, <code>thread</code>) with B-axis <code>work_plane</code> pockets and <code>through_spindle</code> coolant cross-drilling.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> drive_hub_integrex_i200st.cnc &mdash; Machine, Turning &amp; B-Axis Milling</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">program "Drive_Hub_INTEGREX_i200ST" {
+  flavor:   mill_turn
+  units:    metric
+  material: "4140 Alloy Steel" (28 HRC)
+  author:   engineer
+}
+
+machine {
+  kinematics:           integrex_mill_turn_bc
+  b_limits:             -30deg..210deg
+  c_limits:             -360deg..360deg
+  has_sub_spindle:      true
+  clearance_sphere_rad: 150mm
+}
+
+setup "Single-Channel Multi-Tasking (Op 1 Main + Op 2 Sub-Spindle)" {
+  workholding {
+    main_chuck:     hard_3jaw
+    grip_len:       25mm
+    jaw_face_z:     -95mm
+    sub_spindle:    true
+    sub_jaw_face_z: 120mm
+  }
+
+  // Turn stepped hub with compensated chamfers &amp; fillet, grooves, and M24x1.5 thread...
+  step "Finish Turn OD with Chamfers &amp; Fillet" {
+    turn_finish { tool: od_finish, profile: hub_od, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+  }
+
+  // Automatically switches to Milling Mode (M200) + G68.2 tilted planes:
+  step "B90 Radial Wrench Flats (C0 &amp; C180)" {
+    work_plane "Wrench_Flat_C0" (tilt_b: 90deg, rotate_c: 0deg, origin: (23mm, 0mm, -65mm)) {
+      pocket { tool: em10, boundary: wrench_flat, z_top: 0mm, z_bottom: -3mm, step_down: 1.5mm, step_over: 55%, speed: 4200 rpm, feed: 750 mm/min, coolant: flood }
+    }
+  }
+
+  step "B45 Angled Grease Port (C270)" {
+    work_plane "Angled_Grease_Port_45" (tilt_b: 45deg, rotate_c: 270deg, origin: (0mm, -23mm, -56mm)) {
+      drill { tool: d5, at: [(0mm, 0mm)], z_top: 0mm, depth: 14mm, peck: 3.5mm, speed: 4000 rpm, feed: 280 mm/min, coolant: through_spindle }
+    }
+  }
+}</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">2. Automated Sub-Spindle Transfer (<code>part_transfer</code>) &amp; Op 2 Back-Working</h4>
+              <p class="lesson-lead">
+                Complete the back side of the part in the same cycle without manual rechucking: <code>part_transfer</code> synchronizes spindle RPM, grips the turned OD in the sub-spindle, parts off cleanly, and transitions directly into Op 2 <code>back_face</code>, drilling, and rear bearing boring.
+              </p>
+
+              <div class="code-block">
+                <div class="code-header">
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> drive_hub_integrex_i200st.cnc &mdash; Sub-Spindle Handoff &amp; Op 2 Bore</span>
+                  <div class="code-toolbar">
+                    <button type="button" class="copy-btn">Copy</button>
+                  </div>
+                </div>
+                <pre class="code-pre"><code data-lang="clearnc">step "Automated Sub-Spindle Handoff &amp; Part-Off" {
+  part_transfer {
+    sub_grip_len:  20mm
+    sync_rpm:      800 rpm
+    part_off_tool: cutoff
+    at_z:          -80mm
+    speed:         110 m/min
+    feed:          0.08 mm/rev
+    coolant:       flood
+  }
+}
+
+step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
+  back_face   { tool: od_finish, from_z: -80mm, to_z: -79mm, doc: 1mm, speed: 200 m/min, feed: 0.14 mm/rev, coolant: flood }
+  drill       { tool: d16, depth: 18mm, peck: 5mm, speed: 1100 rpm, feed: 0.16 mm/rev, coolant: through_spindle }
+  bore_finish { tool: bore14, profile: rear_bore, speed: 140 m/min, feed: 0.12 mm/rev, coolant: flood }
+}</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">3. Mazak Matrix 2 Mode Switching &amp; Post-G-Code Verification</h4>
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Mazak Matrix 2 Code</th>
+                      <th>Role in Mill-Turn Cycle</th>
+                      <th>Verified Safety Invariant</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><code>M202</code> / <code>M200</code></td><td>Switch cleanly between Turning Mode and C-Axis Milling Mode</td><td>Always retracts safely before mode change; never runs live-tool cuts in turning mode or vice versa</td></tr>
+                    <tr><td><code>G68.2</code> / <code>G53.1</code> / <code>G69</code></td><td>Tilted B/C work planes (<code>B=0&deg;</code>, <code>B=45&deg;</code>, <code>B=90&deg;</code>, <code>B=180&deg;</code>)</td><td>Balanced <code>G69</code> cancel verified before every tool change, turning switch, and <code>M30</code></td></tr>
+                    <tr><td><code>M511</code> / <code>M306</code></td><td>Synchronized main &amp; sub-spindle rotation + automated handoff</td><td>Validates sub-spindle grip length, part-off Z clearance, and Op 2 rear boring reach</td></tr>
+                    <tr><td><strong>3D Solid &amp; Crash Replay</strong></td><td>Unified horizontal-Z CAD Solid + Volumetric voxel check</td><td>Revolves turned OD/ID, boolean-subtracts B/C milled features, and checks both chucks &amp; stepped holders</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="lesson-footer-links">
+                <span class="lesson-meta" style="margin:0;">Watch horizontal main/sub-spindle + tilting B-axis head live:</span>
+                <div class="example-pills">
+                  <a class="btn btn-primary btn-sm" href="./studio.html?example=drive_hub_integrex_i200st">Open INTEGREX Drive Hub in Studio &rarr;</a>
+                </div>
+              </div>
+            </article>
+
           </div>
         </div>
       </div>
@@ -1400,6 +1554,13 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
           </div>
 
           <div class="controller-card">
+            <span class="controller-flavor">mill_3axis</span>
+            <h3>Mazak VCN-700D II (Matrix Nexus 2)</h3>
+            <p>CAT50 3-axis VMC post with next-tool ATC pre-staging, Mazak <code>M29</code> + <code>G84</code> rigid tapping, modal suppression, and Guided Macro B / probe support.</p>
+            <span class="controller-flag">--controller mazak_matrix_nexus2</span>
+          </div>
+
+          <div class="controller-card">
             <span class="controller-flavor mill5">mill_5axis</span>
             <h3>Fanuc 5-Axis</h3>
             <p>3+2 Tilted Work Planes (<code>G68.2</code> / <code>G53.1</code> / <code>G69</code>), simultaneous RTCP (<code>G43.4</code> / <code>G49</code>), rotary brake clamp/unclamp, and <code>G93</code> inverse-time feed.</p>
@@ -1421,6 +1582,13 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
           </div>
 
           <div class="controller-card">
+            <span class="controller-flavor millturn">mill_turn</span>
+            <h3>Mazak INTEGREX i-200ST (Matrix 2)</h3>
+            <p>Single-channel multi-tasking mill-turn with <code>M202</code>/<code>M200</code> mode switching, B-axis <code>G68.2</code>/<code>G69</code>, synchronized sub-spindle transfer (<code>M511</code>/<code>M306</code>), and Op 2 back-working.</p>
+            <span class="controller-flag">--controller mazak_integrex_i200st</span>
+          </div>
+
+          <div class="controller-card">
             <span class="controller-flavor lathe">lathe</span>
             <h3>Syntec 22TA</h3>
             <p>Axisymmetric 2-axis turning with diameter programming, CSS <code>G96</code> + mandatory <code>G50</code> RPM clamps, grooving, threading, and part-off.</p>
@@ -1435,8 +1603,16 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
           </div>
         </div>
 
-        <h3 class="problems-title">Launch any of the 12 built-in examples straight in ClearNC Studio</h3>
+        <h3 class="problems-title">Launch any of the 13 built-in examples straight in ClearNC Studio</h3>
         <div class="examples-grid">
+          <a class="example-card" href="./studio.html?example=drive_hub_integrex_i200st">
+            <div>
+              <strong>Drive Hub (Mazak INTEGREX i-200ST)</strong>
+              <span>Mill-Turn: OD turn, B90/B45/B0 milling &amp; sub-spindle Op 2</span>
+            </div>
+            <span class="example-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+
           <a class="example-card" href="./studio.html?example=manifold_5sided_mill5">
             <div>
               <strong>5-Sided Hydraulic Manifold (5-Axis)</strong>
@@ -1576,7 +1752,7 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
       <div class="lightbox-bar">
         <div>
           <span id="lightbox-title" class="lightbox-title">Screenshot</span>
-          <span id="lightbox-counter" class="lightbox-counter">1 / 7</span>
+          <span id="lightbox-counter" class="lightbox-counter">1 / 8</span>
         </div>
         <div class="lightbox-controls">
           <button id="lightbox-prev" type="button" class="lightbox-btn" aria-label="Previous screenshot">&larr; Prev</button>
@@ -1591,6 +1767,6 @@ step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
     </div>
   </div>
 
-  <script src="./landing.js?v=20261130-21"></script>
+  <script src="./landing.js?v=20261130-22"></script>
 </body>
 </html>

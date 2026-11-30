@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=20261130-21" />
+  <link rel="stylesheet" href="./landing.css?v=20261130-22" />
 </head>
 <body>
 
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 7 of 7 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 8 of 8 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,60 @@
           </article>
           -->
 
-          <!-- ===== RELEASE 1 (LATEST): Lathe Finishing Chamfers, Fillets & Insert Nose-Radius Comp (PR #1) ===== -->
-          <article id="lathe-chamfers-fillets-tnrc" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== RELEASE 1 (LATEST): Mazak VCN-700D II & Mazak INTEGREX i-200ST Mill-Turn ===== -->
+          <article id="mazak-vcn-integrex-millturn" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-millturn">Mill-Turn</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Mazak Multi-Tasking &amp; CAT50 VMC</span>
+                  <h2>Mazak VCN-700D II (Matrix Nexus 2) &amp; Mazak INTEGREX i-200ST (Multi-Tasking Mill-Turn)</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="Mazak platform highlights">
+                <span class="metric-chip">New Flavor: <strong>mill_turn</strong></span>
+                <span class="metric-chip">Controllers: <strong>9 Total (+2 Mazak)</strong></span>
+                <span class="metric-chip">Examples: <strong>13 Built-In</strong></span>
+                <span class="metric-chip">Tutorials: <strong>9 Lessons</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Mazak VCN-700D II (Matrix Nexus 2) 3-Axis VMC:</strong> CAT50 milling post-processor with next-tool ATC pre-staging, Mazak <code>M29</code> + <code>G84</code> rigid tapping, compact ISO modal output, and full post-G-code replay verification.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Mazak INTEGREX i-200ST (Matrix 2) Multi-Tasking Mill-Turn:</strong> Single-channel <code>mill_turn</code> flavor combining OD/ID turning, B/C-axis 3+2 milling (<code>B=90&deg;</code> flats &amp; radial ports, <code>B=45&deg;</code> angled ports, <code>B=0&deg;</code> front bolt circles), automatic turning/milling mode switches (<code>M202</code>/<code>M200</code>), tilted work planes (<code>G68.2</code>/<code>G69</code>), and synchronized sub-spindle <code>part_transfer</code> (<code>M511</code>/<code>M306</code>) with Op 2 back-working.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Horizontal-Z 3D CAD Solid &amp; Mill-Turn Machine View:</strong> ClearNC Studio revolves the turned shaft into a true 3D solid, boolean-subtracts every B/C milled feature with crisp dark feature edges, and animates the rotating main chuck, stationary sub-spindle headstock, and tilting upper B-axis head &mdash; plus the new <code>Drive_Hub_INTEGREX_i200ST</code> example and Lesson 09.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Unified chuck, holder &amp; post-G-code proof:</strong> Independent replay verification checks turning/milling mode discipline, balanced <code>G68.2</code>/<code>G69</code> cancels, dual-chuck jaw clearance, and Op 2 rear boring reach with zero crashes.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=drive_hub_integrex_i200st">Try INTEGREX Drive Hub in Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="./index.html#lesson-9">Read Lesson 09 &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 2: Lathe Finishing Chamfers, Fillets & Insert Nose-Radius Comp (PR #1) ===== -->
+          <article id="lathe-chamfers-fillets-tnrc" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
@@ -146,7 +198,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Community PR #1 (@warun7)</span>
+                  <span class="release-kicker">Community PR #1 (@warun7)</span>
                   <h2>Lathe Finishing: Profile Chamfers, Fillets &amp; Insert Nose-Radius Compensation</h2>
                 </div>
               </div>
@@ -474,6 +526,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=20261130-21"></script>
+  <script src="./landing.js?v=20261130-22"></script>
 </body>
 </html>

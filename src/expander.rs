@@ -307,7 +307,7 @@ impl Expander {
             let orient = sdecl
                 .orientation
                 .clone()
-                .unwrap_or_else(|| if ast.flavor == "lathe" { "Z".into() } else { "+Z".into() });
+                .unwrap_or_else(|| if matches!(ast.flavor.as_str(), "lathe" | "mill_turn") { "Z".into() } else { "+Z".into() });
 
             let mut steps = Vec::new();
             for (st_idx, st) in sdecl.steps.iter().enumerate() {

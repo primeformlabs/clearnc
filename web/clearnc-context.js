@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261130-21';
+} from './clearnc-schema.js?v=20261130-22';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -91,12 +91,13 @@ const STOCK_FIELDS_MILL = [
 ];
 
 const MACHINE_FIELDS = [
-  { name: 'kinematics', defaultVal: 'trunnion_ac', required: true, desc: '5-axis kinematics (trunnion_ac, trunnion_bc, head_table_bc)', triggerValues: true },
+  { name: 'kinematics', defaultVal: 'trunnion_ac', required: true, desc: 'Kinematics (trunnion_ac, trunnion_bc, head_table_bc, integrex_mill_turn_bc)', triggerValues: true },
   { name: 'a_limits', defaultVal: '-120deg..120deg', required: false, desc: 'A-axis tilt travel limits (min..max)' },
-  { name: 'b_limits', defaultVal: '-30deg..30deg', required: false, desc: 'B-axis tilt travel limits (min..max)' },
+  { name: 'b_limits', defaultVal: '-30deg..210deg', required: false, desc: 'B-axis tilt travel limits (min..max)' },
   { name: 'c_limits', defaultVal: '-360deg..360deg', required: false, desc: 'C-axis rotary travel limits (min..max)' },
-  { name: 'clearance_sphere_rad', defaultVal: '130mm', required: false, desc: 'Safe rotary index clearance sphere radius' },
-  { name: 'trunnion_dia', defaultVal: '200mm', required: false, desc: 'Rotary trunnion platter diameter' },
+  { name: 'has_sub_spindle', defaultVal: 'true', required: false, desc: 'Enable opposing sub-spindle for automated part transfer (INTEGREX)', triggerValues: true },
+  { name: 'clearance_sphere_rad', defaultVal: '150mm', required: false, desc: 'Safe rotary index clearance sphere radius' },
+  { name: 'trunnion_dia', defaultVal: '200mm', required: false, desc: 'Rotary trunnion / chuck diameter' },
 ];
 
 const STOCK_FIELDS_LATHE = [
@@ -1245,6 +1246,7 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       return [
         { kind: 'choice', name: 'mill_3axis', badge: 'flavor', description: '3-Axis vertical milling (VMC)' },
         { kind: 'choice', name: 'mill_5axis', badge: 'flavor', description: '5-Axis milling (3+2 indexed & simultaneous RTCP)' },
+        { kind: 'choice', name: 'mill_turn', badge: 'flavor', description: 'Multi-tasking Mill-Turn (Mazak INTEGREX B/C + Sub-Spindle)' },
         { kind: 'choice', name: 'lathe', badge: 'flavor', description: '2-Axis CNC turning center (Lathe)' },
       ];
     }
@@ -1270,14 +1272,18 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     }
   }
 
-  // Machine block (5-axis)
+  // Machine block (5-axis / Mill-Turn)
   if (scopeKind === 'machine') {
     if (key === 'kinematics') {
       return [
         { kind: 'choice', name: 'trunnion_ac', badge: '5-axis', description: 'A-tilt + C-rotary table trunnion (Haas UMC / Mazak / Fanuc)' },
         { kind: 'choice', name: 'trunnion_bc', badge: '5-axis', description: 'B-tilt + C-rotary table trunnion' },
         { kind: 'choice', name: 'head_table_bc', badge: '5-axis', description: 'B-swivel spindle head + C-rotary table' },
+        { kind: 'choice', name: 'integrex_mill_turn_bc', badge: 'mill-turn', description: 'Mazak INTEGREX i-200ST horizontal Z-spindle + B-axis head + sub-spindle' },
       ];
+    }
+    if (key === 'has_sub_spindle') {
+      return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `Sub-spindle active: ${v}` }));
     }
     return liveSymbolItems('param', ctx, inQuotes);
   }

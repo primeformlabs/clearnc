@@ -26,12 +26,16 @@ export const KEYWORDS = new Set([
   'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
   'trunnion_ac', 'trunnion_bc', 'head_table_bc',
   'inverse_time', 'mm_min', 'rapid',
+  // mill-turn (Mazak INTEGREX i-200ST) & TSC coolant
+  'mill_turn', 'integrex_mill_turn_bc', 'main_chuck', 'sub_spindle',
+  'has_sub_spindle', 'sub_jaw_face_z', 'sub_grip_len', 'sync_rpm',
+  'through_spindle', 'tsc',
 ]);
 
 export const OPERATIONS = new Set([
-  'face', 'turn_rough', 'turn_finish', 'bore_rough', 'bore_finish',
+  'face', 'back_face', 'turn_rough', 'turn_finish', 'bore_rough', 'bore_finish',
   'groove', 'thread', 'center_drill', 'drill', 'ream', 'tap',
-  'corner_break', 'part_off',
+  'corner_break', 'part_off', 'part_transfer',
   'face_mill', 'level_rough', 'pocket', 'rest_pocket',
   'profile_outside', 'profile_inside', 'slot', 'spot_drill',
   'countersink', 'bore', 'edge_break', 'surface_finish', 'sampled_5axis', 'clamp_swap',
@@ -428,7 +432,7 @@ export function extractProgramContext(source) {
   const progMatch = stripped.match(/\bprogram\s+"([^"]+)"/);
   if (progMatch) ctx.programName = progMatch[1];
 
-  const flavorMatch = stripped.match(/\bflavor\s*:\s*(lathe|mill_3axis|mill_5axis)\b/);
+  const flavorMatch = stripped.match(/\bflavor\s*:\s*(lathe|mill_3axis|mill_5axis|mill_turn)\b/);
   if (flavorMatch) ctx.flavor = flavorMatch[1];
 
   const matMatch = stripped.match(/\bmaterial\s*:\s*"([^"]+)"/);

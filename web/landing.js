@@ -90,11 +90,12 @@
     'chamfer', 'fillet', 'mirror_x', 'mirror_y', 'bolt_circle', 'grid',
     'helix', 'ramp', 'plunge', 'clamp', 'touch_center', 'touch_probe',
     'seat', 'pin', 'dowel_subplate', 'toe_clamps',
-    // 5-axis kinematics, stock forms, workholding & modes
-    'mill_3axis', 'mill_5axis', 'lathe',
-    'trunnion_ac', 'trunnion_bc', 'head_table_bc',
+    // 5-axis & mill-turn kinematics, stock forms, workholding & modes
+    'mill_3axis', 'mill_5axis', 'mill_turn', 'lathe',
+    'trunnion_ac', 'trunnion_bc', 'head_table_bc', 'integrex_mill_turn_bc',
     'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
     'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
+    'main_chuck', 'sub_spindle', 'hard_3jaw', 'through_spindle',
     'inverse_time', 'ball_end_mill',
     // universal datum feature & bootstrap keywords
     'seed', 'known_rough', 'operator_seed', 'coarse_outer_then_fine',
@@ -107,9 +108,9 @@
   ]);
 
   const CLEARNC_OPERATIONS = new Set([
-    'face', 'turn_rough', 'turn_finish', 'bore_rough', 'bore_finish',
+    'face', 'back_face', 'turn_rough', 'turn_finish', 'bore_rough', 'bore_finish',
     'groove', 'thread', 'center_drill', 'drill', 'ream', 'tap',
-    'corner_break', 'part_off',
+    'corner_break', 'part_off', 'part_transfer',
     'face_mill', 'level_rough', 'pocket', 'rest_pocket',
     'profile_outside', 'profile_inside', 'spot_drill',
     'countersink', 'edge_break', 'surface_finish', 'clamp_swap',

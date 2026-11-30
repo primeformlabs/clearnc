@@ -54,9 +54,10 @@ pub fn post_mill3(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
-    if controller != "mitsubishi_m80" && controller != "fanuc_mill" {
+    if !matches!(controller, "mitsubishi_m80" | "fanuc_mill" | "mazak_matrix_nexus2") {
         return Err(format!("Unsupported 3-axis milling controller '{controller}'"));
     }
+    let is_mazak = controller == "mazak_matrix_nexus2";
 
     let mut pocket_map = HashMap::new();
     for (idx, tname) in plan.tools_used.iter().enumerate() {
@@ -92,8 +93,9 @@ pub fn post_mill3(
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut active_rpm: i64 = 800;
         let mut modal = Mill3ModalState::default();
+        let mut g05_active = false;
 
-        for mv in &setup.moves {
+        for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
                 let same = cur_step
                     .as_ref()
@@ -129,12 +131,28 @@ pub fn post_mill3(
 
             match mv.kind.as_str() {
                 "tool_change" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let pk = pocket_map.get(tn).copied().unwrap_or(1);
                     lines.push("G91 G28 Z0.".into());
                     lines.push("G90".into());
                     lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                     lines.push(format!("G43 H{pk:02}"));
+                    if is_mazak {
+                        // CAT50 next-tool pre-staging on Mazak Matrix Nexus 2
+                        if let Some(next_pk) = setup.moves[mv_idx + 1..]
+                            .iter()
+                            .find(|m| m.kind == "tool_change")
+                            .and_then(|m| m.tool_name.as_deref())
+                            .and_then(|n| pocket_map.get(n).copied())
+                            .filter(|&npk| npk != pk)
+                        {
+                            lines.push(format!("T{next_pk:02} (PRE-STAGE NEXT CAT50 TOOL)"));
+                        }
+                    }
                     modal.reset();
                 }
                 "spindle" => {
@@ -146,9 +164,18 @@ pub fn post_mill3(
                     }
                 }
                 "coolant" => {
-                    lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
+                    let c = mv.coolant.as_deref().unwrap_or("flood");
+                    lines.push(match c {
+                        "off" => "M09".into(),
+                        "through_spindle" | "tsc" if is_mazak => "M51 (THROUGH-SPINDLE COOLANT ON)".into(),
+                        _ => "M08".into(),
+                    });
                 }
                 "pause" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     if mv.meta["seed_kind"].as_str() == Some("operator_seed") && mv.meta["mode"].as_str() == Some("probe") {
                         let feat = mv.meta["seed_feature"].as_str().unwrap_or("FIRST FEATURE");
                         lines.push(format!("(OPERATOR SEED BOOTSTRAP OVER {})", comment(feat)));
@@ -275,6 +302,10 @@ pub fn post_mill3(
                     modal.reset();
                 }
                 "probe" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
                     let wo_num = mv.meta["work_offset_num"].as_u64().unwrap_or(55);
                     let p_num = mv.meta["p_num"]
@@ -460,6 +491,16 @@ pub fn post_mill3(
                     }
                 }
                 "linear" => {
+                    if is_mazak
+                        && !g05_active
+                        && matches!(
+                            mv.op_kind.as_str(),
+                            "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "surface_finish"
+                        )
+                    {
+                        lines.push("G05 P2 (MAZAK HIGH-SPEED SMOOTHING ON)".into());
+                        g05_active = true;
+                    }
                     let fx = mv.x.map(fmt_num);
                     let fy = mv.y.map(fmt_num);
                     let fz = mv.z.map(fmt_num);
@@ -543,6 +584,10 @@ pub fn post_mill3(
                     lines.push(w.join(" "));
                 }
                 "cycle_drill" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let z_bot = mv.z.unwrap_or(-5.0);
                     let f = mv.feed.unwrap_or(300.0);
@@ -552,6 +597,10 @@ pub fn post_mill3(
                     modal.reset();
                 }
                 "cycle_peck" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let z_bot = mv.z.unwrap_or(-10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
@@ -573,6 +622,10 @@ pub fn post_mill3(
                     modal.reset();
                 }
                 "cycle_tap" => {
+                    if g05_active {
+                        lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+                        g05_active = false;
+                    }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                     let rpm = mv.spindle_rpm.map(|r| r.round() as i64).unwrap_or(active_rpm);
@@ -581,7 +634,7 @@ pub fn post_mill3(
                         .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     lines.push("G94".into());
-                    if controller == "fanuc_mill" {
+                    if controller == "fanuc_mill" || is_mazak {
                         lines.push(format!("M29 S{rpm}"));
                         lines.push(format!(
                             "G99 G84 Z{} R{} Q{} F{}",
@@ -619,6 +672,9 @@ pub fn post_mill3(
             });
         }
 
+        if g05_active {
+            lines.push("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into());
+        }
         lines.push("G91 G28 Z0.".into());
         lines.push("G90".into());
         if controller == "mitsubishi_m80" {

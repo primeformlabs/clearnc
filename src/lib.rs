@@ -5,6 +5,7 @@ pub mod cad_csg3d;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
+pub mod compiler_millturn;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
@@ -16,11 +17,13 @@ pub mod parser;
 pub mod post_lathe;
 pub mod post_mill3;
 pub mod post_mill5;
+pub mod post_millturn;
 pub mod schema;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
 pub mod simulate;
 pub mod simulate_mill5;
+pub mod simulate_millturn;
 pub mod units;
 pub mod validator;
 pub mod wasm;
@@ -33,7 +36,7 @@ pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
 pub use gcode_verify::{
     verify_compiled_gcode, verify_lathe_gcode, verify_mill5_gcode, verify_mill_gcode,
-    GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
+    verify_millturn_gcode, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
 };
 pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
 pub use optimizer::{optimize_program, OptimizationSummary};
@@ -147,7 +150,9 @@ pub fn simulate_source_with_pickup_mode(
     let Some(expanded) = expanded_opt else {
         return (report, None, None, None);
     };
-    if expanded.setups.is_empty() || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis") {
+    if expanded.setups.is_empty()
+        || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn")
+    {
         return (report, None, Some(expanded), None);
     }
     let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
@@ -155,6 +160,8 @@ pub fn simulate_source_with_pickup_mode(
         compiler_lathe::compile_lathe(&optimized)
     } else if optimized.flavor == "mill_5axis" {
         compiler_mill5::compile_mill5(&optimized)
+    } else if optimized.flavor == "mill_turn" {
+        compiler_millturn::compile_millturn(&optimized)
     } else {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
@@ -446,6 +453,83 @@ pub fn compile_program_with_pickup_mode(
                 };
             }
             match post_mill5::post_mill5(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
+                Ok((nc_map, smap)) => {
+                    let gcode = CompiledGcode::Setups(nc_map);
+                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                        &optimized,
+                        &plan,
+                        &gcode,
+                        ctrl,
+                        tooling_map,
+                        sim_res,
+                    );
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
+                    CompileResult {
+                        ok,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: Some(gcode),
+                        source_map: Some(smap),
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: Some(gc_verify),
+                    }
+                }
+                Err(msg) => {
+                    report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    CompileResult {
+                        ok: false,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: None,
+                        source_map: None,
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: None,
+                    }
+                }
+            }
+        }
+        "mill_turn" => {
+            let ctrl = controller.unwrap_or("mazak_integrex_i200st");
+            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
+            let plan = compiler_millturn::compile_millturn(&optimized);
+            let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let sim = if optimized.setups.is_empty() {
+                None
+            } else {
+                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                s.append_diagnostics(&mut report);
+                Some(s)
+            };
+            if !report.ok() {
+                return CompileResult {
+                    ok: false,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: None,
+                    source_map: None,
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                    gcode_verification: None,
+                };
+            }
+            match post_millturn::post_millturn(&plan, ctrl, tooling_map, program_number.unwrap_or(6001)) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
                     let gc_verify = gcode_verify::verify_compiled_gcode(
@@ -1112,5 +1196,162 @@ setup "Op 1" (axis: +Z) {{
         let Some(CompiledGcode::Setups(mf_map)) = mf.gcode.as_ref() else { panic!("expected setups") };
         let mf_arcs = mf_map["setup_1"].lines().filter(|l| l.starts_with("G02 ") || l.starts_with("G03 ")).count();
         assert!(mf_arcs >= 10, "Expected >=10 G02/G03 arcs in manifold_5sided_mill5, got {mf_arcs}");
+    }
+
+    #[test]
+    fn mazak_vcn700d_matrix_nexus2_verifies_all_3axis_examples_and_g05_defect() {
+        for ex_file in [
+            "sensor_bracket_mill3.cnc",
+            "bearing_plate_two_sided_mill3.cnc",
+            "clamp_swap_plate_mill3.cnc",
+            "curved_arm_two_hole_g68_mill3.cnc",
+            "curved_link_dowel_pins_mill3.cnc",
+            "drive_shaft_op2_flats.cnc",
+            "large_plate_strap_g68_mill3.cnc",
+            "manifold_flush_wall_mill3.cnc",
+        ] {
+            let src = example(ex_file);
+            let res = compile_program_full(&src, Some("mazak_matrix_nexus2"), None, None, None, Some("standard"));
+            assert!(
+                res.ok,
+                "{ex_file} on mazak_matrix_nexus2 failed:\n{}",
+                res.validation.format_human()
+            );
+            let gv = res.gcode_verification.as_ref().expect("gcode verification present");
+            assert!(gv.ok && gv.sim_collisions_total == 0, "{ex_file} Mazak verify issues: {:?}", gv.issues);
+        }
+
+        // Verify authentic Mazak Matrix Nexus 2 dialect on sensor_bracket_mill3
+        let sb_src = example("sensor_bracket_mill3.cnc");
+        let sb = compile_program_full(&sb_src, Some("mazak_matrix_nexus2"), None, None, None, Some("standard"));
+        assert!(sb.ok);
+        let Some(CompiledGcode::Setups(map)) = sb.gcode.as_ref() else { panic!("expected setups") };
+        let nc = &map["setup_1"];
+        assert!(nc.contains("PRE-STAGE NEXT CAT50 TOOL"), "Missing CAT50 next-tool pre-staging");
+        assert!(nc.contains("G05 P2"), "Missing Mazak G05 P2 high-speed smoothing");
+        assert!(nc.contains("G05 P0"), "Missing Mazak G05 P0 smoothing cancel");
+        assert!(nc.contains("M29 S"), "Missing Mazak EIA M29 rigid tap sync");
+        assert!(nc.contains("G99 G84"), "Missing Mazak G84 rigid tap");
+
+        // Defect injection: removing G05 P0 cancel must be caught as CNC-GC02
+        let (_, exp_opt) = validate_source(&sb_src);
+        let exp = exp_opt.expect("expand sensor bracket");
+        let (opt, _) = optimizer::optimize_program(&exp, None);
+        let plan = compiler_mill3::compile_mill3(&opt);
+        let mut bad_map = map.clone();
+        bad_map.insert("setup_1".into(), nc.replace("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)", "(REMOVED G05 P0)"));
+        let bad_rep = verify_mill_gcode(&opt, &plan, &CompiledGcode::Setups(bad_map), "mazak_matrix_nexus2", None, SimResolution::Standard);
+        assert!(
+            !bad_rep.ok && bad_rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G05 P2")),
+            "Expected CNC-GC02 for uncancelled G05 P2, got: {:?}",
+            bad_rep.issues
+        );
+    }
+
+    #[test]
+    fn mazak_integrex_i200st_mill_turn_compiles_simulates_and_verifies() {
+        let src = example("drive_hub_integrex_i200st.cnc");
+        let res = compile_program_full(&src, Some("mazak_integrex_i200st"), None, None, None, Some("standard"));
+        assert!(
+            res.ok,
+            "drive_hub_integrex_i200st failed:\n{}",
+            res.validation.format_human()
+        );
+        let sim = res.simulation.as_ref().expect("mill-turn sim present");
+        assert!(sim.ok && sim.collision_count == 0, "unexpected mill-turn collisions: {:?}", sim.collisions);
+        let m5 = sim.setups[0].mill5.as_ref().expect("mill5 data present for INTEGREX");
+        assert_eq!(m5.kinematics, "integrex_mill_turn_bc");
+        let cad = m5.cad.as_ref().expect("3D boolean CAD solid present for INTEGREX");
+        assert!(cad.initial_mesh.tri_count > 0 && cad.final_mesh.tri_count > 0);
+        assert!(cad.final_mesh.edge_count > 0);
+
+        let gv = res.gcode_verification.as_ref().expect("gcode verification present");
+        assert!(gv.ok && gv.sim_collisions_total == 0, "INTEGREX gcode verify failed: {:?}", gv.issues);
+        assert!(gv.max_deviation_mm <= 0.01, "max_deviation too high: {}", gv.max_deviation_mm);
+
+        let Some(CompiledGcode::Setups(map)) = res.gcode.as_ref() else { panic!("expected setups") };
+        let nc = &map["setup_1"];
+        for tok in [
+            "M202", "G18 G99", "G50 S3000", "G96 S", "G97 S", "G92 X",
+            "M200", "G17 G94", "G68.2 ", "G53.1", "G69", "M212", "M210", "M203 S", "M51",
+            "M511", "M306", "M207", "G28 W0.", "G55", "G03 ",
+        ] {
+            assert!(nc.contains(tok), "Missing expected INTEGREX Matrix 2 token '{tok}'");
+        }
+    }
+
+    #[test]
+    fn mill_turn_safety_validators_and_gcode_defect_injection() {
+        // 1. Static safety rules CNC-MT01..05
+        let bad_src = r#"
+            clearnc v1
+            program "BadMillTurn" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+            machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+            stock { form: round_bar, dia: 50mm, stick_out: 90mm }
+            tools {
+              tool od1 { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm }
+              tool em8 { type: flat_end_mill, dia: 8mm, flutes: 4, flute_len: 20mm, reach: 30mm, center_cutting: true }
+              tool th1 { type: od_thread, form: "ISO_60" }
+              tool co1 { type: part_off, width: 3mm, max_dia: 60mm }
+            }
+            profile p_bad (side: od) { start dia 0mm, z 0mm; line dia 40mm, z -90mm }
+            contour f1 { rect center: (0mm, 0mm), size: (12mm, 12mm) }
+            setup "S1" {
+              workholding { main_chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -85mm, sub_spindle: false }
+              safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm }
+              step "BadCSSAndChuck" {
+                turn_rough { tool: od1, profile: p_bad, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev }
+                thread { tool: th1, side: od, spec: "M24x1.5", z_start: -1mm, z_end: -20mm, speed: 120 m/min }
+              }
+              step "BadToolAndB" {
+                work_plane "OverB" (tilt_b: 225deg, rotate_c: 0deg, origin: (20mm, 0mm, -30mm)) {
+                  pocket { tool: od1, boundary: f1, z_top: 0mm, z_bottom: -2mm, step_down: 2mm, speed: 3000 rpm, feed: 500 mm/min }
+                }
+              }
+              step "BadTransfer" {
+                part_transfer { sub_grip_len: 0mm, sync_rpm: 800 rpm, part_off_tool: co1, at_z: -70mm, speed: 100 m/min, feed: 0.08 mm/rev }
+              }
+            }
+        "#;
+        let (rep, _) = validate_source(bad_src);
+        assert!(!rep.ok());
+        for code in ["CNC-MT01", "CNC-MT02", "CNC-MT03", "CNC-MT04", "CNC-MT05"] {
+            assert!(
+                rep.diagnostics.iter().any(|d| d.code == code),
+                "Missing expected {code} in:\n{}",
+                rep.format_human()
+            );
+        }
+
+        // 2. Post-G-code defect injection on drive_hub_integrex_i200st
+        let good_src = example("drive_hub_integrex_i200st.cnc");
+        let (_, exp_opt) = validate_source(&good_src);
+        let exp = exp_opt.expect("expand drive hub");
+        let plan = compiler_millturn::compile_millturn(&exp);
+        let (nc_map, _) = post_millturn::post_millturn(&plan, "mazak_integrex_i200st", None, 6001).expect("post");
+
+        // Defect A: remove M200 so live milling M203/G68.2 runs in M202 turning mode
+        let mut bad_mode = nc_map.clone();
+        bad_mode.insert("setup_1".into(), nc_map["setup_1"].replace("M200 (MAZAK MILLING MODE / C-AXIS ENABLE)", "(REMOVED M200)"));
+        let rep_mode = verify_millturn_gcode(&exp, &plan, &CompiledGcode::Setups(bad_mode), "mazak_integrex_i200st", None, SimResolution::Standard);
+        assert!(!rep_mode.ok && rep_mode.issues.iter().any(|i| i.rule == "gcode_mill_in_turn_mode"), "Expected gcode_mill_in_turn_mode");
+
+        // Defect B: remove G69 cancel
+        let mut bad_g69 = nc_map.clone();
+        bad_g69.insert("setup_1".into(), nc_map["setup_1"].replace("G69 (CANCEL TILTED WORK PLANE)", "(REMOVED G69)"));
+        let rep_g69 = verify_millturn_gcode(&exp, &plan, &CompiledGcode::Setups(bad_g69), "mazak_integrex_i200st", None, SimResolution::Standard);
+        assert!(!rep_g69.ok && rep_g69.issues.iter().any(|i| i.rule == "gcode_twp_uncancelled"), "Expected gcode_twp_uncancelled");
+
+        // Defect C: remove G50 clamp before G96
+        let mut bad_g50 = nc_map.clone();
+        bad_g50.insert("setup_1".into(), nc_map["setup_1"].replace("G50 S3000", "(REMOVED G50)"));
+        let rep_g50 = verify_millturn_gcode(&exp, &plan, &CompiledGcode::Setups(bad_g50), "mazak_integrex_i200st", None, SimResolution::Standard);
+        assert!(!rep_g50.ok && rep_g50.issues.iter().any(|i| i.rule == "gcode_g96_without_g50"), "Expected gcode_g96_without_g50");
+
+        // Defect D: remove M511 sync before M306 sub-chuck clamp
+        let mut bad_sync = nc_map.clone();
+        bad_sync.insert("setup_1".into(), nc_map["setup_1"].replace("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE PHASE/SPEED)", "(REMOVED M511)"));
+        let rep_sync = verify_millturn_gcode(&exp, &plan, &CompiledGcode::Setups(bad_sync), "mazak_integrex_i200st", None, SimResolution::Standard);
+        assert!(!rep_sync.ok && rep_sync.issues.iter().any(|i| i.rule == "gcode_transfer_without_sync"), "Expected gcode_transfer_without_sync");
     }
 }

@@ -29,7 +29,29 @@ const MILL5_OPS: &[&str] = &[
     "reclamp", "locate_datum", "sampled_5axis",
 ];
 
-#[allow(dead_code)]
+const MILLTURN_TURN_OPS: &[&str] = &[
+    "face", "back_face", "turn_rough", "turn_finish", "bore_rough", "bore_finish",
+    "groove", "thread", "corner_break", "part_off",
+];
+
+const MILLTURN_MILL_OPS: &[&str] = &[
+    "face_mill", "level_rough", "pocket", "rest_pocket",
+    "profile_outside", "profile_inside", "slot",
+    "spot_drill", "countersink", "edge_break", "surface_finish", "bore",
+];
+
+const MILLTURN_HOLE_OPS: &[&str] = &[
+    "center_drill", "drill", "ream", "tap",
+];
+
+const TURN_TOOL_TYPES: &[&str] = &[
+    "od_turn", "id_bore", "od_groove", "id_groove", "od_thread", "id_thread", "part_off",
+];
+
+const HOLE_TOOL_TYPES: &[&str] = &[
+    "center_drill", "spot_drill", "twist_drill", "rigid_tap", "reamer", "bore_head",
+];
+
 const MILL_TOOL_TYPES: &[&str] = &[
     "face_mill", "flat_end_mill", "ball_end_mill", "chamfer_mill",
     "spot_drill", "twist_drill", "rigid_tap", "reamer", "bore_head",
@@ -57,11 +79,14 @@ pub fn iso_metric_minor_band(spec: &str) -> Option<(f64, f64, f64)> {
 }
 
 pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
-    if !matches!(prog.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis") {
+    if !matches!(prog.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn") {
         report.add_error(
             "CNC-U00",
             "invalid_flavor",
-            format!("Unknown flavor '{}'. Expected 'lathe', 'mill_3axis', or 'mill_5axis'.", prog.flavor),
+            format!(
+                "Unknown flavor '{}'. Expected 'lathe', 'mill_3axis', 'mill_5axis', or 'mill_turn'.",
+                prog.flavor
+            ),
             None,
             None,
             None,
@@ -136,6 +161,8 @@ pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
         validate_lathe(prog, report);
     } else if prog.flavor == "mill_5axis" {
         validate_mill5(prog, report);
+    } else if prog.flavor == "mill_turn" {
+        validate_millturn(prog, report);
     } else {
         validate_mill3(prog, report);
     }
@@ -2070,6 +2097,486 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+
+fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    let kin = prog
+        .machine
+        .get("kinematics")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("integrex_mill_turn_bc");
+    if kin != "integrex_mill_turn_bc" {
+        report.add_error(
+            "CNC-MT01",
+            "invalid_millturn_kinematics",
+            format!("Unsupported mill_turn kinematics '{kin}'. Expected 'integrex_mill_turn_bc'."),
+            None,
+            None,
+            None,
+            Some("Set `kinematics: integrex_mill_turn_bc` in the `machine` block."),
+        );
+    }
+
+    let b_lim = eval_range_deg(prog.machine.get("b_limits")).unwrap_or((-30.0, 210.0));
+    let c_lim = eval_range_deg(prog.machine.get("c_limits")).unwrap_or((-360.0, 360.0));
+    let machine_sub_spindle = prog
+        .machine
+        .get("has_sub_spindle")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(false);
+
+    let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter])
+        .or_else(|| q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]))
+        .unwrap_or(0.0);
+
+    for setup in &prog.setups {
+        let s_title = setup.title.as_str();
+        let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
+        let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
+        let sub_jaw_face_z = q_val(setup.workholding.get("sub_jaw_face_z"), &[Dimension::Length]);
+        let jaw_margin = q_val(setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
+        let setup_sub_spindle = setup
+            .workholding
+            .get("sub_spindle")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(machine_sub_spindle);
+
+        let mut current_bore_dia = stock_bore;
+        let mut transferred_to_sub = false;
+        let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64)> = HashMap::new();
+
+        for step in &setup.steps {
+            let st_title = step.title.as_str();
+            for op in &step.ops {
+                if op.kind == "part_transfer" {
+                    if !setup_sub_spindle {
+                        report.add_error(
+                            "CNC-MT05",
+                            "millturn_transfer_requires_sub_spindle",
+                            "`part_transfer` requires `sub_spindle: true` in `workholding` (or `has_sub_spindle: true` in `machine`).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Enable `has_sub_spindle: true` in `machine` and `sub_spindle: true` in `workholding`."),
+                        );
+                    }
+                    let grip = q_val(op.fields.get("sub_grip_len"), &[Dimension::Length]).unwrap_or(0.0);
+                    if grip <= 0.0 {
+                        report.add_error(
+                            "CNC-MT05",
+                            "millturn_transfer_invalid_grip",
+                            "`part_transfer` requires a positive `sub_grip_len` (e.g. `sub_grip_len: 20mm`).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if let Some(srpm) = q_val(op.fields.get("sync_rpm"), &[Dimension::SpindleSpeed]) {
+                        if srpm <= 0.0 {
+                            report.add_error(
+                                "CNC-MT05",
+                                "millturn_transfer_invalid_sync_rpm",
+                                format!("`part_transfer` sync_rpm ({srpm:.0} rpm) must be positive."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                    let po_tool = op.fields.get("part_off_tool").and_then(EvalVal::as_str).unwrap_or("");
+                    match prog.tools.get(po_tool) {
+                        None => {
+                            report.add_error(
+                                "CNC-MT05",
+                                "millturn_transfer_unknown_part_off_tool",
+                                format!("`part_transfer` references unknown `part_off_tool` '{po_tool}'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Declare a `type: part_off` tool in `tools` and pass its name to `part_off_tool`."),
+                            );
+                        }
+                        Some(tf) => {
+                            let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                            if tt != "part_off" {
+                                report.add_error(
+                                    "CNC-MT04",
+                                    "millturn_tool_mode_mismatch",
+                                    format!("`part_transfer` part_off_tool '{po_tool}' has type '{tt}', expected 'part_off'."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if let (Some(az), Some(jfz)) = (
+                        q_val(op.fields.get("at_z"), &[Dimension::Length]),
+                        jaw_face_z,
+                    ) {
+                        if az <= jfz + jaw_margin {
+                            report.add_error(
+                                "CNC-MT03",
+                                "millturn_chuck_collision",
+                                format!(
+                                    "`part_transfer` part-off at Z={az:.2}mm violates main chuck jaw face Z={jfz:.2}mm (+{jaw_margin:.1}mm margin)."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                    if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
+                        if sp.dimension == Dimension::SurfaceSpeed && max_spindle.map_or(true, |m| m <= 0.0) {
+                            report.add_error(
+                                "CNC-MT02",
+                                "millturn_css_max_rpm",
+                                "`part_transfer` uses CSS (`m/min`) without `max_spindle` in `safety`.",
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add `max_spindle: 3000 rpm` to the setup `safety` block."),
+                            );
+                        }
+                    }
+                    transferred_to_sub = true;
+                    continue;
+                }
+
+                let is_turn_op = MILLTURN_TURN_OPS.contains(&op.kind.as_str());
+                let is_mill_op = MILLTURN_MILL_OPS.contains(&op.kind.as_str());
+                let is_hole_op = MILLTURN_HOLE_OPS.contains(&op.kind.as_str());
+                if !is_turn_op && !is_mill_op && !is_hole_op {
+                    report.add_error(
+                        "CNC-U09",
+                        "flavor_operation_mismatch",
+                        format!("Operation '{}' is not valid in 'mill_turn' flavor.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    continue;
+                }
+
+                // CNC-MT01: B/C work_plane rotary limits
+                if let Some(wp) = &op.work_plane {
+                    if wp.tilt_b_deg < b_lim.0 - 1e-6 || wp.tilt_b_deg > b_lim.1 + 1e-6 {
+                        report.add_error(
+                            "CNC-MT01",
+                            "millturn_rotary_limit_exceeded",
+                            format!(
+                                "Work plane '{}' tilt_b ({:.1}deg) exceeds INTEGREX B-axis limits ({:.1}deg..{:.1}deg).",
+                                wp.name, wp.tilt_b_deg, b_lim.0, b_lim.1
+                            ),
+                            Some(wp.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Keep B-axis tilt within machine b_limits (e.g. -30deg..210deg)."),
+                        );
+                    }
+                    if wp.rotate_c_deg < c_lim.0 - 1e-6 || wp.rotate_c_deg > c_lim.1 + 1e-6 {
+                        report.add_error(
+                            "CNC-MT01",
+                            "millturn_rotary_limit_exceeded",
+                            format!(
+                                "Work plane '{}' rotate_c ({:.1}deg) exceeds C-axis limits ({:.1}deg..{:.1}deg).",
+                                wp.name, wp.rotate_c_deg, c_lim.0, c_lim.1
+                            ),
+                            Some(wp.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if !transferred_to_sub {
+                        if let Some(jfz) = jaw_face_z {
+                            if wp.origin_mm[2] <= jfz + jaw_margin {
+                                report.add_error(
+                                    "CNC-MT03",
+                                    "millturn_chuck_collision",
+                                    format!(
+                                        "Work plane '{}' origin Z={:.2}mm violates main chuck jaw face Z={jfz:.2}mm.",
+                                        wp.name, wp.origin_mm[2]
+                                    ),
+                                    Some(wp.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    None,
+                                );
+                            }
+                        }
+                    } else if let Some(sjfz) = sub_jaw_face_z {
+                        if wp.origin_mm[2] >= sjfz - jaw_margin {
+                            report.add_error(
+                                "CNC-MT03",
+                                "millturn_sub_chuck_collision",
+                                format!(
+                                    "Work plane '{}' origin Z={:.2}mm violates sub-spindle chuck jaw face Z={sjfz:.2}mm.",
+                                    wp.name, wp.origin_mm[2]
+                                ),
+                                Some(wp.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                }
+
+                let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                let Some(tool) = prog.tools.get(tool_name) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        format!("Tool '{tool_name}' referenced by '{}' is not declared in 'tools'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    continue;
+                };
+                let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+
+                // CNC-MT04: Tool-type vs op-mode safety check
+                if is_turn_op {
+                    if !TURN_TOOL_TYPES.contains(&ttype) {
+                        report.add_error(
+                            "CNC-MT04",
+                            "millturn_tool_mode_mismatch",
+                            format!(
+                                "Turning operation '{}' cannot use non-turning tool '{tool_name}' (type '{ttype}').",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Select a turning insert/boring/grooving/threading/parting tool for turning ops."),
+                        );
+                    }
+                } else if is_mill_op {
+                    if !MILL_TOOL_TYPES.contains(&ttype) {
+                        report.add_error(
+                            "CNC-MT04",
+                            "millturn_tool_mode_mismatch",
+                            format!(
+                                "Milling operation '{}' cannot use turning tool '{tool_name}' (type '{ttype}').",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Select a live milling cutter (flat_end_mill, ball_end_mill, chamfer_mill, etc.) for milling ops."),
+                        );
+                    }
+                } else if is_hole_op && !HOLE_TOOL_TYPES.contains(&ttype) {
+                    report.add_error(
+                        "CNC-MT04",
+                        "millturn_tool_mode_mismatch",
+                        format!(
+                            "Hole operation '{}' cannot use tool '{tool_name}' (type '{ttype}').",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+
+                // CNC-MT02: Turning CSS requires max_spindle; threading requires fixed RPM (G97)
+                if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
+                    if sp.dimension == Dimension::SurfaceSpeed && max_spindle.map_or(true, |m| m <= 0.0) {
+                        report.add_error(
+                            "CNC-MT02",
+                            "millturn_css_max_rpm",
+                            format!(
+                                "Operation '{}' uses Constant Surface Speed ({sp}) without `max_spindle` in `safety`.",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Add `max_spindle: <N> rpm` to the setup `safety` block."),
+                        );
+                    }
+                    if op.kind == "thread" && sp.dimension == Dimension::SurfaceSpeed {
+                        report.add_error(
+                            "CNC-MT02",
+                            "millturn_thread_requires_rpm",
+                            "Threading must use fixed `rpm` (G97), never Constant Surface Speed (`m/min` / G96).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Specify `speed: 800 rpm` on the `thread` operation."),
+                        );
+                    }
+                }
+
+                // Turning profile & jaw clearance checks
+                match op.kind.as_str() {
+                    "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" => {
+                        let pname = op.fields.get("profile").and_then(EvalVal::as_str).unwrap_or("");
+                        let Some(prof) = prog.profiles.get(pname) else {
+                            report.add_error(
+                                "CNC-U11",
+                                "unknown_profile",
+                                format!("Profile '{pname}' is not defined."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                            continue;
+                        };
+                        if !transferred_to_sub {
+                            if let Some(jfz) = jaw_face_z {
+                                if let Some(min_z) = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min) {
+                                    if min_z <= jfz + jaw_margin {
+                                        report.add_error(
+                                            "CNC-MT03",
+                                            "millturn_chuck_collision",
+                                            format!(
+                                                "Profile '{pname}' reaches Z={min_z:.2}mm, violating main chuck jaw face Z={jfz:.2}mm (+{jaw_margin:.1}mm margin)."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if op.kind.starts_with("bore_") {
+                            if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
+                                if current_bore_dia < mb - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_fit",
+                                        format!(
+                                            "Boring bar '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {current_bore_dia}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a prior centerline `drill` step wider than `min_bore` before boring."),
+                                    );
+                                }
+                            }
+                            if let Some(max_d) = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max) {
+                                current_bore_dia = current_bore_dia.max(max_d);
+                            }
+                        }
+                    }
+                    "groove" => {
+                        if !transferred_to_sub {
+                            if let (Some(zs), Some(jfz)) = (
+                                q_val(op.fields.get("z_start"), &[Dimension::Length]),
+                                jaw_face_z,
+                            ) {
+                                let w = q_val(op.fields.get("width"), &[Dimension::Length]).unwrap_or(3.0);
+                                if zs - w <= jfz + jaw_margin {
+                                    report.add_error(
+                                        "CNC-MT03",
+                                        "millturn_chuck_collision",
+                                        format!(
+                                            "Groove reaching Z={:.2}mm violates main chuck jaw face Z={jfz:.2}mm.",
+                                            zs - w
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "thread" => {
+                        if !transferred_to_sub {
+                            if let (Some(ze), Some(jfz)) = (
+                                q_val(op.fields.get("z_end"), &[Dimension::Length]),
+                                jaw_face_z,
+                            ) {
+                                if ze <= jfz + jaw_margin {
+                                    report.add_error(
+                                        "CNC-MT03",
+                                        "millturn_chuck_collision",
+                                        format!(
+                                            "Thread end Z={ze:.2}mm violates main chuck jaw face Z={jfz:.2}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "drill" => {
+                        let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                        let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
+                        if op.work_plane.is_none() && op.fields.get("at").is_none() {
+                            current_bore_dia = current_bore_dia.max(tdia);
+                        } else {
+                            let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                            for (x, y) in resolve_op_points(op, prog) {
+                                drilled_holes.insert(
+                                    (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64),
+                                    (tdia, depth),
+                                );
+                            }
+                        }
+                    }
+                    "tap" if op.work_plane.is_some() || op.fields.get("at").is_some() => {
+                        let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                        let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
+                        let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+                        let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.0);
+                        let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                        for (x, y) in resolve_op_points(op, prog) {
+                            let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                            match drilled_holes.get(&key) {
+                                None => report.add_error(
+                                    "CNC-M02",
+                                    "mill_tap_requires_pilot",
+                                    format!("Tap '{tool_name}' at ({x:.2}, {y:.2}) on plane '{wp_key}' has no preceding pilot drill."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    None,
+                                ),
+                                Some(&(_ddia, ddepth)) => {
+                                    let req = depth + lead * pitch;
+                                    if ddepth + 0.01 < req {
+                                        report.add_error(
+                                            "CNC-M03",
+                                            "mill_tap_blind_clearance",
+                                            format!("Tap depth ({depth:.2}mm) + lead ({:.2}mm) exceeds drilled depth ({ddepth:.2}mm).", lead * pitch),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

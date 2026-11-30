@@ -139,7 +139,7 @@ fn p_coolant() -> ParamSchema {
         Some("flood"),
         "flood",
         "Coolant delivery mode during cutting",
-        &["flood", "mist", "air", "off"],
+        &["flood", "through_spindle", "mist", "air", "off"],
     )
 }
 
@@ -189,6 +189,11 @@ pub fn build_schema() -> ClearncSchema {
                 name: "Fanuc ISO Mill".into(),
                 default: false,
             },
+            ControllerSchema {
+                id: "mazak_matrix_nexus2".into(),
+                name: "Mazak VCN-700D II (Matrix Nexus 2)".into(),
+                default: false,
+            },
         ],
     );
     controllers.insert(
@@ -210,6 +215,14 @@ pub fn build_schema() -> ClearncSchema {
                 default: false,
             },
         ],
+    );
+    controllers.insert(
+        "mill_turn".to_string(),
+        vec![ControllerSchema {
+            id: "mazak_integrex_i200st".into(),
+            name: "Mazak INTEGREX i-200ST (Matrix 2)".into(),
+            default: true,
+        }],
     );
 
     let units = vec![
@@ -1126,9 +1139,27 @@ pub fn build_schema() -> ClearncSchema {
         ),
     ];
 
+    // Add mill_turn part_transfer operation
+    let mut operations = operations;
+    operations.push(op(
+        "part_transfer",
+        "mill_turn",
+        "Transfer",
+        "Synchronize main & sub-spindles (M511), grip part in sub-chuck (M306), part off, and retract to Op 2 (G55)",
+        vec![
+            p("sub_grip_len", "length", true, Some("20mm"), "20mm", "Sub-spindle chuck grip length on transferred workpiece", &[]),
+            p("sync_rpm", "spindle_speed", false, Some("800 rpm"), "800 rpm", "Synchronized main/sub-spindle RPM during transfer", &[]),
+            p("part_off_tool", "tool", true, Some("cutoff"), "cutoff", "Parting/cutoff tool name from tools block", &[]),
+            p("at_z", "length", true, Some("-82mm"), "-82mm", "Z coordinate of parting cut along bar", &[]),
+            p("speed", "surface_speed", false, Some("110 m/min"), "110 m/min", "Cutting speed for part-off", &[]),
+            p("feed", "feed_rev", false, Some("0.08 mm/rev"), "0.08 mm/rev", "Part-off feed per revolution", &[]),
+            p_coolant(),
+        ],
+    ));
+
     ClearncSchema {
         spec_version: "v1".into(),
-        flavors: vec!["lathe".into(), "mill_3axis".into(), "mill_5axis".into()],
+        flavors: vec!["lathe".into(), "mill_3axis".into(), "mill_5axis".into(), "mill_turn".into()],
         controllers,
         units,
         transforms,
@@ -1146,7 +1177,7 @@ mod tests {
     fn schema_covers_all_lathe_mill3_ops_and_blocks() {
         let schema = build_schema();
         assert_eq!(schema.spec_version, "v1");
-        assert_eq!(schema.flavors, vec!["lathe", "mill_3axis", "mill_5axis"]);
+        assert_eq!(schema.flavors, vec!["lathe", "mill_3axis", "mill_5axis", "mill_turn"]);
 
         let lathe_ops: HashSet<&str> = schema
             .operations
@@ -1177,7 +1208,7 @@ mod tests {
             assert!(!entry.summary.is_empty(), "Empty summary for {}", entry.name);
             assert!(!entry.category.is_empty(), "Empty category for {}", entry.name);
             assert!(
-                matches!(entry.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "core"),
+                matches!(entry.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn" | "core"),
                 "Invalid flavor '{}' for {}",
                 entry.flavor,
                 entry.name
@@ -1205,7 +1236,8 @@ mod tests {
         assert!(json["operations"].as_array().unwrap().len() >= 30);
         assert!(json["blocks"].as_array().unwrap().len() >= 19);
         assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 2);
-        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 2);
+        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 3);
         assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 3);
+        assert!(json["controllers"]["mill_turn"].as_array().unwrap().len() == 1);
     }
 }

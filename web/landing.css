@@ -59,6 +59,10 @@
   --purple-bg: rgba(192, 132, 252, 0.14);
   --purple-border: rgba(192, 132, 252, 0.36);
 
+  --copper: #fb923c;
+  --copper-bg: rgba(251, 146, 60, 0.14);
+  --copper-border: rgba(251, 146, 60, 0.38);
+
   --grid-line: rgba(56, 189, 248, 0.055);
   --hero-glow: radial-gradient(ellipse 75% 55% at 50% -10%, rgba(56, 189, 248, 0.17), transparent 70%);
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
@@ -124,6 +128,10 @@
   --purple: #7c3aed;
   --purple-bg: rgba(124, 58, 237, 0.1);
   --purple-border: rgba(124, 58, 237, 0.3);
+
+  --copper: #c2410c;
+  --copper-bg: rgba(234, 88, 12, 0.1);
+  --copper-border: rgba(234, 88, 12, 0.32);
 
   --grid-line: rgba(2, 132, 199, 0.06);
   --hero-glow: radial-gradient(ellipse 75% 55% at 50% -10%, rgba(2, 132, 199, 0.12), transparent 70%);
@@ -900,11 +908,12 @@ pre code {
 /* ===== VISUAL SHOWCASE GALLERY ===== */
 .gallery-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 20px;
 }
 
 .gallery-card {
+  grid-column: span 2;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
@@ -914,8 +923,16 @@ pre code {
   transition: border-color var(--transition), transform var(--transition), box-shadow var(--transition);
 }
 
+.gallery-card.wide {
+  grid-column: span 3;
+}
+
 .gallery-card.featured {
   border-color: var(--purple-border);
+}
+
+.gallery-card.featured-millturn {
+  border-color: var(--copper-border);
 }
 
 .gallery-card:hover {
@@ -990,6 +1007,10 @@ pre code {
   color: var(--purple);
 }
 
+.gallery-tag.millturn {
+  color: var(--copper);
+}
+
 .gallery-body h3 {
   margin: 0 0 8px;
   font-size: 1.05rem;
@@ -1060,7 +1081,7 @@ pre code {
 
 .progress-fill {
   height: 100%;
-  width: 12.5%;
+  width: 11.1%;
   background: linear-gradient(90deg, var(--accent), var(--green));
   border-radius: 999px;
   transition: width 220ms ease;
@@ -1442,6 +1463,12 @@ pre code {
   background: var(--purple-bg);
   color: var(--purple);
   border-color: var(--purple-border);
+}
+
+.controller-flavor.millturn {
+  background: var(--copper-bg);
+  color: var(--copper);
+  border-color: var(--copper-border);
 }
 
 .controller-flavor.lathe {
@@ -1875,6 +1902,12 @@ pre code {
   border-color: var(--amber-border);
 }
 
+.release-tag.tag-millturn {
+  background: var(--copper-bg);
+  color: var(--copper);
+  border-color: var(--copper-border);
+}
+
 .release-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -2054,7 +2087,8 @@ pre code {
   }
 
   .gallery-card,
-  .gallery-card.featured {
+  .gallery-card.featured,
+  .gallery-card.wide {
     grid-column: span 1;
   }
 
