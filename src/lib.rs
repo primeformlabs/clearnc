@@ -548,7 +548,11 @@ mod tests {
 
     #[test]
     fn five_axis_examples_compile_simulate_and_verify_across_all_controllers() {
-        for ex_file in ["manifold_5sided_mill5.cnc", "impeller_hub_tube_mill5.cnc"] {
+        for ex_file in [
+            "manifold_5sided_mill5.cnc",
+            "impeller_hub_tube_mill5.cnc",
+            "aerospace_rib_head_table_mill5.cnc",
+        ] {
             let src = example(ex_file);
             for ctrl in ["fanuc_5axis", "mitsubishi_m80_5axis", "siemens_840d"] {
                 let res = compile_program_full(&src, Some(ctrl), None, None, None, Some("standard"));

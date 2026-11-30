@@ -332,8 +332,18 @@ pub fn post_mill5(
                     if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
                     if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
                     if rtcp_active {
-                        if let Some(a) = mv.a { w.push(format!("A{}", fmt_num(a))); }
-                        if let Some(b) = mv.b { if b.abs() > 1e-4 { w.push(format!("B{}", fmt_num(b))); } }
+                        if let Some(a) = mv.a {
+                            if a.abs() > 1e-4 || mv.b.map_or(true, |b| b.abs() <= 1e-4) {
+                                w.push(format!("A{}", fmt_num(a)));
+                            }
+                        }
+                        if let Some(b) = mv.b {
+                            if b.abs() > 1e-4 || mv.a.map_or(false, |a| a.abs() <= 1e-4) && b == 0.0 {
+                                if b.abs() > 1e-4 {
+                                    w.push(format!("B{}", fmt_num(b)));
+                                }
+                            }
+                        }
                         if let Some(c) = mv.c { w.push(format!("C{}", fmt_num(c))); }
                     }
                     if w.len() > 1 {
@@ -355,8 +365,18 @@ pub fn post_mill5(
                     if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
                     if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
                     if rtcp_active {
-                        if let Some(a) = mv.a { w.push(format!("A{}", fmt_num(a))); }
-                        if let Some(b) = mv.b { if b.abs() > 1e-4 { w.push(format!("B{}", fmt_num(b))); } }
+                        if let Some(a) = mv.a {
+                            if a.abs() > 1e-4 || mv.b.map_or(true, |b| b.abs() <= 1e-4) {
+                                w.push(format!("A{}", fmt_num(a)));
+                            }
+                        }
+                        if let Some(b) = mv.b {
+                            if b.abs() > 1e-4 || mv.a.map_or(false, |a| a.abs() <= 1e-4) && b == 0.0 {
+                                if b.abs() > 1e-4 {
+                                    w.push(format!("B{}", fmt_num(b)));
+                                }
+                            }
+                        }
                         if let Some(c) = mv.c { w.push(format!("C{}", fmt_num(c))); }
                     }
                     if g93_active {

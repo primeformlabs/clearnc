@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261130-16';
+} from './clearnc-cad.js?v=20261130-17';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -58,12 +58,15 @@ uniform vec2 uYaw;      // (cosY, sinY)
 uniform vec2 uPitch;    // (cosP, sinP)
 uniform vec4 uViewport; // (W, H, centerX, centerY)
 uniform vec2 uScaleSpan;// (scale, span)
+uniform mat3 uPartRot;
+uniform vec3 uPartPivot;
 
 varying vec3 vNorm;
 varying vec3 vColor;
 
 void main() {
-  vec3 r = aPos - uCenter;
+  vec3 pWorld = uPartPivot + uPartRot * (aPos - uPartPivot);
+  vec3 r = pWorld - uCenter;
   float x1 = r.x * uYaw.x - r.y * uYaw.y;
   float y1 = r.x * uYaw.y + r.y * uYaw.x;
   float y2 = y1 * uPitch.y + r.z * uPitch.x;
@@ -82,11 +85,12 @@ void main() {
 
   gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
 
-  // Transform normal into view space so lighting follows the camera nicely
-  float nx1 = aNorm.x * uYaw.x - aNorm.y * uYaw.y;
-  float ny1 = aNorm.x * uYaw.y + aNorm.y * uYaw.x;
-  float ny2 = ny1 * uPitch.y + aNorm.z * uPitch.x;
-  float nzEye = -(ny1 * uPitch.x - aNorm.z * uPitch.y);
+  // Transform normal by part rotation then into view space so lighting tracks tilted faces accurately
+  vec3 nWorld = uPartRot * aNorm;
+  float nx1 = nWorld.x * uYaw.x - nWorld.y * uYaw.y;
+  float ny1 = nWorld.x * uYaw.y + nWorld.y * uYaw.x;
+  float ny2 = ny1 * uPitch.y + nWorld.z * uPitch.x;
+  float nzEye = -(ny1 * uPitch.x - nWorld.z * uPitch.y);
   vNorm = normalize(vec3(nx1, ny2, nzEye));
   vColor = aColor;
 }
@@ -130,11 +134,14 @@ uniform vec2 uYaw;
 uniform vec2 uPitch;
 uniform vec4 uViewport;
 uniform vec2 uScaleSpan;
+uniform mat3 uPartRot;
+uniform vec3 uPartPivot;
 
 varying vec3 vColor;
 
 void main() {
-  vec3 r = aPos - uCenter;
+  vec3 pWorld = uPartPivot + uPartRot * (aPos - uPartPivot);
+  vec3 r = pWorld - uCenter;
   float x1 = r.x * uYaw.x - r.y * uYaw.y;
   float y1 = r.x * uYaw.y + r.y * uYaw.x;
   float y2 = y1 * uPitch.y + r.z * uPitch.x;
@@ -698,9 +705,226 @@ function appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, z0, z1, radBot, 
   }
 }
 
+const IDENTITY_MAT3 = new Float32Array([
+  1, 0, 0,
+  0, 1, 0,
+  0, 0, 1,
+]);
+
+/**
+ * Exact match with src/compiler_mill5.rs `work_plane_basis(A, B, C)`:
+ * R_wp = Rz(C) * Ry(B) * Rx(A). Returns columns [u, v, w].
+ */
+function workPlaneBasis(aDeg, bDeg, cDeg) {
+  const a = (aDeg || 0) * (Math.PI / 180);
+  const b = (bDeg || 0) * (Math.PI / 180);
+  const c = (cDeg || 0) * (Math.PI / 180);
+  const sa = Math.sin(a), ca = Math.cos(a);
+  const sb = Math.sin(b), cb = Math.cos(b);
+  const sc = Math.sin(c), cc = Math.cos(c);
+
+  const rot = (lx, ly, lz) => {
+    const x1 = lx;
+    const y1 = ly * ca - lz * sa;
+    const z1 = ly * sa + lz * ca;
+    const x2 = x1 * cb + z1 * sb;
+    const y2 = y1;
+    const z2 = -x1 * sb + z1 * cb;
+    return [x2 * cc - y2 * sc, x2 * sc + y2 * cc, z2];
+  };
+  return [rot(1, 0, 0), rot(0, 1, 0), rot(0, 0, 1)];
+}
+
+/**
+ * Compute column-major WebGL mat3 for the physical rotating table in Machine Kinematics View:
+ * - Trunnion (`trunnion_ac` / `trunnion_bc`): R_table = R_wp(A, B, C)^T = Rx(-A)*Ry(-B)*Rz(-C)
+ *   so R_table * t_w === [0, 0, 1] (spindle remains strictly vertical +Z).
+ * - Head-Table (`head_table_bc`): R_table = Rz(-C) (table spins in C while spindle head tilts in B).
+ * - Part View: Identity mat3.
+ */
+function buildTableRotMat3(viewMode, kinematics, aDeg, bDeg, cDeg) {
+  if (viewMode !== 'machine') return IDENTITY_MAT3;
+  const [u, v, w] = kinematics === 'head_table_bc'
+    ? workPlaneBasis(0, 0, cDeg)
+    : workPlaneBasis(aDeg, bDeg, cDeg);
+  // Transpose of R_wp = [u, v, w] has rows u^T, v^T, w^T -> column-major cols are [ux,vx,wx], [uy,vy,wy], [uz,vz,wz]
+  return new Float32Array([
+    u[0], v[0], w[0],
+    u[1], v[1], w[1],
+    u[2], v[2], w[2],
+  ]);
+}
+
+function transformPointMat3(m, pivot, x, y, z) {
+  const dx = x - pivot[0];
+  const dy = y - pivot[1];
+  const dz = z - pivot[2];
+  return [
+    pivot[0] + m[0] * dx + m[3] * dy + m[6] * dz,
+    pivot[1] + m[1] * dx + m[4] * dy + m[7] * dz,
+    pivot[2] + m[2] * dx + m[5] * dy + m[8] * dz,
+  ];
+}
+
+function transformVecMat3(m, vx, vy, vz) {
+  return [
+    m[0] * vx + m[3] * vy + m[6] * vz,
+    m[1] * vx + m[4] * vy + m[7] * vz,
+    m[2] * vx + m[5] * vy + m[8] * vz,
+  ];
+}
+
+/**
+ * Append a horizontal cylinder along X (axis='x') or Y (axis='y') for trunnion pivot journals.
+ */
+function appendAxisCylinderWithEdges3D(triVerts, edgeVerts, axis, c0, c1, uC, vC, rad, segs, r, g, b, er, eg, eb) {
+  const pushTri = (ax, ay, az, bx, by, bz, cxp, cyp, czp, nx, ny, nz) => {
+    triVerts.push(
+      ax, ay, az, nx, ny, nz, r, g, b,
+      bx, by, bz, nx, ny, nz, r, g, b,
+      cxp, cyp, czp, nx, ny, nz, r, g, b
+    );
+  };
+  const pt = (axVal, cosA, sinA, radVal) => {
+    if (axis === 'x') return [axVal, uC + cosA * radVal, vC + sinA * radVal];
+    return [uC + cosA * radVal, axVal, vC + sinA * radVal];
+  };
+  const nrm = (cosA, sinA) => (axis === 'x' ? [0, cosA, sinA] : [cosA, 0, sinA]);
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const ca0 = Math.cos(a0), sa0 = Math.sin(a0);
+    const ca1 = Math.cos(a1), sa1 = Math.sin(a1);
+    const cam = Math.cos((a0 + a1) * 0.5), sam = Math.sin((a0 + a1) * 0.5);
+    const p00 = pt(c0, ca0, sa0, rad);
+    const p01 = pt(c0, ca1, sa1, rad);
+    const p10 = pt(c1, ca0, sa0, rad);
+    const p11 = pt(c1, ca1, sa1, rad);
+    const n = nrm(cam, sam);
+    if (axis === 'x') {
+      pushTri(p00[0], p00[1], p00[2], p10[0], p10[1], p10[2], p11[0], p11[1], p11[2], n[0], n[1], n[2]);
+      pushTri(p00[0], p00[1], p00[2], p11[0], p11[1], p11[2], p01[0], p01[1], p01[2], n[0], n[1], n[2]);
+    } else {
+      pushTri(p00[0], p00[1], p00[2], p01[0], p01[1], p01[2], p11[0], p11[1], p11[2], n[0], n[1], n[2]);
+      pushTri(p00[0], p00[1], p00[2], p11[0], p11[1], p11[2], p10[0], p10[1], p10[2], n[0], n[1], n[2]);
+    }
+    edgeVerts.push(p00[0], p00[1], p00[2], er, eg, eb, p01[0], p01[1], p01[2], er, eg, eb);
+    edgeVerts.push(p10[0], p10[1], p10[2], er, eg, eb, p11[0], p11[1], p11[2], er, eg, eb);
+  }
+}
+
+/**
+ * Build WebGL solid + wireframe edge mesh for the STATIONARY 5-axis machine base/cradle
+ * rendered with uPartRot = Identity in Machine Kinematics View:
+ * - Trunnion A/C or B/C: dual flanking trunnion cradle stanchions, cylindrical pivot journals at z=baseZ,
+ *   and heavy lower cast-iron machine bed rail beneath the rotary swing envelope.
+ * - Head-Table B/C: stationary rotary table base housing + square machine bed platen beneath the spinning platter.
+ */
+function buildMill5MachineBaseMesh(M5, theme) {
+  const triVerts = [];
+  const edgeVerts = [];
+  const isLight = theme === 'light';
+  const er = isLight ? 0.14 : 0.08;
+  const eg = isLight ? 0.19 : 0.11;
+  const eb = isLight ? 0.27 : 0.16;
+  const rimR = isLight ? 0.28 : 0.44;
+  const rimG = isLight ? 0.35 : 0.52;
+  const rimB = isLight ? 0.45 : 0.65;
+
+  const [xMin, yMin, zMin] = M5.stock_min;
+  const [xMax, yMax] = M5.stock_max;
+  const cx = (xMin + xMax) * 0.5;
+  const cy = (yMin + yMax) * 0.5;
+  const stockW = Math.max(10, xMax - xMin);
+  const stockD = Math.max(10, yMax - yMin);
+
+  const fx = M5.fixture || {};
+  const fw = fx.size_xy?.[0] || Math.max(60, stockW * 1.12);
+  const fd = fx.size_xy?.[1] || Math.max(54, stockD * 1.12);
+  const baseZ = fx.base_z_mm != null ? fx.base_z_mm : (zMin - 32);
+  const trunDia = fx.trunnion_dia_mm || Math.max(fw, fd) * 1.65;
+  const trunR = Math.max(trunDia * 0.5, Math.max(fw, fd) * 0.68);
+  const kin = M5.kinematics || 'trunnion_ac';
+
+  if (kin === 'head_table_bc') {
+    // Stationary rotary base housing + fixed square machine bed platen directly under the spinning platter
+    const housingTop = baseZ - 14.4;
+    const housingBot = housingTop - 22.0;
+    const bedBot = housingBot - 11.0;
+    appendCylinderWithEdges3D(
+      triVerts, edgeVerts,
+      cx, cy, housingBot, housingTop,
+      trunR * 1.12, trunR * 1.07, 48,
+      0.16, 0.20, 0.26,
+      rimR, rimG, rimB
+    );
+    const bedHalf = trunR * 1.24;
+    appendBoxWithEdges3D(
+      triVerts, edgeVerts,
+      cx - bedHalf, cx + bedHalf,
+      cy - bedHalf, cy + bedHalf,
+      bedBot, housingBot,
+      0.13, 0.16, 0.22,
+      rimR, rimG, rimB
+    );
+    // Fixed C=0° front index reference bracket on stationary housing (-Y face)
+    appendBoxWithEdges3D(
+      triVerts, edgeVerts,
+      cx - 5, cx + 5,
+      cy - trunR * 1.15, cy - trunR * 1.02,
+      housingTop - 6, housingTop + 2,
+      0.22, 0.70, 0.92,
+      er, eg, eb
+    );
+  } else {
+    // Stationary trunnion cradle stanchions flanking ±X (trunnion_ac) or ±Y (trunnion_bc)
+    const clearance = 10.0;
+    const stThick = 20.0;
+    const stSpan = Math.max(38.0, trunR * 0.54);
+    const bedTop = baseZ - Math.max(54.0, trunR * 0.86);
+    const bedBot = bedTop - 13.0;
+    const stTop = baseZ + 14.0;
+    const journalR = 12.0;
+    const bodyR = 0.17, bodyG = 0.21, bodyB = 0.28;
+    const bedR = 0.13, bedG = 0.16, bedB = 0.22;
+    const jR = 0.36, jG = 0.42, jB = 0.50;
+
+    if (kin === 'trunnion_ac') {
+      const innerX = trunR + clearance;
+      const outerX = innerX + stThick;
+      // Left (-X) & Right (+X) stationary trunnion stanchion towers
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - outerX, cx - innerX, cy - stSpan * 0.5, cy + stSpan * 0.5, bedTop, stTop, bodyR, bodyG, bodyB, rimR, rimG, rimB);
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx + innerX, cx + outerX, cy - stSpan * 0.5, cy + stSpan * 0.5, bedTop, stTop, bodyR, bodyG, bodyB, rimR, rimG, rimB);
+      // Cylindrical horizontal A-axis trunnion pivot journals at z = baseZ
+      appendAxisCylinderWithEdges3D(triVerts, edgeVerts, 'x', cx - innerX, cx - trunR + 1.5, cy, baseZ, journalR, 20, jR, jG, jB, rimR, rimG, rimB);
+      appendAxisCylinderWithEdges3D(triVerts, edgeVerts, 'x', cx + trunR - 1.5, cx + innerX, cy, baseZ, journalR, 20, jR, jG, jB, rimR, rimG, rimB);
+      // Stationary cast-iron machine base rail connecting both stanchions
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - outerX - 8, cx + outerX + 8, cy - stSpan * 0.68, cy + stSpan * 0.68, bedBot, bedTop, bedR, bedG, bedB, rimR, rimG, rimB);
+    } else {
+      const innerY = trunR + clearance;
+      const outerY = innerY + stThick;
+      // Front (-Y) & Rear (+Y) stationary trunnion stanchion towers (B-axis runs along Y)
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - stSpan * 0.5, cx + stSpan * 0.5, cy - outerY, cy - innerY, bedTop, stTop, bodyR, bodyG, bodyB, rimR, rimG, rimB);
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - stSpan * 0.5, cx + stSpan * 0.5, cy + innerY, cy + outerY, bedTop, stTop, bodyR, bodyG, bodyB, rimR, rimG, rimB);
+      // Cylindrical horizontal B-axis trunnion pivot journals at z = baseZ
+      appendAxisCylinderWithEdges3D(triVerts, edgeVerts, 'y', cy - innerY, cy - trunR + 1.5, cx, baseZ, journalR, 20, jR, jG, jB, rimR, rimG, rimB);
+      appendAxisCylinderWithEdges3D(triVerts, edgeVerts, 'y', cy + trunR - 1.5, cy + innerY, cx, baseZ, journalR, 20, jR, jG, jB, rimR, rimG, rimB);
+      // Stationary machine base rail connecting both stanchions
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - stSpan * 0.68, cx + stSpan * 0.68, cy - outerY - 8, cy + outerY + 8, bedBot, bedTop, bedR, bedG, bedB, rimR, rimG, rimB);
+    }
+  }
+
+  return {
+    triData: new Float32Array(triVerts),
+    triCount: triVerts.length / 9,
+    edgeData: new Float32Array(edgeVerts),
+    edgeCount: edgeVerts.length / 6,
+  };
+}
+
 /**
  * Build WebGL solid + wireframe edge mesh for 5-axis workholding (dovetail_vise, five_axis_vise,
- * riser, pyramid, zero_point_chuck) mounted on a circular 5-axis trunnion rotary platter.
+ * riser, pyramid, zero_point_chuck) mounted on the rotating circular 5-axis rotary platter.
  */
 function buildMill5FixtureMesh(M5, theme) {
   const triVerts = [];
@@ -772,20 +996,15 @@ function buildMill5FixtureMesh(M5, theme) {
     );
   }
 
-  // Subtle trunnion cradle yoke ears (on ±X for trunnion_ac, ±Y for trunnion_bc)
-  const kin = M5.kinematics || 'trunnion_ac';
-  if (kin === 'trunnion_ac' || kin === 'trunnion_bc') {
-    const earW = 12, earD = 26, earH = 18;
-    const earZ0 = platterBot - 6;
-    const earZ1 = earZ0 + earH;
-    if (kin === 'trunnion_ac') {
-      appendBoxWithEdges3D(triVerts, edgeVerts, cx - trunR - earW - 2, cx - trunR - 2, cy - earD * 0.5, cy + earD * 0.5, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
-      appendBoxWithEdges3D(triVerts, edgeVerts, cx + trunR + 2, cx + trunR + earW + 2, cy - earD * 0.5, cy + earD * 0.5, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
-    } else {
-      appendBoxWithEdges3D(triVerts, edgeVerts, cx - earD * 0.5, cx + earD * 0.5, cy - trunR - earW - 2, cy - trunR - 2, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
-      appendBoxWithEdges3D(triVerts, edgeVerts, cx - earD * 0.5, cx + earD * 0.5, cy + trunR + 2, cy + trunR + earW + 2, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
-    }
-  }
+  // Bright cyan C=0° index notch block on the front (-Y) platter perimeter so rotary C-spin is unmistakable
+  appendBoxWithEdges3D(
+    triVerts, edgeVerts,
+    cx - 4.5, cx + 4.5,
+    cy - trunR - 1.5, cy - trunR + 7.5,
+    baseZ - 3.5, baseZ + 0.6,
+    0.22, 0.74, 0.97,
+    er, eg, eb
+  );
 
   // 2. 5-Axis Workholding Fixture Body & Clamping Jaws (baseZ -> topZ)
   const bodyTopZ = Math.min(zMin - 0.15, Math.max(baseZ + 6, topZ - 6));
@@ -864,6 +1083,7 @@ export class ClearNCVisualizer {
     this.theme = options.theme || 'dark';
     this.resolution = options.resolution || 'high';
     this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
+    this.mill5View = 'machine'; // 'machine' | 'part'
     this.latheView = '2d';   // '2d' | '3d'
     this.setupIdx = 0;
 
@@ -920,6 +1140,8 @@ export class ClearNCVisualizer {
     this._glEdgeVbo = null;
     this._glFixtureVbo = null;
     this._glFixtureEdgeVbo = null;
+    this._glBaseVbo = null;
+    this._glBaseEdgeVbo = null;
     this._glLoc = null;
     this._glLineLoc = null;
     this._glVertexCount = 0;
@@ -928,6 +1150,9 @@ export class ClearNCVisualizer {
     this._glFixtureVertexCount = 0;
     this._glFixtureEdgeCount = 0;
     this._glFixtureKey = '';
+    this._glBaseVertexCount = 0;
+    this._glBaseEdgeCount = 0;
+    this._glBaseKey = '';
 
     this._buildDom();
     this._initWebGL();
@@ -958,6 +1183,10 @@ export class ClearNCVisualizer {
               <option value="high" selected>Volumetric: High</option>
               <option value="ultra">Volumetric: Ultra</option>
             </select>
+            <div class="viz-seg" data-el="mill5-view" role="group" aria-label="5-Axis Kinematics View Mode" style="display:none;">
+              <button type="button" class="viz-btn active" data-m5view="machine" title="Machine Kinematics View: turntable tilts/spins under vertical spindle (Trunnion) or spins in C while head tilts in B (Head-Table)">Machine View</button>
+              <button type="button" class="viz-btn" data-m5view="part" title="Part-Fixed View: keep workpiece upright while cutter orbits around part">Part View</button>
+            </div>
             <div class="viz-seg" data-el="lathe-view" role="group" aria-label="Lathe View Mode" style="display:none;">
               <button type="button" class="viz-btn active" data-lview="2d">2D Section</button>
               <button type="button" class="viz-btn" data-lview="3d">3D Cutaway</button>
@@ -1042,6 +1271,7 @@ export class ClearNCVisualizer {
     this.camerasEl = q('[data-el="viz-cameras"]');
     this.renderModeEl = q('[data-el="render-mode"]');
     this.mill5ResEl = q('[data-el="mill5-res"]');
+    this.mill5ViewEl = q('[data-el="mill5-view"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
     this.stageEl = q('.viz-stage');
     this.glCanvas = q('.viz-webgl');
@@ -1128,6 +1358,8 @@ export class ClearNCVisualizer {
       this._glEdgeVbo = gl.createBuffer();
       this._glFixtureVbo = gl.createBuffer();
       this._glFixtureEdgeVbo = gl.createBuffer();
+      this._glBaseVbo = gl.createBuffer();
+      this._glBaseEdgeVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -1137,6 +1369,8 @@ export class ClearNCVisualizer {
         uPitch: gl.getUniformLocation(prog, 'uPitch'),
         uViewport: gl.getUniformLocation(prog, 'uViewport'),
         uScaleSpan: gl.getUniformLocation(prog, 'uScaleSpan'),
+        uPartRot: gl.getUniformLocation(prog, 'uPartRot'),
+        uPartPivot: gl.getUniformLocation(prog, 'uPartPivot'),
       };
       if (lineProg) {
         this._glLineLoc = {
@@ -1147,6 +1381,8 @@ export class ClearNCVisualizer {
           uPitch: gl.getUniformLocation(lineProg, 'uPitch'),
           uViewport: gl.getUniformLocation(lineProg, 'uViewport'),
           uScaleSpan: gl.getUniformLocation(lineProg, 'uScaleSpan'),
+          uPartRot: gl.getUniformLocation(lineProg, 'uPartRot'),
+          uPartPivot: gl.getUniformLocation(lineProg, 'uPartPivot'),
         };
       }
     } catch (_e) {
@@ -1186,6 +1422,20 @@ export class ClearNCVisualizer {
         this._glMeshKey = '';
         this.onResolutionChange(nextRes);
       }
+    });
+
+    this.mill5ViewEl.querySelectorAll('[data-m5view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.m5view === 'part' ? 'part' : 'machine';
+        if (next === this.mill5View) return;
+        this.mill5View = next;
+        this._glBaseKey = '';
+        this.mill5ViewEl.querySelectorAll('[data-m5view]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.m5view === this.mill5View);
+        });
+        this._updateChrome();
+        this.render();
+      });
     });
 
     this.latheViewEl.querySelectorAll('[data-lview]').forEach((btn) => {
@@ -1328,6 +1578,7 @@ export class ClearNCVisualizer {
     this.theme = theme === 'light' ? 'light' : 'dark';
     this._glMeshKey = '';
     this._glFixtureKey = '';
+    this._glBaseKey = '';
     this.render();
   }
 
@@ -1344,6 +1595,7 @@ export class ClearNCVisualizer {
     this._carveCacheData = null;
     this._glMeshKey = '';
     this._glFixtureKey = '';
+    this._glBaseKey = '';
     this.focusedCollision = null;
     if (!preservePosition) {
       this._confirmedCheckpoints.clear();
@@ -1895,6 +2147,12 @@ export class ClearNCVisualizer {
         this.mill5ResEl.value = this.resolution;
       }
     }
+    if (this.mill5ViewEl) {
+      this.mill5ViewEl.style.display = isMill5 ? 'inline-flex' : 'none';
+      this.mill5ViewEl.querySelectorAll('[data-m5view]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.m5view === this.mill5View);
+      });
+    }
     this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
     const legProbe = this.hostEl.querySelector('[data-leg="probe"]');
     const legRtcp = this.hostEl.querySelector('[data-leg="rtcp"]');
@@ -1902,12 +2160,18 @@ export class ClearNCVisualizer {
     if (legRtcp) legRtcp.style.display = isMill5 ? 'inline-flex' : 'none';
 
     const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
+    const kinLabel = setup?.mill5?.kinematics === 'head_table_bc'
+      ? 'Head-Table B/C'
+      : setup?.mill5?.kinematics === 'trunnion_bc'
+        ? 'Trunnion B/C'
+        : 'Trunnion A/C';
+    const viewLabel = this.mill5View === 'part' ? 'Part View' : 'Machine View';
     const glTag = is3D && this.gl
-      ? (isMill5 ? '5-Axis Volumetric · ' : usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ')
+      ? (isMill5 ? `${kinLabel} · ${viewLabel} · ` : usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ')
       : '';
     const gridTag =
       isMill5 && setup?.mill5
-        ? `${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · ${(setup.mill5.kinematics || '5x').replace(/_/g, ' ')} · `
+        ? `${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · `
         : usingCad
           ? 'Exact B-Rep · '
           : !isLathe && setup?.mill
@@ -2085,7 +2349,12 @@ export class ClearNCVisualizer {
             ? `B ${Number(rot[1] || 0).toFixed(1)}°   C ${Number(rot[2] || 0).toFixed(1)}°`
             : `A ${Number(rot[0] || 0).toFixed(1)}°   B ${Number(rot[1] || 0).toFixed(1)}°   C ${Number(rot[2] || 0).toFixed(1)}°`;
         const wpName = extra5x?.workPlane || seg.work_plane || (seg.op_kind === 'sampled_5axis' ? 'RTCP 5-Axis' : 'G54 (+Z)');
-        this.hudRotaryEl.innerHTML = `<span>${esc(rotStr)}</span><span class="viz-hud-wp-pill">${esc(wpName)}</span>`;
+        const kinNice = kin === 'head_table_bc' ? 'Head-Table B/C' : kin === 'trunnion_bc' ? 'Trunnion B/C' : 'Trunnion A/C';
+        const modeNice = this.mill5View === 'part' ? 'Part View' : 'Machine View';
+        this.hudRotaryEl.innerHTML =
+          `<span>${esc(rotStr)}</span>` +
+          `<span class="viz-hud-wp-pill">${esc(wpName)}</span>` +
+          `<span class="viz-hud-wp-pill">${esc(kinNice)} · ${esc(modeNice)}</span>`;
         this.hudRotaryEl.style.display = 'flex';
       }
     } else {
@@ -2663,10 +2932,17 @@ export class ClearNCVisualizer {
 
   /* ===== SHARED WEBGL SOLID + CRISP CAD EDGES PASS ===== */
 
-  _drawGlScene(cam, triVbo, triCount, edgeVbo, edgeCount, fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount) {
+  _drawGlScene(
+    cam,
+    triVbo, triCount, edgeVbo, edgeCount,
+    fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount,
+    baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0
+  ) {
     const gl = this.gl;
     if (!gl) return;
     const { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span } = cam;
+    const partRot = cam.partRot || IDENTITY_MAT3;
+    const partPivot = cam.partPivot || [0, 0, 0];
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -2682,6 +2958,8 @@ export class ClearNCVisualizer {
     gl.uniform2f(this._glLoc.uPitch, cosP, sinP);
     gl.uniform4f(this._glLoc.uViewport, W, H, centerX, centerY);
     gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
+    gl.uniformMatrix3fv(this._glLoc.uPartRot, false, partRot);
+    gl.uniform3f(this._glLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
 
     const triStride = 9 * 4;
     gl.enableVertexAttribArray(this._glLoc.aPos);
@@ -2704,10 +2982,23 @@ export class ClearNCVisualizer {
       gl.drawArrays(gl.TRIANGLES, 0, fxTriCount);
     }
 
+    // Stationary machine base / trunnion cradle stanchions (uPartRot = Identity)
+    if (baseTriVbo && baseTriCount > 0) {
+      gl.uniformMatrix3fv(this._glLoc.uPartRot, false, IDENTITY_MAT3);
+      gl.uniform3f(this._glLoc.uPartPivot, 0, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, baseTriVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, baseTriCount);
+    }
+
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
     // Crisp Dark CAD B-Rep Feature Edges in the SAME hardware depth buffer!
-    if (this._glLineProg && this._glLineLoc && ((edgeVbo && edgeCount > 0) || (fxEdgeVbo && fxEdgeCount > 0))) {
+    const hasRotatingEdges = (edgeVbo && edgeCount > 0) || (fxEdgeVbo && fxEdgeCount > 0);
+    const hasBaseEdges = baseEdgeVbo && baseEdgeCount > 0;
+    if (this._glLineProg && this._glLineLoc && (hasRotatingEdges || hasBaseEdges)) {
       gl.disableVertexAttribArray(this._glLoc.aNorm);
       gl.useProgram(this._glLineProg);
       gl.uniform3f(this._glLineLoc.uCenter, cx, cy, cz);
@@ -2720,18 +3011,30 @@ export class ClearNCVisualizer {
       gl.enableVertexAttribArray(this._glLineLoc.aPos);
       gl.enableVertexAttribArray(this._glLineLoc.aColor);
 
-      if (edgeVbo && edgeCount > 0) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, edgeVbo);
-        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
-        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
-        gl.drawArrays(gl.LINES, 0, edgeCount);
+      if (hasRotatingEdges) {
+        gl.uniformMatrix3fv(this._glLineLoc.uPartRot, false, partRot);
+        gl.uniform3f(this._glLineLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
+        if (edgeVbo && edgeCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, edgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, edgeCount);
+        }
+        if (fxEdgeVbo && fxEdgeCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, fxEdgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, fxEdgeCount);
+        }
       }
 
-      if (fxEdgeVbo && fxEdgeCount > 0) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, fxEdgeVbo);
+      if (hasBaseEdges) {
+        gl.uniformMatrix3fv(this._glLineLoc.uPartRot, false, IDENTITY_MAT3);
+        gl.uniform3f(this._glLineLoc.uPartPivot, 0, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, baseEdgeVbo);
         gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
         gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
-        gl.drawArrays(gl.LINES, 0, fxEdgeCount);
+        gl.drawArrays(gl.LINES, 0, baseEdgeCount);
       }
     }
   }
@@ -3019,20 +3322,25 @@ export class ClearNCVisualizer {
     const [xMin, yMin, zMin] = M5.stock_min;
     const [xMax, yMax, zMax] = M5.stock_max;
     const fx = M5.fixture || {};
+    const kin = M5.kinematics || 'trunnion_ac';
+    const isMachineView = this.mill5View !== 'part';
     const fxBaseZ = fx.base_z_mm != null ? fx.base_z_mm : (zMin - 32);
     const platterBot = fxBaseZ - 20;
     const trunDia = fx.trunnion_dia_mm || Math.max(xMax - xMin, yMax - yMin) * 1.5;
 
     const cx = (xMin + xMax) * 0.5;
     const cy = (yMin + yMax) * 0.5;
-    // Shift camera center subtly downward to frame both the 5-axis part AND its vise/trunnion platter cleanly
-    const cz = (platterBot * 0.38 + zMin * 0.12 + zMax * 0.50);
+    const partPivot = [cx, cy, fxBaseZ];
+    // Frame both the tilted part + rotary platter + stationary machine cradle + vertical/tilting spindle cleanly
+    const cz = isMachineView
+      ? (fxBaseZ + (zMax - fxBaseZ) * 0.34)
+      : (platterBot * 0.38 + zMin * 0.12 + zMax * 0.50);
     const span = Math.max(
-      (xMax - xMin) * 1.15,
-      (yMax - yMin) * 1.15,
-      (zMax - platterBot) * 1.12,
-      trunDia * 0.78,
-      60
+      (xMax - xMin) * 1.22,
+      (yMax - yMin) * 1.22,
+      (zMax - platterBot) * (isMachineView ? 1.32 : 1.12),
+      trunDia * (isMachineView ? 1.16 : 0.78),
+      75
     );
 
     let toolPos = [cx, cy, zMax + 30];
@@ -3054,11 +3362,34 @@ export class ClearNCVisualizer {
       const az = lerp(a0[2], a1[2], t);
       const al = Math.hypot(ax, ay, az) || 1;
       toolAxis = [ax / al, ay / al, az / al];
-      if (Array.isArray(activeSeg.rotary_deg)) {
-        rotaryDeg = activeSeg.rotary_deg;
+
+      // Smoothly interpolate rotary angles (A, B, C) across segments during playback & scrubbing
+      const rot1 = Array.isArray(activeSeg.rotary_deg) ? activeSeg.rotary_deg : [0, 0, 0];
+      const prevSeg = activeIdx > 0 ? segs[activeIdx - 1] : null;
+      const rot0 = Array.isArray(prevSeg?.rotary_deg) ? prevSeg.rotary_deg : rot1;
+      if (fullCount < total) {
+        rotaryDeg = [
+          lerp(rot0[0] || 0, rot1[0] || 0, t),
+          lerp(rot0[1] || 0, rot1[1] || 0, t),
+          lerp(rot0[2] || 0, rot1[2] || 0, t),
+        ];
+      } else {
+        rotaryDeg = [rot1[0] || 0, rot1[1] || 0, rot1[2] || 0];
       }
       activeWpName = activeSeg.work_plane || null;
     }
+
+    // Exact table rotation matrix matching compiler_mill5::work_plane_basis(A, B, C):
+    // - Trunnion A/C or B/C: R_table = R_wp(A,B,C)^T -> tilts/spins platter+vise+part so spindle stays strictly +Z
+    // - Head-Table B/C: R_table = Rz(-C) -> spins platter+part in C while spindle head tilts in B
+    // - Part View: Identity
+    const partRot = buildTableRotMat3(
+      this.mill5View,
+      kin,
+      rotaryDeg[0],
+      rotaryDeg[1],
+      rotaryDeg[2]
+    );
 
     this._updateHud(setup, activeSeg, toolPos, total, {
       rotary: rotaryDeg,
@@ -3071,8 +3402,9 @@ export class ClearNCVisualizer {
     const sinP = Math.sin(this.pitch);
     const scale = (Math.min(W, H) * 0.62 / span) * this.millZoom;
     const centerX = W * 0.5 + this.millPanX;
-    const centerY = H * 0.52 + this.millPanY;
+    const centerY = H * 0.54 + this.millPanY;
 
+    // Project a point already in MACHINE frame
     const project = (x, y, z) => {
       const rx = x - cx;
       const ry = y - cy;
@@ -3084,10 +3416,17 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
+    // Project a point in WORKPIECE frame (rotated with the physical table around partPivot)
+    const projectPart = (x, y, z) => {
+      if (!isMachineView) return project(x, y, z);
+      const mp = transformPointMat3(partRot, partPivot, x, y, z);
+      return project(mp[0], mp[1], mp[2]);
+    };
+
     const decoded = this._getDecodedMill5Voxels(M5);
     const curVoxels = this._getMill5VoxelsAt(setup, fullCount);
 
-    // 1. Hardware WebGL 3D Volumetric Voxel Solid + 5-Axis Vise/Riser & Trunnion Platter
+    // 1. Hardware WebGL 3D Volumetric Voxel Solid + Rotating Platter/Vise + Stationary Cradle/Bed
     if (useWebGL && this.gl && curVoxels) {
       const gl = this.gl;
       const meshKey = `m5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
@@ -3104,7 +3443,7 @@ export class ClearNCVisualizer {
         'm5fx',
         this.setupIdx,
         this.theme,
-        M5.kinematics || '',
+        kin,
         fx.fixture_type || '',
         fx.base_z_mm ?? '',
         fx.top_z_mm ?? '',
@@ -3123,16 +3462,35 @@ export class ClearNCVisualizer {
         this._glFixtureKey = fixtureKey;
       }
 
+      const baseKey = isMachineView ? `m5base|${fixtureKey}` : 'none';
+      if (this._glBaseKey !== baseKey) {
+        if (isMachineView) {
+          const baseBuilt = buildMill5MachineBaseMesh(M5, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glBaseVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, baseBuilt.triData, gl.STATIC_DRAW);
+          this._glBaseVertexCount = baseBuilt.triCount;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glBaseEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, baseBuilt.edgeData, gl.STATIC_DRAW);
+          this._glBaseEdgeCount = baseBuilt.edgeCount;
+        } else {
+          this._glBaseVertexCount = 0;
+          this._glBaseEdgeCount = 0;
+        }
+        this._glBaseKey = baseKey;
+      }
+
       this._drawGlScene(
-        { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
+        { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span, partRot, partPivot },
         this._glVbo, this._glVertexCount,
         null, 0,
         this._glFixtureVbo, this._glFixtureVertexCount,
-        this._glFixtureEdgeVbo, this._glFixtureEdgeCount
+        this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
+        isMachineView ? this._glBaseVbo : null, isMachineView ? this._glBaseVertexCount : 0,
+        isMachineView ? this._glBaseEdgeVbo : null, isMachineView ? this._glBaseEdgeCount : 0
       );
     }
 
-    // 2. Raw Stock Wireframe Ghost (cylinder/tube ring outline or bounding box)
+    // 2. Raw Stock Wireframe Ghost (rotates with workpiece!)
     if (this.showStockGhost) {
       const ghostStroke = isDark ? 'rgba(148, 163, 184, 0.30)' : 'rgba(71, 85, 105, 0.32)';
       if (M5.stock_form === 'cylinder' || M5.stock_form === 'tube') {
@@ -3145,7 +3503,7 @@ export class ClearNCVisualizer {
           ctx.beginPath();
           for (let k = 0; k <= 36; k++) {
             const ang = (k / 36) * Math.PI * 2;
-            const pt = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zRing);
+            const pt = projectPart(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zRing);
             if (k === 0) ctx.moveTo(pt[0], pt[1]);
             else ctx.lineTo(pt[0], pt[1]);
           }
@@ -3153,8 +3511,8 @@ export class ClearNCVisualizer {
         }
         for (let k = 0; k < 4; k++) {
           const ang = (k / 4) * Math.PI * 2;
-          const pA = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMin);
-          const pB = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMax);
+          const pA = projectPart(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMin);
+          const pB = projectPart(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMax);
           ctx.beginPath();
           ctx.moveTo(pA[0], pA[1]);
           ctx.lineTo(pB[0], pB[1]);
@@ -3162,11 +3520,11 @@ export class ClearNCVisualizer {
         }
         ctx.restore();
       } else {
-        this._drawWireBox3D(ctx, project, xMin, xMax, yMin, yMax, zMin, zMax, ghostStroke);
+        this._drawWireBox3D(ctx, projectPart, xMin, xMax, yMin, yMax, zMin, zMax, ghostStroke);
       }
     }
 
-    // 3. 3D 5-Axis Toolpaths (cuts, simultaneous 5-axis, drills, rapids, crashes)
+    // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
@@ -3177,8 +3535,8 @@ export class ClearNCVisualizer {
 
       const isCurrent = i === fullCount && fullCount < total;
       const tEnd = isCurrent ? frac : 1;
-      const p0 = project(s.from[0], s.from[1], s.from[2]);
-      const p1 = project(
+      const p0 = projectPart(s.from[0], s.from[1], s.from[2]);
+      const p1 = projectPart(
         lerp(s.from[0], s.to[0], tEnd),
         lerp(s.from[1], s.to[1], tEnd),
         lerp(s.from[2], s.to[2], tEnd)
@@ -3221,25 +3579,42 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay
-    this._drawMill5WorkPlaneOverlay(ctx, project, M5, activeWpName, isDark);
+    // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay (rotates with workpiece!)
+    this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
 
-    // 5. Oriented 3D 5-Axis Cutter + Stepped Collet / Tool Holder along active tool_axis
+    // 5. Oriented 3D 5-Axis Cutter + Stepped Collet / Tool Holder + Spindle Nose
+    //    - Trunnion Machine View: tip transformed by R_table, spindle/holder strictly vertical (0, 0, +1)!
+    //    - Head-Table Machine View: tip & axis transformed by Rz(-C) so spindle head tilts in B!
+    //    - Part View: workpiece fixed upright, tool orbits along toolAxis.
     if (activeSeg && activeSeg.kind !== 'pause') {
       const tInfo = setup.tools?.[activeSeg.tool_name];
-      this._drawOrientedTool5Axis(ctx, project, toolPos, toolAxis, tInfo, activeSeg, isDark);
+      const tipMachine = isMachineView
+        ? transformPointMat3(partRot, partPivot, toolPos[0], toolPos[1], toolPos[2])
+        : toolPos;
+      let axisMachine = toolAxis;
+      if (isMachineView) {
+        if (kin === 'head_table_bc') {
+          const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
+          const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
+          axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
+        } else {
+          // Physical trunnion machine: spindle axis is strictly vertical machine +Z!
+          axisMachine = [0, 0, 1];
+        }
+      }
+      this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, tInfo, activeSeg, isDark, isMachineView);
     }
 
-    // 6. Pulsing Red 3D Crash Markers
+    // 6. Pulsing Red 3D Crash Markers (rotates with workpiece!)
     const setupColls = (this.simulation.collisions || []).filter(
       (c) => c.setup_index === setup.setup_index
     );
     for (const c of setupColls) {
-      const p = project(c.x || 0, c.y || 0, c.z || 0);
+      const p = projectPart(c.x || 0, c.y || 0, c.z || 0);
       this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
     }
 
-    // 7. Mini XYZ Triad
+    // 7. Mini XYZ Triad (machine frame)
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
   }
 
@@ -3247,7 +3622,7 @@ export class ClearNCVisualizer {
    * Render a 3D oriented milling cutter + shank + tapered collet + stepped tool holder
    * aligned strictly along unit vector `axis = [ax, ay, az]` (tip -> spindle).
    */
-  _drawOrientedTool5Axis(ctx, project, tipPos, axis, tInfo, activeSeg, isDark) {
+  _drawOrientedTool5Axis(ctx, project, tipPos, axis, tInfo, activeSeg, isDark, showSpindleNose = false) {
     const [px, py, pz] = tipPos;
     const [ax, ay, az] = axis;
 
@@ -3398,6 +3773,15 @@ export class ClearNCVisualizer {
       bodyDark: '#0f172a', bodyMid: '#334155', bodyLight: '#64748b',
       capFar: '#1e293b', capNear: '#475569', stroke: isDark ? 'rgba(148,163,184,0.65)' : 'rgba(15,23,42,0.85)',
     });
+    // Machine spindle nose housing collar above tool holder in Machine Kinematics View
+    if (showSpindleNose) {
+      const spStart = reach + holderLen;
+      sections.push({
+        h0: spStart, h1: spStart + 18, r0: holderR * 1.48, r1: holderR * 1.56,
+        bodyDark: '#0b1120', bodyMid: '#1e293b', bodyLight: '#475569',
+        capFar: '#0f172a', capNear: '#334155', stroke: isDark ? 'rgba(56,189,248,0.65)' : 'rgba(15,23,42,0.85)',
+      });
+    }
 
     // Depth-sort sections far-to-near so 3D tool occlusion is exact from every viewing angle!
     for (const sec of sections) {
