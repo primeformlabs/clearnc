@@ -1975,44 +1975,119 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         &op.transform,
                                         cut_dir,
                                     );
+                                    // In a polygon pocket that isn't convex, a straight move between
+                                    // rings, or a helix about a ring's centroid, can cross the walls:
+                                    // each is checked against them.
+                                    let keep = tr + leave_w;
+                                    let wall_poly: Option<Vec<(f64, f64)>> = plain_polygon(cont)
+                                        .map(|raw| {
+                                            raw.iter()
+                                                .map(|&(x, y)| op.transform.apply_xy(x, y))
+                                                .collect()
+                                        });
+                                    let wall = wall_poly.as_deref();
+                                    // A helix into a ring: about its centroid where there is room
+                                    // for it, else where in the ring there is most, narrowed to fit.
+                                    let helix =
+                                        |ring: &ContourPath2D| -> Option<((f64, f64), f64)> {
+                                            if !(use_helix && req_helix_r > 0.2) {
+                                                return None;
+                                            }
+                                            let c = ring.centroid();
+                                            let Some(w) = wall else {
+                                                return Some((c, req_helix_r));
+                                            };
+                                            if point_inside_polygon(c, w)
+                                                && point_clearance(c, w) >= keep + req_helix_r
+                                            {
+                                                return Some((c, req_helix_r));
+                                            }
+                                            let (spot, room) = helix_spot(ring, w);
+                                            let r = req_helix_r.min(room - keep - 0.05);
+                                            (r > 0.2).then_some((spot, r))
+                                        };
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                        if let Some(first_ring) = rings.first() {
-                                            let (cx, cy) = first_ring.centroid();
-                                            if use_helix && req_helix_r > 0.2 {
-                                                moves.push(Move { kind: "rapid".into(), x: Some(cx + req_helix_r), y: Some(cy), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move {
-                                                    kind: "arc_ccw".into(),
-                                                    x: Some(cx + req_helix_r),
-                                                    y: Some(cy),
-                                                    z: Some(z_next),
-                                                    i: Some(-req_helix_r),
-                                                    j: Some(0.0),
-                                                    feed: Some(plunge_feed),
-                                                    feed_mode: Some("mm_min".into()),
-                                                    ..base.clone()
-                                                });
-                                            } else {
-                                                moves.push(Move { kind: "rapid".into(), x: Some(first_ring.start.0), y: Some(first_ring.start.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                            }
-                                            for (r_idx, ring) in rings.iter().enumerate() {
-                                                if r_idx > 0 || (use_helix && req_helix_r > 0.2) {
-                                                    moves.push(Move {
-                                                        kind: "linear".into(),
-                                                        x: Some(ring.start.0),
-                                                        y: Some(ring.start.1),
-                                                        z: Some(z_next),
-                                                        feed: Some(feed),
-                                                        feed_mode: Some("mm_min".into()),
-                                                        ..base.clone()
-                                                    });
+                                        if !rings.is_empty() {
+                                            let mut at: Option<(f64, f64)> = None;
+                                            for ring in &rings {
+                                                // Along the floor from `p` to the ring's start, or to
+                                                // its point nearest `p` where the start is much further,
+                                                // when that keeps clear of the walls.
+                                                let reach = |p: (f64, f64)| {
+                                                    let Some(w) = wall else {
+                                                        return Some(ring.clone());
+                                                    };
+                                                    let near = ring.starting_nearest(p);
+                                                    let far = |q: (f64, f64)| {
+                                                        (q.0 - p.0).hypot(q.1 - p.1)
+                                                    };
+                                                    if far(ring.start)
+                                                        <= far(near.start) + 2.0 * step_over_mm
+                                                        && link_keeps_clear(p, ring.start, w, keep)
+                                                    {
+                                                        return Some(ring.clone());
+                                                    }
+                                                    link_keeps_clear(p, near.start, w, keep)
+                                                        .then_some(near)
+                                                };
+                                                // The cutter stays down only to go on to the ring around
+                                                // the one it cut: one beside it is in a part of the pocket
+                                                // not yet opened at this depth, entered afresh.
+                                                let around = |p: &(f64, f64)| {
+                                                    wall.is_none()
+                                                        || point_inside_polygon(*p, &ring.outline())
+                                                };
+                                                let mut path = at.filter(around).and_then(reach);
+                                                if path.is_none() {
+                                                    // Entering afresh: lift off the floor first, if on it.
+                                                    if at.is_some() {
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                                                    }
+                                                    if let Some(((cx, cy), hr)) = helix(ring) {
+                                                        moves.push(Move { kind: "rapid".into(), x: Some(cx + hr), y: Some(cy), ..base.clone() });
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                        moves.push(Move {
+                                                            kind: "arc_ccw".into(),
+                                                            x: Some(cx + hr),
+                                                            y: Some(cy),
+                                                            z: Some(z_next),
+                                                            i: Some(-hr),
+                                                            j: Some(0.0),
+                                                            feed: Some(plunge_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            ..base.clone()
+                                                        });
+                                                        path = reach((cx + hr, cy));
+                                                        if path.is_none() {
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                                                        }
+                                                    }
                                                 }
-                                                emit_contour_path_moves(&mut moves, ring, z_next, feed, &base);
+                                                let path = match path {
+                                                    Some(path) => {
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            x: Some(path.start.0),
+                                                            y: Some(path.start.1),
+                                                            z: Some(z_next),
+                                                            feed: Some(feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            ..base.clone()
+                                                        });
+                                                        path
+                                                    }
+                                                    None => {
+                                                        moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
+                                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                        ring.clone()
+                                                    }
+                                                };
+                                                emit_contour_path_moves(&mut moves, &path, z_next, feed, &base);
+                                                at = Some(path.end());
                                             }
                                             if let Some(ref cb) = cad_boundary {
                                                 attach_cad_to_last_cut(
@@ -2306,9 +2381,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                         }
                                     }
-                                    if let Some(mp) = contour_path(c, offset, &op.transform, inside, cut_dir) {
-                                        rings.push(mp);
-                                    }
+                                    rings.extend(contour_paths(c, offset, &op.transform, inside, cut_dir));
                                 }
                                 (rings, None)
                             }
@@ -3005,6 +3078,365 @@ impl PathSeg2D {
             }
         }
     }
+
+    /// Pushes the fractions along the segment, which starts at `from`, where it crosses the circle
+    /// of radius `r` about `c`.
+    fn circle_crossings(&self, from: (f64, f64), c: (f64, f64), r: f64, ts: &mut Vec<f64>) {
+        match *self {
+            PathSeg2D::Line { to } => {
+                let d = (to.0 - from.0, to.1 - from.1);
+                let f = (from.0 - c.0, from.1 - c.1);
+                let qa = d.0 * d.0 + d.1 * d.1;
+                let qb = 2.0 * (f.0 * d.0 + f.1 * d.1);
+                let qc = f.0 * f.0 + f.1 * f.1 - r * r;
+                let disc = qb * qb - 4.0 * qa * qc;
+                if qa < 1e-18 || disc < 0.0 {
+                    return;
+                }
+                let sq = disc.sqrt();
+                for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                    if t > 0.0 && t < 1.0 {
+                        ts.push(t);
+                    }
+                }
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let (ra, a0, sweep) = Self::arc_angles(from, center, to, ccw);
+                let (dx, dy) = (c.0 - center.0, c.1 - center.1);
+                let dist = dx.hypot(dy);
+                // Circles about one centre never cross: the arc's own circle is followed, not crossed.
+                if dist < 1e-9 || dist > ra + r || dist < (ra - r).abs() {
+                    return;
+                }
+                let along = (ra * ra - r * r + dist * dist) / (2.0 * dist);
+                let off = (ra * ra - along * along).max(0.0).sqrt().atan2(along);
+                let toward = dy.atan2(dx);
+                for ang in [toward - off, toward + off] {
+                    let t = ((ang - a0) * sweep.signum()).rem_euclid(2.0 * PI) / sweep.abs();
+                    if t > 0.0 && t < 1.0 {
+                        ts.push(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The part of the segment, which starts at `from`, between the fractions `t0` and `t1`, and
+    /// the point that part starts at.
+    fn part(&self, from: (f64, f64), t0: f64, t1: f64) -> ((f64, f64), PathSeg2D) {
+        let to = self.point_at(from, t1);
+        let piece = match *self {
+            PathSeg2D::Line { .. } => PathSeg2D::Line { to },
+            PathSeg2D::Arc { center, ccw, .. } => PathSeg2D::Arc { to, center, ccw },
+        };
+        (self.point_at(from, t0), piece)
+    }
+
+    /// The fraction along the segment, which starts at `from`, of its point nearest `p`.
+    fn nearest(&self, from: (f64, f64), p: (f64, f64)) -> f64 {
+        match *self {
+            PathSeg2D::Line { to } => {
+                let d = (to.0 - from.0, to.1 - from.1);
+                let len2 = d.0 * d.0 + d.1 * d.1;
+                if len2 < 1e-18 {
+                    return 0.0;
+                }
+                (((p.0 - from.0) * d.0 + (p.1 - from.1) * d.1) / len2).clamp(0.0, 1.0)
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let (_, a0, sweep) = Self::arc_angles(from, center, to, ccw);
+                let ang = (p.1 - center.1).atan2(p.0 - center.0);
+                let t = ((ang - a0) * sweep.signum()).rem_euclid(2.0 * PI) / sweep.abs();
+                if t <= 1.0 {
+                    t
+                } else if (p.0 - from.0).hypot(p.1 - from.1) <= (p.0 - to.0).hypot(p.1 - to.1) {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+}
+
+impl ContourPath2D {
+    fn end(&self) -> (f64, f64) {
+        self.segs.last().map_or(self.start, PathSeg2D::end)
+    }
+
+    /// Each segment with the point it starts at.
+    fn elements(&self) -> Vec<((f64, f64), PathSeg2D)> {
+        let mut at = self.start;
+        self.segs
+            .iter()
+            .map(|seg| {
+                let from = at;
+                at = seg.end();
+                (from, seg.clone())
+            })
+            .collect()
+    }
+
+    /// The points along the path, its arcs every 5°, to test other points against as a polygon.
+    fn outline(&self) -> Vec<(f64, f64)> {
+        let mut pts = vec![self.start];
+        for (from, seg) in self.elements() {
+            if let PathSeg2D::Arc { to, center, ccw } = seg {
+                let sweep = PathSeg2D::arc_angles(from, center, to, ccw).2.abs();
+                let n = (sweep / 5f64.to_radians()).ceil().max(1.0) as usize;
+                pts.extend((1..n).map(|k| seg.point_at(from, k as f64 / n as f64)));
+            }
+            pts.push(seg.end());
+        }
+        pts
+    }
+
+    /// The same closed loop, started at its point nearest `p`.
+    fn starting_nearest(&self, p: (f64, f64)) -> Self {
+        let elements = self.elements();
+        let nearest = elements
+            .iter()
+            .enumerate()
+            .map(|(k, (from, seg))| {
+                let t = seg.nearest(*from, p);
+                let q = seg.point_at(*from, t);
+                (k, t, (q.0 - p.0).hypot(q.1 - p.1))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((k, t, _)) = nearest else {
+            return self.clone();
+        };
+        let (from, seg) = &elements[k];
+        let (start, tail) = seg.part(*from, t, 1.0);
+        let mut segs = Vec::with_capacity(self.segs.len() + 1);
+        if t < 1.0 - 1e-9 {
+            segs.push(tail);
+        }
+        segs.extend(self.segs[k + 1..].iter().cloned());
+        segs.extend(self.segs[..k].iter().cloned());
+        if t > 1e-9 {
+            segs.push(seg.part(*from, 0.0, t).1);
+        }
+        Self { start, segs }
+    }
+}
+
+/// How far `p` is from the segment from `a` to `b`.
+fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let e = (b.0 - a.0, b.1 - a.1);
+    let len2 = e.0 * e.0 + e.1 * e.1;
+    let s = if len2 < 1e-18 {
+        0.0
+    } else {
+        (((p.0 - a.0) * e.0 + (p.1 - a.1) * e.1) / len2).clamp(0.0, 1.0)
+    };
+    (a.0 + s * e.0 - p.0).hypot(a.1 + s * e.1 - p.1)
+}
+
+/// How far `p` is from the polygon's nearest edge.
+fn point_clearance(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
+    (0..poly.len())
+        .map(|k| point_segment_distance(p, poly[k], poly[(k + 1) % poly.len()]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the straight move from `a` to `b` keeps the cutter's centre inside the polygon and
+/// `keep` from every edge.
+fn link_keeps_clear(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)], keep: f64) -> bool {
+    if !point_inside_polygon(a, poly) {
+        return false;
+    }
+    let link = PathSeg2D::Line { to: b };
+    let mut ts = Vec::new();
+    (0..poly.len()).all(|k| {
+        let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+        link.crossings(a, p, q, &mut ts);
+        // Two segments that don't cross come nearest at an end of one of them.
+        ts.is_empty()
+            && point_segment_distance(a, p, q)
+                .min(point_segment_distance(b, p, q))
+                .min(point_segment_distance(p, a, b))
+                .min(point_segment_distance(q, a, b))
+                >= keep - 1e-6
+    })
+}
+
+/// Splits each segment, given with the point it starts at, wherever the cutter's centre comes to
+/// or leaves `d` from one of the polygon's edges: the two lines `d` either side of the edge, and
+/// the circles of radius `d` about its ends. Between those points a piece is all inside the
+/// polygon and `d` from every edge, or not at all, and its midpoint tells which: each piece comes
+/// with whether it is. Adjacent pieces of a segment that are both clear, or both not, are one.
+fn clearance_pieces(
+    elements: &[((f64, f64), PathSeg2D)],
+    poly: &[(f64, f64)],
+    d: f64,
+) -> Vec<((f64, f64), PathSeg2D, bool)> {
+    let n = poly.len();
+    let mut out = Vec::new();
+    for (from, seg) in elements {
+        let from = *from;
+        let mut ts = vec![0.0, 1.0];
+        for k in 0..n {
+            let (a, b) = (poly[k], poly[(k + 1) % n]);
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            if len > 1e-12 {
+                let s = (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d);
+                for side in [1.0, -1.0] {
+                    let o = (side * s.0, side * s.1);
+                    seg.crossings(
+                        from,
+                        (a.0 + o.0, a.1 + o.1),
+                        (b.0 + o.0, b.1 + o.1),
+                        &mut ts,
+                    );
+                }
+            }
+            seg.circle_crossings(from, a, d, &mut ts);
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let mut run: Option<(f64, bool)> = None;
+        for w in ts.windows(2) {
+            let mid = seg.point_at(from, (w[0] + w[1]) / 2.0);
+            // Just past a nearly straight corner, an edge's offset is nearer the next edge than `d`
+            // by only half `d` times the turn squared: the margin is small enough to catch that,
+            // yet larger than rounding.
+            let clear = point_inside_polygon(mid, poly) && point_clearance(mid, poly) >= d - 1e-9;
+            match run {
+                Some((_, c)) if c == clear => {}
+                Some((t0, c)) => {
+                    let (p, piece) = seg.part(from, t0, w[0]);
+                    out.push((p, piece, c));
+                    run = Some((w[0], clear));
+                }
+                None => run = Some((w[0], clear)),
+            }
+        }
+        if let Some((t0, c)) = run {
+            let (p, piece) = seg.part(from, t0, 1.0);
+            out.push((p, piece, c));
+        }
+    }
+    out
+}
+
+/// Whether the cutter's centre, following `path`, stays inside the polygon and `d` from every
+/// edge.
+fn keeps_clear(path: &ContourPath2D, poly: &[(f64, f64)], d: f64) -> bool {
+    clearance_pieces(&path.elements(), poly, d)
+        .iter()
+        .all(|piece| piece.2)
+}
+
+/// The exact inset of a polygon by `d`: the loops along which the cutter's centre is inside it
+/// and `d` from its nearest edge, one for each part the inset splits it into, counter-clockwise.
+/// Each edge is moved `d` inward and each inside corner rounded by an arc about it; what of that
+/// stays `d` from every edge is joined end to end.
+fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
+    let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let mut poly: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for &p in raw {
+        if poly.last().is_none_or(|&q| dist(p, q) > 1e-9) {
+            poly.push(p);
+        }
+    }
+    while poly.len() > 1 && dist(poly[0], poly[poly.len() - 1]) <= 1e-9 {
+        poly.pop();
+    }
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area2: f64 = (0..n)
+        .map(|k| poly[k].0 * poly[(k + 1) % n].1 - poly[(k + 1) % n].0 * poly[k].1)
+        .sum();
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+    let shift = |k: usize| {
+        let (a, b) = (poly[k], poly[(k + 1) % n]);
+        let len = dist(a, b);
+        (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d)
+    };
+    let mut elements = Vec::with_capacity(2 * n);
+    for k in 0..n {
+        let (a, b, c) = (poly[k], poly[(k + 1) % n], poly[(k + 2) % n]);
+        let (s, s_next) = (shift(k), shift((k + 1) % n));
+        let end = (b.0 + s.0, b.1 + s.1);
+        elements.push(((a.0 + s.0, a.1 + s.1), PathSeg2D::Line { to: end }));
+        // An inside corner, where the polygon turns right, is rounded about the corner.
+        if (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) < 0.0 {
+            let to = (b.0 + s_next.0, b.1 + s_next.1);
+            elements.push((
+                end,
+                PathSeg2D::Arc {
+                    to,
+                    center: b,
+                    ccw: false,
+                },
+            ));
+        }
+    }
+    let pieces: Vec<((f64, f64), PathSeg2D)> = clearance_pieces(&elements, &poly, d)
+        .into_iter()
+        .filter(|piece| piece.2)
+        .map(|(from, seg, _)| (from, seg))
+        .collect();
+
+    // Each piece runs on from where another ends, round to where the first began: the nearest,
+    // as two ways of finding one crossing can differ by more than rounding where they graze.
+    let mut used = vec![false; pieces.len()];
+    let mut loops = Vec::new();
+    for first in 0..pieces.len() {
+        if used[first] {
+            continue;
+        }
+        used[first] = true;
+        let start = pieces[first].0;
+        let mut chain = vec![first];
+        let mut at = pieces[first].1.end();
+        let closed = loop {
+            let next = (0..pieces.len())
+                .filter(|&j| !used[j])
+                .min_by(|&i, &j| dist(pieces[i].0, at).total_cmp(&dist(pieces[j].0, at)));
+            let gap = next.map_or(f64::INFINITY, |j| dist(pieces[j].0, at));
+            if dist(at, start) <= gap {
+                break dist(at, start) < 1e-3;
+            }
+            let Some(j) = next.filter(|_| gap < 1e-3) else {
+                break false;
+            };
+            used[j] = true;
+            chain.push(j);
+            at = pieces[j].1.end();
+        };
+        if !closed {
+            continue;
+        }
+        // Leave out pieces too short for the G-code to show, cutting an arc too short to tell
+        // from a full circle as a line, and close the loop exactly.
+        let mut segs = Vec::with_capacity(chain.len());
+        let mut length = 0.0;
+        for j in chain {
+            let (from, seg) = &pieces[j];
+            let len = seg.length(*from);
+            if len < 1e-4 {
+                continue;
+            }
+            length += len;
+            segs.push(match seg {
+                PathSeg2D::Arc { to, .. } if dist(*from, *to) < 0.01 => PathSeg2D::Line { to: *to },
+                s => s.clone(),
+            });
+        }
+        if let Some(PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. }) = segs.last_mut() {
+            *to = start;
+        }
+        if length > 0.05 {
+            loops.push(ContourPath2D { start, segs });
+        }
+    }
+    loops
 }
 
 /// Whether `p` lies inside the polygon, or on its edge.
@@ -3204,32 +3636,53 @@ fn contour_path(
             } else {
                 let raw = extract_polygon_xy(it.fields.get("points"));
                 if raw.len() >= 3 {
-                    let corners = offset_polygon_corners(&raw, offset);
-                    if corners.len() >= 3 {
-                        // Reach each corner in a line, then cut a rounded one as its true arc.
-                        let reach = |c: &OffsetCorner| match *c {
-                            OffsetCorner::Point(p) => p,
-                            OffsetCorner::Round { from, .. } => from,
-                        };
-                        let start = reach(&corners[0]);
-                        let mut segs: Vec<PathSeg2D> = Vec::with_capacity(corners.len() + 1);
-                        for (k, corner) in corners.iter().enumerate() {
-                            if k > 0 {
-                                segs.push(PathSeg2D::Line { to: reach(corner) });
-                            }
-                            if let OffsetCorner::Round { to, center, ccw, .. } = *corner {
-                                segs.push(PathSeg2D::Arc { to, center, ccw });
-                            }
-                        }
-                        segs.push(PathSeg2D::Line { to: start });
-                        local_path = Some(ContourPath2D { start, segs });
+                    if let Some(path) = polygon_offset_path(&raw, offset) {
+                        local_path = Some(path);
                     }
                 }
             }
         }
     }
 
-    let path = local_path?;
+    Some(place_path(local_path?, transform, inside, cut_dir))
+}
+
+/// The polygon offset by `offset`, positive outward, corner by corner, counter-clockwise.
+fn polygon_offset_path(raw: &[(f64, f64)], offset: f64) -> Option<ContourPath2D> {
+    let corners = offset_polygon_corners(raw, offset);
+    if corners.len() < 3 {
+        return None;
+    }
+    // Reach each corner in a line, then cut a rounded one as its true arc.
+    let reach = |c: &OffsetCorner| match *c {
+        OffsetCorner::Point(p) => p,
+        OffsetCorner::Round { from, .. } => from,
+    };
+    let start = reach(&corners[0]);
+    let mut segs: Vec<PathSeg2D> = Vec::with_capacity(corners.len() + 1);
+    for (k, corner) in corners.iter().enumerate() {
+        if k > 0 {
+            segs.push(PathSeg2D::Line { to: reach(corner) });
+        }
+        if let OffsetCorner::Round {
+            to, center, ccw, ..
+        } = *corner
+        {
+            segs.push(PathSeg2D::Arc { to, center, ccw });
+        }
+    }
+    segs.push(PathSeg2D::Line { to: start });
+    Some(ContourPath2D { start, segs })
+}
+
+/// A path built counter-clockwise in the contour's own frame, moved into place by `transform`
+/// and turned to cut in `cut_dir` on the `inside` or outside of the contour.
+fn place_path(
+    path: ContourPath2D,
+    transform: &Transform2D,
+    inside: bool,
+    cut_dir: &str,
+) -> ContourPath2D {
     let reflected = transform.is_reflected();
     let t_start = transform.apply_xy(path.start.0, path.start.1);
     let t_segs: Vec<PathSeg2D> = path
@@ -3255,10 +3708,129 @@ fn contour_path(
     let is_ccw = !reflected;
     let want_ccw = if cut_dir == "climb" { inside } else { !inside };
     if is_ccw != want_ccw {
-        Some(transformed.reversed())
+        transformed.reversed()
     } else {
-        Some(transformed)
+        transformed
     }
+}
+
+/// The contour's points when it is a plain polygon: not a rect, a circle or a slot.
+fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
+    let it = cont
+        .items
+        .iter()
+        .rev()
+        .find(|it| matches!(it.kind.as_str(), "rect" | "circle" | "polygon"))?;
+    let slot = tuple_xy(it.fields.get("from")).is_some()
+        && tuple_xy(it.fields.get("to")).is_some()
+        && q_opt(it.fields.get("width")).is_some();
+    if it.kind != "polygon" || slot {
+        return None;
+    }
+    let raw = extract_polygon_xy(it.fields.get("points"));
+    (raw.len() >= 3).then_some(raw)
+}
+
+/// The closed paths `offset` from the contour, as `contour_path` places them. Offset inward past
+/// a polygon's narrow parts, its corners' path turns back across the walls it should keep clear
+/// of: the exact inset is cut instead, a loop for each part the inset splits the polygon into.
+fn contour_paths(
+    cont: &EvaluatedContour,
+    offset: f64,
+    transform: &Transform2D,
+    inside: bool,
+    cut_dir: &str,
+) -> Vec<ContourPath2D> {
+    if offset < 0.0 {
+        if let Some(raw) = plain_polygon(cont) {
+            if let Some(path) = polygon_offset_path(&raw, offset) {
+                if !keeps_clear(&path, &raw, -offset) {
+                    return polygon_inset_loops(&raw, -offset)
+                        .into_iter()
+                        .map(|p| place_path(p, transform, inside, cut_dir))
+                        .collect();
+                }
+            }
+        }
+    }
+    contour_path(cont, offset, transform, inside, cut_dir)
+        .into_iter()
+        .collect()
+}
+
+/// A pocket's rings, from `levels`, the rings at each inset deepest first, in the order to cut
+/// them: each after the rings inside it and before the ring around it, so that each part of a
+/// pocket the deeper insets split it into is cleared before the next.
+fn nested_cutting_order(levels: Vec<Vec<ContourPath2D>>) -> Vec<ContourPath2D> {
+    let mut rings = Vec::new();
+    let mut level = Vec::new();
+    for (k, ls) in levels.into_iter().enumerate() {
+        for ring in ls {
+            rings.push(ring);
+            level.push(k);
+        }
+    }
+    let outlines: Vec<Vec<(f64, f64)>> = rings.iter().map(ContourPath2D::outline).collect();
+    let mut within: Vec<Vec<usize>> = vec![Vec::new(); rings.len()];
+    let mut outermost = Vec::new();
+    for i in 0..rings.len() {
+        // The ring around it: the nearest one further out that has it inside.
+        let around = (0..rings.len())
+            .filter(|&j| level[j] > level[i] && point_inside_polygon(rings[i].start, &outlines[j]))
+            .min_by_key(|&j| level[j]);
+        match around {
+            Some(j) => within[j].push(i),
+            None => outermost.push(i),
+        }
+    }
+    fn after_those_within(i: usize, within: &[Vec<usize>], order: &mut Vec<usize>) {
+        for &j in &within[i] {
+            after_those_within(j, within, order);
+        }
+        order.push(i);
+    }
+    let mut order = Vec::with_capacity(rings.len());
+    for i in outermost {
+        after_those_within(i, &within, &mut order);
+    }
+    let mut rings: Vec<Option<ContourPath2D>> = rings.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| rings[i].take()).collect()
+}
+
+/// Where inside `ring`, a pocket's ring, a helix entry has the most room from the pocket's
+/// `wall`: the best of the ring's centroid, its start and a grid over it, with that room.
+fn helix_spot(ring: &ContourPath2D, wall: &[(f64, f64)]) -> ((f64, f64), f64) {
+    let outline = ring.outline();
+    let (mut x0, mut x1, mut y0, mut y1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in &outline {
+        x0 = x0.min(p.0);
+        x1 = x1.max(p.0);
+        y0 = y0.min(p.1);
+        y1 = y1.max(p.1);
+    }
+    let grid = (0..9).flat_map(|iy| {
+        (0..13).map(move |ix| {
+            (
+                x0 + (ix as f64 + 0.5) / 13.0 * (x1 - x0),
+                y0 + (iy as f64 + 0.5) / 9.0 * (y1 - y0),
+            )
+        })
+    });
+    let mut best = (ring.start, point_clearance(ring.start, wall));
+    for p in std::iter::once(ring.centroid()).chain(grid) {
+        if point_inside_polygon(p, &outline) && point_inside_polygon(p, wall) {
+            let room = point_clearance(p, wall);
+            if room > best.1 {
+                best = (p, room);
+            }
+        }
+    }
+    best
 }
 
 fn build_concentric_pocket_paths(
@@ -3302,10 +3874,14 @@ fn build_concentric_pocket_paths(
         cur += step_over;
     }
     offsets.reverse();
-    offsets
+    let levels: Vec<Vec<ContourPath2D>> = offsets
         .into_iter()
-        .filter_map(|ins| contour_path(cont, -ins, transform, true, cut_dir))
-        .collect()
+        .map(|ins| contour_paths(cont, -ins, transform, true, cut_dir))
+        .collect();
+    if levels.iter().all(|ls| ls.len() <= 1) {
+        return levels.into_iter().flatten().collect();
+    }
+    nested_cutting_order(levels)
 }
 
 #[allow(dead_code)]
