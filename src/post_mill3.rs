@@ -686,6 +686,16 @@ pub fn post_mill3(
                                 fmt_num(pitch)
                             ));
                         }
+                        crate::machines::RigidTapStyle::SiemensCycle84 => {
+                            lines.push(format!(
+                                "MCALL CYCLE84({}, {}, 2., {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
+                                fmt_num(r_plane),
+                                fmt_num(0.0),
+                                fmt_num(mv.z.unwrap_or(-10.0)),
+                                fmt_num(pitch)
+                            ));
+                            lines.push("MCALL".into());
+                        }
                     }
                     lines.push("G80".into());
                     modal.reset();
