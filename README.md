@@ -15,7 +15,7 @@ Zero heavy runtime dependencies (`serde` and `serde_json` only) — compiles bot
 ## Key Capabilities
 
 - **Compile-Time Safety & Material-Aware Crash Simulator**:
-  - Enforces lathe (`CNC-L01..L09`), milling (`CNC-M01..M14`), and cross-setup guards (missing datum references `CNC-M10`, two-sided pocket breakthrough `CNC-M11`, datum pickup order/probe type `CNC-M12`, overhanging carrier-tab / buried datum bore `CNC-M13`, and unlocked Z-rotation `CNC-M14`).
+  - Enforces lathe (`CNC-L01..L09`), milling (`CNC-M01..M15`), and cross-setup guards (missing datum references `CNC-M10`, two-sided pocket breakthrough `CNC-M11`, datum pickup order/probe type `CNC-M12`, overhanging carrier-tab / buried datum bore `CNC-M13`, unlocked Z-rotation `CNC-M14`, and an edge or jaw X/Y datum on block stock `CNC-M15`).
   - Simulates material removal (2D axisymmetric radial profile for lathe; exact progressive CAD solid + proportional square-cell voxel height-field for 3-axis milling) to catch rapid-into-stock (`CNC-SIM01`), workholding collisions (`CNC-SIM02`), and shank/reach/clearance violations (`CNC-SIM03`).
 - **Dependency-Safe Tool-Change Batching**:
   - Automatically reorders independent operations inside barrier-free regions (`face_mill`, `clamp_swap`, `reclamp`, `locate_datum`, `part_off`, and `(order: strict)` steps remain hard barriers) while preserving hole sequences (`spot_drill -> drill -> tap`), contour dependencies, and zero collisions. Supports `Batched` and `Strict` modes.

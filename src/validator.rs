@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use crate::diagnostics::ValidationReport;
-use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram};
+use crate::expander::{
+    EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup,
+};
 use crate::units::Dimension;
 
 const LATHE_OPS: &[&str] = &[
@@ -672,6 +674,62 @@ fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> b
     }
 }
 
+/// The compiler and both simulators place block stock centred on X0 Y0, and only a locating step
+/// (`datum_pickup`, `locate_datum`, `xy_from_datum`) moves it. These are the names a setup without
+/// one may give that centre.
+const XY_DATUMS_FROM_CENTRE: &[&str] = &["stock_center", "center", "part_center", "datum_bore"];
+
+/// Rule M15: refuse an `x_zero` / `y_zero` that names another origin (an edge, a jaw) rather than
+/// ignore it. The G-code would still be cut from the stock's centre, so a machinist who touches
+/// off where the datum block says would cut every feature from the wrong origin: half the stock
+/// off, for an edge.
+fn check_xy_datum(
+    setup: &ExpandedSetup,
+    stock: &HashMap<String, EvalVal>,
+    report: &mut ValidationReport,
+) {
+    let Some((sx, sy, _)) = stock_xyz_opt(stock) else {
+        return; // stock from another program keeps that program's coordinates
+    };
+    let located = setup.datum.contains_key("xy_from_datum")
+        || setup
+            .steps
+            .iter()
+            .flat_map(|st| &st.ops)
+            .any(|op| matches!(op.kind.as_str(), "datum_pickup" | "locate_datum"));
+    if located {
+        return; // X0 Y0 is set on a feature (a probed bore, dowel pins), and x_zero / y_zero name it
+    }
+    for (key, axis, half) in [("x_zero", "X", sx / 2.0), ("y_zero", "Y", sy / 2.0)] {
+        let named = match setup.datum.get(key) {
+            None => continue,
+            Some(EvalVal::Ident(v) | EvalVal::Str(v)) => v.clone(),
+            Some(EvalVal::Call { name, .. }) => name.clone(), // touch_center(outer_profile)
+            Some(_) => "that value".to_string(),
+        };
+        if named == "touch_center" || XY_DATUMS_FROM_CENTRE.contains(&named.as_str()) {
+            continue;
+        }
+        let off = if named.ends_with("_edge") {
+            format!("{half:.1}mm off in {axis}")
+        } else {
+            "from the wrong origin".to_string()
+        };
+        report.add_error(
+            "CNC-M15",
+            "xy_datum_not_supported",
+            format!(
+                "Datum {key}: {named} is not supported: ClearNC programs block stock from its centre, so this G-code puts {axis}0 \
+                 at the stock's centre, not at {named}. A machinist touching off at {named} would cut every feature {off}."
+            ),
+            Some(setup.span),
+            Some(setup.title.as_str()),
+            None,
+            Some("Write the coordinates from the stock's centre with x_zero: stock_center / y_zero: stock_center, or set X0 Y0 on a feature with datum_pickup or locate_datum."),
+        );
+    }
+}
+
 fn stock_xyz_opt(stock: &HashMap<String, EvalVal>) -> Option<(f64, f64, f64)> {
     if let Some(EvalVal::Tuple(t)) = stock.get("size") {
         if t.len() == 3 {
@@ -754,6 +812,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 None,
             );
         }
+        check_xy_datum(setup, &prog.stock, report);
 
         // Rule M10: Check setup.datum.xy_from_datum references an earlier setup's published datum_tag
         if let Some(dtag) = setup.datum.get("xy_from_datum").and_then(EvalVal::as_str) {
@@ -1822,6 +1881,7 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
+        check_xy_datum(setup, &prog.stock, report);
         let retract_z = q_val(setup.safety.get("retract_z"), &[Dimension::Length]);
         let clearance_z = q_val(setup.safety.get("clearance_z"), &[Dimension::Length]).unwrap_or(2.0);
         if retract_z.map_or(true, |r| r <= 0.0 || r < clearance_z) {
