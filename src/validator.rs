@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 
 use crate::diagnostics::ValidationReport;
-use crate::expander::{
-    EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup,
-};
+use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::units::Dimension;
 
 const LATHE_OPS: &[&str] = &[
