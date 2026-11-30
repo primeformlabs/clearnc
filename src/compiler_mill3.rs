@@ -2826,6 +2826,19 @@ fn build_concentric_pocket_rings(
         } else if it.kind == "circle" {
             let dia = q_or(it.fields.get("dia"), 20.0);
             max_half = (dia / 2.0 - base_inset).max(0.0);
+        } else if it.kind == "polygon" {
+            let raw = extract_polygon_xy(it.fields.get("points"));
+            if raw.len() >= 3 {
+                let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                for (x, y) in &raw {
+                    x0 = x0.min(*x);
+                    x1 = x1.max(*x);
+                    y0 = y0.min(*y);
+                    y1 = y1.max(*y);
+                }
+                let span = (x1 - x0).min(y1 - y0);
+                max_half = (span / 2.0 - base_inset).max(0.0);
+            }
         }
     }
     let mut offsets = vec![base_inset];
@@ -2931,6 +2944,11 @@ fn contour_polyline(
                     (cx + rad * a.cos(), cy + rad * a.sin())
                 })
                 .collect();
+        } else if it.kind == "polygon" {
+            let raw = extract_polygon_xy(it.fields.get("points"));
+            if raw.len() >= 3 {
+                pts = offset_polygon_ccw(&raw, offset);
+            }
         }
     }
     if pts.is_empty() {
@@ -2992,9 +3010,90 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
         if it.kind == "rect" || it.kind == "circle" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             return Some(tr.apply_xy(cx, cy));
+        } else if it.kind == "polygon" {
+            let raw = extract_polygon_xy(it.fields.get("points"));
+            if !raw.is_empty() {
+                let n = raw.len() as f64;
+                let cx = raw.iter().map(|p| p.0).sum::<f64>() / n;
+                let cy = raw.iter().map(|p| p.1).sum::<f64>() / n;
+                return Some(tr.apply_xy(cx, cy));
+            }
         }
     }
     None
+}
+
+fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    if let Some(EvalVal::List(items)) = v {
+        for item in items {
+            if let Some(pt) = tuple_xy(Some(item)) {
+                out.push(pt);
+            }
+        }
+    }
+    out
+}
+
+fn offset_polygon_ccw(raw: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
+    let mut poly = raw.to_vec();
+    if poly.len() < 3 {
+        return poly;
+    }
+    // Ensure CCW orientation before offsetting outward by +offset (inward by -offset)
+    let area2: f64 = (0..poly.len())
+        .map(|i| {
+            let j = (i + 1) % poly.len();
+            poly[i].0 * poly[j].1 - poly[j].0 * poly[i].1
+        })
+        .sum();
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+    if offset.abs() < 1e-6 {
+        return poly;
+    }
+    let n = poly.len();
+    let cx = poly.iter().map(|p| p.0).sum::<f64>() / (n as f64);
+    let cy = poly.iter().map(|p| p.1).sum::<f64>() / (n as f64);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let curr = poly[i];
+        let next = poly[(i + 1) % n];
+        let e1 = (curr.0 - prev.0, curr.1 - prev.1);
+        let e2 = (next.0 - curr.0, next.1 - curr.1);
+        let l1 = e1.0.hypot(e1.1).max(1e-9);
+        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        // Outward normals for CCW polygon: (dy, -dx)
+        let n1 = (e1.1 / l1, -e1.0 / l1);
+        let n2 = (e2.1 / l2, -e2.0 / l2);
+        let bx = n1.0 + n2.0;
+        let by = n1.1 + n2.1;
+        let bl = bx.hypot(by);
+        let (dx, dy) = if bl > 1e-6 {
+            let ux = bx / bl;
+            let uy = by / bl;
+            let cos_half = (ux * n1.0 + uy * n1.1).max(0.35);
+            let scale = (offset / cos_half).clamp(-offset.abs() * 2.2, offset.abs() * 2.2);
+            (ux * scale, uy * scale)
+        } else {
+            (n1.0 * offset, n1.1 * offset)
+        };
+        let cand = (curr.0 + dx, curr.1 + dy);
+        // Clamp inward offsets so polygon never inverts past its centroid
+        if offset < 0.0 {
+            let orig_r = (curr.0 - cx).hypot(curr.1 - cy);
+            let new_r = (cand.0 - cx).hypot(cand.1 - cy);
+            if new_r < 0.4 || (cand.0 - cx) * (curr.0 - cx) + (cand.1 - cy) * (curr.1 - cy) <= 0.0 {
+                let s = (0.4 / orig_r.max(1e-6)).min(0.2);
+                out.push((cx + (curr.0 - cx) * s, cy + (curr.1 - cy) * s));
+                continue;
+            }
+        }
+        out.push(cand);
+    }
+    out
 }
 
 fn contour_circle_params(cont: &EvaluatedContour) -> Option<(f64, f64, f64)> {

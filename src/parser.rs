@@ -5,7 +5,7 @@ use crate::diagnostics::SourceSpan;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::units::{Dimension, Quantity};
 
-const RESERVED_5AXIS: &[&str] = &["work_plane", "tool_axis", "swarf"];
+const RESERVED_5AXIS: &[&str] = &["swarf"];
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -170,6 +170,7 @@ impl Parser {
 
         let mut params = Vec::new();
         let mut asserts = Vec::new();
+        let mut machine = Vec::new();
         let mut stock = Vec::new();
         let mut tools = Vec::new();
         let mut profiles = Vec::new();
@@ -189,6 +190,10 @@ impl Parser {
             match tok.value.as_str() {
                 "params" => self.parse_params(&mut params)?,
                 "assert" => asserts.push(self.parse_assert()?),
+                "machine" => {
+                    self.advance();
+                    machine.extend(self.parse_field_block()?);
+                }
                 "stock" => {
                     self.advance();
                     stock.extend(self.parse_field_block()?);
@@ -227,6 +232,7 @@ impl Parser {
             tool_order,
             params,
             asserts,
+            machine,
             stock,
             tools,
             profiles,
@@ -495,6 +501,84 @@ impl Parser {
                         span: sec.span,
                     });
                 }
+                "work_plane" => {
+                    let wp_name = if self.peek(0).kind == TokenKind::Str {
+                        self.advance().value
+                    } else {
+                        String::new()
+                    };
+                    let mut wp_fields = Vec::new();
+                    if self.match_kind(TokenKind::LParen).is_some() {
+                        while self.match_kind(TokenKind::RParen).is_none() {
+                            let fk = self.expect(TokenKind::Ident)?.value;
+                            self.expect(TokenKind::Colon)?;
+                            wp_fields.push((fk, self.parse_expr()?));
+                            self.match_kind(TokenKind::Comma);
+                        }
+                    }
+                    if self.peek(0).kind == TokenKind::LBrace {
+                        self.expect(TokenKind::LBrace)?;
+                        let mut bare_stmts = Vec::new();
+                        while self.match_kind(TokenKind::RBrace).is_none() {
+                            if self.peek(0).kind == TokenKind::Ident && self.peek(0).value == "step" {
+                                if !bare_stmts.is_empty() {
+                                    let title = if wp_name.is_empty() { "Work Plane".into() } else { wp_name.clone() };
+                                    steps.push(StepDecl {
+                                        title: title.clone(),
+                                        order: None,
+                                        body: vec![Stmt::WorkPlane {
+                                            name: title,
+                                            fields: wp_fields.clone(),
+                                            body: std::mem::take(&mut bare_stmts),
+                                            span: sec.span,
+                                        }],
+                                        span: sec.span,
+                                    });
+                                }
+                                let st_tok = self.advance();
+                                let st_title = self.expect(TokenKind::Str)?.value;
+                                let mut st_order = None;
+                                if self.match_kind(TokenKind::LParen).is_some() {
+                                    self.expect_ident("order")?;
+                                    self.expect(TokenKind::Colon)?;
+                                    st_order = Some(self.expect(TokenKind::Ident)?.value);
+                                    self.expect(TokenKind::RParen)?;
+                                }
+                                let st_body = self.parse_stmt_block()?;
+                                steps.push(StepDecl {
+                                    title: st_title,
+                                    order: st_order,
+                                    body: vec![Stmt::WorkPlane {
+                                        name: wp_name.clone(),
+                                        fields: wp_fields.clone(),
+                                        body: st_body,
+                                        span: sec.span,
+                                    }],
+                                    span: st_tok.span,
+                                });
+                            } else {
+                                bare_stmts.push(self.parse_stmt()?);
+                            }
+                        }
+                        if !bare_stmts.is_empty() {
+                            let title = if wp_name.is_empty() { "Work Plane".into() } else { wp_name.clone() };
+                            steps.push(StepDecl {
+                                title: title.clone(),
+                                order: None,
+                                body: vec![Stmt::WorkPlane {
+                                    name: title,
+                                    fields: wp_fields,
+                                    body: bare_stmts,
+                                    span: sec.span,
+                                }],
+                                span: sec.span,
+                            });
+                        }
+                    } else {
+                        // Standalone `work_plane(...)` inside setup without body
+                        self.match_kind(TokenKind::Semi);
+                    }
+                }
                 kw if RESERVED_5AXIS.contains(&kw) => {
                     return Err(ParseError {
                         message: format!(
@@ -626,6 +710,30 @@ impl Parser {
                 let body = self.parse_stmt_block()?;
                 Ok(Stmt::Apply {
                     transforms,
+                    body,
+                    span: tok.span,
+                })
+            }
+            "work_plane" => {
+                self.advance();
+                let name = if self.peek(0).kind == TokenKind::Str {
+                    self.advance().value
+                } else {
+                    String::new()
+                };
+                let mut fields = Vec::new();
+                if self.match_kind(TokenKind::LParen).is_some() {
+                    while self.match_kind(TokenKind::RParen).is_none() {
+                        let fk = self.expect(TokenKind::Ident)?.value;
+                        self.expect(TokenKind::Colon)?;
+                        fields.push((fk, self.parse_expr()?));
+                        self.match_kind(TokenKind::Comma);
+                    }
+                }
+                let body = self.parse_stmt_block()?;
+                Ok(Stmt::WorkPlane {
+                    name,
+                    fields,
                     body,
                     span: tok.span,
                 })

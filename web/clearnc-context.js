@@ -9,12 +9,12 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=20261130-15';
+} from './clearnc-schema.js?v=20261130-16';
 
 const STRUCT_BLOCKS = new Set([
-  'program', 'params', 'stock', 'tools', 'tool',
+  'program', 'machine', 'params', 'stock', 'tools', 'tool',
   'contour', 'profile', 'macro', 'setup',
-  'workholding', 'datum', 'safety', 'step',
+  'workholding', 'datum', 'safety', 'step', 'work_plane',
   'apply', 'for', 'repeat',
 ]);
 
@@ -73,12 +73,30 @@ const HARDNESS_PRESETS = [
 ];
 
 const STOCK_FIELDS_MILL = [
-  { name: 'form', defaultVal: 'block', required: true, desc: 'Raw stock shape (block, plate, billet)', triggerValues: true },
-  { name: 'size', defaultVal: '(120mm, 80mm, 25mm)', required: true, desc: 'Stock dimensions (X, Y, Z)' },
+  { name: 'form', defaultVal: 'block', required: true, desc: 'Raw stock shape (block, cylinder, tube, dovetail_block, near_net_shape)', triggerValues: true },
+  { name: 'size', defaultVal: '(120mm, 80mm, 25mm)', required: false, desc: 'Block / dovetail_block dimensions (X, Y, Z)' },
+  { name: 'dia', defaultVal: '80mm', required: false, desc: 'Solid cylinder outer diameter' },
+  { name: 'od', defaultVal: '80mm', required: false, desc: 'Hollow tube outer diameter' },
+  { name: 'id', defaultVal: '44mm', required: false, desc: 'Hollow tube inner bore diameter' },
+  { name: 'height', defaultVal: '50mm', required: false, desc: 'Cylinder or tube axial height' },
+  { name: 'length', defaultVal: '60mm', required: false, desc: 'Tube or cylinder axial length' },
+  { name: 'axis', defaultVal: 'z', required: false, desc: 'Cylinder/tube primary axis (z, x, y)', triggerValues: true },
+  { name: 'dovetail_height', defaultVal: '10mm', required: false, desc: 'Bottom dovetail grip stub height' },
+  { name: 'dovetail_angle', defaultVal: '45deg', required: false, desc: 'Dovetail grip bevel angle' },
+  { name: 'allowance', defaultVal: '2mm', required: false, desc: 'Near-net-shape stock allowance' },
   { name: 'z_top', defaultVal: '1.5mm', required: false, desc: 'Top stock allowance above finished Z0' },
   { name: 'allowance_z', defaultVal: '1.5mm', required: false, desc: 'Facing allowance on top face' },
   { name: 'from_program', defaultVal: '"Op1_Program"', required: false, desc: 'Inherit stock geometry from a prior program' },
   { name: 'orientation', defaultVal: 'top_up', required: false, desc: 'Initial stock orientation in fixture', triggerValues: true },
+];
+
+const MACHINE_FIELDS = [
+  { name: 'kinematics', defaultVal: 'trunnion_ac', required: true, desc: '5-axis kinematics (trunnion_ac, trunnion_bc, head_table_bc)', triggerValues: true },
+  { name: 'a_limits', defaultVal: '-120deg..120deg', required: false, desc: 'A-axis tilt travel limits (min..max)' },
+  { name: 'b_limits', defaultVal: '-30deg..30deg', required: false, desc: 'B-axis tilt travel limits (min..max)' },
+  { name: 'c_limits', defaultVal: '-360deg..360deg', required: false, desc: 'C-axis rotary travel limits (min..max)' },
+  { name: 'clearance_sphere_rad', defaultVal: '130mm', required: false, desc: 'Safe rotary index clearance sphere radius' },
+  { name: 'trunnion_dia', defaultVal: '200mm', required: false, desc: 'Rotary trunnion platter diameter' },
 ];
 
 const STOCK_FIELDS_LATHE = [
@@ -164,6 +182,10 @@ function getToolFieldsForType(toolType, flavor) {
     { name: 'flutes', defaultVal: '3', required: false, desc: 'Number of cutting flutes' },
     { name: 'flute_len', defaultVal: '28mm', required: false, desc: 'Flute cutting length (LOC)' },
     { name: 'reach', defaultVal: '40mm', required: false, desc: 'Total protrusion below collet/holder' },
+    { name: 'shank_dia', defaultVal: '12mm', required: false, desc: 'Tool shank diameter above flutes' },
+    { name: 'holder_dia', defaultVal: '40mm', required: false, desc: 'Collet / tool holder outer diameter (5-axis collision check)' },
+    { name: 'holder_len', defaultVal: '50mm', required: false, desc: 'Tool holder body length above shank' },
+    { name: 'gauge_len', defaultVal: '110mm', required: false, desc: 'Spindle gauge line to tool tip length' },
     { name: 'center_cutting', defaultVal: 'true', required: false, desc: 'Whether end mill supports plunge/helix entry', triggerValues: true },
     { name: 'corner_rad', defaultVal: '0mm', required: false, desc: 'Corner radius (bull/ball end mill)' },
     { name: 'tip_angle', defaultVal: '90deg', required: false, desc: 'Included angle (chamfer mill)' },
@@ -1001,7 +1023,7 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
     }
   } else if (activeFrame.kind === 'contour' || activeFrame.kind === 'profile') {
     const trimmed = segText.trimStart();
-    const stmtM = trimmed.match(/^(rect|circle|polygon|start|line|arc|arc_cw|arc_ccw)\b(.*)$/);
+    const stmtM = trimmed.match(/^(rect|circle|slot|polygon|start|line|arc|arc_cw|arc_ccw)\b(.*)$/);
     if (stmtM && stmtM[2].length > 0) {
       const tail = stmtM[2];
       const numUnitM = tail.match(/(?:^|[\s,:])\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
@@ -1029,7 +1051,7 @@ export function analyzeCursorScope(source, caret, schema = null, flavor = null) 
       prefix = wm ? wm[1] : '';
       replaceStart = safeCaret - prefix.length;
     }
-  } else if (['program', 'stock', 'tool', 'workholding', 'datum', 'safety', 'op'].includes(activeFrame.kind)) {
+  } else if (['program', 'machine', 'stock', 'tool', 'workholding', 'datum', 'safety', 'op'].includes(activeFrame.kind)) {
     const numUnitM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:dia\s+|rad\s+)?[-+]?\d+(?:\.\d+)?\s*([A-Za-z/%]*)$/);
     const kvM = segText.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_+-]*)$/);
     if (numUnitM) {
@@ -1222,6 +1244,7 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     if (key === 'flavor') {
       return [
         { kind: 'choice', name: 'mill_3axis', badge: 'flavor', description: '3-Axis vertical milling (VMC)' },
+        { kind: 'choice', name: 'mill_5axis', badge: 'flavor', description: '5-Axis milling (3+2 indexed & simultaneous RTCP)' },
         { kind: 'choice', name: 'lathe', badge: 'flavor', description: '2-Axis CNC turning center (Lathe)' },
       ];
     }
@@ -1247,11 +1270,30 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
     }
   }
 
+  // Machine block (5-axis)
+  if (scopeKind === 'machine') {
+    if (key === 'kinematics') {
+      return [
+        { kind: 'choice', name: 'trunnion_ac', badge: '5-axis', description: 'A-tilt + C-rotary table trunnion (Haas UMC / Mazak / Fanuc)' },
+        { kind: 'choice', name: 'trunnion_bc', badge: '5-axis', description: 'B-tilt + C-rotary table trunnion' },
+        { kind: 'choice', name: 'head_table_bc', badge: '5-axis', description: 'B-swivel spindle head + C-rotary table' },
+      ];
+    }
+    return liveSymbolItems('param', ctx, inQuotes);
+  }
+
   // Stock block
   if (scopeKind === 'stock') {
     if (key === 'form') {
-      const vals = flavor === 'lathe' ? ['bar', 'tube'] : ['block', 'plate', 'billet'];
+      const vals = flavor === 'lathe'
+        ? ['round_bar', 'bar', 'tube']
+        : flavor === 'mill_5axis'
+          ? ['block', 'dovetail_block', 'cylinder', 'tube', 'near_net_shape']
+          : ['block', 'cylinder', 'tube', 'dovetail_block', 'near_net_shape'];
       return vals.map((v) => ({ kind: 'choice', name: v, badge: 'form', description: `Raw stock form: ${v}` }));
+    }
+    if (key === 'axis') {
+      return ['z', 'x', 'y'].map((v) => ({ kind: 'choice', name: v, badge: 'axis', description: `Cylinder/tube axis: ${v}` }));
     }
     if (key === 'orientation') {
       return ['top_up', 'flipped_x', 'flipped_y'].map((v) => ({
@@ -1283,6 +1325,11 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
   if (scopeKind === 'workholding') {
     if (key === 'type') {
       return [
+        { kind: 'choice', name: 'dovetail_vise', badge: '5-axis', description: '5-axis dovetail workholding vise gripping bottom dovetail stub' },
+        { kind: 'choice', name: 'five_axis_vise', badge: '5-axis', description: 'Self-centering 5-axis precision riser vise' },
+        { kind: 'choice', name: 'riser', badge: '5-axis', description: '5-axis pedestal riser block on trunnion platter' },
+        { kind: 'choice', name: 'pyramid', badge: '5-axis', description: '5-axis multi-part pyramid fixture' },
+        { kind: 'choice', name: 'zero_point_chuck', badge: '5-axis', description: 'Pneumatic zero-point clamping chuck' },
         { kind: 'choice', name: 'vise', badge: 'fixture', description: 'Hard precision machine vise with parallels' },
         { kind: 'choice', name: 'strap_clamps', badge: 'fixture', description: 'Table strap clamps with keep-out zones' },
         { kind: 'choice', name: 'toe_clamps', badge: 'fixture', description: 'Low-profile end toe clamps leaving sidewalls open' },
@@ -1747,6 +1794,17 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     }
   }
 
+  // 6b. Machine block (5-Axis)
+  else if (activeFrame.kind === 'machine') {
+    if (mode === 'value') {
+      title = `machine › ${activeKey}`;
+      items = getValueItemsForScope('machine', activeKey, ctx, schema, inString);
+    } else {
+      title = 'machine Fields (5-Axis)';
+      items = makeFieldItems(MACHINE_FIELDS, braceFrame.existingKeys);
+    }
+  }
+
   // 7. Params block
   else if (activeFrame.kind === 'params') {
     if (mode === 'param_rhs') {
@@ -1819,16 +1877,43 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       title = `contour › ${activeKey} options`;
       const map = {
         rect: [
-          { name: 'center', defaultVal: '(0mm, 0mm)', desc: 'Rectangle center XY' },
+          { name: 'center', defaultVal: '(0mm, 0mm)', desc: 'Rectangle center XY (with size)' },
           { name: 'size', defaultVal: '(80mm, 50mm)', desc: 'Rectangle width & height (X, Y)' },
+          { name: 'from', defaultVal: '(-40mm, -25mm)', desc: 'First corner XY (with to)' },
+          { name: 'to', defaultVal: '(40mm, 25mm)', desc: 'Opposite corner XY (with from)' },
+          { name: 'corner', defaultVal: '(-40mm, -25mm)', desc: 'Bottom-left corner XY (with size; alias: origin)' },
+          { name: 'p1', defaultVal: '(0mm, 0mm)', desc: 'Corner 1 for 3-point or angled rectangle' },
+          { name: 'p2', defaultVal: '(60mm, 20mm)', desc: 'Corner 2 along base edge for 3-point / angled rectangle' },
+          { name: 'p3', defaultVal: '(48mm, 56mm)', desc: 'Third corner point for 3-point angled rectangle' },
+          { name: 'width', defaultVal: '30mm', desc: 'Perpendicular width from edge p1->p2' },
+          { name: 'angle', defaultVal: '15deg', desc: 'Rotation angle about center' },
           { name: 'corner_rad', defaultVal: '6mm', desc: 'Corner fillet radius' },
         ],
         circle: [
           { name: 'center', defaultVal: '(0mm, 0mm)', desc: 'Circle center XY' },
-          { name: 'dia', defaultVal: '30mm', desc: 'Circle diameter' },
+          { name: 'dia', defaultVal: '30mm', desc: 'Circle diameter (with center)' },
+          { name: 'rad', defaultVal: '15mm', desc: 'Circle radius (with center)' },
+          { name: 'through', defaultVal: '(15mm, 0mm)', desc: 'Point on circumference (with center)' },
+          { name: 'p1', defaultVal: '(-15mm, 0mm)', desc: 'Point 1 for 2-pt diameter or 3-pt circumcircle' },
+          { name: 'p2', defaultVal: '(15mm, 0mm)', desc: 'Point 2 for 2-pt diameter or 3-pt circumcircle' },
+          { name: 'p3', defaultVal: '(0mm, 15mm)', desc: 'Point 3 for 3-pt circumcircle' },
+        ],
+        slot: [
+          { name: 'from', defaultVal: '(-15mm, 0mm)', desc: 'Slot start centerline endpoint (with to, width)' },
+          { name: 'to', defaultVal: '(15mm, 0mm)', desc: 'Slot end centerline endpoint (with from, width)' },
+          { name: 'center', defaultVal: '(0mm, 0mm)', desc: 'Slot center XY (with length, width, optional angle)' },
+          { name: 'length', defaultVal: '30mm', desc: 'Center-to-center obround slot length' },
+          { name: 'width', defaultVal: '10mm', desc: 'Obround slot width' },
+          { name: 'angle', defaultVal: '0deg', desc: 'Slot orientation angle' },
         ],
         polygon: [
-          { name: 'points', defaultVal: '[(0mm, 0mm), (50mm, 0mm), (25mm, 40mm)]', desc: 'Closed polygon vertex list' },
+          { name: 'points', defaultVal: '[(0mm, 0mm), (50mm, 0mm), (25mm, 40mm)]', desc: 'Explicit closed polygon vertex list' },
+          { name: 'center', defaultVal: '(0mm, 0mm)', desc: 'Regular n-gon center XY' },
+          { name: 'sides', defaultVal: '6', desc: 'Number of sides (>= 3, e.g. 6 = hex)' },
+          { name: 'across_flats', defaultVal: '24mm', desc: 'Regular n-gon wrench flat-to-flat width' },
+          { name: 'dia', defaultVal: '28mm', desc: 'Circumscribed circle diameter for regular n-gon' },
+          { name: 'rad', defaultVal: '14mm', desc: 'Circumscribed circle radius for regular n-gon' },
+          { name: 'angle', defaultVal: '0deg', desc: 'Rotation angle of regular n-gon' },
         ],
         line: [
           { name: 'to', defaultVal: '(50mm, 0mm)', desc: 'Line endpoint XY' },
@@ -1841,11 +1926,20 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
       };
       items = makeFieldItems(map[activeKey] || [], new Set());
     } else {
-      title = 'Contour Primitives';
+      title = 'Contour Primitives (Multi-Way 2D Constructors)';
       items = [
-        { kind: 'snippet', name: 'rect', badge: 'primitive', insertText: 'rect center: (0mm, 0mm), size: (80mm, 50mm), corner_rad: 6mm', description: 'Centered rectangle with optional corner fillets' },
-        { kind: 'snippet', name: 'circle', badge: 'primitive', insertText: 'circle center: (0mm, 0mm), dia: 30mm', description: 'Closed circular contour' },
-        { kind: 'snippet', name: 'polygon', badge: 'primitive', insertText: 'polygon points: [(0mm, 0mm), (60mm, 0mm), (60mm, 40mm), (0mm, 40mm)]', description: 'Closed polygon from XY vertex list' },
+        { kind: 'snippet', name: 'rect (center + size)', badge: 'rect', insertText: 'rect center: (0mm, 0mm), size: (80mm, 50mm), corner_rad: 6mm', description: 'Centered rectangle with optional corner fillets & angle' },
+        { kind: 'snippet', name: 'rect (from → to)', badge: 'rect', insertText: 'rect from: (-40mm, -25mm), to: (40mm, 25mm), corner_rad: 4mm', description: 'Rectangle from 2 opposite corners' },
+        { kind: 'snippet', name: 'rect (corner + size)', badge: 'rect', insertText: 'rect corner: (-40mm, -25mm), size: (80mm, 50mm), corner_rad: 4mm', description: 'Rectangle from bottom-left corner + width/height' },
+        { kind: 'snippet', name: 'rect (3-point / angled)', badge: 'rect', insertText: 'rect p1: (-30mm, -15mm), p2: (30mm, 5mm), width: 24mm', description: 'Angled rectangle from p1, p2 + width (or p3)' },
+        { kind: 'snippet', name: 'circle (center + dia)', badge: 'circle', insertText: 'circle center: (0mm, 0mm), dia: 30mm', description: 'Circle from center and diameter (or rad:)' },
+        { kind: 'snippet', name: 'circle (center + through)', badge: 'circle', insertText: 'circle center: (0mm, 0mm), through: (15mm, 0mm)', description: 'Circle from center and a point on its circumference' },
+        { kind: 'snippet', name: 'circle (2-pt diameter)', badge: 'circle', insertText: 'circle p1: (-15mm, 0mm), p2: (15mm, 0mm)', description: 'Circle from 2 diametrically opposite points' },
+        { kind: 'snippet', name: 'circle (3-pt circumcircle)', badge: 'circle', insertText: 'circle p1: (-15mm, 0mm), p2: (15mm, 0mm), p3: (0mm, 15mm)', description: 'Exact circumcircle through 3 non-collinear points' },
+        { kind: 'snippet', name: 'slot (from → to)', badge: 'slot', insertText: 'slot from: (-15mm, 0mm), to: (15mm, 0mm), width: 10mm', description: 'Obround slot from 2 endpoints + width' },
+        { kind: 'snippet', name: 'slot (center + length)', badge: 'slot', insertText: 'slot center: (0mm, 0mm), length: 30mm, width: 10mm, angle: 0deg', description: 'Obround slot from center, length, width & angle' },
+        { kind: 'snippet', name: 'polygon (regular hex)', badge: 'polygon', insertText: 'polygon center: (0mm, 0mm), sides: 6, across_flats: 24mm', description: 'Regular n-gon by sides + across_flats (or dia/rad)' },
+        { kind: 'snippet', name: 'polygon (points)', badge: 'polygon', insertText: 'polygon points: [(0mm, 0mm), (60mm, 0mm), (60mm, 40mm), (0mm, 40mm)]', description: 'Closed polygon from explicit XY vertex list' },
         { kind: 'snippet', name: 'start', badge: 'path', insertText: 'start (0mm, 0mm)', description: 'Start point for custom line/arc contour' },
         { kind: 'snippet', name: 'line', badge: 'path', insertText: 'line to: (50mm, 0mm)', description: 'Straight line segment to XY' },
         { kind: 'snippet', name: 'arc', badge: 'path', insertText: 'arc to: (50mm, 50mm), rad: 10mm, dir: ccw', description: 'Circular arc segment to XY' },
@@ -1923,9 +2017,9 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
     }
   }
 
-  // 17. Step / Macro / Apply / For body -> Operations + Transforms + Macros + Loops
-  else if (['step', 'macro', 'apply', 'for'].includes(activeFrame.kind)) {
-    const flvLabel = flavor === 'lathe' ? 'Lathe' : '3-Axis Mill';
+  // 17. Step / Work Plane / Macro / Apply / For body -> Operations + Transforms + Macros + Loops
+  else if (['step', 'work_plane', 'macro', 'apply', 'for'].includes(activeFrame.kind)) {
+    const flvLabel = flavor === 'lathe' ? 'Lathe' : flavor === 'mill_5axis' ? '5-Axis Mill' : '3-Axis Mill';
     title = `${flvLabel} Operations & Patterns`;
     const ops = getOperationsForFlavor(schema, flavor).map((op) => ({
       kind: 'op',
@@ -1940,6 +2034,7 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
         { kind: 'snippet', name: 'repeat', badge: 'loop', insertText: 'repeat 2 times {\n  \n}', description: 'Repeat child operations N times' },
       ]
       : [
+        ...(flavor === 'mill_5axis' ? [{ kind: 'snippet', name: 'work_plane', badge: '5-axis', insertText: 'work_plane "Front Port (-Y)" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -38mm, -24mm)) {\n  \n}', description: '3+2 tilted work plane (G68.2 / CYCLE800)' }] : []),
         { kind: 'snippet', name: 'apply bolt_circle', badge: 'pattern', insertText: 'apply bolt_circle(center: (0mm, 0mm), dia: 60mm, count: 6, start_deg: 0deg) {\n  \n}', description: 'Repeat operations around a circular bolt pattern' },
         { kind: 'snippet', name: 'apply grid', badge: 'pattern', insertText: 'apply grid(origin: (0mm, 0mm), cols: 3, rows: 2, dx: 25mm, dy: 25mm) {\n  \n}', description: 'Repeat operations on an X × Y rectangular grid' },
         { kind: 'snippet', name: 'apply linear', badge: 'pattern', insertText: 'apply linear(count: 4, dx: 20mm, dy: 0mm) {\n  \n}', description: 'Repeat operations along a linear step vector' },

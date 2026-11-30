@@ -11,17 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=20261130-15';
+} from './clearnc-highlighter.js?v=20261130-16';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=20261130-15';
+} from './clearnc-schema.js?v=20261130-16';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=20261130-15';
+} from './clearnc-context.js?v=20261130-16';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -54,6 +54,7 @@ const OP_TOOL_TYPE_PREFS = {
   bore: ['boring_bar', 'id_bore'],
   edge_break: ['chamfer_mill', 'corner_rounding_mill'],
   surface_finish: ['ball_end_mill'],
+  sampled_5axis: ['ball_end_mill', 'flat_end_mill'],
   datum_pickup: ['touch_probe'],
   locate_datum: ['touch_probe'],
 };

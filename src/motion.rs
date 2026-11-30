@@ -8,6 +8,20 @@ pub struct Move {
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plane: Option<String>,
     pub dia: Option<f64>,
     pub i: Option<f64>,
     pub j: Option<f64>,

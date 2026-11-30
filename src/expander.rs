@@ -136,6 +136,16 @@ pub struct EvaluatedContour {
     pub span: SourceSpan,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkPlaneSpec {
+    pub name: String,
+    pub tilt_a_deg: f64,
+    pub tilt_b_deg: f64,
+    pub rotate_c_deg: f64,
+    pub origin_mm: [f64; 3],
+    pub span: SourceSpan,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExpandedOp {
     pub kind: String,
@@ -145,6 +155,7 @@ pub struct ExpandedOp {
     pub step_index: usize,
     pub op_index: usize,
     pub transform: Transform2D,
+    pub work_plane: Option<WorkPlaneSpec>,
     pub macro_trace: Vec<String>,
     pub span: SourceSpan,
 }
@@ -181,6 +192,7 @@ pub struct ExpandedProgram {
     pub author: String,
     pub tool_order: Option<String>,
     pub params: HashMap<String, EvalVal>,
+    pub machine: HashMap<String, EvalVal>,
     pub stock: HashMap<String, EvalVal>,
     pub tools: HashMap<String, HashMap<String, EvalVal>>,
     pub profiles: HashMap<String, EvaluatedProfile>,
@@ -229,6 +241,7 @@ impl Expander {
             self.check_assert(a, &self.global_env, None, None, report);
         }
 
+        let machine = self.eval_fields(&ast.machine, &self.global_env, None, None, report);
         let stock = self.eval_fields(&ast.stock, &self.global_env, None, None, report);
 
         let mut tools = HashMap::new();
@@ -262,10 +275,7 @@ impl Expander {
             let mut items = Vec::new();
             for it in &c.items {
                 let f = self.eval_fields(&it.fields, &self.global_env, None, None, report);
-                items.push(EvaluatedContourItem {
-                    kind: it.kind.clone(),
-                    fields: f,
-                });
+                items.push(normalize_contour_item(&c.name, &it.kind, f, it.span, report));
             }
             contours.insert(
                 c.name.clone(),
@@ -307,6 +317,7 @@ impl Expander {
                     &st.body,
                     &env,
                     &Transform2D::default(),
+                    None,
                     &[],
                     &sdecl.title,
                     &st.title,
@@ -344,6 +355,7 @@ impl Expander {
             author: ast.author.clone(),
             tool_order: ast.tool_order.clone(),
             params: self.global_env.clone(),
+            machine,
             stock,
             tools,
             profiles,
@@ -459,6 +471,7 @@ impl Expander {
         stmts: &[Stmt],
         env: &HashMap<String, EvalVal>,
         transform: &Transform2D,
+        work_plane: Option<&WorkPlaneSpec>,
         macro_stack: &[String],
         setup_title: &str,
         step_title: &str,
@@ -480,6 +493,7 @@ impl Expander {
                         step_index,
                         op_index: self.op_counter,
                         transform: transform.clone(),
+                        work_plane: work_plane.cloned(),
                         macro_trace: macro_stack.to_vec(),
                         span: *span,
                     });
@@ -524,6 +538,7 @@ impl Expander {
                                     body,
                                     &loop_env,
                                     transform,
+                                    work_plane,
                                     macro_stack,
                                     setup_title,
                                     step_title,
@@ -617,6 +632,7 @@ impl Expander {
                                     body,
                                     &loop_env,
                                     transform,
+                                    work_plane,
                                     macro_stack,
                                     setup_title,
                                     step_title,
@@ -755,6 +771,7 @@ impl Expander {
                             &mdecl.body,
                             &call_env,
                             transform,
+                            work_plane,
                             &next_stack,
                             setup_title,
                             step_title,
@@ -799,6 +816,7 @@ impl Expander {
                                 body,
                                 env,
                                 inst,
+                                work_plane,
                                 macro_stack,
                                 setup_title,
                                 step_title,
@@ -808,6 +826,72 @@ impl Expander {
                             );
                         }
                     }
+                }
+                Stmt::WorkPlane {
+                    name,
+                    fields,
+                    body,
+                    span,
+                } => {
+                    let ev = self.eval_fields(fields, env, Some(setup_title), Some(step_title), report);
+                    let tilt_a_deg = ev
+                        .get("tilt_a")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value)
+                        .unwrap_or(0.0);
+                    let tilt_b_deg = ev
+                        .get("tilt_b")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value)
+                        .unwrap_or(0.0);
+                    let rotate_c_deg = ev
+                        .get("rotate_c")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value)
+                        .unwrap_or(0.0);
+                    let origin_mm = match ev.get("origin") {
+                        Some(EvalVal::Tuple(items)) if items.len() == 3 => [
+                            items[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                            items[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                            items[2].as_qty().map(|q| q.value).unwrap_or(0.0),
+                        ],
+                        Some(EvalVal::Tuple(items)) if items.len() == 2 => [
+                            items[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                            items[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                            0.0,
+                        ],
+                        _ => [0.0, 0.0, 0.0],
+                    };
+                    let wp_name = if !name.is_empty() {
+                        name.clone()
+                    } else if let Some(n) = ev.get("name").and_then(EvalVal::as_str) {
+                        n.to_string()
+                    } else {
+                        format!(
+                            "A{:.0}_B{:.0}_C{:.0}",
+                            tilt_a_deg, tilt_b_deg, rotate_c_deg
+                        )
+                    };
+                    let spec = WorkPlaneSpec {
+                        name: wp_name,
+                        tilt_a_deg,
+                        tilt_b_deg,
+                        rotate_c_deg,
+                        origin_mm,
+                        span: *span,
+                    };
+                    self.expand_stmts(
+                        body,
+                        env,
+                        transform,
+                        Some(&spec),
+                        macro_stack,
+                        setup_title,
+                        step_title,
+                        step_index,
+                        out_ops,
+                        report,
+                    );
                 }
             }
         }
@@ -1183,6 +1267,464 @@ fn as_radius_mm(v: &EvalVal, span: SourceSpan) -> Result<f64, EvalErr> {
             msg: "Expected radius in mm".into(),
             span,
         }),
+    }
+}
+
+fn eval_xy_opt(v: Option<&EvalVal>) -> Option<(f64, f64)> {
+    if let Some(EvalVal::Tuple(items)) = v {
+        if items.len() == 2 {
+            let x = items[0].as_qty()?.value;
+            let y = items[1].as_qty()?.value;
+            return Some((x, y));
+        }
+    }
+    None
+}
+
+fn eval_num_opt(v: Option<&EvalVal>) -> Option<f64> {
+    v.and_then(EvalVal::as_qty).map(|q| q.value)
+}
+
+fn pt_eval(x: f64, y: f64) -> EvalVal {
+    EvalVal::Tuple(vec![
+        EvalVal::Qty(Quantity::mm((x * 10000.0).round() / 10000.0)),
+        EvalVal::Qty(Quantity::mm((y * 10000.0).round() / 10000.0)),
+    ])
+}
+
+fn rotated_rect_points(cx: f64, cy: f64, w: f64, h: f64, corner_rad: f64, angle_rad: f64) -> Vec<(f64, f64)> {
+    let hx = w / 2.0;
+    let hy = h / 2.0;
+    let cr = corner_rad.clamp(0.0, (hx.min(hy) - 0.05).max(0.0));
+    let mut local = Vec::new();
+    if cr > 0.25 {
+        let segs = 6usize;
+        let pi = std::f64::consts::PI;
+        let corners = [
+            (hx - cr, -hy + cr, -pi / 2.0, 0.0),
+            (hx - cr, hy - cr, 0.0, pi / 2.0),
+            (-hx + cr, hy - cr, pi / 2.0, pi),
+            (-hx + cr, -hy + cr, pi, 1.5 * pi),
+        ];
+        for (acx, acy, a0, a1) in corners {
+            for s in 0..=segs {
+                let a = a0 + (a1 - a0) * (s as f64) / (segs as f64);
+                local.push((acx + cr * a.cos(), acy + cr * a.sin()));
+            }
+        }
+    } else {
+        local = vec![(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)];
+    }
+    let ca = angle_rad.cos();
+    let sa = angle_rad.sin();
+    local
+        .into_iter()
+        .map(|(lx, ly)| (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
+        .collect()
+}
+
+fn obround_slot_points(p1: (f64, f64), p2: (f64, f64), width: f64) -> Vec<(f64, f64)> {
+    let r = (width / 2.0).max(0.25);
+    let dx = p2.0 - p1.0;
+    let dy = p2.1 - p1.1;
+    let len = dx.hypot(dy);
+    let pi = std::f64::consts::PI;
+    if len < 1e-4 {
+        let n = 24usize;
+        return (0..n)
+            .map(|k| {
+                let a = 2.0 * pi * (k as f64) / (n as f64);
+                (p1.0 + r * a.cos(), p1.1 + r * a.sin())
+            })
+            .collect();
+    }
+    let base_ang = dy.atan2(dx);
+    let segs = 10usize;
+    let mut pts = Vec::with_capacity(2 * (segs + 1));
+    // Semicircle around p2 from base_ang - pi/2 to base_ang + pi/2
+    for s in 0..=segs {
+        let a = base_ang - pi / 2.0 + pi * (s as f64) / (segs as f64);
+        pts.push((p2.0 + r * a.cos(), p2.1 + r * a.sin()));
+    }
+    // Semicircle around p1 from base_ang + pi/2 to base_ang + 3*pi/2
+    for s in 0..=segs {
+        let a = base_ang + pi / 2.0 + pi * (s as f64) / (segs as f64);
+        pts.push((p1.0 + r * a.cos(), p1.1 + r * a.sin()));
+    }
+    pts
+}
+
+fn normalize_contour_item(
+    contour_name: &str,
+    kind: &str,
+    mut fields: HashMap<String, EvalVal>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) -> EvaluatedContourItem {
+    match kind {
+        "circle" => {
+            if let (Some((x1, y1)), Some((x2, y2)), Some((x3, y3))) = (
+                eval_xy_opt(fields.get("p1")),
+                eval_xy_opt(fields.get("p2")),
+                eval_xy_opt(fields.get("p3")),
+            ) {
+                let d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+                if d.abs() < 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_circle",
+                        format!("Contour '{contour_name}' 3-point circle points p1/p2/p3 are collinear or coincident."),
+                        Some(span),
+                        None,
+                        None,
+                        Some("Provide three non-collinear points to define a circumcircle."),
+                    );
+                } else {
+                    let a2 = x1 * x1 + y1 * y1;
+                    let b2 = x2 * x2 + y2 * y2;
+                    let c2 = x3 * x3 + y3 * y3;
+                    let ux = (a2 * (y2 - y3) + b2 * (y3 - y1) + c2 * (y1 - y2)) / d;
+                    let uy = (a2 * (x3 - x2) + b2 * (x1 - x3) + c2 * (x2 - x1)) / d;
+                    let dia = 2.0 * (x1 - ux).hypot(y1 - uy);
+                    fields.insert("center".into(), pt_eval(ux, uy));
+                    fields.insert("dia".into(), EvalVal::Qty(Quantity::mm((dia * 10000.0).round() / 10000.0)));
+                }
+            } else if let (Some((x1, y1)), Some((x2, y2))) =
+                (eval_xy_opt(fields.get("p1")), eval_xy_opt(fields.get("p2")))
+            {
+                let dia = (x2 - x1).hypot(y2 - y1);
+                if dia < 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_circle",
+                        format!("Contour '{contour_name}' 2-point circle endpoints p1 and p2 are coincident."),
+                        Some(span),
+                        None,
+                        None,
+                        Some("Specify two distinct opposite diameter points p1 and p2."),
+                    );
+                } else {
+                    fields.insert("center".into(), pt_eval(0.5 * (x1 + x2), 0.5 * (y1 + y2)));
+                    fields.insert("dia".into(), EvalVal::Qty(Quantity::mm((dia * 10000.0).round() / 10000.0)));
+                }
+            } else if let (Some((cx, cy)), Some((px, py))) =
+                (eval_xy_opt(fields.get("center")), eval_xy_opt(fields.get("through")))
+            {
+                let r = (px - cx).hypot(py - cy);
+                if r < 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_circle",
+                        format!("Contour '{contour_name}' circle 'through' point coincides with 'center'."),
+                        Some(span),
+                        None,
+                        None,
+                        Some("Provide a perimeter point distinct from center."),
+                    );
+                } else {
+                    fields.insert("dia".into(), EvalVal::Qty(Quantity::mm((2.0 * r * 10000.0).round() / 10000.0)));
+                }
+            } else if fields.get("dia").is_none() {
+                if let Some(rad) = eval_num_opt(fields.get("rad")) {
+                    if rad <= 1e-6 {
+                        report.add_error(
+                            "CNC-G01",
+                            "degenerate_circle",
+                            format!("Contour '{contour_name}' circle radius must be positive (got {rad:.3}mm)."),
+                            Some(span),
+                            None,
+                            None,
+                            None,
+                        );
+                    } else {
+                        fields.insert("dia".into(), EvalVal::Qty(Quantity::mm((2.0 * rad * 10000.0).round() / 10000.0)));
+                    }
+                }
+            } else if let Some(dia) = eval_num_opt(fields.get("dia")) {
+                if dia <= 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_circle",
+                        format!("Contour '{contour_name}' circle diameter must be positive (got {dia:.3}mm)."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            EvaluatedContourItem {
+                kind: "circle".into(),
+                fields,
+            }
+        }
+        "rect" => {
+            let cr = eval_num_opt(fields.get("corner_rad")).unwrap_or(0.0);
+            // 3-point or p1/p2 + width angled rectangle
+            if let (Some((x1, y1)), Some((x2, y2))) =
+                (eval_xy_opt(fields.get("p1")), eval_xy_opt(fields.get("p2")))
+            {
+                let has_p3 = eval_xy_opt(fields.get("p3"));
+                let has_width = eval_num_opt(fields.get("width"));
+                if has_p3.is_some() || has_width.is_some() {
+                    let e1 = (x2 - x1, y2 - y1);
+                    let len1 = e1.0.hypot(e1.1);
+                    if len1 < 1e-6 {
+                        report.add_error(
+                            "CNC-G01",
+                            "degenerate_rect",
+                            format!("Contour '{contour_name}' rectangle points p1 and p2 are coincident."),
+                            Some(span),
+                            None,
+                            None,
+                            None,
+                        );
+                        return EvaluatedContourItem { kind: "rect".into(), fields };
+                    }
+                    let ux = e1.0 / len1;
+                    let uy = e1.1 / len1;
+                    let vx = -uy;
+                    let vy = ux;
+                    let h_signed = if let Some(w) = has_width {
+                        w
+                    } else {
+                        let (x3, y3) = has_p3.unwrap();
+                        (x3 - x2) * vx + (y3 - y2) * vy
+                    };
+                    if h_signed.abs() < 1e-6 {
+                        report.add_error(
+                            "CNC-G01",
+                            "degenerate_rect",
+                            format!("Contour '{contour_name}' 3-point rectangle has zero area (collinear p1/p2/p3 or zero width)."),
+                            Some(span),
+                            None,
+                            None,
+                            None,
+                        );
+                        return EvaluatedContourItem { kind: "rect".into(), fields };
+                    }
+                    let cx = x1 + 0.5 * len1 * ux + 0.5 * h_signed * vx;
+                    let cy = y1 + 0.5 * len1 * uy + 0.5 * h_signed * vy;
+                    let ang = uy.atan2(ux);
+                    let pts = rotated_rect_points(cx, cy, len1, h_signed.abs(), cr, ang);
+                    let mut out = HashMap::new();
+                    out.insert("points".into(), EvalVal::List(pts.into_iter().map(|(x, y)| pt_eval(x, y)).collect()));
+                    return EvaluatedContourItem { kind: "polygon".into(), fields: out };
+                } else {
+                    // 2 opposite corners via p1/p2
+                    let w = (x2 - x1).abs();
+                    let h = (y2 - y1).abs();
+                    if w < 1e-6 || h < 1e-6 {
+                        report.add_error(
+                            "CNC-G01",
+                            "degenerate_rect",
+                            format!("Contour '{contour_name}' 2-corner rectangle has zero width or height."),
+                            Some(span),
+                            None,
+                            None,
+                            None,
+                        );
+                    } else {
+                        fields.insert("center".into(), pt_eval(0.5 * (x1 + x2), 0.5 * (y1 + y2)));
+                        fields.insert("size".into(), pt_eval(w, h));
+                    }
+                }
+            } else if let (Some((x1, y1)), Some((x2, y2))) =
+                (eval_xy_opt(fields.get("from")), eval_xy_opt(fields.get("to")))
+            {
+                let w = (x2 - x1).abs();
+                let h = (y2 - y1).abs();
+                if w < 1e-6 || h < 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_rect",
+                        format!("Contour '{contour_name}' from/to rectangle has zero width or height."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    fields.insert("center".into(), pt_eval(0.5 * (x1 + x2), 0.5 * (y1 + y2)));
+                    fields.insert("size".into(), pt_eval(w, h));
+                }
+            } else if let (Some((x0, y0)), Some((w, h))) = (
+                eval_xy_opt(fields.get("corner")).or_else(|| eval_xy_opt(fields.get("origin"))),
+                eval_xy_opt(fields.get("size")),
+            ) {
+                if w <= 1e-6 || h <= 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_rect",
+                        format!("Contour '{contour_name}' rectangle size must be positive."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    fields.insert("center".into(), pt_eval(x0 + 0.5 * w, y0 + 0.5 * h));
+                    fields.insert("size".into(), pt_eval(w, h));
+                }
+            } else if let Some((w, h)) = eval_xy_opt(fields.get("size")) {
+                if w <= 1e-6 || h <= 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_rect",
+                        format!("Contour '{contour_name}' rectangle size must be positive."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+
+            let angle_deg = eval_num_opt(fields.get("angle")).unwrap_or(0.0);
+            if angle_deg.abs() >= 1e-6 {
+                if let (Some((cx, cy)), Some((w, h))) =
+                    (eval_xy_opt(fields.get("center")), eval_xy_opt(fields.get("size")))
+                {
+                    if w > 1e-6 && h > 1e-6 {
+                        let pts = rotated_rect_points(cx, cy, w, h, cr, angle_deg.to_radians());
+                        let mut out = HashMap::new();
+                        out.insert("points".into(), EvalVal::List(pts.into_iter().map(|(x, y)| pt_eval(x, y)).collect()));
+                        return EvaluatedContourItem { kind: "polygon".into(), fields: out };
+                    }
+                }
+            }
+            EvaluatedContourItem {
+                kind: "rect".into(),
+                fields,
+            }
+        }
+        "slot" => {
+            let width = eval_num_opt(fields.get("width")).unwrap_or(0.0);
+            if width <= 1e-6 {
+                report.add_error(
+                    "CNC-G01",
+                    "degenerate_slot",
+                    format!("Contour '{contour_name}' slot width must be positive."),
+                    Some(span),
+                    None,
+                    None,
+                    None,
+                );
+                return EvaluatedContourItem { kind: "slot".into(), fields };
+            }
+            let (p1, p2) = if let (Some(a), Some(b)) =
+                (eval_xy_opt(fields.get("from")), eval_xy_opt(fields.get("to")))
+            {
+                (a, b)
+            } else if let (Some((cx, cy)), Some(len)) =
+                (eval_xy_opt(fields.get("center")), eval_num_opt(fields.get("length")))
+            {
+                if len < width - 1e-6 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_slot",
+                        format!("Contour '{contour_name}' slot length ({len:.2}mm) must be >= width ({width:.2}mm)."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                let ang = eval_num_opt(fields.get("angle")).unwrap_or(0.0).to_radians();
+                let half = ((len - width) * 0.5).max(0.0);
+                let dx = half * ang.cos();
+                let dy = half * ang.sin();
+                ((cx - dx, cy - dy), (cx + dx, cy + dy))
+            } else {
+                report.add_error(
+                    "CNC-G01",
+                    "degenerate_slot",
+                    format!("Contour '{contour_name}' slot requires either 'from'/'to'/'width' or 'center'/'length'/'width'."),
+                    Some(span),
+                    None,
+                    None,
+                    None,
+                );
+                return EvaluatedContourItem { kind: "slot".into(), fields };
+            };
+            let pts = obround_slot_points(p1, p2, width);
+            fields.insert("from".into(), pt_eval(p1.0, p1.1));
+            fields.insert("to".into(), pt_eval(p2.0, p2.1));
+            fields.insert("points".into(), EvalVal::List(pts.into_iter().map(|(x, y)| pt_eval(x, y)).collect()));
+            EvaluatedContourItem {
+                kind: "polygon".into(),
+                fields,
+            }
+        }
+        "polygon" => {
+            if let Some(EvalVal::List(pts)) = fields.get("points") {
+                if pts.len() < 3 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_polygon",
+                        format!("Contour '{contour_name}' polygon requires at least 3 vertices (got {}).", pts.len()),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            } else if let Some(sides_f) = eval_num_opt(fields.get("sides")) {
+                let n = sides_f.round() as i64;
+                if n < 3 {
+                    report.add_error(
+                        "CNC-G01",
+                        "degenerate_polygon",
+                        format!("Contour '{contour_name}' regular polygon requires sides >= 3 (got {n})."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    let (cx, cy) = eval_xy_opt(fields.get("center")).unwrap_or((0.0, 0.0));
+                    let angle_deg = eval_num_opt(fields.get("angle")).unwrap_or(0.0);
+                    let pi = std::f64::consts::PI;
+                    let (rad, phase) = if let Some(af) = eval_num_opt(fields.get("across_flats")) {
+                        (af / (2.0 * (pi / (n as f64)).cos()), pi / (n as f64))
+                    } else if let Some(dia) = eval_num_opt(fields.get("dia")) {
+                        (dia / 2.0, 0.0)
+                    } else if let Some(r) = eval_num_opt(fields.get("rad")) {
+                        (r, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    if rad <= 1e-6 {
+                        report.add_error(
+                            "CNC-G01",
+                            "degenerate_polygon",
+                            format!("Contour '{contour_name}' regular polygon requires positive 'across_flats', 'dia', or 'rad'."),
+                            Some(span),
+                            None,
+                            None,
+                            None,
+                        );
+                    } else {
+                        let base = angle_deg.to_radians() + phase;
+                        let pts: Vec<EvalVal> = (0..(n as usize))
+                            .map(|k| {
+                                let a = base + 2.0 * pi * (k as f64) / (n as f64);
+                                pt_eval(cx + rad * a.cos(), cy + rad * a.sin())
+                            })
+                            .collect();
+                        fields.insert("points".into(), EvalVal::List(pts));
+                    }
+                }
+            }
+            EvaluatedContourItem {
+                kind: "polygon".into(),
+                fields,
+            }
+        }
+        _ => EvaluatedContourItem {
+            kind: kind.to_string(),
+            fields,
+        },
     }
 }
 

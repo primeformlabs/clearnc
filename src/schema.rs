@@ -47,6 +47,7 @@ pub const MILL3_OP_NAMES: &[&str] = &[
 pub const BLOCK_NAMES: &[&str] = &[
     "program",
     "params",
+    "machine",
     "stock",
     "tools",
     "profile",
@@ -54,6 +55,7 @@ pub const BLOCK_NAMES: &[&str] = &[
     "points",
     "macro",
     "setup",
+    "work_plane",
     "step",
     "workholding",
     "datum",
@@ -185,6 +187,26 @@ pub fn build_schema() -> ClearncSchema {
             ControllerSchema {
                 id: "fanuc_mill".into(),
                 name: "Fanuc ISO Mill".into(),
+                default: false,
+            },
+        ],
+    );
+    controllers.insert(
+        "mill_5axis".to_string(),
+        vec![
+            ControllerSchema {
+                id: "fanuc_5axis".into(),
+                name: "Fanuc 30i/31i-B5 (G68.2 / G43.4)".into(),
+                default: true,
+            },
+            ControllerSchema {
+                id: "mitsubishi_m80_5axis".into(),
+                name: "Mitsubishi M80 5-Axis".into(),
+                default: false,
+            },
+            ControllerSchema {
+                id: "siemens_840d".into(),
+                name: "Siemens 840D (CYCLE800 / TRAORI)".into(),
                 default: false,
             },
         ],
@@ -789,6 +811,21 @@ pub fn build_schema() -> ClearncSchema {
                 p("manual_note", "string", false, Some("\"Dial-indicate bore -> G55 X0 Y0; touch fresh top -> G55 Z0\""), "\"Dial-indicate bore -> G55 X0 Y0\"", "Manual pickup instruction printed on M00 pause", &[]),
             ],
         ),
+        op(
+            "sampled_5axis",
+            "mill_5axis",
+            "5axis",
+            "Simultaneous 5-axis RTCP pass-through toolpath (`G43.4` / `TRAORI`) with explicit 3D + rotary moves",
+            vec![
+                p("tool", "tool_ref", true, Some("bm8"), "bm8", "Ball or flat end mill declared in tools block", &[]),
+                p("rtcp", "bool", true, Some("true"), "true", "Enable RTCP/TCPC kinematic pivot tracking (required)", &["true"]),
+                p("feed_mode", "enum", false, Some("mm_min"), "mm_min", "Simultaneous feed mode (mm_min or G93 inverse_time)", &["mm_min", "inverse_time"]),
+                p("speed", "rpm", true, Some("10000 rpm"), "10000 rpm", "Spindle speed in RPM", &[]),
+                p("feed", "mm/min", true, Some("900 mm/min"), "900 mm/min", "Nominal feed rate in mm/min", &[]),
+                p("moves", "move_list", true, Some("[rapid(x: 0mm, y: 0mm, z: 30mm, a: 0deg, c: 0deg)]"), "[rapid(...), line(...)]", "Ordered list of 5-axis rapid()/line() moves", &[]),
+                p_coolant(),
+            ],
+        ),
     ];
 
     let blocks = vec![
@@ -798,11 +835,24 @@ pub fn build_schema() -> ClearncSchema {
             "structure",
             "Top-level program header declaring machine flavor, units, material, and author",
             vec![
-                p("flavor", "enum", true, Some("mill_3axis"), "mill_3axis", "Target CNC machine architecture", &["lathe", "mill_3axis"]),
+                p("flavor", "enum", true, Some("mill_3axis"), "mill_3axis", "Target CNC machine architecture", &["lathe", "mill_3axis", "mill_5axis"]),
                 p("units", "enum", true, Some("metric"), "metric", "Measurement unit system (ClearNC v1 is metric)", &["metric"]),
                 p("material", "string", true, Some("\"6061-T6\""), "\"6061-T6\"", "Workpiece alloy name with optional (HB) hardness", &[]),
                 p("author", "enum", false, Some("engineer"), "engineer", "Program origin / author role", &["engineer", "auto_cam", "operator"]),
                 p("tool_order", "enum", false, Some("batched"), "batched", "Tool-change optimization policy (batched groups same-tool ops safely; strict preserves exact order)", &["batched", "strict"]),
+            ],
+        ),
+        op(
+            "machine",
+            "mill_5axis",
+            "declarations",
+            "5-Axis machine kinematics, rotary travel limits, and clearance sphere envelope",
+            vec![
+                p("kinematics", "enum", false, Some("trunnion_ac"), "trunnion_ac", "5-Axis rotary architecture", &["trunnion_ac", "trunnion_bc", "head_table_bc"]),
+                p("a_limits", "range_deg", false, Some("-120deg..120deg"), "-120deg..120deg", "Allowed A-axis tilt range in degrees", &[]),
+                p("b_limits", "range_deg", false, Some("-30deg..30deg"), "-30deg..30deg", "Allowed B-axis tilt range in degrees", &[]),
+                p("c_limits", "range_deg", false, Some("-360deg..360deg"), "-360deg..360deg", "Allowed C-axis rotary range in degrees", &[]),
+                p("clearance_sphere_rad", "mm", false, Some("130mm"), "130mm", "Safe indexing clearance sphere radius around part", &[]),
             ],
         ),
         op(
@@ -818,11 +868,19 @@ pub fn build_schema() -> ClearncSchema {
             "stock",
             "core",
             "declarations",
-            "Raw workpiece stock geometry (round_bar for lathe, block for 3-axis mill, or from_program)",
+            "Raw workpiece stock geometry (`block`, `round_bar`, `cylinder`, `tube`, `dovetail_block`, `near_net_shape`)",
             vec![
-                p("form", "enum", false, Some("block"), "block", "Raw stock shape", &["block", "round_bar"]),
-                p("size", "tuple_xyz", false, Some("(120mm, 80mm, 25mm)"), "(120mm, 80mm, 25mm)", "Block X, Y, Z dimensions (mill_3axis)", &[]),
-                p("dia", "mm", false, Some("45mm"), "45mm", "Bar stock outer diameter (lathe)", &[]),
+                p("form", "enum", false, Some("block"), "block", "Raw stock shape", &["block", "round_bar", "cylinder", "tube", "dovetail_block", "near_net_shape"]),
+                p("size", "tuple_xyz", false, Some("(120mm, 80mm, 25mm)"), "(120mm, 80mm, 25mm)", "Block or dovetail_block X, Y, Z dimensions", &[]),
+                p("dia", "mm", false, Some("45mm"), "45mm", "Outer diameter for round_bar or cylinder stock", &[]),
+                p("od", "mm", false, Some("90mm"), "90mm", "Outer diameter for hollow tube stock", &[]),
+                p("id", "mm", false, Some("46mm"), "46mm", "Inner bore diameter for hollow tube stock", &[]),
+                p("length", "mm", false, Some("64mm"), "64mm", "Axial length for tube or cylinder stock", &[]),
+                p("height", "mm", false, Some("64mm"), "64mm", "Axial height alias for cylinder stock", &[]),
+                p("axis", "enum", false, Some("z"), "z", "Cylinder/tube symmetry axis", &["z", "x", "y"]),
+                p("dovetail_height", "mm", false, Some("10mm"), "10mm", "Bottom dovetail grip stub height for dovetail_block", &[]),
+                p("dovetail_angle", "deg", false, Some("45deg"), "45deg", "Dovetail undercut angle", &[]),
+                p("allowance", "mm", false, Some("2mm"), "2mm", "Near-net-shape stock machining allowance", &[]),
                 p("stick_out", "mm", false, Some("100mm"), "100mm", "Bar stick-out length from chuck jaws (lathe)", &[]),
                 p("pre_bore", "mm", false, Some("0mm"), "0mm", "Optional existing tube/bore ID (lathe)", &[]),
                 p("from_program", "string", false, None, "\"Drive_Shaft_Op1\"", "Reference to prior operation program for multi-op stock", &[]),
@@ -864,6 +922,10 @@ pub fn build_schema() -> ClearncSchema {
                 p("flutes", "count", false, Some("3"), "3", "Number of cutting flutes", &[]),
                 p("flute_len", "mm", false, Some("24mm"), "24mm", "Maximum axial flute cutting length", &[]),
                 p("reach", "mm", false, Some("35mm"), "35mm", "Maximum holder-clear projection length", &[]),
+                p("shank_dia", "mm", false, Some("10mm"), "10mm", "Non-cutting shank diameter above flute_len", &[]),
+                p("holder_dia", "mm", false, Some("38mm"), "38mm", "Stepped tool holder / collet nut diameter (5-axis crash check)", &[]),
+                p("holder_len", "mm", false, Some("45mm"), "45mm", "Tool holder body length above reach (5-axis crash check)", &[]),
+                p("gauge_len", "mm", false, Some("90mm"), "90mm", "Spindle gauge line to tool tip length", &[]),
                 p("center_cutting", "bool", false, Some("true"), "true", "Whether end mill can plunge vertically", &["true", "false"]),
                 p("max_depth", "mm", false, Some("35mm"), "35mm", "Maximum drill/tap/groove depth", &[]),
                 p("spec", "string", false, None, "\"M6x1.0\"", "ISO thread spec for rigid_tap tools", &[]),
@@ -884,12 +946,26 @@ pub fn build_schema() -> ClearncSchema {
             "contour",
             "mill_3axis",
             "geometry",
-            "Named 2D XY contour (`rect`, `circle`, `slot`, `polygon`, or `start`/`line`/`arc`)",
+            "Named 2D XY contour supporting multi-way `circle`, `rect`, `slot`, and `polygon` constructors",
             vec![
-                p("center", "tuple_xy", false, Some("(0mm, 0mm)"), "(0mm, 0mm)", "Center point for rect/circle", &[]),
-                p("size", "tuple_xy", false, Some("(80mm, 50mm)"), "(80mm, 50mm)", "Width and height for rect", &[]),
+                p("center", "tuple_xy", false, Some("(0mm, 0mm)"), "(0mm, 0mm)", "Center point for rect, circle, slot, or regular polygon", &[]),
+                p("size", "tuple_xy", false, Some("(80mm, 50mm)"), "(80mm, 50mm)", "Width and height for rect (with center or corner)", &[]),
+                p("corner", "tuple_xy", false, None, "(-40mm, -25mm)", "Bottom-left origin corner for rect (alias: origin)", &[]),
+                p("from", "tuple_xy", false, None, "(-20mm, 0mm)", "First opposite corner (rect) or start endpoint (slot)", &[]),
+                p("to", "tuple_xy", false, None, "(20mm, 0mm)", "Opposite corner (rect) or end endpoint (slot)", &[]),
+                p("p1", "tuple_xy", false, None, "(-10mm, 0mm)", "First construction point for 2/3-point circle or 3-point rect", &[]),
+                p("p2", "tuple_xy", false, None, "(10mm, 0mm)", "Second construction point for 2/3-point circle or 3-point rect", &[]),
+                p("p3", "tuple_xy", false, None, "(0mm, 10mm)", "Third point for circumcircle or angled 3-point rect", &[]),
+                p("through", "tuple_xy", false, None, "(15mm, 0mm)", "Perimeter point for center+through circle", &[]),
+                p("dia", "mm", false, Some("20mm"), "20mm", "Diameter for circle or circumscribed regular polygon", &[]),
+                p("rad", "mm", false, Some("10mm"), "10mm", "Radius for circle or circumscribed regular polygon", &[]),
                 p("corner_rad", "mm", false, Some("4mm"), "4mm", "Corner fillet radius for rect", &[]),
-                p("dia", "mm", false, Some("20mm"), "20mm", "Diameter for circle contour", &[]),
+                p("angle", "deg", false, Some("0deg"), "0deg", "Rotation angle for rect, slot, or regular polygon", &[]),
+                p("length", "mm", false, Some("34mm"), "34mm", "Overall length for center-based obround slot", &[]),
+                p("width", "mm", false, Some("12mm"), "12mm", "Width for obround slot or p1/p2+width angled rect", &[]),
+                p("sides", "count", false, Some("6"), "6", "Number of sides (>=3) for regular n-gon polygon", &[]),
+                p("across_flats", "mm", false, Some("24mm"), "24mm", "Across-flats wrench size for regular polygon (e.g. hex)", &[]),
+                p("points", "point_list", false, None, "[(0mm, 0mm), (30mm, 0mm), (15mm, 25mm)]", "Explicit vertex list for custom polygon", &[]),
             ],
         ),
         op(
@@ -917,7 +993,19 @@ pub fn build_schema() -> ClearncSchema {
             "Physical machine setup (`setup \"Title\" (axis: +Z) { workholding, datum, safety, step... }`)",
             vec![
                 p("title", "string", true, Some("\"Op 1 - Top Side\""), "\"Op 1 - Top Side\"", "Human-readable setup name", &[]),
-                p("axis", "enum", false, Some("+Z"), "+Z", "Tool approach axis for 3-axis milling", &["+Z", "-Z", "+X", "-X", "+Y", "-Y"]),
+                p("axis", "enum", false, Some("+Z"), "+Z", "Tool approach axis for milling", &["+Z", "-Z", "+X", "-X", "+Y", "-Y"]),
+            ],
+        ),
+        op(
+            "work_plane",
+            "mill_5axis",
+            "5axis",
+            "3+2 tilted work plane (`work_plane \"Face\" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -38mm, -24mm)) { ... }`)",
+            vec![
+                p("tilt_a", "deg", false, Some("90deg"), "90deg", "A-axis tilt angle in degrees (trunnion_ac)", &[]),
+                p("tilt_b", "deg", false, Some("0deg"), "0deg", "B-axis tilt angle in degrees (trunnion_bc / head_table_bc)", &[]),
+                p("rotate_c", "deg", false, Some("0deg"), "0deg", "C-axis rotary index angle in degrees", &[]),
+                p("origin", "tuple_xyz", true, Some("(0mm, 0mm, 0mm)"), "(0mm, -38mm, -24mm)", "Local work-plane origin in global workpiece coordinates", &[]),
             ],
         ),
         op(
@@ -934,12 +1022,15 @@ pub fn build_schema() -> ClearncSchema {
             "workholding",
             "core",
             "setup_section",
-            "Chuck, vise, soft jaws, or strap-clamp keep-out geometry checked by the safety validator",
+            "Chuck, vise, soft jaws, dovetail vise, 5-axis vise, or strap-clamp keep-out geometry",
             vec![
-                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block"]),
+                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block", "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck"]),
                 p("chuck", "enum", false, Some("hard_3jaw"), "hard_3jaw", "Lathe chuck type", &["hard_3jaw", "soft_jaws", "collet"]),
                 p("jaw_face_z", "mm", false, Some("-95mm"), "-95mm", "Lathe chuck jaw front face Z for collision checking", &[]),
-                p("jaw_top_z", "mm", false, Some("-24mm"), "-24mm", "Milling vise jaw top Z for profile_outside collision checking", &[]),
+                p("jaw_top_z", "mm", false, Some("-24mm"), "-24mm", "Milling vise jaw top Z for collision checking", &[]),
+                p("vise_top_z", "mm", false, Some("-52mm"), "-52mm", "5-axis vise / dovetail vise top face Z", &[]),
+                p("grip_z", "mm", false, Some("-52mm"), "-52mm", "5-axis dovetail or jaw grip Z plane", &[]),
+                p("riser_height", "mm", false, Some("45mm"), "45mm", "5-axis fixture riser height above trunnion platter", &[]),
                 p("parallels_top_z", "mm", false, None, "-22mm", "Optional parallels Z level for through-hole clearance warning", &[]),
                 p("from_setup", "count", false, None, "1", "Prior setup index to inherit finished CAD geometry from", &[]),
                 p("flip", "string", false, None, "\"180deg_about_x\"", "Workpiece flip orientation relative to from_setup", &["\"180deg_about_x\"", "\"180deg_about_y\""]),
@@ -1037,7 +1128,7 @@ pub fn build_schema() -> ClearncSchema {
 
     ClearncSchema {
         spec_version: "v1".into(),
-        flavors: vec!["lathe".into(), "mill_3axis".into()],
+        flavors: vec!["lathe".into(), "mill_3axis".into(), "mill_5axis".into()],
         controllers,
         units,
         transforms,
@@ -1055,7 +1146,7 @@ mod tests {
     fn schema_covers_all_lathe_mill3_ops_and_blocks() {
         let schema = build_schema();
         assert_eq!(schema.spec_version, "v1");
-        assert_eq!(schema.flavors, vec!["lathe", "mill_3axis"]);
+        assert_eq!(schema.flavors, vec!["lathe", "mill_3axis", "mill_5axis"]);
 
         let lathe_ops: HashSet<&str> = schema
             .operations
@@ -1086,7 +1177,7 @@ mod tests {
             assert!(!entry.summary.is_empty(), "Empty summary for {}", entry.name);
             assert!(!entry.category.is_empty(), "Empty category for {}", entry.name);
             assert!(
-                matches!(entry.flavor.as_str(), "lathe" | "mill_3axis" | "core"),
+                matches!(entry.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "core"),
                 "Invalid flavor '{}' for {}",
                 entry.flavor,
                 entry.name
@@ -1111,9 +1202,10 @@ mod tests {
         let schema = build_schema();
         let json = serde_json::to_value(&schema).expect("serialize schema");
         assert_eq!(json["spec_version"], "v1");
-        assert!(json["operations"].as_array().unwrap().len() >= 29);
-        assert!(json["blocks"].as_array().unwrap().len() >= 17);
+        assert!(json["operations"].as_array().unwrap().len() >= 30);
+        assert!(json["blocks"].as_array().unwrap().len() >= 19);
         assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 2);
         assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 2);
+        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 3);
     }
 }

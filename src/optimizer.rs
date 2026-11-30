@@ -150,7 +150,14 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
 fn is_hard_barrier(op: &ExpandedOp) -> bool {
     matches!(
         op.kind.as_str(),
-        "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "face" | "face_mill" | "part_off"
+        "clamp_swap"
+            | "datum_pickup"
+            | "reclamp"
+            | "locate_datum"
+            | "face"
+            | "face_mill"
+            | "part_off"
+            | "sampled_5axis"
     )
 }
 
@@ -183,6 +190,11 @@ fn split_at_barriers(ops: &[FlatOp]) -> Vec<Chunk> {
             chunks.push(Chunk::Fixed(vec![ops[i].clone()]));
             i += 1;
         } else {
+            if let Some(prev) = cur_opt.last() {
+                if prev.op.work_plane != ops[i].op.work_plane {
+                    chunks.push(Chunk::Optimizable(std::mem::take(&mut cur_opt)));
+                }
+            }
             cur_opt.push(ops[i].clone());
             i += 1;
         }

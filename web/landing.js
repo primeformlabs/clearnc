@@ -81,14 +81,22 @@
 
   /* ===== 3. CLEARNC v1 SYNTAX HIGHLIGHTER ===== */
   const CLEARNC_KEYWORDS = new Set([
-    'clearnc', 'v1', 'program', 'params', 'stock', 'tools', 'tool',
-    'profile', 'contour', 'points', 'macro', 'setup', 'step',
+    'clearnc', 'v1', 'program', 'params', 'machine', 'stock', 'tools', 'tool',
+    'profile', 'contour', 'points', 'macro', 'setup', 'step', 'work_plane',
     'workholding', 'datum', 'safety', 'apply', 'repeat', 'times', 'as',
     'for', 'in', 'assert',
-    'start', 'line', 'arc', 'rect', 'circle', 'from', 'to', 'cw', 'ccw',
+    'start', 'line', 'arc', 'rect', 'circle', 'slot', 'polygon', 'rapid',
+    'from', 'to', 'cw', 'ccw', 'through', 'across_flats', 'sides', 'origin',
     'chamfer', 'fillet', 'mirror_x', 'mirror_y', 'bolt_circle', 'grid',
     'helix', 'ramp', 'plunge', 'clamp', 'touch_center', 'touch_probe',
     'seat', 'pin', 'dowel_subplate', 'toe_clamps',
+    // 5-axis kinematics, stock forms, workholding & modes
+    'mill_3axis', 'mill_5axis', 'lathe',
+    'trunnion_ac', 'trunnion_bc', 'head_table_bc',
+    'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
+    'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
+    'inverse_time', 'ball_end_mill',
+    // universal datum feature & bootstrap keywords
     'seed', 'known_rough', 'operator_seed', 'coarse_outer_then_fine',
     'two_holes', 'two_bosses', 'two_features', 'two_bores',
     'arc_three_point', 'rect_web', 'rect_pocket', 'slot_center', 'slot_angle',
@@ -103,9 +111,9 @@
     'groove', 'thread', 'center_drill', 'drill', 'ream', 'tap',
     'corner_break', 'part_off',
     'face_mill', 'level_rough', 'pocket', 'rest_pocket',
-    'profile_outside', 'profile_inside', 'slot', 'spot_drill',
+    'profile_outside', 'profile_inside', 'spot_drill',
     'countersink', 'edge_break', 'surface_finish', 'clamp_swap',
-    'datum_pickup', 'reclamp', 'locate_datum',
+    'datum_pickup', 'reclamp', 'locate_datum', 'sampled_5axis',
   ]);
 
   const CLEARNC_BOOLEANS = new Set(['true', 'false']);

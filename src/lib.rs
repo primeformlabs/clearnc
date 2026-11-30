@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
+pub mod compiler_mill5;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
@@ -12,10 +13,12 @@ pub mod optimizer;
 pub mod parser;
 pub mod post_lathe;
 pub mod post_mill3;
+pub mod post_mill5;
 pub mod schema;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
 pub mod simulate;
+pub mod simulate_mill5;
 pub mod units;
 pub mod validator;
 pub mod wasm;
@@ -27,8 +30,8 @@ use serde::{Deserialize, Serialize};
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
 pub use gcode_verify::{
-    verify_compiled_gcode, verify_lathe_gcode, verify_mill_gcode, GcodeProgramSummary,
-    GcodeVerificationReport, GcodeVerifyIssue,
+    verify_compiled_gcode, verify_lathe_gcode, verify_mill5_gcode, verify_mill_gcode,
+    GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
 };
 pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
 pub use optimizer::{optimize_program, OptimizationSummary};
@@ -142,12 +145,14 @@ pub fn simulate_source_with_pickup_mode(
     let Some(expanded) = expanded_opt else {
         return (report, None, None, None);
     };
-    if expanded.setups.is_empty() || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis") {
+    if expanded.setups.is_empty() || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis") {
         return (report, None, Some(expanded), None);
     }
     let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
     let plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
+    } else if optimized.flavor == "mill_5axis" {
+        compiler_mill5::compile_mill5(&optimized)
     } else {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
@@ -410,6 +415,83 @@ pub fn compile_program_with_pickup_mode(
                 }
             }
         }
+        "mill_5axis" => {
+            let ctrl = controller.unwrap_or("fanuc_5axis");
+            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let plan = compiler_mill5::compile_mill5(&optimized);
+            let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let sim = if optimized.setups.is_empty() {
+                None
+            } else {
+                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                s.append_diagnostics(&mut report);
+                Some(s)
+            };
+            if !report.ok() {
+                return CompileResult {
+                    ok: false,
+                    program_name: Some(optimized.name),
+                    flavor: Some(optimized.flavor),
+                    controller: Some(ctrl.into()),
+                    estimated_cycle_seconds: Some(est),
+                    validation: report,
+                    gcode: None,
+                    source_map: None,
+                    motion_plan: Some(plan),
+                    simulation: sim,
+                    optimization: Some(opt_summary),
+                    gcode_verification: None,
+                };
+            }
+            match post_mill5::post_mill5(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
+                Ok((nc_map, smap)) => {
+                    let gcode = CompiledGcode::Setups(nc_map);
+                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                        &optimized,
+                        &plan,
+                        &gcode,
+                        ctrl,
+                        tooling_map,
+                        sim_res,
+                    );
+                    if !gc_verify.ok {
+                        gc_verify.append_diagnostics(&mut report);
+                    }
+                    let ok = report.ok() && gc_verify.ok;
+                    CompileResult {
+                        ok,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: Some(gcode),
+                        source_map: Some(smap),
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: Some(gc_verify),
+                    }
+                }
+                Err(msg) => {
+                    report.add_error("CNC-POST", "post_error", msg, None, None, None, None);
+                    CompileResult {
+                        ok: false,
+                        program_name: Some(optimized.name),
+                        flavor: Some(optimized.flavor),
+                        controller: Some(ctrl.into()),
+                        estimated_cycle_seconds: Some(est),
+                        validation: report,
+                        gcode: None,
+                        source_map: None,
+                        motion_plan: Some(plan),
+                        simulation: sim,
+                        optimization: Some(opt_summary),
+                        gcode_verification: None,
+                    }
+                }
+            }
+        }
         other => {
             if report.ok() {
                 report.add_error("CNC-U00", "unsupported_flavor", format!("Unsupported flavor '{other}'"), None, None, None, None);
@@ -458,10 +540,184 @@ mod tests {
         let src = r#"
             clearnc v1
             program "FiveAxis" { flavor: mill_5axis, units: metric, material: "Al", author: engineer }
-            setup "S1" { work_plane(tilt_a: 30deg, rotate_c: 0deg) }
+            setup "S1" { swarf { tool: em10 } }
         "#;
         let err = parse(src).unwrap_err();
-        assert!(err.message.contains("mill_5axis"));
+        assert!(err.message.contains("swarf"));
+    }
+
+    #[test]
+    fn five_axis_examples_compile_simulate_and_verify_across_all_controllers() {
+        for ex_file in ["manifold_5sided_mill5.cnc", "impeller_hub_tube_mill5.cnc"] {
+            let src = example(ex_file);
+            for ctrl in ["fanuc_5axis", "mitsubishi_m80_5axis", "siemens_840d"] {
+                let res = compile_program_full(&src, Some(ctrl), None, None, None, Some("standard"));
+                assert!(
+                    res.ok,
+                    "{ex_file} ({ctrl}) failed:\n{}",
+                    res.validation.format_human()
+                );
+                let sim = res.simulation.as_ref().expect("5-axis sim present");
+                assert!(
+                    sim.ok && sim.collision_count == 0,
+                    "{ex_file} ({ctrl}) had collisions: {:?}",
+                    sim.collisions
+                );
+                assert!(sim.setups[0].mill5.is_some(), "{ex_file} missing mill5 data");
+                let gv = res.gcode_verification.as_ref().expect("gcode_verification present");
+                assert!(gv.ok, "{ex_file} ({ctrl}) gcode verification failed: {:?}", gv.issues);
+                let Some(CompiledGcode::Setups(map)) = res.gcode.as_ref() else {
+                    panic!("expected setups gcode for {ex_file}");
+                };
+                let nc = &map["setup_1"];
+                if ctrl == "siemens_840d" {
+                    assert!(nc.contains("CYCLE800("), "{ex_file} missing CYCLE800");
+                    if ex_file.contains("impeller") {
+                        assert!(nc.contains("TRAORI"), "{ex_file} missing TRAORI");
+                        assert!(nc.contains("TRAFOOF"), "{ex_file} missing TRAFOOF");
+                    }
+                } else {
+                    assert!(nc.contains("G68.2 "), "{ex_file} ({ctrl}) missing G68.2");
+                    assert!(nc.contains("G53.1"), "{ex_file} ({ctrl}) missing G53.1");
+                    assert!(nc.contains("G69"), "{ex_file} ({ctrl}) missing G69");
+                    if ex_file.contains("impeller") {
+                        assert!(nc.contains("G43.4 "), "{ex_file} ({ctrl}) missing G43.4");
+                        assert!(nc.contains("G93"), "{ex_file} ({ctrl}) missing G93");
+                        assert!(nc.contains("G94"), "{ex_file} ({ctrl}) missing G94");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn five_axis_safety_validators_and_gcode_defect_injection() {
+        // 1. Static validation rules CNC-5X01, CNC-5X03, CNC-5X04, CNC-5X05
+        let bad_src = r#"
+            clearnc v1
+            program "Bad5X" { flavor: mill_5axis, units: metric, material: "6061", author: engineer }
+            machine { kinematics: trunnion_ac, a_limits: -90deg..90deg, c_limits: -360deg..360deg, clearance_sphere_rad: 120mm }
+            stock { form: tube, od: 50mm, id: 60mm, length: 40mm }
+            tools {
+              tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 12mm, reach: 15mm, holder_dia: 36mm, holder_len: 40mm, center_cutting: true }
+            }
+            contour p { rect center: (0mm, 0mm), size: (20mm, 20mm) }
+            setup "S1" {
+              safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+              step "OverTiltAndReach" {
+                work_plane "TooFar" (tilt_a: 115deg, rotate_c: 0deg, origin: (0mm, -25mm, -15mm)) {
+                  pocket { tool: em8, boundary: p, z_top: 0mm, z_bottom: -22mm, step_down: 5mm, speed: 8000 rpm, feed: 800 mm/min }
+                }
+              }
+              step "NoRtcp" {
+                sampled_5axis {
+                  tool: em8, rtcp: false, speed: 8000 rpm, feed: 800 mm/min,
+                  moves: [rapid(x: 0mm, y: 0mm, z: 30mm, a: 0deg, c: 0deg)]
+                }
+              }
+            }
+        "#;
+        let (rep, _) = validate_source(bad_src);
+        assert!(!rep.ok());
+        for code in ["CNC-5X01", "CNC-5X03", "CNC-5X04", "CNC-5X05"] {
+            assert!(
+                rep.diagnostics.iter().any(|d| d.code == code),
+                "Missing expected {code} in:\n{}",
+                rep.format_human()
+            );
+        }
+
+        // 2. Post-G-code defect injection for 5-axis (uncancelled G68.2, uncancelled G43.4, rotary limit breach, rapid crash)
+        let good_src = example("impeller_hub_tube_mill5.cnc");
+        let (_, exp_opt) = validate_source(&good_src);
+        let exp = exp_opt.expect("expand impeller");
+        let plan = compiler_mill5::compile_mill5(&exp);
+        let (nc_map, _) = post_mill5::post_mill5(&plan, "fanuc_5axis", None, 5001).expect("post");
+
+        // Defect A: drop G69 before M30 / tool change
+        let mut bad_g69 = nc_map.clone();
+        bad_g69.insert("setup_1".into(), nc_map["setup_1"].replace("G69 (CANCEL TILTED WORK PLANE)", "(REMOVED G69)"));
+        let rep_g69 = verify_mill5_gcode(&exp, &plan, &CompiledGcode::Setups(bad_g69), "fanuc_5axis", None, SimResolution::Standard);
+        assert!(!rep_g69.ok && rep_g69.issues.iter().any(|i| i.code == "CNC-GC02"), "Expected CNC-GC02 for uncancelled G68.2");
+
+        // Defect B: drop G49 before M30
+        let mut bad_g49 = nc_map.clone();
+        bad_g49.insert("setup_1".into(), nc_map["setup_1"].replace("G49 (CANCEL 5-AXIS RTCP)", "(REMOVED G49)"));
+        let rep_g49 = verify_mill5_gcode(&exp, &plan, &CompiledGcode::Setups(bad_g49), "fanuc_5axis", None, SimResolution::Standard);
+        assert!(!rep_g49.ok && rep_g49.issues.iter().any(|i| i.code == "CNC-GC02"), "Expected CNC-GC02 for uncancelled G43.4");
+
+        // Defect C: inject out-of-limits A145. rotary move
+        let mut bad_rot = nc_map.clone();
+        bad_rot.insert("setup_1".into(), nc_map["setup_1"].replace("A35.", "A145."));
+        let rep_rot = verify_mill5_gcode(&exp, &plan, &CompiledGcode::Setups(bad_rot), "fanuc_5axis", None, SimResolution::Standard);
+        assert!(!rep_rot.ok && rep_rot.issues.iter().any(|i| i.code == "CNC-GC03"), "Expected CNC-GC03 for rotary limit breach");
+    }
+
+    #[test]
+    fn multi_way_2d_shape_constructors_canonicalize_and_validate() {
+        let src = r#"
+            clearnc v1
+            program "Shapes2D" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            stock { form: block, size: (140mm, 120mm, 25mm) }
+            tools { tool em6 { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 18mm, reach: 30mm, center_cutting: true } }
+            contour c_rad     { circle center: (0mm, 0mm), rad: 10mm }
+            contour c_through { circle center: (0mm, 0mm), through: (12mm, 0mm) }
+            contour c_2pt     { circle p1: (-10mm, 0mm), p2: (10mm, 0mm) }
+            contour c_3pt     { circle p1: (10mm, 0mm), p2: (0mm, 10mm), p3: (-10mm, 0mm) }
+            contour r_from_to { rect from: (-20mm, -10mm), to: (20mm, 10mm), corner_rad: 3mm }
+            contour r_corner  { rect corner: (-15mm, -10mm), size: (30mm, 20mm) }
+            contour r_rot     { rect center: (0mm, 0mm), size: (30mm, 16mm), angle: 30deg }
+            contour r_3pt     { rect p1: (0mm, 0mm), p2: (20mm, 0mm), p3: (20mm, 14mm) }
+            contour s_center  { slot center: (0mm, 0mm), length: 32mm, width: 10mm, angle: 45deg }
+            contour s_ends    { slot from: (-12mm, 0mm), to: (12mm, 0mm), width: 10mm }
+            contour p_hex     { polygon center: (0mm, 0mm), sides: 6, across_flats: 20mm }
+            contour p_oct     { polygon center: (0mm, 0mm), sides: 8, dia: 26mm, angle: 22.5deg }
+            setup "S1" {
+              datum { x_zero: center, y_zero: center, z_zero: top }
+              safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+              step "CutShapes" {
+                pocket { tool: em6, boundary: c_3pt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min }
+                pocket { tool: em6, boundary: p_hex, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min }
+                pocket { tool: em6, boundary: s_center, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min }
+                pocket { tool: em6, boundary: r_rot, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1000 mm/min }
+              }
+            }
+        "#;
+        let (rep, exp_opt) = validate_source(src);
+        assert!(rep.ok(), "{}", rep.format_human());
+        let exp = exp_opt.unwrap();
+        // Verify canonical circle diameters
+        for (name, expected_dia) in [("c_rad", 20.0), ("c_through", 24.0), ("c_2pt", 20.0), ("c_3pt", 20.0)] {
+            let item = &exp.contours[name].items[0];
+            assert_eq!(item.kind, "circle");
+            let d = item.fields["dia"].as_qty().unwrap().value;
+            assert!((d - expected_dia).abs() < 1e-3, "{name}: expected dia {expected_dia}, got {d}");
+        }
+        // Verify axis-aligned rects normalized to center+size, angled/3-pt rects + slots + n-gons normalized to polygon
+        assert_eq!(exp.contours["r_from_to"].items[0].kind, "rect");
+        assert_eq!(exp.contours["r_corner"].items[0].kind, "rect");
+        assert_eq!(exp.contours["r_rot"].items[0].kind, "polygon");
+        assert_eq!(exp.contours["r_3pt"].items[0].kind, "polygon");
+        assert_eq!(exp.contours["s_center"].items[0].kind, "polygon");
+        assert_eq!(exp.contours["s_ends"].items[0].kind, "polygon");
+        assert_eq!(exp.contours["p_hex"].items[0].kind, "polygon");
+        assert_eq!(exp.contours["p_oct"].items[0].kind, "polygon");
+        let res = compile_program(src, None, None, None);
+        assert!(res.ok, "{}", res.validation.format_human());
+
+        // Degenerate geometry rejected with CNC-G01
+        let bad_geom = r#"
+            clearnc v1
+            program "BadGeom" { flavor: mill_3axis, units: metric, material: "6061", author: engineer }
+            contour col_c { circle p1: (0mm, 0mm), p2: (10mm, 0mm), p3: (20mm, 0mm) }
+            contour bad_p { polygon center: (0mm, 0mm), sides: 2, dia: 20mm }
+            setup "S1" {
+              safety { retract_z: 20mm, clearance_z: 2mm }
+            }
+        "#;
+        let (brep, _) = validate_source(bad_geom);
+        assert!(!brep.ok());
+        assert!(brep.diagnostics.iter().filter(|d| d.code == "CNC-G01").count() >= 2);
     }
 
     #[test]

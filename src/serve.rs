@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(e_res.status, 200);
         let e_json: serde_json::Value = serde_json::from_slice(&e_res.body).unwrap();
         let arr = e_json.as_array().unwrap();
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 11);
         assert!(arr.iter().any(|x| x["id"] == "drive_shaft_lathe" && x["flavor"] == "lathe"));
         assert!(arr.iter().any(|x| x["id"] == "sensor_bracket_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "bearing_plate_two_sided_mill3" && x["flavor"] == "mill_3axis"));
@@ -664,6 +664,8 @@ mod tests {
         assert!(arr.iter().any(|x| x["id"] == "large_plate_strap_g68_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "curved_link_dowel_pins_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "curved_arm_two_hole_g68_mill3" && x["flavor"] == "mill_3axis"));
+        assert!(arr.iter().any(|x| x["id"] == "manifold_5sided_mill5" && x["flavor"] == "mill_5axis"));
+        assert!(arr.iter().any(|x| x["id"] == "impeller_hub_tube_mill5" && x["flavor"] == "mill_5axis"));
 
         let _ = fs::remove_dir_all(&web_dir);
     }

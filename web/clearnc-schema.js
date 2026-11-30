@@ -12,6 +12,11 @@ export const CONTROLLERS_BY_FLAVOR = {
     { id: 'mitsubishi_m80', label: 'Mitsubishi M80 (VMC)' },
     { id: 'fanuc_mill', label: 'Fanuc ISO Mill' },
   ],
+  mill_5axis: [
+    { id: 'fanuc_5axis', label: 'Fanuc 5-Axis (G68.2 / G43.4)', default: true },
+    { id: 'mitsubishi_m80_5axis', label: 'Mitsubishi M80 5-Axis' },
+    { id: 'siemens_840d', label: 'Siemens 840D (CYCLE800 / TRAORI)' },
+  ],
 };
 
 export const COOLANT_CHOICES = ['flood', 'mist', 'air', 'off'];
@@ -22,26 +27,73 @@ function p(name, unit_type, required, default_value, placeholder, description, c
 
 export const FALLBACK_SCHEMA = {
   version: 'v1',
-  flavors: ['lathe', 'mill_3axis'],
+  flavors: ['lathe', 'mill_3axis', 'mill_5axis'],
   units: ['mm', 'dia', 'rad', 'deg', 'rpm', 'm/min', 'mm/rev', 'mm/min', 'mm/tooth', '%'],
   blocks: [
     { name: 'program', flavor: 'core', category: 'structure', summary: 'Program header metadata (flavor, units, material, author)', params: [
-      p('flavor', 'enum', true, 'mill_3axis', 'mill_3axis', 'Machine architecture flavor', ['mill_3axis', 'lathe']),
+      p('flavor', 'enum', true, 'mill_3axis', 'mill_3axis', 'Machine architecture flavor', ['mill_3axis', 'mill_5axis', 'lathe']),
       p('units', 'enum', true, 'metric', 'metric', 'Measurement system', ['metric']),
       p('material', 'string', true, '"6061-T6"', '"6061-T6"', 'Workpiece alloy/material specification'),
       p('author', 'ident', false, 'engineer', 'engineer', 'Program author or CAM source', ['engineer', 'auto_cam']),
     ]},
-    { name: 'params', flavor: 'core', category: 'structure', summary: 'Named dimensional parameters evaluated at compile time', params: [] },
-    { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (round_bar, block, or from_program)', params: [
-      p('form', 'enum', true, 'block', 'block', 'Raw stock shape', ['block', 'round_bar']),
-      p('size', 'point3d', false, '(120mm, 80mm, 25mm)', '(Xmm, Ymm, Zmm)', 'Block dimensions (X, Y, Z)'),
-      p('dia', 'mm', false, '45mm', '45mm', 'Round bar outer diameter'),
-      p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face'),
+    { name: 'machine', flavor: 'mill_5axis', category: 'structure', summary: '5-axis machine kinematics, rotary axis travel limits, and clearance sphere', params: [
+      p('kinematics', 'enum', true, 'trunnion_ac', 'trunnion_ac', '5-axis rotary kinematics architecture', ['trunnion_ac', 'trunnion_bc', 'head_table_bc']),
+      p('a_limits', 'range', false, '-120deg..120deg', '-120deg..120deg', 'A-axis tilt travel limits (min..max)'),
+      p('b_limits', 'range', false, '-30deg..30deg', '-30deg..30deg', 'B-axis tilt travel limits (min..max)'),
+      p('c_limits', 'range', false, '-360deg..360deg', '-360deg..360deg', 'C-axis rotary table limits (min..max)'),
+      p('clearance_sphere_rad', 'mm', false, '130mm', '130mm', 'Safe rotary indexing clearance sphere radius'),
+      p('trunnion_dia', 'mm', false, '200mm', '200mm', 'Rotary trunnion platter diameter'),
     ]},
-    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations used by operations', params: [] },
+    { name: 'params', flavor: 'core', category: 'structure', summary: 'Named dimensional parameters evaluated at compile time', params: [] },
+    { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (block, round_bar, cylinder, tube, dovetail_block, near_net_shape)', params: [
+      p('form', 'enum', true, 'block', 'block', 'Raw stock shape', ['block', 'round_bar', 'cylinder', 'tube', 'dovetail_block', 'near_net_shape']),
+      p('size', 'point3d', false, '(120mm, 80mm, 25mm)', '(Xmm, Ymm, Zmm)', 'Block / dovetail_block dimensions (X, Y, Z)'),
+      p('dia', 'mm', false, '45mm', '45mm', 'Round bar or cylinder outer diameter'),
+      p('od', 'mm', false, '80mm', '80mm', 'Hollow tube outer diameter'),
+      p('id', 'mm', false, '44mm', '44mm', 'Hollow tube inner bore diameter'),
+      p('height', 'mm', false, '50mm', '50mm', 'Cylinder or tube axial height'),
+      p('length', 'mm', false, '60mm', '60mm', 'Tube or bar axial length'),
+      p('axis', 'enum', false, 'z', 'z', 'Cylinder/tube primary axis', ['z', 'x', 'y']),
+      p('dovetail_height', 'mm', false, '10mm', '10mm', 'Bottom dovetail grip stub height'),
+      p('dovetail_angle', 'deg', false, '45deg', '45deg', 'Dovetail grip bevel angle'),
+      p('allowance', 'mm', false, '2mm', '2mm', 'Near-net-shape machining stock allowance'),
+      p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face (lathe)'),
+    ]},
+    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional 5-axis holder_dia, holder_len, gauge_len, shank_dia)', params: [
+      p('shank_dia', 'mm', false, '10mm', '10mm', 'Tool shank diameter above flutes'),
+      p('holder_dia', 'mm', false, '42mm', '42mm', 'Collet chuck / tool holder outer diameter (5-axis collision check)'),
+      p('holder_len', 'mm', false, '55mm', '55mm', 'Tool holder body length above shank'),
+      p('gauge_len', 'mm', false, '110mm', '110mm', 'Spindle gauge line to tool tip length'),
+    ]},
     { name: 'profile', flavor: 'lathe', category: 'geometry', summary: 'Axisymmetric 2D turning profile (OD or ID)', params: [] },
-    { name: 'contour', flavor: 'mill_3axis', category: 'geometry', summary: '2D milling boundary contour (rect, circle, or polyline)', params: [] },
+    { name: 'contour', flavor: 'mill_3axis', category: 'geometry', summary: '2D milling contour: multi-way circle (center+dia/rad/through, p1+p2, p1+p2+p3), rect (center+size, from+to, corner+size, 3-pt/angle), slot (from+to or center+length+angle), polygon (points or regular sides+across_flats/dia)', params: [
+      p('center', 'point2d', false, '(0mm, 0mm)', '(Xmm, Ymm)', 'Center XY for circle, rect, slot, or regular polygon'),
+      p('size', 'point2d', false, '(80mm, 50mm)', '(Wmm, Hmm)', 'Width and height for rect'),
+      p('corner', 'point2d', false, '(-40mm, -25mm)', '(Xmm, Ymm)', 'Bottom-left corner XY for rect (alias: origin)'),
+      p('from', 'point2d', false, '(-20mm, 0mm)', '(Xmm, Ymm)', 'Start corner/endpoint for 2-corner rect or slot'),
+      p('to', 'point2d', false, '(20mm, 0mm)', '(Xmm, Ymm)', 'Opposite corner/endpoint for 2-corner rect or slot'),
+      p('p1', 'point2d', false, '(-20mm, 0mm)', '(Xmm, Ymm)', 'Point 1 for 2-pt/3-pt circle or 3-pt angled rect'),
+      p('p2', 'point2d', false, '(20mm, 0mm)', '(Xmm, Ymm)', 'Point 2 for 2-pt/3-pt circle or 3-pt angled rect'),
+      p('p3', 'point2d', false, '(0mm, 20mm)', '(Xmm, Ymm)', 'Point 3 for 3-pt circumcircle or 3-pt angled rect'),
+      p('dia', 'mm', false, '30mm', '30mm', 'Diameter for circle or circumscribed regular polygon'),
+      p('rad', 'mm', false, '15mm', '15mm', 'Radius for circle or circumscribed regular polygon'),
+      p('through', 'point2d', false, '(15mm, 0mm)', '(Xmm, Ymm)', 'Point on circumference for center+through circle'),
+      p('width', 'mm', false, '10mm', '10mm', 'Width for obround slot or 2-pt+width angled rect'),
+      p('length', 'mm', false, '30mm', '30mm', 'Center-to-center length for centered slot'),
+      p('angle', 'deg', false, '0deg', '0deg', 'Rotation angle for rect, slot, or regular polygon'),
+      p('corner_rad', 'mm', false, '6mm', '6mm', 'Corner fillet radius for rect'),
+      p('sides', 'count', false, '6', '6', 'Side count (>= 3) for regular polygon (e.g. 6 = hex)'),
+      p('across_flats', 'mm', false, '24mm', '24mm', 'Flat-to-flat wrench width for regular polygon'),
+      p('points', 'point[]', false, '[(0mm, 0mm), (50mm, 0mm), (25mm, 40mm)]', '[(x,y), ...]', 'Explicit vertex list for closed polygon'),
+    ]},
     { name: 'points', flavor: 'mill_3axis', category: 'geometry', summary: 'Named list of 2D XY hole/feature coordinates', params: [] },
+    { name: 'work_plane', flavor: 'mill_5axis', category: 'transform', summary: '3+2 tilted work plane (G68.2 / CYCLE800) with rotary tilt_a/tilt_b/rotate_c and local origin', params: [
+      p('tilt_a', 'deg', false, '-90deg', '-90deg', 'A-axis rotary tilt angle'),
+      p('tilt_b', 'deg', false, '35deg', '35deg', 'B-axis rotary tilt angle'),
+      p('rotate_c', 'deg', false, '0deg', '0deg', 'C-axis rotary table angle'),
+      p('origin', 'point3d', false, '(0mm, 0mm, 0mm)', '(Xmm, Ymm, Zmm)', 'Local work-plane origin in workpiece frame'),
+      p('axis', 'enum', false, '+Z', '+Z', 'Shorthand face orientation (+Z, +X, -X, +Y, -Y)', ['+Z', '+X', '-X', '+Y', '-Y']),
+    ]},
     { name: 'macro', flavor: 'core', category: 'abstraction', summary: 'Reusable parameterized operation sequence', params: [] },
     { name: 'setup', flavor: 'core', category: 'structure', summary: 'Physical machine clamping orientation and work offset', params: [] },
     { name: 'step', flavor: 'core', category: 'structure', summary: 'Human-readable manufacturing step mapped to G-code', params: [] },
@@ -477,6 +529,23 @@ export const FALLBACK_SCHEMA = {
       ],
     },
 
+    // --- 5-AXIS SIMULTANEOUS OPERATIONS ---
+    {
+      name: 'sampled_5axis',
+      flavor: 'mill_5axis',
+      category: 'milling',
+      summary: 'Simultaneous 5-axis pass-through toolpath with RTCP (G43.4 / TRAORI) and tool-axis orientation vectors',
+      params: [
+        p('tool', 'tool', true, 'bm8', 'bm8', '5-axis ball or bull end mill'),
+        p('rtcp', 'bool', false, 'true', 'true', 'Enable TCPC / RTCP tool-center-point control (G43.4 / TRAORI)', ['true', 'false']),
+        p('feed_mode', 'enum', false, 'inverse_time', 'inverse_time', 'Simultaneous feed mode (G93 inverse_time or G94 mm_min)', ['inverse_time', 'mm_min']),
+        p('speed', 'rpm', true, '12000 rpm', '12000 rpm', 'Spindle speed (RPM)'),
+        p('feed', 'mm/min', true, '900 mm/min', '900 mm/min', 'Surface tip feed rate (mm/min)'),
+        p('moves', 'move5d[]', true, '[rapid(x: 0mm, y: -40mm, z: 18mm, a: 30deg, c: 0deg), line(x: 0mm, y: -35mm, z: -2mm, a: 30deg, c: 0deg, feed: 600 mm/min)]', '[rapid(...), line(...)]', '5-axis sampled rapid/line moves with X/Y/Z + rotary A/B/C or tx/ty/tz'),
+        p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
+      ],
+    },
+
     // --- SHARED CORE HOLEMAKING OPERATIONS (flavor-adaptive) ---
     {
       name: 'drill',
@@ -631,6 +700,107 @@ setup "Op 1 - Top Side in Vise" (axis: +Z) {
 }
 `,
 
+  mill_5axis: `clearnc v1
+
+program "New_5Axis_Manifold" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           trunnion_ac
+  a_limits:             -120deg..120deg
+  b_limits:             -30deg..30deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 130mm
+}
+
+stock {
+  form:            dovetail_block
+  size:            (80mm, 64mm, 52mm)
+  dovetail_height: 10mm
+  dovetail_angle:  45deg
+}
+
+tools {
+  tool em10   { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 24mm, reach: 42mm, shank_dia: 10mm, holder_dia: 36mm, holder_len: 44mm, gauge_len: 92mm, center_cutting: true }
+  tool em8    { type: flat_end_mill, dia: 8mm,  flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm,  holder_dia: 32mm, holder_len: 42mm, gauge_len: 88mm, center_cutting: true }
+  tool drill8 { type: twist_drill,   dia: 8mm,  flute_len: 36mm, reach: 48mm, max_depth: 38mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm }
+}
+
+contour top_pocket {
+  rect center: (0mm, 0mm), size: (46mm, 34mm), corner_rad: 6mm
+}
+
+contour side_port {
+  circle center: (0mm, 0mm), rad: 10mm
+}
+
+setup "Op 1 - 5-Sided Indexed Block" (axis: +Z) {
+  workholding {
+    type:       dovetail_vise
+    grip_z:     -42mm
+    vise_top_z: -42mm
+  }
+
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 130mm
+    cut_direction:        climb
+  }
+
+  step "Top Face Pocket (+Z)" {
+    pocket {
+      tool:      em10
+      boundary:  top_pocket
+      z_top:     0mm
+      z_bottom:  -8mm
+      step_down: 4mm
+      entry:     helix
+      speed:     9000 rpm
+      feed:      1400 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Front Side Port (-Y, A=90°, C=0°)" {
+    work_plane "Front Port (-Y)" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -32mm, -20mm)) {
+      pocket {
+        tool:      em8
+        boundary:  side_port
+        z_top:     0mm
+        z_bottom:  -6mm
+        step_down: 3mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill {
+        tool:    drill8
+        at:      [(0mm, 0mm)]
+        z_top:   0mm
+        depth:   18mm
+        peck:    5mm
+        speed:   4200 rpm
+        feed:    420 mm/min
+        coolant: flood
+      }
+    }
+  }
+}
+`,
+
   lathe: `clearnc v1
 
 program "New_Lathe_Shaft" {
@@ -742,6 +912,12 @@ export const FALLBACK_EXAMPLES = [
     source: NEW_TEMPLATES.mill_3axis,
   },
   {
+    id: 'manifold_5sided_mill5',
+    name: '5-Sided Hydraulic Manifold (5-Axis Mill)',
+    flavor: 'mill_5axis',
+    source: NEW_TEMPLATES.mill_5axis,
+  },
+  {
     id: 'drive_shaft_lathe',
     name: 'Drive Shaft (Lathe)',
     flavor: 'lathe',
@@ -834,7 +1010,7 @@ export function normalizeSchema(remote) {
 }
 
 /**
- * Get the ordered operations relevant for a given program flavor ('lathe' | 'mill_3axis' | null).
+ * Get the ordered operations relevant for a given program flavor ('lathe' | 'mill_3axis' | 'mill_5axis' | null).
  */
 export function getOperationsForFlavor(schema, flavor) {
   const ops = schema?.operations || FALLBACK_SCHEMA.operations;
@@ -842,7 +1018,13 @@ export function getOperationsForFlavor(schema, flavor) {
   const byName = new Map();
   for (const op of ops) {
     const f = op.flavor || 'core';
-    if (flavor && f !== flavor && f !== 'core' && f !== 'both') {
+    const matches =
+      !flavor ||
+      f === flavor ||
+      f === 'core' ||
+      f === 'both' ||
+      (flavor === 'mill_5axis' && f === 'mill_3axis');
+    if (!matches) {
       continue;
     }
     const existing = byName.get(op.name);

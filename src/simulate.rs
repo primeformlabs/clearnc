@@ -134,6 +134,14 @@ pub struct SimToolInfo {
     pub flute_len_mm: Option<f64>,
     pub reach_mm: Option<f64>,
     pub width_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shank_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_len_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +176,14 @@ pub struct SimSegment {
     pub released_clamps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<SimCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_axis: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_tool_axis: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_deg: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plane: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +441,8 @@ pub struct SetupSimulation {
     pub lathe: Option<LatheSimData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mill: Option<MillSimData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mill5: Option<crate::simulate_mill5::Mill5SimData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,6 +529,16 @@ pub fn simulate_program_with_resolution(
             );
             finished_mill.insert(sm.index, fin);
             setups.push(s);
+        } else if prog.flavor == "mill_5axis" {
+            let s = crate::simulate_mill5::simulate_mill5_setup(
+                prog,
+                exp_setup,
+                sm,
+                &tools,
+                res,
+                &mut all_collisions,
+            );
+            setups.push(s);
         }
     }
 
@@ -594,6 +622,10 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
             .or_else(|| q_val(tf.get("max_reach"), &[Dimension::Length]))
             .map(r2);
         let width_mm = q_val(tf.get("width"), &[Dimension::Length]).map(r2);
+        let shank_dia_mm = q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
+        let holder_dia_mm = q_val(tf.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
+        let holder_len_mm = q_val(tf.get("holder_len"), &[Dimension::Length]).map(r2);
+        let gauge_len_mm = q_val(tf.get("gauge_len"), &[Dimension::Length]).map(r2);
         out.insert(
             name.clone(),
             SimToolInfo {
@@ -603,6 +635,10 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
                 flute_len_mm,
                 reach_mm,
                 width_mm,
+                shank_dia_mm,
+                holder_dia_mm,
+                holder_len_mm,
+                gauge_len_mm,
             },
         );
     }
@@ -1068,6 +1104,10 @@ fn simulate_lathe_setup(
             pause_reason: None,
             released_clamps: Vec::new(),
             checkpoint: None,
+            tool_axis: None,
+            from_tool_axis: None,
+            rotary_deg: None,
+            work_plane: None,
         });
 
         if mv.kind == "cycle_thread" {
@@ -1116,6 +1156,7 @@ fn simulate_lathe_setup(
             step_snapshots,
         }),
         mill: None,
+        mill5: None,
     }
 }
 
@@ -1533,6 +1574,10 @@ fn simulate_mill_setup(
                 pause_reason: reason,
                 released_clamps: released_names,
                 checkpoint,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
             });
             continue;
         }
@@ -1873,6 +1918,10 @@ fn simulate_mill_setup(
             pause_reason: None,
             released_clamps: Vec::new(),
             checkpoint: None,
+            tool_axis: None,
+            from_tool_axis: None,
+            rotary_deg: None,
+            work_plane: None,
         });
 
         cur_x = next_x;
@@ -2112,6 +2161,7 @@ fn simulate_mill_setup(
             soft_jaw_depth_mm,
             datum_markers,
         }),
+        mill5: None,
     };
     (sim_out, fin_geom)
 }

@@ -1,0 +1,494 @@
+//! 5-Axis Milling Post-Processors for ClearNC (`mill_5axis`):
+//! - `fanuc_5axis`: Fanuc 30i/31i-B5 (`G68.2` + `G53.1` + `G69`, `G43.4 H..` + `G49`, `M11`/`M10`, `G93`/`G94`)
+//! - `mitsubishi_m80_5axis`: Mitsubishi M80 5-Axis (`G68.2` + `G53.1` + `G69`, `G43.4 H..`, `G52 X0. Y0. Z0.`)
+//! - `siemens_840d`: Siemens SINUMERIK 840D (`CYCLE800(...)` tilted work plane, `TRAORI`/`TRAFOOF`, `G93`/`G94`)
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::motion::{MotionPlan, SourceMap, TraceEntry};
+
+fn fmt_num(v: f64) -> String {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r == 0.0 {
+        return "0.".into();
+    }
+    let s = format!("{r:.3}");
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        trimmed.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn comment(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '(' => '[',
+            ')' => ']',
+            _ => c.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+pub fn post_mill5(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: u32,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    if !matches!(controller, "fanuc_5axis" | "mitsubishi_m80_5axis" | "siemens_840d") {
+        return Err(format!(
+            "Unsupported 5-axis controller '{controller}'. Supported: fanuc_5axis, mitsubishi_m80_5axis, siemens_840d"
+        ));
+    }
+
+    let is_siemens = controller == "siemens_840d";
+    let is_m80 = controller == "mitsubishi_m80_5axis";
+
+    let mut pocket_map: HashMap<String, usize> = HashMap::new();
+    for (idx, t) in plan.tools_used.iter().enumerate() {
+        let pk = tooling_map.and_then(|m| m.get(t).copied()).unwrap_or(idx + 1);
+        pocket_map.insert(t.clone(), pk);
+    }
+
+    let mut out_files = BTreeMap::new();
+    let mut entries = Vec::new();
+
+    for setup in &plan.setups {
+        let mut lines: Vec<String> = Vec::new();
+        let prog_no = program_number + (setup.index as u32) - 1;
+        let wo = if setup.work_offset.is_empty() {
+            "G54".to_string()
+        } else {
+            setup.work_offset.clone()
+        };
+
+        if is_siemens {
+            lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
+            lines.push(format!("; CONTROLLER: SIEMENS 840D | MATERIAL: {}", comment(&plan.material)));
+            lines.push(format!("G17 G40 G90 G71 G94 {wo}"));
+            lines.push("TRAFOOF".into());
+            lines.push("CYCLE800()".into());
+        } else {
+            lines.push("%".into());
+            lines.push(format!(
+                "O{prog_no:04} ({} - {})",
+                comment(&plan.program_name),
+                comment(&setup.title)
+            ));
+            lines.push(format!(
+                "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
+                comment(controller),
+                comment(&plan.material)
+            ));
+            lines.push("G17 G21 G40 G49 G80 G90 G94".into());
+            lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
+            if is_m80 {
+                lines.push("G52 X0. Y0. Z0.".into());
+            }
+            lines.push(wo.clone());
+        }
+
+        let mut active_pocket: usize = 1;
+        let mut h_active = false;
+        let mut twp_active = false;
+        let mut rtcp_active = false;
+        let mut g93_active = false;
+        let mut canned_active = false;
+
+        let mut cur_step_idx: Option<usize> = None;
+        let mut cur_step_title = String::new();
+        let mut cur_step_src_line = 0usize;
+        let mut cur_step_start_line = 0usize;
+        let mut cur_step_tools: Vec<String> = Vec::new();
+
+        let flush_trace = |entries: &mut Vec<TraceEntry>,
+                           lines: &[String],
+                           cur_step_idx: &mut Option<usize>,
+                           cur_step_title: &mut String,
+                           cur_step_src_line: &mut usize,
+                           cur_step_start_line: &mut usize,
+                           cur_step_tools: &mut Vec<String>| {
+            if let Some(st_i) = cur_step_idx.take() {
+                let end_l = lines.len().max(*cur_step_start_line);
+                entries.push(TraceEntry {
+                    setup_index: setup.index,
+                    setup_title: setup.title.clone(),
+                    step_index: st_i,
+                    step_title: cur_step_title.clone(),
+                    source_line: *cur_step_src_line,
+                    gcode_start_line: *cur_step_start_line,
+                    gcode_end_line: end_l,
+                    tools: std::mem::take(cur_step_tools),
+                });
+            }
+        };
+
+        for mv in &setup.moves {
+            if cur_step_idx != Some(mv.step_index) {
+                flush_trace(
+                    &mut entries,
+                    &lines,
+                    &mut cur_step_idx,
+                    &mut cur_step_title,
+                    &mut cur_step_src_line,
+                    &mut cur_step_start_line,
+                    &mut cur_step_tools,
+                );
+                cur_step_idx = Some(mv.step_index);
+                cur_step_title = mv.step_title.clone();
+                cur_step_src_line = mv.source_line;
+                cur_step_start_line = lines.len() + 1;
+                if is_siemens {
+                    lines.push(format!("; STEP {}: {}", mv.step_index, comment(&mv.step_title)));
+                } else {
+                    lines.push(format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title)));
+                }
+            }
+            if let Some(ref tn) = mv.tool_name {
+                if !cur_step_tools.contains(tn) {
+                    cur_step_tools.push(tn.clone());
+                }
+            }
+
+            if canned_active && !matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+                lines.push("G80".into());
+                canned_active = false;
+            }
+
+            match mv.kind.as_str() {
+                "tool_change" => {
+                    let tn = mv.tool_name.as_deref().unwrap_or("tool");
+                    let pk = *pocket_map.get(tn).unwrap_or(&1);
+                    active_pocket = pk;
+                    if g93_active {
+                        lines.push("G94".into());
+                        g93_active = false;
+                    }
+                    if rtcp_active {
+                        lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+                        rtcp_active = false;
+                        h_active = false;
+                    }
+                    if twp_active {
+                        lines.push(if is_siemens { "CYCLE800()".into() } else { "G69".into() });
+                        twp_active = false;
+                    }
+                    if is_siemens {
+                        lines.push("SUPA G00 Z0. D0".into());
+                        lines.push(format!("T{pk} M06 ; {}", comment(tn)));
+                        lines.push("D1".into());
+                        h_active = true;
+                    } else {
+                        if h_active {
+                            lines.push("G49".into());
+                            h_active = false;
+                        }
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
+                        lines.push(wo.clone());
+                    }
+                }
+                "spindle" => {
+                    let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
+                    let m = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
+                    lines.push(format!("S{rpm} {m}"));
+                }
+                "coolant" => {
+                    lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
+                }
+                "work_plane_on" => {
+                    let wname = mv.meta["name"].as_str().unwrap_or("PLANE");
+                    let ox = mv.meta["origin"][0].as_f64().unwrap_or(0.0);
+                    let oy = mv.meta["origin"][1].as_f64().unwrap_or(0.0);
+                    let oz = mv.meta["origin"][2].as_f64().unwrap_or(0.0);
+                    let a = mv.meta["tilt_a_deg"].as_f64().unwrap_or(0.0);
+                    let b = mv.meta["tilt_b_deg"].as_f64().unwrap_or(0.0);
+                    let c = mv.meta["rotate_c_deg"].as_f64().unwrap_or(0.0);
+
+                    if is_siemens {
+                        lines.push("SUPA G00 Z0.".into());
+                        lines.push(format!(
+                            "; WORK PLANE {} A={} B={} C={}",
+                            comment(wname),
+                            fmt_num(a),
+                            fmt_num(b),
+                            fmt_num(c)
+                        ));
+                        lines.push(format!(
+                            "CYCLE800(1,\"\",0,57,{},{},{},{},{},{},0,0,0,1)",
+                            fmt_num(ox),
+                            fmt_num(oy),
+                            fmt_num(oz),
+                            fmt_num(c),
+                            fmt_num(b),
+                            fmt_num(a)
+                        ));
+                    } else {
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push("M11 (UNCLAMP ROTARY BRAKES)".into());
+                        lines.push(format!(
+                            "(WORK PLANE: {} A={} B={} C={})",
+                            comment(wname),
+                            fmt_num(a),
+                            fmt_num(b),
+                            fmt_num(c)
+                        ));
+                        lines.push(format!(
+                            "G68.2 X{} Y{} Z{} I{} J{} K{}",
+                            fmt_num(ox),
+                            fmt_num(oy),
+                            fmt_num(oz),
+                            fmt_num(c),
+                            fmt_num(b),
+                            fmt_num(a)
+                        ));
+                        lines.push("G53.1 (ALIGN TOOL AXIS TO WORK PLANE)".into());
+                        lines.push("M10 (CLAMP ROTARY BRAKES)".into());
+                    }
+                    twp_active = true;
+                }
+                "work_plane_off" => {
+                    if twp_active {
+                        if is_siemens {
+                            lines.push("SUPA G00 Z0.".into());
+                            lines.push("CYCLE800()".into());
+                        } else {
+                            lines.push("G91 G28 Z0.".into());
+                            lines.push("G90".into());
+                            lines.push("M11".into());
+                            lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
+                            lines.push("G00 A0. B0. C0.".into());
+                            lines.push("M10".into());
+                        }
+                        twp_active = false;
+                    }
+                }
+                "rtcp_on" => {
+                    if is_siemens {
+                        lines.push("SUPA G00 Z0.".into());
+                        lines.push("TRAORI(1) ; ENABLE 5-AXIS RTCP".into());
+                    } else {
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push("M11 (UNCLAMP ROTARY FOR SIMULTANEOUS 5-AXIS)".into());
+                        lines.push(format!("G43.4 H{active_pocket:02} (ENABLE 5-AXIS RTCP)"));
+                        h_active = true;
+                    }
+                    rtcp_active = true;
+                    if mv.meta["feed_mode"].as_str() == Some("inverse_time") {
+                        lines.push("G93 (INVERSE-TIME FEED)".into());
+                        g93_active = true;
+                    }
+                }
+                "rtcp_off" => {
+                    if g93_active {
+                        lines.push("G94 (RESTORE MM/MIN FEED)".into());
+                        g93_active = false;
+                    }
+                    if rtcp_active {
+                        if is_siemens {
+                            lines.push("TRAFOOF ; CANCEL 5-AXIS RTCP".into());
+                            lines.push("SUPA G00 Z0.".into());
+                        } else {
+                            lines.push("G49 (CANCEL 5-AXIS RTCP)".into());
+                            lines.push("G91 G28 Z0.".into());
+                            lines.push("G90".into());
+                            lines.push("G00 A0. B0. C0.".into());
+                            lines.push("M10 (CLAMP ROTARY BRAKES)".into());
+                            h_active = false;
+                        }
+                        rtcp_active = false;
+                    }
+                }
+                "rapid" => {
+                    let (px, py, pz) = if rtcp_active {
+                        (mv.x, mv.y, mv.z)
+                    } else {
+                        (
+                            mv.meta["local_x"].as_f64().or(mv.x),
+                            mv.meta["local_y"].as_f64().or(mv.y),
+                            mv.meta["local_z"].as_f64().or(mv.z),
+                        )
+                    };
+                    if !is_siemens && !h_active && !rtcp_active {
+                        if let Some(z) = pz {
+                            let mut w = vec!["G00".to_string()];
+                            if let Some(x) = px { w.push(format!("X{}", fmt_num(x))); }
+                            if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
+                            if w.len() > 1 {
+                                lines.push(w.join(" "));
+                            }
+                            lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(z)));
+                            h_active = true;
+                            continue;
+                        }
+                    }
+                    let mut w = vec!["G00".to_string()];
+                    if let Some(x) = px { w.push(format!("X{}", fmt_num(x))); }
+                    if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
+                    if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
+                    if rtcp_active {
+                        if let Some(a) = mv.a { w.push(format!("A{}", fmt_num(a))); }
+                        if let Some(b) = mv.b { if b.abs() > 1e-4 { w.push(format!("B{}", fmt_num(b))); } }
+                        if let Some(c) = mv.c { w.push(format!("C{}", fmt_num(c))); }
+                    }
+                    if w.len() > 1 {
+                        lines.push(w.join(" "));
+                    }
+                }
+                "linear" => {
+                    let (px, py, pz) = if rtcp_active {
+                        (mv.x, mv.y, mv.z)
+                    } else {
+                        (
+                            mv.meta["local_x"].as_f64().or(mv.x),
+                            mv.meta["local_y"].as_f64().or(mv.y),
+                            mv.meta["local_z"].as_f64().or(mv.z),
+                        )
+                    };
+                    let mut w = vec!["G01".to_string()];
+                    if let Some(x) = px { w.push(format!("X{}", fmt_num(x))); }
+                    if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
+                    if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
+                    if rtcp_active {
+                        if let Some(a) = mv.a { w.push(format!("A{}", fmt_num(a))); }
+                        if let Some(b) = mv.b { if b.abs() > 1e-4 { w.push(format!("B{}", fmt_num(b))); } }
+                        if let Some(c) = mv.c { w.push(format!("C{}", fmt_num(c))); }
+                    }
+                    if g93_active {
+                        if let Some(frn) = mv.meta["frn"].as_f64() {
+                            w.push(format!("F{}", fmt_num(frn)));
+                        } else if let Some(f) = mv.feed {
+                            w.push(format!("F{}", fmt_num(f)));
+                        }
+                    } else if let Some(f) = mv.feed {
+                        w.push(format!("F{}", fmt_num(f)));
+                    }
+                    lines.push(w.join(" "));
+                }
+                "arc_cw" | "arc_ccw" => {
+                    let g = if mv.kind == "arc_cw" { "G02" } else { "G03" };
+                    let px = mv.meta["local_x"].as_f64().or(mv.x);
+                    let py = mv.meta["local_y"].as_f64().or(mv.y);
+                    let pz = mv.meta["local_z"].as_f64().or(mv.z);
+                    let ii = mv.meta["local_i"].as_f64().or(mv.i);
+                    let jj = mv.meta["local_j"].as_f64().or(mv.j);
+                    let mut w = vec![g.to_string()];
+                    if let Some(x) = px { w.push(format!("X{}", fmt_num(x))); }
+                    if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
+                    if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
+                    if let Some(i) = ii { w.push(format!("I{}", fmt_num(i))); }
+                    if let Some(j) = jj { w.push(format!("J{}", fmt_num(j))); }
+                    if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
+                    lines.push(w.join(" "));
+                }
+                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    let px = mv.meta["local_x"].as_f64().or(mv.x).unwrap_or(0.0);
+                    let py = mv.meta["local_y"].as_f64().or(mv.y).unwrap_or(0.0);
+                    let pz = mv.meta["local_z"].as_f64().or(mv.z).unwrap_or(-10.0);
+                    let r_pl = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                    if !is_siemens && !h_active {
+                        lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
+                        lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
+                        h_active = true;
+                    }
+                    let feed = mv.feed.unwrap_or(300.0);
+                    match mv.kind.as_str() {
+                        "cycle_drill" => {
+                            lines.push(format!(
+                                "G99 G81 X{} Y{} Z{} R{} F{}",
+                                fmt_num(px),
+                                fmt_num(py),
+                                fmt_num(pz),
+                                fmt_num(r_pl),
+                                fmt_num(feed)
+                            ));
+                        }
+                        "cycle_peck" => {
+                            let q = mv.meta["peck_mm"].as_f64().unwrap_or(3.0);
+                            lines.push(format!(
+                                "G99 G83 X{} Y{} Z{} R{} Q{} F{}",
+                                fmt_num(px),
+                                fmt_num(py),
+                                fmt_num(pz),
+                                fmt_num(r_pl),
+                                fmt_num(q),
+                                fmt_num(feed)
+                            ));
+                        }
+                        "cycle_tap" => {
+                            if !is_siemens {
+                                let rpm = mv.meta["rpm"].as_f64().unwrap_or(600.0).round() as i64;
+                                lines.push(format!("M29 S{rpm}"));
+                            }
+                            lines.push(format!(
+                                "G99 G84 X{} Y{} Z{} R{} F{}",
+                                fmt_num(px),
+                                fmt_num(py),
+                                fmt_num(pz),
+                                fmt_num(r_pl),
+                                fmt_num(feed)
+                            ));
+                        }
+                        _ => {}
+                    }
+                    canned_active = true;
+                }
+                _ => {}
+            }
+        }
+
+        if canned_active {
+            lines.push("G80".into());
+        }
+        if g93_active {
+            lines.push("G94".into());
+        }
+        if rtcp_active {
+            lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+        }
+        if twp_active {
+            lines.push(if is_siemens { "CYCLE800()".into() } else { "G69".into() });
+        }
+
+        flush_trace(
+            &mut entries,
+            &lines,
+            &mut cur_step_idx,
+            &mut cur_step_title,
+            &mut cur_step_src_line,
+            &mut cur_step_start_line,
+            &mut cur_step_tools,
+        );
+
+        lines.push("M09".into());
+        lines.push("M05".into());
+        if is_siemens {
+            lines.push("SUPA G00 Z0. D0".into());
+            lines.push("M30".into());
+        } else {
+            if h_active {
+                lines.push("G49".into());
+            }
+            lines.push("G91 G28 Z0.".into());
+            lines.push("G90".into());
+            lines.push("M30".into());
+            lines.push("%".into());
+        }
+
+        out_files.insert(format!("setup_{}", setup.index), lines.join("\n"));
+    }
+
+    Ok((
+        out_files,
+        SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.to_string(),
+            entries,
+        },
+    ))
+}

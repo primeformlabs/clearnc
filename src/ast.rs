@@ -154,6 +154,12 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: SourceSpan,
     },
+    WorkPlane {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +201,7 @@ pub struct ProgramAst {
     pub tool_order: Option<String>,
     pub params: Vec<(String, Expr)>,
     pub asserts: Vec<AssertStmt>,
+    pub machine: Vec<(String, Expr)>,
     pub stock: Vec<(String, Expr)>,
     pub tools: Vec<ToolDecl>,
     pub profiles: Vec<ProfileDecl>,

@@ -9,7 +9,7 @@ export const KEYWORDS = new Set([
   'workholding', 'datum', 'safety', 'apply', 'repeat', 'times', 'as',
   'for', 'in', 'assert',
   // geometry / transform / modifiers
-  'start', 'line', 'arc', 'rect', 'circle', 'from', 'to', 'cw', 'ccw',
+  'start', 'line', 'arc', 'rect', 'circle', 'polygon', 'from', 'to', 'cw', 'ccw',
   'chamfer', 'fillet', 'mirror_x', 'mirror_y', 'bolt_circle', 'grid',
   'helix', 'ramp', 'plunge', 'clamp', 'touch_center', 'touch_probe',
   'seat', 'pin', 'dowel_subplate', 'toe_clamps',
@@ -20,6 +20,12 @@ export const KEYWORDS = new Set([
   'boss', 'corner', 'edge_two_point', 'fixed_jaw', 'vise_stop',
   'dowel_pins', 'soft_jaw_pocket', 'surface', 'shelf',
   'fresh_faced_top', 'parallels_plus_height', 'subplate_face',
+  // 5-axis machining, kinematics, stock forms & workholding
+  'machine', 'work_plane', 'tool_axis', 'rtcp',
+  'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
+  'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
+  'trunnion_ac', 'trunnion_bc', 'head_table_bc',
+  'inverse_time', 'mm_min', 'rapid',
 ]);
 
 export const OPERATIONS = new Set([
@@ -28,7 +34,7 @@ export const OPERATIONS = new Set([
   'corner_break', 'part_off',
   'face_mill', 'level_rough', 'pocket', 'rest_pocket',
   'profile_outside', 'profile_inside', 'slot', 'spot_drill',
-  'countersink', 'bore', 'edge_break', 'surface_finish', 'clamp_swap',
+  'countersink', 'bore', 'edge_break', 'surface_finish', 'sampled_5axis', 'clamp_swap',
   'datum_pickup', 'reclamp', 'locate_datum',
 ]);
 
@@ -353,6 +359,16 @@ export function highlightGcodeLine(line) {
       const cls = ch === 'O' ? 'gc-prog' : 'gc-seq';
       out += `<span class="${cls}">${escapeHtml(line.slice(s, i))}</span>`;
       continue;
+    }
+
+    // Siemens 840D 5-axis keywords (CYCLE800, TRAORI, TRAFOOF)
+    if (/[A-Za-z]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
+      const siem = line.slice(i).match(/^(CYCLE800|TRAORI|TRAFOOF)(?![A-Za-z0-9_])/);
+      if (siem) {
+        out += `<span class="gc-g">${escapeHtml(siem[1])}</span>`;
+        i += siem[1].length;
+        continue;
+      }
     }
 
     // G-code / M-code / T-code / S-code / F-code / Coordinates

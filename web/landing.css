@@ -57,6 +57,7 @@
 
   --purple: #c084fc;
   --purple-bg: rgba(192, 132, 252, 0.14);
+  --purple-border: rgba(192, 132, 252, 0.36);
 
   --grid-line: rgba(56, 189, 248, 0.055);
   --hero-glow: radial-gradient(ellipse 75% 55% at 50% -10%, rgba(56, 189, 248, 0.17), transparent 70%);
@@ -122,6 +123,7 @@
 
   --purple: #7c3aed;
   --purple-bg: rgba(124, 58, 237, 0.1);
+  --purple-border: rgba(124, 58, 237, 0.3);
 
   --grid-line: rgba(2, 132, 199, 0.06);
   --hero-glow: radial-gradient(ellipse 75% 55% at 50% -10%, rgba(2, 132, 199, 0.12), transparent 70%);
@@ -898,12 +900,11 @@ pre code {
 /* ===== VISUAL SHOWCASE GALLERY ===== */
 .gallery-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 20px;
 }
 
 .gallery-card {
-  grid-column: span 2;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
@@ -914,7 +915,7 @@ pre code {
 }
 
 .gallery-card.featured {
-  grid-column: span 3;
+  border-color: var(--purple-border);
 }
 
 .gallery-card:hover {
@@ -983,6 +984,10 @@ pre code {
   letter-spacing: 0.05em;
   color: var(--accent);
   margin-bottom: 6px;
+}
+
+.gallery-tag.mill5 {
+  color: var(--purple);
 }
 
 .gallery-body h3 {
@@ -1055,7 +1060,7 @@ pre code {
 
 .progress-fill {
   height: 100%;
-  width: 14%;
+  width: 12.5%;
   background: linear-gradient(90deg, var(--accent), var(--green));
   border-radius: 999px;
   transition: width 220ms ease;
@@ -1404,7 +1409,7 @@ pre code {
 /* ===== CONTROLLERS & EXAMPLES DIRECTORY ===== */
 .controllers-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 18px;
   margin-bottom: 52px;
 }
@@ -1431,6 +1436,12 @@ pre code {
   background: var(--accent-bg);
   color: var(--accent);
   border: 1px solid var(--accent-border);
+}
+
+.controller-flavor.mill5 {
+  background: var(--purple-bg);
+  color: var(--purple);
+  border-color: var(--purple-border);
 }
 
 .controller-flavor.lathe {

@@ -21,6 +21,14 @@ const MILL3_OPS: &[&str] = &[
     "reclamp", "locate_datum",
 ];
 
+const MILL5_OPS: &[&str] = &[
+    "face_mill", "level_rough", "pocket", "rest_pocket",
+    "profile_outside", "profile_inside", "slot",
+    "spot_drill", "drill", "countersink", "ream", "bore", "tap",
+    "edge_break", "surface_finish", "clamp_swap", "datum_pickup",
+    "reclamp", "locate_datum", "sampled_5axis",
+];
+
 #[allow(dead_code)]
 const MILL_TOOL_TYPES: &[&str] = &[
     "face_mill", "flat_end_mill", "ball_end_mill", "chamfer_mill",
@@ -49,23 +57,11 @@ pub fn iso_metric_minor_band(spec: &str) -> Option<(f64, f64, f64)> {
 }
 
 pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
-    if prog.flavor == "mill_5axis" {
-        report.add_error(
-            "CNC-U00",
-            "flavor_reserved",
-            "Flavor 'mill_5axis' is reserved for ClearNC v2 and is not yet enabled in v1.",
-            None,
-            None,
-            None,
-            None,
-        );
-        return;
-    }
-    if prog.flavor != "lathe" && prog.flavor != "mill_3axis" {
+    if !matches!(prog.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis") {
         report.add_error(
             "CNC-U00",
             "invalid_flavor",
-            format!("Unknown flavor '{}'. Expected 'lathe' or 'mill_3axis'.", prog.flavor),
+            format!("Unknown flavor '{}'. Expected 'lathe', 'mill_3axis', or 'mill_5axis'.", prog.flavor),
             None,
             None,
             None,
@@ -134,8 +130,12 @@ pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
         }
     }
 
+    validate_stock_forms(prog, report);
+
     if prog.flavor == "lathe" {
         validate_lathe(prog, report);
+    } else if prog.flavor == "mill_5axis" {
+        validate_mill5(prog, report);
     } else {
         validate_mill3(prog, report);
     }
@@ -1639,4 +1639,439 @@ pub fn resolve_op_points(op: &ExpandedOp, prog: &ExpandedProgram) -> Vec<(f64, f
         _ => {}
     }
     raw.into_iter().map(|(x, y)| op.transform.apply_xy(x, y)).collect()
+}
+
+fn eval_range_deg(v: Option<&EvalVal>) -> Option<(f64, f64)> {
+    if let Some(EvalVal::Range(a, b)) = v {
+        let lo = a.as_qty()?.value;
+        let hi = b.as_qty()?.value;
+        return Some((lo.min(hi), lo.max(hi)));
+    }
+    None
+}
+
+fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+    match form {
+        "tube" => {
+            let od = q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+            let id = q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(-1.0);
+            let len = q_val(prog.stock.get("length"), &[Dimension::Length])
+                .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                .unwrap_or(0.0);
+            if od <= 0.0 || id < 0.0 || id >= od {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_tube_stock",
+                    format!("Tube stock requires 0 <= id < od (got id={id:.2}mm, od={od:.2}mm)."),
+                    None,
+                    None,
+                    None,
+                    Some("Set `id` strictly smaller than `od` (e.g., `od: 90mm, id: 50mm`)."),
+                );
+            }
+            if len <= 0.0 {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_tube_stock",
+                    "Tube stock requires a positive `length` (or `height`).",
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        "cylinder" => {
+            let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+            let h = q_val(prog.stock.get("height"), &[Dimension::Length])
+                .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                .unwrap_or(0.0);
+            if dia <= 0.0 || h <= 0.0 {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_cylinder_stock",
+                    format!("Cylinder stock requires positive `dia` and `height`/`length` (got dia={dia:.2}mm, height={h:.2}mm)."),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        "dovetail_block" => {
+            let sz = if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+                if t.len() == 3 { t[2].as_qty().map(|q| q.value).unwrap_or(0.0) } else { 0.0 }
+            } else {
+                0.0
+            };
+            let dh = q_val(prog.stock.get("dovetail_height"), &[Dimension::Length]).unwrap_or(0.0);
+            if sz <= 0.0 || dh <= 0.0 || dh >= sz {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_dovetail_stock",
+                    format!("Dovetail block requires 0 < dovetail_height < stock Z size (got dovetail_height={dh:.2}mm, stock_z={sz:.2}mm)."),
+                    None,
+                    None,
+                    None,
+                    Some("Make sure `dovetail_height` (grip stub) is strictly less than the total block height."),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    let kin = prog
+        .machine
+        .get("kinematics")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("trunnion_ac");
+    if !matches!(kin, "trunnion_ac" | "trunnion_bc" | "head_table_bc") {
+        report.add_error(
+            "CNC-5X01",
+            "invalid_kinematics",
+            format!("Unknown 5-axis kinematics '{kin}'. Expected 'trunnion_ac', 'trunnion_bc', or 'head_table_bc'."),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    let a_lim = eval_range_deg(prog.machine.get("a_limits")).unwrap_or((-120.0, 120.0));
+    let b_lim = eval_range_deg(prog.machine.get("b_limits")).unwrap_or((-120.0, 120.0));
+    let c_lim = eval_range_deg(prog.machine.get("c_limits")).unwrap_or((-360.0, 360.0));
+    let clr_sphere = q_val(prog.machine.get("clearance_sphere_rad"), &[Dimension::Length]);
+    if let Some(r) = clr_sphere {
+        if r <= 0.0 {
+            report.add_error(
+                "CNC-5X02",
+                "invalid_clearance_sphere",
+                format!("Machine clearance_sphere_rad must be positive (got {r:.2}mm)."),
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
+    // Approximate stock bounding radius from stock top-center
+    let stock_rad = {
+        let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("block");
+        match form {
+            "tube" => {
+                let od = q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
+                let len = q_val(prog.stock.get("length"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                    .unwrap_or(60.0);
+                (od * 0.5).hypot(len)
+            }
+            "cylinder" => {
+                let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
+                let h = q_val(prog.stock.get("height"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                    .unwrap_or(60.0);
+                (dia * 0.5).hypot(h)
+            }
+            _ => {
+                if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+                    if t.len() == 3 {
+                        let sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
+                        let sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
+                        let sz = t[2].as_qty().map(|q| q.value).unwrap_or(50.0);
+                        ((sx * 0.5).powi(2) + (sy * 0.5).powi(2) + sz.powi(2)).sqrt()
+                    } else {
+                        50.0
+                    }
+                } else {
+                    50.0
+                }
+            }
+        }
+    };
+
+    for setup in &prog.setups {
+        let s_title = setup.title.as_str();
+        let retract_z = q_val(setup.safety.get("retract_z"), &[Dimension::Length]);
+        let clearance_z = q_val(setup.safety.get("clearance_z"), &[Dimension::Length]).unwrap_or(2.0);
+        if retract_z.map_or(true, |r| r <= 0.0 || r < clearance_z) {
+            report.add_error(
+                "CNC-5X02",
+                "mill5_retract_z",
+                "5-Axis milling setup must declare a positive `retract_z` >= `clearance_z` in safety before tilted indexing.",
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some("Set `retract_z: 30mm` (or higher) in `safety { ... }`."),
+            );
+        }
+        let setup_clr = q_val(setup.safety.get("clearance_sphere_rad"), &[Dimension::Length]).or(clr_sphere);
+        if let Some(sr) = setup_clr {
+            if sr < stock_rad * 0.55 {
+                report.add_error(
+                    "CNC-5X02",
+                    "mill5_clearance_sphere_too_small",
+                    format!(
+                        "clearance_sphere_rad ({sr:.1}mm) is smaller than safe envelope for stock radius ({stock_rad:.1}mm)."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Increase `clearance_sphere_rad` to clear the part and fixture during 5-axis indexing."),
+                );
+            }
+        }
+
+        // Per-work-plane drilled hole map: (plane_name, rx, ry) -> (dia, depth)
+        let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64)> = HashMap::new();
+
+        for step in &setup.steps {
+            let st_title = step.title.as_str();
+            for op in &step.ops {
+                if !MILL5_OPS.contains(&op.kind.as_str()) {
+                    report.add_error(
+                        "CNC-U09",
+                        "flavor_operation_mismatch",
+                        format!("Operation '{}' is not valid in 'mill_5axis' flavor.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    continue;
+                }
+
+                // Check work_plane rotary travel limits (CNC-5X01)
+                if let Some(wp) = &op.work_plane {
+                    if wp.tilt_a_deg < a_lim.0 - 1e-6 || wp.tilt_a_deg > a_lim.1 + 1e-6 {
+                        report.add_error(
+                            "CNC-5X01",
+                            "rotary_limit_exceeded",
+                            format!(
+                                "Work plane '{}' tilt_a ({:.1}deg) exceeds machine A-axis limits ({:.1}deg..{:.1}deg).",
+                                wp.name, wp.tilt_a_deg, a_lim.0, a_lim.1
+                            ),
+                            Some(wp.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Adjust `tilt_a` or rotate C by 180deg to bring A within machine limits."),
+                        );
+                    }
+                    if wp.tilt_b_deg < b_lim.0 - 1e-6 || wp.tilt_b_deg > b_lim.1 + 1e-6 {
+                        report.add_error(
+                            "CNC-5X01",
+                            "rotary_limit_exceeded",
+                            format!(
+                                "Work plane '{}' tilt_b ({:.1}deg) exceeds machine B-axis limits ({:.1}deg..{:.1}deg).",
+                                wp.name, wp.tilt_b_deg, b_lim.0, b_lim.1
+                            ),
+                            Some(wp.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if wp.rotate_c_deg < c_lim.0 - 1e-6 || wp.rotate_c_deg > c_lim.1 + 1e-6 {
+                        report.add_error(
+                            "CNC-5X01",
+                            "rotary_limit_exceeded",
+                            format!(
+                                "Work plane '{}' rotate_c ({:.1}deg) exceeds machine C-axis limits ({:.1}deg..{:.1}deg).",
+                                wp.name, wp.rotate_c_deg, c_lim.0, c_lim.1
+                            ),
+                            Some(wp.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                }
+
+                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum") {
+                    continue;
+                }
+
+                let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                let Some(tool) = prog.tools.get(tool_name) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        format!("Tool '{tool_name}' referenced by '{}' is not declared in 'tools'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                    continue;
+                };
+
+                // CNC-5X05: sampled_5axis simultaneous moves require rtcp: true and valid rotary bounds
+                if op.kind == "sampled_5axis" {
+                    let rtcp = op.fields.get("rtcp").and_then(EvalVal::as_bool).unwrap_or(false);
+                    if !rtcp {
+                        report.add_error(
+                            "CNC-5X05",
+                            "sampled_5axis_requires_rtcp",
+                            "Simultaneous `sampled_5axis` operation requires explicit `rtcp: true` (G43.4 / TRAORI).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Add `rtcp: true` to the `sampled_5axis` block so TCPC kinematics are active."),
+                        );
+                    }
+                    let mut move_count = 0usize;
+                    if let Some(EvalVal::List(moves)) = op.fields.get("moves") {
+                        move_count = moves.len();
+                        for mv in moves {
+                            if let EvalVal::Call { kwargs, .. } = mv {
+                                if let Some(a) = q_val(kwargs.get("a"), &[Dimension::Angle, Dimension::Count]) {
+                                    if a < a_lim.0 - 1e-6 || a > a_lim.1 + 1e-6 {
+                                        report.add_error(
+                                            "CNC-5X01",
+                                            "rotary_limit_exceeded",
+                                            format!("sampled_5axis move A={a:.1}deg exceeds machine a_limits ({:.1}..{:.1}deg).", a_lim.0, a_lim.1),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                        break;
+                                    }
+                                }
+                                if let Some(b) = q_val(kwargs.get("b"), &[Dimension::Angle, Dimension::Count]) {
+                                    if b < b_lim.0 - 1e-6 || b > b_lim.1 + 1e-6 {
+                                        report.add_error(
+                                            "CNC-5X01",
+                                            "rotary_limit_exceeded",
+                                            format!("sampled_5axis move B={b:.1}deg exceeds machine b_limits ({:.1}..{:.1}deg).", b_lim.0, b_lim.1),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                        break;
+                                    }
+                                }
+                                if let Some(c) = q_val(kwargs.get("c"), &[Dimension::Angle, Dimension::Count]) {
+                                    if c < c_lim.0 - 1e-6 || c > c_lim.1 + 1e-6 {
+                                        report.add_error(
+                                            "CNC-5X01",
+                                            "rotary_limit_exceeded",
+                                            format!("sampled_5axis move C={c:.1}deg exceeds machine c_limits ({:.1}..{:.1}deg).", c_lim.0, c_lim.1),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if move_count == 0 {
+                        report.add_error(
+                            "CNC-5X05",
+                            "sampled_5axis_empty",
+                            "`sampled_5axis` operation must include a non-empty `moves: [...]` list.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+
+                // CNC-5X03: Tool reach / holder clearance vs cut depth
+                let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
+                let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
+                let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
+                let cut_depth = match (z_top, z_bot) {
+                    (Some(zt), Some(zb)) => (zt - zb).max(0.0),
+                    _ => depth_f.unwrap_or(0.0).max(0.0),
+                };
+                let reach = q_val(tool.get("reach"), &[Dimension::Length])
+                    .or_else(|| q_val(tool.get("max_depth"), &[Dimension::Length]));
+                if let Some(r) = reach {
+                    if cut_depth > r + 1e-6 {
+                        report.add_error(
+                            "CNC-5X03",
+                            "holder_reach_exceeded",
+                            format!(
+                                "Operation '{}' cut depth ({cut_depth:.2}mm) exceeds tool '{}' reach ({r:.2}mm) — tool holder will collide with part.",
+                                op.kind, tool_name
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use a longer-reach tool or reduce cut depth."),
+                        );
+                    }
+                }
+
+                // Per-plane center-cutting and drill-before-tap checks
+                let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "slot") {
+                    let cc = tool.get("center_cutting").and_then(EvalVal::as_bool).unwrap_or(true);
+                    let entry = op.fields.get("entry").and_then(EvalVal::as_str).unwrap_or("plunge");
+                    if !cc && entry == "plunge" {
+                        report.add_error(
+                            "CNC-M01",
+                            "mill_center_cutting",
+                            format!("Tool '{tool_name}' is not center-cutting; cannot plunge-enter '{}'.", op.kind),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Set `entry: helix` or `entry: ramp`."),
+                        );
+                    }
+                }
+                if op.kind == "drill" {
+                    let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                    for (x, y) in resolve_op_points(op, prog) {
+                        drilled_holes.insert(
+                            (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64),
+                            (tdia, cut_depth),
+                        );
+                    }
+                } else if op.kind == "tap" {
+                    let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+                    let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.0);
+                    let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
+                    for (x, y) in resolve_op_points(op, prog) {
+                        let key = (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
+                        match drilled_holes.get(&key) {
+                            None => report.add_error(
+                                "CNC-M02",
+                                "mill_tap_requires_pilot",
+                                format!("Tap '{tool_name}' at ({x:.2}, {y:.2}) on plane '{wp_key}' has no preceding pilot drill."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            ),
+                            Some(&(_ddia, ddepth)) => {
+                                let req = cut_depth + lead * pitch;
+                                if ddepth + 0.01 < req {
+                                    report.add_error(
+                                        "CNC-M03",
+                                        "mill_tap_blind_clearance",
+                                        format!("Tap depth ({cut_depth:.2}mm) + lead ({:.2}mm) exceeds drilled depth ({ddepth:.2}mm).", lead * pitch),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

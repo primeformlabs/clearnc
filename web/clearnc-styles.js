@@ -45,6 +45,9 @@ export const STUDIO_CSS = /* css */ `
   --red: #f87171;
   --red-bg: rgba(248, 113, 113, 0.15);
   --purple: #c084fc;
+  --indigo: #a78bfa;
+  --indigo-bg: rgba(139, 92, 246, 0.18);
+  --indigo-border: rgba(167, 139, 250, 0.36);
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
 
   /* Syntax colors - Dark */
@@ -98,6 +101,9 @@ export const STUDIO_CSS = /* css */ `
   --red: #dc2626;
   --red-bg: rgba(220, 38, 38, 0.1);
   --purple: #7c3aed;
+  --indigo: #6d28d9;
+  --indigo-bg: rgba(124, 58, 237, 0.12);
+  --indigo-border: rgba(109, 40, 217, 0.28);
   --shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
 
   /* Syntax colors - Light */
@@ -205,6 +211,11 @@ export const STUDIO_CSS = /* css */ `
   color: var(--accent);
   background: var(--accent-bg);
   border-color: transparent;
+}
+.flavor-badge[data-flavor="mill_5axis"] {
+  color: var(--indigo);
+  background: var(--indigo-bg);
+  border-color: var(--indigo-border);
 }
 
 .ctrl-select, .btn {
@@ -1609,6 +1620,28 @@ export const STUDIO_CSS = /* css */ `
   font-weight: 700;
   color: var(--accent);
   margin-top: 3px;
+}
+.viz-hud-rotary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--indigo);
+  margin-top: 3px;
+}
+.viz-hud-wp-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--indigo-bg);
+  border: 1px solid var(--indigo-border);
+  color: var(--indigo);
+  font-size: 10px;
+  font-weight: 700;
 }
 .viz-hud-bl {
   bottom: 10px;

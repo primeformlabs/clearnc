@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261130-15';
+} from './clearnc-cad.js?v=20261130-16';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -431,6 +431,428 @@ function buildFixtureSolidMesh(M, fullCount) {
   };
 }
 
+/**
+ * Decode Base64 bit-packed 3D voxel occupancy grid (1 bit/voxel, LSB-first) -> Uint8Array.
+ * Linear index: idx = (iz * ny + iy) * nx + ix; occupied iff ((bytes[idx >> 3] >> (idx & 7)) & 1) === 1.
+ */
+export function decodeVoxelGrid(b64) {
+  if (!b64 || typeof b64 !== 'string') return null;
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Unpack a bit-packed 3D voxel buffer into a flat 0/1 Uint8Array(nx * ny * nz) for fast neighbor lookups.
+ */
+function unpackVoxelOccupancy(bytes, totalCells) {
+  const occ = new Uint8Array(totalCells);
+  if (!bytes || !bytes.length) return occ;
+  const maxBytes = bytes.length;
+  for (let i = 0; i < totalCells; i++) {
+    const byteIdx = i >> 3;
+    if (byteIdx >= maxBytes) break;
+    occ[i] = (bytes[byteIdx] >> (i & 7)) & 1;
+  }
+  return occ;
+}
+
+/**
+ * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] exposed-face 3D surface mesh
+ * from a bit-packed 5-axis 3D voxel grid, with exact outward normals for all 6 faces (±X, ±Y, ±Z),
+ * subtle crevice ambient occlusion, and crisp color differentiation between raw stock exterior
+ * faces vs. freshly machined interior/cut faces.
+ */
+function buildVoxel5AxisMesh(voxelsBytes, initBytes, M5, theme) {
+  const nx = M5.nx || 0;
+  const ny = M5.ny || 0;
+  const nz = M5.nz || 0;
+  const total = nx * ny * nz;
+  if (total <= 0 || !voxelsBytes) {
+    return { triData: new Float32Array(0), triCount: 0 };
+  }
+
+  const [xMin, yMin, zMin] = M5.stock_min;
+  const [xMax, yMax, zMax] = M5.stock_max;
+  const dx = (xMax - xMin) / nx;
+  const dy = (yMax - yMin) / ny;
+  const dz = (zMax - zMin) / nz;
+  const zSpan = Math.max(1.0, zMax - zMin);
+  const isDovetail = M5.stock_form === 'dovetail_block';
+  const isLight = theme === 'light';
+
+  const occ = unpackVoxelOccupancy(voxelsBytes, total);
+  const initOcc = initBytes ? unpackVoxelOccupancy(initBytes, total) : occ;
+  const strideZ = nx * ny;
+
+  const atOcc = (ix, iy, iz) => {
+    if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) return 0;
+    return occ[iz * strideZ + iy * nx + ix];
+  };
+
+  // Pass 1: count exposed faces for single exact Float32Array allocation
+  let faceCount = 0;
+  for (let iz = 0; iz < nz; iz++) {
+    const zOff = iz * strideZ;
+    for (let iy = 0; iy < ny; iy++) {
+      const rowOff = zOff + iy * nx;
+      for (let ix = 0; ix < nx; ix++) {
+        if (!occ[rowOff + ix]) continue;
+        if (ix + 1 >= nx || !occ[rowOff + ix + 1]) faceCount++;
+        if (ix === 0 || !occ[rowOff + ix - 1]) faceCount++;
+        if (iy + 1 >= ny || !occ[rowOff + nx + ix]) faceCount++;
+        if (iy === 0 || !occ[rowOff - nx + ix]) faceCount++;
+        if (iz + 1 >= nz || !occ[rowOff + strideZ + ix]) faceCount++;
+        if (iz === 0 || !occ[rowOff - strideZ + ix]) faceCount++;
+      }
+    }
+  }
+
+  if (faceCount === 0) {
+    return { triData: new Float32Array(0), triCount: 0 };
+  }
+
+  const buf = new Float32Array(faceCount * 6 * 9);
+  let ptr = 0;
+
+  const pushQuad = (ax, ay, az, bx, by, bz, cx, cy, cz, dxp, dyp, dzp, nmx, nmy, nmz, r, g, b) => {
+    // Tri 1: a, b, c
+    buf[ptr++] = ax; buf[ptr++] = ay; buf[ptr++] = az;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+    buf[ptr++] = bx; buf[ptr++] = by; buf[ptr++] = bz;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+    buf[ptr++] = cx; buf[ptr++] = cy; buf[ptr++] = cz;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+    // Tri 2: a, c, d
+    buf[ptr++] = ax; buf[ptr++] = ay; buf[ptr++] = az;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+    buf[ptr++] = cx; buf[ptr++] = cy; buf[ptr++] = cz;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+    buf[ptr++] = dxp; buf[ptr++] = dyp; buf[ptr++] = dzp;
+    buf[ptr++] = nmx; buf[ptr++] = nmy; buf[ptr++] = nmz;
+    buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b;
+  };
+
+  // Color differentiation: raw stock exterior vs. freshly machined interior/cut faces
+  const faceColor = (isMachined, normZ, isHoriz, ao) => {
+    let r, g, b;
+    if (isMachined) {
+      // Crisp bright machined silver-cyan (like Mastercam / Vericut cut verification)
+      const boost = isHoriz ? 0.05 : 0.0;
+      r = lerp(0.54, 0.80, normZ) + boost;
+      g = lerp(0.75, 0.91, normZ) + boost;
+      b = lerp(0.88, 0.98, normZ) + boost;
+    } else {
+      // Uncut raw stock exterior: slightly darker brushed anodized billet slate
+      if (isDovetail && normZ < 0.22) {
+        r = 0.43; g = 0.48; b = 0.55;
+      } else if (isHoriz) {
+        r = isLight ? 0.58 : 0.62;
+        g = isLight ? 0.63 : 0.67;
+        b = isLight ? 0.69 : 0.73;
+      } else {
+        r = isLight ? 0.48 : 0.51;
+        g = isLight ? 0.53 : 0.56;
+        b = isLight ? 0.60 : 0.63;
+      }
+    }
+    return [clamp(r * ao, 0, 1), clamp(g * ao, 0, 1), clamp(b * ao, 0, 1)];
+  };
+
+  // Pass 2: emit exposed outward quads with exact normals & crevice AO
+  for (let iz = 0; iz < nz; iz++) {
+    const zOff = iz * strideZ;
+    const z0 = zMin + iz * dz;
+    const z1 = z0 + dz;
+    const normZ = clamp(((z0 + z1) * 0.5 - zMin) / zSpan, 0, 1);
+
+    for (let iy = 0; iy < ny; iy++) {
+      const rowOff = zOff + iy * nx;
+      const y0 = yMin + iy * dy;
+      const y1 = y0 + dy;
+
+      for (let ix = 0; ix < nx; ix++) {
+        const idx = rowOff + ix;
+        if (!occ[idx]) continue;
+
+        const x0 = xMin + ix * dx;
+        const x1 = x0 + dx;
+
+        // +X face (normal +1, 0, 0)
+        if (ix + 1 >= nx || !occ[idx + 1]) {
+          const isMach = ix + 1 < nx && initOcc[idx + 1] === 1;
+          const occN = atOcc(ix + 1, iy + 1, iz) + atOcc(ix + 1, iy - 1, iz) + atOcc(ix + 1, iy, iz + 1) + atOcc(ix + 1, iy, iz - 1);
+          const [r, g, b] = faceColor(isMach, normZ, false, 1.0 - occN * 0.068);
+          pushQuad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0, r, g, b);
+        }
+        // -X face (normal -1, 0, 0)
+        if (ix === 0 || !occ[idx - 1]) {
+          const isMach = ix > 0 && initOcc[idx - 1] === 1;
+          const occN = atOcc(ix - 1, iy + 1, iz) + atOcc(ix - 1, iy - 1, iz) + atOcc(ix - 1, iy, iz + 1) + atOcc(ix - 1, iy, iz - 1);
+          const [r, g, b] = faceColor(isMach, normZ, false, 1.0 - occN * 0.068);
+          pushQuad(x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, -1, 0, 0, r, g, b);
+        }
+        // +Y face (normal 0, +1, 0)
+        if (iy + 1 >= ny || !occ[idx + nx]) {
+          const isMach = iy + 1 < ny && initOcc[idx + nx] === 1;
+          const occN = atOcc(ix + 1, iy + 1, iz) + atOcc(ix - 1, iy + 1, iz) + atOcc(ix, iy + 1, iz + 1) + atOcc(ix, iy + 1, iz - 1);
+          const [r, g, b] = faceColor(isMach, normZ, false, 1.0 - occN * 0.068);
+          pushQuad(x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1, 0, 1, 0, r, g, b);
+        }
+        // -Y face (normal 0, -1, 0)
+        if (iy === 0 || !occ[idx - nx]) {
+          const isMach = iy > 0 && initOcc[idx - nx] === 1;
+          const occN = atOcc(ix + 1, iy - 1, iz) + atOcc(ix - 1, iy - 1, iz) + atOcc(ix, iy - 1, iz + 1) + atOcc(ix, iy - 1, iz - 1);
+          const [r, g, b] = faceColor(isMach, normZ, false, 1.0 - occN * 0.068);
+          pushQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0, r, g, b);
+        }
+        // +Z face (normal 0, 0, +1)
+        if (iz + 1 >= nz || !occ[idx + strideZ]) {
+          const isMach = iz + 1 < nz && initOcc[idx + strideZ] === 1;
+          const occN = atOcc(ix + 1, iy, iz + 1) + atOcc(ix - 1, iy, iz + 1) + atOcc(ix, iy + 1, iz + 1) + atOcc(ix, iy - 1, iz + 1);
+          const [r, g, b] = faceColor(isMach, normZ, true, 1.0 - occN * 0.068);
+          pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, r, g, b);
+        }
+        // -Z face (normal 0, 0, -1)
+        if (iz === 0 || !occ[idx - strideZ]) {
+          const isMach = iz > 0 && initOcc[idx - strideZ] === 1;
+          const occN = atOcc(ix + 1, iy, iz - 1) + atOcc(ix - 1, iy, iz - 1) + atOcc(ix, iy + 1, iz - 1) + atOcc(ix, iy - 1, iz - 1);
+          const [r, g, b] = faceColor(isMach, normZ, true, 1.0 - occN * 0.068);
+          pushQuad(x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1, r, g, b);
+        }
+      }
+    }
+  }
+
+  return {
+    triData: ptr === buf.length ? buf : buf.subarray(0, ptr),
+    triCount: ptr / 9,
+  };
+}
+
+/**
+ * Append a solid box + 12 crisp wireframe edges for 5-axis workholding & trunnion rendering.
+ */
+function appendBoxWithEdges3D(triVerts, edgeVerts, x0, x1, y0, y1, z0, z1, r, g, b, er, eg, eb) {
+  appendSolidBox3D(triVerts, x0, x1, y0, y1, z0, z1, r, g, b);
+  const pushEdge = (ax, ay, az, bx, by, bz) => {
+    edgeVerts.push(ax, ay, az, er, eg, eb, bx, by, bz, er, eg, eb);
+  };
+  pushEdge(x0, y0, z0, x1, y0, z0); pushEdge(x1, y0, z0, x1, y1, z0);
+  pushEdge(x1, y1, z0, x0, y1, z0); pushEdge(x0, y1, z0, x0, y0, z0);
+  pushEdge(x0, y0, z1, x1, y0, z1); pushEdge(x1, y0, z1, x1, y1, z1);
+  pushEdge(x1, y1, z1, x0, y1, z1); pushEdge(x0, y1, z1, x0, y0, z1);
+  pushEdge(x0, y0, z0, x0, y0, z1); pushEdge(x1, y0, z0, x1, y0, z1);
+  pushEdge(x1, y1, z0, x1, y1, z1); pushEdge(x0, y1, z0, x0, y1, z1);
+}
+
+/**
+ * Append a vertical frustum/cylinder (radBot at z0 -> radTop at z1) with crisp top/bottom rim edges.
+ */
+function appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, z0, z1, radBot, radTop, segs, r, g, b, er, eg, eb) {
+  const pushTri = (ax, ay, az, bx, by, bz, cxp, cyp, czp, nx, ny, nz) => {
+    triVerts.push(
+      ax, ay, az, nx, ny, nz, r, g, b,
+      bx, by, bz, nx, ny, nz, r, g, b,
+      cxp, cyp, czp, nx, ny, nz, r, g, b
+    );
+  };
+  const dz = z1 - z0;
+  const dr = radBot - radTop;
+  const slant = Math.hypot(dz, dr) || 1;
+  const nzSlope = dr / slant;
+  const nrSlope = dz / slant;
+
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const cm = Math.cos((a0 + a1) * 0.5), sm = Math.sin((a0 + a1) * 0.5);
+
+    const bx0 = cx + c0 * radBot, by0 = cy + s0 * radBot;
+    const bx1 = cx + c1 * radBot, by1 = cy + s1 * radBot;
+    const tx0 = cx + c0 * radTop, ty0 = cy + s0 * radTop;
+    const tx1 = cx + c1 * radTop, ty1 = cy + s1 * radTop;
+
+    // Side quad
+    const snx = cm * nrSlope, sny = sm * nrSlope, snz = nzSlope;
+    pushTri(bx0, by0, z0, bx1, by1, z0, tx1, ty1, z1, snx, sny, snz);
+    pushTri(bx0, by0, z0, tx1, ty1, z1, tx0, ty0, z1, snx, sny, snz);
+
+    // Top cap (+Z)
+    pushTri(cx, cy, z1, tx0, ty0, z1, tx1, ty1, z1, 0, 0, 1);
+    // Bottom cap (-Z)
+    pushTri(cx, cy, z0, bx1, by1, z0, bx0, by0, z0, 0, 0, -1);
+
+    // Crisp rim edges
+    edgeVerts.push(tx0, ty0, z1, er, eg, eb, tx1, ty1, z1, er, eg, eb);
+    edgeVerts.push(bx0, by0, z0, er, eg, eb, bx1, by1, z0, er, eg, eb);
+  }
+}
+
+/**
+ * Build WebGL solid + wireframe edge mesh for 5-axis workholding (dovetail_vise, five_axis_vise,
+ * riser, pyramid, zero_point_chuck) mounted on a circular 5-axis trunnion rotary platter.
+ */
+function buildMill5FixtureMesh(M5, theme) {
+  const triVerts = [];
+  const edgeVerts = [];
+  const isLight = theme === 'light';
+  const er = isLight ? 0.14 : 0.08;
+  const eg = isLight ? 0.19 : 0.11;
+  const eb = isLight ? 0.27 : 0.16;
+  const rimR = isLight ? 0.25 : 0.42;
+  const rimG = isLight ? 0.32 : 0.50;
+  const rimB = isLight ? 0.42 : 0.62;
+
+  const [xMin, yMin, zMin] = M5.stock_min;
+  const [xMax, yMax] = M5.stock_max;
+  const cx = (xMin + xMax) * 0.5;
+  const cy = (yMin + yMax) * 0.5;
+  const stockW = Math.max(10, xMax - xMin);
+  const stockD = Math.max(10, yMax - yMin);
+
+  const fx = M5.fixture || {};
+  const fType = fx.fixture_type || 'five_axis_vise';
+  const fw = fx.size_xy?.[0] || Math.max(60, stockW * 1.12);
+  const fd = fx.size_xy?.[1] || Math.max(54, stockD * 1.12);
+  const topZ = fx.top_z_mm != null ? fx.top_z_mm : (zMin + 6);
+  const baseZ = fx.base_z_mm != null ? fx.base_z_mm : (zMin - 32);
+  const trunDia = fx.trunnion_dia_mm || Math.max(fw, fd) * 1.65;
+  const trunR = Math.max(trunDia * 0.5, Math.max(fw, fd) * 0.68);
+
+  // 1. Circular 5-Axis Trunnion Rotary Platter below baseZ
+  const platterThick = 14.0;
+  const platterBot = baseZ - platterThick;
+  appendCylinderWithEdges3D(
+    triVerts, edgeVerts,
+    cx, cy, platterBot, baseZ,
+    trunR, trunR, 48,
+    0.23, 0.28, 0.35,
+    rimR, rimG, rimB
+  );
+  // Lower rotary drive collar beneath platter
+  appendCylinderWithEdges3D(
+    triVerts, edgeVerts,
+    cx, cy, platterBot - 9.0, platterBot,
+    trunR * 0.72, trunR * 0.74, 36,
+    0.16, 0.20, 0.26,
+    er, eg, eb
+  );
+
+  // Radial T-slot lines & center registration circle etched on rotary platter top face
+  const slotZ = baseZ + 0.18;
+  const slotR = isLight ? 0.36 : 0.40;
+  const slotG = isLight ? 0.43 : 0.48;
+  const slotB = isLight ? 0.52 : 0.58;
+  for (let k = 0; k < 6; k++) {
+    const ang = (k / 6) * Math.PI * 2;
+    const xA = cx + Math.cos(ang) * (trunR * 0.28);
+    const yA = cy + Math.sin(ang) * (trunR * 0.28);
+    const xB = cx + Math.cos(ang) * (trunR * 0.96);
+    const yB = cy + Math.sin(ang) * (trunR * 0.96);
+    edgeVerts.push(xA, yA, slotZ, slotR, slotG, slotB, xB, yB, slotZ, slotR, slotG, slotB);
+  }
+  const ringSegs = 32;
+  const innerRingR = trunR * 0.88;
+  for (let i = 0; i < ringSegs; i++) {
+    const a0 = (i / ringSegs) * Math.PI * 2;
+    const a1 = ((i + 1) / ringSegs) * Math.PI * 2;
+    edgeVerts.push(
+      cx + Math.cos(a0) * innerRingR, cy + Math.sin(a0) * innerRingR, slotZ, slotR, slotG, slotB,
+      cx + Math.cos(a1) * innerRingR, cy + Math.sin(a1) * innerRingR, slotZ, slotR, slotG, slotB
+    );
+  }
+
+  // Subtle trunnion cradle yoke ears (on ±X for trunnion_ac, ±Y for trunnion_bc)
+  const kin = M5.kinematics || 'trunnion_ac';
+  if (kin === 'trunnion_ac' || kin === 'trunnion_bc') {
+    const earW = 12, earD = 26, earH = 18;
+    const earZ0 = platterBot - 6;
+    const earZ1 = earZ0 + earH;
+    if (kin === 'trunnion_ac') {
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - trunR - earW - 2, cx - trunR - 2, cy - earD * 0.5, cy + earD * 0.5, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx + trunR + 2, cx + trunR + earW + 2, cy - earD * 0.5, cy + earD * 0.5, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
+    } else {
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - earD * 0.5, cx + earD * 0.5, cy - trunR - earW - 2, cy - trunR - 2, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - earD * 0.5, cx + earD * 0.5, cy + trunR + 2, cy + trunR + earW + 2, earZ0, earZ1, 0.20, 0.24, 0.30, rimR, rimG, rimB);
+    }
+  }
+
+  // 2. 5-Axis Workholding Fixture Body & Clamping Jaws (baseZ -> topZ)
+  const bodyTopZ = Math.min(zMin - 0.15, Math.max(baseZ + 6, topZ - 6));
+  const hw = fw * 0.5;
+  const hd = fd * 0.5;
+  const jawR = 0.80, jawG = 0.46, jawB = 0.17;
+  const baseR = 0.31, baseG = 0.36, baseB = 0.44;
+
+  if (fType === 'zero_point_chuck') {
+    const chR = Math.min(trunR * 0.56, Math.max(hw, hd) * 0.92);
+    appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, baseZ, Math.max(baseZ + 6, bodyTopZ), chR, chR, 36, baseR, baseG, baseB, er, eg, eb);
+    if (topZ > bodyTopZ + 0.5) {
+      appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, bodyTopZ, topZ, chR * 0.86, chR * 0.82, 36, jawR, jawG, jawB, er, eg, eb);
+    }
+  } else if (fType === 'riser' || fType === 'pyramid') {
+    const topZSafe = Math.min(zMin - 0.1, Math.max(baseZ + 8, topZ));
+    const rBot = Math.max(hw, hd) * 1.02;
+    const rTop = Math.min(stockW, stockD) * 0.48;
+    appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, baseZ, topZSafe - 4, rBot, Math.max(rTop, rBot * 0.65), 4, baseR, baseG, baseB, er, eg, eb);
+    appendBoxWithEdges3D(triVerts, edgeVerts, cx - hw * 0.82, cx + hw * 0.82, cy - hd * 0.82, cy + hd * 0.82, topZSafe - 4, topZSafe, jawR, jawG, jawB, er, eg, eb);
+  } else {
+    // dovetail_vise or five_axis_vise: precision riser base + dual opposing bronze-amber jaws
+    if (bodyTopZ > baseZ + 0.5) {
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - hw, cx + hw, cy - hd, cy + hd, baseZ, bodyTopZ, baseR, baseG, baseB, er, eg, eb);
+    }
+    const jawZ0 = Math.max(baseZ, bodyTopZ - 1.5);
+    const jawZ1 = Math.max(jawZ0 + 4.0, topZ);
+    const jawThick = Math.max(9.0, fd * 0.22);
+    const jawHalfX = Math.max(hw * 0.92, stockW * 0.5 + 2.0);
+    // Offset jaws cleanly outside the gripped stock/dovetail stub to prevent Z-fighting
+    const gripHalfY = fType === 'dovetail_vise'
+      ? Math.max(stockD * 0.36, 12.0)
+      : (stockD * 0.5 + 0.15);
+
+    // Rear (+Y) jaw
+    appendBoxWithEdges3D(
+      triVerts, edgeVerts,
+      cx - jawHalfX, cx + jawHalfX,
+      cy + gripHalfY, cy + gripHalfY + jawThick,
+      jawZ0, jawZ1,
+      jawR, jawG, jawB, er, eg, eb
+    );
+    // Front (-Y) jaw
+    appendBoxWithEdges3D(
+      triVerts, edgeVerts,
+      cx - jawHalfX, cx + jawHalfX,
+      cy - gripHalfY - jawThick, cy - gripHalfY,
+      jawZ0, jawZ1,
+      jawR, jawG, jawB, er, eg, eb
+    );
+    // Precision vise guide rail / clamping screw spindle boss on front & rear
+    const screwZ0 = baseZ + (bodyTopZ - baseZ) * 0.35;
+    const screwZ1 = baseZ + (bodyTopZ - baseZ) * 0.72;
+    if (screwZ1 > screwZ0 + 1) {
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - 5, cx + 5, cy - hd - 6, cy - hd, screwZ0, screwZ1, 0.58, 0.64, 0.72, er, eg, eb);
+      appendBoxWithEdges3D(triVerts, edgeVerts, cx - 5, cx + 5, cy + hd, cy + hd + 6, screwZ0, screwZ1, 0.58, 0.64, 0.72, er, eg, eb);
+    }
+  }
+
+  return {
+    triData: new Float32Array(triVerts),
+    triCount: triVerts.length / 9,
+    edgeData: new Float32Array(edgeVerts),
+    edgeCount: edgeVerts.length / 6,
+  };
+}
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
@@ -484,8 +906,9 @@ export class ClearNCVisualizer {
     this._dragLastY = 0;
     this._hitCrashBoxes = [];
 
-    // Decoded height-grid cache per simulation & progressive carve cache
+    // Decoded height-grid & 5-axis volumetric voxel caches per simulation
     this._decodedMillCache = new WeakMap();
+    this._decodedMill5Cache = new WeakMap();
     this._carveCacheKey = '';
     this._carveCacheData = null;
 
@@ -521,6 +944,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-cam="iso" title="Isometric 3D view">Iso</button>
             <button type="button" class="viz-btn" data-cam="top" title="Top-down XY view">Top</button>
             <button type="button" class="viz-btn" data-cam="front" title="Front XZ view">Front</button>
+            <button type="button" class="viz-btn" data-cam="side" title="Side YZ view">Side</button>
             <button type="button" class="viz-btn" data-cam="fit" title="Reset camera">Reset</button>
           </div>
           <div class="viz-topbar-group">
@@ -528,6 +952,11 @@ export class ClearNCVisualizer {
               <option value="cad" selected>CAD Solid</option>
               <option value="voxel_high">Voxel: High</option>
               <option value="voxel_ultra">Voxel: Ultra</option>
+            </select>
+            <select class="viz-select" data-el="mill5-res" aria-label="5-Axis Volumetric Resolution" title="5-Axis 3D Volumetric Grid Resolution" style="display:none;">
+              <option value="standard">Volumetric: Standard</option>
+              <option value="high" selected>Volumetric: High</option>
+              <option value="ultra">Volumetric: Ultra</option>
             </select>
             <div class="viz-seg" data-el="lathe-view" role="group" aria-label="Lathe View Mode" style="display:none;">
               <button type="button" class="viz-btn active" data-lview="2d">2D Section</button>
@@ -548,6 +977,7 @@ export class ClearNCVisualizer {
             <div class="viz-hud-step" data-el="hud-step">No simulation loaded</div>
             <div class="viz-hud-sub" data-el="hud-sub">Compile a ClearNC program to preview stock &amp; toolpath</div>
             <div class="viz-hud-coords" data-el="hud-coords"></div>
+            <div class="viz-hud-rotary" data-el="hud-rotary" style="display:none;"></div>
           </div>
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
@@ -577,7 +1007,8 @@ export class ClearNCVisualizer {
             <span class="viz-leg"><i style="background:#22c55e"></i>Cut</span>
             <span class="viz-leg"><i style="background:#f59e0b"></i>Rapid</span>
             <span class="viz-leg"><i style="background:#38bdf8"></i>Cycle</span>
-            <span class="viz-leg"><i style="background:#e879f9"></i>Probe</span>
+            <span class="viz-leg" data-leg="probe"><i style="background:#e879f9"></i>Probe</span>
+            <span class="viz-leg" data-leg="rtcp" style="display:none;"><i style="background:#a78bfa"></i>5X RTCP</span>
             <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
           </div>
@@ -610,6 +1041,7 @@ export class ClearNCVisualizer {
     this.setupsEl = q('[data-el="viz-setups"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
     this.renderModeEl = q('[data-el="render-mode"]');
+    this.mill5ResEl = q('[data-el="mill5-res"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
     this.stageEl = q('.viz-stage');
     this.glCanvas = q('.viz-webgl');
@@ -618,6 +1050,7 @@ export class ClearNCVisualizer {
     this.hudStepEl = q('[data-el="hud-step"]');
     this.hudSubEl = q('[data-el="hud-sub"]');
     this.hudCoordsEl = q('[data-el="hud-coords"]');
+    this.hudRotaryEl = q('[data-el="hud-rotary"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.handoffCardEl = q('[data-el="handoff-card"]');
@@ -743,6 +1176,15 @@ export class ClearNCVisualizer {
       } else {
         this._updateChrome();
         this.render();
+      }
+    });
+
+    this.mill5ResEl.addEventListener('change', () => {
+      const nextRes = this.mill5ResEl.value || 'high';
+      if (nextRes !== this.resolution) {
+        this.resolution = nextRes;
+        this._glMeshKey = '';
+        this.onResolutionChange(nextRes);
       }
     });
 
@@ -928,7 +1370,7 @@ export class ClearNCVisualizer {
 
     const setup = this._activeSetup();
     const total = setup?.segments?.length || 0;
-    const activeRes = setup?.mill?.resolution || setup?.lathe?.resolution;
+    const activeRes = setup?.mill5?.resolution || setup?.mill?.resolution || setup?.lathe?.resolution;
     if (activeRes) this.setResolution(activeRes);
 
     const colls = this.simulation.collisions || [];
@@ -959,6 +1401,9 @@ export class ClearNCVisualizer {
       } else if (preset === 'front') {
         this.yaw = 0;
         this.pitch = 0.06;
+      } else if (preset === 'side') {
+        this.yaw = -Math.PI * 0.5;
+        this.pitch = 0.08;
       } else {
         this.yaw = -0.66;
         this.pitch = 0.58;
@@ -1435,24 +1880,41 @@ export class ClearNCVisualizer {
     const sim = this.simulation;
     const setup = this._activeSetup();
     const isLathe = sim?.flavor === 'lathe';
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis';
     const is3D = !isLathe || this.latheView === '3d';
 
     this.camerasEl.querySelector('[data-cam="iso"]').style.display = is3D ? '' : 'none';
     this.camerasEl.querySelector('[data-cam="top"]').style.display = is3D ? '' : 'none';
     this.camerasEl.querySelector('[data-cam="front"]').style.display = is3D ? '' : 'none';
-    this.renderModeEl.style.display = isLathe ? 'none' : '';
+    const sideBtn = this.camerasEl.querySelector('[data-cam="side"]');
+    if (sideBtn) sideBtn.style.display = is3D ? '' : 'none';
+    this.renderModeEl.style.display = (!isLathe && !isMill5) ? '' : 'none';
+    if (this.mill5ResEl) {
+      this.mill5ResEl.style.display = isMill5 ? '' : 'none';
+      if (isMill5 && this.resolution) {
+        this.mill5ResEl.value = this.resolution;
+      }
+    }
     this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
+    const legProbe = this.hostEl.querySelector('[data-leg="probe"]');
+    const legRtcp = this.hostEl.querySelector('[data-leg="rtcp"]');
+    if (legProbe) legProbe.style.display = isMill5 ? 'none' : 'inline-flex';
+    if (legRtcp) legRtcp.style.display = isMill5 ? 'inline-flex' : 'none';
 
-    const usingCad = !isLathe && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
-    const glTag = is3D && this.gl ? (usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ') : '';
+    const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
+    const glTag = is3D && this.gl
+      ? (isMill5 ? '5-Axis Volumetric · ' : usingCad ? 'CAD Solid · ' : isLathe ? '3D Cutaway · ' : 'Voxel WebGL · ')
+      : '';
     const gridTag =
-      usingCad
-        ? 'Exact B-Rep · '
-        : !isLathe && setup?.mill
-          ? `${setup.mill.nx}×${setup.mill.ny} · `
-          : isLathe && setup?.lathe?.bin_size_mm
-            ? `${setup.lathe.bin_size_mm}mm bins · `
-            : '';
+      isMill5 && setup?.mill5
+        ? `${setup.mill5.nx}×${setup.mill5.ny}×${setup.mill5.nz} · ${(setup.mill5.kinematics || '5x').replace(/_/g, ' ')} · `
+        : usingCad
+          ? 'Exact B-Rep · '
+          : !isLathe && setup?.mill
+            ? `${setup.mill.nx}×${setup.mill.ny} · `
+            : isLathe && setup?.lathe?.bin_size_mm
+              ? `${setup.lathe.bin_size_mm}mm bins · `
+              : '';
     this.hudHintEl.textContent = is3D
       ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
       : `${gridTag}Drag pan · Scroll zoom`;
@@ -1570,7 +2032,7 @@ export class ClearNCVisualizer {
     }
   }
 
-  _updateHud(setup, seg, pos, total) {
+  _updateHud(setup, seg, pos, total, extra5x = null) {
     this.moveCounterEl.textContent = `${Math.floor(this.playPos)} / ${total}`;
     this.scrubberEl.value = String(Math.floor(this.playPos));
 
@@ -1578,6 +2040,10 @@ export class ClearNCVisualizer {
       this.hudStepEl.textContent = 'No simulation available';
       this.hudSubEl.textContent = 'Fix syntax errors or compile to visualize stock removal';
       this.hudCoordsEl.textContent = '';
+      if (this.hudRotaryEl) {
+        this.hudRotaryEl.style.display = 'none';
+        this.hudRotaryEl.innerHTML = '';
+      }
       return;
     }
 
@@ -1588,6 +2054,10 @@ export class ClearNCVisualizer {
       this.hudStepEl.textContent = `${opPrefix}${setup.title} — Raw Stock`;
       this.hudSubEl.textContent = 'Press Play or drag scrubber to simulate cutting';
       this.hudCoordsEl.textContent = '';
+      if (this.hudRotaryEl) {
+        this.hudRotaryEl.style.display = 'none';
+        this.hudRotaryEl.innerHTML = '';
+      }
       return;
     }
 
@@ -1602,8 +2072,25 @@ export class ClearNCVisualizer {
     if (this.simulation.flavor === 'lathe') {
       const dia = Math.abs(pos[0] * 2);
       this.hudCoordsEl.textContent = `Ø ${dia.toFixed(2)} mm   Z ${pos[2].toFixed(2)} mm`;
+      if (this.hudRotaryEl) this.hudRotaryEl.style.display = 'none';
+    } else if (setup.mill5 || this.simulation.flavor === 'mill_5axis') {
+      this.hudCoordsEl.textContent = `X ${pos[0].toFixed(2)}   Y ${pos[1].toFixed(2)}   Z ${pos[2].toFixed(2)} mm`;
+      if (this.hudRotaryEl) {
+        const rot = extra5x?.rotary || seg.rotary_deg || [0, 0, 0];
+        const kin = setup.mill5?.kinematics || 'trunnion_ac';
+        const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const rotStr = kin === 'trunnion_ac'
+          ? `A ${Number(rot[0] || 0).toFixed(1)}°   C ${Number(rot[2] || 0).toFixed(1)}°`
+          : (kin === 'trunnion_bc' || kin === 'head_table_bc')
+            ? `B ${Number(rot[1] || 0).toFixed(1)}°   C ${Number(rot[2] || 0).toFixed(1)}°`
+            : `A ${Number(rot[0] || 0).toFixed(1)}°   B ${Number(rot[1] || 0).toFixed(1)}°   C ${Number(rot[2] || 0).toFixed(1)}°`;
+        const wpName = extra5x?.workPlane || seg.work_plane || (seg.op_kind === 'sampled_5axis' ? 'RTCP 5-Axis' : 'G54 (+Z)');
+        this.hudRotaryEl.innerHTML = `<span>${esc(rotStr)}</span><span class="viz-hud-wp-pill">${esc(wpName)}</span>`;
+        this.hudRotaryEl.style.display = 'flex';
+      }
     } else {
       this.hudCoordsEl.textContent = `X ${pos[0].toFixed(2)}   Y ${pos[1].toFixed(2)}   Z ${pos[2].toFixed(2)} mm`;
+      if (this.hudRotaryEl) this.hudRotaryEl.style.display = 'none';
     }
   }
 
@@ -1622,8 +2109,9 @@ export class ClearNCVisualizer {
     this._hitCrashBoxes = [];
     const setup = this._activeSetup();
     const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
+    const isMill5WebGL = Boolean(setup && setup.mill5 && this.gl);
     const isMillWebGL = Boolean(setup && this.simulation?.flavor !== 'lathe' && setup.mill && this.gl);
-    const useWebGLNow = isMillWebGL || isLathe3D;
+    const useWebGLNow = isMillWebGL || isMill5WebGL || isLathe3D;
 
     this.glCanvas.style.display = useWebGLNow ? 'block' : 'none';
     if (!useWebGLNow) {
@@ -1646,6 +2134,8 @@ export class ClearNCVisualizer {
       } else {
         this._renderLathe(ctx, W, H, setup, isDark);
       }
+    } else if (setup.mill5) {
+      this._renderMill5D(ctx, W, H, setup, isDark, isMill5WebGL);
     } else if (setup.mill) {
       this._renderMill3D(ctx, W, H, setup, isDark, isMillWebGL);
     }
@@ -2376,6 +2866,646 @@ export class ClearNCVisualizer {
 
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+  }
+
+  /* ===== 5-AXIS VOLUMETRIC MILLING: BIT-PACKED 3D VOXEL DECODING & WEBGL RENDERER ===== */
+
+  _getDecodedMill5Voxels(M5) {
+    let cached = this._decodedMill5Cache.get(M5);
+    if (cached) return cached;
+    const initial = decodeVoxelGrid(M5.initial_voxels_b64);
+    const final = decodeVoxelGrid(M5.final_voxels_b64);
+    const snapshots = (M5.step_snapshots || []).map((sn) => ({
+      step_index: sn.step_index,
+      step_title: sn.step_title,
+      after_segment: sn.after_segment,
+      voxels: decodeVoxelGrid(sn.voxels_b64),
+    }));
+    cached = { initial, final, snapshots };
+    this._decodedMill5Cache.set(M5, cached);
+    return cached;
+  }
+
+  _getMill5VoxelsAt(setup, segCount) {
+    const M5 = setup.mill5;
+    const decoded = this._getDecodedMill5Voxels(M5);
+    const segs = setup.segments || [];
+    if (segCount <= 0) return decoded.initial;
+    if (segCount >= segs.length) return decoded.final;
+
+    const cacheKey = `mill5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${segCount}`;
+    if (this._carveCacheKey === cacheKey && this._carveCacheData) {
+      return this._carveCacheData;
+    }
+
+    let baseIdx = 0;
+    let baseBytes = decoded.initial;
+    for (const snap of decoded.snapshots) {
+      if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.voxels) {
+        baseIdx = snap.after_segment;
+        baseBytes = snap.voxels;
+      }
+    }
+
+    if (!baseBytes || baseIdx === segCount) {
+      this._carveCacheKey = cacheKey;
+      this._carveCacheData = baseBytes;
+      return baseBytes;
+    }
+
+    // Progressive intra-step 3D oriented-cutter voxel carving from baseIdx -> segCount
+    const bytes = new Uint8Array(baseBytes);
+    const nx = M5.nx, ny = M5.ny, nz = M5.nz;
+    const [xMin, yMin, zMin] = M5.stock_min;
+    const [xMax, yMax, zMax] = M5.stock_max;
+    const dx = (xMax - xMin) / nx;
+    const dy = (yMax - yMin) / ny;
+    const dz = (zMax - zMin) / nz;
+    const minCell = Math.max(0.25, Math.min(dx, dy, dz));
+    const strideZ = nx * ny;
+
+    for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
+      const s = segs[i];
+      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'probe') continue;
+      const tInfo = setup.tools?.[s.tool_name];
+      const dia = tInfo?.dia_mm || 8;
+      const r = dia * 0.5;
+      const r2 = r * r;
+      const fluteLen = tInfo?.flute_len_mm || Math.min(28, dia * 3.0);
+      const tType = tInfo?.tool_type || 'flat_end_mill';
+
+      const [x0, y0, z0] = s.from;
+      const [x1, y1, z1] = s.to;
+      const a0 = s.from_tool_axis || s.tool_axis || [0, 0, 1];
+      const a1 = s.tool_axis || a0;
+
+      const segLen = Math.hypot(x1 - x0, y1 - y0, z1 - z0);
+      const nSteps = Math.max(1, Math.min(48, Math.ceil(segLen / (minCell * 0.75))));
+
+      for (let st = 0; st <= nSteps; st++) {
+        const t = nSteps > 0 ? st / nSteps : 1;
+        const px = lerp(x0, x1, t);
+        const py = lerp(y0, y1, t);
+        const pz = lerp(z0, z1, t);
+
+        let ax = lerp(a0[0], a1[0], t);
+        let ay = lerp(a0[1], a1[1], t);
+        let az = lerp(a0[2], a1[2], t);
+        const aLen = Math.hypot(ax, ay, az) || 1;
+        ax /= aLen; ay /= aLen; az /= aLen;
+
+        // Tight 3D bounding box of oriented tool cylinder [P .. P + fluteLen*A] padded by r
+        const qx = px + ax * fluteLen;
+        const qy = py + ay * fluteLen;
+        const qz = pz + az * fluteLen;
+        const ix0 = clamp(Math.floor((Math.min(px, qx) - r - xMin) / dx), 0, nx - 1);
+        const ix1 = clamp(Math.ceil((Math.max(px, qx) + r - xMin) / dx), 0, nx - 1);
+        const iy0 = clamp(Math.floor((Math.min(py, qy) - r - yMin) / dy), 0, ny - 1);
+        const iy1 = clamp(Math.ceil((Math.max(py, qy) + r - yMin) / dy), 0, ny - 1);
+        const iz0 = clamp(Math.floor((Math.min(pz, qz) - r - zMin) / dz), 0, nz - 1);
+        const iz1 = clamp(Math.ceil((Math.max(pz, qz) + r - zMin) / dz), 0, nz - 1);
+
+        for (let iz = iz0; iz <= iz1; iz++) {
+          const vz = zMin + (iz + 0.5) * dz - pz;
+          const zOff = iz * strideZ;
+          for (let iy = iy0; iy <= iy1; iy++) {
+            const vy = yMin + (iy + 0.5) * dy - py;
+            const rowOff = zOff + iy * nx;
+            for (let ix = ix0; ix <= ix1; ix++) {
+              const idx = rowOff + ix;
+              const bIdx = idx >> 3;
+              const mask = 1 << (idx & 7);
+              if ((bytes[bIdx] & mask) === 0) continue;
+
+              const vx = xMin + (ix + 0.5) * dx - px;
+              const h = vx * ax + vy * ay + vz * az;
+              if (h < -minCell * 0.25 || h > fluteLen) continue;
+
+              const d2 = vx * vx + vy * vy + vz * vz - h * h;
+              if (d2 > r2) continue;
+
+              let minH = 0;
+              if (tType === 'ball_end_mill') {
+                minH = r - Math.sqrt(Math.max(0, r2 - d2));
+              } else if (tType === 'twist_drill') {
+                minH = Math.sqrt(Math.max(0, d2)) * 0.6009;
+              } else if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
+                minH = Math.sqrt(Math.max(0, d2));
+              }
+              if (h >= minH - minCell * 0.15) {
+                bytes[bIdx] &= ~mask;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    this._carveCacheKey = cacheKey;
+    this._carveCacheData = bytes;
+    return bytes;
+  }
+
+  _renderMill5D(ctx, W, H, setup, isDark, useWebGL) {
+    const M5 = setup.mill5;
+    const segs = setup.segments || [];
+    const total = segs.length;
+
+    const fullCount = Math.floor(this.playPos);
+    const frac = this.playPos - fullCount;
+    const activeIdx = total > 0 ? clamp(fullCount < total ? fullCount : total - 1, 0, total - 1) : -1;
+    const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
+
+    const [xMin, yMin, zMin] = M5.stock_min;
+    const [xMax, yMax, zMax] = M5.stock_max;
+    const fx = M5.fixture || {};
+    const fxBaseZ = fx.base_z_mm != null ? fx.base_z_mm : (zMin - 32);
+    const platterBot = fxBaseZ - 20;
+    const trunDia = fx.trunnion_dia_mm || Math.max(xMax - xMin, yMax - yMin) * 1.5;
+
+    const cx = (xMin + xMax) * 0.5;
+    const cy = (yMin + yMax) * 0.5;
+    // Shift camera center subtly downward to frame both the 5-axis part AND its vise/trunnion platter cleanly
+    const cz = (platterBot * 0.38 + zMin * 0.12 + zMax * 0.50);
+    const span = Math.max(
+      (xMax - xMin) * 1.15,
+      (yMax - yMin) * 1.15,
+      (zMax - platterBot) * 1.12,
+      trunDia * 0.78,
+      60
+    );
+
+    let toolPos = [cx, cy, zMax + 30];
+    let toolAxis = [0, 0, 1];
+    let rotaryDeg = [0, 0, 0];
+    let activeWpName = null;
+
+    if (activeSeg) {
+      const t = fullCount < total ? frac : 1;
+      toolPos = [
+        lerp(activeSeg.from[0], activeSeg.to[0], t),
+        lerp(activeSeg.from[1], activeSeg.to[1], t),
+        lerp(activeSeg.from[2], activeSeg.to[2], t),
+      ];
+      const a0 = activeSeg.from_tool_axis || activeSeg.tool_axis || [0, 0, 1];
+      const a1 = activeSeg.tool_axis || a0;
+      const ax = lerp(a0[0], a1[0], t);
+      const ay = lerp(a0[1], a1[1], t);
+      const az = lerp(a0[2], a1[2], t);
+      const al = Math.hypot(ax, ay, az) || 1;
+      toolAxis = [ax / al, ay / al, az / al];
+      if (Array.isArray(activeSeg.rotary_deg)) {
+        rotaryDeg = activeSeg.rotary_deg;
+      }
+      activeWpName = activeSeg.work_plane || null;
+    }
+
+    this._updateHud(setup, activeSeg, toolPos, total, {
+      rotary: rotaryDeg,
+      workPlane: activeWpName,
+    });
+
+    const cosY = Math.cos(this.yaw);
+    const sinY = Math.sin(this.yaw);
+    const cosP = Math.cos(this.pitch);
+    const sinP = Math.sin(this.pitch);
+    const scale = (Math.min(W, H) * 0.62 / span) * this.millZoom;
+    const centerX = W * 0.5 + this.millPanX;
+    const centerY = H * 0.52 + this.millPanY;
+
+    const project = (x, y, z) => {
+      const rx = x - cx;
+      const ry = y - cy;
+      const rz = z - cz;
+      const x1 = rx * cosY - ry * sinY;
+      const y1 = rx * sinY + ry * cosY;
+      const y2 = y1 * sinP + rz * cosP;
+      const depth = y1 * cosP - rz * sinP;
+      return [centerX + x1 * scale, centerY - y2 * scale, depth];
+    };
+
+    const decoded = this._getDecodedMill5Voxels(M5);
+    const curVoxels = this._getMill5VoxelsAt(setup, fullCount);
+
+    // 1. Hardware WebGL 3D Volumetric Voxel Solid + 5-Axis Vise/Riser & Trunnion Platter
+    if (useWebGL && this.gl && curVoxels) {
+      const gl = this.gl;
+      const meshKey = `m5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
+      if (this._glMeshKey !== meshKey) {
+        const built = buildVoxel5AxisMesh(curVoxels, decoded.initial, M5, this.theme);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+        this._glVertexCount = built.triCount;
+        this._glEdgeCount = 0;
+        this._glMeshKey = meshKey;
+      }
+
+      const fixtureKey = [
+        'm5fx',
+        this.setupIdx,
+        this.theme,
+        M5.kinematics || '',
+        fx.fixture_type || '',
+        fx.base_z_mm ?? '',
+        fx.top_z_mm ?? '',
+        fx.trunnion_dia_mm ?? '',
+        M5.stock_min.join(','),
+        M5.stock_max.join(','),
+      ].join('|');
+      if (this._glFixtureKey !== fixtureKey) {
+        const fxBuilt = buildMill5FixtureMesh(M5, this.theme);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.triData, gl.STATIC_DRAW);
+        this._glFixtureVertexCount = fxBuilt.triCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, fxBuilt.edgeData, gl.STATIC_DRAW);
+        this._glFixtureEdgeCount = fxBuilt.edgeCount;
+        this._glFixtureKey = fixtureKey;
+      }
+
+      this._drawGlScene(
+        { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
+        this._glVbo, this._glVertexCount,
+        null, 0,
+        this._glFixtureVbo, this._glFixtureVertexCount,
+        this._glFixtureEdgeVbo, this._glFixtureEdgeCount
+      );
+    }
+
+    // 2. Raw Stock Wireframe Ghost (cylinder/tube ring outline or bounding box)
+    if (this.showStockGhost) {
+      const ghostStroke = isDark ? 'rgba(148, 163, 184, 0.30)' : 'rgba(71, 85, 105, 0.32)';
+      if (M5.stock_form === 'cylinder' || M5.stock_form === 'tube') {
+        const rOut = Math.max(xMax - xMin, yMax - yMin) * 0.5;
+        ctx.save();
+        ctx.strokeStyle = ghostStroke;
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        for (const zRing of [zMin, zMax]) {
+          ctx.beginPath();
+          for (let k = 0; k <= 36; k++) {
+            const ang = (k / 36) * Math.PI * 2;
+            const pt = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zRing);
+            if (k === 0) ctx.moveTo(pt[0], pt[1]);
+            else ctx.lineTo(pt[0], pt[1]);
+          }
+          ctx.stroke();
+        }
+        for (let k = 0; k < 4; k++) {
+          const ang = (k / 4) * Math.PI * 2;
+          const pA = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMin);
+          const pB = project(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut, zMax);
+          ctx.beginPath();
+          ctx.moveTo(pA[0], pA[1]);
+          ctx.lineTo(pB[0], pB[1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else {
+        this._drawWireBox3D(ctx, project, xMin, xMax, yMin, yMax, zMin, zMax, ghostStroke);
+      }
+    }
+
+    // 3. 3D 5-Axis Toolpaths (cuts, simultaneous 5-axis, drills, rapids, crashes)
+    const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    ctx.save();
+    for (let i = 0; i < drawLimit; i++) {
+      const s = segs[i];
+      if (s.kind === 'pause') continue;
+      if (!s.collision && !this.showToolpaths) continue;
+      if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
+
+      const isCurrent = i === fullCount && fullCount < total;
+      const tEnd = isCurrent ? frac : 1;
+      const p0 = project(s.from[0], s.from[1], s.from[2]);
+      const p1 = project(
+        lerp(s.from[0], s.to[0], tEnd),
+        lerp(s.from[1], s.to[1], tEnd),
+        lerp(s.from[2], s.to[2], tEnd)
+      );
+
+      const isSimul5x = s.op_kind === 'sampled_5axis' || (
+        s.from_tool_axis && s.tool_axis &&
+        Math.hypot(
+          s.tool_axis[0] - s.from_tool_axis[0],
+          s.tool_axis[1] - s.from_tool_axis[1],
+          s.tool_axis[2] - s.from_tool_axis[2]
+        ) > 1e-3
+      );
+
+      ctx.beginPath();
+      if (s.collision) {
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.8;
+        ctx.setLineDash([]);
+      } else if (s.kind === 'rapid') {
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+        ctx.lineWidth = 1.05;
+        ctx.setLineDash([4, 4]);
+      } else if (s.kind === 'drill') {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.75;
+        ctx.setLineDash([]);
+      } else if (isSimul5x) {
+        ctx.strokeStyle = '#a78bfa';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([]);
+      } else {
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = 1.55;
+        ctx.setLineDash([]);
+      }
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.lineTo(p1[0], p1[1]);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay
+    this._drawMill5WorkPlaneOverlay(ctx, project, M5, activeWpName, isDark);
+
+    // 5. Oriented 3D 5-Axis Cutter + Stepped Collet / Tool Holder along active tool_axis
+    if (activeSeg && activeSeg.kind !== 'pause') {
+      const tInfo = setup.tools?.[activeSeg.tool_name];
+      this._drawOrientedTool5Axis(ctx, project, toolPos, toolAxis, tInfo, activeSeg, isDark);
+    }
+
+    // 6. Pulsing Red 3D Crash Markers
+    const setupColls = (this.simulation.collisions || []).filter(
+      (c) => c.setup_index === setup.setup_index
+    );
+    for (const c of setupColls) {
+      const p = project(c.x || 0, c.y || 0, c.z || 0);
+      this._drawCrashMarker(ctx, W, H, p[0], p[1], c, isDark);
+    }
+
+    // 7. Mini XYZ Triad
+    this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+  }
+
+  /**
+   * Render a 3D oriented milling cutter + shank + tapered collet + stepped tool holder
+   * aligned strictly along unit vector `axis = [ax, ay, az]` (tip -> spindle).
+   */
+  _drawOrientedTool5Axis(ctx, project, tipPos, axis, tInfo, activeSeg, isDark) {
+    const [px, py, pz] = tipPos;
+    const [ax, ay, az] = axis;
+
+    // Build orthonormal frame (U, V, A)
+    let rx = 0, ry = 0, rz = 1;
+    if (Math.abs(az) > 0.9) { rx = 1; ry = 0; rz = 0; }
+    let ux = ry * az - rz * ay;
+    let uy = rz * ax - rx * az;
+    let uz = rx * ay - ry * ax;
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    ux /= uLen; uy /= uLen; uz /= uLen;
+    const vx = ay * uz - az * uy;
+    const vy = az * ux - ax * uz;
+    const vz = ax * uy - ay * ux;
+
+    const dia = tInfo?.dia_mm || 10;
+    const fluteR = dia * 0.5;
+    const shankR = (tInfo?.shank_dia_mm || dia) * 0.5;
+    const holderR = (tInfo?.holder_dia_mm || Math.max(32, dia * 2.5)) * 0.5;
+    const fluteLen = Math.max(6, tInfo?.flute_len_mm || Math.min(26, dia * 2.6));
+    const reach = Math.max(fluteLen + 8, tInfo?.reach_mm || fluteLen + 14);
+    const holderLen = clamp(tInfo?.holder_len_mm || 40, 24, 56);
+    const tType = tInfo?.tool_type || 'flat_end_mill';
+
+    const ringPts = (h, rad, n = 18) => {
+      const ocx = px + h * ax;
+      const ocy = py + h * ay;
+      const ocz = pz + h * az;
+      const pts = [];
+      for (let i = 0; i < n; i++) {
+        const th = (i / n) * Math.PI * 2;
+        const ct = Math.cos(th), st = Math.sin(th);
+        pts.push(project(
+          ocx + (ux * ct + vx * st) * rad,
+          ocy + (uy * ct + vy * st) * rad,
+          ocz + (uz * ct + vz * st) * rad
+        ));
+      }
+      return pts;
+    };
+
+    const drawRingPoly = (pts, fill, stroke, lw = 1) => {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
+        else ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      ctx.closePath();
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+    };
+
+    const drawFrustum = (sec) => {
+      const c0 = project(px + sec.h0 * ax, py + sec.h0 * ay, pz + sec.h0 * az);
+      const c1 = project(px + sec.h1 * ax, py + sec.h1 * ay, pz + sec.h1 * az);
+      const r0Pts = ringPts(sec.h0, sec.r0);
+      const r1Pts = ringPts(sec.h1, sec.r1);
+
+      const adx = c1[0] - c0[0];
+      const ady = c1[1] - c0[1];
+      const alen = Math.hypot(adx, ady);
+
+      const end0Closer = c0[2] < c1[2];
+      // Far cap first
+      drawRingPoly(end0Closer ? r1Pts : r0Pts, sec.capFar, sec.stroke, 0.8);
+
+      if (alen > 0.6) {
+        const nxS = -ady / alen;
+        const nyS = adx / alen;
+        let min0 = r0Pts[0], max0 = r0Pts[0], vMin0 = Infinity, vMax0 = -Infinity;
+        let min1 = r1Pts[0], max1 = r1Pts[0], vMin1 = Infinity, vMax1 = -Infinity;
+        for (const p of r0Pts) {
+          const d = (p[0] - c0[0]) * nxS + (p[1] - c0[1]) * nyS;
+          if (d < vMin0) { vMin0 = d; min0 = p; }
+          if (d > vMax0) { vMax0 = d; max0 = p; }
+        }
+        for (const p of r1Pts) {
+          const d = (p[0] - c1[0]) * nxS + (p[1] - c1[1]) * nyS;
+          if (d < vMin1) { vMin1 = d; min1 = p; }
+          if (d > vMax1) { vMax1 = d; max1 = p; }
+        }
+        const grad = ctx.createLinearGradient(min0[0], min0[1], max0[0], max0[1]);
+        grad.addColorStop(0, sec.bodyDark);
+        grad.addColorStop(0.38, sec.bodyLight);
+        grad.addColorStop(0.72, sec.bodyMid);
+        grad.addColorStop(1, sec.bodyDark);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(min0[0], min0[1]);
+        ctx.lineTo(max0[0], max0[1]);
+        ctx.lineTo(max1[0], max1[1]);
+        ctx.lineTo(min1[0], min1[1]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = sec.stroke;
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(min0[0], min0[1]); ctx.lineTo(min1[0], min1[1]);
+        ctx.moveTo(max0[0], max0[1]); ctx.lineTo(max1[0], max1[1]);
+        ctx.stroke();
+      }
+
+      // Near cap on top
+      drawRingPoly(end0Closer ? r0Pts : r1Pts, sec.capNear, sec.stroke, 1.0);
+    };
+
+    const tipStartR = (tType === 'twist_drill' || tType === 'spot_drill' || tType === 'chamfer_mill' || tType === 'countersink')
+      ? Math.max(0.4, fluteR * 0.14)
+      : tType === 'ball_end_mill'
+        ? fluteR * 0.65
+        : fluteR;
+    const tipConeH = (tType === 'twist_drill' || tType === 'spot_drill' || tType === 'chamfer_mill' || tType === 'countersink')
+      ? Math.min(fluteLen * 0.4, fluteR * 0.9)
+      : tType === 'ball_end_mill'
+        ? Math.min(fluteLen * 0.35, fluteR * 0.8)
+        : 0;
+
+    const sections = [];
+    if (tipConeH > 0.2) {
+      sections.push({
+        h0: 0, h1: tipConeH, r0: tipStartR, r1: fluteR,
+        bodyDark: '#b45309', bodyMid: '#f59e0b', bodyLight: '#fde68a',
+        capFar: '#d97706', capNear: '#fcd34d', stroke: 'rgba(120, 53, 15, 0.85)',
+      });
+    }
+    sections.push({
+      h0: tipConeH, h1: fluteLen, r0: fluteR, r1: fluteR,
+      bodyDark: '#b45309', bodyMid: '#f59e0b', bodyLight: '#fde68a',
+      capFar: '#d97706', capNear: '#fbbf24', stroke: 'rgba(120, 53, 15, 0.85)',
+    });
+    if (reach > fluteLen + 0.5) {
+      sections.push({
+        h0: fluteLen, h1: reach, r0: shankR, r1: shankR,
+        bodyDark: '#475569', bodyMid: '#94a3b8', bodyLight: '#e2e8f0',
+        capFar: '#64748b', capNear: '#cbd5e1', stroke: isDark ? 'rgba(30,41,59,0.9)' : 'rgba(51,65,85,0.85)',
+      });
+    }
+    // Collet taper + collar ring
+    const colletEnd = reach + 9;
+    sections.push({
+      h0: reach, h1: colletEnd, r0: Math.max(shankR * 1.25, holderR * 0.48), r1: holderR * 0.84,
+      bodyDark: '#312e81', bodyMid: '#6366f1', bodyLight: '#a5b4fc',
+      capFar: '#3730a3', capNear: '#818cf8', stroke: 'rgba(30, 27, 75, 0.9)',
+    });
+    // Stepped tool holder body
+    sections.push({
+      h0: colletEnd, h1: reach + holderLen, r0: holderR, r1: holderR * 1.06,
+      bodyDark: '#0f172a', bodyMid: '#334155', bodyLight: '#64748b',
+      capFar: '#1e293b', capNear: '#475569', stroke: isDark ? 'rgba(148,163,184,0.65)' : 'rgba(15,23,42,0.85)',
+    });
+
+    // Depth-sort sections far-to-near so 3D tool occlusion is exact from every viewing angle!
+    for (const sec of sections) {
+      const midH = (sec.h0 + sec.h1) * 0.5;
+      sec._depth = project(px + midH * ax, py + midH * ay, pz + midH * az)[2];
+    }
+    sections.sort((a, b) => b._depth - a._depth);
+
+    ctx.save();
+    // Subtle dashed tool-axis guide line when tilted
+    if (Math.abs(az) < 0.995) {
+      const pTip = project(px, py, pz);
+      const pTop = project(px + (reach + holderLen + 14) * ax, py + (reach + holderLen + 14) * ay, pz + (reach + holderLen + 14) * az);
+      ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pTip[0], pTip[1]);
+      ctx.lineTo(pTop[0], pTop[1]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    for (const sec of sections) {
+      drawFrustum(sec);
+    }
+
+    // Highlighted TCP (Tool Center Point) dot
+    const pTip = project(px, py, pz);
+    ctx.fillStyle = activeSeg.collision ? '#ef4444' : activeSeg.op_kind === 'sampled_5axis' ? '#c084fc' : '#38bdf8';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(pTip[0], pTip[1], 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawMill5WorkPlaneOverlay(ctx, project, M5, activeWpName, isDark) {
+    // Workpiece G54 origin triad at (0, 0, 0)
+    const p0 = project(0, 0, 0);
+    const px = project(8, 0, 0);
+    const py = project(0, 8, 0);
+    const pz = project(0, 0, 8);
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#f87171';
+    ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(px[0], px[1]); ctx.stroke();
+    ctx.strokeStyle = '#4ade80';
+    ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(py[0], py[1]); ctx.stroke();
+    ctx.strokeStyle = '#38bdf8';
+    ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(pz[0], pz[1]); ctx.stroke();
+    ctx.restore();
+
+    if (!activeWpName || !Array.isArray(M5.work_planes)) return;
+    const wp = M5.work_planes.find((w) => w.name === activeWpName);
+    if (!wp || !Array.isArray(wp.origin) || !Array.isArray(wp.axis)) return;
+
+    const [ox, oy, oz] = wp.origin;
+    let [ax, ay, az] = wp.axis;
+    const al = Math.hypot(ax, ay, az) || 1;
+    ax /= al; ay /= al; az /= al;
+
+    let rx = 0, ry = 0, rz = 1;
+    if (Math.abs(az) > 0.9) { rx = 1; ry = 0; rz = 0; }
+    let ux = ry * az - rz * ay, uy = rz * ax - rx * az, uz = rx * ay - ry * ax;
+    const ul = Math.hypot(ux, uy, uz) || 1;
+    ux /= ul; uy /= ul; uz /= ul;
+    const vx = ay * uz - az * uy, vy = az * ux - ax * uz, vz = ax * uy - ay * ux;
+
+    // Translucent violet 3+2 tilted plane indicator frame at wp.origin
+    const hs = 11;
+    const c0 = project(ox + (-ux - vx) * hs, oy + (-uy - vy) * hs, oz + (-uz - vz) * hs);
+    const c1 = project(ox + (ux - vx) * hs, oy + (uy - vy) * hs, oz + (uz - vz) * hs);
+    const c2 = project(ox + (ux + vx) * hs, oy + (uy + vy) * hs, oz + (uz + vz) * hs);
+    const c3 = project(ox + (-ux + vx) * hs, oy + (-uy + vy) * hs, oz + (-uz + vz) * hs);
+    const po = project(ox, oy, oz);
+    const pn = project(ox + ax * 14, oy + ay * 14, oz + az * 14);
+
+    ctx.save();
+    ctx.fillStyle = isDark ? 'rgba(139, 92, 246, 0.14)' : 'rgba(124, 58, 237, 0.12)';
+    ctx.strokeStyle = isDark ? 'rgba(167, 139, 250, 0.85)' : 'rgba(109, 40, 217, 0.85)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(c0[0], c0[1]); ctx.lineTo(c1[0], c1[1]); ctx.lineTo(c2[0], c2[1]); ctx.lineTo(c3[0], c3[1]);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Outward tilted plane normal arrow
+    ctx.strokeStyle = '#c084fc';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(po[0], po[1]);
+    ctx.lineTo(pn[0], pn[1]);
+    ctx.stroke();
+    ctx.fillStyle = '#c084fc';
+    ctx.beginPath();
+    ctx.arc(pn[0], pn[1], 3.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    const kin = M5.kinematics || 'trunnion_ac';
+    const angTag = (kin === 'trunnion_bc' || kin === 'head_table_bc' || Math.abs(wp.tilt_b_deg || 0) > 0.01)
+      ? `B${Number(wp.tilt_b_deg || 0).toFixed(0)}° C${Number(wp.rotate_c_deg || 0).toFixed(0)}°`
+      : `A${Number(wp.tilt_a_deg || 0).toFixed(0)}° C${Number(wp.rotate_c_deg || 0).toFixed(0)}°`;
+    this._drawDatumPill(ctx, pn[0], pn[1], `${wp.name} (${angTag})`, isDark ? '#c084fc' : '#6d28d9', isDark);
   }
 
   /* ===== 3-AXIS MILLING: HARDWARE WEBGL EXACT CAD / VOXEL SOLID + 2D OVERLAY ===== */
