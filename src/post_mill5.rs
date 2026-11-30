@@ -57,14 +57,9 @@ pub fn post_mill5(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
-    if !matches!(controller, "fanuc_5axis" | "mitsubishi_m80_5axis" | "siemens_840d") {
-        return Err(format!(
-            "Unsupported 5-axis controller '{controller}'. Supported: fanuc_5axis, mitsubishi_m80_5axis, siemens_840d"
-        ));
-    }
-
-    let is_siemens = controller == "siemens_840d";
-    let is_m80 = controller == "mitsubishi_m80_5axis";
+    let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_5axis")?;
+    let is_siemens = machine.dialect == crate::machines::ControllerDialect::Siemens840d;
+    let is_m80 = machine.options.emit_g52_reset;
 
     let mut pocket_map: HashMap<String, usize> = HashMap::new();
     for (idx, t) in plan.tools_used.iter().enumerate() {
@@ -86,7 +81,10 @@ pub fn post_mill5(
 
         if is_siemens {
             lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
-            lines.push(format!("; CONTROLLER: SIEMENS 840D | MATERIAL: {}", comment(&plan.material)));
+            lines.push(format!("; CONTROLLER: {} | MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
+            for hook in &machine.hooks.program_header_lines {
+                lines.push(hook.clone());
+            }
             lines.push(format!("G17 G40 G90 G71 G94 {wo}"));
             lines.push("TRAFOOF".into());
             lines.push("CYCLE800()".into());
@@ -99,9 +97,12 @@ pub fn post_mill5(
             ));
             lines.push(format!(
                 "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
-                comment(controller),
+                comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            for hook in &machine.hooks.program_header_lines {
+                lines.push(hook.clone());
+            }
             lines.push("G17 G21 G40 G49 G80 G90 G94".into());
             lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
             if is_m80 {

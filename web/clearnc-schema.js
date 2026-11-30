@@ -1178,9 +1178,11 @@ export function normalizeSchema(remote) {
 
   return {
     version: remote.spec_version || remote.version || FALLBACK_SCHEMA.version,
+    engine_version: remote.engine_version || '0.10.0',
     flavors: Array.isArray(remote.flavors) && remote.flavors.length > 0 ? remote.flavors : FALLBACK_SCHEMA.flavors,
     units: Array.isArray(remote.units) && remote.units.length > 0 ? remote.units : FALLBACK_SCHEMA.units,
     controllers: Object.keys(controllers).length > 0 ? controllers : CONTROLLERS_BY_FLAVOR,
+    machines: Array.isArray(remote.machines) ? remote.machines : [],
     transforms: Array.isArray(remote.transforms) ? remote.transforms : [],
     blocks: rawBlocks,
     operations: mergedOps,

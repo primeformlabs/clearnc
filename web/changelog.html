@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.9.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.10.0" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span class="brand-mark" aria-hidden="true">NC</span>
         <span>ClearNC</span>
-        <span class="brand-tag">v0.9.0</span>
+        <span class="brand-tag">v0.10.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -76,7 +76,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.9.0
+            Release Notes &middot; ClearNC v0.10.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 9 of 9 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 10 of 10 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,66 @@
           </article>
           -->
 
-          <!-- ===== v0.9.0 (LATEST): Lathe ID Grooving, Op 2 Bore Carryover, Non-Monotonic OD Roughing & 2-Vertex Bulged Contours (PR #2) ===== -->
-          <article id="v0.9.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.10.0 (LATEST): 4-Layer Composable Machine Architecture, 18 Verified Machines, Studio Machine Picker + PR #3 & PR #4 ===== -->
+          <article id="v0.10.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.0" target="_blank" rel="noopener noreferrer">v0.10.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-millturn">Mill-Turn</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Architecture Milestone &amp; Community PRs #3 &amp; #4</span>
+                  <h2>4-Layer Composable Machine Architecture, 18 Verified CNC Machines, OEM Machine Picker &amp; Datum / Stepped-Bore Safety</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.10.0 architecture highlights">
+                <span class="metric-chip">Verified Machines: <strong>18 Across 9 OEMs</strong></span>
+                <span class="metric-chip">Controller Dialects: <strong>6 Native Families</strong></span>
+                <span class="metric-chip">Legacy Regression: <strong>0 Byte Drift (9/9)</strong></span>
+                <span class="metric-chip">Community PRs: <strong>#3 &amp; #4 (@warun7)</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>4-Layer Composable Machine Architecture:</strong> Separated built-in kinematic archetypes, first-class controller dialects with paired independent post-G-code verifiers, declarative machine profiles (Single Source of Truth), and transparent <strong>Certification Tiers</strong> (<code>Spec-Verified</code>, <code>Controller-Verified</code>, <code>Shop-Floor Proven</code>).</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>9 new commercial CNC machines (18 total across 9 OEMs):</strong> Added <strong>Haas VF-2SS</strong> (<code>G187</code> smoothing, <code>M88</code> TSC, native <code>G84</code> rigid tap), <strong>FANUC ROBODRILL D21LiB5</strong>, <strong>DN Solutions DNM 5700</strong>, <strong>Makino F5</strong> (<code>G05.1 Q1</code> AICC/SGI.5), <strong>DMG MORI DMU 50 3rd Gen</strong> (SINUMERIK <code>CYCLE800</code>/<code>TRAORI</code>), <strong>Makino D500 5-Axis</strong>, <strong>Mazak VARIAXIS i-600</strong>, <strong>DN Solutions Lynx 2100</strong>, and <strong>Mazak INTEGREX i-300S SmoothX</strong>.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Searchable OEM-Grouped Machine Picker in Studio:</strong> Instantly search and switch verified machines grouped by manufacturer, displaying spindle RPM, taper, native smoothing/TSC/RTCP capabilities, and Certification Badges live in the toolbar.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Block-stock X/Y datum safety &amp; stepped-bore roughing (PR #3 &amp; PR #4 by @warun7):</strong> Refuses unsupported edge/jaw X/Y datums on centered block stock at compile time (<code>CNC-M15</code>) instead of silently shifting cuts, and stops stepped-bore roughing passes cleanly where the internal bore narrows (with lead-in and sub-spindle entry hardening).</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Zero-regression golden proof:</strong> All 9 original controller IDs pass byte-for-byte golden G-code locks, and all 18 registered machines compile, simulate, and pass independent post-G-code verification with zero crashes.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html">Explore 18 Machines in Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="./index.html#controllers">View Supported Machines &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.0" target="_blank" rel="noopener noreferrer">GitHub Release v0.10.0 &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.9.0: Lathe ID Grooving, Op 2 Bore Carryover, Non-Monotonic OD Roughing & 2-Vertex Bulged Contours (PR #2) ===== -->
+          <article id="v0.9.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.9.0" target="_blank" rel="noopener noreferrer">v0.9.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
@@ -148,7 +206,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; PR #2 &middot; Lathe &amp; Contour Kernel</span>
+                  <span class="release-kicker">PR #2 &middot; Lathe &amp; Contour Kernel</span>
                   <h2>True Internal Grooving, Op 2 Flipped-Setup Bore Carryover, Non-Monotonic OD Roughing &amp; 2-Vertex Arc Contours</h2>
                 </div>
               </div>
@@ -576,7 +634,7 @@
             <span class="brand-mark" aria-hidden="true">NC</span>
             <span>ClearNC</span>
           </span>
-          <span>v0.9.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.10.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -591,6 +649,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.9.0"></script>
+  <script src="./landing.js?v=0.10.0"></script>
 </body>
 </html>

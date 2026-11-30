@@ -59,11 +59,7 @@ pub fn post_millturn(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
-    if controller != "mazak_integrex_i200st" {
-        return Err(format!(
-            "Unsupported mill-turn controller '{controller}'. Supported: mazak_integrex_i200st"
-        ));
-    }
+    let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_turn")?;
 
     let mut pocket_map: HashMap<String, usize> = HashMap::new();
     for (idx, t) in plan.tools_used.iter().enumerate() {
@@ -90,9 +86,13 @@ pub fn post_millturn(
             comment(&setup.title)
         ));
         lines.push(format!(
-            "(CLEARNC MILL-TURN | CONTROLLER: MAZAK INTEGREX I-200ST MATRIX 2 | MATERIAL: {})",
+            "(CLEARNC MILL-TURN | CONTROLLER: {} | MATERIAL: {})",
+            comment(&machine.header_label()),
             comment(&plan.material)
         ));
+        for hook in &machine.hooks.program_header_lines {
+            lines.push(hook.clone());
+        }
         lines.push("G21 G40 G80 G90".into());
         lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
         lines.push(wo.clone());

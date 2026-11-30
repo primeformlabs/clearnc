@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.9.0';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.10.0';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.9.0';
+} from './clearnc-schema.js?v=0.10.0';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.9.0';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.9.0';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.9.0';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.9.0';
+} from './clearnc-highlighter.js?v=0.10.0';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.10.0';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.10.0';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.10.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -370,7 +370,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span class="brand-mark">NC</span>
               <span>ClearNC Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.9.0 Release Notes">v0.9.0</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.10.0 Release Notes">v0.10.0</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -384,7 +384,24 @@ export class ClearNCStudioElement extends HTMLElement {
           </div>
 
           <div class="toolbar-group">
-            <select class="ctrl-select" data-el="controller" aria-label="Target CNC Controller"></select>
+            <div class="machine-picker" data-el="machine-picker">
+              <select class="machine-picker-native" data-el="controller" aria-label="Target CNC Controller" tabindex="-1"></select>
+              <button type="button" class="machine-picker-btn" data-el="machine-picker-btn" aria-haspopup="listbox" aria-expanded="false" title="Select target CNC machine &amp; controller">
+                <span class="machine-picker-label" data-el="machine-picker-label">Mitsubishi M80</span>
+                <span class="cert-pill" data-el="machine-picker-cert" data-tier="controller_verified">Controller-Verified</span>
+                <span class="machine-picker-caret">&#9662;</span>
+              </button>
+              <div class="machine-popover" data-el="machine-popover" role="dialog" aria-label="Select CNC Machine">
+                <div class="machine-popover-head">
+                  <div class="machine-popover-title">
+                    <span data-el="machine-popover-heading">Target CNC Machine</span>
+                    <span data-el="machine-popover-count"></span>
+                  </div>
+                  <input type="search" class="machine-search" data-el="machine-search" placeholder="Search OEM, model, controller, G-code..." autocomplete="off" />
+                </div>
+                <div class="machine-popover-list" data-el="machine-popover-list" role="listbox"></div>
+              </div>
+            </div>
 
             <div class="segmented" role="group" aria-label="Tool-Change Order">
               <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">&#9889; Batch Tools</button>
@@ -489,6 +506,15 @@ export class ClearNCStudioElement extends HTMLElement {
     this.flavorBadgeEl = q('.flavor-badge');
     this.exampleSelectEl = q('[data-el="examples"]');
     this.controllerSelectEl = q('[data-el="controller"]');
+    this.machinePickerEl = q('[data-el="machine-picker"]');
+    this.machinePickerBtnEl = q('[data-el="machine-picker-btn"]');
+    this.machinePickerLabelEl = q('[data-el="machine-picker-label"]');
+    this.machinePickerCertEl = q('[data-el="machine-picker-cert"]');
+    this.machinePopoverEl = q('[data-el="machine-popover"]');
+    this.machinePopoverHeadingEl = q('[data-el="machine-popover-heading"]');
+    this.machinePopoverCountEl = q('[data-el="machine-popover-count"]');
+    this.machineSearchEl = q('[data-el="machine-search"]');
+    this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
     this.statusPillEl = q('[data-el="status"]');
     this.statusTextEl = q('.status-text');
@@ -541,10 +567,53 @@ export class ClearNCStudioElement extends HTMLElement {
       this.setSource(NEW_TEMPLATES.mill_turn, { compile: true });
     });
 
-    // Controller selector
+    // Controller selector (hidden native select + grouped searchable Machine Picker)
     this.controllerSelectEl.addEventListener('change', () => {
       this._controller = this.controllerSelectEl.value;
+      this._renderMachinePickerButton();
       this.compileNow();
+    });
+
+    this.machinePickerBtnEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !this.machinePickerEl.classList.contains('is-open');
+      this._setMachinePickerOpen(willOpen);
+    });
+
+    this.machineSearchEl.addEventListener('input', () => {
+      this._renderMachinePopoverList(this.machineSearchEl.value);
+    });
+
+    this.machineSearchEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        this._setMachinePickerOpen(false);
+        this.machinePickerBtnEl.focus();
+      }
+    });
+
+    this.machinePopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = e.target.closest('[data-machine-id]');
+      if (!item) return;
+      const id = item.dataset.machineId;
+      if (id) {
+        this._controller = id;
+        this.controllerSelectEl.value = id;
+        this._renderMachinePickerButton();
+        this._setMachinePickerOpen(false);
+        this.compileNow();
+      }
+    });
+
+    this.shadowRoot.addEventListener('click', () => {
+      if (this.machinePickerEl.classList.contains('is-open')) {
+        this._setMachinePickerOpen(false);
+      }
+    });
+    document.addEventListener('click', (e) => {
+      if (!this.contains(e.target) && this.machinePickerEl.classList.contains('is-open')) {
+        this._setMachinePickerOpen(false);
+      }
     });
 
     // Tool-Change Optimizer toggle (Batch Tools vs Strict Order)
@@ -951,7 +1020,13 @@ export class ClearNCStudioElement extends HTMLElement {
     this.viewerTitleEl.textContent = name;
     const tags = [];
     if (this.programCtx.material) tags.push(`Material: ${this.programCtx.material}`);
-    tags.push(`Controller: ${this._getEffectiveController()}`);
+    const activeMachine = this._getActiveMachineProfile();
+    if (activeMachine) {
+      tags.push(`Machine: ${activeMachine.manufacturer} ${activeMachine.model}`);
+      tags.push(`Cert: ${activeMachine.certification_label || 'Verified'}`);
+    } else {
+      tags.push(`Controller: ${this._getEffectiveController()}`);
+    }
     if (this.lastCompile?.estimated_cycle_seconds != null) {
       tags.push(`Est. Cycle: ${formatCycleTime(this.lastCompile.estimated_cycle_seconds)}`);
     }
@@ -964,14 +1039,143 @@ export class ClearNCStudioElement extends HTMLElement {
       .join('');
   }
 
-  _syncControllerDropdown() {
-    const flavor = this.programCtx.flavor || 'mill_3axis';
+  _getMachinesForFlavor(flavor) {
+    const all = Array.isArray(this.schema?.machines) ? this.schema.machines : [];
+    const filtered = all.filter((m) => m.flavor === flavor);
+    if (filtered.length > 0) return filtered;
     const map = this.schema.controllers || CONTROLLERS_BY_FLAVOR;
     const list = map[flavor] || CONTROLLERS_BY_FLAVOR[flavor] || CONTROLLERS_BY_FLAVOR.mill_3axis;
+    return list.map((c) => ({
+      id: c.id,
+      name: c.label || c.name || c.id,
+      manufacturer: 'Standard',
+      model: c.label || c.name || c.id,
+      controller_display: c.label || c.name || c.id,
+      flavor,
+      default: Boolean(c.default),
+      certification: 'controller_verified',
+      certification_label: 'Controller-Verified',
+      kinematics: null,
+      options: null,
+    }));
+  }
+
+  _getActiveMachineProfile() {
+    const flavor = this.programCtx.flavor || 'mill_3axis';
+    const list = this._getMachinesForFlavor(flavor);
+    const id = this._getEffectiveController();
+    return list.find((m) => m.id === id) || list.find((m) => m.default) || list[0] || null;
+  }
+
+  _setMachinePickerOpen(open) {
+    this.machinePickerEl.classList.toggle('is-open', open);
+    this.machinePickerBtnEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      this.machineSearchEl.value = '';
+      this._renderMachinePopoverList('');
+      requestAnimationFrame(() => this.machineSearchEl.focus());
+    }
+  }
+
+  _renderMachinePickerButton() {
+    const active = this._getActiveMachineProfile();
+    if (!active) return;
+    this.machinePickerLabelEl.textContent = active.name || active.model || active.id;
+    const tier = active.certification || 'spec_verified';
+    this.machinePickerCertEl.dataset.tier = tier;
+    this.machinePickerCertEl.textContent =
+      tier === 'controller_verified'
+        ? 'Ctrl-Verified'
+        : tier === 'shop_floor_proven'
+          ? 'Shop-Proven'
+          : 'Spec-Verified';
+    this.machinePickerBtnEl.title = `${active.manufacturer} ${active.model} (${active.controller_display || active.id}) · ${active.certification_label || 'Verified'}`;
+  }
+
+  _renderMachinePopoverList(query) {
+    const flavor = this.programCtx.flavor || 'mill_3axis';
+    const list = this._getMachinesForFlavor(flavor);
+    const flavorLabel =
+      flavor === 'mill_5axis'
+        ? '5-Axis Milling'
+        : flavor === 'mill_turn'
+          ? 'Multi-Tasking Mill-Turn'
+          : flavor === 'lathe'
+            ? 'CNC Lathe'
+            : '3-Axis Milling';
+    this.machinePopoverHeadingEl.textContent = `${flavorLabel} Machines`;
+    this.machinePopoverCountEl.textContent = `${list.length} verified`;
+
+    const q = (query || '').trim().toLowerCase();
+    const matched = q
+      ? list.filter((m) => {
+          const hay = [
+            m.id,
+            m.name,
+            m.manufacturer,
+            m.model,
+            m.controller_display,
+            m.summary,
+            m.kinematics?.taper,
+            m.options?.work_plane_code,
+            m.options?.rtcp_code,
+            m.options?.tsc_on_mcode,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        })
+      : list;
+
+    if (matched.length === 0) {
+      this.machinePopoverListEl.innerHTML = `<div class="machine-empty">No ${escapeHtml(flavorLabel)} machines match "${escapeHtml(query)}".</div>`;
+      return;
+    }
+
+    // Group by OEM manufacturer
+    const groups = new Map();
+    for (const m of matched) {
+      const oem = m.manufacturer || 'Standard';
+      if (!groups.has(oem)) groups.set(oem, []);
+      groups.get(oem).push(m);
+    }
+    const activeId = this._getEffectiveController();
+    const html = [];
+    for (const [oem, items] of groups.entries()) {
+      html.push(`<div class="machine-oem-group">${escapeHtml(oem)}</div>`);
+      for (const m of items) {
+        const isActive = m.id === activeId;
+        const specs = [];
+        if (m.controller_display) specs.push(m.controller_display);
+        if (m.kinematics?.max_spindle_rpm) specs.push(`${m.kinematics.max_spindle_rpm.toLocaleString()} RPM`);
+        if (m.kinematics?.taper) specs.push(m.kinematics.taper);
+        if (m.options?.work_plane_code) specs.push(m.options.work_plane_code);
+        if (m.options?.tsc_on_mcode) specs.push(`${m.options.tsc_on_mcode} TSC`);
+        if (m.kinematics?.has_sub_spindle) specs.push('Sub-Spindle');
+        const tier = m.certification || 'spec_verified';
+        const certLabel = m.certification_label || 'Spec-Verified';
+        html.push(`
+          <button type="button" class="machine-item${isActive ? ' active' : ''}" role="option" aria-selected="${isActive}" data-machine-id="${escapeHtml(m.id)}">
+            <div class="machine-item-top">
+              <span class="machine-item-name">${isActive ? '&#10003; ' : ''}${escapeHtml(m.model || m.name)}</span>
+              <span class="cert-pill" data-tier="${escapeHtml(tier)}">${escapeHtml(certLabel)}</span>
+            </div>
+            <div class="machine-item-specs">${specs.map((s) => `<span>${escapeHtml(s)}</span>`).join('<span>&middot;</span>')}</div>
+          </button>
+        `);
+      }
+    }
+    this.machinePopoverListEl.innerHTML = html.join('');
+  }
+
+  _syncControllerDropdown() {
+    const flavor = this.programCtx.flavor || 'mill_3axis';
+    const list = this._getMachinesForFlavor(flavor);
     const current = this._controller;
 
     this.controllerSelectEl.innerHTML = list
-      .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label || c.name || c.id)}</option>`)
+      .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name || c.label || c.id)}</option>`)
       .join('');
 
     if (current && list.some((c) => c.id === current)) {
@@ -982,6 +1186,10 @@ export class ClearNCStudioElement extends HTMLElement {
         this._controller = def.id;
         this.controllerSelectEl.value = def.id;
       }
+    }
+    this._renderMachinePickerButton();
+    if (this.machinePickerEl?.classList.contains('is-open')) {
+      this._renderMachinePopoverList(this.machineSearchEl?.value || '');
     }
   }
 

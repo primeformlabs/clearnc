@@ -527,11 +527,6 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 if prof.segments.len() >= 2 {
                                     let start_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(12.0);
                                     let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(18.0) - leave_dia;
-                                    let z_entry = if active_spindle == "sub" {
-                                        prof.segments.first().map(|s| s.z_mm).unwrap_or(rear_face_z) - clr_z
-                                    } else {
-                                        clr_z
-                                    };
                                     // The bore from its mouth inward (the front face on the main
                                     // spindle, the rear face on the sub): each pass stops where it
                                     // gets narrower.
@@ -540,6 +535,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                     if path.len() >= 2 && (path[0].z < path[path.len() - 1].z) != from_rear {
                                         path.reverse();
                                     }
+                                    let z_entry = if from_rear {
+                                        path.first().map(|p| p.z).unwrap_or(rear_face_z) - clr_z
+                                    } else {
+                                        clr_z
+                                    };
                                     for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
                                         let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) else {
                                             continue;

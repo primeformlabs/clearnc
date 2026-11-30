@@ -114,6 +114,7 @@ struct ParsedLine {
     program_number: Option<u32>,
     comments: Vec<String>,
     g_codes: Vec<i32>,
+    g_sub_codes: Vec<(i32, i32)>,
     m_codes: Vec<i32>,
     comma_words: Vec<(char, f64)>,
     x: Option<f64>,
@@ -142,6 +143,9 @@ struct ParsedLine {
 impl ParsedLine {
     fn has_g(&self, code: i32) -> bool {
         self.g_codes.contains(&code)
+    }
+    fn has_g_sub(&self, major: i32, minor: i32) -> bool {
+        self.g_sub_codes.contains(&(major, minor))
     }
     fn has_m(&self, code: i32) -> bool {
         self.m_codes.contains(&code)
@@ -361,6 +365,9 @@ fn parse_gcode_line(
             'G' => {
                 if (val - val.round()).abs() < 1e-4 {
                     pl.g_codes.push(val.round() as i32);
+                } else if (val * 10.0 - (val * 10.0).round()).abs() < 1e-4 {
+                    let scaled = (val * 10.0).round() as i32;
+                    pl.g_sub_codes.push((scaled / 10, scaled % 10));
                 } else {
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC01".into(),
@@ -762,6 +769,22 @@ fn replay_and_verify_mill_setup(
     let mut in_canned_cycle = false;
     let mut z_at_home = false;
 
+    let machine_profile = crate::machines::resolve_machine(controller);
+    let require_g52_cancel = machine_profile
+        .as_ref()
+        .map(|m| m.options.emit_g52_reset)
+        .unwrap_or(controller == "mitsubishi_m80");
+    let tap_style = machine_profile
+        .as_ref()
+        .map(|m| m.options.rigid_tap_style)
+        .unwrap_or_else(|| {
+            if matches!(controller, "fanuc_mill" | "mazak_matrix_nexus2") {
+                crate::machines::RigidTapStyle::FanucM29
+            } else {
+                crate::machines::RigidTapStyle::MitsubishiCommaR1
+            }
+        });
+
     let mut cur_x = 0.0f64;
     let mut cur_y = 0.0f64;
     let mut cur_z = retract_z;
@@ -862,8 +885,8 @@ fn replay_and_verify_mill_setup(
                     rule: "gcode_unsafe_modal_state".into(),
                     program_key: program_key.into(),
                     gcode_line: line_no,
-                    message: "Mazak high-speed contour smoothing (G05 P2) was not cancelled with G05 P0 before M30.".into(),
-                    hint: Some("Always emit G05 P0 before M30.".into()),
+                    message: "High-speed contour smoothing (G05 / G05.1 / G187) was not cancelled before M30.".into(),
+                    hint: Some("Always cancel high-speed smoothing (G05 P0, G05.1 Q0, or G187) before M30.".into()),
                     setup_index: Some(setup_idx),
                     source_line: None,
                 });
@@ -881,7 +904,7 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if controller == "mitsubishi_m80" && !saw_g52_cancel {
+            if require_g52_cancel && !saw_g52_cancel {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,
@@ -1045,10 +1068,22 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // G05 high-speed contour control smoothing (Mazak Matrix Nexus 2: G05 P2 on, G05 P0 off)
+        // High-speed contour control smoothing:
+        // - Mazak Matrix Nexus 2: G05 P2 on, G05 P0 off
+        // - FANUC AICC / Makino SGI.5: G05.1 Q1 on, G05.1 Q0 off
+        // - Haas NGC: G187 P2 on, G187 (no P) off
         if pl.has_g(5) {
             let p_val = pl.p.map(|v| v.round() as i32).unwrap_or(0);
             g05_active = p_val > 0;
+            continue;
+        }
+        if pl.has_g_sub(5, 1) {
+            let q_val = pl.q.map(|v| v.round() as i32).unwrap_or(0);
+            g05_active = q_val > 0;
+            continue;
+        }
+        if pl.has_g(187) {
+            g05_active = pl.p.is_some();
             continue;
         }
 
@@ -1260,7 +1295,7 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if matches!(controller, "fanuc_mill" | "mazak_matrix_nexus2") && !m29_pending {
+            if tap_style == crate::machines::RigidTapStyle::FanucM29 && !m29_pending {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,
@@ -1273,7 +1308,7 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if controller == "mitsubishi_m80" && pl.has_comma_word('R').is_none() {
+            if tap_style == crate::machines::RigidTapStyle::MitsubishiCommaR1 && pl.has_comma_word('R').is_none() {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,

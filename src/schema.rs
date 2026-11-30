@@ -100,11 +100,13 @@ pub struct TransformSchema {
     pub snippet: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClearncSchema {
     pub spec_version: String,
+    pub engine_version: String,
     pub flavors: Vec<String>,
     pub controllers: BTreeMap<String, Vec<ControllerSchema>>,
+    pub machines: Vec<crate::machines::MachineProfile>,
     pub units: Vec<String>,
     pub transforms: Vec<TransformSchema>,
     pub operations: Vec<OperationSchema>,
@@ -160,70 +162,15 @@ fn op(
 }
 
 pub fn build_schema() -> ClearncSchema {
-    let mut controllers = BTreeMap::new();
-    controllers.insert(
-        "lathe".to_string(),
-        vec![
-            ControllerSchema {
-                id: "syntec_22ta".into(),
-                name: "Syntec 22TA".into(),
-                default: true,
-            },
-            ControllerSchema {
-                id: "fanuc_lathe".into(),
-                name: "Fanuc ISO Lathe".into(),
-                default: false,
-            },
-        ],
-    );
-    controllers.insert(
-        "mill_3axis".to_string(),
-        vec![
-            ControllerSchema {
-                id: "mitsubishi_m80".into(),
-                name: "Mitsubishi M80".into(),
-                default: true,
-            },
-            ControllerSchema {
-                id: "fanuc_mill".into(),
-                name: "Fanuc ISO Mill".into(),
-                default: false,
-            },
-            ControllerSchema {
-                id: "mazak_matrix_nexus2".into(),
-                name: "Mazak VCN-700D II (Matrix Nexus 2)".into(),
-                default: false,
-            },
-        ],
-    );
-    controllers.insert(
-        "mill_5axis".to_string(),
-        vec![
-            ControllerSchema {
-                id: "fanuc_5axis".into(),
-                name: "Fanuc 30i/31i-B5 (G68.2 / G43.4)".into(),
-                default: true,
-            },
-            ControllerSchema {
-                id: "mitsubishi_m80_5axis".into(),
-                name: "Mitsubishi M80 5-Axis".into(),
-                default: false,
-            },
-            ControllerSchema {
-                id: "siemens_840d".into(),
-                name: "Siemens 840D (CYCLE800 / TRAORI)".into(),
-                default: false,
-            },
-        ],
-    );
-    controllers.insert(
-        "mill_turn".to_string(),
-        vec![ControllerSchema {
-            id: "mazak_integrex_i200st".into(),
-            name: "Mazak INTEGREX i-200ST (Matrix 2)".into(),
-            default: true,
-        }],
-    );
+    let machines = crate::machines::builtin_machines();
+    let mut controllers: BTreeMap<String, Vec<ControllerSchema>> = BTreeMap::new();
+    for m in &machines {
+        controllers.entry(m.flavor.clone()).or_default().push(ControllerSchema {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            default: m.default,
+        });
+    }
 
     let units = vec![
         "mm",
@@ -1159,8 +1106,10 @@ pub fn build_schema() -> ClearncSchema {
 
     ClearncSchema {
         spec_version: "v1".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
         flavors: vec!["lathe".into(), "mill_3axis".into(), "mill_5axis".into(), "mill_turn".into()],
         controllers,
+        machines,
         units,
         transforms,
         operations,
@@ -1235,9 +1184,10 @@ mod tests {
         assert_eq!(json["spec_version"], "v1");
         assert!(json["operations"].as_array().unwrap().len() >= 30);
         assert!(json["blocks"].as_array().unwrap().len() >= 19);
-        assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 2);
-        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 3);
-        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 3);
-        assert!(json["controllers"]["mill_turn"].as_array().unwrap().len() == 1);
+        assert!(json["controllers"]["lathe"].as_array().unwrap().len() == 3);
+        assert!(json["controllers"]["mill_3axis"].as_array().unwrap().len() == 7);
+        assert!(json["controllers"]["mill_5axis"].as_array().unwrap().len() == 6);
+        assert!(json["controllers"]["mill_turn"].as_array().unwrap().len() == 2);
+        assert_eq!(json["machines"].as_array().unwrap().len(), 18);
     }
 }

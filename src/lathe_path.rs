@@ -318,8 +318,19 @@ pub fn bore_pass_diameters(
 /// pass would cut the smaller bore away. None if the pass cannot get in at all.
 pub fn bore_reach(path: &[P], r: f64) -> Option<f64> {
     let mouth = path.first()?;
-    let mut reach = path.last()?.z;
-    for w in path.windows(2) {
+    // Skip any leading radial face lead-in segments at `z == mouth.z` moving outward from a pilot
+    // diameter up to the actual bore mouth (e.g. `start dia 14mm, z 0mm; line dia 22mm, z 0mm`).
+    let mut start_idx = 0usize;
+    while start_idx + 1 < path.len()
+        && (path[start_idx + 1].z - mouth.z).abs() < 1e-4
+        && path[start_idx + 1].r >= path[start_idx].r - 1e-6
+    {
+        start_idx += 1;
+    }
+    let slice = &path[start_idx..];
+    let eff_mouth = slice.first()?;
+    let mut reach = slice.last()?.z;
+    for w in slice.windows(2) {
         let (a, b) = (w[0], w[1]);
         if a.r < r - 1e-6 {
             reach = a.z;
@@ -335,7 +346,7 @@ pub fn bore_reach(path: &[P], r: f64) -> Option<f64> {
             break;
         }
     }
-    ((reach - mouth.z).abs() > 0.05).then_some(reach)
+    ((reach - eff_mouth.z).abs() > 0.05).then_some(reach)
 }
 
 #[cfg(test)]
@@ -417,6 +428,11 @@ mod tests {
         assert!((bore_reach(&path, 21.7 / 2.0 + 0.15).unwrap() + 9.0).abs() < 1e-9);
         // A pass wider than the mouth cannot go in at all.
         assert_eq!(bore_reach(&path, 11.5), None);
+
+        // Leading front-face lead-in segment from pilot diameter up to mouth diameter must not block passes.
+        let mut with_lead = vec![P { z: 0.0, r: 7.0 }];
+        with_lead.extend_from_slice(&path);
+        assert!((bore_reach(&with_lead, 19.7 / 2.0 + 0.15).unwrap() + 10.0).abs() < 1e-9);
     }
 
     #[test]

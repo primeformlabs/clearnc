@@ -202,7 +202,7 @@ export const STUDIO_CSS = /* css */ `
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 999px;
-  background: var(--bg-panel);
+  background: var(--bg-elevated);
   color: var(--text-muted);
   border: 1px solid var(--border);
   text-decoration: none;
@@ -2031,6 +2031,205 @@ export const STUDIO_CSS = /* css */ `
   color: var(--text-secondary);
   min-width: 58px;
   text-align: right;
+}
+
+/* ===== GROUPED SEARCHABLE MACHINE PICKER (4-Layer Architecture) ===== */
+.machine-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.machine-picker-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.machine-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  max-width: 310px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.machine-picker-btn:hover,
+.machine-picker.is-open .machine-picker-btn {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+.machine-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.machine-picker-caret {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.cert-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+.cert-pill[data-tier="controller_verified"] {
+  background: rgba(34, 197, 94, 0.14);
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.cert-pill[data-tier="spec_verified"] {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.cert-pill[data-tier="shop_floor_proven"] {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border-color: rgba(168, 85, 247, 0.38);
+}
+[data-theme="light"] .cert-pill[data-tier="controller_verified"] {
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.12);
+}
+[data-theme="light"] .cert-pill[data-tier="spec_verified"] {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.12);
+}
+[data-theme="light"] .cert-pill[data-tier="shop_floor_proven"] {
+  color: #7e22ce;
+  background: rgba(147, 51, 234, 0.12);
+}
+.machine-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 390px;
+  max-width: calc(100vw - 24px);
+  max-height: 460px;
+  display: none;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  z-index: 80;
+  overflow: hidden;
+}
+.machine-picker.is-open .machine-popover {
+  display: flex;
+}
+.machine-popover-head {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.machine-popover-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.machine-search {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.machine-search:focus {
+  border-color: var(--accent);
+}
+.machine-popover-list {
+  overflow-y: auto;
+  padding: 6px 0 8px;
+  flex: 1 1 auto;
+  background: var(--bg-surface);
+}
+.machine-oem-group {
+  padding: 6px 12px 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.machine-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 8px 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-primary);
+  transition: background 0.12s ease;
+}
+.machine-item:hover {
+  background: var(--bg-elevated);
+}
+.machine-item.active {
+  background: rgba(56, 189, 248, 0.12);
+  border-left: 3px solid var(--accent);
+  padding-left: 9px;
+}
+.machine-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.machine-item-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.machine-item-specs {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.machine-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 /* Responsive stacking on narrow HMI screens */
