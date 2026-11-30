@@ -532,19 +532,22 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                     } else {
                                         clr_z
                                     };
-                                    let z_end = if active_spindle == "sub" {
-                                        prof.segments.iter().map(|s| s.z_mm).reduce(f64::max).unwrap_or(rear_face_z + 15.0)
-                                    } else {
-                                        prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(-20.0)
-                                    };
-                                    let mut cur_d = start_d;
-                                    while cur_d < max_d - 1e-6 {
-                                        let next_d = (cur_d + 2.0 * doc).min(max_d);
+                                    // The bore from its mouth inward (the front face on the main
+                                    // spindle, the rear face on the sub): each pass stops where it
+                                    // gets narrower.
+                                    let mut path = lathe_path::polyline(&lathe_path::explicit(prof));
+                                    let from_rear = active_spindle == "sub";
+                                    if path.len() >= 2 && (path[0].z < path[path.len() - 1].z) != from_rear {
+                                        path.reverse();
+                                    }
+                                    for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
+                                        let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) else {
+                                            continue;
+                                        };
                                         moves.push(make_turn_mv("rapid", Some(next_d), Some(z_entry), None, None, None, json!({})));
                                         moves.push(make_turn_mv("linear", Some(next_d), Some(z_end), None, Some(feed), Some(fmode.clone()), json!({})));
                                         moves.push(make_turn_mv("linear", Some((next_d - 2.0 * clr_r).max(0.0)), Some(z_end), None, Some(feed), Some(fmode.clone()), json!({})));
                                         moves.push(make_turn_mv("rapid", Some((next_d - 2.0 * clr_r).max(0.0)), Some(z_entry), None, None, None, json!({})));
-                                        cur_d = next_d;
                                     }
                                 }
                             }
