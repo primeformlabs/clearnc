@@ -1,9 +1,10 @@
 //! Layer 2, 3 & 4 Machine Architecture verification suite:
-//! - Validates structural invariants of all 42 declarative MachineProfile definitions
-//!   across 15 OEMs, 7 controller dialects, and 4 flavors (17 mill_3axis, 14 mill_5axis, 9 lathe, 2 mill_turn)
+//! - Validates structural invariants of all 55 declarative MachineProfile definitions
+//!   across 17 OEMs, 9 controller dialects, and 4 flavors (25 mill_3axis, 15 mill_5axis, 12 lathe, 3 mill_turn)
 //! - Compiles, simulates, and independently post-G-code + gouge verifies EVERY single registered machine
-//! - Verifies controller-native idioms across all dialects (Haas 3x/5x/lathe, Siemens 3x/5x/lathe,
-//!   FANUC ISO, Mitsubishi M80, Mazak EIA, Syntec 21MA/22TA) with 0 errors, 0 crashes, and 0 gouges.
+//! - Verifies controller-native idioms across all 9 dialects (Haas 3x/5x/lathe, Siemens 3x/5x/lathe,
+//!   Okuma OSP 3x/5x/lathe/mill-turn, Brother Speedio, FANUC ISO, Mitsubishi M80, Mazak EIA, Syntec 21MA/22TA)
+//!   with 0 errors, 0 crashes, and 0 gouges.
 
 use clearnc::{
     builtin_machines, compile_program_full, resolve_machine_for_flavor, validate_machine_profile,
@@ -20,13 +21,13 @@ fn flatten_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_builtin_machine_profiles_pass_declarative_validation() {
     let machines = builtin_machines();
-    assert_eq!(machines.len(), 42, "Expected 42 verified built-in machines");
+    assert_eq!(machines.len(), 55, "Expected 55 verified built-in machines");
 
     let count_flavor = |fl: &str| machines.iter().filter(|m| m.flavor == fl).count();
-    assert_eq!(count_flavor("mill_3axis"), 17, "Expected 17 mill_3axis machines");
-    assert_eq!(count_flavor("mill_5axis"), 14, "Expected 14 mill_5axis machines");
-    assert_eq!(count_flavor("lathe"), 9, "Expected 9 lathe machines");
-    assert_eq!(count_flavor("mill_turn"), 2, "Expected 2 mill_turn machines");
+    assert_eq!(count_flavor("mill_3axis"), 25, "Expected 25 mill_3axis machines");
+    assert_eq!(count_flavor("mill_5axis"), 15, "Expected 15 mill_5axis machines");
+    assert_eq!(count_flavor("lathe"), 12, "Expected 12 lathe machines");
+    assert_eq!(count_flavor("mill_turn"), 3, "Expected 3 mill_turn machines");
 
     let mut ids = std::collections::HashSet::new();
     for m in &machines {
@@ -131,6 +132,35 @@ fn all_registered_machines_compile_simulate_and_verify_with_zero_crashes() {
             "mazak_integrex_i300s_smoothx" => {
                 assert!(nc.contains("M202") && nc.contains("M200"), "INTEGREX i-300S must emit M202/M200");
                 assert!(nc.contains("M511") && nc.contains("M306"), "INTEGREX i-300S must emit sub-spindle transfer");
+            }
+            "brother_speedio_s700xd1" => {
+                assert!(nc.contains("G77 "), "Brother S700Xd1 must emit native G77 rigid tap");
+                assert!(!nc.contains("M29 "), "Brother S700Xd1 must NOT emit M29");
+                assert!(nc.contains("M298") || nc.contains("M299"), "Brother S700Xd1 must emit M298/M299 smoothing");
+            }
+            "okuma_genos_m560v" => {
+                assert!(nc.contains("G15 H1"), "Okuma GENOS M560-V must emit G15 H1 WCS");
+                assert!(nc.contains("G56 H"), "Okuma GENOS M560-V must emit G56 H tool length comp");
+                assert!(nc.contains("G284"), "Okuma GENOS M560-V must emit G284 rigid tap");
+                assert!(nc.contains("M02"), "Okuma GENOS M560-V must end with M02");
+            }
+            "okuma_mu5000v" => {
+                assert!(nc.contains("CALL OO88"), "Okuma MU-5000V must emit CALL OO88 3D plane");
+                assert!(nc.contains("G15 H1"), "Okuma MU-5000V must emit G15 H1 WCS");
+                assert!(nc.contains("M02"), "Okuma MU-5000V must end with M02");
+            }
+            "okuma_lb3000_ex2" => {
+                assert!(nc.contains("G71 "), "Okuma LB3000 EX II must emit Okuma G71 threading");
+                assert!(!nc.contains("M51"), "Okuma LB3000 EX II must NOT emit M51 coolant");
+                assert!(nc.contains("M02"), "Okuma LB3000 EX II must end with M02");
+            }
+            "okuma_multus_u3000" => {
+                assert!(nc.contains("G140") && nc.contains("G141"), "Okuma MULTUS U3000 must emit G140/G141");
+                assert!(nc.contains("M02"), "Okuma MULTUS U3000 must end with M02");
+            }
+            "makino_a51nx" => {
+                assert_eq!(m.kinematics.archetype, "hmc_4axis_b");
+                assert!(nc.contains("G05.1 Q1"), "Makino a51nx must emit G05.1 Q1 SGI.5 smoothing");
             }
             _ => {}
         }

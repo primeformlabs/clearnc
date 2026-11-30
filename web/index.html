@@ -1532,67 +1532,67 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
       <div class="container">
         <div class="section-header">
           <span class="section-kicker">4-Layer Composable Machine Architecture</span>
-          <h2>42 verified CNC machines across 15 OEMs &mdash; zero lowest-common-denominator compromises</h2>
+          <h2>55 verified CNC machines across 17 OEMs &mdash; zero lowest-common-denominator compromises</h2>
           <p>
-            One verified ClearNC source program compiles cleanly across <strong>7 native controller dialects</strong> and <strong>42 declarative machine profiles</strong> &mdash; each paired with an independent post-G-code safety verifier, native smoothing &amp; coolant codes, and transparent Certification Tiers.
+            One verified ClearNC source program compiles cleanly across <strong>9 native controller dialects</strong> and <strong>55 declarative machine profiles</strong> &mdash; each paired with an independent post-G-code safety verifier, native smoothing &amp; coolant codes, and transparent Certification Tiers.
           </p>
         </div>
 
         <div class="controllers-grid">
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
-            <h3>Haas VF-2SS &amp; VF-4SS (NGC)</h3>
-            <p>Super-speed CAT40 VMCs with native <code>G187 P2</code> smoothing, <code>M88</code>/<code>M89</code> through-spindle coolant interlocks, ATC pre-staging, and direct synchronous <code>G84</code> rigid tapping.</p>
-            <span class="controller-flag">haas_vf2ss &middot; haas_vf4ss &middot; Controller-Verified</span>
+            <span class="controller-flavor">mill_3axis &middot; 25 machines</span>
+            <h3>Haas VF-2SS/VF-4SS &amp; Brother SPEEDIO S700Xd1</h3>
+            <p>Super-speed CAT40 &amp; BT30 VMCs with Haas <code>G187 P2</code>/<code>M88</code>&ndash;<code>M89</code>/<code>G84</code> and Brother CNC-D00 native <code>G77</code> pitch-sync rigid tapping (zero <code>F</code>/<code>M29</code>) &amp; <code>M298</code>/<code>M299</code> smoothing.</p>
+            <span class="controller-flag">haas_vf4ss &middot; brother_speedio_s700xd1 &middot; Controller-Verified</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
-            <h3>Siemens SINUMERIK 828D / 840D &amp; DMG MORI CMX 600 V</h3>
-            <p>Native <code>.mpf</code> SINUMERIK 3-axis milling with <code>G71</code> metric, <code>SUPA G00 Z0. D0</code> safe home, <code>CYCLE832</code> smoothing, and <code>MCALL CYCLE81/83/84</code> rigid tapping.</p>
-            <span class="controller-flag">siemens_828d_mill &middot; dmg_mori_cmx600v_siemens</span>
+            <span class="controller-flavor">mill_3axis &middot; 25 machines</span>
+            <h3>Okuma GENOS M560-V &amp; Siemens SINUMERIK 828D/840D</h3>
+            <p>Native Okuma <code>.min</code> (<code>G15 H1</code>, <code>G56 H</code>/<code>G53</code>, <code>G131</code>/<code>G130</code> Super-NURBS, <code>G284</code>, <code>M02</code>) and Siemens <code>.mpf</code> (<code>G71</code>, <code>SUPA</code>, <code>CYCLE832</code>, <code>MCALL CYCLE81/83/84</code>).</p>
+            <span class="controller-flag">okuma_genos_m560v &middot; siemens_828d_mill &middot; dmg_mori_cmx600v_siemens</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor">mill_3axis &middot; 17 machines</span>
-            <h3>FANUC, Mitsubishi M80, Mazak, Syntec 21MA &amp; Production VMCs</h3>
-            <p>FANUC ROBODRILL, DN Solutions DNM 5700, Makino F5, Mazak VCN-700D II, Syntec 21MA, BFW BMV 45+/60+, Jyoti PX 20, Ace Micromatic MCV-450 &amp; LMW JV 55 with native smoothing and rigid tap verification.</p>
-            <span class="controller-flag">syntec_21ma_vmc &middot; bfw_bmv45_plus &middot; makino_f5</span>
+            <span class="controller-flavor">mill_3axis &middot; 25 machines</span>
+            <h3>Makino a51nx HMC, FANUC, Mitsubishi M80, Mazak &amp; Syntec 21MA</h3>
+            <p>Makino <code>a51nx</code> 4-axis HMC (<code>hmc_4axis_b</code>), ROBODRILL, DN Solutions DNM 5700, Makino F5, Mazak VCN-700D II, Syntec 21MA, plus BFW, Jyoti, Ace Micromatic &amp; LMW VMCs (FANUC, Siemens &amp; M80).</p>
+            <span class="controller-flag">makino_a51nx &middot; syntec_21ma_vmc &middot; bfw_bmv45_plus</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
-            <h3>Haas UMC-750 &amp; UMC-500 (NGC B/C Trunnion)</h3>
-            <p>Native Haas 5-axis <code>G254</code>/<code>G255</code> Dynamic Work Offset (zero nested <code>G52</code>), <code>G234 H..</code> TCPC, dual B/C rotary brakes (<code>M10</code>&ndash;<code>M13</code>), and <code>G187</code> smoothing.</p>
-            <span class="controller-flag">haas_umc750 &middot; haas_umc500 &middot; Controller-Verified</span>
+            <span class="controller-flavor mill5">mill_5axis &middot; 15 machines</span>
+            <h3>Haas UMC-750/UMC-500 &amp; Okuma MU-5000V</h3>
+            <p>Haas NGC B/C trunnions (<code>G254</code>/<code>G255</code> DWO, <code>G234 H..</code> TCPC, <code>M10</code>&ndash;<code>M13</code>) and Okuma OSP-P300M/P500 5-axis (<code>CALL OO88</code> 3D plane, <code>G169</code>/<code>G170</code> TCP, <code>G131</code>/<code>G130</code>).</p>
+            <span class="controller-flag">haas_umc750 &middot; haas_umc500 &middot; okuma_mu5000v</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
+            <span class="controller-flavor mill5">mill_5axis &middot; 15 machines</span>
             <h3>DMG MORI DMU 50/65, Hermle C 250/C 400 &amp; SINUMERIK 840D</h3>
             <p>5-axis universal machining centers emitting native <code>CYCLE800(...)</code> swivel frames, <code>TRAORI</code>/<code>TRAFOOF</code> 5-axis tool-center-point control, and verified rotary limits.</p>
             <span class="controller-flag">dmg_mori_dmu65_monoblock &middot; hermle_c250 &middot; hermle_c400</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor mill5">mill_5axis &middot; 14 machines</span>
+            <span class="controller-flavor mill5">mill_5axis &middot; 15 machines</span>
             <h3>DN Solutions DVF 5000, Makino D200Z/D500, Matsuura MX-520 &amp; Mazak</h3>
             <p>A/C and B/C trunnion 5-axis centers with <code>G68.2</code>/<code>G53.1</code>/<code>G69</code> tilted planes, <code>G43.4</code> RTCP, asymmetric rotary limit remapping, and <code>G93</code> inverse-time feed.</p>
             <span class="controller-flag">dn_solutions_dvf5000 &middot; makino_d200z &middot; matsuura_mx520</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor millturn">mill_turn &middot; 2 machines</span>
-            <h3>Mazak INTEGREX i-200ST &amp; i-300S</h3>
-            <p>Multi-tasking mill-turn (Matrix 2 &amp; SmoothX EIA) with <code>M202</code>/<code>M200</code> mode switching, B-axis <code>G68.2</code>/<code>G69</code>, and <code>M511</code>/<code>M306</code> sub-spindle transfer.</p>
-            <span class="controller-flag">mazak_integrex_i200st &middot; mazak_integrex_i300s_smoothx</span>
+            <span class="controller-flavor millturn">mill_turn &middot; 3 machines</span>
+            <h3>Mazak INTEGREX i-200ST/i-300S &amp; Okuma MULTUS U3000</h3>
+            <p>Multi-tasking mill-turn centers spanning Mazak Matrix 2 / SmoothX EIA (<code>M202</code>/<code>M200</code>, <code>M511</code>/<code>M306</code>) and Okuma OSP-P300SA/P500 (<code>G140</code>/<code>G141</code> twin-spindle, 6-digit <code>T</code>, <code>G15 H</code>/<code>G56 H</code>).</p>
+            <span class="controller-flag">mazak_integrex_i200st &middot; okuma_multus_u3000</span>
           </div>
 
           <div class="controller-card">
-            <span class="controller-flavor lathe">lathe &middot; 9 machines</span>
-            <h3>Haas ST-20/25, Siemens 828D, DMG MORI NLX, DN Solutions &amp; Jyoti</h3>
-            <p>2-axis turning centers spanning Haas NGC (1-line <code>G74</code>, <code>G53</code>), Siemens SINUMERIK (<code>DIAMON</code>, <code>LIMS=</code>, <code>CR=</code>, <code>G33</code>), FANUC 0i-TF Plus, and Syntec 22TA.</p>
-            <span class="controller-flag">haas_st20 &middot; siemens_828d_lathe &middot; dmg_mori_nlx2500_700</span>
+            <span class="controller-flavor lathe">lathe &middot; 12 machines</span>
+            <h3>Okuma LB3000 EX II, Haas ST-20/25, Siemens 828D, DMG MORI, DN Solutions &amp; Jyoti</h3>
+            <p>2-axis turning centers spanning Okuma OSP-L (6-digit <code>T</code>, <code>G71</code> thread, <code>M02</code>), Haas NGC (1-line <code>G74</code>, <code>G53</code>), Siemens SINUMERIK (<code>DIAMON</code>, <code>LIMS=</code>, <code>CR=</code>, <code>G33</code>), FANUC 0i-TF Plus &amp; Syntec 22TA.</p>
+            <span class="controller-flag">okuma_lb3000_ex2 &middot; haas_st20 &middot; siemens_828d_lathe</span>
           </div>
         </div>
 

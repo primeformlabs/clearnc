@@ -87,9 +87,9 @@ async function verifyWasm() {
   const schema = JSON.parse(
     dec.decode(new Uint8Array(e.memory.buffer, e.clearnc_result_ptr(), e.clearnc_result_len()))
   );
-  if (!schema.engine_version || !Array.isArray(schema.machines) || schema.machines.length < 42) {
+  if (!schema.engine_version || !Array.isArray(schema.machines) || schema.machines.length < 55) {
     throw new Error(
-      `Invalid WASM schema: engine_version=${schema.engine_version}, machines=${schema.machines?.length} (expected >= 42)`
+      `Invalid WASM schema: engine_version=${schema.engine_version}, machines=${schema.machines?.length} (expected >= 55)`
     );
   }
 

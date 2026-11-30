@@ -2412,6 +2412,11 @@ export const STUDIO_CSS = /* css */ `
   color: var(--indigo);
   border: 1px solid var(--indigo-border);
 }
+.machine-ext-pill[data-ext=".min"] {
+  background: var(--amber-bg);
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+}
 .machine-item-name {
   font-size: 12.5px;
   font-weight: 700;

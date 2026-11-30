@@ -3,6 +3,7 @@
 //! - `mitsubishi_m80_5axis`: Mitsubishi M80 5-Axis (`G68.2` + `G53.1` + `G69`, `G43.4 H..`, `G52 X0. Y0. Z0.`)
 //! - `siemens_840d` / DMG MORI / Hermle: Siemens SINUMERIK 840D (`CYCLE800(...)` tilted work plane, `TRAORI`/`TRAFOOF`, `G93`/`G94`)
 //! - `haas_umc750` / `haas_umc500`: Haas NGC 5-Axis (`G254`/`G255` DWO with origin baked into coordinates — strictly NO `G52`, `G234 H..` TCPC, `M10`–`M13` brakes, `G187`, `M88`/`M89` spindle interlock, native `G84`, `G53 G00 Z0.`)
+//! - `okuma_mu5000v`: Okuma OSP-P300MA / P500 5-Axis (`$...MIN%`, `G15 H`, `G56 H`/`G53`, `CALL OO88`, `G169`/`G170`, `G131`/`G130`, `G71 Z..`+`G284`, `G30 P1`, `M51`, `M02`)
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,6 +33,41 @@ fn comment(s: &str) -> String {
             _ => c.to_ascii_uppercase(),
         })
         .collect()
+}
+
+fn okuma_wcs_h(wo: &str) -> u32 {
+    let up = wo.trim().to_ascii_uppercase();
+    if let Some(rest) = up.strip_prefix("G54.1") {
+        if let Some(p_idx) = rest.find('P') {
+            if let Ok(n) = rest[p_idx + 1..].trim().parse::<u32>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+    match up.as_str() {
+        "G54" => 1,
+        "G55" => 2,
+        "G56" => 3,
+        "G57" => 4,
+        "G58" => 5,
+        "G59" => 6,
+        _ => 1,
+    }
+}
+
+fn okuma_prog_filename(program_name: &str, setup_idx: usize) -> String {
+    let mut base: String = program_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(12)
+        .collect();
+    if base.is_empty() || base.as_bytes()[0].is_ascii_digit() {
+        base.insert(0, 'P');
+    }
+    format!("${base}_S{setup_idx}.MIN%")
 }
 
 #[inline]
@@ -303,6 +339,7 @@ pub fn post_mill5(
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_5axis")?;
     let is_siemens = machine.dialect == ControllerDialect::Siemens840d;
     let is_haas = machine.dialect == ControllerDialect::HaasNgc;
+    let is_okuma = machine.dialect == ControllerDialect::OkumaOsp;
     let is_m80 = machine.options.emit_g52_reset;
     let is_trunnion_bc = machine.kinematics.archetype == "trunnion_bc";
     let use_rotary_solver = is_trunnion_bc || machine.options.remap_rotary_to_limits;
@@ -341,6 +378,7 @@ pub fn post_mill5(
         } else {
             setup.work_offset.clone()
         };
+        let wcs_h = okuma_wcs_h(&wo);
 
         if is_siemens {
             lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
@@ -371,6 +409,28 @@ pub fn post_mill5(
             lines.push("G187 (RESET HAAS SMOOTHING)".into());
             lines.push("G53 G00 Z0.".into());
             lines.push(wo.clone());
+        } else if is_okuma {
+            lines.push(okuma_prog_filename(&plan.program_name, setup.index));
+            lines.push(format!(
+                "O{prog_no:04} ({} - {})",
+                comment(&plan.program_name),
+                comment(&setup.title)
+            ));
+            lines.push(format!(
+                "(CLEARNC 5-AXIS | CONTROLLER: {} | MATERIAL: {})",
+                comment(&machine.header_label()),
+                comment(&plan.material)
+            ));
+            for hook in &machine.hooks.program_header_lines {
+                lines.push(hook.clone());
+            }
+            lines.push("G17 G40 G80 G90 G94".into());
+            lines.push(format!("G15 H{wcs_h} (OKUMA WORK COORDINATE SYSTEM {wcs_h})"));
+            lines.push("G130 (ENSURE SUPER-NURBS OFF)".into());
+            lines.push("G170 (ENSURE 5-AXIS TCP OFF)".into());
+            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+            lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
+            lines.push("G30 P1".into());
         } else {
             lines.push("%".into());
             lines.push(format!(
@@ -490,7 +550,12 @@ pub fn post_mill5(
                         g93_active = false;
                     }
                     if rtcp_active {
-                        lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+                        if is_okuma {
+                            lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                        } else {
+                            lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+                        }
                         rtcp_active = false;
                         h_active = false;
                     }
@@ -501,6 +566,12 @@ pub fn post_mill5(
                                 h_active = false;
                             }
                             lines.push("G255 (CANCEL HAAS DWO)".into());
+                        } else if is_okuma {
+                            if h_active {
+                                lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                                h_active = false;
+                            }
+                            lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
                         } else {
                             lines.push(if is_siemens { "CYCLE800()".into() } else { "G69".into() });
                         }
@@ -541,6 +612,28 @@ pub fn post_mill5(
                             }
                         }
                         lines.push(wo.clone());
+                    } else if is_okuma {
+                        if h_active {
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                            h_active = false;
+                        }
+                        for hook in &machine.hooks.tool_change_prefix_lines {
+                            lines.push(hook.clone());
+                        }
+                        lines.push("G30 P1".into());
+                        lines.push(format!("T{pk} M06 ({})", comment(tn)));
+                        if prestage_next {
+                            if let Some(next_pk) = setup.moves[mv_idx + 1..]
+                                .iter()
+                                .find(|m| m.kind == "tool_change")
+                                .and_then(|m| m.tool_name.as_deref())
+                                .and_then(|n| pocket_map.get(n).copied())
+                                .filter(|&npk| npk != pk)
+                            {
+                                lines.push(format!("T{next_pk} (PRE-STAGE NEXT {} TOOL)", machine.kinematics.taper));
+                            }
+                        }
+                        lines.push(format!("G15 H{wcs_h}"));
                     } else {
                         if h_active {
                             lines.push("G49".into());
@@ -600,6 +693,9 @@ pub fn post_mill5(
                             }
                             tsc_active = false;
                         }
+                    } else if is_okuma && c == "tsc_low" {
+                        lines.push("M50 (THROUGH-SPINDLE COOLANT LOW ON)".into());
+                        tsc_active = true;
                     } else if matches!(c, "through_spindle" | "tsc") && tsc_on.is_some() {
                         let on_code = tsc_on.unwrap();
                         lines.push(format!("{on_code} (THROUGH-SPINDLE COOLANT ON)"));
@@ -730,6 +826,40 @@ pub fn post_mill5(
                             dy: dot3(orig, basis_m.1),
                             dz: dot3(orig, basis_m.2),
                         };
+                    } else if is_okuma {
+                        if rtcp_active {
+                            lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
+                            rtcp_active = false;
+                        }
+                        if h_active {
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                            h_active = false;
+                        }
+                        lines.push("G30 P1".into());
+                        lines.push(format!(
+                            "(WORK PLANE: {} A={} B={} C={})",
+                            comment(wname),
+                            fmt_num(a_m),
+                            fmt_num(b_m),
+                            fmt_num(c_m)
+                        ));
+                        lines.push(format!(
+                            "CALL OO88 PX={} PY={} PZ={} PH={wcs_h} PA={} PB={} PC={}",
+                            fmt_num(ox),
+                            fmt_num(oy),
+                            fmt_num(oz),
+                            fmt_num(a_m),
+                            fmt_num(b_m),
+                            fmt_num(c_m)
+                        ));
+                        active_xform = ActivePlaneTransform {
+                            active: use_rotary_solver,
+                            cos_t,
+                            sin_t,
+                            dx: 0.0,
+                            dy: 0.0,
+                            dz: 0.0,
+                        };
                     } else {
                         lines.push("G91 G28 Z0.".into());
                         lines.push("G90".into());
@@ -790,6 +920,18 @@ pub fn post_mill5(
                             if let Some(cc) = clamp_c {
                                 lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
                             }
+                        } else if is_okuma {
+                            if h_active {
+                                lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                                h_active = false;
+                            }
+                            lines.push("G30 P1".into());
+                            lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
+                            if is_trunnion_bc {
+                                lines.push("G00 B0. C0.".into());
+                            } else {
+                                lines.push("G00 A0. C0.".into());
+                            }
                         } else {
                             lines.push("G91 G28 Z0.".into());
                             lines.push("G90".into());
@@ -834,6 +976,22 @@ pub fn post_mill5(
                         }
                         lines.push(format!("G234 H{active_pocket:02} (ENABLE HAAS TCPC)"));
                         h_active = true;
+                    } else if is_okuma {
+                        if h_active {
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                        }
+                        if twp_active {
+                            lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
+                            twp_active = false;
+                        }
+                        lines.push("G30 P1".into());
+                        if is_trunnion_bc {
+                            lines.push("G00 B0. C0.".into());
+                        } else {
+                            lines.push("G00 A0. C0.".into());
+                        }
+                        lines.push(format!("G169 H{active_pocket} (ENABLE OKUMA 5-AXIS TCP)"));
+                        h_active = true;
                     } else {
                         lines.push("G91 G28 Z0.".into());
                         lines.push("G90".into());
@@ -869,6 +1027,16 @@ pub fn post_mill5(
                             lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
                             if let Some(cc) = clamp_c {
                                 lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                            }
+                            h_active = false;
+                        } else if is_okuma {
+                            lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                            lines.push("G30 P1".into());
+                            if is_trunnion_bc {
+                                lines.push("G00 B0. C0.".into());
+                            } else {
+                                lines.push("G00 A0. C0.".into());
                             }
                             h_active = false;
                         } else {
@@ -907,7 +1075,13 @@ pub fn post_mill5(
                             if let Some(ref s) = fy { w.push(format!("Y{s}")); }
                             if w.len() > 1 {
                                 lines.push(w.join(" "));
-                                lines.push(format!("G43 H{active_pocket:02} Z{fz}"));
+                                if is_okuma {
+                                    lines.push(format!("G56 H{active_pocket} Z{fz}"));
+                                } else {
+                                    lines.push(format!("G43 H{active_pocket:02} Z{fz}"));
+                                }
+                            } else if is_okuma {
+                                lines.push(format!("G00 G56 H{active_pocket} Z{fz}"));
                             } else {
                                 lines.push(format!("G00 G43 H{active_pocket:02} Z{fz}"));
                             }
@@ -1183,46 +1357,87 @@ pub fn post_mill5(
                     let r_pl = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0) + active_xform.dz;
                     if !is_siemens && !h_active {
                         lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
-                        lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
+                        if is_okuma {
+                            lines.push(format!("G56 H{active_pocket} Z{}", fmt_num(r_pl + 10.0)));
+                        } else {
+                            lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
+                        }
                         h_active = true;
+                    }
+                    if is_okuma && !canned_active {
+                        lines.push(format!("G71 Z{}", fmt_num(r_pl + 10.0)));
                     }
                     let feed = mv.feed.unwrap_or(300.0);
                     match mv.kind.as_str() {
                         "cycle_drill" => {
-                            lines.push(format!(
-                                "G99 G81 X{} Y{} Z{} R{} F{}",
-                                fmt_num(px),
-                                fmt_num(py),
-                                fmt_num(pz),
-                                fmt_num(r_pl),
-                                fmt_num(feed)
-                            ));
+                            if is_okuma {
+                                lines.push(format!(
+                                    "G81 X{} Y{} Z{} R{} F{} M53",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(feed)
+                                ));
+                            } else {
+                                lines.push(format!(
+                                    "G99 G81 X{} Y{} Z{} R{} F{}",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(feed)
+                                ));
+                            }
                         }
                         "cycle_peck" => {
                             let q = mv.meta["peck_mm"].as_f64().unwrap_or(3.0);
-                            lines.push(format!(
-                                "G99 G83 X{} Y{} Z{} R{} Q{} F{}",
-                                fmt_num(px),
-                                fmt_num(py),
-                                fmt_num(pz),
-                                fmt_num(r_pl),
-                                fmt_num(q),
-                                fmt_num(feed)
-                            ));
+                            if is_okuma {
+                                lines.push(format!(
+                                    "G83 X{} Y{} Z{} R{} Q{} F{} M53",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(q),
+                                    fmt_num(feed)
+                                ));
+                            } else {
+                                lines.push(format!(
+                                    "G99 G83 X{} Y{} Z{} R{} Q{} F{}",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(q),
+                                    fmt_num(feed)
+                                ));
+                            }
                         }
                         "cycle_tap" => {
-                            if !is_siemens && machine.options.rigid_tap_style != RigidTapStyle::HaasDirectG84 {
-                                let rpm = mv.meta["rpm"].as_f64().unwrap_or(600.0).round() as i64;
-                                lines.push(format!("M29 S{rpm}"));
+                            if is_okuma || machine.options.rigid_tap_style == RigidTapStyle::OkumaG284 {
+                                lines.push(format!(
+                                    "G284 X{} Y{} Z{} R{} F{} M53",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(feed)
+                                ));
+                            } else {
+                                if !is_siemens && machine.options.rigid_tap_style != RigidTapStyle::HaasDirectG84 {
+                                    let rpm = mv.meta["rpm"].as_f64().unwrap_or(600.0).round() as i64;
+                                    lines.push(format!("M29 S{rpm}"));
+                                }
+                                lines.push(format!(
+                                    "G99 G84 X{} Y{} Z{} R{} F{}",
+                                    fmt_num(px),
+                                    fmt_num(py),
+                                    fmt_num(pz),
+                                    fmt_num(r_pl),
+                                    fmt_num(feed)
+                                ));
                             }
-                            lines.push(format!(
-                                "G99 G84 X{} Y{} Z{} R{} F{}",
-                                fmt_num(px),
-                                fmt_num(py),
-                                fmt_num(pz),
-                                fmt_num(r_pl),
-                                fmt_num(feed)
-                            ));
                         }
                         _ => {}
                     }
@@ -1241,7 +1456,12 @@ pub fn post_mill5(
             lines.push("G94".into());
         }
         if rtcp_active {
-            lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+            if is_okuma {
+                lines.push("G170 (CANCEL OKUMA 5-AXIS TCP)".into());
+                lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+            } else {
+                lines.push(if is_siemens { "TRAFOOF".into() } else { "G49".into() });
+            }
             h_active = false;
         }
         if twp_active {
@@ -1251,6 +1471,12 @@ pub fn post_mill5(
                     h_active = false;
                 }
                 lines.push("G255 (CANCEL HAAS DWO)".into());
+            } else if is_okuma {
+                if h_active {
+                    lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+                    h_active = false;
+                }
+                lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
             } else {
                 lines.push(if is_siemens { "CYCLE800()".into() } else { "G69".into() });
             }
@@ -1295,6 +1521,20 @@ pub fn post_mill5(
                 lines.push(hook.clone());
             }
             lines.push("M30".into());
+            lines.push("%".into());
+        } else if is_okuma {
+            lines.push("M05".into());
+            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+            lines.push("G30 P1".into());
+            if is_trunnion_bc {
+                lines.push("G00 B0. C0.".into());
+            } else {
+                lines.push("G00 A0. C0.".into());
+            }
+            for hook in &machine.hooks.program_footer_lines {
+                lines.push(hook.clone());
+            }
+            lines.push("M02".into());
             lines.push("%".into());
         } else if is_siemens {
             lines.push("M05".into());

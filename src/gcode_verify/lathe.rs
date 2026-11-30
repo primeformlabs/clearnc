@@ -20,7 +20,9 @@ use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
-use super::lexer::{decode_lathe_tool_word, parse_gcode_line_with_syntax, DialectSyntax};
+use super::lexer::{
+    decode_lathe_tool_word, decode_okuma_tool_word, parse_gcode_line_with_syntax, DialectSyntax,
+};
 use super::{
     build_pocket_map, finalize_report, fmt_modal, parse_setup_comment, parse_step_comment, q_val,
     r3, resolve_tool_name, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
@@ -188,6 +190,7 @@ fn replay_and_verify_lathe_program(
     let syntax = DialectSyntax::from_dialect(dialect);
     let is_haas = dialect == ControllerDialect::HaasNgc;
     let is_siemens = dialect == ControllerDialect::Siemens840d;
+    let is_okuma = dialect == ControllerDialect::OkumaOsp;
 
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
@@ -205,7 +208,9 @@ fn replay_and_verify_lathe_program(
 
     let mut saw_o = false;
     let mut saw_siemens_header = false;
+    let mut saw_okuma_header = false;
     let mut saw_m30 = false;
+    let mut saw_m02 = false;
     let mut metric_g21 = false;
     let mut metric_g71 = false;
     let mut plane_g18 = false;
@@ -250,6 +255,9 @@ fn replay_and_verify_lathe_program(
             &mut issues,
         );
 
+        if is_okuma && pl.is_okuma_header {
+            saw_okuma_header = true;
+        }
         if is_siemens {
             if pl.is_siemens_header || (line_no <= 3 && !pl.comments.is_empty() && !pl.has_paren_comment) {
                 saw_siemens_header = true;
@@ -405,6 +413,101 @@ fn replay_and_verify_lathe_program(
                     None,
                 );
             }
+        } else if is_okuma {
+            for &g in &pl.g_codes {
+                if g == 76 {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        "Fanuc threading cycle G76 is invalid on Okuma OSP-L; use native Okuma G71 compound threading.",
+                        None,
+                    );
+                } else if g == 99 {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        "Fanuc feed/rev code G99 is invalid on Okuma OSP-L; use native Okuma G95 (mm/rev).",
+                        None,
+                    );
+                } else if g == 74 {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        "Fanuc 2-line peck drill G74 is invalid on Okuma OSP-L; use explicit deterministic peck drilling passes.",
+                        None,
+                    );
+                } else if (54..=59).contains(&g) {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!("Fanuc work offset G{g} is invalid on Okuma OSP-L (use OSP Zero Set / G140-G141)."),
+                        None,
+                    );
+                } else if matches!(g, 43 | 49 | 187 | 234 | 254 | 255) {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!("Mill-only code G{g} is forbidden on Okuma OSP-L lathe."),
+                        None,
+                    );
+                }
+            }
+            if pl.has_m(51) {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "M51 is forbidden as coolant on Okuma OSP-L lathes (M51 is air blower/aux on OSP-L, not TSC; use M08/M09).",
+                    None,
+                );
+            }
+            if pl.has_m(6) {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Mill tool change M06 is forbidden on Okuma OSP-L lathe (use 6-digit Tttxxoo turret call).",
+                    None,
+                );
+            }
+            if pl.has_m(29) {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Fanuc rigid-tap sync M29 is invalid on Okuma OSP-L lathe.",
+                    None,
+                );
+            }
         }
 
         // Process G-code modal updates
@@ -420,8 +523,24 @@ fn replay_and_verify_lathe_program(
                 41 | 42 => {
                     tnrc_active = Some(g);
                 }
-                99 if !is_siemens => feed_rev_g99 = true,
-                95 if is_siemens => feed_rev_g95 = true,
+                99 if !is_siemens && !is_okuma => feed_rev_g99 = true,
+                95 if is_siemens || is_okuma => feed_rev_g95 = true,
+                140 | 141 if is_okuma => {
+                    if let Some(gc) = tnrc_active {
+                        push_issue(
+                            &mut issues,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            cur_setup_idx,
+                            format!(
+                                "Okuma spindle mode switch G{g} commanded while TNRC G{gc} is active (Alarm-B 2463: cancel with G40 first)."
+                            ),
+                            None,
+                        );
+                    }
+                }
                 50 if !is_siemens => {
                     if let Some(sv) = pl.s {
                         if sv <= 0.0 {
@@ -435,7 +554,7 @@ fn replay_and_verify_lathe_program(
                                 "G50 spindle clamp is missing a positive S<max_rpm> limit.",
                                 None,
                             );
-                        } else if is_haas && sv > max_machine_rpm + 1e-6 {
+                        } else if (is_haas || is_okuma) && sv > max_machine_rpm + 1e-6 {
                             push_issue(
                                 &mut issues,
                                 "CNC-GC02",
@@ -444,7 +563,7 @@ fn replay_and_verify_lathe_program(
                                 line_no,
                                 cur_setup_idx,
                                 format!(
-                                    "G50 S{:.0} exceeds Haas lathe max_spindle_rpm ({:.0} RPM).",
+                                    "G50 S{:.0} exceeds lathe max_spindle_rpm ({:.0} RPM).",
                                     sv, max_machine_rpm
                                 ),
                                 None,
@@ -536,9 +655,14 @@ fn replay_and_verify_lathe_program(
             }
         }
 
-        // Check M30 program end
-        if pl.has_m(30) {
-            saw_m30 = true;
+        // Check program end (M02 on Okuma OSP-L; M30 on ISO / Haas / Siemens)
+        if (is_okuma && pl.has_m(2)) || (!is_okuma && pl.has_m(30)) {
+            let end_code = if is_okuma { "M02" } else { "M30" };
+            if is_okuma {
+                saw_m02 = true;
+            } else {
+                saw_m30 = true;
+            }
             if let Some(gc) = tnrc_active {
                 push_issue(
                     &mut issues,
@@ -547,8 +671,8 @@ fn replay_and_verify_lathe_program(
                     program_key,
                     line_no,
                     cur_setup_idx,
-                    format!("Program ended (M30) while tool nose radius compensation G{gc} was still active (missing G40)."),
-                    Some("Cancel TNRC with G40 before M30."),
+                    format!("Program ended ({end_code}) while tool nose radius compensation G{gc} was still active (missing G40)."),
+                    Some("Cancel TNRC with G40 before program end."),
                 );
             }
             if in_tap_cycle {
@@ -562,7 +686,7 @@ fn replay_and_verify_lathe_program(
                     if is_siemens {
                         "Program ended (M30) while Siemens modal cycle MCALL CYCLE84 was still active (missing closing MCALL)."
                     } else {
-                        "Program ended (M30) while lathe tap cycle G84 was still active (missing G80)."
+                        "Program ended while lathe tap cycle G84 was still active (missing G80)."
                     },
                     None,
                 );
@@ -575,8 +699,8 @@ fn replay_and_verify_lathe_program(
                     program_key,
                     line_no,
                     cur_setup_idx,
-                    "Lathe spindle was not stopped with M05 before M30.",
-                    Some("Emit M05 before M30."),
+                    format!("Lathe spindle was not stopped with M05 before {end_code}."),
+                    Some("Emit M05 before program end."),
                 );
             }
             continue;
@@ -800,6 +924,58 @@ fn replay_and_verify_lathe_program(
                     }
                     let station = t_raw as usize;
                     let offset = active_d.unwrap_or(0) as usize;
+                    active_tool_name =
+                        resolve_tool_name(station, &pl.comments, pocket_map, all_tool_names);
+                    events.push(LatheReplayEvent::ToolChange {
+                        line: line_no,
+                        station,
+                        offset,
+                    });
+                    moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                        kind: "tool_change".into(),
+                        tool_name: active_tool_name.clone(),
+                        setup_title: format!("Setup {cur_setup_idx}"),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "tool_change".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                }
+            } else if is_okuma {
+                if t_raw < 10_000 {
+                    let t_disp = if t_raw >= 100 {
+                        format!("T{t_raw:04}")
+                    } else {
+                        format!("T{t_raw}")
+                    };
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_unsafe_modal_state",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Okuma OSP-L lathe requires 6-digit tool call T<TNRC><Station><Offset> (e.g. T010101); 4-digit/short {t_disp} is invalid."
+                        ),
+                        Some("Use 6-digit Okuma tool word Tttxxoo (e.g. T010101)."),
+                    );
+                } else {
+                    let (_tnrc_opt, station, offset) = decode_okuma_tool_word(t_raw);
+                    if station == 0 {
+                        push_issue(
+                            &mut issues,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            cur_setup_idx,
+                            format!("Okuma OSP-L tool call T{t_raw:06} has zero turret station."),
+                            None,
+                        );
+                    }
+                    has_active_tool_offset = offset > 0;
                     active_tool_name =
                         resolve_tool_name(station, &pl.comments, pocket_map, all_tool_names);
                     events.push(LatheReplayEvent::ToolChange {
@@ -1258,6 +1434,103 @@ fn replay_and_verify_lathe_program(
             continue;
         }
 
+        // Okuma OSP-L native G71 compound longitudinal threading cycle (NOT Fanuc roughing!)
+        if is_okuma && pl.has_g(71) {
+            if pl.p.is_some() || pl.q.is_some() {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Fanuc G71 P/Q roughing block is forbidden on Okuma OSP-L (G71 is compound threading on Okuma — emitting Fanuc roughing G71 crashes the machine!).",
+                    Some("Use explicit modal turning passes or LAP G85/G87 for roughing on Okuma OSP-L."),
+                );
+                continue;
+            }
+            if css_g96_active {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Okuma threading cycle G71 executed in G96 CSS mode instead of G97 constant RPM!",
+                    Some("Threading must always run in G97 fixed RPM mode so lead stays synchronized."),
+                );
+            }
+            if !plane_g18 || !comp_g40 || !feed_rev_g95 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Okuma threading cycle G71 executed before G18 G40 G95 safety header.",
+                    None,
+                );
+            }
+            if !has_active_tool_offset {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Okuma threading cycle G71 executed without active 6-digit tool offset Tttxxoo.",
+                    None,
+                );
+            }
+            let h_val = parse_okuma_h_word(raw).unwrap_or(0.0);
+            let pitch = feed.unwrap_or(0.0);
+            if !spindle_on || h_val <= 0.0 || pitch <= 0.0 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Okuma threading cycle G71 requires spindle running, positive thread height H, and positive lead F.",
+                    None,
+                );
+            }
+            let final_dia = pl.x.unwrap_or(cur_dia);
+            let z_end = pl.z.unwrap_or(cur_z);
+            events.push(LatheReplayEvent::ThreadPass {
+                line: line_no,
+                dia: final_dia,
+                z: z_end,
+                pitch,
+            });
+            let side = lathe_tool_thread_side(prog, active_tool_name.as_deref());
+            moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                kind: "cycle_thread".into(),
+                dia: Some(final_dia),
+                z: Some(z_end),
+                feed: Some(pitch),
+                tool_name: active_tool_name.clone(),
+                setup_title: format!("Setup {cur_setup_idx}"),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "thread".into(),
+                source_line: line_no,
+                meta: json!({
+                    "z_start_mm": cur_z,
+                    "z_end_mm": z_end,
+                    "major_dia_mm": if side == "od" { final_dia + h_val } else { final_dia },
+                    "pitch_mm": pitch,
+                    "side": side
+                }),
+                ..Default::default()
+            });
+            continue;
+        }
+
         // ISO / Haas G92 threading pass
         if pl.has_g(92) && !is_siemens {
             if css_g96_active {
@@ -1413,6 +1686,35 @@ fn replay_and_verify_lathe_program(
                                 "Siemens lathe cutting move G{mode:02} executed without active cutting edge offset D1..D9."
                             ),
                             Some("Command D1 (e.g. T1 D1) before any feed cut."),
+                        );
+                    }
+                } else if is_okuma {
+                    if !plane_g18 || !comp_g40 || !feed_rev_g95 {
+                        push_issue(
+                            &mut issues,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            cur_setup_idx,
+                            format!(
+                                "Okuma OSP-L lathe cut G{mode:02} executed before G18 G40 G95 safety header."
+                            ),
+                            Some("Ensure G18, G40, and G95 are active before turning cuts."),
+                        );
+                    }
+                    if !has_active_tool_offset {
+                        push_issue(
+                            &mut issues,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            cur_setup_idx,
+                            format!(
+                                "Okuma OSP-L lathe cutting move G{mode:02} executed without active 6-digit tool offset Tttxxoo (oo > 0)."
+                            ),
+                            None,
                         );
                     }
                 } else {
@@ -1605,6 +1907,19 @@ fn replay_and_verify_lathe_program(
                 None,
             );
         }
+    } else if is_okuma {
+        if !saw_okuma_header {
+            push_issue(
+                &mut issues,
+                "CNC-GC01",
+                "gcode_syntax_error",
+                program_key,
+                1,
+                first_setup_idx,
+                "Okuma OSP-L turning program is missing a '$<PROG>.MIN%' header.",
+                None,
+            );
+        }
     } else if !saw_o {
         push_issue(
             &mut issues,
@@ -1618,7 +1933,20 @@ fn replay_and_verify_lathe_program(
         );
     }
 
-    if !saw_m30 {
+    if is_okuma {
+        if !saw_m02 {
+            push_issue(
+                &mut issues,
+                "CNC-GC01",
+                "gcode_syntax_error",
+                program_key,
+                lines.len().max(1),
+                cur_setup_idx,
+                "Okuma OSP-L turning program is missing M02 program end.",
+                Some("End Okuma OSP-L .min programs with M02 (no trailing %)."),
+            );
+        }
+    } else if !saw_m30 {
         push_issue(
             &mut issues,
             "CNC-GC01",
@@ -1731,6 +2059,54 @@ fn lathe_tool_thread_side(prog: &ExpandedProgram, tool_name: Option<&str>) -> &'
     if ttype.starts_with("id") { "id" } else { "od" }
 }
 
+/// Parse exact floating-point `H<val>` word from an Okuma `G71` threading line
+/// (avoids integer rounding on `ParsedLine.h: Option<i64>` for small metric pitches).
+fn parse_okuma_h_word(raw: &str) -> Option<f64> {
+    let mut clean = String::with_capacity(raw.len());
+    let mut in_paren = false;
+    for ch in raw.chars() {
+        if ch == ';' && !in_paren {
+            break;
+        }
+        if ch == '(' {
+            in_paren = true;
+            continue;
+        }
+        if ch == ')' {
+            in_paren = false;
+            continue;
+        }
+        if !in_paren {
+            clean.push(ch);
+        }
+    }
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].to_ascii_uppercase() == b'H' {
+            let mut j = i + 1;
+            let start = j;
+            if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                j += 1;
+            }
+            let mut saw_digit = false;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j].is_ascii_digit() {
+                    saw_digit = true;
+                }
+                j += 1;
+            }
+            if saw_digit {
+                if let Ok(v) = clean[start..j].parse::<f64>() {
+                    return Some(v);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn expand_expected_lathe_events(
     prog: &ExpandedProgram,
     setups: &[SetupMotion],
@@ -1738,6 +2114,7 @@ fn expand_expected_lathe_events(
     dialect: ControllerDialect,
 ) -> Vec<LatheReplayEvent> {
     let is_siemens = dialect == ControllerDialect::Siemens840d;
+    let is_okuma = dialect == ControllerDialect::OkumaOsp;
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
     let mut out = Vec::new();
 
@@ -1809,7 +2186,7 @@ fn expand_expected_lathe_events(
                     let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                     let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
-                    if peck > 0.0 && is_siemens {
+                    if peck > 0.0 && (is_siemens || is_okuma) {
                         let mut z_cur = 0.0f64;
                         let clearance = 1.0f64;
                         let mut first = true;
@@ -1862,7 +2239,20 @@ fn expand_expected_lathe_events(
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
                     let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(cz);
                     let clear_dia = cd.max(major + 2.0);
-                    if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
+                    if is_okuma {
+                        let total_rad_depth = mv.meta["pass_depths_mm"]
+                            .as_array()
+                            .and_then(|arr| arr.last())
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.6134 * pitch);
+                        let final_dia = major - 2.0 * total_rad_depth;
+                        out.push(LatheReplayEvent::ThreadPass {
+                            line: mv.source_line,
+                            dia: final_dia,
+                            z: z_end,
+                            pitch,
+                        });
+                    } else if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                         for d in arr {
                             if let Some(dv) = d.as_f64() {
                                 let pass_dia = major - 2.0 * dv;
@@ -2471,5 +2861,151 @@ mod tests {
         );
         assert!(!siem_no_mcall_rep.ok);
         assert!(siem_no_mcall_rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("MCALL")));
+    }
+
+    #[test]
+    fn wave2_all_three_lathe_machines_compile_simulate_and_verify_cleanly() {
+        let src = read_lathe_example();
+        let wave2_lathes = [
+            "okuma_lb3000_ex2",
+            "jyoti_dx200_siemens",
+            "dmg_mori_nlx2500_siemens",
+        ];
+
+        for ctrl in wave2_lathes {
+            let m = crate::machines::resolve_machine_for_flavor(ctrl, "lathe")
+                .unwrap_or_else(|e| panic!("resolve {ctrl} failed: {e}"));
+            crate::machines::validate_machine_profile(&m)
+                .unwrap_or_else(|errs| panic!("validate {ctrl} failed: {errs:?}"));
+
+            let res = compile_program_full(&src, Some(ctrl), None, None, Some(true), Some("standard"));
+            assert!(
+                res.ok,
+                "Wave 2 lathe '{ctrl}' failed compilation:\n{}",
+                res.validation.format_human()
+            );
+            let sim = res.simulation.as_ref().expect("simulation missing");
+            assert_eq!(sim.collision_count, 0, "'{ctrl}' had sim collisions: {:?}", sim.collisions);
+            let gcv = res.gcode_verification.as_ref().expect("gcode_verification missing");
+            assert!(
+                gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+                "'{ctrl}' failed gcode verification: {:?}",
+                gcv.issues
+            );
+            assert!(
+                gcv.max_deviation_mm <= 0.005,
+                "'{ctrl}' exceeded max deviation: {}",
+                gcv.max_deviation_mm
+            );
+
+            let CompiledGcode::Single(nc) = res.gcode.as_ref().expect("gcode missing") else {
+                panic!("expected single lathe gcode");
+            };
+            match ctrl {
+                "okuma_lb3000_ex2" => {
+                    assert_eq!(m.file_extension(), ".min");
+                    assert!(m.options.tsc_on_mcode.is_none(), "Okuma OSP-L must NOT set tsc_on_mcode (no M51)");
+                    assert!(nc.starts_with("$DRIVE_SHAFT_OP1.MIN%\n"), "Okuma .min header missing:\n{nc}");
+                    assert!(nc.contains("G140\n"), "Okuma must emit G140 main spindle mode");
+                    assert!(nc.contains("G18 G40 G90 G95\n"), "Okuma must emit G18 G40 G90 G95");
+                    assert!(nc.contains("T010101 (OD_ROUGH)"), "Okuma must emit 6-digit Tttxxoo tool word");
+                    assert!(nc.contains("G50 S2500\n"), "Okuma must emit G50 S.. clamp before G96");
+                    assert!(nc.contains("G71 X22.16 Z-23. B60. D0.56 U0.05 H1.84 F1.5 M32 M73"), "Okuma must emit native G71 compound threading:\n{nc}");
+                    assert!(!nc.contains("M51"), "Okuma OSP-L must NOT emit M51 coolant");
+                    assert!(!nc.contains("G76"), "Okuma OSP-L must NOT emit Fanuc G76");
+                    assert!(!nc.contains("G99"), "Okuma OSP-L must NOT emit Fanuc G99");
+                    assert!(!nc.contains("G54"), "Okuma OSP-L must NOT emit Fanuc G54 WCS");
+                    assert!(nc.trim_end().ends_with("M02"), "Okuma OSP-L must end with M02 (no trailing %)");
+                }
+                "jyoti_dx200_siemens" | "dmg_mori_nlx2500_siemens" => {
+                    assert_eq!(m.file_extension(), ".mpf");
+                    assert!(nc.starts_with("%_N_DRIVE_SHAFT_OP1_MPF\n"));
+                    assert!(nc.contains("G18 G40 G90 G71 G95 DIAMON"));
+                    assert!(nc.contains("T1 D1 ;"));
+                    assert!(nc.contains("G96 S180 M3 LIMS=2500"));
+                    assert!(nc.contains("CR="));
+                    assert!(nc.contains("G33 Z-23. K1.5"));
+                    assert!(nc.contains("SUPA G00 X300. Z300. D0"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn okuma_ospl_lathe_defect_injection() {
+        let src = read_lathe_example();
+        let (opt, plan, nc) = compile_lathe_fixture(&src, "okuma_lb3000_ex2");
+
+        // Clean Okuma OSP-L passes
+        let clean = verify_lathe_gcode(
+            &opt,
+            &plan,
+            &CompiledGcode::Single(nc.clone()),
+            "okuma_lb3000_ex2",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(clean.ok, "Clean Okuma LB3000 failed: {:?}", clean.issues);
+
+        // Defect 1: G96 without prior G50 S..
+        let no_g50 = nc.replace("G50 S2500\n", "");
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(no_g50), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G50")));
+
+        // Defect 2: Okuma G71 compound threading executed in G96 CSS mode
+        let css_g71 = nc.replacen("G97 S900 M03", "G96 S180 M03", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(css_g71), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G71")));
+
+        // Defect 3: Fanuc G71 P100 Q200 roughing block leaked onto Okuma OSP-L
+        let fanuc_g71 = nc.replacen("G140\n", "G140\nG71 P100 Q200 U0.4 W0.1 F0.25\n", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(fanuc_g71), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("Fanuc G71 P/Q")));
+
+        // Defect 4: Mill TSC M51 leaked onto Okuma OSP-L
+        let leaked_m51 = nc.replacen("M08\n", "M51\n", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(leaked_m51), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("M51")));
+
+        // Defect 5: Fanuc G76 leaked onto Okuma OSP-L
+        let leaked_g76 = nc.replacen("G71 X22.16", "G76 X22.16", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(leaked_g76), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G76")));
+
+        // Defect 6: Fanuc G99 leaked onto Okuma OSP-L
+        let leaked_g99 = nc.replacen("G95", "G99", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(leaked_g99), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G99")));
+
+        // Defect 7: 4-digit Fanuc T0101 leaked onto Okuma OSP-L
+        let short_t = nc.replacen("T010101", "T0101", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(short_t), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("6-digit")));
+
+        // Defect 8: G141 spindle switch while G42 TNRC is active
+        let g141_tnrc = nc.replacen("G01 X-1.", "G42 G01 X-1.\nG141\nG40", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(g141_tnrc), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G141")));
+
+        // Defect 9: Missing M02 program end (replaced with M30)
+        let no_m02 = nc.replace("M02", "M30");
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(no_m02), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.message.contains("M02")));
+
+        // Defect 10: Missing $...MIN% header
+        let no_hdr = nc.replacen("$DRIVE_SHAFT_OP1.MIN%\n", "", 1);
+        let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(no_hdr), "okuma_lb3000_ex2", None, SimResolution::Standard);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.message.contains(".MIN%")));
     }
 }

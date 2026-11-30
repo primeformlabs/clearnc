@@ -24,7 +24,7 @@ export const KEYWORDS = new Set([
   'machine', 'work_plane', 'tool_axis', 'rtcp',
   'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
   'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
-  'trunnion_ac', 'trunnion_bc', 'head_table_bc',
+  'trunnion_ac', 'trunnion_bc', 'head_table_bc', 'hmc_4axis_b', 'mill_turn_bc',
   'inverse_time', 'mm_min', 'rapid',
   // mill-turn (Mazak INTEGREX i-200ST) & TSC coolant
   'mill_turn', 'integrex_mill_turn_bc', 'main_chuck', 'sub_spindle',
@@ -324,13 +324,22 @@ export function renderHighlightedClearNC(source, options = {}) {
 }
 
 const SPECIAL_GCODES = new Set([
+  // Haas NGC 5-axis & HSC
   'G234', 'G254', 'G255', 'G187',
+  // Fanuc / Mitsubishi / Mazak 5-axis & AICC/HSHP
   'G68.2', 'G53.1', 'G43.4', 'G43.5',
   'G05.1', 'G05',
+  // Okuma OSP Super-NURBS, 5-axis TCPC, twin-spindle & rigid tapping
+  'G131', 'G130', 'G169', 'G170', 'G140', 'G141', 'G284', 'G274',
+  // Brother Speedio rigid tapping & concurrent ATC
+  'G77', 'G78', 'G100',
 ]);
 
 const SPECIAL_MCODES = new Set([
+  // Haas NGC TSC
   'M88', 'M89',
+  // Brother Speedio accuracy / HSC mode
+  'M298', 'M299',
 ]);
 
 /**
@@ -462,8 +471,9 @@ export function highlightGcodeLine(line) {
         continue;
       }
 
-      // Siemens radius/chamfer/polar assignments: CR=2.5, RND=1., CHF=0.5, CHR=0.5, AP=..., RP=...
-      const assignMatch = rest.match(/^(CR|RND|CHF|CHR|AP|RP)(\s*=)([-+0-9.]+)/);
+      // Siemens radius/chamfer/polar & Okuma CALL OO88 parameter assignments:
+      // CR=2.5, RND=1., CHF=0.5, CHR=0.5, AP=..., RP=..., PX=..., PY=..., PZ=..., PA=..., PB=..., PC=..., PH=...
+      const assignMatch = rest.match(/^(CR|RND|CHF|CHR|AP|RP|PX|PY|PZ|PA|PB|PC|PH)(\s*=)([-+0-9.]+)/);
       if (assignMatch) {
         out += `<span class="gc-kw">${escapeHtml(assignMatch[1])}${escapeHtml(assignMatch[2])}</span><span class="gc-coord">${escapeHtml(assignMatch[3])}</span>`;
         i += assignMatch[0].length;

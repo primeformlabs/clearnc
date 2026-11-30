@@ -11,7 +11,10 @@ use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
-use super::lexer::{has_g_code, parse_word_map_5x};
+use super::lexer::{
+    decode_okuma_tool_word, has_g_code, parse_gcode_line_with_syntax, parse_okuma_oo88_args,
+    parse_word_map_5x, DialectSyntax,
+};
 use super::{
     build_pocket_map, eval_machine_range, fmt_modal, parse_setup_key, q_val, validate_mill_arc,
     GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue, ARC_RAD_TOL_MM, POS_TOL_MM,
@@ -25,6 +28,15 @@ pub fn verify_millturn_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
+    let machine_opt = crate::machines::resolve_machine(controller);
+    let is_okuma = machine_opt
+        .as_ref()
+        .is_some_and(|m| m.dialect == crate::machines::ControllerDialect::OkumaOsp);
+    let max_machine_rpm = machine_opt
+        .as_ref()
+        .map(|m| m.kinematics.max_spindle_rpm as f64)
+        .unwrap_or(12000.0);
+
     let pocket_map = build_pocket_map(plan, tooling_map);
     let pocket_to_tool: HashMap<usize, String> = pocket_map.iter().map(|(k, &v)| (v, k.clone())).collect();
     let b_lim = eval_machine_range(prog, "b_limits", (-30.0, 210.0));
@@ -83,6 +95,23 @@ pub fn verify_millturn_gcode(
         let mut saw_m30 = false;
         let mut pending_g74_r: Option<f64> = None;
 
+        // Okuma OSP-P300SA / P500 MULTUS modal state
+        let mut saw_okuma_header = false;
+        let mut saw_m02 = false;
+        let mut saw_g15_wcs = false;
+        let mut h_active = false;
+        let mut tnrc_active = false;
+        let mut nurbs_active = false;
+        let mut c_axis_engaged = false;
+        let mut c_axis_clamped = false;
+        let mut spindle_mode_g: Option<i32> = None;
+        let mut retracted_for_spindle_switch = true;
+        let mut okuma_g71_return_z: Option<f64> = None;
+        let mut reported_missing_g56 = false;
+        let mut reported_missing_g15 = false;
+        let mut reported_missing_spindle_mode = false;
+        let mut last_emitted_mode_turn = false;
+
         let to_global = |twp_on: bool,
                          orig: [f64; 3],
                          basis: ([f64; 3], [f64; 3], [f64; 3]),
@@ -104,24 +133,565 @@ pub fn verify_millturn_gcode(
         for (i_ln, raw_line) in raw_lines.iter().enumerate() {
             let ln = i_ln + 1;
             let trim = raw_line.trim();
-            if trim.is_empty() || trim == "%" || trim.starts_with('(') || trim.starts_with(';') || trim.starts_with('O') {
+            if trim.is_empty() || trim == "%" || trim.starts_with('(') || trim.starts_with(';') {
+                continue;
+            }
+            if is_okuma && trim.starts_with('$') {
+                if trim.to_ascii_uppercase().ends_with(".MIN%") {
+                    saw_okuma_header = true;
+                }
+                continue;
+            }
+            if is_okuma {
+                let before_lex = issues.len();
+                let _pl = parse_gcode_line_with_syntax(
+                    ln,
+                    trim,
+                    prog_key,
+                    Some(setup_idx),
+                    DialectSyntax::OkumaOsp,
+                    &mut issues,
+                );
+                if issues.len() > before_lex {
+                    modal_errors += issues.len() - before_lex;
+                }
+            }
+            if trim.starts_with('O') {
                 continue;
             }
             let (codes, words) = parse_word_map_5x(trim);
 
+            // Track TNRC G41/G42/G40 across both dialects
+            if has_g_code(&codes, "G41") || has_g_code(&codes, "G42") {
+                tnrc_active = true;
+            }
+            if has_g_code(&codes, "G40") {
+                tnrc_active = false;
+            }
+
             if has_g_code(&codes, "G28") {
                 cur_local[2] = retract_z;
+                retracted_for_spindle_switch = true;
+                continue;
+            }
+            if is_okuma && has_g_code(&codes, "G30") {
+                cur_local[2] = retract_z;
+                retracted_for_spindle_switch = true;
                 continue;
             }
             if has_g_code(&codes, "G80") {
                 motion_mode = 0;
             }
-            if has_g_code(&codes, "G55") {
+
+            // Okuma-specific dialect guards & modal handling
+            if is_okuma {
+                if has_g_code(&codes, "G131") {
+                    nurbs_active = true;
+                    continue;
+                }
+                if has_g_code(&codes, "G130") {
+                    nurbs_active = false;
+                    continue;
+                }
+                for bad_wcs in ["G54", "G55", "G57", "G58", "G59"] {
+                    if has_g_code(&codes, bad_wcs) {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_fanuc_wcs_on_okuma".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Fanuc work offset {bad_wcs} is invalid on Okuma OSP; use G15 H<n>."
+                            ),
+                            hint: Some("Use G15 H1 / G15 H2 for Okuma OSP work coordinate systems.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
+                if has_g_code(&codes, "G43") || has_g_code(&codes, "G49") {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_fanuc_tlo_on_okuma".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Fanuc tool length offset G43/G49 is invalid on Okuma OSP; use G56 H<n> and G53.".into(),
+                        hint: Some("Replace G43 H.. with G56 H.. and G49 with G53.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if has_g_code(&codes, "M29") {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_m29_on_okuma".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Fanuc M29 rigid-tap prelude is invalid on Okuma OSP; use G284 directly.".into(),
+                        hint: Some("Remove M29 and use G71 Z.. with G284 ... M53.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+
+                // Okuma WCS G15 H<n>
+                if has_g_code(&codes, "G15") {
+                    if let Some(&h_val) = words.get(&'H') {
+                        if h_val >= 1.0 {
+                            saw_g15_wcs = true;
+                        }
+                    } else {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_g15_missing_h".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma G15 work coordinate selection requires an H<n> offset register.".into(),
+                            hint: Some("Emit G15 H1 (main) or G15 H2 (sub).".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    continue;
+                }
+
+                // Okuma tool length offset cancel G53
+                if has_g_code(&codes, "G53") {
+                    h_active = false;
+                    continue;
+                }
+
+                // Okuma tool length offset activate G56 H<n> [Z..]
+                if has_g_code(&codes, "G56") {
+                    if words.get(&'H').is_some_and(|&h| h >= 1.0) {
+                        h_active = true;
+                        reported_missing_g56 = false;
+                    } else {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_g56_missing_h".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma G56 tool length offset requires a positive H<n> register.".into(),
+                            hint: Some("Emit G56 H01 Z.. on milling approach.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    let nx = *words.get(&'X').unwrap_or(&cur_local[0]);
+                    let ny = *words.get(&'Y').unwrap_or(&cur_local[1]);
+                    let nz = *words.get(&'Z').unwrap_or(&cur_local[2]);
+                    cur_local = [nx, ny, nz];
+                    continue;
+                }
+
+                // Okuma twin-spindle selection G140 (Main) / G141 (Sub)
+                if has_g_code(&codes, "G140") || has_g_code(&codes, "G141") {
+                    let target_g = if has_g_code(&codes, "G141") { 141 } else { 140 };
+                    if tnrc_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_g140_g141_unsafe_switch".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Switched spindle mode (G{target_g}) while G41/G42 TNRC is still active (Okuma Alarm-B 2463)."
+                            ),
+                            hint: Some("Cancel TNRC with G40 and retract safely (G30 P1) before G140/G141.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if twp_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_twp_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Switched spindle mode (G{target_g}) while CALL OO88 3D coordinate conversion is still active."
+                            ),
+                            hint: Some("Cancel 3D coordinate conversion with bare CALL OO88 before G140/G141.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if spindle_mode_g.is_some_and(|prev| prev != target_g) && !retracted_for_spindle_switch {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_g140_g141_no_retract".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Switched spindle mode to G{target_g} without prior safe retract (G30 P1)."
+                            ),
+                            hint: Some("Emit G30 P1 before switching between G140 and G141.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    spindle_mode_g = Some(target_g);
+                    cur_spindle = if target_g == 141 { "sub".into() } else { "main".into() };
+                    in_transfer_block = false;
+                    continue;
+                }
+
+                // Okuma C-axis mode engage (M110) / cancel (M109) & brake (M146 / M147)
+                if has_g_code(&codes, "M110") {
+                    c_axis_engaged = true;
+                    in_mill_mode = true;
+                    last_emitted_mode_turn = false;
+                    okuma_g71_return_z = None;
+                    reported_missing_g56 = false;
+                    sim_moves.push(Move {
+                        kind: "mode_mill".into(),
+                        meta: json!({ "spindle": cur_spindle, "mt_mode": "mill" }),
+                        source_line: ln,
+                        setup_title: prog_key.clone(),
+                        step_index: 1,
+                        step_title: prog_key.clone(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if has_g_code(&codes, "M109") {
+                    if twp_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_twp_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Exited C-axis milling mode (M109) while CALL OO88 3D plane is still active.".into(),
+                            hint: Some("Emit bare CALL OO88 before M109.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if nurbs_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_smoothing_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Exited milling mode (M109) while Super-NURBS G131 is still active (missing G130).".into(),
+                            hint: Some("Cancel Super-NURBS with G130 before M109.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    c_axis_engaged = false;
+                    in_mill_mode = false;
+                    h_active = false;
+                    okuma_g71_return_z = None;
+                    last_emitted_mode_turn = true;
+                    sim_moves.push(Move {
+                        kind: "mode_turn".into(),
+                        meta: json!({ "spindle": cur_spindle, "mt_mode": "turn" }),
+                        source_line: ln,
+                        setup_title: prog_key.clone(),
+                        step_index: 1,
+                        step_title: prog_key.clone(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if has_g_code(&codes, "M146") {
+                    c_axis_clamped = false;
+                    continue;
+                }
+                if has_g_code(&codes, "M147") {
+                    c_axis_clamped = true;
+                    continue;
+                }
+                if has_g_code(&codes, "M13") || has_g_code(&codes, "M14") {
+                    if !in_mill_mode {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_mill_in_turn_mode".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma live milling spindle (M13/M14) commanded while in turning mode (missing M110).".into(),
+                            hint: Some("Engage C-axis milling mode with M110 before starting the live spindle.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    continue;
+                }
+                if has_g_code(&codes, "M12") {
+                    continue;
+                }
+                if has_g_code(&codes, "G18") && !in_mill_mode && !last_emitted_mode_turn {
+                    last_emitted_mode_turn = true;
+                    sim_moves.push(Move {
+                        kind: "mode_turn".into(),
+                        meta: json!({ "spindle": cur_spindle, "mt_mode": "turn" }),
+                        source_line: ln,
+                        setup_title: prog_key.clone(),
+                        step_index: 1,
+                        step_title: prog_key.clone(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+
+                // Okuma sub-spindle sync (M151 / M150) & sub-chuck clamp (M248)
+                if has_g_code(&codes, "M151") {
+                    sync_active = true;
+                    in_transfer_block = true;
+                    continue;
+                }
+                if has_g_code(&codes, "M150") {
+                    sync_active = false;
+                    continue;
+                }
+                if has_g_code(&codes, "M248") {
+                    if !sync_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_transfer_without_sync".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma sub-spindle chuck clamp (M248) commanded without prior spindle sync (M151).".into(),
+                            hint: Some("Emit M151 before gripping the rotating part with M248.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    continue;
+                }
+
+                // Okuma 3D Coordinate Conversion CALL OO88
+                if has_g_code(&codes, "CALL") && has_g_code(&codes, "OO88") {
+                    if let Some((orig, _pa, pb, pc, ph)) = parse_okuma_oo88_args(trim) {
+                        if twp_active {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_twp_uncancelled".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "CALL OO88 3D coordinate conversion activated while a previous CALL OO88 plane is still active.".into(),
+                                hint: Some("Cancel the previous 3D plane with bare CALL OO88 before activating a new one.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if !in_mill_mode {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_mill_in_turn_mode".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "CALL OO88 3D coordinate conversion activated while in turning mode (missing M110).".into(),
+                                hint: Some("Engage C-axis milling mode (M110) before CALL OO88.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if ph.is_none_or(|h| h < 1) {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_oo88_missing_ph".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "CALL OO88 3D coordinate conversion requires positive PH=<wcs_h>.".into(),
+                                hint: Some("Specify PH=1 (main) or PH=2 (sub) on CALL OO88.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if pb < b_lim.0 - 0.01 || pb > b_lim.1 + 0.01 {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC03".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_rotary_limit".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: format!("Okuma MULTUS B-axis angle PB={pb:.2}deg exceeds b_limits ({:.1}..{:.1}deg).", b_lim.0, b_lim.1),
+                                hint: None,
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if pc < c_lim.0 - 0.01 || pc > c_lim.1 + 0.01 {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC03".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_rotary_limit".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: format!("Okuma MULTUS C-axis angle PC={pc:.2}deg exceeds c_limits ({:.1}..{:.1}deg).", c_lim.0, c_lim.1),
+                                hint: None,
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        twp_active = true;
+                        twp_origin = orig;
+                        twp_basis = crate::compiler_millturn::integrex_work_plane_basis(pb, pc);
+                        cur_b = pb;
+                        cur_c = pc;
+                        cur_axis = twp_basis.2;
+                        cur_local = [0.0, 0.0, retract_z];
+                        okuma_g71_return_z = None;
+                        sim_moves.push(Move {
+                            kind: "work_plane_on".into(),
+                            x: Some(orig[0]),
+                            y: Some(orig[1]),
+                            z: Some(orig[2]),
+                            b: Some(pb),
+                            c: Some(pc),
+                            tx: Some(cur_axis[0]),
+                            ty: Some(cur_axis[1]),
+                            tz: Some(cur_axis[2]),
+                            meta: json!({
+                                "origin": orig,
+                                "tilt_b_deg": pb,
+                                "rotate_c_deg": pc,
+                                "axis": cur_axis,
+                                "mt_mode": "mill",
+                            }),
+                            source_line: ln,
+                            setup_title: prog_key.clone(),
+                            step_index: 1,
+                            step_title: prog_key.clone(),
+                            ..Default::default()
+                        });
+                    } else {
+                        twp_active = false;
+                        twp_origin = [0.0, 0.0, 0.0];
+                        twp_basis = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+                        cur_b = 0.0;
+                        cur_c = 0.0;
+                        cur_axis = [0.0, 0.0, 1.0];
+                        okuma_g71_return_z = None;
+                        sim_moves.push(Move {
+                            kind: "work_plane_off".into(),
+                            source_line: ln,
+                            setup_title: prog_key.clone(),
+                            step_index: 1,
+                            step_title: prog_key.clone(),
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
+
+                // Okuma M02 program end
+                if has_g_code(&codes, "M02") {
+                    saw_m02 = true;
+                    if twp_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_twp_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with CALL OO88 3D coordinate conversion still active.".into(),
+                            hint: Some("Emit bare CALL OO88 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if nurbs_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_smoothing_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with Super-NURBS G131 still active (missing G130).".into(),
+                            hint: Some("Emit G130 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if tnrc_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_tnrc_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with G41/G42 TNRC still active (missing G40).".into(),
+                            hint: Some("Emit G40 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if h_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_g56_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with G56 tool length offset still active (missing G53).".into(),
+                            hint: Some("Emit G53 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if c_axis_engaged {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_c_axis_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with C-axis milling mode (M110) still engaged (missing M109).".into(),
+                            hint: Some("Cancel C-axis mode with M109 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            if !is_okuma && has_g_code(&codes, "G55") {
                 cur_spindle = "sub".into();
                 in_transfer_block = false;
                 continue;
             }
-            if has_g_code(&codes, "G54") {
+            if !is_okuma && has_g_code(&codes, "G54") {
                 continue;
             }
 
@@ -216,8 +786,26 @@ pub fn verify_millturn_gcode(
 
             // G50 / G96 / G97 checks
             if has_g_code(&codes, "G50") {
-                if words.get(&'S').is_some_and(|&v| v > 0.0) {
-                    g50_set = true;
+                if let Some(&s_val) = words.get(&'S') {
+                    if s_val > 0.0 {
+                        if is_okuma && s_val > max_machine_rpm + 0.5 {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_spindle_rpm_limit".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: format!(
+                                    "G50 S{s_val:.0} spindle speed clamp exceeds machine limit ({max_machine_rpm:.0} RPM)."
+                                ),
+                                hint: Some("Reduce G50 S clamp to within machine max_spindle_rpm.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        g50_set = true;
+                    }
                 }
                 continue;
             }
@@ -244,7 +832,7 @@ pub fn verify_millturn_gcode(
                 continue;
             }
 
-            // Tool change (M06 in mill mode, or Txxxx in turn mode)
+            // Tool change (M06 in mill mode, or Txxxx / Tttxxoo in turn mode)
             if has_g_code(&codes, "M06") {
                 if twp_active {
                     modal_errors += 1;
@@ -254,11 +842,52 @@ pub fn verify_millturn_gcode(
                         rule: "gcode_twp_uncancelled".into(),
                         program_key: prog_key.clone(),
                         gcode_line: ln,
-                        message: "Tool change M06 commanded while tilted work plane G68.2 is still active.".into(),
-                        hint: Some("Emit G69 before M06.".into()),
+                        message: if is_okuma {
+                            "Tool change M06 commanded while CALL OO88 3D coordinate conversion is still active.".into()
+                        } else {
+                            "Tool change M06 commanded while tilted work plane G68.2 is still active.".into()
+                        },
+                        hint: Some(if is_okuma {
+                            "Emit bare CALL OO88 before M06.".into()
+                        } else {
+                            "Emit G69 before M06.".into()
+                        }),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
+                }
+                if is_okuma && nurbs_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_smoothing_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change M06 commanded while Super-NURBS G131 is still active (missing G130).".into(),
+                        hint: Some("Emit G130 before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if is_okuma && tnrc_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_tnrc_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change M06 commanded while G41/G42 cutter comp is still active (missing G40).".into(),
+                        hint: Some("Emit G40 before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if is_okuma {
+                    h_active = false;
+                    okuma_g71_return_z = None;
+                    reported_missing_g56 = false;
                 }
                 if let Some(&t_num) = words.get(&'T') {
                     let pk = t_num.round() as usize;
@@ -276,9 +905,45 @@ pub fn verify_millturn_gcode(
                 continue;
             }
             if !in_mill_mode && words.contains_key(&'T') && !has_g_code(&codes, "M06") {
-                let t_raw = words[&'T'].round() as usize;
-                let st = if t_raw >= 100 { t_raw / 100 } else { t_raw };
-                active_tool = Some(pocket_to_tool.get(&st).cloned().unwrap_or_else(|| format!("T{st:02}")));
+                if is_okuma {
+                    if tnrc_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_tnrc_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma turning tool change commanded while G41/G42 TNRC is still active (missing G40).".into(),
+                            hint: Some("Emit G40 before calling the next turning tool.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    let t_raw = words[&'T'].round() as i64;
+                    let (tnrc_opt, st, off) = decode_okuma_tool_word(t_raw);
+                    if tnrc_opt.is_none_or(|tn| tn == 0) || st == 0 || off == 0 {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_invalid_okuma_tool".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!(
+                                "Okuma turning tool call must use valid 6-digit T<TNRC><Station><Offset> (e.g. T010101), got T{t_raw}."
+                            ),
+                            hint: Some("Emit 6-digit Okuma turning tool word T010101..T999999.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    active_tool = Some(pocket_to_tool.get(&st).cloned().unwrap_or_else(|| format!("T{st:02}")));
+                } else {
+                    let t_raw = words[&'T'].round() as usize;
+                    let st = if t_raw >= 100 { t_raw / 100 } else { t_raw };
+                    active_tool = Some(pocket_to_tool.get(&st).cloned().unwrap_or_else(|| format!("T{st:02}")));
+                }
                 sim_moves.push(Move {
                     kind: "tool_change".into(),
                     tool_name: active_tool.clone(),
@@ -459,8 +1124,146 @@ pub fn verify_millturn_gcode(
                 continue;
             }
 
+            // Okuma G71: milling return plane (`G71 Z..`) OR turning compound threading (`G71 X.. Z.. H.. F..`)
+            if is_okuma && has_g_code(&codes, "G71") {
+                if in_mill_mode {
+                    if let Some(&ret_z) = words.get(&'Z') {
+                        okuma_g71_return_z = Some(ret_z);
+                    } else {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_okuma_missing_g71_return".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma milling G71 return-plane block is missing Z<level>.".into(),
+                            hint: Some("Emit G71 Z<return_height> before milling canned cycles.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    continue;
+                }
+                if words.contains_key(&'P') || words.contains_key(&'Q') {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_fanuc_g71_on_okuma".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Fanuc G71 P/Q roughing cycle emitted on Okuma OSP! On Okuma, G71 is compound threading and will crash the machine.".into(),
+                        hint: Some("Use explicit turning passes or Okuma LAP G85/G87 for roughing; reserve G71 for threading.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                    continue;
+                }
+                if g96_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_thread_in_g96".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Okuma G71 threading cycle executed in G96 CSS mode instead of G97 constant RPM!".into(),
+                        hint: Some("Switch to G97 fixed RPM before Okuma G71 threading.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                let h_val = words.get(&'H').copied().unwrap_or(0.0);
+                let f_val = words.get(&'F').copied().unwrap_or(0.0);
+                if h_val <= 0.0 || f_val <= 0.0 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_invalid_okuma_g71_thread".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Okuma G71 threading block requires positive H (thread height) and F (pitch/lead).".into(),
+                        hint: Some("Emit G71 X.. Z.. B60. D.. U.. H.. F.. M32 M73.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                let pass_dia = *words.get(&'X').unwrap_or(&cur_dia);
+                let z_end = *words.get(&'Z').unwrap_or(&cur_z);
+                let pitch = if f_val > 0.0 { f_val } else { 1.5 };
+                retracted_for_spindle_switch = false;
+                sim_moves.push(Move {
+                    kind: "cycle_thread".into(),
+                    dia: Some(pass_dia),
+                    x: Some(pass_dia * 0.5),
+                    y: Some(0.0),
+                    z: Some(z_end),
+                    feed: Some(pitch),
+                    tool_name: active_tool.clone(),
+                    op_kind: "thread".into(),
+                    meta: json!({
+                        "mt_turn": true,
+                        "mt_mode": "turn",
+                        "spindle": cur_spindle,
+                        "z_start_mm": cur_z,
+                        "z_end_mm": z_end,
+                        "major_dia_mm": pass_dia + h_val.max(0.65 * pitch),
+                        "pitch_mm": pitch,
+                    }),
+                    source_line: ln,
+                    setup_title: prog_key.clone(),
+                    step_index: 1,
+                    step_title: prog_key.clone(),
+                    ..Default::default()
+                });
+                continue;
+            }
+
             // Lathe peck drill G74
             if has_g_code(&codes, "G74") {
+                if is_okuma {
+                    if (!words.contains_key(&'Z') && words.contains_key(&'R')) || words.contains_key(&'Q') {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_fanuc_g74_on_okuma".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Fanuc 2-line G74 R../Q<microns> syntax is invalid on Okuma OSP; use 1-line G74 X0. Z.. D.. L.. F..".into(),
+                            hint: Some("Emit single-line Okuma G74 X0. Z<depth> D<peck> L<peck> F<feed>.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                        continue;
+                    }
+                    let z_end = *words.get(&'Z').unwrap_or(&cur_z);
+                    retracted_for_spindle_switch = false;
+                    sim_moves.push(Move {
+                        kind: "cycle_peck".into(),
+                        dia: Some(0.0),
+                        x: Some(0.0),
+                        y: Some(0.0),
+                        z: Some(z_end),
+                        feed: words.get(&'F').copied().or(Some(cur_feed)),
+                        tool_name: active_tool.clone(),
+                        op_kind: "drill".into(),
+                        meta: json!({
+                            "mt_turn": true,
+                            "mt_mode": "turn",
+                            "spindle": cur_spindle,
+                            "depth_mm": (z_end - cur_z).abs(),
+                        }),
+                        source_line: ln,
+                        setup_title: prog_key.clone(),
+                        step_index: 1,
+                        step_title: prog_key.clone(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 if !words.contains_key(&'Z') && words.contains_key(&'R') {
                     pending_g74_r = words.get(&'R').copied();
                     continue;
@@ -498,10 +1301,64 @@ pub fn verify_millturn_gcode(
             else if has_g_code(&codes, "G03") { motion_mode = 3; }
             else if has_g_code(&codes, "G81") { motion_mode = 81; }
             else if has_g_code(&codes, "G83") { motion_mode = 83; }
-            else if has_g_code(&codes, "G84") { motion_mode = 84; }
+            else if has_g_code(&codes, "G84") || (is_okuma && (has_g_code(&codes, "G284") || has_g_code(&codes, "G274"))) {
+                motion_mode = 84;
+            }
 
             if let Some(&f) = words.get(&'F') {
                 cur_feed = f;
+            }
+
+            // Okuma B/C rotary brake & limit checks on positioning blocks (`G00 B.. C..`)
+            if is_okuma {
+                if words.contains_key(&'C') && c_axis_clamped {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rotary_move_while_clamped".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "C-axis rotary motion commanded while C-axis brake (M147) is clamped (missing M146).".into(),
+                        hint: Some("Unclamp C-axis brake with M146 before commanding C-axis rotation.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if let Some(&b_deg) = words.get(&'B') {
+                    if b_deg < b_lim.0 - 0.01 || b_deg > b_lim.1 + 0.01 {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC03".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_rotary_limit".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!("Okuma MULTUS B-axis angle B={b_deg:.2}deg exceeds b_limits ({:.1}..{:.1}deg).", b_lim.0, b_lim.1),
+                            hint: None,
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    cur_b = b_deg;
+                }
+                if let Some(&c_deg) = words.get(&'C') {
+                    if c_deg < c_lim.0 - 0.01 || c_deg > c_lim.1 + 0.01 {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC03".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_rotary_limit".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!("Okuma MULTUS C-axis angle C={c_deg:.2}deg exceeds c_limits ({:.1}..{:.1}deg).", c_lim.0, c_lim.1),
+                            hint: None,
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    cur_c = c_deg;
+                }
             }
 
             // Sub-spindle W-axis positioning
@@ -515,7 +1372,7 @@ pub fn verify_millturn_gcode(
                 continue;
             }
 
-            // Skip pure G43 H.. Z.. tool length pickup
+            // Skip pure G43 H.. Z.. tool length pickup (Mazak)
             if has_g_code(&codes, "G43") {
                 let nx = *words.get(&'X').unwrap_or(&cur_local[0]);
                 let ny = *words.get(&'Y').unwrap_or(&cur_local[1]);
@@ -525,6 +1382,83 @@ pub fn verify_millturn_gcode(
             }
 
             if in_mill_mode {
+                if is_okuma && motion_mode != 0 {
+                    retracted_for_spindle_switch = false;
+                    if !saw_g15_wcs && !reported_missing_g15 {
+                        reported_missing_g15 = true;
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_missing_g15_wcs".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma milling cut executed without prior G15 H<n> work coordinate system.".into(),
+                            hint: Some("Emit G15 H1 (main) or G15 H2 (sub) before milling.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if !h_active && !reported_missing_g56 {
+                        reported_missing_g56 = true;
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_missing_g56".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma milling cut executed without active G56 H<n> tool length offset.".into(),
+                            hint: Some("Activate tool length offset with G56 H<n> Z.. before cutting.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if matches!(motion_mode, 81 | 83 | 84) {
+                        if okuma_g71_return_z.is_none() {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_okuma_missing_g71_return".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "Okuma milling canned cycle executed without prior G71 Z<level> return plane.".into(),
+                                hint: Some("Emit G71 Z<return_height> before G81/G83/G284.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if nurbs_active {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_smoothing_uncancelled".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "Okuma canned cycle executed while Super-NURBS G131 is active (missing G130).".into(),
+                                hint: Some("Cancel Super-NURBS with G130 before canned cycles.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if motion_mode == 84 && cur_feed <= 0.0 {
+                            modal_errors += 1;
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_invalid_tap_feed".into(),
+                                program_key: prog_key.clone(),
+                                gcode_line: ln,
+                                message: "Okuma G284 synchronized tapping requires positive F feed rate.".into(),
+                                hint: None,
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                    }
+                }
                 let nx = *words.get(&'X').unwrap_or(&cur_local[0]);
                 let ny = *words.get(&'Y').unwrap_or(&cur_local[1]);
                 let nz = *words.get(&'Z').unwrap_or(&cur_local[2]);
@@ -606,6 +1540,38 @@ pub fn verify_millturn_gcode(
                 cur_local = [nx, ny, post_lz];
             } else {
                 // Turning mode block
+                if is_okuma && motion_mode != 0 {
+                    retracted_for_spindle_switch = false;
+                    if spindle_mode_g.is_none() && !reported_missing_spindle_mode {
+                        reported_missing_spindle_mode = true;
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_missing_spindle_mode".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma turning cut executed before G140/G141 spindle mode selection.".into(),
+                            hint: Some("Emit G140 (main spindle) or G141 (sub-spindle) before turning.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if motion_mode == 84 && g96_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_tap_in_g96".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma centerline tapping (G284/G84) executed in G96 CSS mode instead of G97 constant RPM.".into(),
+                            hint: Some("Switch to G97 fixed RPM before tapping.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
                 let next_dia = *words.get(&'X').unwrap_or(&cur_dia);
                 let next_z = *words.get(&'Z').unwrap_or(&cur_z);
 
@@ -701,7 +1667,36 @@ pub fn verify_millturn_gcode(
             }
         }
 
-        if !saw_m30 {
+        if is_okuma {
+            if !saw_okuma_header {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_missing_okuma_header".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: 1,
+                    message: "Okuma OSP mill-turn NC program missing $<NAME>.MIN% header.".into(),
+                    hint: Some("Start Okuma OSP .MIN programs with $<NAME>.MIN%.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !saw_m02 {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC01".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_missing_m02".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: raw_lines.len().max(1),
+                    message: "Okuma OSP mill-turn NC program missing M02 program end.".into(),
+                    hint: Some("End Okuma OSP programs with M02 followed by %.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        } else if !saw_m30 {
             modal_errors += 1;
             issues.push(GcodeVerifyIssue {
                 code: "CNC-GC01".into(),
@@ -932,5 +1927,417 @@ pub fn verify_millturn_gcode(
         issues,
         gouges: Vec::new(),
         gcode_simulation: Some(gc_sim),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machines::{
+        resolve_machine, validate_machine_profile, CertificationTier, ControllerDialect,
+    };
+    use crate::{compile_program_full, validate_source};
+    use std::path::PathBuf;
+
+    fn read_drive_hub_example() -> String {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("drive_hub_integrex_i200st.cnc");
+        std::fs::read_to_string(p).expect("read drive_hub_integrex_i200st.cnc")
+    }
+
+    #[test]
+    fn okuma_multus_u3000_profile_specs_and_drive_hub_end_to_end_verified() {
+        let profile = resolve_machine("okuma_multus_u3000")
+            .expect("okuma_multus_u3000 must be registered in built-in catalog");
+        assert!(
+            validate_machine_profile(&profile).is_ok(),
+            "okuma_multus_u3000 failed profile validation: {:?}",
+            validate_machine_profile(&profile)
+        );
+        assert_eq!(profile.dialect, ControllerDialect::OkumaOsp);
+        assert_eq!(profile.file_extension(), ".min");
+        assert_eq!(profile.flavor, "mill_turn");
+        assert_eq!(profile.kinematics.archetype, "mill_turn_bc");
+        assert_eq!(profile.certification, CertificationTier::ControllerVerified);
+        assert_eq!(profile.kinematics.x_travel_mm, 645.0);
+        assert_eq!(profile.kinematics.y_travel_mm, 250.0);
+        assert_eq!(profile.kinematics.z_travel_mm, 1100.0);
+        assert_eq!(profile.kinematics.b_limits_deg, Some([-30.0, 210.0]));
+        assert_eq!(profile.kinematics.c_limits_deg, Some([-360.0, 360.0]));
+        assert!(profile.kinematics.has_sub_spindle);
+
+        let src = read_drive_hub_example();
+        let res = compile_program_full(
+            &src,
+            Some("okuma_multus_u3000"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(
+            res.ok,
+            "drive_hub_integrex_i200st.cnc failed on okuma_multus_u3000:\n{}",
+            res.validation.format_human()
+        );
+        let sim = res.simulation.as_ref().expect("simulation missing");
+        assert_eq!(
+            sim.collision_count, 0,
+            "okuma_multus_u3000 simulation had collisions: {:?}",
+            sim.collisions
+        );
+        let gcv = res
+            .gcode_verification
+            .as_ref()
+            .expect("gcode_verification missing");
+        assert!(
+            gcv.ok,
+            "okuma_multus_u3000 gcode_verification failed: {:?}",
+            gcv.issues
+        );
+        assert_eq!(gcv.error_count, 0);
+        assert_eq!(gcv.sim_collisions_total, 0);
+        assert_eq!(gcv.part_gouges_total, 0);
+        assert!(gcv.total_replayed_moves > 100);
+        assert!(
+            gcv.max_deviation_mm <= 0.005,
+            "max deviation too large: {}",
+            gcv.max_deviation_mm
+        );
+
+        let nc = match res.gcode.as_ref().expect("gcode missing") {
+            CompiledGcode::Setups(m) => m.get("setup_1").expect("setup_1 missing").clone(),
+            CompiledGcode::Single(s) => s.clone(),
+        };
+
+        // Verify authentic Okuma OSP-P300SA / P500 mill-turn dialect idioms
+        let first_line = nc.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with('$') && first_line.ends_with(".MIN%"),
+            "Expected $...MIN% Okuma header, got: {first_line}"
+        );
+        assert!(nc.contains("G140"), "Missing G140 main spindle selection");
+        assert!(nc.contains("G141"), "Missing G141 sub-spindle selection");
+        assert!(nc.contains("T010101"), "Missing 6-digit Okuma turning tool T010101");
+        assert!(nc.contains("G15 H1"), "Missing Okuma WCS G15 H1");
+        assert!(nc.contains("G15 H2"), "Missing Okuma sub-spindle WCS G15 H2");
+        assert!(nc.contains("G56 H"), "Missing Okuma Z tool length offset G56 H..");
+        assert!(nc.contains("G53"), "Missing Okuma G53 tool length cancel");
+        assert!(nc.contains("G50 S3000"), "Missing G50 speed clamp");
+        assert!(nc.contains("G96 S"), "Missing G96 CSS");
+        assert!(nc.contains("G97 S"), "Missing G97 constant RPM");
+        assert!(
+            nc.contains("G71 X") && nc.contains("B60.") && nc.contains("M32 M73"),
+            "Missing Okuma G71 compound threading cycle"
+        );
+        assert!(nc.contains("M110"), "Missing M110 C-axis engage");
+        assert!(nc.contains("M146") && nc.contains("M147"), "Missing C-axis clamp/unclamp M146/M147");
+        assert!(nc.contains("G00 B90. C0."), "Missing B/C rotary tilt index");
+        assert!(
+            nc.contains("CALL OO88 PX=") && nc.contains("PB=90.") && nc.contains("PC=0."),
+            "Missing CALL OO88 3D coordinate conversion"
+        );
+        assert!(nc.contains("M109"), "Missing M109 C-axis cancel");
+        assert!(nc.contains("G71 Z"), "Missing Okuma G71 Z return plane for milling canned cycles");
+        assert!(nc.contains("\nM02\n"), "Missing Okuma M02 program end");
+
+        // Ensure zero Fanuc/Mazak leaks
+        assert!(!nc.contains("\nM30\n"), "Unexpected M30 in Okuma OSP output");
+        assert!(!nc.contains("G43 "), "Unexpected Fanuc G43 in Okuma OSP output");
+        assert!(!nc.contains("\nG49\n"), "Unexpected Fanuc G49 in Okuma OSP output");
+        assert!(!nc.contains("\nG54\n"), "Unexpected Fanuc G54 in Okuma OSP output");
+        assert!(!nc.contains("G68.2"), "Unexpected Mazak/Fanuc G68.2 in Okuma OSP output");
+        assert!(!nc.contains("M29 "), "Unexpected Fanuc M29 in Okuma OSP output");
+    }
+
+    #[test]
+    fn okuma_multus_u3000_defect_injection_catches_all_modal_and_safety_violations() {
+        let src = read_drive_hub_example();
+        let (_, exp_opt) = validate_source(&src);
+        let exp = exp_opt.expect("expand drive hub");
+        let (opt_prog, _) = crate::optimizer::optimize_program(&exp, Some(true));
+        let plan = crate::compiler_millturn::compile_millturn(&opt_prog);
+        let (nc_map, _) =
+            crate::post_millturn::post_millturn(&plan, "okuma_multus_u3000", None, 1001)
+                .expect("post okuma_multus_u3000");
+        let base_nc = nc_map.get("setup_1").expect("setup_1").clone();
+
+        let verify_mutated = |mutated: String| {
+            let mut m = BTreeMap::new();
+            m.insert("setup_1".into(), mutated);
+            verify_millturn_gcode(
+                &opt_prog,
+                &plan,
+                &CompiledGcode::Setups(m),
+                "okuma_multus_u3000",
+                None,
+                SimResolution::Standard,
+            )
+        };
+
+        // 1. Missing $...MIN% header -> CNC-GC01
+        let no_hdr = base_nc
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let rep = verify_mutated(no_hdr);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.rule == "gcode_missing_okuma_header"),
+            "Expected missing Okuma header error, got: {:?}",
+            rep.issues
+        );
+
+        // 2. Missing M02 footer -> CNC-GC01
+        let no_m02 = base_nc.replace("\nM02\n", "\n");
+        let rep = verify_mutated(no_m02);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.rule == "gcode_missing_m02"),
+            "Expected missing M02 error, got: {:?}",
+            rep.issues
+        );
+
+        // 3. G96 CSS without prior G50 S clamp -> CNC-GC02
+        let no_g50 = base_nc.replace("G50 S3000\n", "");
+        let rep = verify_mutated(no_g50);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_g96_without_g50"),
+            "Expected G96 without G50 error, got: {:?}",
+            rep.issues
+        );
+
+        // 4. Okuma G71 threading executed in G96 CSS instead of G97 -> CNC-GC02
+        let g71_in_g96 = base_nc.replacen("G97 S900 M03", "G96 S180 M03", 1);
+        let rep = verify_mutated(g71_in_g96);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_thread_in_g96"),
+            "Expected G71 in G96 error, got: {:?}",
+            rep.issues
+        );
+
+        // 5. Fanuc G71 P/Q roughing syntax leaked onto Okuma -> CNC-GC02
+        let fanuc_g71 = base_nc.replacen("G18 G95 (OKUMA TURNING MODE)\n", "G18 G95 (OKUMA TURNING MODE)\nG71 P100 Q200 U0.4 W0.1 D2. F0.25\n", 1);
+        let rep = verify_mutated(fanuc_g71);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_fanuc_g71_on_okuma"),
+            "Expected Fanuc G71 P/Q error on Okuma, got: {:?}",
+            rep.issues
+        );
+
+        // 6. G141 sub-spindle switch while G42 TNRC active -> CNC-GC02
+        let g141_with_g42 = base_nc.replacen("G40\nG141", "G42\nG141", 1);
+        let rep = verify_mutated(g141_with_g42);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_g140_g141_unsafe_switch"),
+            "Expected G141 with G42 active error, got: {:?}",
+            rep.issues
+        );
+
+        // 7. Invalid non-6-digit turning tool word (T01 instead of T010101) -> CNC-GC02
+        let bad_tool = base_nc.replacen("T010101", "T01", 1);
+        let rep = verify_mutated(bad_tool);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_invalid_okuma_tool"),
+            "Expected invalid 6-digit Okuma tool error, got: {:?}",
+            rep.issues
+        );
+
+        // 8. Missing G56 H.. before milling cut -> CNC-GC02
+        let no_g56 = base_nc.replacen("G56 H06 Z25.\n", "", 1);
+        let rep = verify_mutated(no_g56);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_missing_g56"),
+            "Expected missing G56 H error, got: {:?}",
+            rep.issues
+        );
+
+        // 9. Missing G15 H.. WCS -> CNC-GC02
+        let no_g15 = base_nc
+            .replace("G15 H1 (OKUMA WORK COORDINATE SYSTEM 1)\n", "")
+            .replace("G15 H1\n", "")
+            .replace("G15 H2 (SUB-SPINDLE WORK COORDINATE SYSTEM 2)\n", "")
+            .replace("G15 H2\n", "");
+        let rep = verify_mutated(no_g15);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_missing_g15_wcs"),
+            "Expected missing G15 H WCS error, got: {:?}",
+            rep.issues
+        );
+
+        // 10. Fanuc G54 WCS or G43 TLO leaked onto Okuma -> CNC-GC02
+        let fanuc_leak = base_nc.replacen("G15 H1 (OKUMA WORK COORDINATE SYSTEM 1)\n", "G54\nG43 H01\nG15 H1\n", 1);
+        let rep = verify_mutated(fanuc_leak);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_fanuc_wcs_on_okuma"),
+            "Expected Fanuc G54 WCS error on Okuma, got: {:?}",
+            rep.issues
+        );
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_fanuc_tlo_on_okuma"),
+            "Expected Fanuc G43 TLO error on Okuma, got: {:?}",
+            rep.issues
+        );
+
+        // 11. Uncancelled CALL OO88 at M06 -> CNC-GC02
+        let uncancelled_oo88 = base_nc.replacen("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)\n", "", 1);
+        let rep = verify_mutated(uncancelled_oo88);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_twp_uncancelled"),
+            "Expected uncancelled CALL OO88 error, got: {:?}",
+            rep.issues
+        );
+
+        // 12. C-axis motion while M147 brake clamped -> CNC-GC02
+        let c_clamped = base_nc.replacen("M147 (CLAMP C-AXIS BRAKE)\n", "M147 (CLAMP C-AXIS BRAKE)\nG00 C90.\n", 1);
+        let rep = verify_mutated(c_clamped);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_rotary_move_while_clamped"),
+            "Expected C-axis clamped move error, got: {:?}",
+            rep.issues
+        );
+
+        // 13. B-axis rotary limit violation -> CNC-GC03
+        let bad_b = base_nc.replacen("PB=90.", "PB=250.", 1);
+        let rep = verify_mutated(bad_b);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC03" && i.rule == "gcode_rotary_limit"),
+            "Expected B-axis rotary limit error, got: {:?}",
+            rep.issues
+        );
+
+        // 14. Milling canned cycle without prior G71 Z return plane -> CNC-GC02
+        let no_g71_ret = base_nc.replacen("G71 Z12. (OKUMA RETURN PLANE)\n", "", 1);
+        let rep = verify_mutated(no_g71_ret);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_okuma_missing_g71_return"),
+            "Expected missing G71 Z return plane error, got: {:?}",
+            rep.issues
+        );
+
+        // 15. Sub-spindle clamp M248 without prior M151 sync -> CNC-GC02
+        let no_sync = base_nc.replace("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)\n", "");
+        let rep = verify_mutated(no_sync);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_transfer_without_sync"),
+            "Expected M248 without M151 sync error, got: {:?}",
+            rep.issues
+        );
+
+        // 16. G141 sub-spindle switch without prior G30 P1 safe retract -> CNC-GC02
+        let no_retract_switch = base_nc.replace("G30 P1 (SAFE RETRACT BEFORE G141 SPINDLE SWITCH)\n", "");
+        let rep = verify_mutated(no_retract_switch);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_g140_g141_no_retract"),
+            "Expected G141 without G30 P1 retract error, got: {:?}",
+            rep.issues
+        );
+
+        // 17. Fanuc M29 injected or Super-NURBS G131 left active at M02 -> CNC-GC02
+        let m29_and_nurbs = base_nc
+            .replacen("G83 X", "M29 S600\nG83 X", 1)
+            .replacen("G130 (SUPER-NURBS OFF)\n", "G131 E0.01\n", 1);
+        let rep = verify_mutated(m29_and_nurbs);
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_m29_on_okuma"),
+            "Expected M29 forbidden on Okuma error, got: {:?}",
+            rep.issues
+        );
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_smoothing_uncancelled"),
+            "Expected uncancelled G131 Super-NURBS error, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn okuma_multus_u3000_rigid_tap_g284_and_mazak_i300s_preserved() {
+        // Verify Mazak INTEGREX i-300S SmoothX remains 100% clean and verified
+        let hub_src = read_drive_hub_example();
+        let m_res = compile_program_full(
+            &hub_src,
+            Some("mazak_integrex_i300s_smoothx"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(m_res.ok, "mazak_integrex_i300s_smoothx failed: {}", m_res.validation.format_human());
+        let m_gcv = m_res.gcode_verification.as_ref().expect("gcv");
+        assert!(m_gcv.ok && m_gcv.sim_collisions_total == 0 && m_gcv.part_gouges_total == 0);
+
+        // Verify Okuma MULTUS U3000 B0 milling rigid tapping emits G71 Z.. + G284 ... M53 + G80 (no M29)
+        let tap_src = r#"clearnc v1
+program "Okuma_MULTUS_Tap_Check" {
+  flavor:   mill_turn
+  units:    metric
+  material: "6061-T6 Aluminum"
+}
+machine {
+  kinematics:           integrex_mill_turn_bc
+  b_limits:             -30deg..210deg
+  c_limits:             -360deg..360deg
+  has_sub_spindle:      true
+  clearance_sphere_rad: 180mm
+}
+stock { form: round_bar, dia: 50mm, stick_out: 80mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+  tool d5       { type: twist_drill, dia: 5mm, flute_len: 25mm, reach: 38mm, max_depth: 28mm, holder_dia: 26mm, holder_len: 36mm }
+  tool tap_m6   { type: rigid_tap, spec: "M6x1.0", lead_threads: 2.5, flute_len: 22mm, reach: 38mm, max_depth: 22mm, holder_dia: 26mm, holder_len: 36mm }
+}
+setup "Op 1 Front Tap" {
+  workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -70mm, sub_spindle: true, sub_jaw_face_z: 120mm }
+  datum { work_offset: G54 }
+  safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, retract_z: 25mm, max_spindle: 3000 rpm, jaw_margin: 3mm, cut_direction: climb }
+  step "Face" {
+    face { tool: od_rough, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+  step "B0 Drill and Tap" {
+    work_plane "Front_B0" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+      drill { tool: d5, at: [(10mm, 0mm)], z_top: 0mm, depth: 14mm, peck: 4mm, speed: 3500 rpm, feed: 300 mm/min, coolant: flood }
+      tap   { tool: tap_m6, at: [(10mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 600 rpm, coolant: flood }
+    }
+  }
+}
+"#;
+        let res = compile_program_full(
+            tap_src,
+            Some("okuma_multus_u3000"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(res.ok, "Okuma MULTUS tap check failed:\n{}", res.validation.format_human());
+        let gcv = res.gcode_verification.as_ref().expect("gcv");
+        assert!(gcv.ok, "Okuma MULTUS tap gcode_verify failed: {:?}", gcv.issues);
+        assert_eq!(gcv.sim_collisions_total, 0);
+        assert_eq!(gcv.part_gouges_total, 0);
+        let nc = match res.gcode.as_ref().expect("gcode") {
+            CompiledGcode::Setups(m) => m.get("setup_1").expect("setup_1").clone(),
+            CompiledGcode::Single(s) => s.clone(),
+        };
+        assert!(nc.contains("G71 Z"), "Expected G71 Z return plane before G284");
+        assert!(nc.contains("G284 X10. Y0. Z-10."), "Expected Okuma G284 rigid tap cycle");
+        assert!(!nc.contains("M29"), "Must not emit Fanuc M29 on Okuma OSP");
     }
 }

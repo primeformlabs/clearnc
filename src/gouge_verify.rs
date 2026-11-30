@@ -124,6 +124,8 @@ struct ParsedGougeLine {
     lims: Option<f64>,
     /// Siemens quoted named tool word (`T="ENDMILL_10"`).
     named_tool: Option<String>,
+    /// Okuma OSP macro/subprogram call (e.g. `CALL OO88 PX=.. PY=.. PZ=..`).
+    has_okuma_call: bool,
 }
 
 impl ParsedGougeLine {
@@ -135,6 +137,7 @@ impl ParsedGougeLine {
             && self.cr.is_none()
             && self.lims.is_none()
             && self.named_tool.is_none()
+            && !self.has_okuma_call
     }
 
     fn has_siemens_keyword(&self, kw: &str) -> bool {
@@ -309,6 +312,26 @@ fn parse_gouge_line(line: &str) -> ParsedGougeLine {
         } else {
             code.push(ch);
         }
+    }
+
+    let code_trim = code.trim();
+    if code_trim.is_empty() {
+        return out;
+    }
+    let code_upper = code_trim.to_ascii_uppercase();
+    // Okuma OSP subprogram/macro call (`CALL OO88 PX=.. PY=.. PZ=.. PH=1 PA=.. PB=.. PC=..`)
+    if code_upper == "CALL" || code_upper.starts_with("CALL ") {
+        out.has_okuma_call = true;
+        return out;
+    }
+    // Standalone Okuma/ISO program label (`O0001`, `OMAIN`, `OPART1`) — never parse trailing digits as T/X/Z words.
+    if code_upper.starts_with('O')
+        && !code_upper.contains(char::is_whitespace)
+        && code_upper[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return out;
     }
 
     let bytes = code.as_bytes();
@@ -735,6 +758,7 @@ fn find_gcode_line_in_step(
             || parsed.has_siemens_keyword("SUPA")
             || parsed.has_siemens_keyword("MCALL")
             || !parsed.cycle_calls.is_empty()
+            || parsed.has_okuma_call
         {
             continue;
         }
@@ -748,7 +772,11 @@ fn find_gcode_line_in_step(
                     let g = v.round() as i32;
                     if matches!(g, 1 | 2 | 3) {
                         saw_motion = true;
-                    } else if matches!(g, 5 | 28 | 30 | 53 | 187 | 234 | 254 | 255) {
+                    } else if matches!(
+                        g,
+                        5 | 28 | 30 | 53 | 71 | 77 | 78 | 130 | 131 | 140 | 141 | 169 | 170
+                            | 187 | 234 | 254 | 255 | 274 | 284
+                    ) {
                         skip = true;
                     }
                 }
@@ -1665,7 +1693,8 @@ fn replay_mill3_gcode_gouges(
         let has_trafoof = parsed.has_siemens_keyword("TRAFOOF");
         let has_diam = parsed.has_siemens_keyword("DIAMON") || parsed.has_siemens_keyword("DIAMOF");
 
-        let mut skip_line = has_supa || has_trafoof || has_diam || parsed.lims.is_some();
+        let mut skip_line =
+            has_supa || has_trafoof || has_diam || parsed.lims.is_some() || parsed.has_okuma_call;
 
         // Siemens MCALL / CYCLE81–CYCLE89 / CYCLE832 / CYCLE800 / TRAORI handling
         if parsed.cycle_calls.iter().any(|c| is_siemens_drilling_cycle(c)) {
@@ -1721,8 +1750,8 @@ fn replay_mill3_gcode_gouges(
                     let g = val.round() as i32;
                     match g {
                         0 | 1 | 2 | 3 => motion_mode = g,
-                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 70 | 71 | 130 | 131 | 187
-                        | 234 | 254 | 255 => skip_line = true,
+                        4 | 5 | 10 | 28 | 30 | 33 | 53 | 70 | 71 | 130 | 131 | 140 | 141 | 169
+                        | 170 | 187 | 234 | 254 | 255 => skip_line = true,
                         68 => {
                             g68_active = true;
                             skip_line = true;
@@ -1735,16 +1764,18 @@ fn replay_mill3_gcode_gouges(
                         80 => motion_mode = 80,
                         90 => abs_mode = true,
                         91 => abs_mode = false,
+                        // Brother Speedio G100 concurrent ATC + rapid position: loads staged tool
+                        // and updates current XYZ in rapid mode (never a contour cut).
                         100 => {
                             has_m06 = true;
-                            skip_line = true;
+                            motion_mode = 0;
                         }
                         _ => {}
                     }
                 }
                 'M' => match val.round() as i32 {
                     6 => has_m06 = true,
-                    29 => skip_line = true,
+                    29 | 298 | 299 => skip_line = true,
                     _ => {}
                 },
                 'T' => {
@@ -2071,7 +2102,8 @@ fn replay_lathe_gcode_gouges(
 
         let has_supa = parsed.has_siemens_keyword("SUPA");
         let has_mcall = parsed.has_siemens_keyword("MCALL");
-        let mut skip_line = has_supa || parsed.has_siemens_keyword("TRAFOOF");
+        let mut skip_line =
+            has_supa || parsed.has_siemens_keyword("TRAFOOF") || parsed.has_okuma_call;
 
         // Siemens MCALL / CYCLE81–CYCLE89 (centerline tapping/drilling) / CYCLE832 / CYCLE99 / CYCLE951 / CYCLE952
         if parsed.cycle_calls.iter().any(|c| is_siemens_drilling_cycle(c)) {
@@ -2125,8 +2157,10 @@ fn replay_lathe_gcode_gouges(
                             skip_line = true;
                         }
                         // Non-contour/cycle/home/smoothing blocks (includes Haas 1-line G74,
-                        // G53 home, G187/G234/G254/G255, Siemens G71 metric / G75 home, Fanuc G70..G76/G92)
-                        4 | 5 | 28 | 30 | 50 | 53 | 70..=76 | 92 | 187 | 234 | 254 | 255 => {
+                        // G53 home, G187/G234/G254/G255, Siemens G71 metric / G75 home,
+                        // Okuma G71 threading / G140/G141 spindle select / G169/G170, Fanuc G70..G76/G92)
+                        4 | 5 | 28 | 30 | 50 | 53 | 70..=76 | 92 | 140 | 141 | 169 | 170 | 187
+                        | 234 | 254 | 255 => {
                             skip_line = true;
                         }
                         _ => {}
@@ -2373,6 +2407,35 @@ mod tests {
         assert_eq!(decode_lathe_tool_station(1204), 12);
         assert_eq!(decode_lathe_tool_station(10201), 2);
         assert_eq!(decode_lathe_tool_station(10101), 1);
+        assert_eq!(decode_lathe_tool_station(404), 4);
+        assert_eq!(decode_lathe_tool_station(121212), 12);
+
+        // Okuma OSP `.min` header, alphanumeric O-label, CALL OO88, G15/G56/G131/G284/G140
+        assert!(parse_gouge_line("$DRIVE_SHAFT.MIN%").is_empty());
+        assert!(parse_gouge_line("OPART1 (OKUMA ALPHA LABEL)").is_empty());
+        let oo88 = parse_gouge_line("CALL OO88 PX=10. PY=20. PZ=-5. PH=1 PA=90. PB=0. PC=0.");
+        assert!(oo88.has_okuma_call);
+        assert!(oo88.words.is_empty());
+
+        let g15_rapid = parse_gouge_line("G00 G90 G15 H1 X25. Y-10. S8000 M03");
+        assert!(g15_rapid.words.contains(&('G', 15.0)));
+        assert!(g15_rapid.words.contains(&('X', 25.0)));
+        assert!(g15_rapid.words.contains(&('Y', -10.0)));
+
+        let g284 = parse_gouge_line("G284 X25. Y25. Z-20. R3. F1000. M53");
+        assert!(g284.words.contains(&('G', 284.0)));
+
+        // Brother Speedio M06 T01, G77 rigid tap, M298/M299, G100 concurrent ATC
+        let b_atc = parse_gouge_line("M06 T02 (BROTHER ATC)");
+        assert!(b_atc.words.contains(&('M', 6.0)));
+        assert!(b_atc.words.contains(&('T', 2.0)));
+        let b_g77 = parse_gouge_line("G99 G77 X10. Y20. Z-15. R2. I1.25 Q5.");
+        assert!(b_g77.words.contains(&('G', 77.0)));
+        assert!(b_g77.words.contains(&('I', 1.25)));
+        let b_g100 = parse_gouge_line("G100 T02 X100. Y50. G43 H02 Z50. S12000 M03");
+        assert!(b_g100.words.contains(&('G', 100.0)));
+        assert!(b_g100.words.contains(&('T', 2.0)));
+        assert!(b_g100.words.contains(&('X', 100.0)));
     }
 
     #[test]

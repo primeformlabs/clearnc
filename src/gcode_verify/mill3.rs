@@ -247,8 +247,8 @@ fn replay_and_verify_mill_setup(
 
     let mut saw_o = false;
     let mut saw_siemens_header = false;
+    let mut saw_okuma_header = false;
     let mut saw_m30 = false;
-    let mut metric_g21 = false;
     let mut plane_g17 = false;
     let mut abs_g90 = false;
     let mut active_work_offset: Option<String> = None;
@@ -263,12 +263,14 @@ fn replay_and_verify_mill_setup(
     let mut active_tool_name: Option<String> = None;
     let mut h_active = false;
     let mut spindle_on = false;
+    let mut active_spindle_s: f64 = 0.0;
     let mut tsc_stopped_spindle: Option<i32> = None;
     let mut feed: Option<f64> = None;
     let mut motion_mode: Option<i32> = None;
     let mut m29_pending = false;
     let mut in_canned_cycle = false;
     let mut active_siemens_mcall: Option<SiemensMcallCycle> = None;
+    let mut okuma_g71_z: Option<f64> = None;
     let mut z_at_home = false;
 
     let machine_profile = crate::machines::resolve_machine(controller);
@@ -279,10 +281,16 @@ fn replay_and_verify_mill_setup(
     let is_siemens = dialect == ControllerDialect::Siemens840d;
     let is_haas = dialect == ControllerDialect::HaasNgc;
     let is_syntec = dialect == ControllerDialect::SyntecMill;
+    let is_brother = dialect == ControllerDialect::BrotherSpeedio;
+    let is_okuma = dialect == ControllerDialect::OkumaOsp;
+    // Okuma OSP defaults to machine parameter mm (G21 is optional on OSP-P300M/P500)
+    let mut metric_g21 = is_okuma;
     let smoothing_lbl = match dialect {
         ControllerDialect::MazakEia => "G05 P2",
         ControllerDialect::Siemens840d => "CYCLE832",
         ControllerDialect::HaasNgc => "G187",
+        ControllerDialect::BrotherSpeedio => "M298 / G05.1",
+        ControllerDialect::OkumaOsp => "G131 Super-NURBS",
         _ => "G05 / G05.1",
     };
     let syntax = DialectSyntax::from_dialect(dialect);
@@ -328,6 +336,10 @@ fn replay_and_verify_mill_setup(
         }
         if pl.is_siemens_header {
             saw_siemens_header = true;
+            continue;
+        }
+        if pl.is_okuma_header {
+            saw_okuma_header = true;
             continue;
         }
         if is_siemens && pl.has_paren_comment {
@@ -409,11 +421,127 @@ fn replay_and_verify_mill_setup(
             }
         }
 
-        if let Some(f) = pl.f {
-            feed = Some(f);
+        // Okuma OSP-M forbidden Fanuc codes
+        if is_okuma {
+            if pl.has_g(43) || pl.has_g(49) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc tool length offset G43/G49 is invalid on Okuma OSP-M (use G56 H<n> and G53).".into(),
+                    hint: Some("Activate Z tool length offset with G56 H<n> and cancel with G53 on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.g_codes.iter().any(|g| matches!(g, 54 | 55 | 57 | 58 | 59)) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc work offset G54-G59 is invalid on Okuma OSP-M (use G15 H<n> for Work Coordinate System).".into(),
+                    hint: Some("Use G15 H1..H200 for work coordinate systems on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_g(84) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc G84 rigid tap is invalid on Okuma OSP-M native profile (use G71 Z<ret> + G284 ... M53).".into(),
+                    hint: Some("Emit G71 Z<ret> followed by G284 ... M53 and G80 on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_m(29) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc rigid tap sync M29 is invalid on Okuma OSP-M (G284 synchronizes natively without M29).".into(),
+                    hint: Some("Remove M29 before G284 on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
         }
 
-        // Rigid tap M29 checks across dialects
+        // Brother Speedio forbidden codes & smoothing M298/M299
+        if is_brother {
+            if pl.has_m(29) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc rigid tap sync M29 is invalid on Brother Speedio (use native G77/G78 without M29).".into(),
+                    hint: Some("Remove M29 and use G99 G77 ... I<pitch> S<rpm> on Brother Speedio.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_g(84) {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Fanuc G84 rigid tap is invalid on Brother Speedio native profile (use G77/G78 with I pitch and no F word).".into(),
+                    hint: Some("Use Brother-native G77 (RH) or G78 (LH) synchronized tapping.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.has_m(298) {
+                match pl.l {
+                    Some(0) => g05_active = false,
+                    Some(l) if l > 0 => g05_active = true,
+                    _ => {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_unsafe_modal_state".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: "Brother M298 High-Accuracy mode requires a non-negative L level (L0=off, L1..L7=on).".into(),
+                            hint: Some("Emit M298 L0 to turn off or M298 L1..L7 to enable smoothing.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            if pl.has_m(299) {
+                g05_active = false;
+                continue;
+            }
+        }
+
+        if let Some(s) = pl.s {
+            active_spindle_s = s;
+        }
+        // Do not overwrite cutting feedrate from Okuma G131 upper-feed limit or Brother G77/G78
+        if let Some(f) = pl.f {
+            if !(is_okuma && pl.has_g(131)) && !(is_brother && (pl.has_g(77) || pl.has_g(78))) {
+                feed = Some(f);
+            }
+        }
+
+        // Rigid tap M29 checks across ISO dialects
         if pl.has_m(29) {
             if is_haas {
                 issues.push(GcodeVerifyIssue {
@@ -427,7 +555,7 @@ fn replay_and_verify_mill_setup(
                     setup_index: Some(setup_idx),
                     source_line: None,
                 });
-            } else if !is_siemens {
+            } else if !is_siemens && !is_brother && !is_okuma {
                 if pl.has_g(84) {
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC02".into(),
@@ -469,6 +597,7 @@ fn replay_and_verify_mill_setup(
         }
         if pl.has_m(5) {
             spindle_on = false;
+            active_spindle_s = 0.0;
             tsc_stopped_spindle = None;
         }
         // Haas NGC TSC spindle interlock: BOTH M88 and M89 stop the spindle!
@@ -483,7 +612,8 @@ fn replay_and_verify_mill_setup(
             }
         }
 
-        if pl.has_m(30) {
+        let is_prog_end = pl.has_m(30) || (is_okuma && pl.has_m(2));
+        if is_prog_end {
             saw_m30 = true;
             if in_canned_cycle {
                 issues.push(GcodeVerifyIssue {
@@ -769,13 +899,118 @@ fn replay_and_verify_mill_setup(
                 90 => abs_g90 = true,
                 91 => abs_g90 = false,
                 49 => h_active = false,
-                54..=59 => active_work_offset = Some(format!("G{g}")),
+                54..=59 if !is_okuma => active_work_offset = Some(format!("G{g}")),
                 80 => {
                     in_canned_cycle = false;
+                    okuma_g71_z = None;
                     motion_mode = Some(80);
                 }
-                0 | 1 | 2 | 3 | 84 => motion_mode = Some(g),
+                0 | 1 | 2 | 3 | 84 | 77 | 78 | 284 | 274 => motion_mode = Some(g),
                 _ => {}
+            }
+        }
+
+        // Okuma OSP-M native work offset (`G15 H1..H200`), tool length (`G56 H..` / `G53`),
+        // safe home (`G30 P1`), Super-NURBS (`G131`/`G130`), and canned-cycle return plane (`G71 Z..`)
+        if is_okuma {
+            if pl.has_g(15) {
+                if let Some(h) = pl.h.filter(|&v| (1..=200).contains(&v)) {
+                    active_work_offset = Some(match h {
+                        1 => "G54".into(),
+                        2 => "G55".into(),
+                        3 => "G56".into(),
+                        4 => "G57".into(),
+                        5 => "G58".into(),
+                        6 => "G59".into(),
+                        other => format!("G15 H{other}"),
+                    });
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "Okuma G15 work coordinate system requires a valid positive H register (H1..H200).".into(),
+                        hint: Some("Emit G15 H1..H200 to select a Work Coordinate System on Okuma OSP-M.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                continue;
+            }
+            if pl.has_g(56) {
+                if let Some(h) = pl.h.filter(|&v| v > 0) {
+                    h_active = true;
+                    if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events.last_mut() {
+                        if ev_h.is_none() {
+                            *ev_h = Some(h as usize);
+                        }
+                    }
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "Okuma G56 Z-axis tool length offset is missing a valid positive H register.".into(),
+                        hint: Some("Emit G56 H<offset> immediately after T<tool> M06 on Okuma OSP-M.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                continue;
+            }
+            if pl.has_g(53) {
+                h_active = false;
+                continue;
+            }
+            if pl.has_g(30) {
+                z_at_home = true;
+                cur_z = retract_z;
+                continue;
+            }
+            if pl.has_g(131) {
+                if let Some(e_tol) = pl.e {
+                    if e_tol <= 0.0 {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_unsafe_modal_state".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: "Okuma G131 Super-NURBS E tolerance must be strictly positive.".into(),
+                            hint: None,
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                }
+                g05_active = true;
+                continue;
+            }
+            if pl.has_g(130) {
+                g05_active = false;
+                continue;
+            }
+            if pl.has_g(71) {
+                if let Some(z_ret) = pl.z {
+                    okuma_g71_z = Some(z_ret);
+                } else {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: "Okuma G71 canned-cycle return plane block is missing a Z<level> word.".into(),
+                        hint: Some("Emit G71 Z<return_height> immediately before G284/G81/G83 on Okuma OSP-M.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                continue;
             }
         }
 
@@ -888,8 +1123,8 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // G28 home return & G53 machine-coordinate safe Z home (Haas NGC)
-        if pl.has_g(28) || pl.has_g(53) {
+        // G28 home return & G53 machine-coordinate safe Z home (Haas NGC; Okuma G53 handled above)
+        if pl.has_g(28) || (!is_okuma && pl.has_g(53)) {
             if pl.z.is_some() {
                 z_at_home = true;
                 cur_z = retract_z;
@@ -965,9 +1200,9 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // G43 tool length offset (ISO/Fanuc/Haas/Mazak/Mitsubishi/Syntec)
-        if pl.has_g(43) {
-            if !is_siemens {
+        // G43 tool length offset (ISO/Fanuc/Haas/Mazak/Mitsubishi/Syntec/Brother; not Siemens/Okuma)
+        if pl.has_g(43) && !(is_brother && pl.has_g(100)) {
+            if !is_siemens && !is_okuma {
                 if let Some(h) = pl.h.filter(|&v| v > 0) {
                     h_active = true;
                     if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events.last_mut() {
@@ -988,6 +1223,77 @@ fn replay_and_verify_mill_setup(
                         source_line: None,
                     });
                 }
+            }
+            continue;
+        }
+
+        // Brother Speedio G100 concurrent ATC block
+        if is_brother && pl.has_g(100) {
+            let disallowed_m = pl
+                .m_codes
+                .iter()
+                .copied()
+                .find(|&m| !matches!(m, 3 | 4 | 8));
+            if let Some(bm) = disallowed_m {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Brother G100 concurrent ATC block contains disallowed M{bm:02} code."),
+                    hint: Some("Do not embed M00/M06/M29/M30 inside a Brother G100 concurrent ATC block.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if let Some(t_num) = pl.t.filter(|&v| v > 0).map(|v| v as usize) {
+                active_tool_t = Some(t_num);
+                let h_opt = pl.h.filter(|&v| v > 0).map(|v| v as usize);
+                if let Some(hv) = h_opt {
+                    if hv != t_num {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_unsafe_modal_state".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: format!("Brother G100 block has mismatched H{hv:02} vs T{t_num:02}."),
+                            hint: Some("Match G43 H<n> with T<n> on Brother G100 concurrent ATC blocks.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    h_active = true;
+                } else {
+                    h_active = false;
+                }
+                active_tool_name = resolve_tool_name(t_num, &pl.comments, pocket_map, all_tool_names);
+                events.push(MillReplayEvent::ToolChange {
+                    line: line_no,
+                    t: t_num,
+                    h: h_opt,
+                });
+                if let (Some(nx), Some(ny)) = (pl.x, pl.y) {
+                    cur_x = nx;
+                    cur_y = ny;
+                }
+                if let Some(nz) = pl.z {
+                    cur_z = nz;
+                    z_at_home = false;
+                }
+            } else {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G100 concurrent ATC block is missing a valid positive T<tool> number.".into(),
+                    hint: Some("Specify T<tool> on every G100 concurrent ATC block.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
             }
             continue;
         }
@@ -1061,6 +1367,8 @@ fn replay_and_verify_mill_setup(
             if !z_at_home {
                 let retract_hint = if is_siemens {
                     "SUPA G00 Z0. D0"
+                } else if is_okuma {
+                    "G30 P1"
                 } else if is_haas {
                     "G53 G00 Z0. or G91 G28 Z0."
                 } else {
@@ -1099,6 +1407,7 @@ fn replay_and_verify_mill_setup(
             } else {
                 active_tool_t = Some(t_num);
                 h_active = false;
+                okuma_g71_z = None;
                 let mut inline_d_h: Option<usize> = None;
                 if is_siemens {
                     if let Some(d_val) = pl.d {
@@ -1186,6 +1495,231 @@ fn replay_and_verify_mill_setup(
                 meta: json!({ "reason": reason }),
                 ..Default::default()
             });
+            continue;
+        }
+
+        // Brother Speedio native synchronized rigid tapping (`G77` RH / `G78` LH)
+        if pl.has_g(77) || pl.has_g(78) {
+            in_canned_cycle = true;
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Brother rigid tap cycle G77/G78 executed while {smoothing_lbl} high-speed smoothing is active."),
+                    hint: Some("Cancel smoothing with M298 L0 / M299 and G05.1 Q0 before G77/G78.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if pl.f.is_some() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G77/G78 rigid tap must NOT carry an F feed word (Brother synchronizes natively from S + I/J and alarms on F).".into(),
+                    hint: Some("Remove the F word from G77/G78 and specify pitch with I<mm> (G21) or J<TPI> (G20).".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            let tap_s = pl.s.unwrap_or(active_spindle_s);
+            if tap_s <= 0.0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G77/G78 rigid tap requires an active positive spindle speed S > 0.".into(),
+                    hint: Some("Command S<rpm> > 0 before or on the G77/G78 rigid tap block.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            let pitch_opt = pl.i.filter(|&v| v > 0.0).or_else(|| pl.j.filter(|&v| v > 0.0));
+            if pitch_opt.is_none() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G77/G78 rigid tap is missing a positive pitch word (I<mm> in metric or J<TPI> in inch).".into(),
+                    hint: Some("Specify thread pitch with I<pitch_mm> on G77/G78.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !abs_g90 || !metric_g21 || !plane_g17 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G77/G78 rigid tap executed without G21/G17/G90 safety modes active.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !h_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Brother G77/G78 rigid tap executed without active G43 H.. tool length offset.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
+            let tx = pl.x.unwrap_or(cur_x);
+            let ty = pl.y.unwrap_or(cur_y);
+            let tz = pl.z.unwrap_or(cur_z);
+            let r_plane = pl.r.unwrap_or(cur_z);
+            z_at_home = false;
+
+            events.push(MillReplayEvent::Tap {
+                line: line_no,
+                x: tx,
+                y: ty,
+                z: tz,
+                r: r_plane,
+            });
+            sim_moves.push(Move {
+                kind: "cycle_tap".into(),
+                x: Some(tx),
+                y: Some(ty),
+                z: Some(tz),
+                feed: Some((tap_s * pitch_opt.unwrap_or(1.0)).max(1.0)),
+                tool_name: active_tool_name.clone(),
+                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "tap".into(),
+                source_line: line_no,
+                meta: json!({ "r_plane_mm": r_plane }),
+                ..Default::default()
+            });
+            cur_x = tx;
+            cur_y = ty;
+            cur_z = r_plane;
+            continue;
+        }
+
+        // Okuma OSP-M native synchronized rigid tapping (`G71 Z..` + `G284`/`G274` ... `M53`/`M54`)
+        if pl.has_g(284) || pl.has_g(274) {
+            in_canned_cycle = true;
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Okuma rigid tap G284/G274 executed while {smoothing_lbl} smoothing is active."),
+                    hint: Some("Cancel Super-NURBS with G130 before G284/G274.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if okuma_g71_z.is_none() {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Okuma G284/G274 synchronized tapping requires a preceding G71 Z<return_level> block.".into(),
+                    hint: Some("Emit G71 Z<return_height> immediately before G284/G274 on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !abs_g90 || !plane_g17 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Okuma G284/G274 rigid tap executed without G17/G90 safety modes active.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !h_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Okuma G284/G274 rigid tap executed without active G56 H.. tool length offset.".into(),
+                    hint: Some("Activate tool length offset with G56 H<n> after T.. M06 on Okuma OSP-M.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if feed.unwrap_or(0.0) <= 0.0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Okuma G284/G274 rigid tap has missing or zero feedrate F value.".into(),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
+            let tx = pl.x.unwrap_or(cur_x);
+            let ty = pl.y.unwrap_or(cur_y);
+            let tz = pl.z.unwrap_or(cur_z);
+            let r_plane = pl.r.unwrap_or(cur_z);
+            z_at_home = false;
+
+            events.push(MillReplayEvent::Tap {
+                line: line_no,
+                x: tx,
+                y: ty,
+                z: tz,
+                r: r_plane,
+            });
+            sim_moves.push(Move {
+                kind: "cycle_tap".into(),
+                x: Some(tx),
+                y: Some(ty),
+                z: Some(tz),
+                feed,
+                tool_name: active_tool_name.clone(),
+                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "tap".into(),
+                source_line: line_no,
+                meta: json!({ "r_plane_mm": r_plane }),
+                ..Default::default()
+            });
+            cur_x = tx;
+            cur_y = ty;
+            cur_z = if pl.has_m(53) {
+                okuma_g71_z.unwrap_or(r_plane)
+            } else {
+                r_plane
+            };
             continue;
         }
 
@@ -1324,8 +1858,12 @@ fn replay_and_verify_mill_setup(
         }
 
         // Standard motion blocks: G00, G01, G02, G03 (and Siemens MCALL hole execution blocks)
+        // Bare modal-setting headers like `G00 G17 G21 G40 G49 G80 G90 G94` have no axis words and do not emit motion.
         let is_motion_g = pl.g_codes.iter().any(|g| matches!(g, 0 | 1 | 2 | 3));
-        if is_motion_g || (pl.has_axis_word() && matches!(motion_mode, Some(0 | 1 | 2 | 3))) {
+        let has_motion_target = pl.has_axis_word()
+            || (pl.g_codes.iter().any(|g| matches!(g, 2 | 3))
+                && (pl.i.is_some() || pl.j.is_some() || pl.r.is_some() || pl.cr.is_some()));
+        if has_motion_target && (is_motion_g || matches!(motion_mode, Some(0 | 1 | 2 | 3))) {
             let mode = pl
                 .g_codes
                 .iter()
@@ -1615,6 +2153,8 @@ fn replay_and_verify_mill_setup(
                 if active_tool_t.is_none() || !h_active {
                     let (off_lbl, off_hint) = if is_siemens {
                         ("D1..D9 cutting edge offset", "Activate cutting edge offset (D1) after T.. M6 before cutting on Siemens SINUMERIK.")
+                    } else if is_okuma {
+                        ("G56 H.. tool length offset", "Activate Z tool length compensation (G56 H..) after tool change before cutting on Okuma OSP-M.")
                     } else {
                         ("G43 tool length offset", "Activate tool length compensation (G43 H..) after tool change before cutting.")
                     };
@@ -1777,6 +2317,20 @@ fn replay_and_verify_mill_setup(
                 source_line: None,
             });
         }
+    } else if is_okuma {
+        if !saw_okuma_header && !saw_o {
+            issues.push(GcodeVerifyIssue {
+                code: "CNC-GC01".into(),
+                severity: Severity::Error,
+                rule: "gcode_syntax_error".into(),
+                program_key: program_key.into(),
+                gcode_line: 1,
+                message: "Okuma OSP program is missing a '$<NAME>.MIN%' or O<number> header.".into(),
+                hint: None,
+                setup_index: Some(setup_idx),
+                source_line: None,
+            });
+        }
     } else if !saw_o {
         issues.push(GcodeVerifyIssue {
             code: "CNC-GC01".into(),
@@ -1791,13 +2345,14 @@ fn replay_and_verify_mill_setup(
         });
     }
     if !saw_m30 {
+        let end_code = if is_okuma { "M02" } else { "M30" };
         issues.push(GcodeVerifyIssue {
             code: "CNC-GC01".into(),
             severity: Severity::Error,
             rule: "gcode_syntax_error".into(),
             program_key: program_key.into(),
             gcode_line: lines.len().max(1),
-            message: "G-code program is missing an M30 program-end block.".into(),
+            message: format!("G-code program is missing an {end_code} program-end block."),
             hint: None,
             setup_index: Some(setup_idx),
             source_line: None,
@@ -2702,6 +3257,421 @@ mod tests {
         for file in mill_examples {
             let src = read_example(file);
             for ctrl in ["siemens_828d_mill", "syntec_21ma_vmc", "haas_vf4ss"] {
+                let res = compile_program_full(&src, Some(ctrl), None, None, Some(true), Some("standard"));
+                assert!(
+                    res.ok,
+                    "{file} on {ctrl} failed:\n{}",
+                    res.validation.format_human()
+                );
+                let gcv = res.gcode_verification.expect("gcv");
+                assert!(
+                    gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+                    "{file} on {ctrl} failed gcode_verify: {:?}",
+                    gcv.issues
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave2_all_eight_new_mill3_machines_compile_simulate_and_verify_cleanly() {
+        let new_ids = [
+            "brother_speedio_s700xd1",
+            "okuma_genos_m560v",
+            "makino_a51nx",
+            "bfw_bmv45_plus_siemens",
+            "bfw_bmv60_plus_siemens",
+            "jyoti_px20_siemens",
+            "lmw_jv55_siemens",
+            "ace_micromatic_mcv450_m80",
+        ];
+
+        for id in new_ids {
+            let m = crate::machines::resolve_machine_for_flavor(id, "mill_3axis")
+                .unwrap_or_else(|e| panic!("Wave 2 machine '{id}' missing: {e}"));
+            crate::machines::validate_machine_profile(&m)
+                .unwrap_or_else(|errs| panic!("Wave 2 machine '{id}' invalid: {errs:?}"));
+            assert_eq!(m.certification, crate::machines::CertificationTier::ControllerVerified);
+            if id == "okuma_genos_m560v" {
+                assert_eq!(m.file_extension(), ".min");
+            } else if id.ends_with("_siemens") {
+                assert_eq!(m.file_extension(), ".mpf");
+            } else {
+                assert_eq!(m.file_extension(), ".nc");
+            }
+            if id == "brother_speedio_s700xd1" {
+                assert_eq!(m.kinematics.y_travel_mm, 450.0, "Brother S700Xd1 Y travel must be 450 mm");
+            }
+            if id == "makino_a51nx" {
+                assert_eq!(m.kinematics.archetype, "hmc_4axis_b");
+                assert_eq!(m.kinematics.b_limits_deg, Some([-360.0, 360.0]));
+            }
+        }
+
+        let src = read_example("sensor_bracket_mill3.cnc");
+        for id in new_ids {
+            let res = compile_program_full(&src, Some(id), None, None, Some(true), Some("standard"));
+            assert!(
+                res.ok,
+                "Wave 2 machine '{id}' failed compilation:\n{}",
+                res.validation.format_human()
+            );
+            let sim = res.simulation.as_ref().expect("sim");
+            assert_eq!(sim.collision_count, 0, "machine '{id}' had sim collisions: {:?}", sim.collisions);
+            let gcv = res.gcode_verification.as_ref().expect("gcv");
+            assert!(
+                gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+                "machine '{id}' failed verification: {:?}",
+                gcv.issues
+            );
+            assert!(gcv.max_deviation_mm <= 0.005, "machine '{id}' deviation too high: {}", gcv.max_deviation_mm);
+
+            let nc = match res.gcode.as_ref().expect("gcode") {
+                CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+                CompiledGcode::Single(s) => s.clone(),
+            };
+            match id {
+                "brother_speedio_s700xd1" => {
+                    assert!(nc.contains("M298 L0"), "Brother must emit M298 L0 header reset");
+                    assert!(nc.contains("M298 L2"), "Brother must emit M298 L2 smoothing ON");
+                    assert!(nc.contains("M299"), "Brother must emit M299 smoothing cancel");
+                    assert!(nc.contains("M06 T01"), "Brother must emit M06 T.. tool change");
+                    assert!(nc.contains("G99 G77"), "Brother must emit G99 G77 native rigid tap");
+                    assert!(!nc.contains("M29 "), "Brother must NOT emit M29");
+                    assert!(!nc.contains("G84"), "Brother must NOT emit G84");
+                    for line in nc.lines().filter(|l| l.contains("G77")) {
+                        assert!(line.contains("I1."), "Brother G77 must include I<pitch>: {line}");
+                        assert!(line.contains("S800"), "Brother G77 must include S<rpm>: {line}");
+                        assert!(!line.contains(" F"), "Brother G77 must NEVER emit F word: {line}");
+                    }
+                }
+                "okuma_genos_m560v" => {
+                    assert!(nc.contains("$SENSOR_BRACKET_VMC_S1.MIN%"), "Okuma must emit $...MIN% header");
+                    assert!(nc.contains("G15 H1"), "Okuma must emit G15 H1 work offset");
+                    assert!(nc.contains("G56 H01"), "Okuma must emit G56 H.. tool length offset");
+                    assert!(nc.contains("G53"), "Okuma must emit G53 tool length cancel");
+                    assert!(nc.contains("G30 P1"), "Okuma must emit G30 P1 safe home");
+                    assert!(nc.contains("G131 "), "Okuma must emit G131 Super-NURBS ON");
+                    assert!(nc.contains("G130"), "Okuma must emit G130 Super-NURBS OFF");
+                    assert!(nc.contains("G71 Z"), "Okuma must emit G71 Z.. return plane");
+                    assert!(nc.contains("G284 "), "Okuma must emit G284 synchronized tap");
+                    assert!(nc.contains("M53"), "Okuma G284 must emit M53 return-to-G71");
+                    assert!(nc.contains("\nM02\n"), "Okuma must emit M02 program end");
+                    assert!(!nc.contains("G43 "), "Okuma must NOT emit Fanuc G43");
+                    assert!(!nc.contains("G54"), "Okuma must NOT emit Fanuc G54 WCS");
+                    assert!(!nc.contains("G84"), "Okuma must NOT emit Fanuc G84");
+                    assert!(!nc.contains("M29 "), "Okuma must NOT emit Fanuc M29");
+                }
+                "makino_a51nx" => {
+                    assert!(nc.contains("G05.1 Q1"), "Makino a51nx must emit SGI.5 G05.1 Q1");
+                    assert!(nc.contains("G05.1 Q0"), "Makino a51nx must cancel G05.1 Q0");
+                    assert!(nc.contains("M29 S"), "Makino a51nx must emit M29 rigid tap");
+                }
+                "ace_micromatic_mcv450_m80" => {
+                    assert!(nc.contains("G52 X0. Y0. Z0."), "Ace MCV-450 M80 must emit G52 safety reset");
+                    assert!(nc.contains(",R1"), "Ace MCV-450 M80 must emit ,R1 rigid tap");
+                }
+                _ => {
+                    assert!(nc.contains("%_N_"), "{id} must emit %_N_..._MPF header");
+                    assert!(nc.contains("G71"), "{id} must emit Siemens G71");
+                    assert!(nc.contains("SUPA G00 Z0. D0"), "{id} must emit SUPA G00 Z0. D0");
+                    assert!(nc.contains("CYCLE832("), "{id} must emit CYCLE832");
+                    assert!(nc.contains("MCALL CYCLE84("), "{id} must emit MCALL CYCLE84");
+                }
+            }
+        }
+
+        // Verify Okuma M51/M50 TSC coolant emission
+        let tsc_src = src.replacen("coolant:     flood", "coolant:     through_spindle", 1);
+        let tsc_res = compile_program_full(&tsc_src, Some("okuma_genos_m560v"), None, None, Some(true), Some("standard"));
+        assert!(tsc_res.ok, "Okuma TSC compile failed");
+        let tsc_nc = match tsc_res.gcode.as_ref().expect("gcode") {
+            CompiledGcode::Setups(m) => m["setup_1"].clone(),
+            CompiledGcode::Single(s) => s.clone(),
+        };
+        assert!(tsc_nc.contains("M51 (THROUGH-SPINDLE COOLANT ON)"), "Okuma OSP-M must emit M51 for TSC ON");
+        assert!(tsc_nc.contains("M50 (THROUGH-SPINDLE COOLANT OFF)"), "Okuma OSP-M must emit M50 for TSC OFF");
+    }
+
+    #[test]
+    fn brother_speedio_defect_injection_rejects_f_word_m29_missing_pitch_and_m298_leak() {
+        let src = read_example("sensor_bracket_mill3.cnc");
+        let (opt_prog, plan, nc_map) = compile_mill3_fixture(&src, "brother_speedio_s700xd1");
+
+        // 1. F word injected on G77 -> MUST REJECT (Brother syntax alarm!)
+        let mut g77_with_f = nc_map.clone();
+        g77_with_f.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("I1. S800", "I1. F800. S800", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(g77_with_f),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("F feed word")),
+            "Expected Brother G77 F-word rejection, got: {:?}",
+            rep.issues
+        );
+
+        // 2. M29 injected before G77 -> MUST REJECT
+        let mut injected_m29 = nc_map.clone();
+        injected_m29.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G99 G77", "M29 S800\nG99 G77", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(injected_m29),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("M29")),
+            "Expected Brother M29 rejection, got: {:?}",
+            rep.issues
+        );
+
+        // 3. Missing I/J pitch word on G77 -> MUST REJECT
+        let mut missing_pitch = nc_map.clone();
+        missing_pitch.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("I1. S800", "S800", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_pitch),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("pitch word")),
+            "Expected Brother G77 missing pitch error, got: {:?}",
+            rep.issues
+        );
+
+        // 4. Missing S > 0 (stopped spindle & no S on G77) -> MUST REJECT
+        let mut missing_s = nc_map.clone();
+        missing_s.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G99 G77", "M05\nG99 G77", 1).replacen("I1. S800", "I1.", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_s),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("S > 0")),
+            "Expected Brother G77 missing S > 0 error, got: {:?}",
+            rep.issues
+        );
+
+        // 5. M298 L2 left active into G77 / M06 / M30 (M299 removed) -> MUST REJECT
+        let mut uncancelled_m298 = nc_map.clone();
+        uncancelled_m298.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replace("M299 (CANCEL BROTHER HIGH-ACCURACY MODE)\n", ""),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(uncancelled_m298),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("M298")),
+            "Expected uncancelled Brother M298 error, got: {:?}",
+            rep.issues
+        );
+
+        // 6. Fanuc G84 leaked into Brother native profile -> MUST REJECT
+        let mut leaked_g84 = nc_map.clone();
+        leaked_g84.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G99 G77", "G99 G84", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_g84),
+            "brother_speedio_s700xd1",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G84")),
+            "Expected Brother G84 rejection, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn okuma_osp_3axis_defect_injection_rejects_fanuc_leaks_g131_and_missing_g71() {
+        let src = read_example("sensor_bracket_mill3.cnc");
+        let (opt_prog, plan, nc_map) = compile_mill3_fixture(&src, "okuma_genos_m560v");
+
+        // 1. Fanuc G43 H01 leaked into Okuma OSP-M -> MUST REJECT
+        let mut leaked_g43 = nc_map.clone();
+        leaked_g43.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G56 H01", "G43 H01", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_g43),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G43")),
+            "Expected Okuma G43 leak rejection, got: {:?}",
+            rep.issues
+        );
+
+        // 2. Fanuc G54 WCS leaked into Okuma OSP-M -> MUST REJECT
+        let mut leaked_g54 = nc_map.clone();
+        leaked_g54.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G15 H1 (OKUMA WORK COORDINATE SYSTEM)", "G54", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_g54),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G54-G59")),
+            "Expected Okuma G54 WCS leak rejection, got: {:?}",
+            rep.issues
+        );
+
+        // 3. Fanuc G84 leaked into Okuma OSP-M -> MUST REJECT
+        let mut leaked_g84 = nc_map.clone();
+        leaked_g84.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G284 ", "G84 ", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(leaked_g84),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G84")),
+            "Expected Okuma G84 rejection, got: {:?}",
+            rep.issues
+        );
+
+        // 4. G284 without preceding G71 Z.. return plane -> MUST REJECT
+        let mut missing_g71 = nc_map.clone();
+        missing_g71.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G71 Z2.\n", "", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_g71),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G71 Z")),
+            "Expected Okuma missing G71 Z error, got: {:?}",
+            rep.issues
+        );
+
+        // 5. G131 Super-NURBS left active into G284 / M06 / M02 (G130 removed) -> MUST REJECT
+        let mut uncancelled_g131 = nc_map.clone();
+        uncancelled_g131.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replace("G130 (CANCEL OKUMA SUPER-NURBS)\n", ""),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(uncancelled_g131),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G131")),
+            "Expected Okuma uncancelled G131 error, got: {:?}",
+            rep.issues
+        );
+
+        // 6. Missing G56 H.. before cutting -> MUST REJECT
+        let mut missing_g56 = nc_map.clone();
+        missing_g56.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G56 H01\n", "", 1),
+        );
+        let rep = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(missing_g56),
+            "okuma_genos_m560v",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G56 H")),
+            "Expected Okuma missing G56 H error, got: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn brother_and_okuma_pass_across_all_eight_mill3_examples_in_manual_mode() {
+        let mill_examples = [
+            "sensor_bracket_mill3.cnc",
+            "clamp_swap_plate_mill3.cnc",
+            "drive_shaft_op2_flats.cnc",
+            "bearing_plate_two_sided_mill3.cnc",
+            "curved_arm_two_hole_g68_mill3.cnc",
+            "curved_link_dowel_pins_mill3.cnc",
+            "large_plate_strap_g68_mill3.cnc",
+            "manifold_flush_wall_mill3.cnc",
+        ];
+        for file in mill_examples {
+            let src = read_example(file);
+            for ctrl in ["brother_speedio_s700xd1", "okuma_genos_m560v", "makino_a51nx"] {
                 let res = compile_program_full(&src, Some(ctrl), None, None, Some(true), Some("standard"));
                 assert!(
                     res.ok,

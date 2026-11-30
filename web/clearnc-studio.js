@@ -1198,7 +1198,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (hay.includes('mazak') || hay.includes('mazatrol')) return 'mazak';
     if (hay.includes('syntec')) return 'syntec';
     if (hay.includes('brother') || hay.includes('speedio')) return 'brother';
-    if (hay.includes('okuma')) return 'okuma';
+    if (hay.includes('okuma') || hay.includes('osp')) return 'okuma';
     if (hay.includes('heidenhain')) return 'heidenhain';
     if (hay.includes('linuxcnc') || hay.includes('pathpilot')) return 'linuxcnc';
     if (hay.includes('hurco')) return 'hurco';
@@ -1251,8 +1251,13 @@ export class ClearNCStudioElement extends HTMLElement {
       case 'integrex_mill_turn_bc':
       case 'mill_turn_bc':
         return `B/C Mill-Turn${fmtLim('B', kin.b_limits_deg)}`;
-      case 'hmc_4axis_b':
-        return '4-Ax HMC (B)';
+      case 'hmc_4axis_b': {
+        const lim =
+          Array.isArray(kin.b_limits_deg) && kin.b_limits_deg.length === 2
+            ? `B ${kin.b_limits_deg[0]}..${kin.b_limits_deg[1]}°`
+            : 'B 0..360°';
+        return `4-Axis HMC (${lim})`;
+      }
       case 'trunnion_ac_turn':
         return `AC Trunnion+Turn${fmtLim('A', kin.a_limits_deg)}`;
       default:
@@ -1499,7 +1504,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
         const tier = m.certification || 'spec_verified';
         const certLabel = m.certification_label || 'Spec-Verified';
-        const extBadge = ext !== '.nc' ? `<span class="machine-ext-pill">${escapeHtml(ext)}</span>` : '';
+        const extBadge = ext !== '.nc' ? `<span class="machine-ext-pill" data-ext="${escapeHtml(ext)}">${escapeHtml(ext)}</span>` : '';
         html.push(`
           <button type="button" class="machine-item${isActive ? ' active' : ''}" role="option" aria-selected="${isActive}" data-machine-id="${escapeHtml(m.id)}" data-machine-flavor="${escapeHtml(m.flavor || targetFlavor)}">
             <div class="machine-item-top">
