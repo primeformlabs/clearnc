@@ -441,6 +441,51 @@
     updateFromScroll();
   }
 
+  /* ===== 6. CHANGELOG CATEGORY FILTERS ===== */
+  function initChangelogFilters() {
+    const filterButtons = Array.from(document.querySelectorAll('.filter-pill[data-filter]'));
+    const entries = Array.from(document.querySelectorAll('.release-entry[data-categories]'));
+    const countEl = document.getElementById('changelog-count');
+    const emptyEl = document.getElementById('changelog-empty');
+
+    if (filterButtons.length === 0 || entries.length === 0) return;
+
+    function applyFilter(category) {
+      let visibleCount = 0;
+
+      entries.forEach((entry) => {
+        const cats = (entry.getAttribute('data-categories') || '')
+          .split(/\s+/)
+          .filter(Boolean);
+        const show = category === 'all' || cats.includes(category);
+        entry.hidden = !show;
+        if (show) visibleCount += 1;
+      });
+
+      filterButtons.forEach((btn) => {
+        const isActive = btn.getAttribute('data-filter') === category;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      });
+
+      if (countEl) {
+        countEl.textContent = 'Showing ' + visibleCount + ' of ' + entries.length + ' releases';
+      }
+      if (emptyEl) {
+        emptyEl.hidden = visibleCount > 0;
+      }
+    }
+
+    filterButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = btn.getAttribute('data-filter') || 'all';
+        applyFilter(cat);
+      });
+    });
+
+    applyFilter('all');
+  }
+
   /* ===== BOOTSTRAP ===== */
   document.addEventListener('DOMContentLoaded', () => {
     initTheme();
@@ -448,5 +493,6 @@
     initCodeBlocks();
     initLightbox();
     initTutorialScrollSpy();
+    initChangelogFilters();
   });
 })();

@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Changelog &amp; Release Notes — ClearNC</title>
+  <meta name="description" content="Product updates, release notes, and verified manufacturing milestones for ClearNC — the human-readable, crash-verified CNC language for 3-Axis, 5-Axis, and Lathe." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='800' font-size='14' fill='white'%3ENC%3C/text%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('clearnc-landing-theme');
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./landing.css?v=20261130-20" />
+</head>
+<body>
+
+  <!-- ===== TOP NAVIGATION BAR ===== -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="./index.html" aria-label="ClearNC Home">
+        <span class="brand-mark" aria-hidden="true">NC</span>
+        <span>ClearNC</span>
+        <span class="brand-tag">v1</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a class="nav-link" href="./index.html">Overview</a>
+        <a class="nav-link" href="./index.html#showcase">Features</a>
+        <a class="nav-link" href="./index.html#tutorial">Tutorial</a>
+        <a class="nav-link active" href="./changelog.html" aria-current="page">Changelog</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a class="btn btn-primary" href="./studio.html">Launch Studio &rarr;</a>
+
+        <button id="mobile-menu-btn" class="mobile-menu-btn" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile Navigation">
+    <a class="nav-link" href="./index.html">Overview</a>
+    <a class="nav-link" href="./index.html#showcase">Features</a>
+    <a class="nav-link" href="./index.html#tutorial">Tutorial</a>
+    <a class="nav-link active" href="./changelog.html" aria-current="page">Changelog</a>
+    <a class="btn btn-primary" href="./studio.html">Launch ClearNC Studio &rarr;</a>
+  </nav>
+
+  <main id="top">
+
+    <!-- ===== CHANGELOG HERO & FILTER BAR ===== -->
+    <section class="changelog-hero">
+      <div class="container">
+        <div class="changelog-hero-inner">
+          <div class="hero-eyebrow">
+            <span class="status-dot" aria-hidden="true"></span>
+            Release Notes &middot; ClearNC v1
+          </div>
+          <h1>Changelog &amp; Release Notes</h1>
+          <p>
+            A chronological log of shipped manufacturing capabilities, 5-axis and 3D simulation upgrades, shop-floor G-code verification milestones, and ClearNC Studio improvements.
+          </p>
+        </div>
+
+        <div class="changelog-filter-bar">
+          <div class="filter-pills" role="group" aria-label="Filter releases by category">
+            <button type="button" class="filter-pill active" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-pill" data-filter="5axis" aria-pressed="false">5-Axis</button>
+            <button type="button" class="filter-pill" data-filter="gcode" aria-pressed="false">G-Code &amp; Verification</button>
+            <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
+            <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
+          </div>
+          <span id="changelog-count" class="changelog-count">Showing 6 of 6 releases</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== RELEASE TIMELINE ===== -->
+    <section class="changelog-section">
+      <div class="container">
+        <div class="changelog-timeline">
+
+          <!--
+          =====================================================================
+          FUTURE RELEASE TEMPLATE — copy, uncomment, and fill in newest-first:
+          Categories (space-separated in data-categories): 5axis gcode sim language
+          Badges (span.change-badge): added | improved | verified
+          =====================================================================
+          <article class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>MMM DD, YYYY</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release</span>
+                  <h2>Release Title</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span>User-facing capability description.</span></li>
+                <li><span class="change-badge improved">Improved</span><span>User-facing improvement description.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Verification proof summary.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try in Studio &rarr;</a>
+              </div>
+            </div>
+          </article>
+          -->
+
+          <!-- ===== RELEASE 1: ISO Modal G-Code & True G02/G03 Circular Arcs ===== -->
+          <article id="iso-modal-gcode-arcs" class="release-entry latest" data-categories="gcode">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release</span>
+                  <h2>Shop-Floor ISO Modal G-Code &amp; True <code>G02</code>/<code>G03</code> Circular Arcs</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="NC program compactness improvements">
+                <span class="metric-chip">Up to <strong>69% fewer lines</strong></span>
+                <span class="metric-chip">Up to <strong>84% smaller NC files</strong></span>
+                <span class="metric-chip">Bearing Plate: <strong>2,238 &rarr; 698 lines</strong></span>
+                <span class="metric-chip">5-Axis Manifold: <strong>939 &rarr; 501 lines</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Full ISO modal suppression:</strong> Unchanged motion codes (<code>G00</code>/<code>G01</code>), axis coordinates, and feedrates are omitted cleanly from consecutive blocks &mdash; with automatic safety resets at every tool change, operator pause, home retract, canned cycle, and work-plane transition, while always preserving explicit <code>F</code> words in <code>G93</code> inverse-time mode.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>True <code>G02</code>/<code>G03</code> circular arc output:</strong> Rounded pocket corners, obround slots, and circular features now emit smooth native circular arcs instead of segmented linear chords &mdash; improving machine surface finish and shrinking NC programs dramatically.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>End-to-end replay proof:</strong> Every modal block and circular arc is independently replayed and verified for exact geometry, modal safety, and zero collisions across all supported milling, 5-axis, and lathe controllers.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=bearing_plate_two_sided_mill3">Try Bearing Plate in Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=manifold_5sided_mill5">Try 5-Axis Manifold &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 2: 5-Axis True 3D Boolean CAD Solid Mode ===== -->
+          <article id="mill5-cad-solid" class="release-entry" data-categories="5axis sim">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">5-Axis Visualization</span>
+                  <h2>5-Axis True 3D Boolean CAD Solid Mode</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics">
+                <span class="metric-chip">Default Mode: <strong>CAD Solid</strong></span>
+                <span class="metric-chip">WASM Footprint: <strong>~78 KB increment</strong></span>
+                <span class="metric-chip">Views: <strong>Machine View &amp; Part View</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Zero-dependency 3D solid boolean subtraction:</strong> All 5-axis stock forms and tilted multi-face features now render as razor-sharp 3D CAD solids with smooth cylindrical intersections and crisp dark feature edges.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Raw-stock vs. machined-surface shading &amp; mode switcher:</strong> Quickly distinguish uncut billet from freshly machined pockets, bores, and chamfers, and switch anytime between <strong>CAD Solid</strong> (default) and <strong>Volumetric</strong> voxel views in both Machine View and Part View.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Dual-engine safety cross-check:</strong> Volumetric crash simulation continues verifying every rapid, fixture, and stepped tool-holder clearance alongside progressive 3D CAD solid playback.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=manifold_5sided_mill5">Try 5-Axis CAD Solid in Studio &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="./studio.html?example=impeller_hub_tube_mill5">Inspect Hollow Tube Solid &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 3: 5-Axis Machine Kinematics View & Head-Table B/C ===== -->
+          <article id="mill5-machine-kinematics" class="release-entry" data-categories="5axis sim">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Kinematics &amp; Examples</span>
+                  <h2>5-Axis Machine Kinematics View &amp; Head-Table B/C Example</h2>
+                </div>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>GPU-accelerated Machine View (default) + Part View toggle:</strong> Watch physically realistic machine motion in real time &mdash; tilting the rotary trunnion platter, vise, and part inside a stationary cradle beneath a strictly vertical spindle, or spinning the rotary table in <code>C</code> beneath a tilting <code>B</code>-axis spindle head.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>New <code>Aerospace_Rib_HeadTable_BC</code> example:</strong> Contrasts Head-Table B/C kinematics on a zero-point chuck riser with lightening pockets, symmetric 45&deg; wing flanges, and 30&deg; actuator clevis seats.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Smooth rotary transitions:</strong> Table tilts and head swivels interpolate cleanly across indexed planes and pass full post-G-code verification across Fanuc 5-Axis, Mitsubishi M80 5-Axis, and Siemens 840D.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=aerospace_rib_head_table_mill5">Try Aerospace Rib (Head-Table B/C) &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="./index.html#lesson-8">Read Lesson 08 &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 4: 5-Axis Machining (3+2 & RTCP) + Multi-Way 2D Shapes ===== -->
+          <article id="mill5-and-2d-shapes" class="release-entry" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Major Capability Milestone</span>
+                  <h2>5-Axis Machining (3+2 &amp; Simultaneous RTCP) &amp; Multi-Way 2D Shape Construction</h2>
+                </div>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Full 5-Axis flavor (<code>mill_5axis</code>):</strong> Declare machine kinematics and rotary travel limits, tilted 3+2 <code>work_plane</code> blocks, simultaneous <code>sampled_5axis</code> RTCP pass-through paths, stepped tool-holder envelopes, 5-axis workholding (dovetail vise, 5-axis vise, riser, pyramid, zero-point chuck), and four new stock forms (<code>tube</code>, <code>cylinder</code>, <code>dovetail_block</code>, <code>near_net_shape</code>).</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>5-Axis post-processors &amp; G-code verifiers:</strong> Production output and independent replay verification for <strong>Fanuc 5-Axis</strong> (<code>G68.2</code> / <code>G43.4</code>), <strong>Mitsubishi M80 5-Axis</strong>, and <strong>Siemens 840D</strong> (<code>CYCLE800</code> / <code>TRAORI</code>).</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Multi-way 2D shape construction &amp; Lesson 08:</strong> Construct <code>circle</code> (diameter, radius, through-point, 2-point, 3-point circumcircle), <code>rect</code> (center, 2 opposite corners, corner + size, angled, 3-point), <code>slot</code>, and regular <code>polygon</code> (across flats or diameter) directly from drawing callouts, documented in Lesson 02 and Lesson 08.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>New 5-axis examples &amp; volumetric crash simulation:</strong> Shipped 5-sided Hydraulic Manifold and Hollow Tube Impeller Hub examples with full stepped-holder, fixture, and rotary-limit crash checks.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=impeller_hub_tube_mill5">Try Tube Hub 5-Axis in Studio &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="./index.html#lesson-2">2D Geometry Guide &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 5: Post-G-Code Replay & Crash Verification + Public Website ===== -->
+          <article id="post-gcode-verify-and-site" class="release-entry" data-categories="gcode language">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Last-Mile Safety &amp; Docs</span>
+                  <h2>Post-G-Code Replay &amp; Crash Verification + Public Website &amp; Tutorial</h2>
+                </div>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Independent post-G-code verifier:</strong> Parses the final emitted controller G-code, enforces controller modal safety invariants, proves mathematical motion equivalence against the compiled plan, and feeds the replayed NC stream directly through the crash simulator across milling and turning.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Studio verification feedback:</strong> Displays a green <strong>G-Code Verified</strong> banner with replayed move count and maximum positional deviation, or pinpoints failing NC blocks with inline red highlights and jump-to-line diagnostics.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Public ClearNC website &amp; interactive tutorial:</strong> Launched the product overview, live Studio screenshot gallery with click-to-zoom lightbox, controller directory, and step-by-step tutorial with direct <code>Open in Studio</code> example links.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Inspect Verified G-Code &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="./index.html#tutorial">Start Tutorial &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 6: ClearNC Studio, 3D CAD Solid, Multi-Setup & Smart Editor ===== -->
+          <article id="studio-launch-and-multisetup" class="release-entry" data-categories="sim language gcode">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 28, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Public Open-Source Launch</span>
+                  <h2>ClearNC Studio, 3D B-Rep CAD Solid, Multi-Setup Datum Handoff &amp; Smart Editor</h2>
+                </div>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Zero-install browser Studio (WebAssembly):</strong> Published ClearNC Studio on GitHub Pages under the MIT License with progressive 3D B-Rep CAD solid visualization for 3-axis milling and 270&deg; revolved cutaway simulation with chuck-jaw clearance for CNC lathe turning.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Multi-setup datum handoff &amp; 3 shop-floor pickup modes:</strong> Compile one source program cleanly for <strong>Manual</strong> (<code>M00</code> checklists), <strong>Guided Macro B</strong> (<code>#3006</code> / <code>G10 L2</code> + <code>G68</code> rotation), or <strong>Renishaw Touch Probe</strong> (<code>G65</code> cycles), alongside dependency-safe tool-change batching.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Smart ClearNC editor:</strong> Schema-driven syntax highlighting, autocomplete, universal Tab / Shift+Tab parameter navigation, Go to Definition, full undo/redo, and bidirectional ClearNC &harr; G-code line traceability.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=drive_shaft_lathe">Try Lathe Cutaway in Studio &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="./studio.html?example=curved_arm_two_hole_g68_mill3">Try Multi-Setup G68 &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <div id="changelog-empty" class="changelog-empty" hidden>
+            No release entries match the selected category.
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ===== FOOTER ===== -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-cta-band">
+        <div>
+          <h2>Try the latest ClearNC features right in your browser</h2>
+          <p>Zero installation, 100% WebAssembly &mdash; every release is live in ClearNC Studio today.</p>
+        </div>
+        <a class="btn btn-primary btn-lg" href="./studio.html">Launch ClearNC Studio &rarr;</a>
+      </div>
+
+      <div class="footer-bottom">
+        <div class="footer-meta">
+          <span class="brand">
+            <span class="brand-mark" aria-hidden="true">NC</span>
+            <span>ClearNC</span>
+          </span>
+          <span>MIT License &middot; Pure Rust &amp; WebAssembly</span>
+        </div>
+
+        <div class="footer-links">
+          <a href="./index.html">Overview</a>
+          <a href="./index.html#showcase">Features</a>
+          <a href="./index.html#tutorial">Tutorial</a>
+          <a href="./index.html#controllers">Controllers</a>
+          <a href="./changelog.html">Changelog</a>
+          <a href="https://github.com/primeformlabs/clearnc" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./landing.js?v=20261130-20"></script>
+</body>
+</html>
