@@ -44,6 +44,72 @@ pub fn work_plane_basis(tilt_a_deg: f64, tilt_b_deg: f64, rotate_c_deg: f64) -> 
     (rot(1.0, 0.0, 0.0), rot(0.0, 1.0, 0.0), rot(0.0, 0.0, 1.0))
 }
 
+/// `G68.2 I J K` (no `P`) Euler angles for the frame `work_plane_basis(a, b, c)`.
+/// Fanuc, Mitsubishi and Mazak read them as Z-X-Z: `R = Rz(I) * Rx(J) * Rz(K)`.
+/// An AC plane `(a, 0, c)` is `(c, a, 0)` and a BC plane `(0, b, c)` is `(c + 90, b, -90)`.
+pub fn g68_2_euler_zxz(tilt_a_deg: f64, tilt_b_deg: f64, rotate_c_deg: f64) -> (f64, f64, f64) {
+    if tilt_b_deg.abs() < 1e-9 {
+        return (rotate_c_deg, tilt_a_deg, 0.0);
+    }
+    if tilt_a_deg.abs() < 1e-9 {
+        return (rotate_c_deg + 90.0, tilt_b_deg, -90.0);
+    }
+    let (u, v, w) = work_plane_basis(tilt_a_deg, tilt_b_deg, rotate_c_deg);
+    let beta = w[2].clamp(-1.0, 1.0).acos();
+    if beta.sin().abs() > 1e-9 {
+        (
+            w[0].atan2(-w[1]).to_degrees(),
+            beta.to_degrees(),
+            u[2].atan2(v[2]).to_degrees(),
+        )
+    } else {
+        (u[1].atan2(u[0]).to_degrees(), beta.to_degrees(), 0.0)
+    }
+}
+
+/// Orthonormal basis `(u, v, w)` of the `G68.2 I J K` Z-X-Z frame `R = Rz(I) * Rx(J) * Rz(K)`.
+pub fn basis_from_euler_zxz(i_deg: f64, j_deg: f64, k_deg: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let (si, ci) = i_deg.to_radians().sin_cos();
+    let (sj, cj) = j_deg.to_radians().sin_cos();
+    let (sk, ck) = k_deg.to_radians().sin_cos();
+    let u = [ci * ck - si * cj * sk, si * ck + ci * cj * sk, sj * sk];
+    let v = [-ci * sk - si * cj * ck, -si * sk + ci * cj * ck, sj * ck];
+    let w = [si * sj, -ci * sj, cj];
+    let c = |p: [f64; 3]| [clean_zero(p[0]), clean_zero(p[1]), clean_zero(p[2])];
+    (c(u), c(v), c(w))
+}
+
+/// ClearNC angles `(a, b, c)` with `work_plane_basis(a, b, c)` equal to the `G68.2 I J K` frame:
+/// the inverse of [`g68_2_euler_zxz`].
+pub fn abc_from_euler_zxz(i_deg: f64, j_deg: f64, k_deg: f64) -> (f64, f64, f64) {
+    if k_deg.abs() < 1e-6 {
+        return (j_deg, 0.0, i_deg);
+    }
+    if (k_deg + 90.0).abs() < 1e-6 {
+        return (0.0, j_deg, i_deg - 90.0);
+    }
+    abc_from_basis(basis_from_euler_zxz(i_deg, j_deg, k_deg), false)
+}
+
+/// ClearNC angles `(a, b, c)` with `work_plane_basis(a, b, c)` equal to `basis`: a pure AC `(a, 0, c)`
+/// or pure BC `(0, b, c)` plane when the basis is one (BC tried first when `prefer_bc`),
+/// otherwise the general triple with `b` within ±90.
+pub fn abc_from_basis(basis: ([f64; 3], [f64; 3], [f64; 3]), prefer_bc: bool) -> (f64, f64, f64) {
+    let (u, v, w) = basis;
+    let ac = || (u[2].abs() < 1e-9).then(|| (v[2].atan2(w[2]).to_degrees(), 0.0, u[1].atan2(u[0]).to_degrees()));
+    let bc = || (v[2].abs() < 1e-9).then(|| (0.0, (-u[2]).atan2(w[2]).to_degrees(), (-v[0]).atan2(v[1]).to_degrees()));
+    let pure = if prefer_bc { bc().or_else(ac) } else { ac().or_else(bc) };
+    if let Some(abc) = pure {
+        return abc;
+    }
+    let b = (-u[2]).clamp(-1.0, 1.0).asin();
+    if b.cos().abs() > 1e-9 {
+        (v[2].atan2(w[2]).to_degrees(), b.to_degrees(), u[1].atan2(u[0]).to_degrees())
+    } else {
+        (0.0, b.to_degrees(), (-v[0]).atan2(v[1]).to_degrees())
+    }
+}
+
 #[inline]
 fn clean_zero(v: f64) -> f64 {
     if v.abs() < 1e-12 { 0.0 } else { v }

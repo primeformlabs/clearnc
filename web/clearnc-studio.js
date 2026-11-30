@@ -210,9 +210,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this.setAttribute('theme', val === 'light' ? 'light' : 'dark');
   }
 
-  setSource(text, { compile = true } = {}) {
+  setSource(text, { compile = true, keepHistory = false } = {}) {
     if (!this.editor) return;
-    this.editor.setValue(text, { silent: true });
+    this.editor.setValue(text, { silent: true, keepHistory });
     this.programCtx = extractProgramContext(text);
     this.selectedTrace = null;
     this.editor.setHighlightRange(null);
@@ -657,8 +657,9 @@ export class ClearNCStudioElement extends HTMLElement {
       } else if (e.key === 'Enter') {
         const onFilterControl = e.target.closest('[data-dialect-filter], [data-flavor-tab]');
         if (!onFilterControl) {
+          // A machine reached with Tab has focus but no arrow-key index: Enter picks it.
           const items = this.machinePopoverListEl.querySelectorAll('.machine-item');
-          const target = items[this._machineFocusIndex] || items[0];
+          const target = e.target.closest('.machine-item') || items[this._machineFocusIndex] || items[0];
           if (target?.dataset.machineId) {
             e.preventDefault();
             this._selectMachineFromPicker(target.dataset.machineId, target.dataset.machineFlavor);
@@ -1317,13 +1318,14 @@ export class ClearNCStudioElement extends HTMLElement {
     // Cross-flavor catalog selection: safely load a matching flavor example/template on the chosen machine
     this._setMachinePickerOpen(false);
     this._controller = id;
+    // The replaced program stays one undo away (Ctrl+Z).
     const matchEx = this.examples.find((ex) => ex.flavor === targetFlavor);
     if (matchEx) {
       this.exampleSelectEl.value = matchEx.id;
-      this.setSource(matchEx.source, { compile: true });
+      this.setSource(matchEx.source, { compile: true, keepHistory: true });
     } else {
       this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true });
+      this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true, keepHistory: true });
     }
   }
 

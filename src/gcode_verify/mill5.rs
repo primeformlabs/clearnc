@@ -11,7 +11,7 @@ use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::CompiledGcode;
 
-use super::lexer::{has_g_code, parse_cycle800_args, parse_word_map_5x};
+use super::lexer::{has_g_code, parse_cycle800_args, parse_word_map_5x, siemens_call_args};
 use super::{
     build_pocket_map, eval_machine_range, fmt_modal, parse_setup_key, validate_mill_arc,
     GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue, POS_TOL_MM,
@@ -28,6 +28,10 @@ pub fn verify_mill5_gcode(
     let machine_profile = crate::machines::resolve_machine(controller);
     let dialect = machine_profile.as_ref().map(|m| m.dialect);
     let is_haas = dialect == Some(ControllerDialect::HaasNgc);
+    let is_siemens = dialect == Some(ControllerDialect::Siemens840d);
+    let prefer_bc = machine_profile
+        .as_ref()
+        .is_some_and(|m| matches!(m.kinematics.archetype.as_str(), "trunnion_bc" | "head_table_bc"));
     let has_c_brake = machine_profile
         .as_ref()
         .is_some_and(|m| m.options.c_axis_clamp_mcode.is_some());
@@ -682,13 +686,15 @@ pub fn verify_mill5_gcode(
                 let ox = *words.get(&'X').unwrap_or(&0.0);
                 let oy = *words.get(&'Y').unwrap_or(&0.0);
                 let oz = *words.get(&'Z').unwrap_or(&0.0);
-                let c_deg = *words.get(&'I').unwrap_or(&0.0);
-                let b_deg = *words.get(&'J').unwrap_or(&0.0);
-                let a_deg = *words.get(&'K').unwrap_or(&0.0);
+                // I J K are Z-X-Z Euler angles: R = Rz(I) * Rx(J) * Rz(K).
+                let ei = *words.get(&'I').unwrap_or(&0.0);
+                let ej = *words.get(&'J').unwrap_or(&0.0);
+                let ek = *words.get(&'K').unwrap_or(&0.0);
+                let (a_deg, b_deg, c_deg) = crate::compiler_mill5::abc_from_euler_zxz(ei, ej, ek);
                 check_rot_limits(ln, a_deg, b_deg, c_deg, &mut modal_errors, &mut issues);
                 twp_active = true;
                 twp_origin = [ox, oy, oz];
-                twp_basis = crate::compiler_mill5::work_plane_basis(a_deg, b_deg, c_deg);
+                twp_basis = crate::compiler_mill5::basis_from_euler_zxz(ei, ej, ek);
                 cur_rot = [a_deg, b_deg, c_deg];
                 cur_axis = twp_basis.2;
                 cur_local = [0.0, 0.0, retract_z];
@@ -735,7 +741,27 @@ pub fn verify_mill5_gcode(
                 continue;
             }
             if codes.iter().any(|c| c.starts_with("CYCLE800")) {
-                if let Some((orig, a_deg, b_deg, c_deg)) = parse_cycle800_args(trim) {
+                let parsed = match parse_cycle800_args(trim) {
+                    Some(Err(mode)) => {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_cycle800_mode".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: format!("CYCLE800 _MODE {mode} is not an axis-by-axis rotation the verifier can replay."),
+                            hint: Some("Use an axis-by-axis _MODE such as 27 (Z, Y, X).".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                        continue;
+                    }
+                    Some(Ok(plane)) => Some(plane),
+                    None => None,
+                };
+                if let Some((orig, plane_basis)) = parsed {
+                    let (a_deg, b_deg, c_deg) = crate::compiler_mill5::abc_from_basis(plane_basis, prefer_bc);
                     if !safe_retracted {
                         modal_errors += 1;
                         issues.push(GcodeVerifyIssue {
@@ -753,7 +779,7 @@ pub fn verify_mill5_gcode(
                     check_rot_limits(ln, a_deg, b_deg, c_deg, &mut modal_errors, &mut issues);
                     twp_active = true;
                     twp_origin = orig;
-                    twp_basis = crate::compiler_mill5::work_plane_basis(a_deg, b_deg, c_deg);
+                    twp_basis = plane_basis;
                     cur_rot = [a_deg, b_deg, c_deg];
                     cur_axis = twp_basis.2;
                     cur_local = [0.0, 0.0, retract_z];
@@ -1022,8 +1048,73 @@ pub fn verify_mill5_gcode(
                 }
             }
 
+            if is_siemens && ["G81", "G83", "G84"].iter().any(|g| has_g_code(&codes, g)) {
+                modal_errors += 1;
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_iso_cycle_on_siemens".into(),
+                    program_key: prog_key.clone(),
+                    gcode_line: ln,
+                    message: "ISO canned cycle G81/G83/G84 in a native Siemens SINUMERIK program.".into(),
+                    hint: Some("Use CYCLE81, CYCLE83 or CYCLE84 on Siemens SINUMERIK.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+
             if let Some(&f) = words.get(&'F') {
                 cur_feed = f;
+            }
+
+            // Native Siemens hole cycle, called once at the current position:
+            // CYCLE81/83/84(RTP, RFP, SDIS, DP, ...) feeds from RFP + SDIS down to DP and returns to RTP.
+            if let Some(cname) = ["CYCLE81", "CYCLE83", "CYCLE84"].into_iter().find(|n| codes.iter().any(|c| c == n)) {
+                let args = siemens_call_args(trim, cname).unwrap_or_default();
+                let arg = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok());
+                let rtp = arg(0).unwrap_or(2.0);
+                let dp = arg(3).unwrap_or_else(|| arg(1).unwrap_or(0.0));
+                let kind = match cname {
+                    "CYCLE81" => "cycle_drill",
+                    "CYCLE83" => "cycle_peck",
+                    _ => "cycle_tap",
+                };
+                let [nx, ny, _] = cur_local;
+                let g = to_global(twp_active, twp_origin, twp_basis, [nx, ny, dp]);
+                let entry = to_global(twp_active, twp_origin, twp_basis, [nx, ny, rtp]);
+                let mut meta = serde_json::Map::new();
+                meta.insert("r_plane_mm".into(), json!(rtp));
+                meta.insert("entry_xyz".into(), json!(entry));
+                meta.insert("r_plane_pt".into(), json!(entry));
+                meta.insert("depth_mm".into(), json!((rtp - dp).abs()));
+                if let Some(q) = arg(6).filter(|_| cname == "CYCLE83") {
+                    meta.insert("peck_mm".into(), json!(q));
+                }
+                safe_retracted = false;
+                sim_moves.push(Move {
+                    kind: kind.to_string(),
+                    x: Some(g[0]),
+                    y: Some(g[1]),
+                    z: Some(g[2]),
+                    a: Some(cur_rot[0]),
+                    b: Some(cur_rot[1]),
+                    c: Some(cur_rot[2]),
+                    tx: Some(cur_axis[0]),
+                    ty: Some(cur_axis[1]),
+                    tz: Some(cur_axis[2]),
+                    feed: Some(cur_feed),
+                    tool_name: active_tool.clone(),
+                    meta: serde_json::Value::Object(meta),
+                    setup_title: prog_key.clone(),
+                    step_index: 1,
+                    step_title: prog_key.clone(),
+                    op_kind: kind.to_string(),
+                    source_line: ln,
+                    ..Default::default()
+                });
+                replayed_endpoints.push((ln, kind.to_string(), g));
+                cur_local = [nx, ny, rtp];
+                continue;
             }
 
             // Skip pure G43 H.. Z.. tool-length pickup if it's just rapid Z
@@ -1579,12 +1670,14 @@ mod tests {
             }
             if m.id == "matsuura_mx520" {
                 // Asymmetric A [-125, +10] must flip A=+90 into A=-90!
-                assert!(nc.contains("K-90."), "Matsuura MX-520 must remap A=+90 to A=-90");
-                assert!(!nc.contains("K90."), "Matsuura MX-520 must not emit out-of-limit A=+90");
+                // G68.2 is Z-X-Z, so an AC plane's A tilt is J (with K0.).
+                assert!(nc.contains("J-90. K0."), "Matsuura MX-520 must remap A=+90 to A=-90");
+                assert!(!nc.contains("J90. K0."), "Matsuura MX-520 must not emit out-of-limit A=+90");
                 assert!(nc.contains("G05.1 Q1"), "Matsuura MX-520 must emit AICC II G05.1 Q1");
             }
             if matches!(m.id.as_str(), "dn_solutions_dvf5000" | "makino_d200z") {
-                assert!(nc.contains("G68.2") && nc.contains("J90.") && nc.contains("K0."), "{} must solve trunnion_bc B=90", m.id);
+                // A BC plane (0, B, C) is Z-X-Z (C + 90, B, -90).
+                assert!(nc.contains("G68.2") && nc.contains("J90. K-90."), "{} must solve trunnion_bc B=90", m.id);
                 assert!(nc.contains("G05.1 Q1") && nc.contains("G05.1 Q0"), "{} must emit G05.1 smoothing", m.id);
             }
         }
@@ -1788,6 +1881,103 @@ mod tests {
             rep_smooth.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_smoothing_active"),
             "expected gcode_smoothing_active, got: {:?}",
             rep_smooth.issues
+        );
+    }
+
+    type Basis = ([f64; 3], [f64; 3], [f64; 3]);
+
+    fn same_basis(p: Basis, q: Basis) -> bool {
+        [(p.0, q.0), (p.1, q.1), (p.2, q.2)]
+            .iter()
+            .all(|(x, y)| (0..3).all(|k| (x[k] - y[k]).abs() < 1e-9))
+    }
+
+    #[test]
+    fn g68_2_euler_angles_name_the_same_plane_both_ways() {
+        use crate::compiler_mill5::{abc_from_euler_zxz, basis_from_euler_zxz, g68_2_euler_zxz, work_plane_basis};
+        // A front face (A=90) tilts about X: I0. J90. K0., not a spin about Z.
+        assert_eq!(g68_2_euler_zxz(90.0, 0.0, 0.0), (0.0, 90.0, 0.0));
+        // A B tilt is about Y: Z-X-Z turns the X tilt to Y and back.
+        assert_eq!(g68_2_euler_zxz(0.0, 45.0, 0.0), (90.0, 45.0, -90.0));
+        for (a, b, c) in [
+            (90.0, 0.0, 0.0),
+            (-90.0, 0.0, 180.0),
+            (-35.0, 0.0, 0.0),
+            (0.0, 45.0, 0.0),
+            (0.0, 90.0, -90.0),
+            (0.0, 180.0, 0.0),
+            (0.0, 0.0, 120.0),
+            (30.0, 20.0, 60.0),
+        ] {
+            let want = work_plane_basis(a, b, c);
+            let (i, j, k) = g68_2_euler_zxz(a, b, c);
+            assert!(same_basis(basis_from_euler_zxz(i, j, k), want), "A{a} B{b} C{c} -> I{i} J{j} K{k}");
+            let (a2, b2, c2) = abc_from_euler_zxz(i, j, k);
+            assert!(same_basis(work_plane_basis(a2, b2, c2), want), "A{a} B{b} C{c} came back as A{a2} B{b2} C{c2}");
+        }
+    }
+
+    #[test]
+    fn cycle800_mode_names_the_rotation_order() {
+        use super::super::lexer::parse_cycle800_args;
+        use crate::compiler_mill5::work_plane_basis;
+        let basis = |line: &str| match parse_cycle800_args(line) {
+            Some(Ok((_, b))) => b,
+            other => panic!("{line}: {other:?}"),
+        };
+        // _MODE 27 rotates about Z, then Y, then X: ClearNC's C, B, A.
+        let zyx = basis("CYCLE800(1,\"\",0,27,0.,0.,0.,30.,20.,10.,0,0,0,1)");
+        assert!(same_basis(zyx, work_plane_basis(10.0, 20.0, 30.0)));
+        // _MODE 57 rotates about X first, so the first angle there is an A tilt.
+        let xyz = basis("CYCLE800(1,\"\",0,57,0.,0.,0.,90.,0.,0.,0,0,0,1)");
+        assert!(same_basis(xyz, work_plane_basis(90.0, 0.0, 0.0)));
+        assert!(parse_cycle800_args("CYCLE800()").is_none());
+        assert!(matches!(
+            parse_cycle800_args("CYCLE800(1,\"\",0,192,0.,0.,0.,0.,0.,90.,0,0,0,1)"),
+            Some(Err(192))
+        ));
+    }
+
+    #[test]
+    fn defect_work_plane_in_the_wrong_rotation_convention_is_rejected() {
+        // G68.2 I J K read as ClearNC's C, B, A: the front face becomes a spin about Z.
+        let rep_g68 = verify_mutated("manifold_5sided_mill5.cnc", "fanuc_5axis", |nc| {
+            assert!(nc.contains("I0. J90. K0."), "fanuc_5axis front face must be I0. J90. K0.");
+            nc.replace("I0. J90. K0.", "I0. J0. K90.")
+        });
+        assert!(!rep_g68.ok && rep_g68.max_deviation_mm > 1.0, "wrong G68.2 plane passed: {:?}", rep_g68.issues);
+
+        // CYCLE800 _MODE 57 (X, Y, Z) with the angles in C, B, A order.
+        let rep_cyc = verify_mutated("manifold_5sided_mill5.cnc", "siemens_840d", |nc| {
+            assert!(nc.contains(",0,27,"), "siemens_840d must emit CYCLE800 _MODE 27");
+            nc.replace(",0,27,", ",0,57,")
+        });
+        assert!(!rep_cyc.ok && rep_cyc.max_deviation_mm > 1.0, "wrong CYCLE800 plane passed: {:?}", rep_cyc.issues);
+    }
+
+    #[test]
+    fn siemens_5axis_drills_with_native_cycles_and_rejects_iso_ones() {
+        for id in ["siemens_840d", "dmg_mori_dmu50_siemens", "dmg_mori_dmu65_monoblock", "hermle_c250", "hermle_c400"] {
+            let res = compile_program_full(&load_example("manifold_5sided_mill5.cnc"), Some(id), None, None, Some(true), Some("standard"));
+            let gcv = res.gcode_verification.as_ref().expect("gcv");
+            assert!(gcv.ok, "{id} manifold gcode_verify failed: {:?}", gcv.issues);
+            let nc = flatten_nc(res.gcode.as_ref().expect("gcode"));
+            for native in ["CYCLE81(", "CYCLE83(", "CYCLE84("] {
+                assert!(nc.contains(native), "{id} missing native {native}");
+            }
+            for iso in ["G81", "G83", "G84", "G80"] {
+                assert!(!nc.contains(iso), "{id} must not emit ISO {iso} on Siemens");
+            }
+            assert!(!nc.contains("°") && !nc.contains("—"), "{id} comments must be ASCII");
+        }
+
+        let rep = verify_mutated("manifold_5sided_mill5.cnc", "siemens_840d", |nc| {
+            nc.replacen("CYCLE81(", "G99 G81 X0. Y0. Z-1. R2. F100.\nCYCLE81(", 1)
+        });
+        assert!(
+            rep.issues.iter().any(|i| i.rule == "gcode_iso_cycle_on_siemens"),
+            "expected gcode_iso_cycle_on_siemens, got: {:?}",
+            rep.issues
         );
     }
 }

@@ -182,8 +182,8 @@ pub struct MachineOptions {
     /// Exact controller banner string emitted in NC header comments (preserves golden baselines).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header_controller_label: Option<String>,
-    /// Opt-in flag enabling native Siemens `MCALL CYCLE81/83/84` + `CYCLE832` on 5-axis profiles
-    /// without disturbing legacy `siemens_840d` golden hash.
+    /// Native Siemens hole cycles instead of ISO `G81/G83/G84`: `MCALL CYCLE81/83/84` on 3-axis,
+    /// one `CYCLE81/83/84` call per hole in the tilted plane on 5-axis. On for every Siemens profile.
     #[serde(default)]
     pub emit_siemens_native_cycles: bool,
     /// Opt-in flag enabling rotary limit remapping (e.g., asymmetric `trunnion_ac` flips)

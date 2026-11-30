@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::compiler_mill5::work_plane_basis;
+use crate::compiler_mill5::{g68_2_euler_zxz, work_plane_basis};
 use crate::machines::{ControllerDialect, MachineProfile, RigidTapStyle};
 use crate::motion::{MotionPlan, SourceMap, TraceEntry};
 
@@ -24,12 +24,17 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+/// Comment text a control accepts: ASCII only. Long dashes become `-`, the degree sign is dropped,
+/// and any other non-ASCII character becomes a space.
 fn comment(s: &str) -> String {
     s.chars()
+        .filter(|&c| c != '°')
         .map(|c| match c {
             '(' => '[',
             ')' => ']',
-            _ => c.to_ascii_uppercase(),
+            '—' | '–' | '−' => '-',
+            c if c.is_ascii() && !c.is_ascii_control() => c.to_ascii_uppercase(),
+            _ => ' ',
         })
         .collect()
 }
@@ -658,8 +663,10 @@ pub fn post_mill5(
                             fmt_num(b_m),
                             fmt_num(c_m)
                         ));
+                        // _MODE 27: axis by axis, rotating about Z, then the new Y, then the new X,
+                        // which is ClearNC's R = Rz(C) * Ry(B) * Rx(A) with the angles in C, B, A order.
                         lines.push(format!(
-                            "CYCLE800(1,\"\",0,57,{},{},{},{},{},{},0,0,0,1)",
+                            "CYCLE800(1,\"\",0,27,{},{},{},{},{},{},0,0,0,1)",
                             fmt_num(ox),
                             fmt_num(oy),
                             fmt_num(oz),
@@ -741,14 +748,15 @@ pub fn post_mill5(
                             fmt_num(b_m),
                             fmt_num(c_m)
                         ));
+                        let (ei, ej, ek) = g68_2_euler_zxz(a_m, b_m, c_m);
                         lines.push(format!(
                             "G68.2 X{} Y{} Z{} I{} J{} K{}",
                             fmt_num(ox),
                             fmt_num(oy),
                             fmt_num(oz),
-                            fmt_num(c_m),
-                            fmt_num(b_m),
-                            fmt_num(a_m)
+                            fmt_num(ei),
+                            fmt_num(ej),
+                            fmt_num(ek)
                         ));
                         lines.push("G53.1 (ALIGN TOOL AXIS TO WORK PLANE)".into());
                         lines.push(format!("{clamp_b} (CLAMP ROTARY BRAKES)"));
@@ -1185,6 +1193,32 @@ pub fn post_mill5(
                         lines.push(format!("G00 X{} Y{}", fmt_num(px), fmt_num(py)));
                         lines.push(format!("G43 H{active_pocket:02} Z{}", fmt_num(r_pl + 10.0)));
                         h_active = true;
+                    }
+                    if is_siemens && machine.options.emit_siemens_native_cycles {
+                        // Native SINUMERIK: position over the hole, then call CYCLE81/83/84 once there.
+                        // It drills in the active CYCLE800 plane and returns to RTP, so no G80 follows.
+                        if let Some((call, req_feed, _)) =
+                            crate::post_mill3::siemens_drill_cycle(mv, pz, active_rpm)
+                        {
+                            let (sx, sy) = (fmt_num(px), fmt_num(py));
+                            if modal.x.as_deref() != Some(sx.as_str()) || modal.y.as_deref() != Some(sy.as_str()) {
+                                lines.push(format!("G00 X{sx} Y{sy}"));
+                            }
+                            // The cycle feeds at the modal F (CYCLE84 feeds by its pitch instead).
+                            let kept_f = match req_feed.map(fmt_num) {
+                                Some(fs) => {
+                                    if g93_active || modal.f.as_deref() != Some(fs.as_str()) {
+                                        lines.push(format!("F{fs}"));
+                                    }
+                                    Some(fs)
+                                }
+                                None => modal.f.clone(),
+                            };
+                            lines.push(call);
+                            modal.reset();
+                            modal.f = kept_f;
+                            continue;
+                        }
                     }
                     let feed = mv.feed.unwrap_or(300.0);
                     match mv.kind.as_str() {

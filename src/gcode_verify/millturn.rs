@@ -330,8 +330,26 @@ pub fn verify_millturn_gcode(
                 let ox = *words.get(&'X').unwrap_or(&0.0);
                 let oy = *words.get(&'Y').unwrap_or(&0.0);
                 let oz = *words.get(&'Z').unwrap_or(&0.0);
-                let c_deg = *words.get(&'I').unwrap_or(&0.0);
-                let b_deg = *words.get(&'J').unwrap_or(&0.0);
+                // I J K are Z-X-Z Euler angles; recover the head's B tilt and C rotation.
+                let (a_deg, b_deg, c_deg) = crate::compiler_mill5::abc_from_euler_zxz(
+                    *words.get(&'I').unwrap_or(&0.0),
+                    *words.get(&'J').unwrap_or(&0.0),
+                    *words.get(&'K').unwrap_or(&0.0),
+                );
+                if a_deg.abs() > 0.01 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC03".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rotary_limit".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: format!("INTEGREX G68.2 plane needs an A rotation of {a_deg:.2}deg, which a B/C head cannot make."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if b_deg < b_lim.0 - 0.01 || b_deg > b_lim.1 + 0.01 {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {

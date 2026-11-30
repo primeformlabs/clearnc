@@ -243,13 +243,16 @@ pub fn post_millturn(
                         fmt_num(b),
                         fmt_num(c)
                     ));
+                    // The B head tilts about Y: Rz(C) * Ry(B) is Z-X-Z (C + 90, B, -90).
+                    let (ei, ej, ek) = crate::compiler_mill5::g68_2_euler_zxz(0.0, b, c);
                     lines.push(format!(
-                        "G68.2 X{} Y{} Z{} I{} J{} K0.",
+                        "G68.2 X{} Y{} Z{} I{} J{} K{}",
                         fmt_num(ox),
                         fmt_num(oy),
                         fmt_num(oz),
-                        fmt_num(c),
-                        fmt_num(b)
+                        fmt_num(ei),
+                        fmt_num(ej),
+                        fmt_num(ek)
                     ));
                     lines.push("G53.1 (ALIGN B-AXIS HEAD TO WORK PLANE)".into());
                     lines.push("M210 (CLAMP C-AXIS BRAKE)".into());

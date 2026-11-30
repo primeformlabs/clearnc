@@ -251,13 +251,20 @@ export class ClearNCEditor {
     return this.value;
   }
 
-  setValue(text, { silent = false } = {}) {
+  /** Replace the whole text. `keepHistory` makes it one undoable edit instead of a fresh document. */
+  setValue(text, { silent = false, keepHistory = false } = {}) {
     const normalized = String(text ?? '').replace(/\r\n/g, '\n');
+    if (keepHistory) {
+      this._pushUndoSnapshot(this.value, this.textareaEl.selectionStart || 0, this.textareaEl.selectionEnd || 0, {
+        force: true,
+      });
+    } else {
+      this._undoStack = [];
+      this._redoStack = [];
+    }
     this.value = normalized;
     this.lastValue = normalized;
     this.textareaEl.value = normalized;
-    this._undoStack = [];
-    this._redoStack = [];
     this._navBackStack = [];
     this._navForwardStack = [];
     this._clearHoverTooltip();
