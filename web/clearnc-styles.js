@@ -196,6 +196,23 @@ export const STUDIO_CSS = /* css */ `
   font-size: 12px;
 }
 
+.version-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  text-decoration: none;
+  line-height: 1.2;
+}
+.version-pill:hover {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
 .flavor-badge {
   font-family: var(--font-mono);
   font-size: 11px;

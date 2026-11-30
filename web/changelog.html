@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=20261130-22" />
+  <link rel="stylesheet" href="./landing.css?v=0.9.0" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span class="brand-mark" aria-hidden="true">NC</span>
         <span>ClearNC</span>
-        <span class="brand-tag">v1</span>
+        <span class="brand-tag">v0.9.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -76,7 +76,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v1
+            Release Notes &middot; ClearNC v0.9.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 8 of 8 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 9 of 9 releases</span>
         </div>
       </div>
     </section>
@@ -134,9 +134,67 @@
           </article>
           -->
 
-          <!-- ===== RELEASE 1 (LATEST): Mazak VCN-700D II & Mazak INTEGREX i-200ST Mill-Turn ===== -->
-          <article id="mazak-vcn-integrex-millturn" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.9.0 (LATEST): Lathe ID Grooving, Op 2 Bore Carryover, Non-Monotonic OD Roughing & 2-Vertex Bulged Contours (PR #2) ===== -->
+          <article id="v0.9.0" class="release-entry latest" data-categories="gcode sim language">
             <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.9.0" target="_blank" rel="noopener noreferrer">v0.9.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; PR #2 &middot; Lathe &amp; Contour Kernel</span>
+                  <h2>True Internal Grooving, Op 2 Flipped-Setup Bore Carryover, Non-Monotonic OD Roughing &amp; 2-Vertex Arc Contours</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.9.0 kernel verification highlights">
+                <span class="metric-chip">Release: <strong>v0.9.0 (SemVer)</strong></span>
+                <span class="metric-chip">Automated Tests: <strong>57 / 57 Passing</strong></span>
+                <span class="metric-chip">Real-World Verification: <strong>30-Part STEP Corpus</strong></span>
+                <span class="metric-chip">Source: <strong>PR #2</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>True internal (ID) grooving:</strong> Internal groove operations now enter axially inside the pre-existing bore throat, peck radially outward to final groove diameter, remove internal bore material accurately in simulation, and enforce minimum bore, bar reach, and radial groove depth limits.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Op 2 flipped-setup bore carryover:</strong> Multi-setup turned parts now carry through-drilled and bored internal profiles across a 180&deg; Op 1 &rarr; Op 2 part flip (using exact part-off length when present), while continuing to block un-drilled solid bars, blind Op 1 holes, and undersized pilot bores.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Non-monotonic OD flange-valley roughing &amp; axis-separated safe rapids:</strong> Complex flanged shafts and multi-valley valve spools now compute exact critical-Z cutting intervals, snap depth-of-cut passes to intermediate flange plateaus, preserve axial finish stock on rising shoulders, and use strictly axis-separated safe rapids instead of diagonal cross-flange moves (preserving PR #1 nose-radius finishing intact).</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Closed 2-vertex bulged polygon contours:</strong> Full circular and arc-pair contours represented by two bulged vertices now validate cleanly while un-bulged 2-point degenerate polygons remain rejected.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Semantic release tracking &amp; regression proof:</strong> Introduces SemVer release tags starting with <code>v0.9.0</code> across ClearNC Engine, Studio, and GitHub Releases; all 57 unit and integration tests and all 13 built-in examples pass with zero warnings and zero crashes.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=drive_shaft_lathe">Try Lathe in Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/primeformlabs/clearnc/pull/2" target="_blank" rel="noopener noreferrer">View PR #2 on GitHub &nearr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.9.0" target="_blank" rel="noopener noreferrer">GitHub Release v0.9.0 &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.8.0: Mazak VCN-700D II & Mazak INTEGREX i-200ST Mill-Turn ===== -->
+          <article id="mazak-vcn-integrex-millturn" class="release-entry" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <span class="release-version">v0.8.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-millturn">Mill-Turn</span>
@@ -148,7 +206,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Mazak Multi-Tasking &amp; CAT50 VMC</span>
+                  <span class="release-kicker">Mazak Multi-Tasking &amp; CAT50 VMC</span>
                   <h2>Mazak VCN-700D II (Matrix Nexus 2) &amp; Mazak INTEGREX i-200ST (Multi-Tasking Mill-Turn)</h2>
                 </div>
               </div>
@@ -186,9 +244,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 2: Lathe Finishing Chamfers, Fillets & Insert Nose-Radius Comp (PR #1) ===== -->
+          <!-- ===== v0.7.0: Lathe Finishing Chamfers, Fillets & Insert Nose-Radius Comp (PR #1) ===== -->
           <article id="lathe-chamfers-fillets-tnrc" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
+              <span class="release-version">v0.7.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
@@ -232,9 +291,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 2: ISO Modal G-Code & True G02/G03 Circular Arcs ===== -->
+          <!-- ===== v0.6.0: ISO Modal G-Code & True G02/G03 Circular Arcs ===== -->
           <article id="iso-modal-gcode-arcs" class="release-entry" data-categories="gcode">
             <div class="release-rail">
+              <span class="release-version">v0.6.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
@@ -277,9 +337,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 2: 5-Axis True 3D Boolean CAD Solid Mode ===== -->
+          <!-- ===== v0.5.0: 5-Axis True 3D Boolean CAD Solid Mode ===== -->
           <article id="mill5-cad-solid" class="release-entry" data-categories="5axis sim">
             <div class="release-rail">
+              <span class="release-version">v0.5.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-5axis">5-Axis</span>
@@ -322,9 +383,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 3: 5-Axis Machine Kinematics View & Head-Table B/C ===== -->
+          <!-- ===== v0.4.0: 5-Axis Machine Kinematics View & Head-Table B/C ===== -->
           <article id="mill5-machine-kinematics" class="release-entry" data-categories="5axis sim">
             <div class="release-rail">
+              <span class="release-version">v0.4.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-5axis">5-Axis</span>
@@ -361,9 +423,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 4: 5-Axis Machining (3+2 & RTCP) + Multi-Way 2D Shapes ===== -->
+          <!-- ===== v0.3.0: 5-Axis Machining (3+2 & RTCP) + Multi-Way 2D Shapes ===== -->
           <article id="mill5-and-2d-shapes" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
+              <span class="release-version">v0.3.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-5axis">5-Axis</span>
@@ -405,9 +468,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 5: Post-G-Code Replay & Crash Verification + Public Website ===== -->
+          <!-- ===== v0.2.0: Post-G-Code Replay & Crash Verification + Public Website ===== -->
           <article id="post-gcode-verify-and-site" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
+              <span class="release-version">v0.2.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
@@ -444,9 +508,10 @@
             </div>
           </article>
 
-          <!-- ===== RELEASE 6: ClearNC Studio, 3D CAD Solid, Multi-Setup & Smart Editor ===== -->
+          <!-- ===== v0.1.0: ClearNC Studio, 3D CAD Solid, Multi-Setup & Smart Editor ===== -->
           <article id="studio-launch-and-multisetup" class="release-entry" data-categories="sim language gcode">
             <div class="release-rail">
+              <span class="release-version">v0.1.0</span>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 28, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-sim">3D Simulation</span>
@@ -511,7 +576,7 @@
             <span class="brand-mark" aria-hidden="true">NC</span>
             <span>ClearNC</span>
           </span>
-          <span>MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.9.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -526,6 +591,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=20261130-22"></script>
+  <script src="./landing.js?v=0.9.0"></script>
 </body>
 </html>
