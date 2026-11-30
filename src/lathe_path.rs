@@ -239,6 +239,9 @@ pub fn nose_compensated(segs: &[Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
         }
         path.push(cur);
     }
+    if path.is_empty() {
+        return None;
+    }
     let shift = P { z: -nose_r, r: -nose_r };
     let start = path[0].a.add(shift);
     let moves = path

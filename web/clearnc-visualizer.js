@@ -11,7 +11,7 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=20261130-19';
+} from './clearnc-cad.js?v=20261130-21';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));

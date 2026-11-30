@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=20261130-20" />
+  <link rel="stylesheet" href="./landing.css?v=20261130-21" />
 </head>
 <body>
 
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 6 of 6 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 7 of 7 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,54 @@
           </article>
           -->
 
-          <!-- ===== RELEASE 1: ISO Modal G-Code & True G02/G03 Circular Arcs ===== -->
-          <article id="iso-modal-gcode-arcs" class="release-entry latest" data-categories="gcode">
+          <!-- ===== RELEASE 1 (LATEST): Lathe Finishing Chamfers, Fillets & Insert Nose-Radius Comp (PR #1) ===== -->
+          <article id="lathe-chamfers-fillets-tnrc" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Community PR #1 (@warun7)</span>
+                  <h2>Lathe Finishing: Profile Chamfers, Fillets &amp; Insert Nose-Radius Compensation</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="Lathe finishing accuracy improvements">
+                <span class="metric-chip">Error Eliminated: <strong>0.23&ndash;0.38 mm</strong></span>
+                <span class="metric-chip">Drive Shaft: <strong>196 lines &middot; 4 G03 arcs</strong></span>
+                <span class="metric-chip">Replay Proof: <strong>0.000 mm dev &middot; 0 crashes</strong></span>
+                <span class="metric-chip">Contributor: <strong>@warun7 (PR #1)</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Explicit lathe profile chamfers &amp; fillets:</strong> Corner chamfers and fillet radii declared on lathe OD finishing profiles are now generated and machined cleanly rather than bypassed.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Compiler-side insert nose-radius compensation (Tip Code 3):</strong> Automatically compensates tool nose radius around chamfers, tapers, and fillets &mdash; eliminating <strong>0.23&ndash;0.38 mm</strong> of excess uncut metal while keeping faces, cylinders, and compact ISO modal G-code intact (with tool hand awareness).</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Post-G-code arc &amp; crash proof:</strong> All nose-roll and compensated fillet <code>G02</code>/<code>G03</code> arcs pass independent post-G-code replay and crash simulation (<code>0</code> crashes, <code>0.000 mm</code> max deviation) on Syntec 22TA and Fanuc Lathe. Contributed by <a href="https://github.com/primeformlabs/clearnc/pull/1" target="_blank" rel="noopener noreferrer">@warun7 (PR #1)</a>.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html?example=drive_shaft_lathe">Try Drive Shaft Lathe in Studio &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/pull/1" target="_blank" rel="noopener noreferrer">View PR #1 on GitHub &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== RELEASE 2: ISO Modal G-Code & True G02/G03 Circular Arcs ===== -->
+          <article id="iso-modal-gcode-arcs" class="release-entry" data-categories="gcode">
             <div class="release-rail">
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
               <div class="release-tags">
@@ -145,7 +191,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release</span>
+                  <span class="release-kicker">Shop-Floor G-Code</span>
                   <h2>Shop-Floor ISO Modal G-Code &amp; True <code>G02</code>/<code>G03</code> Circular Arcs</h2>
                 </div>
               </div>
@@ -428,6 +474,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=20261130-20"></script>
+  <script src="./landing.js?v=20261130-21"></script>
 </body>
 </html>

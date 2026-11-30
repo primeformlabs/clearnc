@@ -125,13 +125,20 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                             turned_od_profile = Some(prof);
                             // The insert's nose, not its imaginary tip, runs along the profile, its
                             // corner chamfers and fillets included (crate::lathe_path).
-                            let nose_r = prog
-                                .tools
-                                .get(&tool_name)
-                                .and_then(|t| t.get("nose_rad"))
-                                .and_then(EvalVal::as_qty)
-                                .map(|q| q.value)
-                                .unwrap_or(0.0);
+                            let tool_fields = prog.tools.get(&tool_name);
+                            let is_right_hand = tool_fields
+                                .and_then(|t| t.get("hand"))
+                                .and_then(EvalVal::as_str)
+                                .is_none_or(|h| h.eq_ignore_ascii_case("right"));
+                            let nose_r = if is_right_hand {
+                                tool_fields
+                                    .and_then(|t| t.get("nose_rad"))
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value)
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
                             let segs = lathe_path::explicit(prof);
                             let path = lathe_path::nose_compensated(&segs, nose_r)
                                 .or_else(|| lathe_path::nose_compensated(&segs, 0.0));
