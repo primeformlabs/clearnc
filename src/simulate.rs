@@ -869,6 +869,26 @@ fn simulate_lathe_setup(
             .and_then(|tf| q_val(tf.get("max_reach"), &[Dimension::Length]));
         let tool_max_depth = tool_fields
             .and_then(|tf| q_val(tf.get("max_depth"), &[Dimension::Length]));
+        let tool_od_nose_r = tool_fields
+            .and_then(|tf| {
+                let nr = q_val(tf.get("nose_rad"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
+                if nr <= 1e-6 {
+                    return None;
+                }
+                let left_hand = tf.get("hand").and_then(EvalVal::as_str) == Some("left");
+                let ref_pt = tf.get("reference_point").and_then(EvalVal::as_str).unwrap_or("");
+                let tip_dir = tf
+                    .get("tip_direction")
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value.round() as i64)
+                    .unwrap_or(if left_hand { 4 } else { 3 });
+                if ref_pt != "nose_centre" && tip_dir == 3 {
+                    Some(nr)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0.0);
 
         let next_dia = mv.dia.unwrap_or(cur_dia);
         let next_z = mv.z.unwrap_or(cur_z);
@@ -1155,6 +1175,21 @@ fn simulate_lathe_setup(
                                     let t = ((z - cur_z) / (next_z - cur_z)).clamp(0.0, 1.0);
                                     let r_at = r0 + (r1 - r0) * t;
                                     od_r[i] = od_r[i].min(r_at);
+                                }
+                            }
+                        }
+                        // For right-hand OD (tip_direction=3) roughing plunges & -Z passes,
+                        // the circular insert nose extends axially from z_tip to z_tip + 2*nose_r.
+                        if mv.op_kind == "turn_rough" && tool_od_nose_r > 1e-6 && cur_z >= next_z - 1e-6 {
+                            let r_tip = if (cur_z - next_z).abs() <= 1e-4 { r1 } else { r0 };
+                            let z_c = zb + tool_od_nose_r;
+                            let r_c = r_tip + tool_od_nose_r;
+                            for i in 0..n_bins {
+                                let z = z_bins[i];
+                                if z >= zb - 0.05 && z <= zb + 2.0 * tool_od_nose_r + 0.05 && od_r[i] > 0.0 {
+                                    let dz = (z - z_c).clamp(-tool_od_nose_r, tool_od_nose_r);
+                                    let r_nose = r_c - (tool_od_nose_r * tool_od_nose_r - dz * dz).max(0.0).sqrt();
+                                    od_r[i] = od_r[i].min(r_nose);
                                 }
                             }
                         }

@@ -1334,3 +1334,147 @@ fn lathe_id_groove_enters_bore_safely_cuts_outward_and_enforces_min_bore() {
         res_solid.validation.format_human()
     );
 }
+
+#[test]
+fn lathe_behind_flange_od_rough_clears_circular_insert_nose_trailing_edge() {
+    // Regression test for right-hand OD (tip_direction=3) circular insert nose trailing edge:
+    // At imaginary-tip Z = zr, an R0.8mm tip-3 insert extends axially to zr + 2*0.8 = zr + 1.6mm.
+    // Plunging into a behind-flange valley MUST start at <= z_shoulder - leave_z - 2*nose_r
+    // so the back of the circular insert never gouges the descending flange wall or taper.
+    let mut b_pin = ProgramBuilder::new("behind_flange_nose_clearance", "lathe", "6061-T6");
+    b_pin
+        .stock_round_bar(46.0, 90.0, None)
+        .tool("T_ROUGH", "od_turn", |t| {
+            t.insert("CNMG120408").hand("right").nose_rad(0.8).tip_direction(3);
+        })
+        .tool("T_FIN", "od_turn", |t| {
+            t.insert("VNMG160404").hand("right").nose_rad(0.4).tip_direction(3).nose_comp(true);
+        })
+        .profile("od_pin", "od", |p| {
+            p.start(0.0, 0.0)
+                .line(44.0, 0.0)
+                .line(44.0, -35.0)
+                .line(26.0, -35.0)
+                .line(26.0, -56.0)
+                .line(44.0, -56.0)
+                .line(44.0, -62.0);
+        })
+        .setup("Op1", None, |s| {
+            s.workholding_chuck("hard_3jaw", 20.0, -68.0, false, None)
+                .datum_lathe("finished_front_face")
+                .safety_lathe(60.0, 30.0, 2.0, 2.0, 3000.0)
+                .step("Face", None, |st| {
+                    st.op("face", |op| {
+                        op.tool("T_ROUGH")
+                            .field("from_z", expr::mm(1.0))
+                            .field("to_z", expr::mm(0.0))
+                            .field("doc", expr::mm(1.0))
+                            .speed_css(220.0)
+                            .feed_mm_rev(0.20)
+                            .coolant("flood");
+                    });
+                })
+                .step("Rough OD Behind Flange", None, |st| {
+                    st.op("turn_rough", |op| {
+                        op.tool("T_ROUGH")
+                            .profile("od_pin")
+                            .field("doc", expr::mm(2.0))
+                            .field("leave_dia", expr::mm(0.4))
+                            .field("leave_z", expr::mm(0.4))
+                            .speed_css(220.0)
+                            .feed_mm_rev(0.22)
+                            .coolant("flood");
+                    });
+                });
+        });
+
+    let opts = CompileOptions {
+        controller: Some("fanuc_lathe".into()),
+        program_number: Some(4401),
+        ..Default::default()
+    };
+    let res = compile_ast(&b_pin.build(), &opts);
+    assert!(res.ok, "Compile failed:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("simulation present");
+    assert!(sim.ok && sim.collision_count == 0, "Collisions: {:?}", sim.collisions);
+    let gcv = res.gcode_verification.as_ref().expect("gcode_verify present");
+    assert!(gcv.ok && gcv.sim_collisions_total == 0, "G-code verify issues: {:?}", gcv.issues);
+
+    // Inspect every turn_rough move in the behind-flange valley (dia < 44.0):
+    // z_shoulder = -35.0, leave_z = 0.4, nose_r = 0.8 => zr MUST be <= -35.0 - 0.4 - 1.6 = -37.0!
+    let plan = res.motion_plan.as_ref().expect("motion_plan present");
+    let rough_valley_moves: Vec<&clearnc::Move> = plan.setups[0]
+        .moves
+        .iter()
+        .filter(|m| {
+            m.step_title == "Rough OD Behind Flange"
+                && m.kind == "linear"
+                && m.dia.is_some_and(|d| d < 43.9)
+        })
+        .collect();
+    assert!(
+        !rough_valley_moves.is_empty(),
+        "Expected behind-flange OD roughing moves in valley below Ø44"
+    );
+    let max_z_in_valley = rough_valley_moves
+        .iter()
+        .filter_map(|m| m.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_z_in_valley <= -37.0 + 1e-6,
+        "Behind-flange plunge Z ({max_z_in_valley}) must clear z_shoulder - leave_z - 2*nose_r (-37.0mm)"
+    );
+
+    // Also verify a descending conical taper (poppet-valve style stem behind valve head)
+    // clears the entire circular insert nose against the descending cone.
+    let mut b_poppet = ProgramBuilder::new("poppet_taper_nose_clearance", "lathe", "6061-T6");
+    b_poppet
+        .stock_round_bar(34.0, 75.0, None)
+        .tool("T_ROUGH", "od_turn", |t| {
+            t.insert("CNMG120408").hand("right").nose_rad(0.8).tip_direction(3);
+        })
+        .profile("od_poppet", "od", |p| {
+            p.start(0.0, 0.0)
+                .line(32.0, 0.0)
+                .line(32.0, -10.0)
+                .line(9.0, -16.6)
+                .line(9.0, -48.0);
+        })
+        .setup("Op1", None, |s| {
+            s.workholding_chuck("hard_3jaw", 18.0, -56.0, false, None)
+                .datum_lathe("finished_front_face")
+                .safety_lathe(50.0, 30.0, 2.0, 2.0, 3000.0)
+                .step("Rough Poppet", None, |st| {
+                    st.op("turn_rough", |op| {
+                        op.tool("T_ROUGH")
+                            .profile("od_poppet")
+                            .field("doc", expr::mm(1.5))
+                            .field("leave_dia", expr::mm(0.4))
+                            .field("leave_z", expr::mm(0.4))
+                            .speed_css(200.0)
+                            .feed_mm_rev(0.18)
+                            .coolant("flood");
+                    });
+                });
+        });
+
+    let res_p = compile_ast(&b_poppet.build(), &opts);
+    assert!(res_p.ok, "Poppet compile failed:\n{}", res_p.validation.format_human());
+    let gcv_p = res_p.gcode_verification.as_ref().expect("gcode_verify present");
+    assert!(gcv_p.ok && gcv_p.sim_collisions_total == 0, "Poppet verify issues: {:?}", gcv_p.issues);
+    let plan_p = res_p.motion_plan.as_ref().expect("motion_plan present");
+    // For the final pass targeting stem dia = 9.0 + 0.4 = 9.4, profile crosses 9.0 at Z=-16.6,
+    // so plunge Z must be <= -16.6 - 0.4 - 1.6 = -18.6mm!
+    let stem_moves: Vec<f64> = plan_p.setups[0]
+        .moves
+        .iter()
+        .filter(|m| m.kind == "linear" && m.dia.is_some_and(|d| (d - 9.4).abs() < 0.05))
+        .filter_map(|m| m.z)
+        .collect();
+    assert!(!stem_moves.is_empty(), "Expected Ø9.4 roughing pass on poppet stem");
+    let stem_max_z = stem_moves.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        stem_max_z <= -18.6 + 1e-6,
+        "Poppet stem plunge Z ({stem_max_z}) must clear -16.6 - 0.4 - 1.6 = -18.6mm"
+    );
+}

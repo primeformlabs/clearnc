@@ -291,6 +291,25 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                     });
                                     step_levels.dedup_by(|a, b| (*a - *b).abs() < 0.05);
 
+                                    let raw_nose_r = q_or(tool.get("nose_rad"), 0.0).max(0.0);
+                                    let left_hand = tool.get("hand").and_then(EvalVal::as_str) == Some("left");
+                                    let ref_pt = tool
+                                        .get("reference_point")
+                                        .and_then(EvalVal::as_str)
+                                        .unwrap_or("");
+                                    let tip_dir = tool
+                                        .get("tip_direction")
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| q.value.round() as i64)
+                                        .unwrap_or(if left_hand { 4 } else { 3 });
+                                    let nose_r = if ref_pt == "nose_centre" || tip_dir == 8 {
+                                        0.5 * raw_nose_r
+                                    } else if tip_dir == 3 {
+                                        raw_nose_r
+                                    } else {
+                                        0.0
+                                    };
+
                                     let mut cur_d = stock_dia;
                                     let mut passes = 0;
                                     let mut at_safe_od = false;
@@ -310,6 +329,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                             target_d,
                                             leave_z,
                                             z_back_clear,
+                                            nose_r,
                                         );
                                         for (idx_iv, &(z_right, z_left)) in intervals.iter().enumerate() {
                                             if z_right <= z_left + 0.05 {
@@ -1062,13 +1082,15 @@ fn profile_finish_min_z(
 }
 
 /// Compute exact cutting Z intervals `(z_right, z_left)` (with `z_right > z_left`) where the OD
-/// profile lies at or below `target_dia`, supporting non-monotonic / behind-flange valleys and
-/// terminal back-chamfer clearance (`z_back_clear`).
+/// profile lies at or below `target_dia`, supporting non-monotonic / behind-flange valleys,
+/// right-hand OD circular insert-nose trailing-edge clearance (`2 * nose_r`), and terminal
+/// back-chamfer clearance (`z_back_clear`).
 fn od_rough_z_intervals(
     sampled: &[(f64, f64)],
     target_dia: f64,
     leave_z: f64,
     z_back_clear: f64,
+    nose_r: f64,
 ) -> Vec<(f64, f64)> {
     if sampled.len() < 2 {
         return Vec::new();
@@ -1125,7 +1147,11 @@ fn od_rough_z_intervals(
     for (zr_raw, zl_raw) in raw {
         let open_front = (zr_raw - z_max).abs() < 1e-3;
         let open_back = (zl_raw - z_min).abs() < 1e-3 && back_is_open;
-        let zr = if open_front { zr_raw } else { zr_raw - leave_z };
+        let zr = if open_front {
+            zr_raw
+        } else {
+            zr_raw - leave_z - 2.0 * nose_r
+        };
         let zl = if open_back {
             z_back_clear.min(zl_raw)
         } else {
