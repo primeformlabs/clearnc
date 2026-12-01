@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{SourceSpan, ValidationReport};
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
+use crate::geom2d::{
+    parse_eval_vertices, point_in_polygon, point_to_polygon_signed_dist, polygon_bounds,
+    tessellate_loop, DEFAULT_ARC_SEGS,
+};
 use crate::motion::{MotionPlan, SetupMotion};
 use crate::units::Dimension;
 
@@ -224,6 +228,8 @@ pub struct SimClampBox {
     pub y_max: f64,
     pub z_top: f64,
     pub released_at_segment: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygon: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,12 +725,12 @@ fn simulate_lathe_setup(
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
     let grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]).unwrap_or(25.0);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
-    let tailstock_active = exp_setup
+    let mut tailstock_active = exp_setup
         .workholding
         .get("tailstock_active")
         .and_then(EvalVal::as_bool)
         .unwrap_or(false);
-    let tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+    let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
 
     let mut z_max = 0.0f64;
     for st in &exp_setup.steps {
@@ -759,7 +765,7 @@ fn simulate_lathe_setup(
 
     // Carry over machined OD/ID workpiece profile from previous setup (e.g., Op 1 -> Op 2 flip)
     if let Some((prev_exp_setup, prev_state)) = prev_lathe {
-        let flipped = crate::validator::lathe_setup_flipped(exp_setup);
+        let flipped = sm.flipped || crate::validator::lathe_setup_flipped(exp_setup);
         let flip_len = if flipped {
             crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
         } else {
@@ -817,7 +823,15 @@ fn simulate_lathe_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
-        if matches!(mv.kind.as_str(), "spindle" | "coolant") {
+        if mv.kind == "tailstock" {
+            let act = mv.meta["action"].as_str().unwrap_or("retract");
+            tailstock_active = matches!(act, "engage" | "advance" | "in");
+            if let Some(cz) = mv.meta["center_z_mm"].as_f64() {
+                tailstock_center_z = Some(cz);
+            }
+            continue;
+        }
+        if matches!(mv.kind.as_str(), "spindle" | "coolant" | "dwell") {
             continue;
         }
 
@@ -1178,12 +1192,17 @@ fn simulate_lathe_setup(
                 let z_e = mv.meta["z_end_mm"].as_f64().unwrap_or(next_z);
                 let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(cur_dia);
                 let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+                let side = mv.meta["side"].as_str().unwrap_or("od");
                 let pitch_r = (major - 0.65 * pitch) / 2.0;
                 let za = z_s.min(z_e);
                 let zb = z_s.max(z_e);
                 for i in 0..n_bins {
                     if z_bins[i] >= za && z_bins[i] <= zb && od_r[i] > 0.0 {
-                        od_r[i] = od_r[i].min(pitch_r);
+                        if side == "id" {
+                            id_r[i] = id_r[i].max(pitch_r.min(od_r[i]));
+                        } else {
+                            od_r[i] = od_r[i].min(pitch_r);
+                        }
                     }
                 }
             }
@@ -1333,6 +1352,18 @@ fn simulate_mill_setup(
     let cell_diag = (dx * dx + dy * dy).sqrt();
 
     let mut heights = vec![stock_max[2]; nx * ny];
+    // Optional polygonal stock mask: cells outside polygon start at stock_min[2] (empty air)
+    if let Some(stock_poly) = extract_stock_polygon(prog) {
+        for iy in 0..ny {
+            let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+            for ix in 0..nx {
+                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                if !point_in_polygon(cx, cy, &stock_poly) {
+                    heights[iy * nx + ix] = stock_min[2];
+                }
+            }
+        }
+    }
     let initial_z_b64 = encode_heights_b64(&heights);
 
     let jaw_top_z = q_val(exp_setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
@@ -1386,7 +1417,7 @@ fn simulate_mill_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
-        if matches!(mv.kind.as_str(), "spindle" | "coolant" | "g69_cancel") {
+        if matches!(mv.kind.as_str(), "spindle" | "coolant" | "dwell" | "g69_cancel") {
             continue;
         }
 
@@ -1954,32 +1985,48 @@ fn simulate_mill_setup(
                     next_z,
                     z_floor,
                 );
-            } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some()) {
-                // Exact 2D/helical circular arc sweep (partial 90°/180° or full 360° circle)
-                let acx = cur_x + mv.i.unwrap_or(0.0);
-                let acy = cur_y + mv.j.unwrap_or(0.0);
-                let hr = ((cur_x - acx).powi(2) + (cur_y - acy).powi(2)).sqrt();
-                let a0 = (cur_y - acy).atan2(cur_x - acx);
-                let a1 = (next_y - acy).atan2(next_x - acx);
-                let same_xy = (next_x - cur_x).hypot(next_y - cur_y) < 1e-3;
-                let sweep = if same_xy {
-                    if mv.kind == "arc_cw" {
-                        -2.0 * std::f64::consts::PI
+            } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some() || mv.r.is_some()) {
+                let cw = mv.kind == "arc_cw";
+                let same_xy = ((next_x - cur_x).powi(2) + (next_y - cur_y).powi(2)).sqrt() < 1e-4;
+                let (acx, acy, hr, a0, sweep) = if mv.i.is_some() || mv.j.is_some() {
+                    let cx_a = cur_x + mv.i.unwrap_or(0.0);
+                    let cy_a = cur_y + mv.j.unwrap_or(0.0);
+                    let r_a = ((cur_x - cx_a).powi(2) + (cur_y - cy_a).powi(2)).sqrt();
+                    let s0 = (cur_y - cy_a).atan2(cur_x - cx_a);
+                    let sw = if same_xy {
+                        if cw { -2.0 * std::f64::consts::PI } else { 2.0 * std::f64::consts::PI }
                     } else {
-                        2.0 * std::f64::consts::PI
-                    }
-                } else if mv.kind == "arc_cw" {
-                    let mut d = a1 - a0;
-                    while d >= 0.0 {
-                        d -= 2.0 * std::f64::consts::PI;
-                    }
-                    d
+                        let s1 = (next_y - cy_a).atan2(next_x - cx_a);
+                        let mut d = s1 - s0;
+                        if cw {
+                            while d >= 0.0 { d -= 2.0 * std::f64::consts::PI; }
+                        } else {
+                            while d <= 0.0 { d += 2.0 * std::f64::consts::PI; }
+                        }
+                        d
+                    };
+                    (cx_a, cy_a, r_a, s0, sw)
                 } else {
-                    let mut d = a1 - a0;
-                    while d <= 0.0 {
-                        d += 2.0 * std::f64::consts::PI;
+                    let r_raw = mv.r.unwrap_or(1.0);
+                    let r_abs = r_raw.abs();
+                    let dx_a = next_x - cur_x;
+                    let dy_a = next_y - cur_y;
+                    let chord = (dx_a * dx_a + dy_a * dy_a).sqrt().max(1e-6);
+                    let r_eff = r_abs.max(chord * 0.5);
+                    let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt();
+                    let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+                    let sign = if left_c { 1.0 } else { -1.0 };
+                    let cx_a = 0.5 * (cur_x + next_x) - sign * (dy_a / chord) * h;
+                    let cy_a = 0.5 * (cur_y + next_y) + sign * (dx_a / chord) * h;
+                    let s0 = (cur_y - cy_a).atan2(cur_x - cx_a);
+                    let s1 = (next_y - cy_a).atan2(next_x - cx_a);
+                    let mut d = s1 - s0;
+                    if cw {
+                        while d >= 0.0 { d -= 2.0 * std::f64::consts::PI; }
+                    } else {
+                        while d <= 0.0 { d += 2.0 * std::f64::consts::PI; }
                     }
-                    d
+                    (cx_a, cy_a, r_eff, s0, d)
                 };
                 let segs = ((sweep.abs() * hr / 1.5).ceil() as usize).clamp(6, 32);
                 let mut px = cur_x;
@@ -2554,6 +2601,17 @@ fn infer_mill_stock_box(
             return ([-sx / 2.0, -sy / 2.0, z_min], [sx / 2.0, sy / 2.0, z_top]);
         }
     }
+    if let Some(poly) = extract_stock_polygon(prog) {
+        if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
+            let sz = q_val(
+                prog.stock.get("thickness").or_else(|| prog.stock.get("height")),
+                &[Dimension::Length],
+            )
+            .unwrap_or(25.0);
+            let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
+            return ([x0, y0, z_top - sz], [x1, y1, z_top]);
+        }
+    }
 
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -2595,6 +2653,17 @@ fn infer_mill_stock_box(
     )
 }
 
+fn extract_stock_polygon(prog: &ExpandedProgram) -> Option<Vec<(f64, f64)>> {
+    let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+    if form != "polygon" && !prog.stock.contains_key("points") && !prog.stock.contains_key("vertices") {
+        return None;
+    }
+    let raw = prog.stock.get("points").or_else(|| prog.stock.get("vertices"));
+    let verts = parse_eval_vertices(raw, prog.stock.get("bulges"));
+    let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+    if pts.len() >= 3 { Some(pts) } else { None }
+}
+
 fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
     let mut out = Vec::new();
     let Some(EvalVal::List(items)) = wh.get("keep_out") else {
@@ -2602,7 +2671,7 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
     };
     for it in items {
         if let EvalVal::Call { name, kwargs, .. } = it {
-            if name != "clamp" {
+            if name != "clamp" && name != "polygon_clamp" {
                 continue;
             }
             let cname = kwargs
@@ -2610,6 +2679,24 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                 .and_then(EvalVal::as_str)
                 .unwrap_or("clamp")
                 .to_string();
+            let z_top = q_val(kwargs.get("z_top"), &[Dimension::Length]).unwrap_or(15.0);
+            if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
+                let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
+                let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                if let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) {
+                    out.push(SimClampBox {
+                        name: cname,
+                        x_min: r2(x0),
+                        x_max: r2(x1),
+                        y_min: r2(y0),
+                        y_max: r2(y1),
+                        z_top: r2(z_top),
+                        released_at_segment: None,
+                        polygon: Some(pts.into_iter().map(|(x, y)| [r2(x), r2(y)]).collect()),
+                    });
+                    continue;
+                }
+            }
             let center = match kwargs.get("center") {
                 Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
                     t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
@@ -2624,7 +2711,6 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                 )),
                 _ => None,
             };
-            let z_top = q_val(kwargs.get("z_top"), &[Dimension::Length]).unwrap_or(15.0);
             if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
                 out.push(SimClampBox {
                     name: cname,
@@ -2634,6 +2720,7 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                     y_max: r2(cy + sy / 2.0),
                     z_top: r2(z_top),
                     released_at_segment: None,
+                    polygon: None,
                 });
             }
         }
@@ -2646,7 +2733,14 @@ fn disk_hits_box(x: f64, y: f64, r: f64, c: &SimClampBox) -> bool {
     let cy = y.clamp(c.y_min, c.y_max);
     let dx = x - cx;
     let dy = y - cy;
-    (dx * dx + dy * dy) <= r.max(0.0).powi(2)
+    if (dx * dx + dy * dy) > r.max(0.0).powi(2) {
+        return false;
+    }
+    if let Some(ref poly) = c.polygon {
+        let pts: Vec<(f64, f64)> = poly.iter().map(|p| (p[0], p[1])).collect();
+        return point_to_polygon_signed_dist(x, y, &pts) <= r.max(0.0);
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -9,7 +9,11 @@ use std::f64::consts::PI;
 use serde_json::json;
 
 use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, Transform2D};
-use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::geom2d::{
+    contour_is_polygonal, contour_is_pre_offset, contour_to_polygon, is_convex, offset_polygon,
+    point_to_polygon_signed_dist, polygon_bounds, polygon_x_intervals_at_y,
+};
+use crate::motion::{MotionPlan, Move, SetupMotion, SoftJawSpec};
 use crate::units::Dimension;
 use crate::validator::{parse_iso_metric, resolve_op_points};
 
@@ -1742,6 +1746,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     continue;
                 }
 
+                if op.kind == "dwell" {
+                    let secs = q_or(op.fields.get("seconds"), 0.5).max(0.0);
+                    moves.push(Move {
+                        kind: "dwell".into(),
+                        meta: json!({ "seconds": secs }),
+                        ..base
+                    });
+                    continue;
+                }
+
                 // Track datum_tag / datum_tags center coordinates for downstream setup probing
                 let mut pub_tags: Vec<String> = Vec::new();
                 if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
@@ -1902,6 +1916,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let leave_f = q_or(op.fields.get("leave_floor"), 0.0);
                             let plunge_feed = (feed * 3.5).round() / 10.0;
                             let safe_link_z = (z_top + clearance_z).min(retract_z);
+                            let eff_inset = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
 
                             let mut island_contours: Vec<&EvaluatedContour> = Vec::new();
                             if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
@@ -1915,10 +1930,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             }
                             let island_zones: Vec<IslandZone> = island_contours
                                 .iter()
-                                .filter_map(|ic| IslandZone::from_contour(ic, tr + leave_w))
+                                .filter_map(|ic| {
+                                    let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                                    IslandZone::from_contour(ic, exp)
+                                })
                                 .collect();
 
-                            let wall_pts = contour_polyline(cont, -(tr + leave_w), &op.transform, true, cut_dir);
+                            let wall_pts = contour_polyline(cont, -eff_inset, &op.transform, true, cut_dir);
                             if !wall_pts.is_empty() {
                                 let (use_helix, req_helix_r) = match op.fields.get("entry") {
                                     Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => {
@@ -1928,6 +1946,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 };
 
                                 let target_bot = z_bottom + leave_f;
+                                let is_concave_poly = contour_is_polygonal(cont)
+                                    && contour_to_polygon(cont).is_some_and(|p| !is_convex(&p));
                                 let cad_boundary = contour_to_cad_json(cont, &op.transform);
                                 let cad_islands: Vec<serde_json::Value> = island_contours
                                     .iter()
@@ -1970,7 +1990,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     // No islands: concentric climb-milled offset rings with true G02/G03 corner & circle arcs
                                     let rings = build_concentric_pocket_paths(
                                         cont,
-                                        tr + leave_w,
+                                        eff_inset,
                                         step_over_mm,
                                         &op.transform,
                                         cut_dir,
@@ -1978,7 +1998,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     // In a polygon pocket that isn't convex, a straight move between
                                     // rings, or a helix about a ring's centroid, can cross the walls:
                                     // each is checked against them.
-                                    let keep = tr + leave_w;
+                                    let keep = eff_inset;
                                     let wall_poly: Option<Vec<(f64, f64)>> = plain_polygon(cont)
                                         .map(|raw| {
                                             raw.iter()
@@ -2209,18 +2229,24 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     }
                                 } else {
                                     // Full interior raster clearing WITH island avoidance + climb-milled wall & island arc loops
-                                    let entry_local = find_island_safe_entry(cont, tr + leave_w, &island_zones, req_helix_r);
-                                    let raster_segs = build_island_clipped_raster(cont, tr + leave_w, step_over_mm, &island_zones);
+                                    let entry_local = find_island_safe_entry(cont, eff_inset, &island_zones, req_helix_r);
+                                    let raster_segs = build_island_clipped_raster(cont, eff_inset, step_over_mm, &island_zones);
                                     let island_keepouts: Vec<IslandKeepout2D> = island_contours
                                         .iter()
-                                        .filter_map(|ic| build_island_keepout(ic, tr + leave_w, &op.transform, cut_dir))
+                                        .filter_map(|ic| {
+                                            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                                            build_island_keepout(ic, exp, &op.transform, cut_dir)
+                                        })
                                         .collect();
-                                    let wall_paths: Vec<ContourPath2D> = contour_path(cont, -(tr + leave_w), &op.transform, true, cut_dir)
+                                    let wall_paths: Vec<ContourPath2D> = contour_path(cont, -eff_inset, &op.transform, true, cut_dir)
                                         .map(|wp| wall_loop_outside_islands(&wp, &island_keepouts).unwrap_or_else(|| vec![wp]))
                                         .unwrap_or_default();
                                     let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
-                                        .filter_map(|ic| contour_path(ic, tr + leave_w, &op.transform, false, cut_dir))
+                                        .filter_map(|ic| {
+                                            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                                            contour_path(ic, exp, &op.transform, false, cut_dir)
+                                        })
                                         .flat_map(|ip| island_loop_inside_wall(&ip, &wall_pts).unwrap_or_else(|| vec![ip]))
                                         .collect();
 
@@ -2264,6 +2290,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 let d = ((p0.0 - prev.0).powi(2) + (p0.1 - prev.1).powi(2)).sqrt();
                                                 d <= step_over_mm * 2.5
                                                     && segment_clear_of_islands(prev, p0, &island_zones)
+                                                    && (!is_concave_poly || segment_inside_pocket(cont, eff_inset, prev, p0))
                                             });
                                             if can_link {
                                                 moves.push(Move {
@@ -2377,9 +2404,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 let cont = contour_name.and_then(|n| prog.contours.get(n));
                                 let mut rings: Vec<ContourPath2D> = Vec::new();
                                 if let Some(c) = cont {
+                                    let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                     // For outer profile roughing on oversized stock, add radial step-in passes
                                     // from stock perimeter inward so outer waste is completely removed.
-                                    if op.kind == "profile_outside" && leave_w > 0.0 {
+                                    if op.kind == "profile_outside" && leave_w > 0.0 && !contour_is_pre_offset(c) {
                                         let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
                                         for off in extra {
                                             if let Some(rp) = contour_path(c, off, &op.transform, false, cut_dir) {
@@ -2387,7 +2415,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                         }
                                     }
-                                    rings.extend(contour_paths(c, offset, &op.transform, inside, cut_dir));
+                                    rings.extend(contour_paths(c, eff_offset, &op.transform, inside, cut_dir));
                                 }
                                 (rings, None)
                             }
@@ -2523,6 +2551,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
                             let depth = q_or(op.fields.get("depth"), 10.0);
                             let peck = q_or(op.fields.get("peck"), 0.0);
+                            let dwell_s = q_or(op.fields.get("dwell"), 0.0);
                             let r_plane = z_top + clearance_z;
                             let rpm = q_or(op.fields.get("speed"), 800.0);
                             let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
@@ -2569,6 +2598,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         "peck_mm": peck,
                                         "retract_z_mm": retract_z,
                                         "pitch_mm": pitch_opt,
+                                        "dwell_seconds": if dwell_s > 0.0 { Some(dwell_s) } else { None },
                                         "cad_event": {
                                             "kind": "hole",
                                             "x": r2(px),
@@ -2586,13 +2616,22 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                         }
                     }
+                    "sampled_surface" | "raw_toolpath" => {
+                        let op_retract = q_or(op.fields.get("retract_z"), retract_z).max(retract_z);
+                        emit_raw_toolpath_moves(&mut moves, &base, op, feed, op_retract);
+                    }
                     "level_rough" | "surface_finish" => {
-                        let z_bot = q_or(op.fields.get("z_bottom"), -5.0);
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), x: Some(-sx / 4.0), y: Some(-sy / 4.0), ..base.clone() });
-                        moves.push(Move { kind: "linear".into(), z: Some(z_bot), feed: Some((feed * 4.0).round() / 10.0), feed_mode: Some("mm_min".into()), ..base.clone() });
-                        moves.push(Move { kind: "linear".into(), x: Some(sx / 4.0), y: Some(sy / 4.0), z: Some(z_bot), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if op.fields.contains_key("moves") {
+                            let op_retract = q_or(op.fields.get("retract_z"), retract_z).max(retract_z);
+                            emit_raw_toolpath_moves(&mut moves, &base, op, feed, op_retract);
+                        } else {
+                            let z_bot = q_or(op.fields.get("z_bottom"), -5.0);
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), x: Some(-sx / 4.0), y: Some(-sy / 4.0), ..base.clone() });
+                            moves.push(Move { kind: "linear".into(), z: Some(z_bot), feed: Some((feed * 4.0).round() / 10.0), feed_mode: Some("mm_min".into()), ..base.clone() });
+                            moves.push(Move { kind: "linear".into(), x: Some(sx / 4.0), y: Some(sy / 4.0), z: Some(z_bot), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        }
                     }
                     _ => {}
                 }
@@ -2616,6 +2655,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..tail });
         }
 
+        let g52_shift = extract_xyz_tuple(
+            setup
+                .datum
+                .get("g52_shift")
+                .or_else(|| setup.datum.get("shift")),
+        );
+        let datum_comments = extract_string_list(
+            setup
+                .datum
+                .get("instructions")
+                .or_else(|| setup.datum.get("notes")),
+        );
+        let soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
         for (k, v) in cur_setup_datums {
             published_datum_xy.insert(k, v);
         }
@@ -2625,6 +2677,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
             work_offset: setup_work_offset,
+            g52_shift,
+            datum_comments,
+            soft_jaw,
+            flipped: false,
             moves,
         });
     }
@@ -2635,6 +2691,219 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         material: prog.material.clone(),
         tools_used,
         setups,
+    }
+}
+
+fn emit_raw_toolpath_moves(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    op: &ExpandedOp,
+    default_feed: f64,
+    retract_z: f64,
+) {
+    let Some(EvalVal::List(raw_items)) = op.fields.get("moves") else {
+        return;
+    };
+    if raw_items.is_empty() {
+        return;
+    }
+    let reflected = op.transform.is_reflected();
+    let mut cur_local_x = 0.0f64;
+    let mut cur_local_y = 0.0f64;
+
+    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+
+    for item in raw_items {
+        let EvalVal::Call { name, args, kwargs } = item else {
+            continue;
+        };
+        match name.as_str() {
+            "dwell" => {
+                let secs = kwargs
+                    .get("seconds")
+                    .or_else(|| kwargs.get("s"))
+                    .or_else(|| args.first())
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value)
+                    .unwrap_or(0.5);
+                moves.push(Move {
+                    kind: "dwell".into(),
+                    meta: json!({ "seconds": secs }),
+                    ..base.clone()
+                });
+            }
+            "rapid" | "line" | "linear" | "cut" | "arc_cw" | "arc_ccw" => {
+                let lx = kwargs
+                    .get("x")
+                    .or_else(|| args.first())
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value);
+                let ly = kwargs
+                    .get("y")
+                    .or_else(|| args.get(1))
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value);
+                let lz = kwargs
+                    .get("z")
+                    .or_else(|| args.get(2))
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value);
+                let move_feed = kwargs
+                    .get("feed")
+                    .or_else(|| kwargs.get("f"))
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| q.value);
+
+                let (wx, wy) = match (lx, ly) {
+                    (Some(x), Some(y)) => {
+                        let (tx, ty) = op.transform.apply_xy(x, y);
+                        (Some(tx), Some(ty))
+                    }
+                    (Some(x), None) => {
+                        let (tx, _) = op.transform.apply_xy(x, cur_local_y);
+                        (Some(tx), None)
+                    }
+                    (None, Some(y)) => {
+                        let (_, ty) = op.transform.apply_xy(cur_local_x, y);
+                        (None, Some(ty))
+                    }
+                    (None, None) => (None, None),
+                };
+                let wz = lz.map(|z| z + op.transform.dz);
+
+                let kind = match name.as_str() {
+                    "rapid" => "rapid",
+                    "arc_cw" => if reflected { "arc_ccw" } else { "arc_cw" },
+                    "arc_ccw" => if reflected { "arc_cw" } else { "arc_ccw" },
+                    _ => "linear",
+                };
+
+                let (ti, tj) = if matches!(name.as_str(), "arc_cw" | "arc_ccw") {
+                    let li = kwargs.get("i").and_then(EvalVal::as_qty).map(|q| q.value);
+                    let lj = kwargs.get("j").and_then(EvalVal::as_qty).map(|q| q.value);
+                    match (li, lj) {
+                        (Some(iv), Some(jv)) => {
+                            let (o0x, o0y) = op.transform.apply_xy(0.0, 0.0);
+                            let (o1x, o1y) = op.transform.apply_xy(iv, jv);
+                            (Some(o1x - o0x), Some(o1y - o0y))
+                        }
+                        (Some(iv), None) => (Some(op.transform.a * iv), None),
+                        (None, Some(jv)) => (None, Some(op.transform.d * jv)),
+                        (None, None) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                let tr = kwargs.get("r").and_then(EvalVal::as_qty).map(|q| q.value);
+
+                let (f_opt, fm_opt) = if kind == "rapid" {
+                    (None, None)
+                } else {
+                    (Some(move_feed.unwrap_or(default_feed)), Some("mm_min".into()))
+                };
+
+                moves.push(Move {
+                    kind: kind.into(),
+                    x: wx,
+                    y: wy,
+                    z: wz,
+                    i: ti,
+                    j: tj,
+                    r: tr,
+                    feed: f_opt,
+                    feed_mode: fm_opt,
+                    ..base.clone()
+                });
+
+                if let Some(x) = lx {
+                    cur_local_x = x;
+                }
+                if let Some(y) = ly {
+                    cur_local_y = y;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+}
+
+fn extract_soft_jaw_spec(
+    prog: &ExpandedProgram,
+    setup: &crate::expander::ExpandedSetup,
+    retract_z: f64,
+    clearance_z: f64,
+) -> Option<SoftJawSpec> {
+    let wh_type = setup.workholding.get("type").and_then(EvalVal::as_str)?;
+    if wh_type != "soft_jaws" {
+        return None;
+    }
+    let cname = setup
+        .workholding
+        .get("pocket_shape")
+        .or_else(|| setup.workholding.get("soft_jaw_contour"))
+        .and_then(EvalVal::as_str)?;
+    let cont = prog.contours.get(cname)?;
+    let pts = contour_to_polygon(cont)?;
+    let depth = q_or(
+        setup
+            .workholding
+            .get("pocket_depth")
+            .or_else(|| setup.workholding.get("soft_jaw_depth")),
+        8.0,
+    )
+    .abs()
+    .max(0.5);
+    let step_down = q_or(setup.workholding.get("soft_jaw_step_down"), 2.5).max(0.2);
+    let tool_name = setup
+        .workholding
+        .get("soft_jaw_tool")
+        .and_then(EvalVal::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            prog.tools
+                .iter()
+                .find(|(_, tf)| tf.get("type").and_then(EvalVal::as_str) == Some("flat_end_mill"))
+                .map(|(n, _)| n.clone())
+        });
+    let rpm = q_or(setup.workholding.get("soft_jaw_speed"), 6000.0);
+    let feed = q_or(setup.workholding.get("soft_jaw_feed"), 1000.0);
+
+    Some(SoftJawSpec {
+        contour_name: cname.to_string(),
+        pocket_points: pts,
+        pocket_depth_mm: depth,
+        step_down_mm: step_down,
+        retract_z_mm: retract_z,
+        clearance_z_mm: clearance_z,
+        tool_name,
+        spindle_rpm: rpm,
+        feed_mm_min: feed,
+    })
+}
+
+fn extract_xyz_tuple(v: Option<&EvalVal>) -> Option<[f64; 3]> {
+    if let Some(EvalVal::Tuple(t)) = v {
+        if t.len() == 3 {
+            return Some([
+                t[0].as_qty()?.value,
+                t[1].as_qty()?.value,
+                t[2].as_qty()?.value,
+            ]);
+        }
+    }
+    None
+}
+
+fn extract_string_list(v: Option<&EvalVal>) -> Vec<String> {
+    match v {
+        Some(EvalVal::List(items)) => items
+            .iter()
+            .filter_map(|it| it.as_str().map(str::to_string))
+            .collect(),
+        Some(v) => v.as_str().map(|s| vec![s.to_string()]).unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -2668,6 +2937,7 @@ fn emit_closed_loop(
 enum IslandZone {
     Circle { cx: f64, cy: f64, r_excl: f64 },
     Rect { cx: f64, cy: f64, hx_excl: f64, hy_excl: f64 },
+    Polygon { pts: Vec<(f64, f64)>, bounds: (f64, f64, f64, f64) },
 }
 
 impl IslandZone {
@@ -2692,32 +2962,43 @@ impl IslandZone {
                 });
             }
         }
-        None
+        let raw = contour_to_polygon(cont)?;
+        let expanded = offset_polygon(&raw, expand);
+        let pts = if expanded.len() >= 3 { expanded } else { raw };
+        let bounds = polygon_bounds(&pts)?;
+        Some(Self::Polygon { pts, bounds })
     }
 
-    fn x_interval_at_y(&self, y: f64) -> Option<(f64, f64)> {
-        match *self {
+    fn x_intervals_at_y(&self, y: f64) -> Vec<(f64, f64)> {
+        match self {
             Self::Circle { cx, cy, r_excl } => {
                 let dy = y - cy;
-                if dy.abs() < r_excl {
+                if dy.abs() < *r_excl {
                     let dx = (r_excl * r_excl - dy * dy).max(0.0).sqrt();
-                    Some((cx - dx, cx + dx))
+                    vec![(cx - dx, cx + dx)]
                 } else {
-                    None
+                    Vec::new()
                 }
             }
             Self::Rect { cx, cy, hx_excl, hy_excl } => {
-                if (y - cy).abs() < hy_excl {
-                    Some((cx - hx_excl, cx + hx_excl))
+                if (y - cy).abs() < *hy_excl {
+                    vec![(cx - hx_excl, cx + hx_excl)]
                 } else {
-                    None
+                    Vec::new()
+                }
+            }
+            Self::Polygon { pts, bounds } => {
+                if y < bounds.2 - 1e-6 || y > bounds.3 + 1e-6 {
+                    Vec::new()
+                } else {
+                    polygon_x_intervals_at_y(pts, y)
                 }
             }
         }
     }
 
     fn signed_dist(&self, x: f64, y: f64) -> f64 {
-        match *self {
+        match self {
             Self::Circle { cx, cy, r_excl } => ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r_excl,
             Self::Rect { cx, cy, hx_excl, hy_excl } => {
                 let dx = (x - cx).abs() - hx_excl;
@@ -2728,11 +3009,25 @@ impl IslandZone {
                     dx.max(dy)
                 }
             }
+            Self::Polygon { pts, .. } => point_to_polygon_signed_dist(x, y, pts),
         }
     }
 }
 
-fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Option<(f64, f64)> {
+fn pocket_inset_polygon(cont: &EvaluatedContour, inset: f64) -> Option<Vec<(f64, f64)>> {
+    let raw = contour_to_polygon(cont)?;
+    if inset.abs() < 1e-6 {
+        return Some(raw);
+    }
+    let shrunk = offset_polygon(&raw, -inset);
+    if shrunk.len() >= 3 {
+        Some(shrunk)
+    } else {
+        None
+    }
+}
+
+fn pocket_local_x_spans_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Vec<(f64, f64)> {
     for it in &cont.items {
         if it.kind == "rect" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -2742,7 +3037,7 @@ fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Opti
             let cr = (q_or(it.fields.get("corner_rad"), 0.0) - inset).clamp(0.0, hx.min(hy));
             let dy = (y - cy).abs();
             if dy > hy + 1e-6 {
-                return None;
+                return Vec::new();
             }
             let x_half = if cr > 0.2 && dy > hy - cr {
                 let cdy = dy - (hy - cr);
@@ -2750,19 +3045,22 @@ fn pocket_local_x_span_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Opti
             } else {
                 hx
             };
-            return Some((cx - x_half, cx + x_half));
+            return vec![(cx - x_half, cx + x_half)];
         } else if it.kind == "circle" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             let r = (q_or(it.fields.get("dia"), 20.0) / 2.0 - inset).max(0.5);
             let dy = (y - cy).abs();
             if dy > r + 1e-6 {
-                return None;
+                return Vec::new();
             }
             let dx = (r * r - dy * dy).max(0.0).sqrt();
-            return Some((cx - dx, cx + dx));
+            return vec![(cx - dx, cx + dx)];
         }
     }
-    None
+    if let Some(poly) = pocket_inset_polygon(cont, inset) {
+        return polygon_x_intervals_at_y(&poly, y);
+    }
+    Vec::new()
 }
 
 fn pocket_local_bounds(cont: &EvaluatedContour, inset: f64) -> Option<(f64, f64, f64, f64)> {
@@ -2779,7 +3077,24 @@ fn pocket_local_bounds(cont: &EvaluatedContour, inset: f64) -> Option<(f64, f64,
             return Some((cx - r, cx + r, cy - r, cy + r));
         }
     }
-    None
+    let poly = pocket_inset_polygon(cont, inset)?;
+    polygon_bounds(&poly)
+}
+
+fn segment_inside_pocket(cont: &EvaluatedContour, inset: f64, a: (f64, f64), b: (f64, f64)) -> bool {
+    let Some(poly) = pocket_inset_polygon(cont, inset) else {
+        return true;
+    };
+    let steps = 8usize;
+    for s in 1..steps {
+        let t = (s as f64) / (steps as f64);
+        let x = a.0 + (b.0 - a.0) * t;
+        let y = a.1 + (b.1 - a.1) * t;
+        if point_to_polygon_signed_dist(x, y, &poly) > 0.1 {
+            return false;
+        }
+    }
+    true
 }
 
 fn find_island_safe_entry(
@@ -2789,26 +3104,38 @@ fn find_island_safe_entry(
     req_helix_r: f64,
 ) -> Option<(f64, f64, f64)> {
     let (_x0, _x1, y0, y1) = pocket_local_bounds(cont, inset)?;
+    let poly_opt = if contour_is_polygonal(cont) {
+        pocket_inset_polygon(cont, inset)
+    } else {
+        None
+    };
     let mut best: Option<(f64, f64, f64)> = None;
     let nx = 13usize;
     let ny = 9usize;
     for iy in 0..ny {
         let fy = (iy as f64 + 0.5) / (ny as f64);
         let y = y0 + fy * (y1 - y0);
-        let Some((sx0, sx1)) = pocket_local_x_span_at_y(cont, inset, y) else {
-            continue;
-        };
-        for ix in 0..nx {
-            let fx = (ix as f64 + 0.5) / (nx as f64);
-            let x = sx0 + fx * (sx1 - sx0);
-            let wall_clr = (x - sx0).min(sx1 - x).min(y - y0).min(y1 - y);
-            let isl_clr = islands
-                .iter()
-                .map(|z| z.signed_dist(x, y))
-                .fold(f64::INFINITY, f64::min);
-            let clr = wall_clr.min(isl_clr);
-            if clr > 0.25 && best.map_or(true, |b| clr > b.2) {
-                best = Some((x, y, clr));
+        let spans = pocket_local_x_spans_at_y(cont, inset, y);
+        for (sx0, sx1) in spans {
+            if sx1 - sx0 < 0.2 {
+                continue;
+            }
+            for ix in 0..nx {
+                let fx = (ix as f64 + 0.5) / (nx as f64);
+                let x = sx0 + fx * (sx1 - sx0);
+                let wall_clr = if let Some(ref poly) = poly_opt {
+                    -point_to_polygon_signed_dist(x, y, poly)
+                } else {
+                    (x - sx0).min(sx1 - x).min(y - y0).min(y1 - y)
+                };
+                let isl_clr = islands
+                    .iter()
+                    .map(|z| z.signed_dist(x, y))
+                    .fold(f64::INFINITY, f64::min);
+                let clr = wall_clr.min(isl_clr);
+                if clr > 0.25 && best.map_or(true, |b| clr > b.2) {
+                    best = Some((x, y, clr));
+                }
             }
         }
     }
@@ -2841,15 +3168,15 @@ fn build_island_clipped_raster(
 
     let mut out = Vec::new();
     for (row_idx, y) in ys.into_iter().enumerate() {
-        let Some((xa, xb)) = pocket_local_x_span_at_y(cont, inset, y) else {
-            continue;
-        };
-        if xb - xa < 0.2 {
+        let mut intervals: Vec<(f64, f64)> = pocket_local_x_spans_at_y(cont, inset, y)
+            .into_iter()
+            .filter(|&(a, b)| b - a >= 0.2)
+            .collect();
+        if intervals.is_empty() {
             continue;
         }
-        let mut intervals = vec![(xa, xb)];
         for isl in islands {
-            if let Some((ia, ib)) = isl.x_interval_at_y(y) {
+            for (ia, ib) in isl.x_intervals_at_y(y) {
                 let mut next = Vec::new();
                 for (a, b) in intervals {
                     if ib <= a || ia >= b {
@@ -3788,12 +4115,23 @@ fn contour_path(
                     });
                 }
             } else {
-                let raw = extract_polygon_xy(it.fields.get("points"));
+                let raw = if it.fields.contains_key("bulges") {
+                    contour_to_polygon(cont).unwrap_or_default()
+                } else {
+                    extract_polygon_xy(it.fields.get("points"))
+                };
                 if raw.len() >= 3 {
                     if let Some(path) = polygon_offset_path(&raw, offset) {
                         local_path = Some(path);
                     }
                 }
+            }
+        }
+    }
+    if local_path.is_none() {
+        if let Some(raw) = contour_to_polygon(cont) {
+            if raw.len() >= 3 {
+                local_path = polygon_offset_path(&raw, offset);
             }
         }
     }
@@ -3868,21 +4206,27 @@ fn place_path(
     }
 }
 
-/// The contour's points when it is a plain polygon: not a rect, a circle or a slot.
+/// The contour's points when it is a plain polygon/polyline/path: not a rect, a circle or a slot.
 fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
-    let it = cont
+    if let Some(it) = cont
         .items
         .iter()
         .rev()
-        .find(|it| matches!(it.kind.as_str(), "rect" | "circle" | "polygon"))?;
-    let slot = tuple_xy(it.fields.get("from")).is_some()
-        && tuple_xy(it.fields.get("to")).is_some()
-        && q_opt(it.fields.get("width")).is_some();
-    if it.kind != "polygon" || slot {
-        return None;
+        .find(|it| matches!(it.kind.as_str(), "rect" | "circle" | "polygon"))
+    {
+        let slot = tuple_xy(it.fields.get("from")).is_some()
+            && tuple_xy(it.fields.get("to")).is_some()
+            && q_opt(it.fields.get("width")).is_some();
+        if it.kind != "polygon" || slot {
+            return None;
+        }
+        if it.fields.contains_key("bulges") {
+            return contour_to_polygon(cont);
+        }
+        let raw = extract_polygon_xy(it.fields.get("points"));
+        return (raw.len() >= 3).then_some(raw);
     }
-    let raw = extract_polygon_xy(it.fields.get("points"));
-    (raw.len() >= 3).then_some(raw)
+    contour_to_polygon(cont).filter(|p| p.len() >= 3)
 }
 
 /// The closed paths `offset` from the contour, as `contour_path` places them. Offset inward past
@@ -4006,7 +4350,11 @@ fn build_concentric_pocket_paths(
             if let Some(width) = q_opt(it.fields.get("width")) {
                 max_half = (width / 2.0 - base_inset).max(0.0);
             } else {
-                let raw = extract_polygon_xy(it.fields.get("points"));
+                let raw = if it.fields.contains_key("bulges") {
+                    contour_to_polygon(cont).unwrap_or_default()
+                } else {
+                    extract_polygon_xy(it.fields.get("points"))
+                };
                 if raw.len() >= 3 {
                     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
                     for (x, y) in &raw {
@@ -4018,6 +4366,14 @@ fn build_concentric_pocket_paths(
                     let span = (x1 - x0).min(y1 - y0);
                     max_half = (span / 2.0 - base_inset).max(0.0);
                 }
+            }
+        }
+    }
+    if max_half <= 0.0 {
+        if let Some(raw) = contour_to_polygon(cont) {
+            if let Some((x0, x1, y0, y1)) = polygon_bounds(&raw) {
+                let span = (x1 - x0).min(y1 - y0);
+                max_half = (span / 2.0 - base_inset).max(0.0);
             }
         }
     }
@@ -4173,10 +4529,19 @@ fn contour_polyline(
                 })
                 .collect();
         } else if it.kind == "polygon" {
-            let raw = extract_polygon_xy(it.fields.get("points"));
+            let raw = if it.fields.contains_key("bulges") {
+                contour_to_polygon(cont).unwrap_or_default()
+            } else {
+                extract_polygon_xy(it.fields.get("points"))
+            };
             if raw.len() >= 3 {
                 pts = offset_polygon_ccw(&raw, offset);
             }
+        }
+    }
+    if pts.is_empty() {
+        if let Some(raw) = contour_to_polygon(cont) {
+            pts = offset_polygon(&raw, offset);
         }
     }
     if pts.is_empty() {
@@ -4221,12 +4586,23 @@ fn stock_xyz(stock: &HashMap<String, EvalVal>) -> (f64, f64, f64) {
             );
         }
     }
+    if let Some(EvalVal::List(_)) = stock.get("points").or_else(|| stock.get("vertices")) {
+        let verts = crate::geom2d::parse_eval_vertices(
+            stock.get("points").or_else(|| stock.get("vertices")),
+            stock.get("bulges"),
+        );
+        let poly = crate::geom2d::tessellate_loop(&verts, crate::geom2d::DEFAULT_ARC_SEGS);
+        if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
+            let sz = q_or(stock.get("thickness").or_else(|| stock.get("height")), 25.0);
+            return ((x1 - x0).max(1.0), (y1 - y0).max(1.0), sz);
+        }
+    }
     (100.0, 100.0, 25.0)
 }
 
 fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
     if let Some(EvalVal::Tuple(t)) = v {
-        if t.len() == 2 {
+        if t.len() >= 2 {
             return Some((t[0].as_qty()?.value, t[1].as_qty()?.value));
         }
     }

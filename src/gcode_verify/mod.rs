@@ -22,14 +22,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{Severity, SourceSpan, ValidationReport};
 use crate::expander::{EvalVal, ExpandedProgram};
-use crate::motion::MotionPlan;
+use crate::motion::{
+    tooling_map_from_pockets, LathePostOptions, Mill3PostOptions, MotionPlan, ToolSlot, ToolingMap,
+};
 use crate::simulate::{SimResolution, SimulationResult};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
-pub use lathe::verify_lathe_gcode;
+pub use lathe::{verify_lathe_gcode, verify_lathe_gcode_with_options};
 pub use lexer::DialectSyntax;
-pub use mill3::verify_mill_gcode;
+pub use mill3::{verify_mill_gcode, verify_mill_gcode_with_options};
 pub use mill5::verify_mill5_gcode;
 pub use millturn::verify_millturn_gcode;
 
@@ -175,6 +177,51 @@ pub(crate) fn build_pocket_map(
     map
 }
 
+pub(crate) fn build_slot_map(
+    plan: &MotionPlan,
+    tooling_map: Option<&ToolingMap>,
+) -> HashMap<String, ToolSlot> {
+    let mut map = HashMap::new();
+    for (idx, tname) in plan.tools_used.iter().enumerate() {
+        let slot = tooling_map
+            .and_then(|m| m.get(tname).copied())
+            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
+        map.insert(tname.clone(), slot);
+    }
+    map
+}
+
+pub(crate) fn resolve_tool_name_slot(
+    t_num: usize,
+    comments: &[String],
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+) -> Option<String> {
+    let matching_t: Vec<&String> = slot_map
+        .iter()
+        .filter(|(_, s)| s.tool_number == t_num)
+        .map(|(k, _)| k)
+        .collect();
+    if matching_t.len() == 1 {
+        return Some(matching_t[0].clone());
+    }
+    for c in comments {
+        let c_up = c.to_ascii_uppercase();
+        for name in &matching_t {
+            if c_up.contains(&name.to_ascii_uppercase()) {
+                return Some((*name).clone());
+            }
+        }
+        for name in all_tool_names {
+            if c_up.contains(&name.to_ascii_uppercase()) {
+                return Some(name.clone());
+            }
+        }
+    }
+    matching_t.first().map(|s| (*s).clone())
+}
+
+#[allow(dead_code)]
 pub(crate) fn resolve_tool_name(
     t_num: usize,
     comments: &[String],
@@ -229,6 +276,11 @@ pub(crate) fn fmt_modal(v: f64) -> String {
 
 pub(crate) fn parse_setup_key(key: &str) -> Option<usize> {
     key.strip_prefix("setup_")?.parse::<usize>().ok()
+}
+
+pub(crate) fn parse_soft_jaw_key(key: &str) -> Option<usize> {
+    let mid = key.strip_prefix("setup_")?.strip_suffix("_soft_jaws")?;
+    mid.parse::<usize>().ok()
 }
 
 pub(crate) fn eval_machine_range(prog: &ExpandedProgram, key: &str, default: (f64, f64)) -> (f64, f64) {
@@ -361,19 +413,43 @@ pub(crate) fn finalize_report(
 // TOP-LEVEL ORCHESTRATOR
 // ============================================================================
 
-pub fn verify_compiled_gcode(
+#[allow(clippy::too_many_arguments)]
+pub fn verify_compiled_gcode_with_options(
     prog: &ExpandedProgram,
     plan: &MotionPlan,
     gcode: &CompiledGcode,
     controller: &str,
-    tooling_map: Option<&HashMap<String, usize>>,
+    tooling_map: Option<&ToolingMap>,
+    mill3_opts: &Mill3PostOptions,
+    lathe_opts: &LathePostOptions,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
+    let pocket_map: Option<HashMap<String, usize>> = tooling_map.map(|m| {
+        m.iter()
+            .map(|(k, slot)| (k.clone(), slot.tool_number))
+            .collect()
+    });
     let mut report = match prog.flavor.as_str() {
-        "mill_3axis" => verify_mill_gcode(prog, plan, gcode, controller, tooling_map, resolution),
-        "mill_5axis" => verify_mill5_gcode(prog, plan, gcode, controller, tooling_map, resolution),
-        "mill_turn" => verify_millturn_gcode(prog, plan, gcode, controller, tooling_map, resolution),
-        "lathe" => verify_lathe_gcode(prog, plan, gcode, controller, tooling_map, resolution),
+        "mill_3axis" => verify_mill_gcode_with_options(
+            prog,
+            plan,
+            gcode,
+            controller,
+            tooling_map,
+            mill3_opts,
+            resolution,
+        ),
+        "mill_5axis" => verify_mill5_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),
+        "mill_turn" => verify_millturn_gcode(prog, plan, gcode, controller, pocket_map.as_ref(), resolution),
+        "lathe" => verify_lathe_gcode_with_options(
+            prog,
+            plan,
+            gcode,
+            controller,
+            tooling_map,
+            lathe_opts,
+            resolution,
+        ),
         _ => GcodeVerificationReport {
             ok: true,
             controller: controller.to_string(),
@@ -394,7 +470,7 @@ pub fn verify_compiled_gcode(
 
     // Run Finished-Part Gouge Verification (`CNC-GC06`) across all supported flavors.
     let (gouge_issues, gouge_findings) =
-        crate::gouge_verify::verify_finished_part_gouges(prog, plan, gcode, tooling_map);
+        crate::gouge_verify::verify_finished_part_gouges(prog, plan, gcode, pocket_map.as_ref());
     if !gouge_findings.is_empty() {
         for f in &gouge_findings {
             if let Some(ps) = report.programs.iter_mut().find(|p| p.program_key == f.program_key) {
@@ -411,6 +487,31 @@ pub fn verify_compiled_gcode(
     }
 
     report
+}
+
+pub fn verify_compiled_gcode(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    resolution: SimResolution,
+) -> GcodeVerificationReport {
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    let mill3_opts = Mill3PostOptions {
+        flip_arcs_on_neg_z: false,
+        ..Default::default()
+    };
+    verify_compiled_gcode_with_options(
+        prog,
+        plan,
+        gcode,
+        controller,
+        tmap.as_ref(),
+        &mill3_opts,
+        &LathePostOptions::default(),
+        resolution,
+    )
 }
 
 #[cfg(test)]
@@ -575,5 +676,117 @@ mod tests {
         );
         assert!(!rep.ok);
         assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G92")));
+    }
+
+    #[test]
+    fn mill_soft_jaw_subprogram_and_g52_cancel_verified() {
+        use crate::{compile_ast, transform, CompileOptions, ProgramBuilder};
+
+        let mut b = ProgramBuilder::new("SoftJaw_Verify", "mill_3axis", "6061-T6");
+        b.stock_block(100.0, 80.0, 20.0)
+            .tool("em10", "flat_end_mill", |t| {
+                t.dia(10.0).flutes(3).flute_len(25.0).reach(40.0).center_cutting(true);
+            })
+            .contour_rect("part_c", 0.0, 0.0, 60.0, 40.0, Some(4.0))
+            .setup("Op2 - Soft Jaws", Some("-Z"), |s| {
+                s.workholding_soft_jaws("part_c", 8.0, Some("em10"))
+                    .datum_mill("stock_center", "stock_center", "finished_top_face")
+                    .datum_work_offset("G55")
+                    .datum_g52_shift(10.0, -5.0, 0.0)
+                    .safety_mill(25.0, 2.0, "climb")
+                    .step("Pocket", None, |st| {
+                        st.apply(vec![transform::mirror_x()], |inner| {
+                            inner.op("pocket", |op| {
+                                op.tool("em10")
+                                    .boundary("part_c")
+                                    .z_top(0.0)
+                                    .z_bottom(-4.0)
+                                    .step_down(4.0)
+                                    .speed_rpm(8000.0)
+                                    .feed_mm_min(1200.0)
+                                    .coolant("flood");
+                            });
+                        });
+                    });
+            });
+
+        let opts = CompileOptions {
+            controller: Some("fanuc_mill".into()),
+            mill3_post: Mill3PostOptions {
+                emit_soft_jaw_subprograms: true,
+                flip_arcs_on_neg_z: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let res = compile_ast(&b.build(), &opts);
+        assert!(res.ok, "{}", res.validation.format_human());
+        let gv = res.gcode_verification.expect("gv present");
+        assert!(gv.ok, "{:?}", gv.issues);
+        assert_eq!(gv.programs_checked, 2);
+        assert!(gv.programs.iter().any(|p| p.program_key == "setup_1_soft_jaws" && p.ok));
+    }
+
+    #[test]
+    fn lathe_gcode_verifier_catches_g76_css_threading_and_chuck_crash() {
+        let src = read_example("drive_shaft_lathe.cnc");
+        let (_, exp_opt) = validate_source(&src);
+        let exp = exp_opt.unwrap();
+        let (opt_prog, _) = crate::optimizer::optimize_program(&exp, Some(true));
+        let plan = crate::compiler_lathe::compile_lathe(&opt_prog);
+        let opts = LathePostOptions {
+            thread_cycle: Some(crate::motion::ThreadCycleMode::G76TwoLine),
+            ..Default::default()
+        };
+        let (nc, _) =
+            crate::post_lathe::post_lathe_with_options(&plan, "syntec_22ta", None, 5001, &opts)
+                .unwrap();
+
+        let clean = verify_lathe_gcode_with_options(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Single(nc.clone()),
+            "syntec_22ta",
+            None,
+            &opts,
+            SimResolution::Standard,
+        );
+        assert!(clean.ok, "Clean G76 lathe failed: {:?}", clean.issues);
+
+        let css_thread = nc.replacen("G97 S900 M03", "G96 S180 M03", 1);
+        let rep = verify_lathe_gcode_with_options(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Single(css_thread),
+            "syntec_22ta",
+            None,
+            &opts,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G76")),
+            "Expected CNC-GC02 threading in G96 CSS mode, got: {:?}",
+            rep.issues
+        );
+
+        let jaw_crash = nc.replacen("Z-85.", "Z-96.", 1);
+        let rep = verify_lathe_gcode_with_options(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Single(jaw_crash),
+            "syntec_22ta",
+            None,
+            &opts,
+            SimResolution::Standard,
+        );
+        assert!(!rep.ok);
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.code == "CNC-GC05" && i.rule.contains("workholding")),
+            "Expected CNC-GC05 lathe chuck jaw collision, got: {:?}",
+            rep.issues
+        );
     }
 }

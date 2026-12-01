@@ -15,7 +15,10 @@ use serde_json::json;
 use crate::diagnostics::Severity;
 use crate::expander::{EvalVal, ExpandedProgram};
 use crate::machines::ControllerDialect;
-use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::motion::{
+    tooling_map_from_pockets, LathePostOptions, MotionPlan, Move, SetupMotion, ThreadCycleMode,
+    ToolSlot, ToolingMap,
+};
 use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
@@ -24,37 +27,46 @@ use super::lexer::{
     decode_lathe_tool_word, decode_okuma_tool_word, parse_gcode_line_with_syntax, DialectSyntax,
 };
 use super::{
-    build_pocket_map, finalize_report, fmt_modal, parse_setup_comment, parse_step_comment, q_val,
-    r3, resolve_tool_name, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
-    ARC_RAD_TOL_MM, POS_TOL_MM,
+    build_slot_map, finalize_report, fmt_modal, parse_setup_comment, parse_setup_key,
+    parse_step_comment, q_val, r3, resolve_tool_name_slot, GcodeProgramSummary,
+    GcodeVerificationReport, GcodeVerifyIssue, ARC_RAD_TOL_MM, POS_TOL_MM,
 };
 
 #[derive(Debug, Clone)]
 enum LatheReplayEvent {
     ToolChange { line: usize, station: usize, offset: usize },
+    Pause { line: usize },
+    Tailstock { line: usize, engage: bool },
     Rapid { line: usize, dia: f64, z: f64 },
     Linear { line: usize, dia: f64, z: f64 },
     Arc { line: usize, cw: bool, dia: f64, z: f64, r: Option<f64> },
     PeckDrill { line: usize, z: f64, peck_mm: f64 },
     Tap { line: usize, z: f64 },
     ThreadPass { line: usize, dia: f64, z: f64, pitch: f64 },
+    ThreadCycle { line: usize, final_dia: f64, z: f64, pitch: f64 },
 }
 
 impl LatheReplayEvent {
     fn line(&self) -> usize {
         match *self {
             Self::ToolChange { line, .. }
+            | Self::Pause { line }
+            | Self::Tailstock { line, .. }
             | Self::Rapid { line, .. }
             | Self::Linear { line, .. }
             | Self::Arc { line, .. }
             | Self::PeckDrill { line, .. }
             | Self::Tap { line, .. }
-            | Self::ThreadPass { line, .. } => line,
+            | Self::ThreadPass { line, .. }
+            | Self::ThreadCycle { line, .. } => line,
         }
     }
     fn label(&self) -> &'static str {
         match self {
             Self::ToolChange { .. } => "tool_change (T)",
+            Self::Pause { .. } => "pause (M00)",
+            Self::Tailstock { engage: true, .. } => "tailstock_engage",
+            Self::Tailstock { engage: false, .. } => "tailstock_retract",
             Self::Rapid { .. } => "rapid (G00)",
             Self::Linear { .. } => "linear (G01)",
             Self::Arc { cw: true, .. } => "arc_cw (G02)",
@@ -62,6 +74,7 @@ impl LatheReplayEvent {
             Self::PeckDrill { .. } => "peck_drill (G74)",
             Self::Tap { .. } => "tap (G84/CYCLE84)",
             Self::ThreadPass { .. } => "thread_pass (G92/G33)",
+            Self::ThreadCycle { .. } => "thread_cycle (G76)",
         }
     }
 }
@@ -74,29 +87,91 @@ pub fn verify_lathe_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
-    let pocket_map = build_pocket_map(plan, tooling_map);
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    verify_lathe_gcode_with_options(
+        prog,
+        plan,
+        gcode,
+        controller,
+        tmap.as_ref(),
+        &LathePostOptions::default(),
+        resolution,
+    )
+}
+
+pub fn verify_lathe_gcode_with_options(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    opts: &LathePostOptions,
+    resolution: SimResolution,
+) -> GcodeVerificationReport {
+    let slot_map = build_slot_map(plan, tooling_map);
     let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
 
-    let nc_text = match gcode {
-        CompiledGcode::Single(s) => s.clone(),
-        CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
-    };
+    let mut all_issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut prog_summaries: Vec<GcodeProgramSummary> = Vec::new();
+    let mut replayed_setups: Vec<SetupMotion> = Vec::new();
+    let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut total_replayed_moves = 0usize;
+    let mut global_max_dev = 0.0f64;
 
-    let (summary, mut all_issues, mut replayed_setups) = replay_and_verify_lathe_program(
-        "main",
-        &nc_text,
-        prog,
-        &plan.setups,
-        controller,
-        &pocket_map,
-        &all_tool_names,
-    );
+    match gcode {
+        CompiledGcode::Single(nc_text) => {
+            let pkey = "main".to_string();
+            for s in &plan.setups {
+                setup_key_by_idx.insert(s.index, pkey.clone());
+            }
+            let (summary, mut issues, mut setups) = replay_and_verify_lathe_program(
+                &pkey,
+                "lathe_combined",
+                nc_text,
+                prog,
+                &plan.setups,
+                controller,
+                &slot_map,
+                &all_tool_names,
+                opts,
+            );
+            total_replayed_moves += summary.replayed_moves;
+            global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+            prog_summaries.push(summary);
+            all_issues.append(&mut issues);
+            replayed_setups.append(&mut setups);
+        }
+        CompiledGcode::Setups(map) => {
+            for (pkey, nc_text) in map {
+                let setup_idx = parse_setup_key(pkey).unwrap_or(1);
+                setup_key_by_idx.insert(setup_idx, pkey.clone());
+                let expected_slice: Vec<SetupMotion> = plan
+                    .setups
+                    .iter()
+                    .filter(|s| s.index == setup_idx)
+                    .cloned()
+                    .collect();
+                let (summary, mut issues, mut setups) = replay_and_verify_lathe_program(
+                    pkey,
+                    "lathe_setup",
+                    nc_text,
+                    prog,
+                    &expected_slice,
+                    controller,
+                    &slot_map,
+                    &all_tool_names,
+                    opts,
+                );
+                total_replayed_moves += summary.replayed_moves;
+                global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+                prog_summaries.push(summary);
+                all_issues.append(&mut issues);
+                replayed_setups.append(&mut setups);
+            }
+        }
+    }
 
     replayed_setups.sort_by_key(|s| s.index);
-
-    let mut prog_summaries = vec![summary];
-    let total_replayed_moves = prog_summaries[0].replayed_moves;
-    let global_max_dev = prog_summaries[0].max_deviation_mm;
 
     let replayed_plan = MotionPlan {
         program_name: plan.program_name.clone(),
@@ -109,13 +184,19 @@ pub fn verify_lathe_gcode(
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
         let sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
         for c in &sim.collisions {
-            prog_summaries[0].sim_collisions += 1;
-            prog_summaries[0].ok = false;
+            let pkey = setup_key_by_idx
+                .get(&c.setup_index)
+                .cloned()
+                .unwrap_or_else(|| "main".into());
+            if let Some(ps) = prog_summaries.iter_mut().find(|p| p.program_key == pkey) {
+                ps.sim_collisions += 1;
+                ps.ok = false;
+            }
             all_issues.push(GcodeVerifyIssue {
                 code: "CNC-GC05".into(),
                 severity: Severity::Error,
                 rule: format!("gcode_{}", c.kind),
-                program_key: "main".into(),
+                program_key: pkey,
                 gcode_line: c.source_line,
                 message: format!("[G-code Replay {}] {}", c.code, c.message),
                 hint: Some(
@@ -166,17 +247,34 @@ fn push_issue(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_and_verify_lathe_program(
     program_key: &str,
+    prog_kind: &str,
     nc_text: &str,
     prog: &ExpandedProgram,
     expected_setups: &[SetupMotion],
     controller: &str,
-    pocket_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     all_tool_names: &[String],
+    opts: &LathePostOptions,
 ) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<SetupMotion>) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
+
+    let engage_m: Option<i32> = opts
+        .tailstock_engage_code
+        .trim()
+        .trim_start_matches(['M', 'm'])
+        .parse()
+        .ok();
+    let retract_m: Option<i32> = opts
+        .tailstock_retract_code
+        .trim()
+        .trim_start_matches(['M', 'm'])
+        .parse()
+        .ok();
+    let mut pending_g76_first: Option<(usize, f64)> = None;
 
     let machine_opt = crate::machines::resolve_machine(controller);
     let dialect = machine_opt
@@ -655,6 +753,42 @@ fn replay_and_verify_lathe_program(
             }
         }
 
+        // Tailstock engage / retract M-codes (ISO)
+        if !is_siemens && !is_okuma {
+            if let Some(em) = engage_m {
+                if pl.has_m(em) {
+                    events.push(LatheReplayEvent::Tailstock { line: line_no, engage: true });
+                    moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                        kind: "tailstock".into(),
+                        setup_title: format!("Setup {cur_setup_idx}"),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "tailstock".into(),
+                        source_line: line_no,
+                        meta: json!({ "action": "engage" }),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            }
+            if let Some(rm) = retract_m {
+                if pl.has_m(rm) {
+                    events.push(LatheReplayEvent::Tailstock { line: line_no, engage: false });
+                    moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                        kind: "tailstock".into(),
+                        setup_title: format!("Setup {cur_setup_idx}"),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "tailstock".into(),
+                        source_line: line_no,
+                        meta: json!({ "action": "retract" }),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            }
+        }
+
         // Check program end (M02 on Okuma OSP-L; M30 on ISO / Haas / Siemens)
         if (is_okuma && pl.has_m(2)) || (!is_okuma && pl.has_m(30)) {
             let end_code = if is_okuma { "M02" } else { "M30" };
@@ -701,6 +835,42 @@ fn replay_and_verify_lathe_program(
                     cur_setup_idx,
                     format!("Lathe spindle was not stopped with M05 before {end_code}."),
                     Some("Emit M05 before program end."),
+                );
+            }
+            continue;
+        }
+
+        // Program pause M00 (e.g. Op 1 -> Op 2 chuck flip)
+        if pl.has_m(0) {
+            events.push(LatheReplayEvent::Pause { line: line_no });
+            continue;
+        }
+
+        // G28 U0. / W0. machine home return
+        if !is_siemens && !is_okuma && pl.has_g(28) {
+            let (sd, sz) = default_safe_index(cur_setup_idx);
+            if pl.u.is_some() || pl.x.is_some() {
+                cur_dia = sd;
+            }
+            if pl.w.is_some() || pl.z.is_some() {
+                cur_z = sz;
+            }
+            continue;
+        }
+
+        // G04 dwell
+        if pl.has_g(4) {
+            let valid_dwell = pl.x.is_some_and(|v| v >= 0.0) || pl.p.is_some_and(|v| v >= 0.0);
+            if !valid_dwell {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Lathe G04 dwell block is missing non-negative X or P duration.",
+                    None,
                 );
             }
             continue;
@@ -925,7 +1095,7 @@ fn replay_and_verify_lathe_program(
                     let station = t_raw as usize;
                     let offset = active_d.unwrap_or(0) as usize;
                     active_tool_name =
-                        resolve_tool_name(station, &pl.comments, pocket_map, all_tool_names);
+                        resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
                     events.push(LatheReplayEvent::ToolChange {
                         line: line_no,
                         station,
@@ -977,7 +1147,7 @@ fn replay_and_verify_lathe_program(
                     }
                     has_active_tool_offset = offset > 0;
                     active_tool_name =
-                        resolve_tool_name(station, &pl.comments, pocket_map, all_tool_names);
+                        resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
                     events.push(LatheReplayEvent::ToolChange {
                         line: line_no,
                         station,
@@ -1032,7 +1202,7 @@ fn replay_and_verify_lathe_program(
                 }
                 has_active_tool_offset = offset > 0;
                 active_tool_name =
-                    resolve_tool_name(station, &pl.comments, pocket_map, all_tool_names);
+                    resolve_tool_name_slot(station, &pl.comments, slot_map, all_tool_names);
                 events.push(LatheReplayEvent::ToolChange {
                     line: line_no,
                     station,
@@ -1594,6 +1764,94 @@ fn replay_and_verify_lathe_program(
             continue;
         }
 
+        // ISO G76 canned threading (two-line Syntec/Fanuc or one-line Fanuc)
+        if pl.has_g(76) && !is_haas && !is_siemens && !is_okuma {
+            if css_g96_active {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Threading cycle G76 executed in G96 CSS mode instead of G97 constant RPM!",
+                    Some("Switch to G97 constant RPM before G76 threading."),
+                );
+            }
+            if pl.x.is_none() && pl.z.is_none() && pl.p.is_some() {
+                pending_g76_first = Some((line_no, pl.p.unwrap_or(0.0)));
+                continue;
+            }
+            let is_two_line = pending_g76_first.take().is_some();
+            if !spindle_on || feed.unwrap_or(0.0) <= 0.0 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Threading cycle G76 has spindle stopped or missing/zero pitch F.",
+                    None,
+                );
+            }
+            if is_two_line && pl.p.unwrap_or(0.0) <= 0.0 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Two-line G76 second block is missing positive thread depth P (microns).",
+                    None,
+                );
+            }
+            if !is_two_line && pl.k.unwrap_or(0.0) <= 0.0 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "One-line G76 block is missing positive thread depth K.",
+                    None,
+                );
+            }
+            let final_dia = pl.x.unwrap_or(cur_dia);
+            let z_end = pl.z.unwrap_or(cur_z);
+            let pitch = feed.unwrap_or(1.5);
+            events.push(LatheReplayEvent::ThreadCycle {
+                line: line_no,
+                final_dia,
+                z: z_end,
+                pitch,
+            });
+            let side = lathe_tool_thread_side(prog, active_tool_name.as_deref());
+            moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                kind: "cycle_thread".into(),
+                dia: Some(final_dia),
+                z: Some(z_end),
+                feed: Some(pitch),
+                tool_name: active_tool_name.clone(),
+                setup_title: format!("Setup {cur_setup_idx}"),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "thread".into(),
+                source_line: line_no,
+                meta: json!({
+                    "z_start_mm": cur_z,
+                    "z_end_mm": z_end,
+                    "major_dia_mm": if side == "od" { final_dia + 1.2 * pitch } else { final_dia },
+                    "pitch_mm": pitch,
+                    "side": side
+                }),
+                ..Default::default()
+            });
+            continue;
+        }
+
         // Standard modal motion: G00 / G01 / G02 / G03 (plus Siemens MCALL CYCLE84 hole call)
         let is_motion_g = pl.g_codes.iter().any(|g| matches!(g, 0 | 1 | 2 | 3));
         if is_motion_g || (pl.has_axis_word() && matches!(motion_mode, Some(0 | 1 | 2 | 3))) {
@@ -1959,6 +2217,19 @@ fn replay_and_verify_lathe_program(
         );
     }
 
+    if let Some((first_ln, _)) = pending_g76_first {
+        push_issue(
+            &mut issues,
+            "CNC-GC02",
+            "gcode_unsafe_modal_state",
+            program_key,
+            first_ln,
+            first_setup_idx,
+            "Two-line G76 threading block reached EOF without second G76 block.",
+            None,
+        );
+    }
+
     let modal_errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
 
     let eq_start = issues.len();
@@ -1983,7 +2254,14 @@ fn replay_and_verify_lathe_program(
                 }
             }
         }
-        let expected_events = expand_expected_lathe_events(prog, expected_setups, pocket_map, dialect);
+        let expected_events = expand_expected_lathe_events(
+            prog,
+            expected_setups,
+            slot_map,
+            dialect,
+            opts,
+            prog_kind == "lathe_combined",
+        );
         max_dev = compare_lathe_events(
             program_key,
             first_setup_idx,
@@ -1999,7 +2277,7 @@ fn replay_and_verify_lathe_program(
 
     let summary = GcodeProgramSummary {
         program_key: program_key.to_string(),
-        kind: "lathe_combined".into(),
+        kind: prog_kind.into(),
         ok: modal_errors == 0 && equivalence_errors == 0,
         total_lines: lines.len(),
         replayed_moves: events.len(),
@@ -2021,6 +2299,10 @@ fn replay_and_verify_lathe_program(
                 .get(&exp.index)
                 .cloned()
                 .unwrap_or_else(|| exp.work_offset.clone()),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: exp.flipped,
             moves: mvs,
         });
     }
@@ -2033,6 +2315,10 @@ fn replay_and_verify_lathe_program(
                 .get(&idx)
                 .cloned()
                 .unwrap_or_else(|| "G54".into()),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves: mvs,
         });
     }
@@ -2110,37 +2396,63 @@ fn parse_okuma_h_word(raw: &str) -> Option<f64> {
 fn expand_expected_lathe_events(
     prog: &ExpandedProgram,
     setups: &[SetupMotion],
-    pocket_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     dialect: ControllerDialect,
+    opts: &LathePostOptions,
+    is_combined: bool,
 ) -> Vec<LatheReplayEvent> {
     let is_siemens = dialect == ControllerDialect::Siemens840d;
     let is_okuma = dialect == ControllerDialect::OkumaOsp;
+    let is_iso = matches!(dialect, ControllerDialect::SyntecTurn | ControllerDialect::FanucIso);
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
     let mut out = Vec::new();
 
-    for setup in setups {
+    for (s_pos, setup) in setups.iter().enumerate() {
         let exp_s = prog.setups.get(setup.index.saturating_sub(1));
-        let (mut cd, mut cz) = match exp_s.and_then(|s| s.safety.get("safe_index")) {
+        let (safe_d, safe_z) = match exp_s.and_then(|s| s.safety.get("safe_index")) {
             Some(EvalVal::Tuple(t)) if t.len() == 2 => (
                 t[0].as_qty().map(|q| q.value).unwrap_or(stock_dia + 80.0),
                 t[1].as_qty().map(|q| q.value).unwrap_or(50.0),
             ),
             _ => (stock_dia + 80.0, 50.0),
         };
+        let (mut cd, mut cz) = (safe_d, safe_z);
         let mut mx: Option<String> = None;
         let mut mz: Option<String> = None;
+
+        if is_iso && is_combined && s_pos > 0 {
+            out.push(LatheReplayEvent::Pause { line: 0 });
+        }
 
         for mv in &setup.moves {
             match mv.kind.as_str() {
                 "tool_change" => {
+                    if is_iso && opts.use_g28_home {
+                        cd = safe_d;
+                        cz = safe_z;
+                    }
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-                    let st = pocket_map.get(tn).copied().unwrap_or(1);
+                    let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+                    let st = slot.tool_number;
+                    let off = slot.h_offset();
                     mx = None;
                     mz = None;
                     out.push(LatheReplayEvent::ToolChange {
                         line: mv.source_line,
                         station: st,
-                        offset: if is_siemens { 1 } else { st },
+                        offset: if is_siemens { 1 } else { off },
+                    });
+                }
+                "pause" if is_iso => {
+                    mx = None;
+                    mz = None;
+                    out.push(LatheReplayEvent::Pause { line: mv.source_line });
+                }
+                "tailstock" if is_iso => {
+                    let act = mv.meta["action"].as_str().unwrap_or("retract");
+                    out.push(LatheReplayEvent::Tailstock {
+                        line: mv.source_line,
+                        engage: matches!(act, "engage" | "advance" | "in"),
                     });
                 }
                 "rapid" => {
@@ -2235,27 +2547,54 @@ fn expand_expected_lathe_events(
                 }
                 "cycle_thread" => {
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+                    let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
+                    let side = mv.meta["side"].as_str().unwrap_or("od");
+                    let final_dia = mv.meta["final_dia_mm"]
+                        .as_f64()
+                        .unwrap_or(if side == "id" { major } else { minor });
                     let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
                     let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(cz);
                     let clear_dia = cd.max(major + 2.0);
+                    let mode = if is_iso {
+                        opts.thread_cycle.unwrap_or_else(|| {
+                            match mv.meta["cycle"].as_str().unwrap_or("g92") {
+                                "g76" | "g76_two_line" => ThreadCycleMode::G76TwoLine,
+                                "g76_one_line" => ThreadCycleMode::G76OneLine,
+                                _ => ThreadCycleMode::G92,
+                            }
+                        })
+                    } else {
+                        ThreadCycleMode::G92
+                    };
                     if is_okuma {
                         let total_rad_depth = mv.meta["pass_depths_mm"]
                             .as_array()
                             .and_then(|arr| arr.last())
                             .and_then(|v| v.as_f64())
                             .unwrap_or(0.6134 * pitch);
-                        let final_dia = major - 2.0 * total_rad_depth;
+                        let okuma_final_dia = major - 2.0 * total_rad_depth;
                         out.push(LatheReplayEvent::ThreadPass {
                             line: mv.source_line,
-                            dia: final_dia,
+                            dia: okuma_final_dia,
+                            z: z_end,
+                            pitch,
+                        });
+                    } else if matches!(mode, ThreadCycleMode::G76TwoLine | ThreadCycleMode::G76OneLine) {
+                        out.push(LatheReplayEvent::ThreadCycle {
+                            line: mv.source_line,
+                            final_dia,
                             z: z_end,
                             pitch,
                         });
                     } else if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                         for d in arr {
                             if let Some(dv) = d.as_f64() {
-                                let pass_dia = major - 2.0 * dv;
+                                let pass_dia = if side == "id" {
+                                    minor + 2.0 * dv
+                                } else {
+                                    major - 2.0 * dv
+                                };
                                 if is_siemens {
                                     out.push(LatheReplayEvent::Rapid {
                                         line: mv.source_line,
@@ -2481,6 +2820,50 @@ fn compare_lathe_events(
                         gcode_line: *gc_ln,
                         message: format!(
                             "Thread pass mismatch: G-code (X{:.3}, Z{:.3}, pitch {:.3}) vs ClearNC (X{:.3}, Z{:.3}, pitch {:.3}).",
+                            ad, az, ap, ed, ez, ep
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (LatheReplayEvent::Pause { .. }, LatheReplayEvent::Pause { .. }) => {}
+            (
+                LatheReplayEvent::Tailstock { engage: ee, line: src_ln },
+                LatheReplayEvent::Tailstock { engage: ae, line: gc_ln },
+            ) => {
+                if ee != ae {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: "Tailstock engage/retract state in G-code does not match ClearNC.".into(),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                LatheReplayEvent::ThreadCycle { final_dia: ed, z: ez, pitch: ep, line: src_ln },
+                LatheReplayEvent::ThreadCycle { final_dia: ad, z: az, pitch: ap, line: gc_ln },
+            ) => {
+                let d = (ed - ad).abs().max((ez - az).abs()).max((ep - ap).abs());
+                max_dev = max_dev.max(d);
+                if d > POS_TOL_MM {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "G76 thread cycle mismatch: G-code (X{:.3}, Z{:.3}, F{:.3}) vs ClearNC (X{:.3}, Z{:.3}, F{:.3}).",
                             ad, az, ap, ed, ez, ep
                         ),
                         hint: None,

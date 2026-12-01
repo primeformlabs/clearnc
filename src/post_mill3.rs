@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::machines::{ControllerDialect, RigidTapStyle, SafeHomeStyle};
-use crate::motion::{MotionPlan, Move, SourceMap, TraceEntry};
+use crate::motion::{
+    tooling_map_from_pockets, Mill3PostOptions, MotionPlan, Move, SoftJawSpec, SourceMap, ToolSlot,
+    ToolingMap, TraceEntry,
+};
 
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
@@ -183,11 +186,30 @@ fn okuma_wcs_from_iso(wo: &str) -> String {
     format!("G15 H{h_num}")
 }
 
+/// Legacy signature (backwards-compatible with ClearNC v1): maps tool name -> pocket (`H` and `D` default to `T`).
 pub fn post_mill3(
     plan: &MotionPlan,
     controller: &str,
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    let opts = Mill3PostOptions {
+        flip_arcs_on_neg_z: false,
+        ..Default::default()
+    };
+    post_mill3_with_options(plan, controller, tmap.as_ref(), program_number, &opts)
+}
+
+/// Production v2 3-axis milling post-processor with decoupled `T`/`H`/`D`, `G52` shifts,
+/// `G04` dwell, `-Z` arc flip, next-tool pre-staging, datum comments, and soft-jaw sub-programs,
+/// routed through the 4-layer machine registry across all supported controller dialects.
+pub fn post_mill3_with_options(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    program_number: u32,
+    opts: &Mill3PostOptions,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_3axis")?;
     let is_siemens = machine.dialect == ControllerDialect::Siemens840d;
@@ -195,7 +217,8 @@ pub fn post_mill3(
     let is_brother = machine.dialect == ControllerDialect::BrotherSpeedio;
     let is_okuma = machine.dialect == ControllerDialect::OkumaOsp;
     let emit_g52 = machine.options.emit_g52_reset;
-    let prestage_next = machine.options.prestage_next_tool;
+    let machine_prestage = machine.options.prestage_next_tool;
+    let prestage_next = machine_prestage || opts.prestage_next_tool;
     let smooth_on = machine.options.smoothing_on.as_deref();
     let smooth_off = machine.options.smoothing_off.as_deref();
     let tsc_on = machine.options.tsc_on_mcode.as_deref();
@@ -210,16 +233,36 @@ pub fn post_mill3(
         machine.options.safe_home_style
     };
 
-    let mut pocket_map = HashMap::new();
+    let mut slot_map: HashMap<String, ToolSlot> = HashMap::new();
     for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let pk = tooling_map.and_then(|m| m.get(tname).copied()).unwrap_or(idx + 1);
-        pocket_map.insert(tname.clone(), pk);
+        let slot = tooling_map
+            .and_then(|m| m.get(tname).copied())
+            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
+        slot_map.insert(tname.clone(), slot);
     }
 
     let mut setup_nc = BTreeMap::new();
     let mut entries = Vec::new();
 
     for setup in &plan.setups {
+        let work_offset = opts
+            .work_offsets
+            .get(&setup.index)
+            .cloned()
+            .unwrap_or_else(|| setup.work_offset.clone());
+        let g52_shift = opts
+            .g52_shifts
+            .get(&setup.index)
+            .copied()
+            .or(setup.g52_shift);
+        let cancels_g52 = emit_g52 || (!is_siemens && !is_okuma && g52_shift.is_some());
+        let flip_arcs = opts.flip_arcs_on_neg_z && setup.orientation.trim() == "-Z";
+
+        let mut datum_notes: Vec<&str> = setup.datum_comments.iter().map(String::as_str).collect();
+        if let Some(extra) = opts.datum_comments.get(&setup.index) {
+            datum_notes.extend(extra.iter().map(String::as_str));
+        }
+
         let mut lines: Vec<String> = Vec::new();
         if is_siemens {
             lines.push(format!(
@@ -237,11 +280,14 @@ pub fn post_mill3(
                 comment(&setup.title),
                 setup.orientation
             ));
+            for note in &datum_notes {
+                lines.push(fmt_comment_line(true, note));
+            }
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
             lines.push("G17 G40 G90 G71 G94 G64".into());
-            lines.push(setup.work_offset.clone());
+            lines.push(work_offset.clone());
             lines.push("CYCLE832() ; ENSURE HSC SMOOTHING OFF".into());
         } else if is_okuma {
             lines.push(format!(
@@ -265,13 +311,16 @@ pub fn post_mill3(
                 comment(&setup.title),
                 setup.orientation
             ));
+            for note in &datum_notes {
+                lines.push(fmt_comment_line(false, note));
+            }
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
             lines.push("G17 G40 G80 G90 G94".into());
             lines.push(format!(
                 "{} (OKUMA WORK COORDINATE SYSTEM)",
-                okuma_wcs_from_iso(&setup.work_offset)
+                okuma_wcs_from_iso(&work_offset)
             ));
             lines.push("G130 (ENSURE SUPER-NURBS OFF)".into());
             lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
@@ -293,12 +342,21 @@ pub fn post_mill3(
                 comment(&setup.title),
                 setup.orientation
             ));
+            for note in &datum_notes {
+                lines.push(fmt_comment_line(false, note));
+            }
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
             lines.push("G00 G17 G21 G40 G49 G80 G90 G94".into());
             lines.push("M298 L0 (ENSURE BROTHER HIGH-ACCURACY MODE OFF)".into());
-            lines.push(setup.work_offset.clone());
+            if cancels_g52 {
+                lines.push("G52 X0. Y0. Z0.".into());
+            }
+            lines.push(work_offset.clone());
+            if let Some([sx, sy, sz]) = g52_shift {
+                lines.push(format!("G52 X{} Y{} Z{}", fmt_num(sx), fmt_num(sy), fmt_num(sz)));
+            }
         } else {
             lines.push("%".into());
             lines.push(format!(
@@ -314,14 +372,45 @@ pub fn post_mill3(
                 comment(&setup.title),
                 setup.orientation
             ));
+            for note in &datum_notes {
+                lines.push(fmt_comment_line(false, note));
+            }
+            if opts.emit_soft_jaw_subprograms {
+                if let Some(ref sj) = setup.soft_jaw {
+                    let sj_prog_num = program_number + 100 + (setup.index as u32) - 1;
+                    lines.push(format!(
+                        "(SOFT JAW SUB-PROGRAM: O{:04} CONTOUR {})",
+                        sj_prog_num,
+                        comment(&sj.contour_name)
+                    ));
+                    let sj_nc = emit_soft_jaw_subprogram(
+                        sj,
+                        sj_prog_num,
+                        setup.index,
+                        &work_offset,
+                        controller,
+                        machine.dialect,
+                        &slot_map,
+                    );
+                    setup_nc.insert(format!("setup_{}_soft_jaws", setup.index), sj_nc);
+                }
+            }
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
             lines.push("G21 G17 G40 G49 G80 G90 G94".into());
-            if emit_g52 {
+            if cancels_g52 {
                 lines.push("G52 X0. Y0. Z0.".into());
             }
-            lines.push(setup.work_offset.clone());
+            lines.push(work_offset.clone());
+            if let Some([sx, sy, sz]) = g52_shift {
+                lines.push(format!(
+                    "G52 X{} Y{} Z{}",
+                    fmt_num(sx),
+                    fmt_num(sy),
+                    fmt_num(sz)
+                ));
+            }
         }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
@@ -485,7 +574,10 @@ pub fn post_mill3(
                     }
                     spindle_needs_restart = false;
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-                    let pk = pocket_map.get(tn).copied().unwrap_or(1);
+                    let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+                    let pk = slot.tool_number;
+                    let h_num = slot.h_offset();
+                    let d_num = slot.d_offset();
                     for hook in &machine.hooks.tool_change_prefix_lines {
                         lines.push(hook.clone());
                     }
@@ -498,13 +590,17 @@ pub fn post_mill3(
                         lines.push("D1".into());
                     } else if is_okuma {
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
-                        lines.push(format!("G56 H{pk:02}"));
+                        lines.push(format!("G56 H{h_num:02}"));
                     } else if is_brother {
                         lines.push(format!("M06 T{pk:02} ({})", comment(tn)));
-                        lines.push(format!("G43 H{pk:02}"));
+                        lines.push(format!("G43 H{h_num:02}"));
                     } else {
-                        lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
-                        lines.push(format!("G43 H{pk:02}"));
+                        if opts.emit_diameter_offset_comment && d_num != pk {
+                            lines.push(format!("T{pk:02} M06 ({} D{d_num:02})", comment(tn)));
+                        } else {
+                            lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
+                        }
+                        lines.push(format!("G43 H{h_num:02}"));
                     }
                     has_active_tool = true;
                     if prestage_next {
@@ -512,7 +608,7 @@ pub fn post_mill3(
                             .iter()
                             .find(|m| m.kind == "tool_change")
                             .and_then(|m| m.tool_name.as_deref())
-                            .and_then(|n| pocket_map.get(n).copied())
+                            .and_then(|n| slot_map.get(n).map(|s| s.tool_number))
                             .filter(|&npk| npk != pk)
                         {
                             if is_siemens {
@@ -520,11 +616,13 @@ pub fn post_mill3(
                                     "T{next_pk} ; PRE-STAGE NEXT {} TOOL",
                                     machine.kinematics.taper
                                 ));
-                            } else {
+                            } else if machine_prestage {
                                 lines.push(format!(
                                     "T{next_pk:02} (PRE-STAGE NEXT {} TOOL)",
                                     machine.kinematics.taper
                                 ));
+                            } else {
+                                lines.push(format!("T{next_pk:02}"));
                             }
                         }
                     }
@@ -612,6 +710,10 @@ pub fn post_mill3(
                             flood_active = true;
                         }
                     }
+                }
+                "dwell" => {
+                    let secs = mv.meta["seconds"].as_f64().unwrap_or(0.5).max(0.0);
+                    lines.push(format_dwell(machine.dialect, secs));
                 }
                 "pause" => {
                     if smoothing_active {
@@ -1097,7 +1199,8 @@ pub fn post_mill3(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
-                    let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
+                    let is_cw = (mv.kind == "arc_cw") ^ flip_arcs;
+                    let code_num = if is_cw { 2u8 } else { 3u8 };
                     let code = if code_num == 2 { "G02" } else { "G03" };
                     let mut w = vec![code.to_string()];
                     let fx = mv.x.map(fmt_num);
@@ -1171,8 +1274,12 @@ pub fn post_mill3(
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let z_bot = mv.z.unwrap_or(-5.0);
                     let f = mv.feed.unwrap_or(300.0);
+                    let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     lines.push(format!("G01 Z{} F{}", fmt_num(z_bot), fmt_num(f)));
+                    if let Some(dw) = dwell {
+                        lines.push(format_dwell(machine.dialect, dw));
+                    }
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     modal.reset();
                 }
@@ -1209,6 +1316,7 @@ pub fn post_mill3(
                     let z_bot = mv.z.unwrap_or(-10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                     let f = mv.feed.unwrap_or(300.0);
+                    let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
                     lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                     let mut z_cur = r_plane;
                     let mut first_peck = true;
@@ -1219,6 +1327,11 @@ pub fn post_mill3(
                             first_peck = false;
                         } else {
                             lines.push(format!("G01 Z{}", fmt_num(z_next)));
+                        }
+                        if let Some(dw) = dwell {
+                            if z_next <= z_bot + 1e-6 {
+                                lines.push(format_dwell(machine.dialect, dw));
+                            }
                         }
                         lines.push(format!("G00 Z{}", fmt_num(r_plane)));
                         z_cur = z_next;
@@ -1369,7 +1482,7 @@ pub fn post_mill3(
             lines.push("G49".into());
         }
         emit_safe_home(&mut lines, safe_home_style, true);
-        if emit_g52 {
+        if cancels_g52 {
             lines.push("G52 X0. Y0. Z0.".into());
         }
         for hook in &machine.hooks.program_footer_lines {
@@ -1396,4 +1509,101 @@ pub fn post_mill3(
             entries,
         },
     ))
+}
+
+fn format_dwell(dialect: ControllerDialect, seconds: f64) -> String {
+    match dialect {
+        ControllerDialect::MitsubishiM80 | ControllerDialect::Siemens840d => {
+            format!("G04 X{}", fmt_num(seconds))
+        }
+        _ => format!("G04 P{}", (seconds * 1000.0).round() as i64),
+    }
+}
+
+fn emit_soft_jaw_subprogram(
+    sj: &SoftJawSpec,
+    prog_num: u32,
+    setup_index: usize,
+    work_offset: &str,
+    controller: &str,
+    dialect: ControllerDialect,
+    slot_map: &HashMap<String, ToolSlot>,
+) -> String {
+    let tname = sj.tool_name.as_deref().unwrap_or("SOFT_JAW_EM");
+    let slot = slot_map
+        .get(tname)
+        .copied()
+        .unwrap_or_else(|| ToolSlot::simple(1));
+    let t_num = slot.tool_number;
+    let h_num = slot.h_offset();
+    let plunge_feed = (sj.feed_mm_min * 0.4).max(100.0);
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("%".into());
+    lines.push(format!(
+        "O{prog_num:04} (SOFT JAW POCKET SETUP {setup_index} - {})",
+        comment(&sj.contour_name)
+    ));
+    lines.push(format!(
+        "(GENERATED BY CLEARNC V1 - SOFT JAW SUB-PROGRAM - {})",
+        controller.to_ascii_uppercase()
+    ));
+    lines.push("G21 G17 G40 G49 G80 G90 G94".into());
+    if dialect == ControllerDialect::MitsubishiM80 {
+        lines.push("G52 X0. Y0. Z0.".into());
+    }
+    lines.push(work_offset.to_string());
+    lines.push("G91 G28 Z0.".into());
+    lines.push("G90".into());
+    lines.push(format!("T{t_num:02} M06 ({})", comment(tname)));
+    lines.push(format!("G43 H{h_num:02}"));
+    lines.push(format!("S{} M03", sj.spindle_rpm.round() as i64));
+    lines.push("M08".into());
+
+    if !sj.pocket_points.is_empty() {
+        let mut z_cur = 0.0;
+        let z_bot = -sj.pocket_depth_mm.abs();
+        let step_down = sj.step_down_mm.max(0.2);
+        let mut first_pass = true;
+        while z_cur > z_bot + 1e-6 {
+            let z_next = (z_cur - step_down).max(z_bot);
+            let p0 = sj.pocket_points[0];
+            if first_pass {
+                lines.push(format!("G00 Z{}", fmt_num(sj.retract_z_mm)));
+                lines.push(format!("G00 X{} Y{}", fmt_num(p0.0), fmt_num(p0.1)));
+                first_pass = false;
+            }
+            lines.push(format!("G00 Z{}", fmt_num(z_cur + sj.clearance_z_mm)));
+            lines.push(format!("G01 Z{} F{}", fmt_num(z_next), fmt_num(plunge_feed)));
+            for &(px, py) in &sj.pocket_points[1..] {
+                lines.push(format!(
+                    "G01 X{} Y{} Z{} F{}",
+                    fmt_num(px),
+                    fmt_num(py),
+                    fmt_num(z_next),
+                    fmt_num(sj.feed_mm_min)
+                ));
+            }
+            lines.push(format!(
+                "G01 X{} Y{} Z{} F{}",
+                fmt_num(p0.0),
+                fmt_num(p0.1),
+                fmt_num(z_next),
+                fmt_num(sj.feed_mm_min)
+            ));
+            lines.push(format!("G00 Z{}", fmt_num(sj.retract_z_mm)));
+            z_cur = z_next;
+        }
+    }
+
+    lines.push("M09".into());
+    lines.push("G91 G28 Z0.".into());
+    lines.push("G90".into());
+    lines.push("M05".into());
+    if dialect == ControllerDialect::MitsubishiM80 {
+        lines.push("G52 X0. Y0. Z0.".into());
+    }
+    lines.push("M30".into());
+    lines.push("%".into());
+    format!("{}\n", lines.join("\n"))
 }

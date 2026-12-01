@@ -718,6 +718,10 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
             work_offset,
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves,
         });
     }

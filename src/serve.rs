@@ -19,10 +19,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
+use crate::motion::{
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
+};
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_pickup_mode, parse, simulate_source_with_pickup_mode, validate_source};
+use crate::{
+    compile_program_with_config_and_pickup, parse, simulate_source_with_pickup_mode,
+    validate_source,
+};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -168,11 +174,17 @@ struct CompileRequest {
     #[serde(default)]
     tooling_map: Option<HashMap<String, usize>>,
     #[serde(default)]
+    tool_offsets: Option<ToolingMap>,
+    #[serde(default)]
     program_number: Option<u32>,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
     #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
+    mill3_post: Option<Mill3PostOptions>,
+    #[serde(default)]
+    lathe_post: Option<LathePostOptions>,
     #[serde(default)]
     has_probe: Option<bool>,
     #[serde(default)]
@@ -332,18 +344,26 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let ctrl = body_req
-                .controller
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let result = compile_program_with_pickup_mode(
+            let tmap = body_req
+                .tool_offsets
+                .or_else(|| body_req.tooling_map.as_ref().map(tooling_map_from_pockets));
+            let opts = CompileOptions {
+                controller: body_req
+                    .controller
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                tooling_map: tmap,
+                program_number: body_req.program_number,
+                optimize_tool_changes: body_req.optimize_tool_changes,
+                resolution: body_req.resolution,
+                mill3_post: body_req.mill3_post.unwrap_or_default(),
+                lathe_post: body_req.lathe_post.unwrap_or_default(),
+            };
+            let result = compile_program_with_config_and_pickup(
                 &body_req.source,
-                ctrl,
-                body_req.tooling_map.as_ref(),
-                body_req.program_number,
-                body_req.optimize_tool_changes,
-                body_req.resolution.as_deref(),
+                &opts,
                 body_req.has_probe,
                 body_req.pickup_mode.as_deref(),
             );

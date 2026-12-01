@@ -2,10 +2,12 @@
 
 use std::env;
 use std::fs;
+#[cfg(feature = "serve")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clearnc::schema::build_schema;
+#[cfg(feature = "serve")]
 use clearnc::serve::{load_examples, resolve_examples_dir, serve, ServerConfig};
 use clearnc::{compile_program_full, simulate_source_full, validate_source, CompiledGcode};
 
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
         }
     }
 
+    #[cfg(feature = "serve")]
     if cmd == "examples-json" {
         let mut ex_dir: Option<PathBuf> = None;
         let mut i = 1;
@@ -67,6 +70,7 @@ fn main() -> ExitCode {
         }
     }
 
+    #[cfg(feature = "serve")]
     if cmd == "serve" {
         let mut host = "127.0.0.1".to_string();
         let mut port: u16 = 4710;

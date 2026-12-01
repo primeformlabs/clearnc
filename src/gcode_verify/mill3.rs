@@ -7,16 +7,19 @@ use serde_json::json;
 use crate::diagnostics::Severity;
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::machines::{ControllerDialect, RigidTapStyle};
-use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::motion::{
+    tooling_map_from_pockets, Mill3PostOptions, MotionPlan, Move, SetupMotion, SoftJawSpec,
+    ToolSlot, ToolingMap,
+};
 use crate::simulate::{simulate_program_with_resolution, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
 use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax};
 use super::{
-    build_pocket_map, finalize_report, fmt_modal, parse_setup_key, parse_step_comment, q_val, r3,
-    resolve_tool_name, validate_mill_arc, GcodeProgramSummary, GcodeVerificationReport,
-    GcodeVerifyIssue, POS_TOL_MM,
+    build_slot_map, finalize_report, fmt_modal, parse_setup_key, parse_soft_jaw_key,
+    parse_step_comment, q_val, r3, resolve_tool_name_slot, validate_mill_arc, GcodeProgramSummary,
+    GcodeVerificationReport, GcodeVerifyIssue, POS_TOL_MM,
 };
 
 #[derive(Debug, Clone)]
@@ -114,7 +117,24 @@ pub fn verify_mill_gcode(
     tooling_map: Option<&HashMap<String, usize>>,
     resolution: SimResolution,
 ) -> GcodeVerificationReport {
-    let pocket_map = build_pocket_map(plan, tooling_map);
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    let opts = Mill3PostOptions {
+        flip_arcs_on_neg_z: false,
+        ..Default::default()
+    };
+    verify_mill_gcode_with_options(prog, plan, gcode, controller, tmap.as_ref(), &opts, resolution)
+}
+
+pub fn verify_mill_gcode_with_options(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    gcode: &CompiledGcode,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    opts: &Mill3PostOptions,
+    resolution: SimResolution,
+) -> GcodeVerificationReport {
+    let slot_map = build_slot_map(plan, tooling_map);
     let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
 
     let nc_map: BTreeMap<String, String> = match gcode {
@@ -134,6 +154,26 @@ pub fn verify_mill_gcode(
     let mut global_max_dev = 0.0f64;
 
     for (prog_key, nc_text) in &nc_map {
+        if let Some(setup_idx) = parse_soft_jaw_key(prog_key) {
+            let expected_setup = plan.setups.iter().find(|s| s.index == setup_idx);
+            let sj_spec = expected_setup.and_then(|s| s.soft_jaw.as_ref());
+            let (summary, mut issues) = verify_single_soft_jaw_program(
+                prog_key,
+                nc_text,
+                controller,
+                setup_idx,
+                prog,
+                sj_spec,
+                &slot_map,
+                &all_tool_names,
+            );
+            total_replayed_moves += summary.replayed_moves;
+            global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+            prog_summaries.push(summary);
+            all_issues.append(&mut issues);
+            continue;
+        }
+
         let setup_idx = parse_setup_key(prog_key).unwrap_or(1);
         setup_key_by_idx.insert(setup_idx, prog_key.clone());
         let expected_setup = plan.setups.iter().find(|s| s.index == setup_idx);
@@ -147,8 +187,9 @@ pub fn verify_mill_gcode(
             prog,
             exp_setup,
             expected_setup,
-            &pocket_map,
+            &slot_map,
             &all_tool_names,
+            opts,
         );
         total_replayed_moves += summary.replayed_moves;
         global_max_dev = global_max_dev.max(summary.max_deviation_mm);
@@ -218,8 +259,9 @@ fn replay_and_verify_mill_setup(
     prog: &ExpandedProgram,
     exp_setup: Option<&ExpandedSetup>,
     expected_setup: Option<&SetupMotion>,
-    pocket_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     all_tool_names: &[String],
+    opts: &Mill3PostOptions,
 ) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, SetupMotion) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
@@ -236,6 +278,7 @@ fn replay_and_verify_mill_setup(
         .map(|s| s.orientation.clone())
         .or_else(|| exp_setup.map(|s| s.orientation.clone()))
         .unwrap_or_else(|| "+Z".into());
+    let flip_arcs = opts.flip_arcs_on_neg_z && orientation.trim() == "-Z";
 
     let stock_half_xy: Option<(f64, f64)> = match prog.stock.get("size") {
         Some(EvalVal::Tuple(t)) if t.len() == 3 => Some((
@@ -253,6 +296,7 @@ fn replay_and_verify_mill_setup(
     let mut abs_g90 = false;
     let mut active_work_offset: Option<String> = None;
     let mut active_g52: [f64; 3] = [0.0, 0.0, 0.0];
+    let mut observed_nonzero_g52: Option<[f64; 3]> = None;
     let mut saw_g52_cancel = false;
     let mut g68_active = false;
     let mut g05_active = false;
@@ -1119,6 +1163,8 @@ fn replay_and_verify_mill_setup(
             active_g52 = [sx, sy, sz];
             if sx.abs() <= 1e-4 && sy.abs() <= 1e-4 && sz.abs() <= 1e-4 {
                 saw_g52_cancel = true;
+            } else {
+                observed_nonzero_g52 = Some(active_g52);
             }
             continue;
         }
@@ -1268,7 +1314,7 @@ fn replay_and_verify_mill_setup(
                 } else {
                     h_active = false;
                 }
-                active_tool_name = resolve_tool_name(t_num, &pl.comments, pocket_map, all_tool_names);
+                active_tool_name = resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names);
                 events.push(MillReplayEvent::ToolChange {
                     line: line_no,
                     t: t_num,
@@ -1418,7 +1464,7 @@ fn replay_and_verify_mill_setup(
                         }
                     }
                 }
-                active_tool_name = resolve_tool_name(t_num, &pl.comments, pocket_map, all_tool_names);
+                active_tool_name = resolve_tool_name_slot(t_num, &pl.comments, slot_map, all_tool_names);
                 events.push(MillReplayEvent::ToolChange {
                     line: line_no,
                     t: t_num,
@@ -2270,8 +2316,8 @@ fn replay_and_verify_mill_setup(
             let sim_kind = match mode {
                 0 => "rapid",
                 1 => "linear",
-                2 => "arc_cw",
-                3 => "arc_ccw",
+                2 => if flip_arcs { "arc_ccw" } else { "arc_cw" },
+                3 => if flip_arcs { "arc_cw" } else { "arc_ccw" },
                 _ => "linear",
             };
 
@@ -2364,7 +2410,12 @@ fn replay_and_verify_mill_setup(
     let mut max_dev = 0.0f64;
     let eq_start = issues.len();
     if let Some(exp) = expected_setup {
-        if active_work_offset.as_deref() != Some(exp.work_offset.as_str()) {
+        let exp_wo = opts
+            .work_offsets
+            .get(&exp.index)
+            .map(String::as_str)
+            .unwrap_or(exp.work_offset.as_str());
+        if active_work_offset.as_deref() != Some(exp_wo) {
             issues.push(GcodeVerifyIssue {
                 code: "CNC-GC04".into(),
                 severity: Severity::Error,
@@ -2373,16 +2424,79 @@ fn replay_and_verify_mill_setup(
                 gcode_line: 1,
                 message: format!(
                     "Work offset mismatch: G-code selected {:?}, expected '{}'.",
-                    active_work_offset, exp.work_offset
+                    active_work_offset, exp_wo
                 ),
-                hint: Some("Verify setup work_offset in post-processor.".into()),
+                hint: Some("Verify setup work_offset and post-processor work offset overrides.".into()),
                 setup_index: Some(setup_idx),
                 source_line: None,
             });
         }
 
-        let expected_events = expand_expected_mill_events(exp, retract_z, pocket_map, is_siemens);
-        max_dev = compare_mill_events(program_key, setup_idx, &expected_events, &events, &mut issues);
+        let exp_g52 = opts.g52_shifts.get(&exp.index).copied().or(exp.g52_shift);
+        match (exp_g52, observed_nonzero_g52) {
+            (Some(e), Some(o)) => {
+                let d = ((e[0] - o[0]).powi(2) + (e[1] - o[1]).powi(2) + (e[2] - o[2]).powi(2)).sqrt();
+                max_dev = max_dev.max(d);
+                if d > POS_TOL_MM {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: 1,
+                        message: format!(
+                            "G52 shift mismatch: G-code used ({:.3}, {:.3}, {:.3}), expected ({:.3}, {:.3}, {:.3}).",
+                            o[0], o[1], o[2], e[0], e[1], e[2]
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+            }
+            (Some(e), None) if e.iter().any(|v| v.abs() > 1e-4) => {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC04".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_motion_mismatch".into(),
+                    program_key: program_key.into(),
+                    gcode_line: 1,
+                    message: format!(
+                        "Expected G52 X{:.3} Y{:.3} Z{:.3} shift was missing from emitted G-code.",
+                        e[0], e[1], e[2]
+                    ),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            (None, Some(o)) => {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC04".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_motion_mismatch".into(),
+                    program_key: program_key.into(),
+                    gcode_line: 1,
+                    message: format!(
+                        "Unexpected G52 shift ({:.3}, {:.3}, {:.3}) found in G-code.",
+                        o[0], o[1], o[2]
+                    ),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            _ => {}
+        }
+
+        let expected_events = expand_expected_mill_events(exp, retract_z, slot_map, is_siemens, flip_arcs);
+        max_dev = max_dev.max(compare_mill_events(
+            program_key,
+            setup_idx,
+            &expected_events,
+            &events,
+            &mut issues,
+        ));
     }
     let equivalence_errors = issues[eq_start..]
         .iter()
@@ -2409,17 +2523,129 @@ fn replay_and_verify_mill_setup(
             .unwrap_or_else(|| format!("Setup {setup_idx}")),
         orientation,
         work_offset: active_work_offset.unwrap_or_else(|| "G54".into()),
+        g52_shift: observed_nonzero_g52,
+        datum_comments: Vec::new(),
+        soft_jaw: None,
+        flipped: false,
         moves: sim_moves,
     };
 
     (summary, issues, replayed_sm)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_single_soft_jaw_program(
+    program_key: &str,
+    nc_text: &str,
+    controller: &str,
+    setup_idx: usize,
+    prog: &ExpandedProgram,
+    sj_spec: Option<&SoftJawSpec>,
+    slot_map: &HashMap<String, ToolSlot>,
+    all_tool_names: &[String],
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>) {
+    let dummy_opts = Mill3PostOptions {
+        flip_arcs_on_neg_z: false,
+        ..Default::default()
+    };
+
+    let expected_sm = sj_spec.map(|sj| {
+        let mut moves = Vec::new();
+        moves.push(Move {
+            kind: "tool_change".into(),
+            tool_name: sj.tool_name.clone().or_else(|| Some("SOFT_JAW_EM".into())),
+            ..Default::default()
+        });
+        if !sj.pocket_points.is_empty() {
+            let mut z_cur = 0.0;
+            let z_bot = -sj.pocket_depth_mm.abs();
+            let step_down = sj.step_down_mm.max(0.2);
+            while z_cur > z_bot + 1e-6 {
+                let z_next = (z_cur - step_down).max(z_bot);
+                let p0 = sj.pocket_points[0];
+                moves.push(Move { kind: "rapid".into(), z: Some(sj.retract_z_mm), ..Default::default() });
+                moves.push(Move { kind: "rapid".into(), x: Some(p0.0), y: Some(p0.1), ..Default::default() });
+                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + sj.clearance_z_mm), ..Default::default() });
+                moves.push(Move { kind: "linear".into(), z: Some(z_next), ..Default::default() });
+                for &(px, py) in &sj.pocket_points[1..] {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(px),
+                        y: Some(py),
+                        z: Some(z_next),
+                        ..Default::default()
+                    });
+                }
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p0.0),
+                    y: Some(p0.1),
+                    z: Some(z_next),
+                    ..Default::default()
+                });
+                moves.push(Move { kind: "rapid".into(), z: Some(sj.retract_z_mm), ..Default::default() });
+                z_cur = z_next;
+            }
+        }
+        SetupMotion {
+            index: setup_idx,
+            title: format!("Soft Jaws Setup {setup_idx}"),
+            orientation: "+Z".into(),
+            work_offset: "G54".into(),
+            flipped: false,
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            moves,
+        }
+    });
+
+    let mut effective_slot_map = slot_map.clone();
+    if let Some(sj) = sj_spec {
+        let tname = sj.tool_name.as_deref().unwrap_or("SOFT_JAW_EM");
+        effective_slot_map
+            .entry(tname.to_string())
+            .or_insert_with(|| ToolSlot::simple(1));
+    }
+
+    let detected_wo = nc_text
+        .lines()
+        .find_map(|l| {
+            let t = l.trim();
+            if matches!(t, "G54" | "G55" | "G56" | "G57" | "G58" | "G59") {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "G54".into());
+    let expected_sm_fixed = expected_sm.map(|mut sm| {
+        sm.work_offset = detected_wo;
+        sm
+    });
+
+    let (mut summary, issues, _replayed) = replay_and_verify_mill_setup(
+        program_key,
+        nc_text,
+        controller,
+        setup_idx,
+        prog,
+        None,
+        expected_sm_fixed.as_ref(),
+        &effective_slot_map,
+        all_tool_names,
+        &dummy_opts,
+    );
+    summary.kind = "mill_soft_jaw".into();
+    (summary, issues)
+}
+
 fn expand_expected_mill_events(
     setup: &SetupMotion,
     retract_z: f64,
-    pocket_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     is_siemens: bool,
+    flip_arcs: bool,
 ) -> Vec<MillReplayEvent> {
     let mut out = Vec::new();
     let mut cx = 0.0f64;
@@ -2433,15 +2659,15 @@ fn expand_expected_mill_events(
         match mv.kind.as_str() {
             "tool_change" => {
                 let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-                let pk = pocket_map.get(tn).copied().unwrap_or(1);
+                let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
                 cz = retract_z;
                 mx = None;
                 my = None;
                 mz = None;
                 out.push(MillReplayEvent::ToolChange {
                     line: mv.source_line,
-                    t: pk,
-                    h: if is_siemens { Some(1) } else { Some(pk) },
+                    t: slot.tool_number,
+                    h: if is_siemens { Some(1) } else { Some(slot.h_offset()) },
                 });
             }
             "pause" => {
@@ -2583,7 +2809,7 @@ fn expand_expected_mill_events(
                 if let Some(z) = mv.z { mz = Some(fmt_modal(z)); }
                 out.push(MillReplayEvent::Arc {
                     line: mv.source_line,
-                    cw: mv.kind == "arc_cw",
+                    cw: (mv.kind == "arc_cw") ^ flip_arcs,
                     x: cx,
                     y: cy,
                     z: cz,

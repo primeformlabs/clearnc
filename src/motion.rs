@@ -1,6 +1,220 @@
-//! Controller-neutral MotionPlan, cycle-time estimator, and bidirectional SourceMap.
+//! Controller-neutral MotionPlan, tooling maps, post-processor options,
+//! cycle-time estimator, and bidirectional SourceMap for ClearNC v2.
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+
+/// Decoupled controller tool assignment: physical magazine/turret slot (`tool_number`),
+/// optional length offset register (`length_offset_number`, defaults to `tool_number`),
+/// and optional diameter/radius offset register (`diameter_offset_number`, defaults to `tool_number`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSlot {
+    pub tool_number: usize,
+    #[serde(default, alias = "length_offset")]
+    pub length_offset_number: Option<usize>,
+    #[serde(default, alias = "diameter_offset")]
+    pub diameter_offset_number: Option<usize>,
+}
+
+impl ToolSlot {
+    pub const fn simple(tool_number: usize) -> Self {
+        Self {
+            tool_number,
+            length_offset_number: None,
+            diameter_offset_number: None,
+        }
+    }
+
+    pub const fn new(
+        tool_number: usize,
+        length_offset_number: Option<usize>,
+        diameter_offset_number: Option<usize>,
+    ) -> Self {
+        Self {
+            tool_number,
+            length_offset_number,
+            diameter_offset_number,
+        }
+    }
+
+    pub const fn h_offset(self) -> usize {
+        match self.length_offset_number {
+            Some(h) => h,
+            None => self.tool_number,
+        }
+    }
+
+    pub const fn d_offset(self) -> usize {
+        match self.diameter_offset_number {
+            Some(d) => d,
+            None => self.tool_number,
+        }
+    }
+}
+
+/// Maps ClearNC tool names to decoupled `(T, H, D)` controller registers.
+pub type ToolingMap = HashMap<String, ToolSlot>;
+
+/// Convert a legacy `HashMap<String, usize>` (tool name -> pocket number) into a `ToolingMap`
+/// where `H` and `D` default to `T`.
+pub fn tooling_map_from_pockets(pockets: &HashMap<String, usize>) -> ToolingMap {
+    pockets
+        .iter()
+        .map(|(k, &v)| (k.clone(), ToolSlot::simple(v)))
+        .collect()
+}
+
+/// Specification for emitting a soft-jaw pocket sub-program alongside a milling setup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftJawSpec {
+    pub contour_name: String,
+    pub pocket_points: Vec<(f64, f64)>,
+    pub pocket_depth_mm: f64,
+    #[serde(default = "default_soft_jaw_step_down")]
+    pub step_down_mm: f64,
+    #[serde(default = "default_soft_jaw_retract")]
+    pub retract_z_mm: f64,
+    #[serde(default = "default_soft_jaw_clearance")]
+    pub clearance_z_mm: f64,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default = "default_soft_jaw_rpm")]
+    pub spindle_rpm: f64,
+    #[serde(default = "default_soft_jaw_feed")]
+    pub feed_mm_min: f64,
+}
+
+fn default_soft_jaw_step_down() -> f64 {
+    2.5
+}
+fn default_soft_jaw_retract() -> f64 {
+    25.0
+}
+fn default_soft_jaw_clearance() -> f64 {
+    2.0
+}
+fn default_soft_jaw_rpm() -> f64 {
+    6000.0
+}
+fn default_soft_jaw_feed() -> f64 {
+    1000.0
+}
+
+/// Production post-processor options for 3-axis VMC (`mitsubishi_m80`, `fanuc_mill`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mill3PostOptions {
+    /// Override active `G52 X.. Y.. Z..` vise-station shift per 1-based setup index.
+    #[serde(default)]
+    pub g52_shifts: HashMap<usize, [f64; 3]>,
+    /// Override work offset (`G54`..`G59`) per 1-based setup index.
+    #[serde(default)]
+    pub work_offsets: HashMap<usize, String>,
+    /// Extra datum-instruction header comments per 1-based setup index.
+    #[serde(default)]
+    pub datum_comments: HashMap<usize, Vec<String>>,
+    /// Emit `T{next}` pre-staging block right after `T{cur} M06` for ATC double-arm changers.
+    #[serde(default)]
+    pub prestage_next_tool: bool,
+    /// Flip `G02`/`G03` arc direction automatically on `-Z` approach setups (matches D2O `milling_nc_post`).
+    #[serde(default = "default_true")]
+    pub flip_arcs_on_neg_z: bool,
+    /// Emit dedicated soft-jaw pocket sub-programs (`setup_N_soft_jaws`) when a setup uses `soft_jaws`.
+    #[serde(default)]
+    pub emit_soft_jaw_subprograms: bool,
+    /// Emit `(D..)` diameter offset annotation / G41-G42 compatibility when D != T.
+    #[serde(default = "default_true")]
+    pub emit_diameter_offset_comment: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Mill3PostOptions {
+    fn default() -> Self {
+        Self {
+            g52_shifts: HashMap::new(),
+            work_offsets: HashMap::new(),
+            datum_comments: HashMap::new(),
+            prestage_next_tool: false,
+            flip_arcs_on_neg_z: true,
+            emit_soft_jaw_subprograms: false,
+            emit_diameter_offset_comment: true,
+        }
+    }
+}
+
+/// Lathe threading G-code cycle format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadCycleMode {
+    /// Multi-pass `G92 X.. Z.. F..` blocks (ClearNC v1 default).
+    G92,
+    /// Two-line Syntec 22TA / Fanuc `G76 P.. Q.. R..` + `G76 X.. Z.. R.. P.. Q.. F..`.
+    G76TwoLine,
+    /// One-line Fanuc `G76 X.. Z.. I.. K.. D.. A.. F..`.
+    G76OneLine,
+}
+
+/// Production post-processor options for Lathe (`syntec_22ta`, `fanuc_lathe`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LathePostOptions {
+    /// Optional global override for threading cycle (`G76TwoLine`, `G76OneLine`, `G92`).
+    /// When `None`, each `thread` op's own `cycle` field is honored (defaulting to `G92`).
+    #[serde(default)]
+    pub thread_cycle: Option<ThreadCycleMode>,
+    /// M-code to engage tailstock quill (default `"M21"`).
+    #[serde(default = "default_tailstock_engage")]
+    pub tailstock_engage_code: String,
+    /// M-code to retract tailstock quill (default `"M22"`).
+    #[serde(default = "default_tailstock_retract")]
+    pub tailstock_retract_code: String,
+    /// If true, emit separate NC programs per setup (`CompiledGcode::Setups`) instead of a combined single file.
+    #[serde(default)]
+    pub split_setups: bool,
+    /// Emit `G28 U0.` / `G28 W0.` before tool changes and program end (Syntec/Fanuc shop convention).
+    #[serde(default)]
+    pub use_g28_home: bool,
+}
+
+fn default_tailstock_engage() -> String {
+    "M21".into()
+}
+fn default_tailstock_retract() -> String {
+    "M22".into()
+}
+
+impl Default for LathePostOptions {
+    fn default() -> Self {
+        Self {
+            thread_cycle: None,
+            tailstock_engage_code: default_tailstock_engage(),
+            tailstock_retract_code: default_tailstock_retract(),
+            split_setups: false,
+            use_g28_home: false,
+        }
+    }
+}
+
+/// Unified compile configuration for `compile_program_with_config` and `compile_ast`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompileOptions {
+    #[serde(default)]
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub tooling_map: Option<ToolingMap>,
+    #[serde(default)]
+    pub program_number: Option<u32>,
+    #[serde(default)]
+    pub optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub mill3_post: Mill3PostOptions,
+    #[serde(default)]
+    pub lathe_post: LathePostOptions,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Move {
@@ -49,6 +263,14 @@ pub struct SetupMotion {
     pub title: String,
     pub orientation: String,
     pub work_offset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g52_shift: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datum_comments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_jaw: Option<SoftJawSpec>,
+    #[serde(default)]
+    pub flipped: bool,
     pub moves: Vec<Move>,
 }
 
@@ -71,6 +293,10 @@ impl MotionPlan {
             for mv in &setup.moves {
                 if mv.kind == "tool_change" {
                     total_s += tool_change_s;
+                    continue;
+                }
+                if mv.kind == "dwell" {
+                    total_s += mv.meta["seconds"].as_f64().unwrap_or(0.0).max(0.0);
                     continue;
                 }
                 if mv.kind == "spindle" {

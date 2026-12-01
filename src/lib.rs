@@ -1,6 +1,10 @@
-//! ClearNC v1 standalone pure-Rust compiler, static safety validator, and post-processor library.
+//! ClearNC standalone pure-Rust compiler, static safety validator,
+//! 2.5D/3D crash simulator, typed AST builder, and production post-processor library.
+
+#![cfg_attr(not(all(feature = "wasm", target_arch = "wasm32")), forbid(unsafe_code))]
 
 pub mod ast;
+pub mod builder;
 pub mod cad_csg3d;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
@@ -9,6 +13,7 @@ pub mod compiler_millturn;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
+pub mod geom2d;
 pub mod gouge_verify;
 pub mod lathe_path;
 pub mod lexer;
@@ -20,36 +25,49 @@ pub mod post_lathe;
 pub mod post_mill3;
 pub mod post_mill5;
 pub mod post_millturn;
+pub mod pretty;
 pub mod schema;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
 pub mod units;
 pub mod validator;
+#[cfg(feature = "wasm")]
 pub mod wasm;
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+pub use ast::ProgramAst;
+pub use builder::{
+    expr, transform, OpBuilder, ProfileBuilder, ProgramBuilder, RawMove, SetupBuilder, StepBuilder,
+    ToolBuilder,
+};
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;
 pub use gcode_verify::{
-    verify_compiled_gcode, verify_lathe_gcode, verify_mill5_gcode, verify_mill_gcode,
-    verify_millturn_gcode, DialectSyntax, GcodeProgramSummary, GcodeVerificationReport,
-    GcodeVerifyIssue, PartGougeFinding,
+    verify_compiled_gcode, verify_compiled_gcode_with_options, verify_lathe_gcode,
+    verify_lathe_gcode_with_options, verify_mill5_gcode, verify_mill_gcode,
+    verify_mill_gcode_with_options, verify_millturn_gcode, DialectSyntax, GcodeProgramSummary,
+    GcodeVerificationReport, GcodeVerifyIssue, PartGougeFinding,
 };
+pub use geom2d::PolyVertex;
 pub use machines::{
     builtin_machines, default_machine_id, machines_for_flavor, resolve_machine,
     resolve_machine_for_flavor, validate_machine_profile, CertificationTier, ControllerDialect,
     CustomMachineHooks, MachineKinematics, MachineOptions, MachineProfile, RigidTapStyle,
     SafeHomeStyle,
 };
-pub use motion::{MotionPlan, Move, SetupMotion, SourceMap, TraceEntry};
+pub use motion::{
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, MotionPlan, Move,
+    SetupMotion, SoftJawSpec, SourceMap, ThreadCycleMode, ToolSlot, ToolingMap, TraceEntry,
+};
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};
+pub use pretty::format_program;
 pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
 pub use simulate::{
     simulate_program, simulate_program_with_resolution, SimCollision, SimResolution, SimSegment, SimulationResult,
@@ -85,6 +103,14 @@ pub struct CompileResult {
     pub gcode_verification: Option<GcodeVerificationReport>,
 }
 
+/// Validate a [`ProgramAst`] directly in memory without reparsing text.
+pub fn validate_ast(ast: &ProgramAst) -> (ValidationReport, ExpandedProgram) {
+    let mut report = ValidationReport::default();
+    let expanded = expander::expand_program(ast, &mut report);
+    validator::validate_program(&expanded, &mut report);
+    (report, expanded)
+}
+
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
     let mut report = ValidationReport::default();
     let ast = match parse(source) {
@@ -97,6 +123,37 @@ pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgra
     let expanded = expander::expand_program(&ast, &mut report);
     validator::validate_program(&expanded, &mut report);
     (report, Some(expanded))
+}
+
+pub fn simulate_ast(
+    ast: &ProgramAst,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+) -> (
+    ValidationReport,
+    Option<SimulationResult>,
+    ExpandedProgram,
+    Option<OptimizationSummary>,
+) {
+    let (mut report, expanded) = validate_ast(ast);
+    if expanded.setups.is_empty()
+        || !matches!(expanded.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn")
+    {
+        return (report, None, expanded, None);
+    }
+    let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+    let plan = if optimized.flavor == "lathe" {
+        compiler_lathe::compile_lathe(&optimized)
+    } else if optimized.flavor == "mill_5axis" {
+        compiler_mill5::compile_mill5(&optimized)
+    } else if optimized.flavor == "mill_turn" {
+        compiler_millturn::compile_millturn(&optimized)
+    } else {
+        compiler_mill3::compile_mill3(&optimized)
+    };
+    let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
+    sim.append_diagnostics(&mut report);
+    (report, Some(sim), optimized, Some(opt_summary))
 }
 
 pub fn simulate_source(source: &str) -> (ValidationReport, Option<SimulationResult>, Option<ExpandedProgram>) {
@@ -247,19 +304,26 @@ pub fn compile_program_with_all_options(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn compile_program_with_pickup_mode(
+/// Compile a [`ProgramAst`] directly in memory with full v2 [`CompileOptions`]
+/// (decoupled T/H/D `ToolingMap`, `G52` shifts, `G76` threading, soft-jaw sub-programs, etc.).
+pub fn compile_ast(ast: &ProgramAst, options: &CompileOptions) -> CompileResult {
+    let (report, expanded) = validate_ast(ast);
+    compile_expanded(expanded, report, options, None, None)
+}
+
+/// Compile ClearNC source text with full v2 [`CompileOptions`].
+pub fn compile_program_with_config(source: &str, options: &CompileOptions) -> CompileResult {
+    compile_program_with_config_and_pickup(source, options, None, None)
+}
+
+/// Compile ClearNC source text with full v2 [`CompileOptions`] plus optional probe/pickup mode.
+pub fn compile_program_with_config_and_pickup(
     source: &str,
-    controller: Option<&str>,
-    tooling_map: Option<&HashMap<String, usize>>,
-    program_number: Option<u32>,
-    optimize_tool_changes: Option<bool>,
-    resolution: Option<&str>,
+    options: &CompileOptions,
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
 ) -> CompileResult {
-    let sim_res = SimResolution::from_opt(resolution);
-    let (mut report, expanded_opt) = validate_source(source);
+    let (report, expanded_opt) = validate_source(source);
     let Some(expanded) = expanded_opt else {
         return CompileResult {
             ok: false,
@@ -276,11 +340,59 @@ pub fn compile_program_with_pickup_mode(
             gcode_verification: None,
         };
     };
+    compile_expanded(expanded, report, options, has_probe, pickup_mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_program_with_pickup_mode(
+    source: &str,
+    controller: Option<&str>,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: Option<u32>,
+    optimize_tool_changes: Option<bool>,
+    resolution: Option<&str>,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
+) -> CompileResult {
+    let opts = CompileOptions {
+        controller: controller.map(str::to_string),
+        tooling_map: tooling_map.map(tooling_map_from_pockets),
+        program_number,
+        optimize_tool_changes,
+        resolution: resolution.map(str::to_string),
+        mill3_post: Mill3PostOptions {
+            flip_arcs_on_neg_z: false,
+            ..Default::default()
+        },
+        lathe_post: LathePostOptions::default(),
+    };
+    compile_program_with_config_and_pickup(source, &opts, has_probe, pickup_mode)
+}
+
+fn compile_expanded(
+    expanded: ExpandedProgram,
+    mut report: ValidationReport,
+    options: &CompileOptions,
+    has_probe: Option<bool>,
+    pickup_mode: Option<&str>,
+) -> CompileResult {
+    let sim_res = SimResolution::from_opt(options.resolution.as_deref());
+    let controller = options
+        .controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pocket_map_legacy: Option<HashMap<String, usize>> = options.tooling_map.as_ref().map(|m| {
+        m.iter()
+            .map(|(k, slot)| (k.clone(), slot.tool_number))
+            .collect()
+    });
 
     match expanded.flavor.as_str() {
         "lathe" => {
             let ctrl = controller.unwrap_or("syntec_22ta");
-            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let (optimized, opt_summary) =
+                optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let plan = compiler_lathe::compile_lathe(&optimized);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let sim = if optimized.setups.is_empty() {
@@ -306,15 +418,35 @@ pub fn compile_program_with_pickup_mode(
                     gcode_verification: None,
                 };
             }
-            match post_lathe::post_lathe(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
-                Ok((nc, smap)) => {
-                    let gcode = CompiledGcode::Single(nc);
-                    let gc_verify = gcode_verify::verify_compiled_gcode(
+            let post_res = if options.lathe_post.split_setups {
+                post_lathe::post_lathe_setups(
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    options.program_number.unwrap_or(5001),
+                    &options.lathe_post,
+                )
+                .map(|(m, sm)| (CompiledGcode::Setups(m), sm))
+            } else {
+                post_lathe::post_lathe_with_options(
+                    &plan,
+                    ctrl,
+                    options.tooling_map.as_ref(),
+                    options.program_number.unwrap_or(5001),
+                    &options.lathe_post,
+                )
+                .map(|(nc, sm)| (CompiledGcode::Single(nc), sm))
+            };
+            match post_res {
+                Ok((gcode, smap)) => {
+                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
                         ctrl,
-                        tooling_map,
+                        options.tooling_map.as_ref(),
+                        &options.mill3_post,
+                        &options.lathe_post,
                         sim_res,
                     );
                     if !gc_verify.ok {
@@ -357,7 +489,8 @@ pub fn compile_program_with_pickup_mode(
         }
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
-            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let (optimized, opt_summary) =
+                optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
@@ -384,15 +517,23 @@ pub fn compile_program_with_pickup_mode(
                     gcode_verification: None,
                 };
             }
-            match post_mill3::post_mill3(&plan, ctrl, tooling_map, program_number.unwrap_or(1001)) {
+            match post_mill3::post_mill3_with_options(
+                &plan,
+                ctrl,
+                options.tooling_map.as_ref(),
+                options.program_number.unwrap_or(1001),
+                &options.mill3_post,
+            ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
                         ctrl,
-                        tooling_map,
+                        options.tooling_map.as_ref(),
+                        &options.mill3_post,
+                        &options.lathe_post,
                         sim_res,
                     );
                     if !gc_verify.ok {
@@ -435,7 +576,8 @@ pub fn compile_program_with_pickup_mode(
         }
         "mill_5axis" => {
             let ctrl = controller.unwrap_or("fanuc_5axis");
-            let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+            let (optimized, opt_summary) =
+                optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let plan = compiler_mill5::compile_mill5(&optimized);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let sim = if optimized.setups.is_empty() {
@@ -461,15 +603,22 @@ pub fn compile_program_with_pickup_mode(
                     gcode_verification: None,
                 };
             }
-            match post_mill5::post_mill5(&plan, ctrl, tooling_map, program_number.unwrap_or(5001)) {
+            match post_mill5::post_mill5(
+                &plan,
+                ctrl,
+                pocket_map_legacy.as_ref(),
+                options.program_number.unwrap_or(5001),
+            ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
                         ctrl,
-                        tooling_map,
+                        options.tooling_map.as_ref(),
+                        &options.mill3_post,
+                        &options.lathe_post,
                         sim_res,
                     );
                     if !gc_verify.ok {
@@ -538,15 +687,22 @@ pub fn compile_program_with_pickup_mode(
                     gcode_verification: None,
                 };
             }
-            match post_millturn::post_millturn(&plan, ctrl, tooling_map, program_number.unwrap_or(6001)) {
+            match post_millturn::post_millturn(
+                &plan,
+                ctrl,
+                pocket_map_legacy.as_ref(),
+                options.program_number.unwrap_or(6001),
+            ) {
                 Ok((nc_map, smap)) => {
                     let gcode = CompiledGcode::Setups(nc_map);
-                    let gc_verify = gcode_verify::verify_compiled_gcode(
+                    let gc_verify = gcode_verify::verify_compiled_gcode_with_options(
                         &optimized,
                         &plan,
                         &gcode,
                         ctrl,
-                        tooling_map,
+                        options.tooling_map.as_ref(),
+                        &options.mill3_post,
+                        &options.lathe_post,
                         sim_res,
                     );
                     if !gc_verify.ok {

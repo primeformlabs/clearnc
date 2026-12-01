@@ -388,7 +388,7 @@ impl Parser {
             let k_tok = self.expect(TokenKind::Ident)?;
             let mut fields = Vec::new();
             match k_tok.value.as_str() {
-                "rect" | "circle" | "slot" | "polygon" => {
+                "rect" | "circle" | "slot" | "polygon" | "polyline" => {
                     while self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
                         let fk = self.advance().value;
                         self.advance();
@@ -399,6 +399,33 @@ impl Parser {
                 "start" | "line" | "arc" => {
                     self.match_ident("to");
                     fields.push(("point".into(), self.parse_expr()?));
+                    loop {
+                        if self.match_kind(TokenKind::Comma).is_some() {
+                            continue;
+                        }
+                        if self.peek(0).kind != TokenKind::Ident {
+                            break;
+                        }
+                        match self.peek(0).value.as_str() {
+                            "rad" => {
+                                if self.peek(1).kind == TokenKind::Colon {
+                                    self.advance();
+                                    self.advance();
+                                }
+                                fields.push(("rad".into(), self.parse_expr()?));
+                            }
+                            "bulge" => {
+                                self.advance();
+                                self.match_kind(TokenKind::Colon);
+                                fields.push(("bulge".into(), self.parse_expr()?));
+                            }
+                            "cw" | "ccw" => {
+                                let dir = self.advance();
+                                fields.push(("direction".into(), Expr::Ident(dir.value, dir.span)));
+                            }
+                            _ => break,
+                        }
+                    }
                 }
                 other => {
                     return Err(ParseError {

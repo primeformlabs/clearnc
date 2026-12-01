@@ -2109,6 +2109,10 @@ mod tests {
             title: "Op1".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves: Vec::new(),
         };
         let mut cols = Vec::new();
@@ -2248,6 +2252,10 @@ mod tests {
             title: "Op1".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves,
         };
         let mut cols = Vec::new();
@@ -2306,6 +2314,10 @@ mod tests {
             title: "Op1".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves: bad_moves,
         };
         let mut bad_cols = Vec::new();

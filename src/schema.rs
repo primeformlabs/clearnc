@@ -20,6 +20,9 @@ pub const LATHE_OP_NAMES: &[&str] = &[
     "tap",
     "corner_break",
     "part_off",
+    "tailstock",
+    "dwell",
+    "raw_toolpath",
 ];
 
 pub const MILL3_OP_NAMES: &[&str] = &[
@@ -38,6 +41,9 @@ pub const MILL3_OP_NAMES: &[&str] = &[
     "tap",
     "edge_break",
     "surface_finish",
+    "sampled_surface",
+    "raw_toolpath",
+    "dwell",
     "clamp_swap",
     "datum_pickup",
     "reclamp",
@@ -419,6 +425,38 @@ pub fn build_schema() -> ClearncSchema {
                 p_coolant(),
             ],
         ),
+        op(
+            "tailstock",
+            "lathe",
+            "workholding",
+            "Engage or retract the lathe tailstock live center mid-setup",
+            vec![
+                p("action", "enum", true, Some("engage"), "engage", "Tailstock quill action", &["engage", "retract"]),
+                p("center_z", "mm", false, Some("0mm"), "0mm", "Z coordinate of engaged live center tip", &[]),
+            ],
+        ),
+        op(
+            "dwell",
+            "lathe",
+            "auxiliary",
+            "Programmed G04 spindle dwell in seconds",
+            vec![
+                p("seconds", "count", true, Some("0.5"), "0.5", "Dwell duration in seconds", &[]),
+            ],
+        ),
+        op(
+            "raw_toolpath",
+            "lathe",
+            "custom",
+            "Verbatim lathe motion sequence (rapid/line/arc_cw/arc_ccw/dwell) inside a ClearNC setup",
+            vec![
+                p("tool", "tool_ref", true, Some("od_finish"), "od_finish", "Lathe tool declared in tools block", &[]),
+                p("speed", "m/min | rpm", true, Some("180 m/min"), "180 m/min", "Spindle speed", &[]),
+                p("feed", "mm/rev | mm/min", true, Some("0.15 mm/rev"), "0.15 mm/rev", "Default cutting feed rate", &[]),
+                p("moves", "move_list", true, Some("[]"), "[]", "List of rapid/line/arc_cw/arc_ccw/dwell move calls", &[]),
+                p_coolant(),
+            ],
+        ),
         // ==================== 3-AXIS MILLING OPERATIONS (16) ====================
         op(
             "face_mill",
@@ -713,6 +751,47 @@ pub fn build_schema() -> ClearncSchema {
                 p("speed", "rpm | m/min", true, Some("10000 rpm"), "10000 rpm", "Spindle speed", &[]),
                 p("feed", "mm/min | mm/tooth", true, Some("1200 mm/min"), "1200 mm/min", "3D surfacing feed rate", &[]),
                 p_coolant(),
+            ],
+        ),
+        op(
+            "sampled_surface",
+            "mill_3axis",
+            "3d_surfacing",
+            "Verbatim 3D ball-end-mill or multi-pass sampled toolpath block participating in validation, simulation, and SourceMap",
+            vec![
+                p("tool", "tool_ref", true, Some("ball_6"), "ball_6", "Cutter declared in tools block", &[]),
+                p("z_top", "mm", false, Some("0mm"), "0mm", "Upper Z bound of 3D surface", &[]),
+                p("z_bottom", "mm", false, Some("-8mm"), "-8mm", "Lower Z bound of 3D surface", &[]),
+                p("retract_z", "mm", false, Some("25mm"), "25mm", "Safe retract plane Z", &[]),
+                p("speed", "rpm | m/min", true, Some("12000 rpm"), "12000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1500 mm/min"), "1500 mm/min", "Default cutting feed rate", &[]),
+                p("moves", "move_list", true, Some("[]"), "[]", "Verbatim rapid/line/arc_cw/arc_ccw/dwell moves", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "raw_toolpath",
+            "mill_3axis",
+            "3d_surfacing",
+            "Verbatim 3-axis toolpath block (alias of sampled_surface for complex multi-pass geometry)",
+            vec![
+                p("tool", "tool_ref", true, Some("finish_6"), "finish_6", "Cutter declared in tools block", &[]),
+                p("z_top", "mm", false, Some("0mm"), "0mm", "Upper Z bound", &[]),
+                p("z_bottom", "mm", false, Some("-8mm"), "-8mm", "Lower Z bound", &[]),
+                p("retract_z", "mm", false, Some("25mm"), "25mm", "Safe retract plane Z", &[]),
+                p("speed", "rpm | m/min", true, Some("10000 rpm"), "10000 rpm", "Spindle speed", &[]),
+                p("feed", "mm/min | mm/tooth", true, Some("1200 mm/min"), "1200 mm/min", "Default cutting feed rate", &[]),
+                p("moves", "move_list", true, Some("[]"), "[]", "Verbatim rapid/line/arc_cw/arc_ccw/dwell moves", &[]),
+                p_coolant(),
+            ],
+        ),
+        op(
+            "dwell",
+            "mill_3axis",
+            "auxiliary",
+            "Programmed G04 spindle dwell (X seconds on M80, P ms on Fanuc)",
+            vec![
+                p("seconds", "count", true, Some("0.5"), "0.5", "Dwell duration in seconds", &[]),
             ],
         ),
         op(

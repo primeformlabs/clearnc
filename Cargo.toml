@@ -7,6 +7,11 @@ repository = "https://github.com/primeformlabs/clearnc"
 readme = "README.md"
 description = "ClearNC: Human-readable, statically verified intermediate manufacturing language compiling to Lathe and Milling CNC G-code"
 
+[features]
+default = ["serve", "wasm"]
+serve = []
+wasm = []
+
 [lib]
 name = "clearnc"
 path = "src/lib.rs"

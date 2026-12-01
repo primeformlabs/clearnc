@@ -17,10 +17,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
+use crate::motion::{
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
+};
 use crate::optimizer::OptimizationSummary;
 use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
-use crate::{compile_program_with_pickup_mode, simulate_source_with_pickup_mode, validate_source};
+use crate::{
+    compile_program_with_config_and_pickup, simulate_source_with_pickup_mode, validate_source,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct ValidateReq {
@@ -35,11 +40,17 @@ struct CompileReq {
     #[serde(default)]
     tooling_map: Option<HashMap<String, usize>>,
     #[serde(default)]
+    tool_offsets: Option<ToolingMap>,
+    #[serde(default)]
     program_number: Option<u32>,
     #[serde(default)]
     optimize_tool_changes: Option<bool>,
     #[serde(default)]
     resolution: Option<String>,
+    #[serde(default)]
+    mill3_post: Option<Mill3PostOptions>,
+    #[serde(default)]
+    lathe_post: Option<LathePostOptions>,
     #[serde(default)]
     has_probe: Option<bool>,
     #[serde(default)]
@@ -165,18 +176,26 @@ pub fn validate_json(input: &[u8]) -> Result<Vec<u8>, String> {
 pub fn compile_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let req: CompileReq =
         serde_json::from_slice(input).map_err(|e| format!("Invalid compile JSON: {e}"))?;
-    let ctrl = req
-        .controller
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let res = compile_program_with_pickup_mode(
+    let tmap = req
+        .tool_offsets
+        .or_else(|| req.tooling_map.as_ref().map(tooling_map_from_pockets));
+    let opts = CompileOptions {
+        controller: req
+            .controller
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        tooling_map: tmap,
+        program_number: req.program_number,
+        optimize_tool_changes: req.optimize_tool_changes,
+        resolution: req.resolution,
+        mill3_post: req.mill3_post.unwrap_or_default(),
+        lathe_post: req.lathe_post.unwrap_or_default(),
+    };
+    let res = compile_program_with_config_and_pickup(
         &req.source,
-        ctrl,
-        req.tooling_map.as_ref(),
-        req.program_number,
-        req.optimize_tool_changes,
-        req.resolution.as_deref(),
+        &opts,
         req.has_probe,
         req.pickup_mode.as_deref(),
     );

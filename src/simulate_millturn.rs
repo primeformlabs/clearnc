@@ -2769,6 +2769,10 @@ mod tests {
             title: "INTEGREX Drive Hub".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves,
         };
         let mut cols = Vec::new();
@@ -2828,6 +2832,10 @@ mod tests {
             title: "INTEGREX".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            g52_shift: None,
+            datum_comments: Vec::new(),
+            soft_jaw: None,
+            flipped: false,
             moves,
         };
         let mut cols = Vec::new();

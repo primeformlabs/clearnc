@@ -134,7 +134,10 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
     let mut active: Option<&str> = None;
     let mut changes = 0usize;
     for fop in ops {
-        if matches!(fop.op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum") {
+        if matches!(
+            fop.op.kind.as_str(),
+            "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+        ) {
             continue;
         }
         if let Some(t) = op_tool(&fop.op) {
@@ -151,6 +154,7 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
     matches!(
         op.kind.as_str(),
         "clamp_swap"
+            | "tailstock"
             | "datum_pickup"
             | "reclamp"
             | "locate_datum"
@@ -216,7 +220,7 @@ fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
                 for fop in group {
                     if !matches!(
                         fop.op.kind.as_str(),
-                        "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum"
+                        "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
                     ) {
                         if let Some(t) = op_tool(&fop.op) {
                             current_tool = Some(t.to_string());
@@ -361,8 +365,10 @@ fn has_dependency(
                 return true;
             }
         }
-        // 2d. 3D roughing before 3D surface finishing
-        if a.op.kind == "level_rough" && b.op.kind == "surface_finish" {
+        // 2d. 3D roughing before 3D surface finishing / sampled_surface
+        if matches!(a.op.kind.as_str(), "level_rough" | "pocket")
+            && matches!(b.op.kind.as_str(), "surface_finish" | "sampled_surface" | "raw_toolpath")
+        {
             return true;
         }
         // 2e. Pocket / level_rough before a hole starting below Z=0 (pocket-floor hole)

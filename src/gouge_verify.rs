@@ -1460,12 +1460,85 @@ fn verify_lathe_setup_gouges(
                             };
 
                             match mv.op_kind.as_str() {
-                                "bore_rough" | "bore_finish" => {
+                                "bore_rough" => {
                                     for &(sz, sr) in &samples {
                                         if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
                                             continue;
                                         }
                                         if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
+                                            let gouge = sr - max_r;
+                                            if gouge > GOUGE_TOL_MM {
+                                                record(
+                                                    "part_gouge_id_bore",
+                                                    gouge,
+                                                    sz,
+                                                    sr,
+                                                    format!(
+                                                        "Part gouge: {} bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
+                                                        mv.op_kind,
+                                                        sr * 2.0,
+                                                        pname,
+                                                        max_r * 2.0,
+                                                        sz,
+                                                        gouge
+                                                    ),
+                                                    format!(
+                                                        "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                        pname
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                "bore_finish" => {
+                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let explicit_id_comp = tool_fields.is_some_and(|t| {
+                                        t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
+                                            || t.get("reference_point").and_then(EvalVal::as_str) == Some("nose_centre")
+                                            || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
+                                    });
+                                    let nose_r = if explicit_id_comp {
+                                        tool_fields
+                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                            .unwrap_or(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    for &(sz, sr) in &samples {
+                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
+                                            continue;
+                                        }
+                                        if nose_r > 1e-4 {
+                                            // Tip-2 ID insert circle center sits at (sz + R, sr - R)
+                                            let cz = sz + nose_r;
+                                            let cr = (sr - nose_r).max(0.0);
+                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
+                                                if cr > env_r {
+                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                    let gouge = nose_r + d;
+                                                    if gouge > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_id_bore",
+                                                            gouge,
+                                                            sz,
+                                                            sr,
+                                                            format!(
+                                                                "Part gouge: bore_finish insert crossed {:.3}mm outside ID profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                gouge,
+                                                                pname,
+                                                                sz,
+                                                                sr * 2.0
+                                                            ),
+                                                            format!(
+                                                                "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                                pname
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
                                             let gouge = sr - max_r;
                                             if gouge > GOUGE_TOL_MM {
                                                 record(
@@ -2248,11 +2321,47 @@ fn replay_lathe_gcode_gouges(
                                 };
 
                                 if all_bore {
+                                    let has_finish = ops.iter().any(|o| o.kind == "bore_finish");
+                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let explicit_id_comp = has_finish && tool_fields.is_some_and(|t| {
+                                        t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
+                                            || t.get("reference_point").and_then(EvalVal::as_str) == Some("nose_centre")
+                                            || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
+                                    });
+                                    let nose_r = if explicit_id_comp {
+                                        tool_fields
+                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                            .unwrap_or(0.0)
+                                    } else {
+                                        0.0
+                                    };
                                     for &(sz, sr) in &samples {
                                         if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
                                             continue;
                                         }
-                                        if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
+                                        if nose_r > 1e-4 {
+                                            let cz = sz + nose_r;
+                                            let cr = (sr - nose_r).max(0.0);
+                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
+                                                if cr > env_r {
+                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                    let gouge = nose_r + d;
+                                                    if gouge > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_id_bore",
+                                                            gouge,
+                                                            sz,
+                                                            sr,
+                                                            format!(
+                                                                "Part gouge (G-code L{}): bored Ø{:.2}mm outside ID profile '{}' at Z{:.2}.",
+                                                                gcode_line, sr * 2.0, pname, sz
+                                                            ),
+                                                            format!("Stop boring passes cleanly where ID profile '{}' narrows.", pname),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
                                             let gouge = sr - max_r;
                                             if gouge > GOUGE_TOL_MM {
                                                 record(

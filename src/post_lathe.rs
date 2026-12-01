@@ -9,10 +9,13 @@
 //!   `;` comments only, `G18 G40 G90 G71 G95 DIAMON`, `T.. D1`, `G96 S.. M3 LIMS=..`,
 //!   `CR=` arcs, explicit peck drilling, `G33` threading, `MCALL CYCLE84`, `SUPA` safe retract).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::machines::{ControllerDialect, MachineProfile};
-use crate::motion::{MotionPlan, Move, SourceMap, TraceEntry};
+use crate::motion::{
+    tooling_map_from_pockets, LathePostOptions, MotionPlan, Move, SourceMap, ThreadCycleMode,
+    ToolSlot, ToolingMap, TraceEntry,
+};
 
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
@@ -144,26 +147,194 @@ pub fn post_lathe(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(String, SourceMap), String> {
-    let machine = crate::machines::resolve_machine_for_flavor(controller, "lathe")?;
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    post_lathe_with_options(
+        plan,
+        controller,
+        tmap.as_ref(),
+        program_number,
+        &LathePostOptions::default(),
+    )
+}
 
-    let mut station_map = HashMap::new();
+fn build_station_map(
+    plan: &MotionPlan,
+    tooling_map: Option<&ToolingMap>,
+) -> HashMap<String, ToolSlot> {
+    let mut map = HashMap::new();
     for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let st = tooling_map.and_then(|m| m.get(tname).copied()).unwrap_or(idx + 1);
-        station_map.insert(tname.clone(), st);
+        let slot = tooling_map
+            .and_then(|m| m.get(tname).copied())
+            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
+        map.insert(tname.clone(), slot);
     }
+    map
+}
+
+/// Production v2 lathe post-processor emitting a single combined NC program (with `M00` chuck-flip
+/// handoff between Op 1 and Op 2 setups) routed through the 4-layer machine registry.
+pub fn post_lathe_with_options(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    program_number: u32,
+    opts: &LathePostOptions,
+) -> Result<(String, SourceMap), String> {
+    let machine = crate::machines::resolve_machine_for_flavor(controller, "lathe")?;
+    let slot_map = build_station_map(plan, tooling_map);
 
     match machine.dialect {
         ControllerDialect::HaasNgc => {
-            post_lathe_haas(plan, controller, &machine, &station_map, program_number)
+            post_lathe_haas(plan, controller, &machine, &slot_map, program_number)
         }
         ControllerDialect::Siemens840d => {
-            post_lathe_siemens(plan, controller, &machine, &station_map)
+            post_lathe_siemens(plan, controller, &machine, &slot_map)
         }
         ControllerDialect::OkumaOsp => {
-            post_lathe_okuma(plan, controller, &machine, &station_map)
+            post_lathe_okuma(plan, controller, &machine, &slot_map)
         }
-        _ => post_lathe_iso(plan, controller, &machine, &station_map, program_number),
+        _ => post_lathe_iso(plan, controller, &machine, &slot_map, program_number, opts),
     }
+}
+
+/// Production v2 lathe post-processor emitting one standalone NC file per setup (`setup_1`, `setup_2`, ...).
+pub fn post_lathe_setups(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    program_number: u32,
+    opts: &LathePostOptions,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    let machine = crate::machines::resolve_machine_for_flavor(controller, "lathe")?;
+    let slot_map = build_station_map(plan, tooling_map);
+    let mut setup_nc = BTreeMap::new();
+    let mut entries = Vec::new();
+
+    if matches!(
+        machine.dialect,
+        ControllerDialect::HaasNgc | ControllerDialect::Siemens840d | ControllerDialect::OkumaOsp
+    ) {
+        for setup in &plan.setups {
+            let single = MotionPlan {
+                program_name: format!("{} S{}", plan.program_name, setup.index),
+                flavor: plan.flavor.clone(),
+                material: plan.material.clone(),
+                tools_used: plan.tools_used.clone(),
+                setups: vec![setup.clone()],
+            };
+            let (nc, smap) = post_lathe_with_options(
+                &single,
+                controller,
+                tooling_map,
+                program_number + (setup.index as u32) - 1,
+                opts,
+            )?;
+            setup_nc.insert(format!("setup_{}", setup.index), nc);
+            entries.extend(smap.entries);
+        }
+        return Ok((
+            setup_nc,
+            SourceMap {
+                program_name: plan.program_name.clone(),
+                controller: controller.into(),
+                entries,
+            },
+        ));
+    }
+
+    for setup in &plan.setups {
+        let any_nose_comp = setup
+            .moves
+            .iter()
+            .any(|m| m.kind == "tool_change" && m.meta["nose_comp"].as_bool() == Some(true));
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("%".into());
+        lines.push(format!(
+            "O{:04} ({} S{})",
+            program_number + (setup.index as u32) - 1,
+            comment(&plan.program_name),
+            setup.index
+        ));
+        lines.push(format!("(GENERATED BY CLEARNC V1 - CONTROLLER: {})", machine.header_label()));
+        for hook in &machine.hooks.program_header_lines {
+            lines.push(hook.clone());
+        }
+        if any_nose_comp {
+            lines.push("(G40 PATH = IMAGINARY TOOL TIP WITH NOSE RADIUS COMPENSATION)".into());
+        }
+        lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
+        if setup.flipped {
+            lines.push("(SECOND SETUP - FLIP WORKPIECE IN CHUCK)".into());
+        }
+        lines.push("G21 G40 G99 G18".into());
+        lines.push(setup.work_offset.clone());
+
+        let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
+        let mut modal = LatheModalState::default();
+        for mv in &setup.moves {
+            if mv.op_kind != "setup_end" {
+                let same = cur_step
+                    .as_ref()
+                    .is_some_and(|(idx, ttl, _, _, _)| *idx == mv.step_index && ttl == &mv.step_title);
+                if !same {
+                    if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+                        entries.push(TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: si,
+                            step_title: st,
+                            source_line: src_ln,
+                            gcode_start_line: start_ln,
+                            gcode_end_line: lines.len(),
+                            tools,
+                        });
+                    }
+                    lines.push(format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title)));
+                    cur_step = Some((
+                        mv.step_index,
+                        mv.step_title.clone(),
+                        mv.source_line,
+                        lines.len(),
+                        Vec::new(),
+                    ));
+                }
+            }
+            if let (Some(tn), Some((_, _, _, _, ref mut tools))) = (&mv.tool_name, &mut cur_step) {
+                if !tools.contains(tn) {
+                    tools.push(tn.clone());
+                }
+            }
+            emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, machine.dialect, opts);
+        }
+        if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+            entries.push(TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: si,
+                step_title: st,
+                source_line: src_ln,
+                gcode_start_line: start_ln,
+                gcode_end_line: lines.len(),
+                tools,
+            });
+        }
+        if opts.use_g28_home {
+            lines.push("G28 U0.".into());
+            lines.push("G28 W0.".into());
+        }
+        lines.push("M30".into());
+        lines.push("%".into());
+        setup_nc.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
+    }
+
+    Ok((
+        setup_nc,
+        SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.into(),
+            entries,
+        },
+    ))
 }
 
 /// Legacy golden-locked Syntec 22TA & Fanuc ISO lathe post-processor.
@@ -171,9 +342,15 @@ fn post_lathe_iso(
     plan: &MotionPlan,
     controller: &str,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     program_number: u32,
+    opts: &LathePostOptions,
 ) -> Result<(String, SourceMap), String> {
+    let any_nose_comp = plan.setups.iter().any(|s| {
+        s.moves
+            .iter()
+            .any(|m| m.kind == "tool_change" && m.meta["nose_comp"].as_bool() == Some(true))
+    });
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
 
@@ -183,10 +360,24 @@ fn post_lathe_iso(
     for hook in &machine.hooks.program_header_lines {
         lines.push(hook.clone());
     }
+    if any_nose_comp {
+        lines.push("(G40 PATH = IMAGINARY TOOL TIP WITH NOSE RADIUS COMPENSATION)".into());
+    }
     lines.push("G21 G40 G99 G18".into());
 
-    for setup in &plan.setups {
+    for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
+        if s_pos > 0 {
+            if opts.use_g28_home {
+                lines.push("G28 U0.".into());
+                lines.push("G28 W0.".into());
+            }
+            lines.push(format!(
+                "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
+                setup.index,
+                comment(&setup.title)
+            ));
+        }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
 
@@ -226,7 +417,7 @@ fn post_lathe_iso(
                     tools.push(tn.clone());
                 }
             }
-            emit_lathe_move_iso(&mut lines, mv, station_map, &mut modal);
+            emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine.dialect, opts);
         }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -243,6 +434,10 @@ fn post_lathe_iso(
         }
     }
 
+    if opts.use_g28_home {
+        lines.push("G28 U0.".into());
+        lines.push("G28 W0.".into());
+    }
     lines.push("M30".into());
     lines.push("%".into());
 
@@ -259,14 +454,22 @@ fn post_lathe_iso(
 fn emit_lathe_move_iso(
     lines: &mut Vec<String>,
     mv: &Move,
-    station_map: &HashMap<String, usize>,
+    slot_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
+    dialect: ControllerDialect,
+    opts: &LathePostOptions,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
+            if opts.use_g28_home {
+                lines.push("G28 U0.".into());
+                lines.push("G28 W0.".into());
+            }
             let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let st = station_map.get(tn).copied().unwrap_or(1);
-            lines.push(format!("T{st:02}{st:02} ({})", comment(tn)));
+            let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            let st = slot.tool_number;
+            let off = slot.h_offset();
+            lines.push(format!("T{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
         }
         "spindle" => {
@@ -283,6 +486,27 @@ fn emit_lathe_move_iso(
         }
         "coolant" => {
             lines.push(if mv.coolant.as_deref() == Some("off") { "M09".into() } else { "M08".into() });
+        }
+        "dwell" => {
+            let secs = mv.meta["seconds"].as_f64().unwrap_or(0.5).max(0.0);
+            if dialect == ControllerDialect::SyntecTurn {
+                lines.push(format!("G04 P{}", (secs * 1000.0).round() as i64));
+            } else {
+                lines.push(format!("G04 X{}", fmt_num(secs)));
+            }
+        }
+        "pause" => {
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+            lines.push(format!("M00 ({})", comment(reason)));
+            modal.reset();
+        }
+        "tailstock" => {
+            let act = mv.meta["action"].as_str().unwrap_or("retract");
+            if matches!(act, "engage" | "advance" | "in") {
+                lines.push(format!("{} (TAILSTOCK ENGAGE)", opts.tailstock_engage_code));
+            } else {
+                lines.push(format!("{} (TAILSTOCK RETRACT)", opts.tailstock_retract_code));
+            }
         }
         "rapid" => {
             emit_modal_rapid(lines, mv, modal);
@@ -315,14 +539,75 @@ fn emit_lathe_move_iso(
             modal.reset();
         }
         "cycle_thread" => {
+            let mode = opts.thread_cycle.unwrap_or_else(|| {
+                match mv.meta["cycle"].as_str().unwrap_or("g92") {
+                    "g76" | "g76_two_line" => ThreadCycleMode::G76TwoLine,
+                    "g76_one_line" => ThreadCycleMode::G76OneLine,
+                    _ => ThreadCycleMode::G92,
+                }
+            });
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+            let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
+            let side = mv.meta["side"].as_str().unwrap_or("od");
+            let final_dia = mv.meta["final_dia_mm"]
+                .as_f64()
+                .unwrap_or(if side == "id" { major } else { minor });
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
-            if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                for d in arr {
-                    if let Some(dv) = d.as_f64() {
-                        let pass_dia = major - 2.0 * dv;
-                        lines.push(format!("G92 X{} Z{} F{}", fmt_num(pass_dia), fmt_num(z_end), fmt_num(pitch)));
+            let tdepth = mv.meta["thread_depth_mm"]
+                .as_f64()
+                .unwrap_or(if side == "id" { 0.5413 * pitch } else { 0.6134 * pitch });
+            let first_pass = mv.meta["first_pass_mm"].as_f64().unwrap_or(0.25);
+            let min_pass = mv.meta["min_pass_mm"].as_f64().unwrap_or(0.05);
+            let spring = mv.meta["spring_passes"].as_u64().unwrap_or(2).clamp(1, 99);
+            let chamfer = mv.meta["chamfer"].as_i64().unwrap_or(10).clamp(0, 99);
+            let angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
+            let fin_allow = mv.meta["finish_allowance_mm"].as_f64().unwrap_or(0.05).max(0.0);
+            let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
+
+            match mode {
+                ThreadCycleMode::G76TwoLine => {
+                    let p_word = format!("{spring:02}{chamfer:02}{angle:02}");
+                    let q_min_um = (min_pass * 1000.0).round() as i64;
+                    let p_depth_um = (tdepth * 1000.0).round() as i64;
+                    let q_first_um = (first_pass * 1000.0).round() as i64;
+                    lines.push(format!("G76 P{p_word} Q{q_min_um} R{}", fmt_num(fin_allow)));
+                    lines.push(format!(
+                        "G76 X{} Z{} R{} P{p_depth_um} Q{q_first_um} F{}",
+                        fmt_num(final_dia),
+                        fmt_num(z_end),
+                        fmt_num(taper),
+                        fmt_num(pitch)
+                    ));
+                }
+                ThreadCycleMode::G76OneLine => {
+                    lines.push(format!(
+                        "G76 X{} Z{} I{} K{} D{} A{angle} F{}",
+                        fmt_num(final_dia),
+                        fmt_num(z_end),
+                        fmt_num(taper),
+                        fmt_num(tdepth),
+                        fmt_num(first_pass),
+                        fmt_num(pitch)
+                    ));
+                }
+                ThreadCycleMode::G92 => {
+                    if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
+                        for d in arr {
+                            if let Some(dv) = d.as_f64() {
+                                let pass_dia = if side == "id" {
+                                    minor + 2.0 * dv
+                                } else {
+                                    major - 2.0 * dv
+                                };
+                                lines.push(format!(
+                                    "G92 X{} Z{} F{}",
+                                    fmt_num(pass_dia),
+                                    fmt_num(z_end),
+                                    fmt_num(pitch)
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -337,7 +622,7 @@ fn post_lathe_haas(
     plan: &MotionPlan,
     controller: &str,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
     program_number: u32,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
@@ -454,7 +739,7 @@ fn emit_lathe_move_haas(
     mv: &Move,
     next_mv: Option<&Move>,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
     haas: &mut HaasLatheState,
     tsc_on: &str,
@@ -473,8 +758,10 @@ fn emit_lathe_move_haas(
                 lines.push(hook.clone());
             }
             let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let st = station_map.get(tn).copied().unwrap_or(1);
-            lines.push(format!("T{st:02}{st:02} ({})", comment(tn)));
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            let st = slot.tool_number;
+            let off = slot.h_offset();
+            lines.push(format!("T{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
         }
         "spindle" => {
@@ -635,7 +922,7 @@ fn post_lathe_siemens(
     plan: &MotionPlan,
     controller: &str,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
@@ -739,7 +1026,7 @@ fn emit_lathe_move_siemens(
     lines: &mut Vec<String>,
     mv: &Move,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
     st_state: &mut SiemensLatheState,
     max_machine_rpm: f64,
@@ -750,7 +1037,8 @@ fn emit_lathe_move_siemens(
                 lines.push(hook.clone());
             }
             let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let st = station_map.get(tn).copied().unwrap_or(1);
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            let st = slot.tool_number;
             lines.push(format!("T{st} D1 ; {}", comment(tn)));
             modal.reset();
         }
@@ -893,7 +1181,7 @@ fn post_lathe_okuma(
     plan: &MotionPlan,
     controller: &str,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
@@ -994,7 +1282,7 @@ fn emit_lathe_move_okuma(
     lines: &mut Vec<String>,
     mv: &Move,
     machine: &MachineProfile,
-    station_map: &HashMap<String, usize>,
+    station_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
     max_machine_rpm: f64,
 ) {
@@ -1004,9 +1292,11 @@ fn emit_lathe_move_okuma(
                 lines.push(hook.clone());
             }
             let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
-            let st = station_map.get(tn).copied().unwrap_or(1);
+            let slot = station_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+            let st = slot.tool_number;
+            let off = slot.h_offset();
             // Native 6-digit Okuma OSP-L tool word: T<TNRC><Station><Offset>
-            lines.push(format!("T{st:02}{st:02}{st:02} ({})", comment(tn)));
+            lines.push(format!("T{off:02}{st:02}{off:02} ({})", comment(tn)));
             modal.reset();
         }
         "spindle" => {

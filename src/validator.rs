@@ -5,28 +5,33 @@ use std::collections::HashMap;
 
 use crate::diagnostics::ValidationReport;
 use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
+use crate::geom2d::{
+    contour_to_polygon, parse_eval_vertices, point_in_polygon, polygon_min_span, tessellate_loop,
+    DEFAULT_ARC_SEGS,
+};
 use crate::units::Dimension;
 
 const LATHE_OPS: &[&str] = &[
     "face", "turn_rough", "turn_finish", "bore_rough", "bore_finish",
     "groove", "thread", "center_drill", "drill", "ream", "tap",
-    "corner_break", "part_off",
+    "corner_break", "part_off", "tailstock", "dwell", "raw_toolpath",
 ];
 
 const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
-    "edge_break", "surface_finish", "clamp_swap", "datum_pickup",
-    "reclamp", "locate_datum",
+    "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum",
 ];
 
 const MILL5_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
-    "edge_break", "surface_finish", "clamp_swap", "datum_pickup",
-    "reclamp", "locate_datum", "sampled_5axis",
+    "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum",
+    "sampled_5axis",
 ];
 
 const MILLTURN_TURN_OPS: &[&str] = &[
@@ -435,8 +440,8 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
         let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
         let jaw_margin = q_val(setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
-        let tailstock_active = setup.workholding.get("tailstock_active").and_then(EvalVal::as_bool).unwrap_or(false);
-        let tailstock_z = q_val(setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+        let mut tailstock_active = setup.workholding.get("tailstock_active").and_then(EvalVal::as_bool).unwrap_or(false);
+        let mut tailstock_z = q_val(setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
 
         let mut bore_profile = match &prev_setup_bore {
             Some((prev_setup, prev_bore)) => {
@@ -478,6 +483,35 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         Some(st_title),
                         None,
                     );
+                    continue;
+                }
+                if op.kind == "tailstock" {
+                    let act = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("retract");
+                    match act {
+                        "engage" | "advance" | "in" => {
+                            tailstock_active = true;
+                            if let Some(cz) = q_val(op.fields.get("center_z"), &[Dimension::Length]) {
+                                tailstock_z = Some(cz);
+                            }
+                        }
+                        "retract" | "out" => {
+                            tailstock_active = false;
+                        }
+                        other => {
+                            report.add_error(
+                                "CNC-U00",
+                                "invalid_tailstock_action",
+                                format!("Unknown tailstock action '{other}'. Expected 'engage' or 'retract'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if op.kind == "dwell" {
                     continue;
                 }
                 if part_off_seen {
@@ -865,12 +899,39 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
 }
 
 #[derive(Debug, Clone)]
-struct ClampBox {
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
-    z_top: f64,
+enum ClampZone {
+    Box {
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+        z_top: f64,
+    },
+    Polygon {
+        pts: Vec<(f64, f64)>,
+        z_top: f64,
+    },
+}
+
+impl ClampZone {
+    fn z_top(&self) -> f64 {
+        match self {
+            Self::Box { z_top, .. } | Self::Polygon { z_top, .. } => *z_top,
+        }
+    }
+
+    fn contains_xy(&self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Box {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                ..
+            } => x >= *x_min && x <= *x_max && y >= *y_min && y <= *y_max,
+            Self::Polygon { pts, .. } => point_in_polygon(x, y, pts),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1200,12 +1261,12 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
 
         let mut active_clamps = extract_clamps(&setup.workholding);
         if let Some(rz) = retract_z {
-            for (cname, cbox) in &active_clamps {
-                if rz <= cbox.z_top {
+            for (cname, czone) in &active_clamps {
+                if rz <= czone.z_top() {
                     report.add_error(
                         "CNC-M07",
                         "mill_retract_below_clamp",
-                        format!("retract_z ({rz}mm) is at or below clamp '{cname}' top (Z={}mm).", cbox.z_top),
+                        format!("retract_z ({rz}mm) is at or below clamp '{cname}' top (Z={}mm).", czone.z_top()),
                         Some(setup.span),
                         Some(s_title),
                         None,
@@ -1254,6 +1315,10 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     } else {
                         active_clamps.clear();
                     }
+                    continue;
+                }
+
+                if op.kind == "dwell" {
                     continue;
                 }
 
@@ -1547,10 +1612,48 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
                 let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
                 let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
-                let cut_depth = match (z_top, z_bot) {
+                let mut cut_depth = match (z_top, z_bot) {
                     (Some(zt), Some(zb)) => zt - zb,
                     _ => depth_f.unwrap_or(0.0),
                 };
+                if matches!(op.kind.as_str(), "sampled_surface" | "raw_toolpath") {
+                    if let Some(op_rz) = q_val(op.fields.get("retract_z"), &[Dimension::Length]) {
+                        for (cname, czone) in &active_clamps {
+                            if op_rz <= czone.z_top() {
+                                report.add_error(
+                                    "CNC-M07",
+                                    "mill_retract_below_clamp",
+                                    format!("{} retract_z ({op_rz}mm) is at or below clamp '{cname}' top (Z={}mm).", op.kind, czone.z_top()),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if let Some((min_z, max_z, pts)) = inspect_raw_moves(op) {
+                        if cut_depth <= 0.0 {
+                            cut_depth = (max_z.min(0.0) - min_z).max(-min_z).max(0.0);
+                        }
+                        for (mx, my, mz) in pts {
+                            for (cname, czone) in &active_clamps {
+                                if mz < czone.z_top() - 0.05 && czone.contains_xy(mx, my) {
+                                    report.add_error(
+                                        "CNC-M06",
+                                        "mill_clamp_collision",
+                                        format!("{} move at ({mx:.1}mm, {my:.1}mm, {mz:.1}mm) collides with active clamp '{cname}'.", op.kind),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Insert a 'clamp_swap' step or clear clamp keep-out before this 3D toolpath."),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Track Op 1 outer_profile envelope for CNC-M13 carrier-tab overhang detection
                 if op.kind == "profile_outside" {
@@ -1795,8 +1898,8 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap") {
                     let pts = resolve_op_points(op, prog);
                     for (px, py) in &pts {
-                        for (cname, cbox) in &active_clamps {
-                            if *px >= cbox.x_min && *px <= cbox.x_max && *py >= cbox.y_min && *py <= cbox.y_max {
+                        for (cname, czone) in &active_clamps {
+                            if czone.contains_xy(*px, *py) {
                                 report.add_error(
                                     "CNC-M06",
                                     "mill_clamp_collision",
@@ -1922,16 +2025,22 @@ pub fn od_dia_at_z(prof: Option<&EvaluatedProfile>, z_mm: Option<f64>, fallback:
     let (Some(p), Some(z)) = (prof, z_mm) else {
         return fallback;
     };
+    let mut best: Option<f64> = None;
     for pair in p.segments.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
         let z_hi = prev.z_mm.max(curr.z_mm);
         let z_lo = prev.z_mm.min(curr.z_mm);
-        if z >= z_lo - 1e-6 && z <= z_hi + 1e-6 && (prev.z_mm - curr.z_mm).abs() > 1e-6 {
-            let t = (z - prev.z_mm) / (curr.z_mm - prev.z_mm);
-            return prev.dia_mm + t * (curr.dia_mm - prev.dia_mm);
+        if z >= z_lo - 1e-6 && z <= z_hi + 1e-6 {
+            let d = if (prev.z_mm - curr.z_mm).abs() > 1e-6 {
+                let t = ((z - prev.z_mm) / (curr.z_mm - prev.z_mm)).clamp(0.0, 1.0);
+                prev.dia_mm + t * (curr.dia_mm - prev.dia_mm)
+            } else {
+                prev.dia_mm.max(curr.dia_mm)
+            };
+            best = Some(best.map_or(d, |b| b.max(d)));
         }
     }
-    fallback
+    best.unwrap_or(fallback)
 }
 
 fn q_val(v: Option<&EvalVal>, allowed: &[Dimension]) -> Option<f64> {
@@ -1940,17 +2049,66 @@ fn q_val(v: Option<&EvalVal>, allowed: &[Dimension]) -> Option<f64> {
         .map(|q| q.value)
 }
 
-fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampBox> {
+fn inspect_raw_moves(op: &ExpandedOp) -> Option<(f64, f64, Vec<(f64, f64, f64)>)> {
+    let EvalVal::List(items) = op.fields.get("moves")? else {
+        return None;
+    };
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut cur_x = 0.0f64;
+    let mut cur_y = 0.0f64;
+    let mut cur_z = 25.0f64;
+    let mut pts = Vec::new();
+    for item in items {
+        let EvalVal::Call { name, args, kwargs } = item else {
+            continue;
+        };
+        if !matches!(name.as_str(), "rapid" | "line" | "linear" | "cut" | "arc_cw" | "arc_ccw") {
+            continue;
+        }
+        if let Some(x) = kwargs.get("x").or_else(|| args.first()).and_then(EvalVal::as_qty) {
+            cur_x = x.value;
+        }
+        if let Some(y) = kwargs.get("y").or_else(|| args.get(1)).and_then(EvalVal::as_qty) {
+            cur_y = y.value;
+        }
+        if let Some(z) = kwargs.get("z").or_else(|| args.get(2)).and_then(EvalVal::as_qty) {
+            cur_z = z.value + op.transform.dz;
+            if name != "rapid" {
+                min_z = min_z.min(cur_z);
+                max_z = max_z.max(cur_z);
+            }
+        }
+        let (wx, wy) = op.transform.apply_xy(cur_x, cur_y);
+        pts.push((wx, wy, cur_z));
+    }
+    if min_z.is_finite() {
+        Some((min_z, max_z, pts))
+    } else {
+        Some((0.0, 0.0, pts))
+    }
+}
+
+fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampZone> {
     let mut out = HashMap::new();
     if let Some(EvalVal::List(items)) = wh.get("keep_out") {
         for (idx, it) in items.iter().enumerate() {
             if let EvalVal::Call { name, kwargs, .. } = it {
-                if name == "clamp" {
+                if name == "clamp" || name == "polygon_clamp" {
                     let cname = kwargs
                         .get("name")
                         .and_then(EvalVal::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("clamp_{}", idx + 1));
+                    let zt = q_val(kwargs.get("z_top"), &[Dimension::Length]);
+                    if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
+                        let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
+                        let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                        if let (true, Some(z_top)) = (pts.len() >= 3, zt) {
+                            out.insert(cname, ClampZone::Polygon { pts, z_top });
+                            continue;
+                        }
+                    }
                     let center = match kwargs.get("center") {
                         Some(EvalVal::Tuple(t)) if t.len() == 2 => {
                             match (t[0].as_qty(), t[1].as_qty()) {
@@ -1969,11 +2127,10 @@ fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampBox> {
                         }
                         _ => None,
                     };
-                    let zt = q_val(kwargs.get("z_top"), &[Dimension::Length]);
                     if let (Some((cx, cy)), Some((sx, sy)), Some(z_top)) = (center, size, zt) {
                         out.insert(
                             cname,
-                            ClampBox {
+                            ClampZone::Box {
                                 x_min: cx - sx / 2.0,
                                 x_max: cx + sx / 2.0,
                                 y_min: cy - sy / 2.0,
@@ -2003,7 +2160,8 @@ fn contour_min_span_mm(cont: &EvaluatedContour) -> Option<f64> {
             return it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value);
         }
     }
-    None
+    let poly = contour_to_polygon(cont)?;
+    polygon_min_span(&poly)
 }
 
 pub fn resolve_op_points(op: &ExpandedOp, prog: &ExpandedProgram) -> Vec<(f64, f64)> {
