@@ -4,22 +4,28 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.11.0';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.12.0';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.11.0';
+} from './clearnc-schema.js?v=0.12.0';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.11.0';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.11.0';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.11.0';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.11.0';
+} from './clearnc-highlighter.js?v=0.12.0';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.12.0';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.12.0';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.12.0';
+import {
+  ClearNCWorkspace,
+  parseImportedCncFile,
+  downloadTextFile,
+} from './clearnc-workspace.js?v=0.12.0';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.12.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -27,6 +33,27 @@ function formatCycleTime(seconds) {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return m > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.round((Date.now() - Number(ts)) / 1000));
+  if (diffSec < 15) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const m = Math.floor(diffSec / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function flavorShortCode(flavor) {
+  if (flavor === 'mill_5axis') return '5X';
+  if (flavor === 'lathe') return 'LTH';
+  if (flavor === 'mill_turn') return 'MT';
+  return '3X';
 }
 
 const FLAVOR_META = [
@@ -79,6 +106,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.examples = FALLBACK_EXAMPLES.slice();
     this.online = false;
     this._backend = null; // 'http' | 'wasm' | null
+    this.workspace = new ClearNCWorkspace();
 
     this._mode = 'edit';
     this._theme = 'dark';
@@ -92,6 +120,16 @@ export class ClearNCStudioElement extends HTMLElement {
     this._machineDialectFilter = 'all';
     this._pickerPreviewFlavor = null;
     this._machineFocusIndex = -1;
+
+    this._sidebarOpen = true;
+    this._activeExampleId = null;
+    this._exampleDirty = false;
+    this._viewStates = new Map(); // tabKey -> { selectionStart, selectionEnd, scrollTop, scrollLeft }
+    this._saveState = 'idle'; // 'idle' | 'saving' | 'saved'
+    this._renamingFileId = null;
+    this._toastTimer = null;
+    this._activeModalEl = null;
+    this._dragDepth = 0;
 
     this.lastValidate = null;
     this.lastCompile = null;
@@ -121,6 +159,14 @@ export class ClearNCStudioElement extends HTMLElement {
       this._pickupMode = this.getAttribute('has-probe') === 'true' ? 'probe' : 'manual';
     }
 
+    const savedSidebar = this._readSavedSidebar();
+    if (savedSidebar !== null) {
+      this._sidebarOpen = savedSidebar && this._mode !== 'view';
+    } else {
+      this._sidebarOpen = window.innerWidth >= 1024 && this._mode !== 'view';
+    }
+    this._syncSidebarVisibility();
+
     this._applyModeAndTheme();
     this._syncOptimizeToggle();
     this._syncProbeToggle();
@@ -128,6 +174,18 @@ export class ClearNCStudioElement extends HTMLElement {
     this._initVisualizer();
     this._initSplitter();
     this._bootstrapFromServer();
+
+    this._onBeforeUnload = () => {
+      this.workspace?.flush?.();
+    };
+    window.addEventListener('beforeunload', this._onBeforeUnload);
+  }
+
+  disconnectedCallback() {
+    if (this._onBeforeUnload) {
+      window.removeEventListener('beforeunload', this._onBeforeUnload);
+    }
+    this.workspace?.flush?.();
   }
 
   attributeChangedCallback(name, _oldVal, newVal) {
@@ -173,6 +231,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (next === this._pickupMode) return;
     this._pickupMode = next;
     this._syncProbeToggle();
+    this._persistActiveFileMeta();
     this.compileNow();
   }
   get hasProbe() {
@@ -189,6 +248,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (next === this._optimizeToolChanges) return;
     this._optimizeToolChanges = next;
     this._syncOptimizeToggle();
+    this._persistActiveFileMeta();
     this.compileNow();
   }
   get source() {
@@ -225,8 +285,20 @@ export class ClearNCStudioElement extends HTMLElement {
   loadExample(id) {
     const ex = this.examples.find((e) => e.id === id);
     if (!ex) return;
+    this._saveCurrentViewState();
+    this.workspace?.flush?.();
+    this._activeExampleId = ex.id;
+    this._exampleDirty = false;
+    this._saveState = 'idle';
+    if (this.workspace?.isInitialized) {
+      this.workspace.setActiveTab(null).catch(() => {});
+    }
     this.exampleSelectEl.value = ex.id;
     this.setSource(ex.source, { compile: true });
+    this._restoreViewState(`ex:${ex.id}`);
+    this._renderEditorTabs();
+    this._renderWorkspaceSidebar();
+    this._syncExampleEditBar();
   }
 
   async compileNow() {
@@ -412,21 +484,23 @@ export class ClearNCStudioElement extends HTMLElement {
       <div class="studio-root" data-theme="dark" data-mode="edit">
         <header class="toolbar">
           <div class="toolbar-group">
+            <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
+              &#9776; Files <span class="btn-files-badge" data-el="files-count-badge">0</span>
+            </button>
             <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial">&#8592; Docs &amp; Tutorial</a>
             <div class="brand">
               <span class="brand-mark">NC</span>
               <span>ClearNC Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.11.0 Release Notes">v0.11.0</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.12.0 Release Notes">v0.12.0</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
             <select class="ctrl-select" data-el="examples" aria-label="Load Example">
               <option value="">Examples…</option>
             </select>
-            <button type="button" class="btn btn-tpl" data-action="new-mill" title="Start a new 3-Axis Milling template">+ New 3-Axis</button>
-            <button type="button" class="btn btn-tpl" data-action="new-mill5" title="Start a new 5-Axis Milling template">+ New 5-Axis</button>
-            <button type="button" class="btn btn-tpl" data-action="new-lathe" title="Start a new Lathe template">+ New Lathe</button>
-            <button type="button" class="btn btn-tpl" data-action="new-millturn" title="Start a new Mazak INTEGREX Mill-Turn template">+ New Mill-Turn</button>
+
+            <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
+            <button type="button" class="btn btn-ide" data-action="ide-format" title="Auto-Format ClearNC document (Shift+Alt+F)">Format</button>
           </div>
 
           <div class="toolbar-group">
@@ -475,83 +549,148 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <button type="button" class="btn" data-action="theme" title="Toggle Dark/Light theme">Light</button>
             <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
+            <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-text">Ready</span></span>
           </div>
         </header>
 
         <div class="workspace">
-          <section class="pane-left">
-            <div class="viewer-banner" data-el="viewer-banner">
-              <div>
-                <div class="viewer-title" data-el="viewer-title">Program</div>
-              </div>
-              <div class="viewer-meta" data-el="viewer-meta"></div>
-            </div>
-            <div class="editor-mount" style="flex:1;display:flex;min-height:0;"></div>
-          </section>
-
-          <div class="splitter" title="Drag to resize panes"></div>
-
-          <aside class="pane-right">
-            <div class="panel-tabs">
-              <div class="tab-list" role="tablist">
-                <button type="button" class="tab-btn" role="tab" data-tab="visualize">
-                  Visualize <span class="tab-badge is-clean" data-badge="visualize">OK</span>
-                </button>
-                <button type="button" class="tab-btn active" role="tab" data-tab="timeline">
-                  Steps Timeline <span class="tab-badge" data-badge="timeline">0</span>
-                </button>
-                <button type="button" class="tab-btn" role="tab" data-tab="gcode">
-                  Compiled G-Code <span class="tab-badge" data-badge="gcode">—</span>
-                </button>
-                <button type="button" class="tab-btn" role="tab" data-tab="diagnostics">
-                  Diagnostics <span class="tab-badge is-clean" data-badge="diagnostics">0</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="opt-bar" data-el="opt-bar" style="display:none;">
-              <span class="opt-pill" data-el="opt-pill"></span>
-              <span class="opt-meta" data-el="opt-meta"></span>
-            </div>
-
-            <div class="panel-body">
-              <div class="tab-pane" data-pane="visualize" style="overflow:hidden;">
-                <div class="viz-mount" style="flex:1;display:flex;min-height:0;"></div>
-              </div>
-
-              <div class="tab-pane active" data-pane="timeline">
-                <div class="kpi-strip" data-el="kpi-strip">
-                  <div class="kpi-card"><div class="kpi-label">Est. Cycle</div><div class="kpi-value" data-kpi="cycle">—</div></div>
-                  <div class="kpi-card"><div class="kpi-label">Setups</div><div class="kpi-value" data-kpi="setups">0</div></div>
-                  <div class="kpi-card"><div class="kpi-label">Steps</div><div class="kpi-value" data-kpi="steps">0</div></div>
-                  <div class="kpi-card"><div class="kpi-label">Tools</div><div class="kpi-value" data-kpi="tools">0</div></div>
-                </div>
-                <div class="timeline-list" data-el="timeline-list"></div>
-              </div>
-
-              <div class="tab-pane" data-pane="gcode">
-                <div class="gcode-toolbar">
-                  <div class="setup-switcher" data-el="setup-switcher"></div>
-                  <div style="display:flex;gap:6px;">
-                    <button type="button" class="btn" data-action="copy-gcode">Copy</button>
-                    <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
+          <aside class="ws-sidebar" data-el="ws-sidebar" aria-label="Local Workspace Files">
+            <div class="ws-section ws-my-programs">
+              <div class="ws-section-head">
+                <span class="ws-section-title">My Programs <span class="ws-count" data-el="ws-my-count">0</span></span>
+                <div class="ws-head-actions">
+                  <div class="ws-new-wrap" data-el="ws-new-wrap">
+                    <button type="button" class="ws-icon-btn is-accent" data-action="ws-new-toggle" aria-haspopup="menu" aria-expanded="false" title="Create new .cnc program in My Programs">+ New</button>
+                    <div class="ws-new-menu" data-el="ws-new-menu" role="menu">
+                      <button type="button" role="menuitem" data-new-flavor="mill_3axis"><span class="ws-flavor-dot" data-flavor="mill_3axis"></span>3-Axis Mill (.cnc)</button>
+                      <button type="button" role="menuitem" data-new-flavor="mill_5axis"><span class="ws-flavor-dot" data-flavor="mill_5axis"></span>5-Axis Mill (.cnc)</button>
+                      <button type="button" role="menuitem" data-new-flavor="lathe"><span class="ws-flavor-dot" data-flavor="lathe"></span>CNC Lathe (.cnc)</button>
+                      <button type="button" role="menuitem" data-new-flavor="mill_turn"><span class="ws-flavor-dot" data-flavor="mill_turn"></span>Mill-Turn (.cnc)</button>
+                    </div>
                   </div>
+                  <button type="button" class="ws-icon-btn" data-action="ws-import-cnc" title="Import .cnc file(s) from disk">Import</button>
                 </div>
-                <div class="gc-verify-banner" data-el="gc-verify-banner"></div>
-                <div class="trace-banner" data-el="trace-banner">
-                  <span data-el="trace-banner-text"></span>
-                  <button type="button" class="btn" style="height:22px;font-size:11px;" data-action="clear-trace">Clear</button>
-                </div>
-                <div class="gcode-viewer" data-el="gcode-viewer"></div>
               </div>
 
-              <div class="tab-pane" data-pane="diagnostics">
-                <div class="diag-list" data-el="diag-list"></div>
+              <div class="ws-folder-bar" data-el="ws-folder-bar" style="display:none;"></div>
+              <div class="ws-file-list" data-el="ws-my-list"></div>
+
+              <div class="ws-tools-row">
+                <button type="button" class="ws-mini-btn" data-action="ws-backup" title="Export all My Programs as a portable JSON backup">Backup</button>
+                <button type="button" class="ws-mini-btn" data-action="ws-restore" title="Restore or merge a workspace JSON backup">Restore</button>
+                <button type="button" class="ws-mini-btn" data-action="ws-open-folder" data-el="ws-open-folder-btn" style="display:none;" title="Link a local folder on disk (Chrome/Edge File System Access API)">Open Folder</button>
               </div>
+            </div>
+
+            <div class="ws-section ws-examples">
+              <div class="ws-section-head">
+                <span class="ws-section-title">Built-in Examples <span class="ws-count" data-el="ws-ex-count">0</span></span>
+              </div>
+              <div class="ws-file-list" data-el="ws-ex-list"></div>
+            </div>
+
+            <div class="ws-footer">
+              <div class="ws-privacy-pill" title="Your .cnc programs stay strictly in your browser (IndexedDB / localStorage) and are never uploaded automatically.">
+                &#128274; Local-Only &middot; Saved in browser (never uploaded)
+              </div>
+              <button type="button" class="ws-report-btn" data-action="open-review" title="Generate an opt-in diagnostic review report">
+                Report Issue / Submit Program
+              </button>
             </div>
           </aside>
+
+          <div class="workspace-panes" data-el="workspace-panes">
+            <section class="pane-left">
+              <div class="editor-tabs-bar" data-el="editor-tabs-bar" role="tablist" aria-label="Open ClearNC Programs"></div>
+              <div class="example-edit-bar" data-el="example-edit-bar" style="display:none;">
+                <span>Editing built-in example &mdash; Save a copy to My Programs so your edits are kept locally.</span>
+                <button type="button" class="btn btn-primary" style="height:22px;font-size:11px;padding:0 8px;" data-action="fork-current-example">Save Copy to My Programs</button>
+              </div>
+              <div class="viewer-banner" data-el="viewer-banner">
+                <div>
+                  <div class="viewer-title" data-el="viewer-title">Program</div>
+                </div>
+                <div class="viewer-meta" data-el="viewer-meta"></div>
+              </div>
+              <div class="editor-mount" style="flex:1;display:flex;min-height:0;"></div>
+            </section>
+
+            <div class="splitter" title="Drag to resize panes"></div>
+
+            <aside class="pane-right">
+              <div class="panel-tabs">
+                <div class="tab-list" role="tablist">
+                  <button type="button" class="tab-btn" role="tab" data-tab="visualize">
+                    Visualize <span class="tab-badge is-clean" data-badge="visualize">OK</span>
+                  </button>
+                  <button type="button" class="tab-btn active" role="tab" data-tab="timeline">
+                    Steps Timeline <span class="tab-badge" data-badge="timeline">0</span>
+                  </button>
+                  <button type="button" class="tab-btn" role="tab" data-tab="gcode">
+                    Compiled G-Code <span class="tab-badge" data-badge="gcode">—</span>
+                  </button>
+                  <button type="button" class="tab-btn" role="tab" data-tab="diagnostics">
+                    Diagnostics <span class="tab-badge is-clean" data-badge="diagnostics">0</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="opt-bar" data-el="opt-bar" style="display:none;">
+                <span class="opt-pill" data-el="opt-pill"></span>
+                <span class="opt-meta" data-el="opt-meta"></span>
+              </div>
+
+              <div class="panel-body">
+                <div class="tab-pane" data-pane="visualize" style="overflow:hidden;">
+                  <div class="viz-mount" style="flex:1;display:flex;min-height:0;"></div>
+                </div>
+
+                <div class="tab-pane active" data-pane="timeline">
+                  <div class="kpi-strip" data-el="kpi-strip">
+                    <div class="kpi-card"><div class="kpi-label">Est. Cycle</div><div class="kpi-value" data-kpi="cycle">—</div></div>
+                    <div class="kpi-card"><div class="kpi-label">Setups</div><div class="kpi-value" data-kpi="setups">0</div></div>
+                    <div class="kpi-card"><div class="kpi-label">Steps</div><div class="kpi-value" data-kpi="steps">0</div></div>
+                    <div class="kpi-card"><div class="kpi-label">Tools</div><div class="kpi-value" data-kpi="tools">0</div></div>
+                  </div>
+                  <div class="timeline-list" data-el="timeline-list"></div>
+                </div>
+
+                <div class="tab-pane" data-pane="gcode">
+                  <div class="gcode-toolbar">
+                    <div class="setup-switcher" data-el="setup-switcher"></div>
+                    <div style="display:flex;gap:6px;">
+                      <button type="button" class="btn" data-action="copy-gcode">Copy</button>
+                      <button type="button" class="btn" data-action="download-gcode">Download .nc</button>
+                    </div>
+                  </div>
+                  <div class="gc-verify-banner" data-el="gc-verify-banner"></div>
+                  <div class="trace-banner" data-el="trace-banner">
+                    <span data-el="trace-banner-text"></span>
+                    <button type="button" class="btn" style="height:22px;font-size:11px;" data-action="clear-trace">Clear</button>
+                  </div>
+                  <div class="gcode-viewer" data-el="gcode-viewer"></div>
+                </div>
+
+                <div class="tab-pane" data-pane="diagnostics">
+                  <div class="diag-list" data-el="diag-list"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
         </div>
+
+        <input type="file" accept=".cnc,text/plain" multiple data-el="import-cnc-input" style="display:none;" />
+        <input type="file" accept=".json,application/json" data-el="restore-json-input" style="display:none;" />
+
+        <div class="ws-drop-overlay" data-el="ws-drop-overlay">
+          <div class="ws-drop-card">
+            <div class="ws-drop-title">Drop .cnc Program to Import Locally</div>
+            <div class="ws-drop-sub">Saved strictly in your browser&rsquo;s My Programs &mdash; never uploaded</div>
+          </div>
+        </div>
+
+        <div class="studio-toast" data-el="studio-toast" role="status" aria-live="polite"></div>
       </div>
     `;
 
@@ -559,6 +698,23 @@ export class ClearNCStudioElement extends HTMLElement {
     this.rootEl = q('.studio-root');
     this.flavorBadgeEl = q('.flavor-badge');
     this.exampleSelectEl = q('[data-el="examples"]');
+    this.toggleSidebarBtnEl = q('[data-action="toggle-sidebar"]');
+    this.filesCountBadgeEl = q('[data-el="files-count-badge"]');
+    this.wsSidebarEl = q('[data-el="ws-sidebar"]');
+    this.wsMyCountEl = q('[data-el="ws-my-count"]');
+    this.wsMyListEl = q('[data-el="ws-my-list"]');
+    this.wsExCountEl = q('[data-el="ws-ex-count"]');
+    this.wsExListEl = q('[data-el="ws-ex-list"]');
+    this.wsNewWrapEl = q('[data-el="ws-new-wrap"]');
+    this.wsFolderBarEl = q('[data-el="ws-folder-bar"]');
+    this.wsOpenFolderBtnEl = q('[data-el="ws-open-folder-btn"]');
+    this.editorTabsBarEl = q('[data-el="editor-tabs-bar"]');
+    this.exampleEditBarEl = q('[data-el="example-edit-bar"]');
+    this.workspacePanesEl = q('[data-el="workspace-panes"]');
+    this.importCncInputEl = q('[data-el="import-cnc-input"]');
+    this.restoreJsonInputEl = q('[data-el="restore-json-input"]');
+    this.toastEl = q('[data-el="studio-toast"]');
+
     this.controllerSelectEl = q('[data-el="controller"]');
     this.machinePickerEl = q('[data-el="machine-picker"]');
     this.machinePickerBtnEl = q('[data-el="machine-picker-btn"]');
@@ -601,34 +757,288 @@ export class ClearNCStudioElement extends HTMLElement {
   _bindShellEvents() {
     const sr = this.shadowRoot;
 
+    // Sidebar toggle
+    this.toggleSidebarBtnEl.addEventListener('click', () => {
+      this._sidebarOpen = !this._sidebarOpen;
+      this._saveSidebar(this._sidebarOpen);
+      this._syncSidebarVisibility();
+    });
+
+    // IDE quick toolbar actions (Find & Format)
+    sr.querySelector('[data-action="ide-find"]').addEventListener('click', () => {
+      this.editor?.openFind?.();
+    });
+    sr.querySelector('[data-action="ide-format"]').addEventListener('click', () => {
+      if (this._mode === 'view') return;
+      this.editor?.formatDocument?.();
+      this._showToast('Formatted ClearNC document');
+    });
+
+    // Opt-in Submit for Review buttons (toolbar + sidebar footer)
+    sr.querySelectorAll('[data-action="open-review"]').forEach((btn) => {
+      btn.addEventListener('click', () => this._openReviewModal());
+    });
+
+    // Save edited example to My Programs
+    sr.querySelector('[data-action="fork-current-example"]').addEventListener('click', () => {
+      this._forkCurrentExample();
+    });
+
     // Example dropdown
     this.exampleSelectEl.addEventListener('change', () => {
       const id = this.exampleSelectEl.value;
       if (id) this.loadExample(id);
     });
 
-    // New templates
-    sr.querySelector('[data-action="new-mill"]').addEventListener('click', () => {
-      this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+    // Sidebar + New template popover
+    sr.querySelector('[data-action="ws-new-toggle"]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !this.wsNewWrapEl.classList.contains('is-open');
+      this._setNewMenuOpen(willOpen);
     });
-    sr.querySelector('[data-action="new-mill5"]').addEventListener('click', () => {
-      this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES.mill_5axis, { compile: true });
+    this.wsNewWrapEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const btn = e.target.closest('[data-new-flavor]');
+      if (!btn) return;
+      const flavor = btn.dataset.newFlavor;
+      this._setNewMenuOpen(false);
+      this._createNewProgram(flavor);
     });
-    sr.querySelector('[data-action="new-lathe"]').addEventListener('click', () => {
-      this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES.lathe, { compile: true });
+
+    // Import .cnc, Backup, Restore, Open Folder
+    sr.querySelector('[data-action="ws-import-cnc"]').addEventListener('click', () => {
+      this.importCncInputEl.value = '';
+      this.importCncInputEl.click();
     });
-    sr.querySelector('[data-action="new-millturn"]').addEventListener('click', () => {
-      this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES.mill_turn, { compile: true });
+    this.importCncInputEl.addEventListener('change', async () => {
+      const files = Array.from(this.importCncInputEl.files || []);
+      if (files.length > 0) await this._importCncFileObjects(files);
+    });
+
+    sr.querySelector('[data-action="ws-backup"]').addEventListener('click', () => {
+      const json = this.workspace.exportWorkspaceJson();
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadTextFile(`clearnc-workspace-${stamp}.json`, json, 'application/json;charset=utf-8');
+      this._showToast(`Exported workspace backup (${this.workspace.listFiles().length} programs)`);
+    });
+
+    sr.querySelector('[data-action="ws-restore"]').addEventListener('click', () => {
+      this.restoreJsonInputEl.value = '';
+      this.restoreJsonInputEl.click();
+    });
+    this.restoreJsonInputEl.addEventListener('change', async () => {
+      const file = this.restoreJsonInputEl.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = await this.workspace.importWorkspaceJson(text);
+        this._renderWorkspaceSidebar();
+        this._renderEditorTabs();
+        if (res.imported.length > 0) {
+          await this._activateWorkspaceFile(res.imported[0].id);
+        }
+        this._showToast(
+          `Restored ${res.imported.length} program${res.imported.length === 1 ? '' : 's'}${res.skipped ? ` (${res.skipped} skipped)` : ''}`
+        );
+      } catch (err) {
+        this._showToast(`Restore failed: ${err?.message || 'Invalid backup JSON'}`);
+      }
+    });
+
+    this.wsOpenFolderBtnEl.addEventListener('click', async () => {
+      try {
+        const res = await this.workspace.openLocalFolder();
+        if (res?.linked) {
+          this._renderWorkspaceSidebar();
+          this._renderEditorTabs();
+          if (res.files?.length > 0) {
+            await this._activateWorkspaceFile(res.files[0].id);
+          }
+          this._showToast(`Linked folder "${res.folderName}" (${res.files?.length || 0} .cnc files)`);
+        }
+      } catch (err) {
+        this._showToast(`Folder sync error: ${err?.message || 'Unable to open folder'}`);
+      }
+    });
+
+    // Linked folder actions (Refresh / Unlink)
+    this.wsFolderBarEl.addEventListener('click', async (e) => {
+      const act = e.target.closest('[data-folder-action]')?.dataset.folderAction;
+      if (!act) return;
+      if (act === 'refresh') {
+        const res = await this.workspace.refreshLocalFolder().catch(() => null);
+        this._renderWorkspaceSidebar();
+        this._renderEditorTabs();
+        if (res?.linked) this._showToast(`Synced folder "${res.folderName}"`);
+      } else if (act === 'unlink') {
+        this.workspace.unlinkLocalFolder();
+        this._renderWorkspaceSidebar();
+        this._showToast('Unlinked local folder');
+      }
+    });
+
+    // Delegated clicks inside "My Programs" list
+    this.wsMyListEl.addEventListener('click', async (e) => {
+      const actBtn = e.target.closest('[data-ws-act]');
+      if (actBtn) {
+        e.stopPropagation();
+        const act = actBtn.dataset.wsAct;
+        const id = actBtn.dataset.fileId;
+        if (!id) return;
+        if (act === 'rename') {
+          this._renamingFileId = id;
+          this._renderWorkspaceSidebar();
+          const inp = this.wsMyListEl.querySelector('.ws-rename-input');
+          if (inp) {
+            inp.focus();
+            const dot = inp.value.lastIndexOf('.');
+            inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length);
+          }
+        } else if (act === 'duplicate') {
+          const dup = await this.workspace.duplicateFile(id);
+          if (dup) {
+            await this._activateWorkspaceFile(dup.id);
+            this._showToast(`Duplicated as ${dup.name}`);
+          }
+        } else if (act === 'download') {
+          const rec = this.workspace.getFile(id);
+          if (rec) downloadTextFile(rec.name, rec.source);
+        } else if (act === 'delete') {
+          const rec = this.workspace.getFile(id);
+          if (rec) this._confirmDeleteWorkspaceFile(rec);
+        }
+        return;
+      }
+      if (e.target.closest('.ws-rename-input')) return;
+      const item = e.target.closest('[data-ws-file-id]');
+      if (item) {
+        await this._activateWorkspaceFile(item.dataset.wsFileId);
+        if (window.innerWidth <= 860) {
+          this._sidebarOpen = false;
+          this._syncSidebarVisibility();
+        }
+      }
+    });
+
+    // Inline rename commit/cancel
+    this.wsMyListEl.addEventListener('keydown', async (e) => {
+      const inp = e.target.closest('.ws-rename-input');
+      if (!inp) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        await this._commitInlineRename(inp.dataset.renameId, inp.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this._renamingFileId = null;
+        this._renderWorkspaceSidebar();
+      }
+    });
+    this.wsMyListEl.addEventListener('focusout', async (e) => {
+      const inp = e.target.closest('.ws-rename-input');
+      if (!inp || !this._renamingFileId) return;
+      await this._commitInlineRename(inp.dataset.renameId, inp.value);
+    });
+
+    // Delegated clicks inside "Built-in Examples" list
+    this.wsExListEl.addEventListener('click', async (e) => {
+      const forkBtn = e.target.closest('[data-fork-example]');
+      if (forkBtn) {
+        e.stopPropagation();
+        const ex = this.examples.find((x) => x.id === forkBtn.dataset.forkExample);
+        if (ex) {
+          const rec = await this.workspace.forkExample(ex, {
+            controller: ex.flavor === (this.programCtx.flavor || 'mill_3axis') ? this._getEffectiveController() : '',
+            pickupMode: this._pickupMode,
+            optimize: this._optimizeToolChanges,
+          });
+          await this._activateWorkspaceFile(rec.id);
+          this._showToast(`Saved "${rec.name}" to My Programs`);
+        }
+        return;
+      }
+      const item = e.target.closest('[data-ws-example-id]');
+      if (item) {
+        this.loadExample(item.dataset.wsExampleId);
+        if (window.innerWidth <= 860) {
+          this._sidebarOpen = false;
+          this._syncSidebarVisibility();
+        }
+      }
+    });
+
+    // Delegated clicks on Open Editor Tabs bar
+    this.editorTabsBarEl.addEventListener('click', async (e) => {
+      const closeBtn = e.target.closest('[data-close-tab]');
+      if (closeBtn) {
+        e.stopPropagation();
+        await this._closeWorkspaceTab(closeBtn.dataset.closeTab);
+        return;
+      }
+      const addBtn = e.target.closest('[data-action="tab-new-file"]');
+      if (addBtn) {
+        e.stopPropagation();
+        await this._createNewProgram(this.programCtx.flavor || 'mill_3axis');
+        return;
+      }
+      const fileTab = e.target.closest('[data-tab-file-id]');
+      if (fileTab) {
+        await this._activateWorkspaceFile(fileTab.dataset.tabFileId);
+        return;
+      }
+      const exTab = e.target.closest('[data-tab-example-id]');
+      if (exTab) {
+        this.loadExample(exTab.dataset.tabExampleId);
+      }
+    });
+
+    // Drag-and-drop .cnc files anywhere onto Studio
+    this.rootEl.addEventListener('dragenter', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      this._dragDepth++;
+      this.rootEl.classList.add('is-dragover');
+    });
+    this.rootEl.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    this.rootEl.addEventListener('dragleave', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      this._dragDepth = Math.max(0, this._dragDepth - 1);
+      if (this._dragDepth === 0) {
+        this.rootEl.classList.remove('is-dragover');
+      }
+    });
+    this.rootEl.addEventListener('drop', async (e) => {
+      this._dragDepth = 0;
+      this.rootEl.classList.remove('is-dragover');
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      const jsonFile = files.find((f) => /\.json$/i.test(f.name));
+      const cncFiles = files.filter((f) => !/\.json$/i.test(f.name));
+      if (cncFiles.length > 0) {
+        await this._importCncFileObjects(cncFiles);
+      } else if (jsonFile) {
+        try {
+          const text = await jsonFile.text();
+          const res = await this.workspace.importWorkspaceJson(text);
+          this._renderWorkspaceSidebar();
+          this._renderEditorTabs();
+          if (res.imported.length > 0) await this._activateWorkspaceFile(res.imported[0].id);
+          this._showToast(`Restored ${res.imported.length} program${res.imported.length === 1 ? '' : 's'} from backup`);
+        } catch (err) {
+          this._showToast(`Restore failed: ${err?.message || 'Invalid JSON'}`);
+        }
+      }
     });
 
     // Controller selector (hidden native select + grouped searchable Machine Picker)
     this.controllerSelectEl.addEventListener('change', () => {
       this._controller = this.controllerSelectEl.value;
       this._renderMachinePickerButton();
+      this._persistActiveFileMeta();
       this.compileNow();
     });
 
@@ -710,10 +1120,18 @@ export class ClearNCStudioElement extends HTMLElement {
       if (this.machinePickerEl.classList.contains('is-open')) {
         this._setMachinePickerOpen(false);
       }
+      if (this.wsNewWrapEl?.classList.contains('is-open')) {
+        this._setNewMenuOpen(false);
+      }
     });
     document.addEventListener('click', (e) => {
-      if (!this.contains(e.target) && this.machinePickerEl.classList.contains('is-open')) {
-        this._setMachinePickerOpen(false);
+      if (!this.contains(e.target)) {
+        if (this.machinePickerEl.classList.contains('is-open')) {
+          this._setMachinePickerOpen(false);
+        }
+        if (this.wsNewWrapEl?.classList.contains('is-open')) {
+          this._setNewMenuOpen(false);
+        }
       }
     });
 
@@ -745,13 +1163,16 @@ export class ClearNCStudioElement extends HTMLElement {
       this.theme = next;
     });
 
-    // Download .cnc
+    // Download .cnc (always allowed freely)
     sr.querySelector('[data-action="download-cnc"]').addEventListener('click', () => {
-      const name = (this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
-      this._downloadText(`${name}.cnc`, this.source);
+      const activeFile = this._getActiveWorkspaceFile();
+      const filename = activeFile
+        ? activeFile.name
+        : `${(this.programCtx.programName || this._activeExampleId || 'program').replace(/[^A-Za-z0-9_-]/g, '_')}.cnc`;
+      downloadTextFile(filename, this.source);
     });
 
-    // Copy & Download G-code
+    // Copy & Download G-code (with safety guard on unverified / crashing / gouging NC)
     sr.querySelector('[data-action="copy-gcode"]').addEventListener('click', async () => {
       const nc = this._getActiveGcodeString();
       if (!nc) return;
@@ -764,12 +1185,7 @@ export class ClearNCStudioElement extends HTMLElement {
       } catch (_e) { /* clipboard blocked */ }
     });
     sr.querySelector('[data-action="download-gcode"]').addEventListener('click', () => {
-      const nc = this._getActiveGcodeString();
-      if (!nc) return;
-      const base = (this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
-      const suffix = this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '';
-      const ext = this._getActiveFileExtension();
-      this._downloadText(`${base}${suffix}${ext}`, nc);
+      this._handleDownloadGcode();
     });
 
     // Clear trace
@@ -802,6 +1218,40 @@ export class ClearNCStudioElement extends HTMLElement {
           this._controller = '';
           this._syncControllerDropdown();
         }
+
+        // Local-first auto-save for active "My Programs" file, or dirty prompt for built-in example
+        const activeId = this.workspace?.getActiveTabId?.();
+        if (activeId) {
+          this._saveState = 'saving';
+          this._renderSaveIndicator();
+          this.workspace
+            .updateFile(
+              activeId,
+              {
+                source: src,
+                flavor: ctx.flavor || 'mill_3axis',
+                controller: this._getEffectiveController(),
+                pickupMode: this._pickupMode,
+                optimize: this._optimizeToolChanges,
+              },
+              { debounceMs: 400 }
+            )
+            .then(() => {
+              if (this.workspace.getActiveTabId() === activeId) {
+                this._saveState = 'saved';
+                this._renderSaveIndicator();
+                this._renderWorkspaceSidebar();
+              }
+            })
+            .catch(() => {});
+        } else if (this._activeExampleId) {
+          if (!this._exampleDirty) {
+            this._exampleDirty = true;
+            this._syncExampleEditBar();
+            this._renderEditorTabs();
+          }
+        }
+
         this._scheduleCompile();
         this.dispatchEvent(
           new CustomEvent('clearnc-change', {
@@ -931,7 +1381,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _initSplitter() {
     let dragging = false;
-    const ws = this.shadowRoot.querySelector('.workspace');
+    const ws = this.workspacePanesEl || this.shadowRoot.querySelector('.workspace-panes');
 
     this.splitterEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -962,6 +1412,14 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _bootstrapFromServer() {
     const explicitApiBase = this.hasAttribute('api-base') && this._apiBase.length > 0;
+
+    // Initialize local-first browser workspace storage in parallel
+    const wsInitPromise = this.workspace.init().catch(() => ({
+      files: [],
+      openTabs: [],
+      activeTabId: null,
+      backend: 'memory',
+    }));
 
     const tryHttp = async () => {
       try {
@@ -1021,7 +1479,13 @@ export class ClearNCStudioElement extends HTMLElement {
       if (!ok) await tryHttp();
     }
 
+    await wsInitPromise;
+    if (this.wsOpenFolderBtnEl) {
+      this.wsOpenFolderBtnEl.style.display = ClearNCWorkspace.supportsLocalFolder() ? '' : 'none';
+    }
     this._populateExamplesDropdown();
+    this._renderWorkspaceSidebar();
+    this._renderEditorTabs();
 
     // Load initial source if embedder hasn't already set one
     if (!this.source.trim()) {
@@ -1030,25 +1494,31 @@ export class ClearNCStudioElement extends HTMLElement {
         requestedId = new URLSearchParams(window.location.search).get('example');
       } catch (_e) { /* ignore malformed URL */ }
 
-      let preferred = null;
+      let explicitExample = null;
       if (requestedId) {
         const cleanReq = requestedId.trim().replace(/\.cnc$/i, '');
-        preferred =
+        explicitExample =
           this.examples.find((e) => e.id === requestedId || e.id === cleanReq || e.id.replace(/\.cnc$/i, '') === cleanReq) ||
           this.examples.find((e) => e.id.includes(cleanReq)) ||
           null;
       }
-      if (!preferred) {
-        preferred =
-          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
-      }
-      if (preferred) {
-        this.loadExample(preferred.id);
+
+      if (explicitExample) {
+        this.loadExample(explicitExample.id);
+      } else if (this.workspace.getActiveTabId()) {
+        await this._activateWorkspaceFile(this.workspace.getActiveTabId());
       } else {
-        this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+        const preferred =
+          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+        if (preferred) {
+          this.loadExample(preferred.id);
+        } else {
+          this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+        }
       }
     } else {
       this._syncControllerDropdown();
+      this._renderEditorTabs();
       this.compileNow();
     }
   }
@@ -1081,12 +1551,14 @@ export class ClearNCStudioElement extends HTMLElement {
       btn.classList.toggle('active', btn.dataset.modeBtn === this._mode);
     });
 
-    // Hide author-only template buttons in View mode for clean HMI presentation
+    // Hide edit-only toolbar controls in View mode for clean HMI presentation
     const hideInView = this._mode === 'view';
-    this.shadowRoot.querySelector('[data-action="new-mill"]').style.display = hideInView ? 'none' : '';
-    this.shadowRoot.querySelector('[data-action="new-mill5"]').style.display = hideInView ? 'none' : '';
-    this.shadowRoot.querySelector('[data-action="new-lathe"]').style.display = hideInView ? 'none' : '';
-    this.shadowRoot.querySelector('[data-action="new-millturn"]').style.display = hideInView ? 'none' : '';
+    const formatBtn = this.shadowRoot.querySelector('[data-action="ide-format"]');
+    if (formatBtn) formatBtn.style.display = hideInView ? 'none' : '';
+    if (hideInView && this._sidebarOpen) {
+      this._sidebarOpen = false;
+      this._syncSidebarVisibility();
+    }
 
     if (this.editor) {
       this.editor.setMode(this._mode);
@@ -1316,6 +1788,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.controllerSelectEl.value = id;
       this._renderMachinePickerButton();
       this._setMachinePickerOpen(false);
+      this._persistActiveFileMeta();
       this.compileNow();
       return;
     }
@@ -1324,8 +1797,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._controller = id;
     const matchEx = this.examples.find((ex) => ex.flavor === targetFlavor);
     if (matchEx) {
-      this.exampleSelectEl.value = matchEx.id;
-      this.setSource(matchEx.source, { compile: true });
+      this.loadExample(matchEx.id);
     } else {
       this.exampleSelectEl.value = '';
       this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true });
@@ -1905,11 +2377,18 @@ export class ClearNCStudioElement extends HTMLElement {
     this.gcVerifyBannerEl.innerHTML = `
       <div class="gc-verify-head">
         <span>&#9888; G-Code Verification Failed (${gv.error_count || issues.length} error${(gv.error_count || issues.length) === 1 ? '' : 's'}) — Review Highlighted Lines Before Running</span>
-        <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'} · ${gougeTotal} part gouge${gougeTotal === 1 ? '' : 's'}</span>
+        <div class="gc-verify-actions">
+          <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'} · ${gougeTotal} part gouge${gougeTotal === 1 ? '' : 's'}</span>
+          <button type="button" class="btn-review-inline" data-action="gc-submit-review">Submit for Review</button>
+        </div>
       </div>
       <div class="gc-verify-issues">${itemsHtml}</div>
     `;
 
+    this.gcVerifyBannerEl.querySelector('[data-action="gc-submit-review"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._openReviewModal();
+    });
     this.gcVerifyBannerEl.querySelectorAll('.gc-verify-item').forEach((el) => {
       el.addEventListener('click', () => {
         this._jumpToGcodeIssue(el.dataset.gcIssKey, Number(el.dataset.gcIssLine));
@@ -2082,29 +2561,45 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     const gcIssues = this.lastCompile?.gcode_verification?.issues || [];
-    this.diagListEl.innerHTML = diags
-      .map((d, idx) => {
-        const sev = d.severity === 'warning' ? 'warning' : 'error';
-        const line = d.span?.line || 0;
-        const col = d.span?.column || 1;
-        const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
-        const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
-        const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
-        const isGc = typeof d.code === 'string' && d.code.startsWith('CNC-GC');
-        const actionTag = isSim ? ' · View Crash ↗' : isGc ? ' · View G-Code Line ↗' : '';
-        return `
-          <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}" data-diag-setup="${escapeHtml(d.setup || '')}">
-            <div class="diag-top">
-              <span class="diag-code">${escapeHtml(sev.toUpperCase())} ${escapeHtml(d.code || '')}</span>
-              <span class="diag-loc">${escapeHtml(loc)}${actionTag}</span>
-            </div>
-            <div class="diag-msg">${escapeHtml(d.message)}</div>
-            ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
-            ${d.hint ? `<div class="diag-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
+    const actionBarHtml =
+      errCount > 0
+        ? `
+          <div class="diag-action-bar">
+            <span><strong>${errCount} error${errCount === 1 ? '' : 's'}</strong> detected${warnCount > 0 ? ` · ${warnCount} warning${warnCount === 1 ? '' : 's'}` : ''} — need help or found a compiler edge case?</span>
+            <button type="button" class="btn-review-inline" data-action="diag-submit-review">Submit for Review</button>
           </div>
-        `;
-      })
-      .join('');
+        `
+        : '';
+
+    this.diagListEl.innerHTML =
+      actionBarHtml +
+      diags
+        .map((d, idx) => {
+          const sev = d.severity === 'warning' ? 'warning' : 'error';
+          const line = d.span?.line || 0;
+          const col = d.span?.column || 1;
+          const loc = line > 0 ? `Line ${line}:${col}` : 'Program';
+          const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
+          const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
+          const isGc = typeof d.code === 'string' && d.code.startsWith('CNC-GC');
+          const actionTag = isSim ? ' · View Crash ↗' : isGc ? ' · View G-Code Line ↗' : '';
+          return `
+            <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}" data-diag-setup="${escapeHtml(d.setup || '')}">
+              <div class="diag-top">
+                <span class="diag-code">${escapeHtml(sev.toUpperCase())} ${escapeHtml(d.code || '')}</span>
+                <span class="diag-loc">${escapeHtml(loc)}${actionTag}</span>
+              </div>
+              <div class="diag-msg">${escapeHtml(d.message)}</div>
+              ${ctx ? `<div class="diag-ctx">${escapeHtml(ctx)}</div>` : ''}
+              ${d.hint ? `<div class="diag-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
+            </div>
+          `;
+        })
+        .join('');
+
+    this.diagListEl.querySelector('[data-action="diag-submit-review"]')?.addEventListener('click', () => {
+      this._openReviewModal();
+    });
 
     this.diagListEl.querySelectorAll('.diag-card').forEach((card) => {
       card.addEventListener('click', () => {
@@ -2143,18 +2638,558 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
+  /* ===== LOCAL-FIRST WORKSPACE, TABS, REVIEW & EXPORT SAFETY GUARD ===== */
+
+  _getActiveWorkspaceFile() {
+    const id = this.workspace?.getActiveTabId?.();
+    return id ? this.workspace.getFile(id) : null;
+  }
+
+  _getCurrentTabKey() {
+    const activeId = this.workspace?.getActiveTabId?.();
+    if (activeId) return `file:${activeId}`;
+    if (this._activeExampleId) return `ex:${this._activeExampleId}`;
+    return null;
+  }
+
+  _saveCurrentViewState() {
+    const key = this._getCurrentTabKey();
+    if (!key || !this.editor?.getViewState) return;
+    this._viewStates.set(key, this.editor.getViewState());
+  }
+
+  _restoreViewState(key) {
+    if (!key || !this.editor?.setViewState) return;
+    const st = this._viewStates.get(key);
+    if (!st) return;
+    requestAnimationFrame(() => {
+      this.editor?.setViewState?.(st, { focus: false });
+    });
+  }
+
+  _syncSidebarVisibility() {
+    if (!this.wsSidebarEl || !this.toggleSidebarBtnEl) return;
+    this.wsSidebarEl.classList.toggle('is-collapsed', !this._sidebarOpen);
+    this.toggleSidebarBtnEl.classList.toggle('is-active', this._sidebarOpen);
+    this.toggleSidebarBtnEl.setAttribute('aria-pressed', this._sidebarOpen ? 'true' : 'false');
+    if (this._activeTab === 'visualize' && this.visualizer) {
+      requestAnimationFrame(() => this.visualizer.resize());
+    }
+  }
+
+  _setNewMenuOpen(open) {
+    if (!this.wsNewWrapEl) return;
+    this.wsNewWrapEl.classList.toggle('is-open', open);
+    const btn = this.wsNewWrapEl.querySelector('[data-action="ws-new-toggle"]');
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  _syncExampleEditBar() {
+    if (!this.exampleEditBarEl) return;
+    const show = Boolean(this._activeExampleId && !this.workspace?.getActiveTabId?.() && this._exampleDirty);
+    this.exampleEditBarEl.style.display = show ? 'flex' : 'none';
+  }
+
+  _persistActiveFileMeta() {
+    const activeId = this.workspace?.getActiveTabId?.();
+    if (!activeId) return;
+    this.workspace
+      .updateFile(
+        activeId,
+        {
+          controller: this._getEffectiveController(),
+          pickupMode: this._pickupMode,
+          optimize: this._optimizeToolChanges,
+        },
+        { debounceMs: 200 }
+      )
+      .catch(() => {});
+  }
+
+  async _createNewProgram(flavor = 'mill_3axis') {
+    const validFlavor = NEW_TEMPLATES[flavor] ? flavor : 'mill_3axis';
+    const defaultNames = {
+      mill_3axis: 'new_3axis_part.cnc',
+      mill_5axis: 'new_5axis_part.cnc',
+      lathe: 'new_lathe_part.cnc',
+      mill_turn: 'new_millturn_part.cnc',
+    };
+    const rec = await this.workspace.createFile({
+      name: defaultNames[validFlavor] || 'untitled.cnc',
+      source: NEW_TEMPLATES[validFlavor],
+      flavor: validFlavor,
+      controller: '',
+      pickupMode: this._pickupMode,
+      optimize: this._optimizeToolChanges,
+    });
+    await this._activateWorkspaceFile(rec.id);
+    this._showToast(`Created ${rec.name} in My Programs`);
+  }
+
+  async _activateWorkspaceFile(id) {
+    const file = this.workspace.getFile(id);
+    if (!file) return;
+    this._saveCurrentViewState();
+    await this.workspace.flush();
+    await this.workspace.openTab(id, { activate: true });
+
+    this._activeExampleId = null;
+    this._exampleDirty = false;
+    this._saveState = 'saved';
+    this.exampleSelectEl.value = '';
+
+    // Restore per-file machine, pickupMode, and tool-batching settings cleanly
+    this._controller = file.controller || '';
+    if (['manual', 'guided_macro', 'probe'].includes(file.pickupMode)) {
+      this._pickupMode = file.pickupMode;
+      this._syncProbeToggle();
+    }
+    if (typeof file.optimize === 'boolean') {
+      this._optimizeToolChanges = file.optimize;
+      this._syncOptimizeToggle();
+    }
+
+    this.setSource(file.source, { compile: true });
+    this._restoreViewState(`file:${file.id}`);
+    this._renderEditorTabs();
+    this._renderWorkspaceSidebar();
+    this._syncExampleEditBar();
+  }
+
+  async _closeWorkspaceTab(id) {
+    this._saveCurrentViewState();
+    await this.workspace.flush();
+    const wasActive = this.workspace.getActiveTabId() === id;
+    const { activeTabId } = await this.workspace.closeTab(id);
+    this._viewStates.delete(`file:${id}`);
+
+    if (wasActive) {
+      if (activeTabId) {
+        await this._activateWorkspaceFile(activeTabId);
+      } else {
+        const fallback =
+          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+        if (fallback) {
+          this.loadExample(fallback.id);
+        } else {
+          this._renderEditorTabs();
+          this._renderWorkspaceSidebar();
+        }
+      }
+    } else {
+      this._renderEditorTabs();
+      this._renderWorkspaceSidebar();
+    }
+  }
+
+  async _forkCurrentExample() {
+    const ex = this.examples.find((e) => e.id === this._activeExampleId);
+    const savedView = this.editor?.getViewState?.() || null;
+    const rec = await this.workspace.forkExample(
+      {
+        id: ex?.id || 'custom_example',
+        name: ex?.name || this.programCtx.programName || 'my_program',
+        flavor: this.programCtx.flavor || ex?.flavor || 'mill_3axis',
+        source: this.source,
+      },
+      {
+        controller: this._getEffectiveController(),
+        pickupMode: this._pickupMode,
+        optimize: this._optimizeToolChanges,
+      }
+    );
+    if (savedView) {
+      this._viewStates.set(`file:${rec.id}`, savedView);
+    }
+    await this._activateWorkspaceFile(rec.id);
+    this._showToast(`Saved copy "${rec.name}" to My Programs`);
+  }
+
+  async _importCncFileObjects(files) {
+    const created = [];
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const parsed = parseImportedCncFile(file.name, text);
+        const rec = await this.workspace.createFile({
+          name: parsed.name,
+          source: parsed.source,
+          flavor: parsed.flavor,
+          controller: '',
+          pickupMode: this._pickupMode,
+          optimize: this._optimizeToolChanges,
+          activate: false,
+        });
+        created.push(rec);
+      } catch (_e) { /* skip unreadable file */ }
+    }
+    if (created.length > 0) {
+      await this._activateWorkspaceFile(created[0].id);
+      this._showToast(
+        created.length === 1
+          ? `Imported ${created[0].name} locally`
+          : `Imported ${created.length} .cnc files locally`
+      );
+    }
+  }
+
+  async _commitInlineRename(id, rawName) {
+    if (!id || this._renamingFileId !== id) return;
+    this._renamingFileId = null;
+    const trimmed = String(rawName || '').trim();
+    if (trimmed) {
+      const updated = await this.workspace.renameFile(id, trimmed);
+      if (updated) this._showToast(`Renamed to ${updated.name}`);
+    }
+    this._renderWorkspaceSidebar();
+    this._renderEditorTabs();
+  }
+
+  _confirmDeleteWorkspaceFile(rec) {
+    this._openConfirmModal({
+      title: 'Delete Local Program?',
+      danger: true,
+      bodyHtml: `<p style="margin:0;">Delete <strong>${escapeHtml(rec.name)}</strong> from your browser&rsquo;s My Programs?</p><p style="margin:0;font-size:11.5px;">This cannot be undone unless you have a workspace JSON backup or downloaded <code>.cnc</code> file.</p>`,
+      actions: [
+        { label: 'Cancel', cls: 'btn', onClick: () => this._closeConfirmModal() },
+        {
+          label: 'Delete Program',
+          cls: 'btn btn-danger-outline',
+          onClick: async () => {
+            this._closeConfirmModal();
+            const wasActive = this.workspace.getActiveTabId() === rec.id;
+            await this.workspace.deleteFile(rec.id);
+            this._viewStates.delete(`file:${rec.id}`);
+            const nextId = this.workspace.getActiveTabId();
+            if (wasActive) {
+              if (nextId) {
+                await this._activateWorkspaceFile(nextId);
+              } else {
+                const fallback =
+                  this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+                if (fallback) this.loadExample(fallback.id);
+              }
+            }
+            this._renderWorkspaceSidebar();
+            this._renderEditorTabs();
+            this._showToast(`Deleted ${rec.name}`);
+          },
+        },
+      ],
+    });
+  }
+
+  _renderWorkspaceSidebar() {
+    if (!this.wsMyListEl || !this.wsExListEl) return;
+    const files = this.workspace?.isInitialized ? this.workspace.listFiles() : [];
+    const activeFileId = this.workspace?.getActiveTabId?.() || null;
+
+    if (this.wsMyCountEl) this.wsMyCountEl.textContent = String(files.length);
+    if (this.filesCountBadgeEl) this.filesCountBadgeEl.textContent = String(files.length);
+    if (this.wsExCountEl) this.wsExCountEl.textContent = String(this.examples.length);
+
+    // Linked local folder status bar
+    if (this.wsFolderBarEl) {
+      if (this.workspace?.isFolderLinked?.()) {
+        const folderName = this.workspace.getLinkedFolderName() || 'Folder';
+        this.wsFolderBarEl.style.display = 'flex';
+        this.wsFolderBarEl.innerHTML = `
+          <span class="ws-folder-name" title="Synced with local folder: ${escapeHtml(folderName)}">&#128193; ${escapeHtml(folderName)}</span>
+          <span class="ws-folder-actions">
+            <button type="button" class="ws-folder-btn" data-folder-action="refresh" title="Refresh .cnc files from disk">&#8635;</button>
+            <button type="button" class="ws-folder-btn" data-folder-action="unlink" title="Unlink local folder">Unlink</button>
+          </span>
+        `;
+      } else {
+        this.wsFolderBarEl.style.display = 'none';
+      }
+    }
+
+    // "My Programs" list
+    if (files.length === 0) {
+      this.wsMyListEl.innerHTML =
+        '<div class="ws-empty">No saved programs yet.<br>Click <strong>+ New</strong>, drop a <code>.cnc</code> file here, or <strong>Fork</strong> an example below.</div>';
+    } else {
+      this.wsMyListEl.innerHTML = files
+        .map((f) => {
+          const isActive = f.id === activeFileId;
+          const isRenaming = f.id === this._renamingFileId;
+          const relTime = formatRelativeTime(f.updatedAt);
+          const folderTag = f.folderHandleName ? ` · 📁` : '';
+          return `
+            <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-file-id="${escapeHtml(f.id)}" title="${escapeHtml(f.name)}">
+              <span class="ws-flavor-tag" data-flavor="${escapeHtml(f.flavor || 'mill_3axis')}">${flavorShortCode(f.flavor)}</span>
+              <div class="ws-file-main">
+                ${
+                  isRenaming
+                    ? `<input type="text" class="ws-rename-input" data-rename-id="${escapeHtml(f.id)}" value="${escapeHtml(f.name)}" />`
+                    : `<div class="ws-file-name">${escapeHtml(f.name)}</div><div class="ws-file-meta">${escapeHtml(relTime)}${folderTag}</div>`
+                }
+              </div>
+              ${
+                isRenaming
+                  ? ''
+                  : `<div class="ws-item-actions">
+                      <button type="button" class="ws-act-btn" data-ws-act="rename" data-file-id="${escapeHtml(f.id)}" title="Rename">&#9998;</button>
+                      <button type="button" class="ws-act-btn" data-ws-act="duplicate" data-file-id="${escapeHtml(f.id)}" title="Duplicate">&#10697;</button>
+                      <button type="button" class="ws-act-btn" data-ws-act="download" data-file-id="${escapeHtml(f.id)}" title="Download .cnc">&#8595;</button>
+                      <button type="button" class="ws-act-btn is-danger" data-ws-act="delete" data-file-id="${escapeHtml(f.id)}" title="Delete">&times;</button>
+                    </div>`
+              }
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    // "Built-in Examples" list
+    this.wsExListEl.innerHTML = this.examples
+      .map((ex) => {
+        const isActive = !activeFileId && this._activeExampleId === ex.id;
+        return `
+          <div class="ws-file-item${isActive ? ' active' : ''}" data-ws-example-id="${escapeHtml(ex.id)}" title="${escapeHtml(ex.name)}">
+            <span class="ws-flavor-tag" data-flavor="${escapeHtml(ex.flavor || 'mill_3axis')}">${flavorShortCode(ex.flavor)}</span>
+            <div class="ws-file-main">
+              <div class="ws-file-name">${escapeHtml(ex.name)}</div>
+            </div>
+            <div class="ws-item-actions">
+              <button type="button" class="ws-fork-btn" data-fork-example="${escapeHtml(ex.id)}" title="Save editable copy to My Programs">Fork</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  _renderEditorTabs() {
+    if (!this.editorTabsBarEl) return;
+    const openFiles = this.workspace?.isInitialized ? this.workspace.getOpenTabFiles() : [];
+    const activeFileId = this.workspace?.getActiveTabId?.() || null;
+
+    const tabsHtml = openFiles.map((f) => {
+      const isActive = f.id === activeFileId;
+      return `
+        <button type="button" class="editor-tab${isActive ? ' active' : ''}" role="tab" aria-selected="${isActive}" data-tab-file-id="${escapeHtml(f.id)}" title="${escapeHtml(f.name)} (Saved locally)">
+          <span class="ws-flavor-dot" data-flavor="${escapeHtml(f.flavor || 'mill_3axis')}"></span>
+          <span class="editor-tab-label">${escapeHtml(f.name)}</span>
+          <span class="editor-tab-close" data-close-tab="${escapeHtml(f.id)}" title="Close tab">&times;</span>
+        </button>
+      `;
+    });
+
+    if (!activeFileId && this._activeExampleId) {
+      const ex = this.examples.find((e) => e.id === this._activeExampleId);
+      const exLabel = ex?.name || this._activeExampleId;
+      tabsHtml.push(`
+        <button type="button" class="editor-tab active" role="tab" aria-selected="true" data-tab-example-id="${escapeHtml(this._activeExampleId)}" title="${escapeHtml(exLabel)} (Built-in example)">
+          <span class="ws-flavor-dot" data-flavor="${escapeHtml(ex?.flavor || this.programCtx.flavor || 'mill_3axis')}"></span>
+          <span class="editor-tab-label">${this._exampleDirty ? '* ' : ''}${escapeHtml(exLabel)}</span>
+          <span class="editor-tab-badge">Example</span>
+        </button>
+      `);
+    }
+
+    this.editorTabsBarEl.innerHTML = `
+      <div class="editor-tabs-scroll">
+        ${tabsHtml.join('')}
+        <button type="button" class="editor-tab-add" data-action="tab-new-file" title="New .cnc program in My Programs">+</button>
+      </div>
+      <div class="editor-tabs-right">
+        <span class="editor-save-pill" data-el="editor-save-pill"></span>
+      </div>
+    `;
+    this._renderSaveIndicator();
+  }
+
+  _renderSaveIndicator() {
+    const pill = this.editorTabsBarEl?.querySelector('[data-el="editor-save-pill"]');
+    if (!pill) return;
+    const activeFileId = this.workspace?.getActiveTabId?.();
+    pill.className = 'editor-save-pill';
+    if (activeFileId) {
+      if (this._saveState === 'saving') {
+        pill.classList.add('is-saving');
+        pill.innerHTML = '<span class="editor-save-dot"></span>Saving&hellip;';
+      } else {
+        pill.classList.add('is-saved');
+        pill.innerHTML = '<span class="editor-save-dot"></span>Saved locally';
+      }
+    } else if (this._activeExampleId) {
+      pill.textContent = this._exampleDirty ? 'Unsaved example edits' : 'Built-in example';
+    } else {
+      pill.textContent = '';
+    }
+  }
+
+  _openReviewModal() {
+    const activeFile = this._getActiveWorkspaceFile();
+    const activeMachine = this._getActiveMachineProfile();
+    const diags =
+      this.lastCompile?.validation?.diagnostics ||
+      this.lastValidate?.validation?.diagnostics ||
+      [];
+    const version = this.schema?.engine_version
+      ? `v${this.schema.engine_version}`
+      : 'v0.12.0';
+    const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
+
+    openReviewSubmitModal(this.shadowRoot, {
+      version,
+      fileName: activeFile?.name || `${fallbackBase}.cnc`,
+      flavor: this.lastCompile?.flavor || this.programCtx.flavor || 'mill_3axis',
+      machineId: activeMachine?.id || this._getEffectiveController(),
+      machineName: activeMachine?.name || activeMachine?.model || '',
+      controller: activeMachine?.controller_display || this._getEffectiveController(),
+      pickupMode: this._pickupMode,
+      optimize: this._optimizeToolChanges,
+      source: this.source,
+      diagnostics: diags,
+      simulation: this.lastSimulation,
+      gcodeVerification: this.lastCompile?.gcode_verification || null,
+    });
+  }
+
+  _handleDownloadGcode() {
+    const nc = this._getActiveGcodeString();
+    if (!nc) return;
+    const activeFile = this._getActiveWorkspaceFile();
+    const rawName = activeFile
+      ? activeFile.name.replace(/\.cnc$/i, '')
+      : this.programCtx.programName || 'program';
+    const base = rawName.replace(/[^A-Za-z0-9_-]/g, '_');
+    const suffix = this._selectedGcodeSetup ? `_${this._selectedGcodeSetup}` : '';
+    const ext = this._getActiveFileExtension();
+    const filename = `${base}${suffix}${ext}`;
+
+    const crashes = this.lastSimulation?.collision_count || 0;
+    const gv = this.lastCompile?.gcode_verification || null;
+    const gouges = gv?.part_gouges_total || (Array.isArray(gv?.gouges) ? gv.gouges.length : 0);
+    const gvFailed = Boolean(gv && !gv.ok);
+    const diags = this.lastCompile?.validation?.diagnostics || [];
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+
+    if (crashes === 0 && gouges === 0 && !gvFailed && errCount === 0) {
+      downloadTextFile(filename, nc);
+      return;
+    }
+
+    const warnings = [];
+    if (crashes > 0) warnings.push(`${crashes} simulation crash${crashes === 1 ? '' : 'es'} (CNC-SIM)`);
+    if (gouges > 0) warnings.push(`${gouges} finished-part gouge${gouges === 1 ? '' : 's'} (CNC-GC06)`);
+    if (gvFailed) warnings.push(`Post-G-code verification failed (${gv.error_count || (gv.issues?.length || 1)} error${(gv.error_count || 1) === 1 ? '' : 's'})`);
+    if (errCount > 0 && crashes === 0 && gouges === 0 && !gvFailed) {
+      warnings.push(`${errCount} compile/validation error${errCount === 1 ? '' : 's'}`);
+    }
+
+    this._openConfirmModal({
+      title: `⚠ Unverified G-Code Safety Warning (${ext})`,
+      danger: true,
+      bodyHtml: `
+        <p style="margin:0;">This compiled G-code program has active safety findings and <strong>should NOT be run on a physical CNC machine</strong> until resolved:</p>
+        <ul class="studio-modal-list">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
+        <p style="margin:0;font-size:11.5px;">Tip: You can always download the editable <code>.cnc</code> source freely or submit a diagnostic report for review.</p>
+      `,
+      actions: [
+        { label: 'Cancel (Recommended)', cls: 'btn btn-primary', onClick: () => this._closeConfirmModal() },
+        {
+          label: 'Submit for Review',
+          cls: 'btn',
+          onClick: () => {
+            this._closeConfirmModal();
+            this._openReviewModal();
+          },
+        },
+        {
+          label: `Download Unverified ${ext}`,
+          cls: 'btn btn-danger-outline',
+          onClick: () => {
+            this._closeConfirmModal();
+            downloadTextFile(filename, nc);
+          },
+        },
+      ],
+    });
+  }
+
+  _openConfirmModal({ title, bodyHtml, actions = [], danger = false }) {
+    this._closeConfirmModal();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'studio-modal-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.innerHTML = `
+      <div class="studio-modal${danger ? ' is-danger' : ''}">
+        <div class="studio-modal-head">
+          <span>${escapeHtml(title)}</span>
+          <button type="button" class="ws-act-btn" data-modal-close aria-label="Close">&times;</button>
+        </div>
+        <div class="studio-modal-body">${bodyHtml}</div>
+        <div class="studio-modal-foot"></div>
+      </div>
+    `;
+    const foot = backdrop.querySelector('.studio-modal-foot');
+    actions.forEach((act) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = act.cls || 'btn';
+      btn.textContent = act.label;
+      btn.addEventListener('click', act.onClick);
+      foot.appendChild(btn);
+    });
+    backdrop.querySelector('[data-modal-close]')?.addEventListener('click', () => this._closeConfirmModal());
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this._closeConfirmModal();
+    });
+    const onEsc = (e) => {
+      if (e.key === 'Escape') this._closeConfirmModal();
+    };
+    backdrop._escHandler = onEsc;
+    document.addEventListener('keydown', onEsc);
+    this.rootEl.appendChild(backdrop);
+    this._activeModalEl = backdrop;
+    foot.querySelector('button')?.focus();
+  }
+
+  _closeConfirmModal() {
+    if (!this._activeModalEl) return;
+    if (this._activeModalEl._escHandler) {
+      document.removeEventListener('keydown', this._activeModalEl._escHandler);
+    }
+    this._activeModalEl.remove();
+    this._activeModalEl = null;
+  }
+
+  _showToast(msg) {
+    if (!this.toastEl) return;
+    clearTimeout(this._toastTimer);
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('visible');
+    this._toastTimer = setTimeout(() => {
+      this.toastEl?.classList.remove('visible');
+    }, 2600);
+  }
+
   /* ===== UTILITIES ===== */
 
   _downloadText(filename, content) {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadTextFile(filename, content);
+  }
+
+  _readSavedSidebar() {
+    try {
+      const v = localStorage.getItem('clearnc-studio-sidebar');
+      if (v === '1') return true;
+      if (v === '0') return false;
+      return null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  _saveSidebar(open) {
+    try {
+      localStorage.setItem('clearnc-studio-sidebar', open ? '1' : '0');
+    } catch (_e) { /* storage disabled */ }
   }
 
   _readSavedTheme() {

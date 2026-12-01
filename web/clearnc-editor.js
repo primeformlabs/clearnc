@@ -11,21 +11,385 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.11.0';
+} from './clearnc-highlighter.js?v=0.12.0';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=0.11.0';
+} from './clearnc-schema.js?v=0.12.0';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=0.11.0';
+} from './clearnc-context.js?v=0.12.0';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
 const PAD_LEFT = 16;
+
+// Self-contained scoped styles for inline Find & Replace, Go-to-Line, and match highlights.
+// Uses Studio's existing theme CSS variables so both Dark and Light themes work out of the box.
+const EDITOR_IDE_CSS = /* css */ `
+.editor-ide-bar {
+  display: none;
+  flex-shrink: 0;
+  background: var(--bg-surface, #131922);
+  border-bottom: 1px solid var(--border, #263042);
+  padding: 6px 10px;
+  gap: 6px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  color: var(--text-primary, #e6edf3);
+  z-index: 25;
+}
+.editor-find-bar.visible {
+  display: flex;
+  flex-direction: column;
+}
+.editor-goto-bar.visible {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ef-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ef-replace-row {
+  display: none;
+}
+.editor-find-bar.has-replace .ef-replace-row {
+  display: flex;
+}
+.ef-spacer {
+  width: 24px;
+  flex-shrink: 0;
+}
+.ef-input {
+  height: 26px;
+  min-width: 150px;
+  flex: 1 1 180px;
+  max-width: 300px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border-strong, #37465e);
+  background: var(--bg-elevated, #1a2230);
+  color: var(--text-primary, #e6edf3);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  outline: none;
+}
+.ef-input:focus {
+  border-color: var(--accent, #38bdf8);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #38bdf8) 40%, transparent);
+}
+.ef-input.is-invalid {
+  border-color: var(--red, #f87171);
+}
+.ef-btn,
+.ef-icon-btn {
+  height: 26px;
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border-strong, #37465e);
+  background: var(--bg-elevated, #1a2230);
+  color: var(--text-primary, #e6edf3);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  white-space: nowrap;
+  user-select: none;
+  transition: background 0.1s, border-color 0.1s, color 0.1s;
+}
+.ef-icon-btn {
+  width: 24px;
+  padding: 0;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+.ef-btn:hover:not(:disabled),
+.ef-icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover, #222c3c);
+  border-color: var(--accent, #38bdf8);
+}
+.ef-btn:disabled,
+.ef-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ef-case-btn {
+  font-family: var(--font-mono, monospace);
+  font-weight: 700;
+  padding: 0 6px;
+  min-width: 28px;
+}
+.ef-case-btn.is-active {
+  background: var(--accent-bg, rgba(56, 189, 248, 0.16));
+  border-color: var(--accent, #38bdf8);
+  color: var(--accent, #38bdf8);
+}
+.ef-count {
+  min-width: 66px;
+  text-align: center;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--text-secondary, #98a6b8);
+  padding: 0 4px;
+  user-select: none;
+}
+.ef-count.is-empty {
+  color: var(--red, #f87171);
+}
+.eg-label {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text-secondary, #98a6b8);
+  white-space: nowrap;
+}
+.eg-input {
+  max-width: 170px;
+  flex: 0 1 160px;
+}
+.eg-hint {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--text-muted, #64748b);
+  margin-right: auto;
+}
+.eg-hint.is-error {
+  color: var(--red, #f87171);
+}
+.editor-find-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 1;
+}
+.ef-match-box {
+  position: absolute;
+  background: var(--amber-bg, rgba(245, 158, 11, 0.22));
+  border-radius: 2px;
+}
+.ef-match-box.is-current {
+  background: var(--accent-bg, rgba(56, 189, 248, 0.30));
+  outline: 1px solid var(--accent, #38bdf8);
+}
+.sb-cursor {
+  cursor: pointer;
+}
+.sb-cursor:hover {
+  color: var(--accent, #38bdf8);
+  text-decoration: underline;
+}
+`;
+
+/**
+ * Deterministically indents ClearNC `{ ... }` and `[ ... ]` blocks while preserving
+ * string literals, `//` line comments, `/* ... *\/` block comments, and clean blank lines.
+ */
+export function formatClearNCSource(source, { indentSize = 2 } = {}) {
+  const normalized = String(source ?? '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const indentUnit = ' '.repeat(Math.max(1, indentSize));
+  const out = [];
+
+  let depth = 0;
+  let inBlockComment = false;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const trimmedRight = lines[idx].replace(/[ \t]+$/g, '');
+    const trimmed = trimmedRight.trimStart();
+
+    if (trimmed.length === 0) {
+      out.push('');
+      continue;
+    }
+
+    const startedInBlockComment = inBlockComment;
+    let leadingClosers = 0;
+    let inLeading = !startedInBlockComment;
+    let opens = 0;
+    let closes = 0;
+    let inStr = false;
+
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      const next = trimmed[i + 1];
+
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+
+      if (inStr) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        break; // line comment: ignore remainder of line
+      }
+      if (ch === '/' && next === '*') {
+        inLeading = false;
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inLeading = false;
+        inStr = true;
+        continue;
+      }
+
+      if (ch === '}' || ch === ']') {
+        closes++;
+        if (inLeading) {
+          leadingClosers++;
+        }
+        continue;
+      }
+
+      if (ch === '{' || ch === '[') {
+        inLeading = false;
+        opens++;
+        continue;
+      }
+
+      if (ch !== ' ' && ch !== '\t') {
+        inLeading = false;
+      }
+    }
+
+    const lineDepth = Math.max(0, depth - leadingClosers);
+    const blockContPad = startedInBlockComment && trimmed.startsWith('*') ? ' ' : '';
+    out.push(indentUnit.repeat(lineDepth) + blockContPad + trimmed);
+
+    depth = Math.max(0, depth + opens - closes);
+  }
+
+  return out.join('\n');
+}
+
+/**
+ * Toggles `// ` line comments on the current line or every line in a multi-line selection
+ * while accurately preserving `selectionStart` and `selectionEnd`.
+ */
+export function toggleClearNCComment(source, selStart, selEnd) {
+  const text = String(source ?? '').replace(/\r\n/g, '\n');
+  const len = text.length;
+  const s0 = Math.max(0, Math.min(selStart ?? 0, len));
+  const s1 = Math.max(s0, Math.min(selEnd ?? s0, len));
+  const isCollapsed = s0 === s1;
+
+  // Build line metadata (start, end, text)
+  const rawLines = text.split('\n');
+  const lines = [];
+  let cursor = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineText = rawLines[i];
+    lines.push({ start: cursor, end: cursor + lineText.length, text: lineText });
+    cursor += lineText.length + 1;
+  }
+
+  // Locate first & last affected line (exclude trailing line when selection ends right after '\n')
+  const effectiveEnd = !isCollapsed && s1 > 0 && text[s1 - 1] === '\n' ? s1 - 1 : s1;
+  let firstIdx = 0;
+  let lastIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (s0 >= lines[i].start && s0 <= lines[i].end) firstIdx = i;
+    if (effectiveEnd >= lines[i].start && effectiveEnd <= lines[i].end) lastIdx = i;
+  }
+
+  const targetIndices = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    targetIndices.push(i);
+  }
+
+  const nonBlankIndices = targetIndices.filter((i) => lines[i].text.trim().length > 0);
+  const checkIndices = nonBlankIndices.length > 0 ? nonBlankIndices : targetIndices;
+  const shouldUncomment = checkIndices.every((i) => /^[ \t]*\/\//.test(lines[i].text));
+
+  let newStart = s0;
+  let newEnd = s1;
+  const edits = []; // { origOffset, delta, removeLen }
+
+  if (shouldUncomment) {
+    for (const i of checkIndices) {
+      const m = lines[i].text.match(/^([ \t]*)\/\/( ?)/);
+      if (!m) continue;
+      const wsLen = m[1].length;
+      const removeLen = 2 + m[2].length;
+      lines[i].text = lines[i].text.slice(0, wsLen) + lines[i].text.slice(wsLen + removeLen);
+      edits.push({ origOffset: lines[i].start + wsLen, delta: -removeLen, removeLen });
+    }
+  } else {
+    let minIndent = Infinity;
+    for (const i of checkIndices) {
+      const m = lines[i].text.match(/^([ \t]*)/);
+      const wsLen = m ? m[1].length : 0;
+      if (wsLen < minIndent) minIndent = wsLen;
+    }
+    if (!Number.isFinite(minIndent)) minIndent = 0;
+
+    for (const i of checkIndices) {
+      const insertCol = Math.min(minIndent, lines[i].text.length);
+      lines[i].text =
+        lines[i].text.slice(0, insertCol) + '// ' + lines[i].text.slice(insertCol);
+      edits.push({ origOffset: lines[i].start + insertCol, delta: 3, removeLen: 0 });
+    }
+  }
+
+  // Apply cumulative offset shifts against original positions
+  let startDelta = 0;
+  let endDelta = 0;
+  for (const ed of edits) {
+    if (ed.delta > 0) {
+      if (s0 > ed.origOffset || (s0 === ed.origOffset && isCollapsed)) {
+        startDelta += ed.delta;
+      }
+      if (s1 > ed.origOffset || (s1 === ed.origOffset && isCollapsed)) {
+        endDelta += ed.delta;
+      }
+    } else if (ed.removeLen > 0) {
+      if (s0 >= ed.origOffset + ed.removeLen) {
+        startDelta -= ed.removeLen;
+      } else if (s0 > ed.origOffset) {
+        startDelta -= s0 - ed.origOffset;
+      }
+      if (s1 >= ed.origOffset + ed.removeLen) {
+        endDelta -= ed.removeLen;
+      } else if (s1 > ed.origOffset) {
+        endDelta -= s1 - ed.origOffset;
+      }
+    }
+  }
+
+  const nextValue = lines.map((l) => l.text).join('\n');
+  newStart = Math.max(0, Math.min(s0 + startDelta, nextValue.length));
+  newEnd = Math.max(newStart, Math.min(s1 + endDelta, nextValue.length));
+
+  return {
+    value: nextValue,
+    selectionStart: newStart,
+    selectionEnd: newEnd,
+    changed: nextValue !== text,
+  };
+}
 
 // Preferred tool type matching for smart pre-fill when expanding an operation
 const OP_TOOL_TYPE_PREFS = {
@@ -113,6 +477,14 @@ export class ClearNCEditor {
     this.jumpFlashLine = -1;
     this._jumpFlashTimer = null;
 
+    // Inline Find & Replace + Go-to-Line state
+    this.findVisible = false;
+    this.findReplaceVisible = false;
+    this.findCaseSensitive = false;
+    this.findMatches = [];
+    this.findActiveIdx = -1;
+    this.gotoVisible = false;
+
     this._buildDom();
     this._measureCharWidth();
     this._bindEvents();
@@ -121,10 +493,39 @@ export class ClearNCEditor {
   _buildDom() {
     this.hostEl.innerHTML = `
       <div class="editor-shell">
+        <style class="editor-ide-styles">${EDITOR_IDE_CSS}</style>
+
+        <div class="editor-ide-bar editor-find-bar" role="search" aria-label="Find and Replace">
+          <div class="ef-row">
+            <button type="button" class="ef-icon-btn ef-toggle-replace" title="Toggle Replace (Ctrl+H)" aria-label="Toggle Replace" aria-expanded="false">&#9656;</button>
+            <input type="text" class="ef-input ef-find-input" placeholder="Find…" aria-label="Find" spellcheck="false" autocomplete="off" />
+            <button type="button" class="ef-btn ef-case-btn" title="Match Case" aria-label="Match Case" aria-pressed="false">Aa</button>
+            <span class="ef-count" aria-live="polite"></span>
+            <button type="button" class="ef-icon-btn ef-prev-btn" title="Previous Match (Shift+Enter)" aria-label="Previous Match">&#8593;</button>
+            <button type="button" class="ef-icon-btn ef-next-btn" title="Next Match (Enter)" aria-label="Next Match">&#8595;</button>
+            <button type="button" class="ef-icon-btn ef-close-btn" title="Close Find (Esc)" aria-label="Close Find">&times;</button>
+          </div>
+          <div class="ef-row ef-replace-row">
+            <span class="ef-spacer" aria-hidden="true"></span>
+            <input type="text" class="ef-input ef-replace-input" placeholder="Replace…" aria-label="Replace" spellcheck="false" autocomplete="off" />
+            <button type="button" class="ef-btn ef-replace-btn" title="Replace Current Match (Enter)">Replace</button>
+            <button type="button" class="ef-btn ef-replace-all-btn" title="Replace All Matches">Replace All</button>
+          </div>
+        </div>
+
+        <div class="editor-ide-bar editor-goto-bar" role="dialog" aria-label="Go to Line">
+          <span class="eg-label">Go to Line</span>
+          <input type="text" class="ef-input eg-input" placeholder="line or line:col" aria-label="Go to Line (line or line:col)" spellcheck="false" autocomplete="off" />
+          <span class="eg-hint"></span>
+          <button type="button" class="ef-btn eg-go-btn">Go</button>
+          <button type="button" class="ef-icon-btn eg-close-btn" title="Close Go to Line (Esc)" aria-label="Close Go to Line">&times;</button>
+        </div>
+
         <div class="editor-stage">
           <div class="editor-gutter" aria-hidden="true"></div>
           <div class="editor-viewport">
             <div class="editor-highlight" aria-hidden="true"></div>
+            <div class="editor-find-layer" aria-hidden="true"></div>
             <div class="def-hover-underline" aria-hidden="true"></div>
             <textarea
               class="editor-textarea"
@@ -168,7 +569,7 @@ export class ClearNCEditor {
         </div>
         <div class="editor-statusbar">
           <div class="editor-statusbar-left">
-            <span class="sb-cursor">Ln 1, Col 1</span>
+            <span class="sb-cursor" title="Go to Line (Ctrl+G)">Ln 1, Col 1</span>
             <span class="sb-lines">1 line</span>
             <span class="sb-scope" title="Current ClearNC structural scope">Scope: root</span>
             <span class="sb-tabmode"></span>
@@ -182,9 +583,27 @@ export class ClearNCEditor {
       </div>
     `;
 
+    this.findBarEl = this.hostEl.querySelector('.editor-find-bar');
+    this.findToggleReplaceBtn = this.hostEl.querySelector('.ef-toggle-replace');
+    this.findInputEl = this.hostEl.querySelector('.ef-find-input');
+    this.findCaseBtn = this.hostEl.querySelector('.ef-case-btn');
+    this.findCountEl = this.hostEl.querySelector('.ef-count');
+    this.findPrevBtn = this.hostEl.querySelector('.ef-prev-btn');
+    this.findNextBtn = this.hostEl.querySelector('.ef-next-btn');
+    this.findCloseBtn = this.hostEl.querySelector('.ef-close-btn');
+    this.replaceInputEl = this.hostEl.querySelector('.ef-replace-input');
+    this.replaceBtn = this.hostEl.querySelector('.ef-replace-btn');
+    this.replaceAllBtn = this.hostEl.querySelector('.ef-replace-all-btn');
+    this.gotoBarEl = this.hostEl.querySelector('.editor-goto-bar');
+    this.gotoInputEl = this.hostEl.querySelector('.eg-input');
+    this.gotoHintEl = this.hostEl.querySelector('.eg-hint');
+    this.gotoGoBtn = this.hostEl.querySelector('.eg-go-btn');
+    this.gotoCloseBtn = this.hostEl.querySelector('.eg-close-btn');
+
     this.gutterEl = this.hostEl.querySelector('.editor-gutter');
     this.viewportEl = this.hostEl.querySelector('.editor-viewport');
     this.highlightEl = this.hostEl.querySelector('.editor-highlight');
+    this.findLayerEl = this.hostEl.querySelector('.editor-find-layer');
     this.textareaEl = this.hostEl.querySelector('.editor-textarea');
     this.defUnderlineEl = this.hostEl.querySelector('.def-hover-underline');
     this.defTooltipEl = this.hostEl.querySelector('.def-peek-tooltip');
@@ -236,15 +655,19 @@ export class ClearNCEditor {
     if (mode === 'view') {
       this._hideAutocomplete();
       this._exitTabSession();
+      this._setFindReplaceRowVisible(false);
+      if (this.findToggleReplaceBtn) this.findToggleReplaceBtn.style.display = 'none';
       if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = 'none';
       this.insertOpBtn.style.display = 'none';
       this.sbTipEl.textContent = 'Read-Only Viewer — click any step to trace G-code';
     } else {
+      if (this.findToggleReplaceBtn) this.findToggleReplaceBtn.style.display = '';
       if (this.ctxHelpBtn) this.ctxHelpBtn.style.display = '';
       this.insertOpBtn.style.display = '';
       this.sbTipEl.innerHTML = 'Tip: Press <span class="kbd">Ctrl+Space</span> anywhere for context help';
     }
     this.render();
+    if (this.findVisible) this._renderFindHighlights();
   }
 
   getValue() {
@@ -270,6 +693,12 @@ export class ClearNCEditor {
     this._exitTabSession();
     this._updateCursorMetrics();
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
+    if (this.gotoVisible) {
+      this._updateGoToLineHint();
+    }
     if (!silent) {
       this.onChange(this.value, this.programCtx);
     }
@@ -359,6 +788,9 @@ export class ClearNCEditor {
     this._updateCursorMetrics();
     this._ensureLineVisible(this.activeLine);
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
     this.onChange(this.value, this.programCtx);
   }
 
@@ -430,6 +862,7 @@ export class ClearNCEditor {
     this.highlightEl.addEventListener('scroll', () => {
       if (this.mode === 'view') {
         this.gutterEl.scrollTop = this.highlightEl.scrollTop;
+        if (this.findVisible) this._renderFindHighlights();
       }
     });
     if (typeof ResizeObserver !== 'undefined') {
@@ -511,12 +944,43 @@ export class ClearNCEditor {
       if ((e.key === 'Control' || e.key === 'Meta') && this._lastMouseXY && !this.acVisible) {
         this._showHoverAt(this._lastMouseXY.clientX, this._lastMouseXY.clientY, true);
       }
-      // Support Alt+Left / Alt+Right & F12 even in View mode
+      // Support View-mode navigation & IDE shortcuts (avoid hijacking inputs outside this editor)
       if (this.mode === 'view' && this.hostEl.offsetParent !== null) {
-        if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
-          if (this.navigateBack()) e.preventDefault();
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
-          if (this.navigateForward()) e.preventDefault();
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+        const origin = path[0];
+        const insideEditor = path.includes(this.hostEl);
+        const isOtherInput =
+          !insideEditor &&
+          origin &&
+          (origin.tagName === 'INPUT' ||
+            origin.tagName === 'TEXTAREA' ||
+            origin.tagName === 'SELECT' ||
+            origin.isContentEditable);
+        if (!isOtherInput) {
+          const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+          const lowerKey = (e.key || '').toLowerCase();
+          if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+            if (this.navigateBack()) e.preventDefault();
+          } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+            if (this.navigateForward()) e.preventDefault();
+          } else if (mod && !e.shiftKey && lowerKey === 'f') {
+            e.preventDefault();
+            this.openFind();
+          } else if (mod && !e.shiftKey && lowerKey === 'g') {
+            e.preventDefault();
+            this.openGoToLine();
+          } else if (e.key === 'F8' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            this.jumpToNextDiagnostic(e.shiftKey ? -1 : 1);
+          } else if (e.key === 'F3' && !e.ctrlKey && !e.metaKey && !e.altKey && this.findVisible) {
+            e.preventDefault();
+            if (e.shiftKey) this.findPrev();
+            else this.findNext();
+          } else if (e.key === 'Escape' && (this.gotoVisible || this.findVisible)) {
+            e.preventDefault();
+            if (this.gotoVisible) this.closeGoToLine();
+            else if (this.findVisible) this.closeFind();
+          }
         }
       }
     });
@@ -596,6 +1060,124 @@ export class ClearNCEditor {
       ta.focus();
       this._openOperationAutocomplete(true);
     });
+
+    // Status bar cursor click opens Go-to-Line
+    this.sbCursorEl?.addEventListener('click', () => {
+      this.openGoToLine();
+    });
+
+    // Inline Find & Replace bar events
+    this.findToggleReplaceBtn?.addEventListener('click', () => {
+      if (this.mode === 'view') return;
+      this._setFindReplaceRowVisible(!this.findReplaceVisible);
+      if (this.findReplaceVisible) {
+        this.replaceInputEl?.focus();
+      } else {
+        this.findInputEl?.focus();
+      }
+    });
+
+    this.findInputEl?.addEventListener('input', () => {
+      this._updateFindMatches({ scroll: true, select: true });
+    });
+
+    this.findInputEl?.addEventListener('keydown', (e) => {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const lowerKey = (e.key || '').toLowerCase();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.closeFind();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (e.shiftKey) this.findPrev();
+        else this.findNext();
+      } else if (mod && !e.shiftKey && lowerKey === 'f') {
+        e.preventDefault();
+        this.findInputEl.select();
+      } else if (mod && !e.shiftKey && lowerKey === 'h') {
+        e.preventDefault();
+        this.openReplace();
+      } else if (mod && !e.shiftKey && lowerKey === 'g') {
+        e.preventDefault();
+        this.openGoToLine();
+      } else if (e.key === 'F3' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (e.shiftKey) this.findPrev();
+        else this.findNext();
+      }
+    });
+
+    this.findCaseBtn?.addEventListener('click', () => {
+      this.findCaseSensitive = !this.findCaseSensitive;
+      this.findCaseBtn.classList.toggle('is-active', this.findCaseSensitive);
+      this.findCaseBtn.setAttribute('aria-pressed', String(this.findCaseSensitive));
+      this._updateFindMatches({ scroll: true, select: true });
+      this.findInputEl?.focus();
+    });
+
+    this.findPrevBtn?.addEventListener('click', () => {
+      this.findPrev();
+      this.findInputEl?.focus();
+    });
+    this.findNextBtn?.addEventListener('click', () => {
+      this.findNext();
+      this.findInputEl?.focus();
+    });
+    this.findCloseBtn?.addEventListener('click', () => this.closeFind());
+
+    this.replaceInputEl?.addEventListener('keydown', (e) => {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const lowerKey = (e.key || '').toLowerCase();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.closeFind();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.altKey) {
+        e.preventDefault();
+        this.replaceAll();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this.replaceCurrent();
+      } else if (mod && !e.shiftKey && lowerKey === 'f') {
+        e.preventDefault();
+        this.openFind();
+      } else if (mod && !e.shiftKey && lowerKey === 'g') {
+        e.preventDefault();
+        this.openGoToLine();
+      }
+    });
+
+    this.replaceBtn?.addEventListener('click', () => {
+      this.replaceCurrent();
+      this.replaceInputEl?.focus();
+    });
+    this.replaceAllBtn?.addEventListener('click', () => {
+      this.replaceAll();
+      this.replaceInputEl?.focus();
+    });
+
+    // Inline Go-to-Line mini-bar events
+    this.gotoInputEl?.addEventListener('input', () => {
+      this._updateGoToLineHint();
+    });
+    this.gotoInputEl?.addEventListener('keydown', (e) => {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const lowerKey = (e.key || '').toLowerCase();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.closeGoToLine();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this._submitGoToLine();
+      } else if (mod && !e.shiftKey && lowerKey === 'f') {
+        e.preventDefault();
+        this.openFind();
+      } else if (mod && !e.shiftKey && lowerKey === 'h') {
+        e.preventDefault();
+        this.openReplace();
+      }
+    });
+    this.gotoGoBtn?.addEventListener('click', () => this._submitGoToLine());
+    this.gotoCloseBtn?.addEventListener('click', () => this.closeGoToLine());
   }
 
   _syncScroll() {
@@ -610,9 +1192,43 @@ export class ClearNCEditor {
     if (scrollChanged) this._clearHoverTooltip();
     if (this.tabSession) this._positionHintBar();
     if (this.acVisible) this._positionAutocomplete();
+    if (this.findVisible) this._renderFindHighlights();
   }
 
   _handleKeyDown(e) {
+    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const lowerKey = (e.key || '').toLowerCase();
+
+    // IDE Navigation & Search shortcuts (available in both Edit and View modes)
+    if (mod && !e.shiftKey && lowerKey === 'f') {
+      e.preventDefault();
+      this.openFind();
+      return;
+    }
+    if (mod && !e.shiftKey && lowerKey === 'h') {
+      e.preventDefault();
+      if (this.mode === 'view') this.openFind();
+      else this.openReplace();
+      return;
+    }
+    if (mod && !e.shiftKey && lowerKey === 'g') {
+      e.preventDefault();
+      this.openGoToLine();
+      return;
+    }
+    if (e.key === 'F8' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.jumpToNextDiagnostic(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (e.key === 'F3' && !e.ctrlKey && !e.metaKey && !e.altKey && (this.findVisible || (this.findInputEl?.value || '').length > 0)) {
+      e.preventDefault();
+      if (!this.findVisible) this.openFind();
+      if (e.shiftKey) this.findPrev();
+      else this.findNext();
+      return;
+    }
+
     // F12 Go to Definition & Alt+Left / Alt+Right Navigation History
     if (e.key === 'F12' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
@@ -632,9 +1248,21 @@ export class ClearNCEditor {
 
     if (this.mode === 'view') return;
 
+    // Toggle Line Comment (Ctrl+/ or Cmd+/)
+    if (mod && !e.shiftKey && (e.key === '/' || e.code === 'Slash')) {
+      e.preventDefault();
+      this.toggleComment();
+      return;
+    }
+
+    // Auto-Format / Auto-Indent (Shift+Alt+F)
+    if (e.shiftKey && e.altKey && !e.ctrlKey && !e.metaKey && (lowerKey === 'f' || e.code === 'KeyF')) {
+      e.preventDefault();
+      this.formatDocument();
+      return;
+    }
+
     // Unified Undo / Redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z / Cmd+Z, Cmd+Shift+Z)
-    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
-    const lowerKey = (e.key || '').toLowerCase();
     if (mod && lowerKey === 'z' && !e.shiftKey) {
       e.preventDefault();
       this.undo();
@@ -694,6 +1322,20 @@ export class ClearNCEditor {
       if (e.key === 'Escape') {
         e.preventDefault();
         this._exitTabSession(false);
+        return;
+      }
+    }
+
+    // Escape closes inline Go-to-Line or Find & Replace bar when open
+    if (e.key === 'Escape') {
+      if (this.gotoVisible) {
+        e.preventDefault();
+        this.closeGoToLine();
+        return;
+      }
+      if (this.findVisible) {
+        e.preventDefault();
+        this.closeFind();
         return;
       }
     }
@@ -811,6 +1453,9 @@ export class ClearNCEditor {
 
     this._updateCursorMetrics();
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
     this.onChange(this.value, this.programCtx);
   }
 
@@ -1430,6 +2075,9 @@ export class ClearNCEditor {
     this.programCtx = extractProgramContext(newVal);
     this._updateCursorMetrics();
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
     this.onChange(this.value, this.programCtx);
   }
 
@@ -1647,6 +2295,9 @@ export class ClearNCEditor {
     this.programCtx = extractProgramContext(newVal);
     this._updateCursorMetrics();
     this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
     this.onChange(this.value, this.programCtx);
   }
 
@@ -1868,6 +2519,648 @@ export class ClearNCEditor {
         this._syncScroll();
       });
     }
+  }
+
+  /* ===== INLINE FIND & REPLACE, GO-TO-LINE, COMMENT TOGGLE, FORMAT, VIEW STATE & DIAGNOSTICS ===== */
+
+  _getSingleLineSelection() {
+    if (this.mode !== 'edit' || !this.textareaEl) return '';
+    const s0 = this.textareaEl.selectionStart || 0;
+    const s1 = this.textareaEl.selectionEnd || 0;
+    if (s1 <= s0) return '';
+    const sel = this.value.slice(s0, s1);
+    if (sel.includes('\n') || sel.length > 200) return '';
+    return sel;
+  }
+
+  _setFindReplaceRowVisible(visible) {
+    const show = Boolean(visible) && this.mode !== 'view';
+    this.findReplaceVisible = show;
+    this.findBarEl?.classList.toggle('has-replace', show);
+    if (this.findToggleReplaceBtn) {
+      this.findToggleReplaceBtn.innerHTML = show ? '&#9662;' : '&#9656;';
+      this.findToggleReplaceBtn.setAttribute('aria-expanded', String(show));
+    }
+  }
+
+  openFind() {
+    if (this.gotoVisible) this.closeGoToLine({ restoreFocus: false });
+    this._hideAutocomplete();
+    this.findVisible = true;
+    this._setFindReplaceRowVisible(false);
+    this.findBarEl?.classList.add('visible');
+
+    const sel = this._getSingleLineSelection();
+    if (sel && this.findInputEl) {
+      this.findInputEl.value = sel;
+    }
+    this._updateFindMatches({ scroll: true, select: false });
+    if (this.findInputEl) {
+      this.findInputEl.focus();
+      this.findInputEl.select();
+    }
+  }
+
+  openReplace() {
+    if (this.mode === 'view') {
+      this.openFind();
+      return;
+    }
+    if (this.gotoVisible) this.closeGoToLine({ restoreFocus: false });
+    this._hideAutocomplete();
+    this.findVisible = true;
+    this._setFindReplaceRowVisible(true);
+    this.findBarEl?.classList.add('visible');
+
+    const sel = this._getSingleLineSelection();
+    if (sel && this.findInputEl) {
+      this.findInputEl.value = sel;
+    }
+    this._updateFindMatches({ scroll: true, select: false });
+
+    if (!sel && this.findInputEl?.value && this.replaceInputEl) {
+      this.replaceInputEl.focus();
+      this.replaceInputEl.select();
+    } else if (this.findInputEl) {
+      this.findInputEl.focus();
+      this.findInputEl.select();
+    }
+  }
+
+  closeFind({ restoreFocus = true } = {}) {
+    if (!this.findVisible) return;
+    this.findVisible = false;
+    this.findReplaceVisible = false;
+    this.findMatches = [];
+    this.findActiveIdx = -1;
+    this.findBarEl?.classList.remove('visible', 'has-replace');
+    if (this.findLayerEl) this.findLayerEl.innerHTML = '';
+    if (restoreFocus && this.mode === 'edit' && this.textareaEl) {
+      this.textareaEl.focus({ preventScroll: true });
+    }
+  }
+
+  _updateFindMatches({ scroll = false, select = false, preferFromOffset = null } = {}) {
+    const query = this.findInputEl?.value || '';
+    this.findMatches = [];
+    this.findActiveIdx = -1;
+
+    if (query.length > 0) {
+      const haystack = this.findCaseSensitive ? this.value : this.value.toLowerCase();
+      const needle = this.findCaseSensitive ? query : query.toLowerCase();
+      const qLen = needle.length;
+      let idx = haystack.indexOf(needle, 0);
+      while (idx !== -1) {
+        this.findMatches.push({ start: idx, end: idx + qLen });
+        idx = haystack.indexOf(needle, idx + qLen);
+      }
+
+      if (this.findMatches.length > 0) {
+        const anchor =
+          preferFromOffset != null
+            ? preferFromOffset
+            : this.mode === 'edit'
+              ? (this.textareaEl.selectionStart || 0)
+              : this._lineColToOffset(this.activeLine, 1);
+        let best = this.findMatches.findIndex((m) => m.start >= anchor);
+        if (best === -1) best = 0;
+        this.findActiveIdx = best;
+      }
+    }
+
+    this._updateFindCounter();
+    if (this.findActiveIdx !== -1 && (scroll || select)) {
+      this._selectFindMatch(this.findActiveIdx, { scroll, select });
+    } else {
+      this._renderFindHighlights();
+    }
+  }
+
+  _updateFindCounter() {
+    const query = this.findInputEl?.value || '';
+    const count = this.findMatches.length;
+    if (this.findCountEl) {
+      if (!query) {
+        this.findCountEl.textContent = '';
+        this.findCountEl.classList.remove('is-empty');
+      } else if (count === 0) {
+        this.findCountEl.textContent = '0 matches';
+        this.findCountEl.classList.add('is-empty');
+      } else {
+        this.findCountEl.textContent = `${this.findActiveIdx + 1} / ${count}`;
+        this.findCountEl.classList.remove('is-empty');
+      }
+    }
+    const noMatches = count === 0;
+    if (this.findPrevBtn) this.findPrevBtn.disabled = noMatches;
+    if (this.findNextBtn) this.findNextBtn.disabled = noMatches;
+    if (this.replaceBtn) this.replaceBtn.disabled = noMatches || this.mode === 'view';
+    if (this.replaceAllBtn) this.replaceAllBtn.disabled = noMatches || this.mode === 'view';
+  }
+
+  _selectFindMatch(idx, { scroll = true, select = true, focusEditor = false } = {}) {
+    if (idx < 0 || idx >= this.findMatches.length) return false;
+    this.findActiveIdx = idx;
+    const match = this.findMatches[idx];
+    const { line, col } = this._offsetToLineCol(match.start);
+    const matchLen = Math.max(1, match.end - match.start);
+
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const vpW = this.viewportEl?.clientWidth || 0;
+    const vpH = this.viewportEl?.clientHeight || 0;
+
+    let targetTop = scroller.scrollTop;
+    let targetLeft = scroller.scrollLeft;
+
+    if (scroll && vpH > 0) {
+      if (!this._isLineComfortablyVisible(line)) {
+        targetTop = Math.max(0, (line - 1) * LINE_HEIGHT - vpH * 0.35);
+      }
+      const matchLeft = PAD_LEFT + (col - 1) * this.charWidth;
+      const matchRight = matchLeft + matchLen * this.charWidth;
+      if (vpW > 80) {
+        if (matchLeft < targetLeft + 24) {
+          targetLeft = Math.max(0, matchLeft - 32);
+        } else if (matchRight > targetLeft + vpW - 32) {
+          targetLeft = Math.max(0, matchRight - vpW + 48);
+        }
+      }
+    }
+
+    if (this.mode === 'view') {
+      this.activeLine = line;
+      this.activeCol = col;
+      if (scroll) {
+        this.highlightEl.scrollTop = targetTop;
+        this.highlightEl.scrollLeft = targetLeft;
+        this.gutterEl.scrollTop = targetTop;
+      }
+      this.render();
+    } else {
+      if (select) {
+        if (focusEditor) {
+          this.textareaEl.focus({ preventScroll: true });
+        }
+        this.textareaEl.setSelectionRange(match.start, match.end);
+        this._updateCursorMetrics();
+      }
+      if (scroll) {
+        this.textareaEl.scrollTop = targetTop;
+        this.textareaEl.scrollLeft = targetLeft;
+      }
+      this.render();
+      this._syncScroll();
+      if (scroll && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          this.textareaEl.scrollTop = targetTop;
+          this.textareaEl.scrollLeft = targetLeft;
+          this._syncScroll();
+        });
+      }
+    }
+
+    this._updateFindCounter();
+    this._renderFindHighlights();
+    return true;
+  }
+
+  _renderFindHighlights() {
+    if (!this.findLayerEl) return;
+    if (!this.findVisible || this.findMatches.length === 0) {
+      this.findLayerEl.innerHTML = '';
+      return;
+    }
+
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const st = scroller.scrollTop || 0;
+    const sl = scroller.scrollLeft || 0;
+    const vpH = this.viewportEl?.clientHeight || 600;
+    const cw = Math.max(4, this.charWidth);
+
+    // Build line start offsets once for fast O(log N) offset->(line, col)
+    const lineStarts = [0];
+    for (let i = 0; i < this.value.length; i++) {
+      if (this.value.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    const offsetToLC = (off) => {
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid] <= off) lo = mid;
+        else hi = mid - 1;
+      }
+      return { line: lo + 1, col: off - lineStarts[lo] + 1 };
+    };
+
+    const parts = [];
+    for (let i = 0; i < this.findMatches.length; i++) {
+      const m = this.findMatches[i];
+      const { line, col } = offsetToLC(m.start);
+      const top = PAD_TOP + (line - 1) * LINE_HEIGHT - st;
+      if (top + LINE_HEIGHT < 0 || top > vpH) continue;
+      const left = PAD_LEFT + (col - 1) * cw - sl;
+      const width = Math.max(4, (m.end - m.start) * cw);
+      const curCls = i === this.findActiveIdx ? ' is-current' : '';
+      parts.push(
+        `<div class="ef-match-box${curCls}" style="top:${Math.round(top)}px;left:${Math.round(left)}px;width:${Math.round(width)}px;height:${LINE_HEIGHT}px;"></div>`
+      );
+    }
+    this.findLayerEl.innerHTML = parts.join('');
+  }
+
+  findNext() {
+    if (this.findMatches.length === 0) {
+      this._updateFindMatches({ scroll: true, select: true });
+      return this.findMatches.length > 0;
+    }
+    const nextIdx = (this.findActiveIdx + 1) % this.findMatches.length;
+    return this._selectFindMatch(nextIdx, { scroll: true, select: true });
+  }
+
+  findPrev() {
+    if (this.findMatches.length === 0) {
+      this._updateFindMatches({ scroll: true, select: true });
+      return this.findMatches.length > 0;
+    }
+    const prevIdx =
+      (this.findActiveIdx - 1 + this.findMatches.length) % this.findMatches.length;
+    return this._selectFindMatch(prevIdx, { scroll: true, select: true });
+  }
+
+  replaceCurrent() {
+    if (this.mode === 'view') return false;
+    if (this.findMatches.length === 0) {
+      this._updateFindMatches({ scroll: false, select: false });
+      if (this.findMatches.length === 0) return false;
+    }
+
+    const idx = this.findActiveIdx >= 0 && this.findActiveIdx < this.findMatches.length
+      ? this.findActiveIdx
+      : 0;
+    const match = this.findMatches[idx];
+    const replacement = this.replaceInputEl?.value ?? '';
+
+    this._pushUndoSnapshot(
+      this.value,
+      this.textareaEl.selectionStart || match.start,
+      this.textareaEl.selectionEnd || match.end,
+      { force: true }
+    );
+    this._exitTabSession(false);
+    this._hideAutocomplete();
+
+    const newVal =
+      this.value.slice(0, match.start) + replacement + this.value.slice(match.end);
+    const nextCaret = match.start + replacement.length;
+
+    this.value = newVal;
+    this.lastValue = newVal;
+    this.textareaEl.value = newVal;
+    this.programCtx = extractProgramContext(newVal);
+    this.textareaEl.setSelectionRange(nextCaret, nextCaret);
+    this._updateCursorMetrics();
+    this.render();
+
+    this._updateFindMatches({
+      scroll: true,
+      select: true,
+      preferFromOffset: nextCaret,
+    });
+    this.onChange(this.value, this.programCtx);
+    return true;
+  }
+
+  replaceAll() {
+    if (this.mode === 'view') return 0;
+    if (this.findMatches.length === 0) {
+      this._updateFindMatches({ scroll: false, select: false });
+      if (this.findMatches.length === 0) return 0;
+    }
+
+    const replacement = this.replaceInputEl?.value ?? '';
+    const count = this.findMatches.length;
+    const prevSelStart = this.textareaEl.selectionStart || 0;
+    const prevSelEnd = this.textareaEl.selectionEnd || prevSelStart;
+
+    this._pushUndoSnapshot(this.value, prevSelStart, prevSelEnd, { force: true });
+    this._exitTabSession(false);
+    this._hideAutocomplete();
+
+    let out = '';
+    let prev = 0;
+    for (const m of this.findMatches) {
+      out += this.value.slice(prev, m.start) + replacement;
+      prev = m.end;
+    }
+    out += this.value.slice(prev);
+
+    this.value = out;
+    this.lastValue = out;
+    this.textareaEl.value = out;
+    this.programCtx = extractProgramContext(out);
+
+    const clamped = Math.min(prevSelStart, out.length);
+    this.textareaEl.setSelectionRange(clamped, clamped);
+    this._updateCursorMetrics();
+    this.render();
+    this._updateFindMatches({ scroll: false, select: false });
+    this.onChange(this.value, this.programCtx);
+    return count;
+  }
+
+  /* ===== GO TO LINE MINI-BAR ===== */
+
+  openGoToLine() {
+    if (this.findVisible) this.closeFind({ restoreFocus: false });
+    this._hideAutocomplete();
+    this.gotoVisible = true;
+    this.gotoBarEl?.classList.add('visible');
+
+    const totalLines = this.value.split('\n').length;
+    if (this.gotoInputEl) {
+      this.gotoInputEl.placeholder = `line or line:col (1–${totalLines})`;
+      this.gotoInputEl.value = `${this.activeLine}:${this.activeCol}`;
+      this.gotoInputEl.classList.remove('is-invalid');
+      this.gotoInputEl.focus();
+      this.gotoInputEl.select();
+    }
+    this._updateGoToLineHint();
+  }
+
+  closeGoToLine({ restoreFocus = true } = {}) {
+    if (!this.gotoVisible) return;
+    this.gotoVisible = false;
+    this.gotoBarEl?.classList.remove('visible');
+    if (restoreFocus && this.mode === 'edit' && this.textareaEl) {
+      this.textareaEl.focus({ preventScroll: true });
+    }
+  }
+
+  _parseGoToLineInput(raw) {
+    const cleaned = String(raw || '').trim().replace(/^:/, '');
+    if (!cleaned) return { empty: true };
+    const m = cleaned.match(/^(\d+)(?:\s*[:,]\s*(\d+))?$/);
+    if (!m) return { invalid: true };
+    const lines = this.value.split('\n');
+    const maxLine = lines.length;
+    const line = Math.max(1, Math.min(parseInt(m[1], 10), maxLine));
+    const maxCol = lines[line - 1].length + 1;
+    const col = m[2] ? Math.max(1, Math.min(parseInt(m[2], 10), maxCol)) : 1;
+    return { line, col, maxLine };
+  }
+
+  _updateGoToLineHint() {
+    if (!this.gotoHintEl || !this.gotoInputEl) return;
+    const totalLines = this.value.split('\n').length;
+    const parsed = this._parseGoToLineInput(this.gotoInputEl.value);
+    if (parsed.empty) {
+      this.gotoInputEl.classList.remove('is-invalid');
+      this.gotoHintEl.classList.remove('is-error');
+      this.gotoHintEl.textContent = `1–${totalLines} · Current: Ln ${this.activeLine}, Col ${this.activeCol}`;
+    } else if (parsed.invalid) {
+      this.gotoInputEl.classList.add('is-invalid');
+      this.gotoHintEl.classList.add('is-error');
+      this.gotoHintEl.textContent = 'Enter line or line:col (e.g. 42 or 42:8)';
+    } else {
+      this.gotoInputEl.classList.remove('is-invalid');
+      this.gotoHintEl.classList.remove('is-error');
+      this.gotoHintEl.textContent = `→ Ln ${parsed.line}, Col ${parsed.col} (of ${totalLines})`;
+    }
+  }
+
+  _submitGoToLine() {
+    if (!this.gotoInputEl) return false;
+    const parsed = this._parseGoToLineInput(this.gotoInputEl.value);
+    if (parsed.empty || parsed.invalid) {
+      this._updateGoToLineHint();
+      this.gotoInputEl.focus();
+      return false;
+    }
+
+    this._navBackStack.push(this._currentNavLocation());
+    if (this._navBackStack.length > 50) this._navBackStack.shift();
+    this._navForwardStack = [];
+
+    this.closeGoToLine({ restoreFocus: false });
+    const offset = this._lineColToOffset(parsed.line, parsed.col);
+    this._navigateToLocation(
+      {
+        line: parsed.line,
+        col: parsed.col,
+        start: offset,
+        end: offset,
+        scrollTop: null,
+      },
+      { flash: true }
+    );
+    return true;
+  }
+
+  /* ===== TOGGLE LINE COMMENT (Ctrl+/) ===== */
+
+  toggleComment() {
+    if (this.mode === 'view') return false;
+    const s0 = this.textareaEl.selectionStart || 0;
+    const s1 = this.textareaEl.selectionEnd || s0;
+    const res = toggleClearNCComment(this.value, s0, s1);
+    if (!res.changed) return false;
+
+    this._pushUndoSnapshot(this.value, s0, s1, { force: true });
+    this._exitTabSession(false);
+    this._hideAutocomplete();
+
+    const keepTop = this.textareaEl.scrollTop;
+    const keepLeft = this.textareaEl.scrollLeft;
+
+    this.value = res.value;
+    this.lastValue = res.value;
+    this.textareaEl.value = res.value;
+    this.programCtx = extractProgramContext(res.value);
+
+    this.textareaEl.focus({ preventScroll: true });
+    this.textareaEl.setSelectionRange(res.selectionStart, res.selectionEnd);
+    this.textareaEl.scrollTop = keepTop;
+    this.textareaEl.scrollLeft = keepLeft;
+
+    this._updateCursorMetrics();
+    this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
+    this.onChange(this.value, this.programCtx);
+    return true;
+  }
+
+  /* ===== AUTO-FORMAT / AUTO-INDENT (Shift+Alt+F) ===== */
+
+  formatDocument() {
+    if (this.mode === 'view') return false;
+    const formatted = formatClearNCSource(this.value);
+    if (formatted === this.value) return false;
+
+    const s0 = this.textareaEl.selectionStart || 0;
+    const s1 = this.textareaEl.selectionEnd || s0;
+    const keepTop = this.textareaEl.scrollTop;
+    const keepLeft = this.textareaEl.scrollLeft;
+
+    // Preserve cursor relative to non-whitespace content on the same line
+    const oldLines = this.value.split('\n');
+    const newLines = formatted.split('\n');
+    const mapOffset = (off) => {
+      const { line, col } = this._offsetToLineCol(off);
+      const li = Math.max(0, Math.min(line - 1, newLines.length - 1));
+      const oldLine = oldLines[li] || '';
+      const newLine = newLines[li] || '';
+      const oldWs = (oldLine.match(/^[ \t]*/) || [''])[0].length;
+      const newWs = (newLine.match(/^[ \t]*/) || [''])[0].length;
+      const oldCol0 = col - 1;
+      const newCol0 =
+        oldCol0 <= oldWs
+          ? Math.min(oldCol0, newWs)
+          : Math.max(0, Math.min(oldCol0 - oldWs + newWs, newLine.length));
+      let base = 0;
+      for (let i = 0; i < li; i++) base += newLines[i].length + 1;
+      return base + newCol0;
+    };
+
+    const nextS0 = mapOffset(s0);
+    const nextS1 = s1 === s0 ? nextS0 : Math.max(nextS0, mapOffset(s1));
+
+    this._pushUndoSnapshot(this.value, s0, s1, { force: true });
+    this._exitTabSession(false);
+    this._hideAutocomplete();
+
+    this.value = formatted;
+    this.lastValue = formatted;
+    this.textareaEl.value = formatted;
+    this.programCtx = extractProgramContext(formatted);
+
+    this.textareaEl.focus({ preventScroll: true });
+    this.textareaEl.setSelectionRange(nextS0, nextS1);
+    this.textareaEl.scrollTop = keepTop;
+    this.textareaEl.scrollLeft = keepLeft;
+
+    this._updateCursorMetrics();
+    this.render();
+    if (this.findVisible) {
+      this._updateFindMatches({ scroll: false, select: false });
+    }
+    this.onChange(this.value, this.programCtx);
+    return true;
+  }
+
+  /* ===== PER-FILE VIEW STATE (MULTI-TAB SUPPORT) ===== */
+
+  getViewState() {
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    return {
+      selectionStart: this.textareaEl?.selectionStart || 0,
+      selectionEnd: this.textareaEl?.selectionEnd || 0,
+      scrollTop: scroller?.scrollTop || 0,
+      scrollLeft: scroller?.scrollLeft || 0,
+    };
+  }
+
+  setViewState(state, { focus = false } = {}) {
+    if (!state || typeof state !== 'object') return;
+    const maxLen = this.value.length;
+    const s0 = Math.max(0, Math.min(Number(state.selectionStart) || 0, maxLen));
+    const s1 = Math.max(s0, Math.min(Number(state.selectionEnd) || s0, maxLen));
+    const scrollTop = Math.max(0, Number(state.scrollTop) || 0);
+    const scrollLeft = Math.max(0, Number(state.scrollLeft) || 0);
+
+    if (this.mode === 'view') {
+      const { line, col } = this._offsetToLineCol(s0);
+      this.activeLine = line;
+      this.activeCol = col;
+      this.highlightEl.scrollTop = scrollTop;
+      this.highlightEl.scrollLeft = scrollLeft;
+      this.gutterEl.scrollTop = scrollTop;
+      this.render();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          this.highlightEl.scrollTop = scrollTop;
+          this.highlightEl.scrollLeft = scrollLeft;
+          this.gutterEl.scrollTop = scrollTop;
+          if (this.findVisible) this._renderFindHighlights();
+        });
+      }
+      return;
+    }
+
+    if (focus) {
+      this.textareaEl.focus({ preventScroll: true });
+    }
+    this.textareaEl.setSelectionRange(s0, s1);
+    this.textareaEl.scrollTop = scrollTop;
+    this.textareaEl.scrollLeft = scrollLeft;
+    this._updateCursorMetrics();
+    this.render();
+    this._syncScroll();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        this.textareaEl.scrollTop = scrollTop;
+        this.textareaEl.scrollLeft = scrollLeft;
+        this._syncScroll();
+      });
+    }
+  }
+
+  /* ===== DIAGNOSTIC NAVIGATION (F8 / Shift+F8) ===== */
+
+  jumpToNextDiagnostic(dir = 1) {
+    const entries = [];
+    const seen = new Set();
+    for (const d of this.diagnostics) {
+      const line = Number(d?.span?.line);
+      if (!line || line < 1) continue;
+      const col = Math.max(1, Number(d?.span?.col || d?.span?.column) || 1);
+      const key = `${line}:${col}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({ diag: d, line, col });
+    }
+    if (entries.length === 0) return null;
+
+    entries.sort((a, b) => a.line - b.line || a.col - b.col);
+
+    const curLine = this.activeLine || 1;
+    const curCol = this.activeCol || 1;
+    let target = null;
+
+    if (dir >= 0) {
+      target =
+        entries.find(
+          (e) => e.line > curLine || (e.line === curLine && e.col > curCol)
+        ) || entries[0];
+    } else {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e.line < curLine || (e.line === curLine && e.col < curCol)) {
+          target = e;
+          break;
+        }
+      }
+      if (!target) target = entries[entries.length - 1];
+    }
+
+    this._navBackStack.push(this._currentNavLocation());
+    if (this._navBackStack.length > 50) this._navBackStack.shift();
+    this._navForwardStack = [];
+
+    const offset = this._lineColToOffset(target.line, target.col);
+    this._navigateToLocation(
+      {
+        line: target.line,
+        col: target.col,
+        start: offset,
+        end: offset,
+        scrollTop: null,
+      },
+      { flash: true }
+    );
+    return target.diag;
   }
 
   /* ===== COORDINATE & RENDER HELPERS ===== */

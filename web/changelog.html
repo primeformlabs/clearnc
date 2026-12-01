@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.11.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.12.0" />
 </head>
 <body>
 
@@ -26,7 +26,7 @@
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span class="brand-mark" aria-hidden="true">NC</span>
         <span>ClearNC</span>
-        <span class="brand-tag">v0.11.0</span>
+        <span class="brand-tag">v0.12.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -76,7 +76,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.11.0
+            Release Notes &middot; ClearNC v0.12.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -92,7 +92,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 12 of 12 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 13 of 13 releases</span>
         </div>
       </div>
     </section>
@@ -134,8 +134,66 @@
           </article>
           -->
 
-          <!-- ===== v0.11.0 (LATEST): Global CNC Controllers & Machines Expansion (42 Machines, 15 OEMs, 7 Dialects) ===== -->
-          <article id="v0.11.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.12.0 (LATEST): 55 Verified Machines (Wave 2: Okuma/Brother/HMC), Local-First Studio IDE, Opt-In Review & Drill Depth Safety ===== -->
+          <article id="v0.12.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.12.0" target="_blank" rel="noopener noreferrer">v0.12.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Wave 2 Controllers, Local-First Studio IDE &amp; Safety Hardening</span>
+                  <h2>55 Verified CNC Machines (Okuma OSP &amp; Brother Speedio), Local-First Studio IDE &amp; All-Flavor Drill Depth Safety</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.12.0 highlights">
+                <span class="metric-chip">Verified Catalog: <strong>55 Machines (17 OEMs)</strong></span>
+                <span class="metric-chip">Native Dialects: <strong>9 Controller Families</strong></span>
+                <span class="metric-chip">Studio Privacy: <strong>100% Browser-Local Storage</strong></span>
+                <span class="metric-chip">WASM Gate: <strong>55/55 Machines &middot; 0 Gouges</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>55 Controller-Verified CNC Machines Across 17 OEMs &amp; 9 Native Dialects (Wave 2):</strong> Added full <strong>Okuma OSP-P300/P500</strong> support across all 4 flavors (native <code>.min</code> output for <code>GENOS M560-V</code>, <code>MU-5000V</code>, <code>LB3000 EX II</code>, and <code>MULTUS U3000</code> with <code>G15 H</code>, <code>G56 H</code>/<code>G53</code>, <code>G131</code>/<code>G130</code>, <code>G71 Z</code>+<code>G284</code>, <code>CALL OO88</code>, <code>G169</code>/<code>G170</code>, 6-digit <code>T</code>, <code>G71</code> threading, <code>G140</code>/<code>G141</code>, and <code>M02</code>), <strong>Brother SPEEDIO S700Xd1</strong> (native <code>G77</code>/<code>G78</code> pitch-sync rigid tap strictly rejecting <code>F</code> &amp; <code>M29</code>, plus <code>M298</code>/<code>M299</code>), <strong>Makino a51nx</strong> 4-axis HMC (<code>hmc_4axis_b</code>), and 7 Siemens 828D / Mitsubishi M80 regional variants.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Full Local-First CNC Studio IDE &amp; Privacy Guarantee:</strong> Added a collapsible <em>My Programs</em> &amp; <em>Built-in Examples</em> workspace sidebar (IndexedDB with localStorage fallback storing strictly <code>.cnc</code> source &amp; per-file settings — never stale compiled NC), multi-file editor tabs, Find &amp; Replace (<code>Ctrl+F</code>/<code>Ctrl+H</code>), Go to Line (<code>Ctrl+G</code>), Toggle Comment (<code>Ctrl+/</code>), Auto-Format (<code>Shift+Alt+F</code>), Import / Drag-and-Drop <code>.cnc</code>, Workspace Backup/Restore, optional Chrome/Edge Local Folder Sync, and a clear 100% browser-local privacy guarantee.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Opt-In &ldquo;Submit Failed Program for Review&rdquo; &amp; G-Code Export Safety Guard:</strong> When compilation errors, simulated crashes, or part gouges occur, engineers can inspect an explicit opt-in review modal generating a pre-filled GitHub Issue or downloadable <code>.md</code> report — and downloading unverified <code>.nc</code>/<code>.mpf</code>/<code>.min</code> G-code now prompts a clear safety warning before export.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>All-Flavor Drill <code>max_depth</code> &amp; Tool <code>reach</code> Safety Hardening:</strong> Fixed <code>reach</code> shadowing <code>max_depth</code> across 3-axis and 5-axis drilling, added recessed-pocket holder immersion checks (<code>z_top &lt; 0</code>) plus effective breakthrough depth validation, and added complete <code>max_depth</code> &amp; <code>reach</code> safety enforcement for Mill-Turn centerline and live-tool operations.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Full Safety &amp; Zero-Regression Gate Across 55 Machines:</strong> All 156+ Rust tests (including <code>tool_depth_safety</code>, <code>wave1_machines</code>, <code>wave2_machines</code>, <code>machine_architecture</code>, <code>gouge_verifier</code>, and 9/9 legacy golden controller hashes) pass with 0 compiler warnings, and the rebuilt <code>v0.12.0</code> release WebAssembly passes 55/55 machines and 14/14 examples with 0 errors, 0 crashes, and 0 gouges.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html">Open Local-First Studio &rarr;</a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=drive_hub_integrex_i200st">Try Okuma MULTUS &rarr;</a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.12.0" target="_blank" rel="noopener noreferrer">GitHub Release v0.12.0 &nearr;</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.11.0: Global CNC Controllers & Machines Expansion (42 Machines, 15 OEMs, 7 Dialects) ===== -->
+          <article id="v0.11.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.11.0" target="_blank" rel="noopener noreferrer">v0.11.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Nov 30, 2026</span>
@@ -149,7 +207,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Global CNC Controllers &amp; Machines Expansion (Wave 1)</span>
+                  <span class="release-kicker">Global CNC Controllers &amp; Machines Expansion (Wave 1)</span>
                   <h2>42 Controller-Verified CNC Machines Across 15 OEMs &amp; 7 Native Dialects + Studio 40+ Picker</h2>
                 </div>
               </div>
@@ -752,7 +810,7 @@
             <span class="brand-mark" aria-hidden="true">NC</span>
             <span>ClearNC</span>
           </span>
-          <span>v0.11.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.12.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -767,6 +825,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.11.0"></script>
+  <script src="./landing.js?v=0.12.0"></script>
 </body>
 </html>

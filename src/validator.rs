@@ -690,24 +690,39 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             );
                         }
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]);
+                        let eff_depth = depth.unwrap_or(20.0).max(0.0);
                         let max_depth = q_val(tool.get("max_depth"), &[Dimension::Length]);
-                        if let (Some(d), Some(md)) = (depth, max_depth) {
-                            if d > md + 1e-6 {
+                        if let Some(md) = max_depth {
+                            if eff_depth > md + 1e-6 {
                                 report.add_error(
                                     "CNC-L08",
                                     "tool_depth_exceeded",
-                                    format!("'{}' depth ({d}mm) exceeds tool '{tool_name}' max_depth ({md}mm).", op.kind),
+                                    format!("'{}' depth ({eff_depth:.2}mm) exceeds tool '{tool_name}' max_depth ({md:.2}mm).", op.kind),
                                     Some(op.span),
                                     Some(s_title),
                                     Some(st_title),
-                                    None,
+                                    Some("Use a deeper-rated hole tool or reduce hole depth."),
+                                );
+                            }
+                        }
+                        let reach = q_val(tool.get("reach"), &[Dimension::Length])
+                            .or_else(|| q_val(tool.get("max_reach"), &[Dimension::Length]));
+                        if let Some(r) = reach {
+                            if eff_depth > r + 1e-6 {
+                                report.add_error(
+                                    "CNC-L08",
+                                    "tool_reach_exceeded",
+                                    format!("'{}' depth ({eff_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).", op.kind),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use a longer-reach tool or reduce hole depth."),
                                 );
                             }
                         }
                         if let Some(td) = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]) {
                             if op.kind != "tap" {
-                                let d = depth.unwrap_or(20.0).max(0.0);
-                                bore_profile.add_axial_hole(current_front_z.max(0.0), -d, td);
+                                bore_profile.add_axial_hole(current_front_z.max(0.0), -eff_depth, td);
                             }
                         }
                     }
@@ -1162,6 +1177,50 @@ fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
     }
 }
 
+/// Compute `(local_cut_depth, effective_z_top, effective_z_bottom, total_immersion)` for a
+/// milling or hole operation.
+///
+/// - `local_cut_depth` is the axial depth of the feature itself (checked against `max_depth` and `flute_len`).
+/// - `total_immersion` is `(0.0 - effective_z_bottom).max(local_cut_depth)` (checked against `reach`
+///   to catch tool-holder collisions when machining or drilling inside recessed pockets where `z_top < 0`).
+fn compute_op_depth_and_immersion(
+    op: &ExpandedOp,
+    default_hole_depth: f64,
+) -> (f64, f64, f64, f64) {
+    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
+    let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
+    let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
+    let is_hole_op = matches!(
+        op.kind.as_str(),
+        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+    );
+
+    if op.kind == "face_mill" {
+        let from_z = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(0.0) + op.transform.dz;
+        let to_z = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0) + op.transform.dz;
+        let cut_depth = (from_z - to_z).max(0.0);
+        let immersion = (0.0 - to_z).max(cut_depth);
+        return (cut_depth, from_z, to_z, immersion);
+    }
+
+    let cut_depth = match (z_top, z_bot) {
+        (Some(zt), Some(zb)) => (zt - zb).max(0.0),
+        (None, Some(zb)) => (0.0 - zb).max(0.0),
+        _ => match depth_f {
+            Some(d) => d.max(0.0),
+            None if is_hole_op => default_hole_depth,
+            None => 0.0,
+        },
+    };
+    let eff_z_top = z_top.unwrap_or(0.0) + op.transform.dz;
+    let eff_z_bot = match z_bot {
+        Some(zb) => zb + op.transform.dz,
+        None => eff_z_top - cut_depth,
+    };
+    let total_immersion = (0.0 - eff_z_bot).max(cut_depth);
+    (cut_depth, eff_z_top, eff_z_bot, total_immersion)
+}
+
 fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
     let mut published_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
     let mut setup_pockets: HashMap<usize, Vec<SetupPocketBBox>> = HashMap::new();
@@ -1612,10 +1671,8 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
                 let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
                 let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
-                let mut cut_depth = match (z_top, z_bot) {
-                    (Some(zt), Some(zb)) => zt - zb,
-                    _ => depth_f.unwrap_or(0.0),
-                };
+                let (mut cut_depth, eff_z_top, mut eff_z_bot, mut total_immersion) =
+                    compute_op_depth_and_immersion(op, 10.0);
                 if matches!(op.kind.as_str(), "sampled_surface" | "raw_toolpath") {
                     if let Some(op_rz) = q_val(op.fields.get("retract_z"), &[Dimension::Length]) {
                         for (cname, czone) in &active_clamps {
@@ -1636,6 +1693,8 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         if cut_depth <= 0.0 {
                             cut_depth = (max_z.min(0.0) - min_z).max(-min_z).max(0.0);
                         }
+                        eff_z_bot = min_z;
+                        total_immersion = (0.0 - min_z).max(cut_depth);
                         for (mx, my, mz) in pts {
                             for (cname, czone) in &active_clamps {
                                 if mz < czone.z_top() - 0.05 && czone.contains_xy(mx, my) {
@@ -1787,22 +1846,52 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     }
                 }
 
-                let reach = q_val(tool.get("reach"), &[Dimension::Length])
-                    .or_else(|| q_val(tool.get("max_depth"), &[Dimension::Length]));
-                let flute_len = q_val(tool.get("flute_len"), &[Dimension::Length]);
-                if let Some(r) = reach {
-                    if cut_depth > r + 1e-6 {
+                // Check tool max_depth independently of reach (critical for drills/taps/reamers
+                // that declare both `reach` and a shorter `max_depth`).
+                let max_depth = q_val(tool.get("max_depth"), &[Dimension::Length]);
+                if let Some(md) = max_depth {
+                    if cut_depth > md + 1e-6 {
                         report.add_error(
                             "CNC-M05",
-                            "mill_tool_reach",
-                            format!("Operation '{}' depth ({cut_depth}mm) exceeds tool '{tool_name}' reach ({r}mm).", op.kind),
+                            "mill_tool_max_depth",
+                            format!(
+                                "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' max_depth ({md:.2}mm).",
+                                op.kind
+                            ),
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
-                            None,
+                            Some("Use a deeper-rated hole tool or reduce operation depth."),
                         );
                     }
                 }
+                // Check total immersion below Z=0 against tool reach (catches recessed pocket holder collisions).
+                let reach = q_val(tool.get("reach"), &[Dimension::Length]);
+                if let Some(r) = reach {
+                    if total_immersion > r + 1e-6 {
+                        let msg = if total_immersion > cut_depth + 1e-4 {
+                            format!(
+                                "Operation '{}' total immersion depth ({total_immersion:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will interfere with stock top.",
+                                op.kind
+                            )
+                        } else {
+                            format!(
+                                "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
+                                op.kind
+                            )
+                        };
+                        report.add_error(
+                            "CNC-M05",
+                            "mill_tool_reach",
+                            msg,
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use a longer-reach tool or reduce cut/immersion depth."),
+                        );
+                    }
+                }
+                let flute_len = q_val(tool.get("flute_len"), &[Dimension::Length]);
                 if let Some(fl) = flute_len {
                     if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot")
                         && cut_depth > fl + 1e-6
@@ -2539,29 +2628,64 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 }
 
-                // CNC-5X03: Tool reach / holder clearance vs cut depth
-                let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
-                let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
-                let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
-                let cut_depth = match (z_top, z_bot) {
-                    (Some(zt), Some(zb)) => (zt - zb).max(0.0),
-                    _ => depth_f.unwrap_or(0.0).max(0.0),
-                };
-                let reach = q_val(tool.get("reach"), &[Dimension::Length])
-                    .or_else(|| q_val(tool.get("max_depth"), &[Dimension::Length]));
-                if let Some(r) = reach {
-                    if cut_depth > r + 1e-6 {
+                // CNC-5X03: Tool max_depth, reach (incl. recessed pocket immersion), and flute_len checks
+                let (cut_depth, eff_z_top, eff_z_bot, total_immersion) =
+                    compute_op_depth_and_immersion(op, 10.0);
+                if let Some(md) = q_val(tool.get("max_depth"), &[Dimension::Length]) {
+                    if cut_depth > md + 1e-6 {
                         report.add_error(
                             "CNC-5X03",
-                            "holder_reach_exceeded",
+                            "mill5_tool_max_depth",
                             format!(
-                                "Operation '{}' cut depth ({cut_depth:.2}mm) exceeds tool '{}' reach ({r:.2}mm) — tool holder will collide with part.",
-                                op.kind, tool_name
+                                "Operation '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' max_depth ({md:.2}mm).",
+                                op.kind
                             ),
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
-                            Some("Use a longer-reach tool or reduce cut depth."),
+                            Some("Use a deeper-rated hole tool or reduce hole depth."),
+                        );
+                    }
+                }
+                if let Some(r) = q_val(tool.get("reach"), &[Dimension::Length]) {
+                    if total_immersion > r + 1e-6 {
+                        let msg = if total_immersion > cut_depth + 1e-4 {
+                            format!(
+                                "Operation '{}' total immersion depth ({total_immersion:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will collide with part.",
+                                op.kind
+                            )
+                        } else {
+                            format!(
+                                "Operation '{}' cut depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will collide with part.",
+                                op.kind
+                            )
+                        };
+                        report.add_error(
+                            "CNC-5X03",
+                            "holder_reach_exceeded",
+                            msg,
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use a longer-reach tool or reduce cut/immersion depth."),
+                        );
+                    }
+                }
+                if let Some(fl) = q_val(tool.get("flute_len"), &[Dimension::Length]) {
+                    if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot")
+                        && cut_depth > fl + 1e-6
+                    {
+                        report.add_error(
+                            "CNC-5X03",
+                            "mill5_flute_length",
+                            format!(
+                                "Operation '{}' full wall depth ({cut_depth:.2}mm) exceeds '{tool_name}' flute_len ({fl:.2}mm).",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use a longer-flute cutter or split into stepped clearance passes."),
                         );
                     }
                 }
@@ -2950,6 +3074,117 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     }
                 }
 
+                // CNC-MT06: Tool max_depth, reach (incl. recessed immersion), and flute_len checks
+                // for all Mill-Turn hole operations (both centerline and live-tool off-center/angled)
+                // and live-tool milling operations.
+                let is_centerline_hole = is_hole_op
+                    && op.work_plane.is_none()
+                    && op.fields.get("at").is_none();
+                if is_centerline_hole {
+                    let eff_depth = q_val(op.fields.get("depth"), &[Dimension::Length])
+                        .unwrap_or(20.0)
+                        .max(0.0);
+                    if let Some(md) = q_val(tool.get("max_depth"), &[Dimension::Length]) {
+                        if eff_depth > md + 1e-6 {
+                            report.add_error(
+                                "CNC-MT06",
+                                "millturn_tool_max_depth",
+                                format!(
+                                    "Centerline '{}' depth ({eff_depth:.2}mm) exceeds tool '{tool_name}' max_depth ({md:.2}mm).",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a deeper-rated hole tool or reduce hole depth."),
+                            );
+                        }
+                    }
+                    if let Some(r) = q_val(tool.get("reach"), &[Dimension::Length])
+                        .or_else(|| q_val(tool.get("max_reach"), &[Dimension::Length]))
+                    {
+                        if eff_depth > r + 1e-6 {
+                            report.add_error(
+                                "CNC-MT06",
+                                "millturn_tool_reach",
+                                format!(
+                                    "Centerline '{}' depth ({eff_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a longer-reach tool or reduce hole depth."),
+                            );
+                        }
+                    }
+                } else if is_mill_op || is_hole_op {
+                    let (cut_depth, eff_z_top, eff_z_bot, total_immersion) =
+                        compute_op_depth_and_immersion(op, 10.0);
+                    if let Some(md) = q_val(tool.get("max_depth"), &[Dimension::Length]) {
+                        if cut_depth > md + 1e-6 {
+                            report.add_error(
+                                "CNC-MT06",
+                                "millturn_tool_max_depth",
+                                format!(
+                                    "Live-tool '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' max_depth ({md:.2}mm).",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a deeper-rated tool or reduce operation depth."),
+                            );
+                        }
+                    }
+                    if let Some(r) = q_val(tool.get("reach"), &[Dimension::Length])
+                        .or_else(|| q_val(tool.get("max_reach"), &[Dimension::Length]))
+                    {
+                        if total_immersion > r + 1e-6 {
+                            let msg = if total_immersion > cut_depth + 1e-4 {
+                                format!(
+                                    "Live-tool '{}' total immersion depth ({total_immersion:.2}mm, cutting from Z={eff_z_top:.2}mm to Z={eff_z_bot:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm) — tool holder will interfere with workpiece.",
+                                    op.kind
+                                )
+                            } else {
+                                format!(
+                                    "Live-tool '{}' depth ({cut_depth:.2}mm) exceeds tool '{tool_name}' reach ({r:.2}mm).",
+                                    op.kind
+                                )
+                            };
+                            report.add_error(
+                                "CNC-MT06",
+                                "millturn_tool_reach",
+                                msg,
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a longer-reach tool or reduce cut/immersion depth."),
+                            );
+                        }
+                    }
+                    if let Some(fl) = q_val(tool.get("flute_len"), &[Dimension::Length]) {
+                        if matches!(
+                            op.kind.as_str(),
+                            "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot"
+                        ) && cut_depth > fl + 1e-6
+                        {
+                            report.add_error(
+                                "CNC-MT06",
+                                "millturn_flute_length",
+                                format!(
+                                    "Live-tool '{}' full wall depth ({cut_depth:.2}mm) exceeds '{tool_name}' flute_len ({fl:.2}mm).",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a longer-flute cutter or split into stepped clearance passes."),
+                            );
+                        }
+                    }
+                }
+
                 // Turning profile & jaw clearance checks
                 match op.kind.as_str() {
                     "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" => {
@@ -2998,6 +3233,30 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                         Some(s_title),
                                         Some(st_title),
                                         Some("Add a prior centerline `drill` step wider than `min_bore` before boring."),
+                                    );
+                                }
+                            }
+                            if let Some(mr) = q_val(tool.get("max_reach"), &[Dimension::Length])
+                                .or_else(|| q_val(tool.get("reach"), &[Dimension::Length]))
+                            {
+                                let min_z = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min).unwrap_or(0.0);
+                                let max_z = prof.segments.iter().map(|s| s.z_mm).reduce(f64::max).unwrap_or(0.0);
+                                let bore_depth = if transferred_to_sub {
+                                    (max_z - min_z).abs()
+                                } else {
+                                    min_z.abs()
+                                };
+                                if bore_depth > mr + 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_reach",
+                                        format!(
+                                            "Bore depth ({bore_depth:.2}mm) exceeds boring bar '{tool_name}' max_reach ({mr:.2}mm)."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Use a longer-reach boring bar or reduce bore depth."),
                                     );
                                 }
                             }
