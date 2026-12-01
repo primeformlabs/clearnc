@@ -17,11 +17,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 
+use crate::compiler_mill5::{basis_from_euler_zxz, work_plane_basis};
 use crate::diagnostics::Severity;
 use crate::expander::{
-    EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, ExpandedSetup,
-    Transform2D,
+    EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, ExpandedSetup, Transform2D,
+    WorkPlaneSpec,
 };
+use crate::gcode_verify::lexer::{parse_cycle800_args, parse_okuma_oo88_args};
 use crate::gcode_verify::{GcodeVerifyIssue, PartGougeFinding};
 use crate::lathe_path;
 use crate::motion::{MotionPlan, Move, SetupMotion};
@@ -970,18 +972,31 @@ fn verify_milling_setup_gouges(
         cur_lz = next_lz;
     }
 
-    // Direct G-code replay pass for 3-axis milling: catches post-processor bugs and
-    // hand-edited/tampered G-code moves with exact 1-based NC line numbers.
-    if prog.flavor == "mill_3axis" && !nc_text.is_empty() {
-        replay_mill3_gcode_gouges(
-            prog,
-            exp_setup,
-            sm.index,
-            tool_lookup,
-            program_key,
-            nc_text,
-            &mut worst_map,
-        );
+    // Direct G-code replay pass: catches post-processor bugs and hand-edited/tampered
+    // G-code moves with exact 1-based NC line numbers across 3-axis, 5-axis, and mill-turn.
+    if !nc_text.is_empty() {
+        match prog.flavor.as_str() {
+            "mill_3axis" => replay_mill3_gcode_gouges(
+                prog,
+                exp_setup,
+                sm.index,
+                tool_lookup,
+                program_key,
+                nc_text,
+                &mut worst_map,
+            ),
+            "mill_5axis" | "mill_turn" => replay_tilted_milling_gcode_gouges(
+                prog,
+                exp_setup,
+                sm.index,
+                tool_lookup,
+                program_key,
+                nc_text,
+                prog.flavor == "mill_turn",
+                &mut worst_map,
+            ),
+            _ => {}
+        }
     }
 
     for (_, wg) in worst_map {
@@ -1677,9 +1692,9 @@ fn verify_lathe_setup_gouges(
         cur_z = next_z;
     }
 
-    // Direct G-code replay pass for lathe turning & boring: catches post-processor bugs and
-    // hand-edited/tampered G-code moves with exact 1-based NC line numbers.
-    if prog.flavor == "lathe" && !nc_text.is_empty() {
+    // Direct G-code replay pass for lathe and mill-turn turning/boring: catches post-processor
+    // bugs and hand-edited/tampered G-code moves with exact 1-based NC line numbers.
+    if matches!(prog.flavor.as_str(), "lathe" | "mill_turn") && !nc_text.is_empty() {
         replay_lathe_gcode_gouges(
             prog,
             exp_setup,
@@ -1688,6 +1703,7 @@ fn verify_lathe_setup_gouges(
             &prof_polys,
             program_key,
             nc_text,
+            prog.flavor == "mill_turn",
             &mut worst_map,
         );
     }
@@ -2136,6 +2152,719 @@ fn replay_mill3_gcode_gouges(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActiveGcodePlane {
+    active: bool,
+    origin: [f64; 3],
+    u_m: [f64; 3],
+    v_m: [f64; 3],
+    w_m: [f64; 3],
+    is_dwo: bool,
+}
+
+impl ActiveGcodePlane {
+    fn identity() -> Self {
+        Self {
+            active: false,
+            origin: [0.0, 0.0, 0.0],
+            u_m: [1.0, 0.0, 0.0],
+            v_m: [0.0, 1.0, 0.0],
+            w_m: [0.0, 0.0, 1.0],
+            is_dwo: false,
+        }
+    }
+
+    fn from_basis(origin: [f64; 3], basis: PlaneBasis3D, is_dwo: bool) -> Self {
+        Self {
+            active: true,
+            origin,
+            u_m: basis.0,
+            v_m: basis.1,
+            w_m: basis.2,
+            is_dwo,
+        }
+    }
+
+    fn from_g68_2(origin: [f64; 3], i_deg: f64, j_deg: f64, k_deg: f64) -> Self {
+        Self::from_basis(origin, basis_from_euler_zxz(i_deg, j_deg, k_deg), false)
+    }
+
+    fn from_oo88(origin: [f64; 3], a_deg: f64, b_deg: f64, c_deg: f64) -> Self {
+        Self::from_basis(origin, work_plane_basis(a_deg, b_deg, c_deg), false)
+    }
+
+    fn from_dwo(a_deg: f64, b_deg: f64, c_deg: f64) -> Self {
+        Self::from_basis([0.0, 0.0, 0.0], work_plane_basis(a_deg, b_deg, c_deg), true)
+    }
+
+    #[inline]
+    fn to_global(self, x: f64, y: f64, z: f64) -> [f64; 3] {
+        [
+            self.origin[0] + x * self.u_m[0] + y * self.v_m[0] + z * self.w_m[0],
+            self.origin[1] + x * self.u_m[1] + y * self.v_m[1] + z * self.w_m[1],
+            self.origin[2] + x * self.u_m[2] + y * self.v_m[2] + z * self.w_m[2],
+        ]
+    }
+}
+
+type PlaneBasis3D = ([f64; 3], [f64; 3], [f64; 3]);
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn op_plane_frame(wp: Option<&WorkPlaneSpec>) -> ([f64; 3], PlaneBasis3D) {
+    match wp {
+        Some(w) => (
+            w.origin_mm,
+            work_plane_basis(w.tilt_a_deg, w.tilt_b_deg, w.rotate_c_deg),
+        ),
+        None => (
+            [0.0, 0.0, 0.0],
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+    }
+}
+
+#[inline]
+fn project_global_to_plane(
+    g: [f64; 3],
+    orig: [f64; 3],
+    basis: PlaneBasis3D,
+) -> (f64, f64, f64) {
+    let d = [g[0] - orig[0], g[1] - orig[1], g[2] - orig[2]];
+    (dot3(d, basis.0), dot3(d, basis.1), dot3(d, basis.2))
+}
+
+#[inline]
+fn local_to_global(
+    p: (f64, f64, f64),
+    orig: [f64; 3],
+    basis: PlaneBasis3D,
+) -> [f64; 3] {
+    [
+        orig[0] + p.0 * basis.0[0] + p.1 * basis.1[0] + p.2 * basis.2[0],
+        orig[1] + p.0 * basis.0[1] + p.1 * basis.1[1] + p.2 * basis.2[1],
+        orig[2] + p.0 * basis.0[2] + p.1 * basis.1[2] + p.2 * basis.2[2],
+    ]
+}
+
+/// Select the ops in `step_ops` that belong to `active_plane` for the current tool.
+fn select_plane_ops<'a>(
+    step_ops: &[&'a ExpandedOp],
+    active_plane: &ActiveGcodePlane,
+    move_mid_global: [f64; 3],
+) -> Vec<&'a ExpandedOp> {
+    if !active_plane.active {
+        return step_ops
+            .iter()
+            .copied()
+            .filter(|op| op.work_plane.is_none())
+            .collect();
+    }
+
+    let tilted: Vec<&ExpandedOp> = step_ops
+        .iter()
+        .copied()
+        .filter(|op| op.work_plane.is_some())
+        .collect();
+    if tilted.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect distinct work-plane names present in this step for this tool.
+    let mut distinct_planes: Vec<&WorkPlaneSpec> = Vec::new();
+    for op in &tilted {
+        if let Some(ref wp) = op.work_plane {
+            if !distinct_planes.iter().any(|p| p.name == wp.name) {
+                distinct_planes.push(wp);
+            }
+        }
+    }
+
+    // If only one tilted work plane exists in this step for this tool, match it directly
+    // so both origin shifts and rotary-angle tampers in G68.2/CYCLE800/G254/CALL OO88 are caught.
+    if distinct_planes.len() == 1 {
+        return tilted;
+    }
+
+    // Multiple tilted work planes in the same step (e.g. C0 & C180 wrench flats):
+    // narrow by tool-axis alignment, then by closest origin / plane depth.
+    let mut aligned: Vec<&WorkPlaneSpec> = distinct_planes
+        .into_iter()
+        .filter(|wp| {
+            let (_, _, ow) = work_plane_basis(wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg);
+            dot3(active_plane.w_m, ow) > 0.999
+        })
+        .collect();
+    if aligned.is_empty() {
+        return Vec::new();
+    }
+    if aligned.len() > 1 {
+        aligned.sort_by(|a, b| {
+            let score = |wp: &WorkPlaneSpec| -> f64 {
+                if !active_plane.is_dwo {
+                    let dx = wp.origin_mm[0] - active_plane.origin[0];
+                    let dy = wp.origin_mm[1] - active_plane.origin[1];
+                    let dz = wp.origin_mm[2] - active_plane.origin[2];
+                    dx * dx + dy * dy + dz * dz
+                } else {
+                    let (_, _, ow) = work_plane_basis(wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg);
+                    let d = [
+                        move_mid_global[0] - wp.origin_mm[0],
+                        move_mid_global[1] - wp.origin_mm[1],
+                        move_mid_global[2] - wp.origin_mm[2],
+                    ];
+                    dot3(d, ow).abs()
+                }
+            };
+            score(a).total_cmp(&score(b))
+        });
+    }
+    let chosen_name = aligned[0].name.as_str();
+    tilted
+        .into_iter()
+        .filter(|op| op.work_plane.as_ref().map(|w| w.name.as_str()) == Some(chosen_name))
+        .collect()
+}
+
+/// Direct post-G-code gouge replay for 5-axis (`G68.2`/`CYCLE800`/`G254`/`CALL OO88`)
+/// and mill-turn (`M200` + `G68.2` / `M110` + `CALL OO88`) milling sections.
+#[allow(clippy::too_many_arguments)]
+fn replay_tilted_milling_gcode_gouges(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+    setup_idx: usize,
+    tool_lookup: &HashMap<usize, String>,
+    program_key: &str,
+    nc_text: &str,
+    require_m200_mode: bool,
+    worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
+) {
+    let mut step_index: usize = 0;
+    let mut cur_tool: Option<String> = None;
+    let mut staged_tool: Option<String> = None;
+    let mut motion_mode: i32 = 0;
+    let mut abs_mode = true;
+    let mut mcall_active = false;
+    let mut rtcp_active = false;
+    let mut in_mill_mode = !require_m200_mode;
+    let mut active_plane = ActiveGcodePlane::identity();
+    let mut cur_a = 0.0f64;
+    let mut cur_b = 0.0f64;
+    let mut cur_c = 0.0f64;
+    let mut cur_x = 0.0f64;
+    let mut cur_y = 0.0f64;
+    let mut cur_z = 30.0f64;
+
+    for (line_idx, raw_line) in nc_text.lines().enumerate() {
+        let gcode_line = line_idx + 1;
+        if let Some(st) = parse_step_comment(raw_line) {
+            step_index = st;
+        }
+        let parsed = parse_gouge_line(raw_line);
+        if parsed.is_empty() {
+            continue;
+        }
+
+        let has_supa = parsed.has_siemens_keyword("SUPA");
+        let has_mcall = parsed.has_siemens_keyword("MCALL");
+        let has_trafoof = parsed.has_siemens_keyword("TRAFOOF");
+        let has_diam = parsed.has_siemens_keyword("DIAMON") || parsed.has_siemens_keyword("DIAMOF");
+        if has_trafoof {
+            rtcp_active = false;
+        }
+
+        let mut skip_line =
+            has_supa || has_trafoof || has_diam || parsed.lims.is_some() || parsed.has_okuma_call;
+
+        // Okuma OSP `CALL OO88` tilted work plane activation / cancellation
+        if parsed.has_okuma_call {
+            if let Some((orig, a_deg, b_deg, c_deg, _ph)) = parse_okuma_oo88_args(raw_line) {
+                active_plane = ActiveGcodePlane::from_oo88(orig, a_deg, b_deg, c_deg);
+                motion_mode = 0;
+            } else if raw_line.to_ascii_uppercase().contains("OO88") {
+                active_plane = ActiveGcodePlane::identity();
+                motion_mode = 0;
+            }
+            continue;
+        }
+
+        // Siemens CYCLE800 tilted work plane activation/cancellation (decoded by `_MODE`)
+        if parsed.cycle_calls.iter().any(|c| c == "CYCLE800") {
+            match parse_cycle800_args(raw_line) {
+                Some(Ok((orig, basis))) => {
+                    active_plane = ActiveGcodePlane::from_basis(orig, basis, false);
+                }
+                None => {
+                    active_plane = ActiveGcodePlane::identity();
+                }
+                Some(Err(_)) => {}
+            }
+            motion_mode = 0;
+            skip_line = true;
+        }
+
+        if parsed.cycle_calls.iter().any(|c| c == "TRAORI") {
+            rtcp_active = true;
+            skip_line = true;
+        } else if parsed.cycle_calls.iter().any(|c| is_siemens_drilling_cycle(c)) {
+            if has_mcall {
+                mcall_active = true;
+                motion_mode = 81;
+            }
+            skip_line = true;
+        } else if !parsed.cycle_calls.is_empty() {
+            skip_line = true;
+        } else if has_mcall {
+            mcall_active = false;
+            motion_mode = 80;
+            skip_line = true;
+        }
+
+        let mut is_g68_2 = false;
+        for &(major, minor) in &parsed.g_sub_codes {
+            match (major, minor) {
+                (68, 2) => {
+                    is_g68_2 = true;
+                    skip_line = true;
+                }
+                (43, 4) | (43, 5) => {
+                    rtcp_active = true;
+                    skip_line = true;
+                }
+                (5, 1) | (53, 1) => skip_line = true,
+                (33, 1) | (84, 2) => {
+                    motion_mode = 84;
+                    skip_line = true;
+                }
+                _ => {}
+            }
+        }
+
+        if in_mill_mode {
+            if let Some(ref tname) = parsed.named_tool {
+                if let Some(resolved) = resolve_named_tool(prog, tool_lookup, tname) {
+                    staged_tool = Some(resolved);
+                }
+            }
+        }
+
+        let mut has_m06 = false;
+        let mut has_d_positive = false;
+        let mut activate_dwo = false;
+        let mut cancel_twp = false;
+        let mut x_w: Option<f64> = None;
+        let mut y_w: Option<f64> = None;
+        let mut z_w: Option<f64> = None;
+        let mut a_w: Option<f64> = None;
+        let mut b_w: Option<f64> = None;
+        let mut c_w: Option<f64> = None;
+        let mut i_w: Option<f64> = None;
+        let mut j_w: Option<f64> = None;
+        let mut k_w: Option<f64> = None;
+        let mut r_w: Option<f64> = parsed.cr;
+
+        for &(letter, val) in &parsed.words {
+            match letter {
+                'G' => {
+                    let g = val.round() as i32;
+                    match g {
+                        0..=3 => motion_mode = g,
+                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 70 | 71 | 130 | 131 | 140 | 141
+                        | 187 => {
+                            skip_line = true;
+                        }
+                        49 => {
+                            rtcp_active = false;
+                        }
+                        69 | 255 => {
+                            cancel_twp = true;
+                            skip_line = true;
+                        }
+                        169 | 234 => {
+                            rtcp_active = true;
+                            skip_line = true;
+                        }
+                        170 => {
+                            rtcp_active = false;
+                            skip_line = true;
+                        }
+                        254 => {
+                            activate_dwo = true;
+                            skip_line = true;
+                        }
+                        74 | 77 | 78 | 81..=89 | 274 | 284 => motion_mode = g,
+                        80 => motion_mode = 80,
+                        90 => abs_mode = true,
+                        91 => abs_mode = false,
+                        100 => {
+                            has_m06 = true;
+                            motion_mode = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                'M' => match val.round() as i32 {
+                    6 => has_m06 = true,
+                    29 | 298 | 299 => skip_line = true,
+                    200 | 110 if require_m200_mode => {
+                        in_mill_mode = true;
+                        motion_mode = 0;
+                        skip_line = true;
+                    }
+                    202 | 109 if require_m200_mode => {
+                        in_mill_mode = false;
+                        motion_mode = 0;
+                        active_plane = ActiveGcodePlane::identity();
+                        skip_line = true;
+                    }
+                    _ => {}
+                },
+                'T' => {
+                    if in_mill_mode {
+                        let tnum = val.round().max(0.0) as usize;
+                        if let Some(name) = tool_lookup.get(&tnum) {
+                            staged_tool = Some(name.clone());
+                        }
+                    }
+                }
+                'D' => {
+                    if val > 0.0 {
+                        has_d_positive = true;
+                    }
+                }
+                'X' => x_w = Some(val),
+                'Y' => y_w = Some(val),
+                'Z' => z_w = Some(val),
+                'A' => a_w = Some(val),
+                'B' => b_w = Some(val),
+                'C' => c_w = Some(val),
+                'I' => i_w = Some(val),
+                'J' => j_w = Some(val),
+                'K' => k_w = Some(val),
+                'R' => r_w = Some(val),
+                _ => {}
+            }
+        }
+
+        if in_mill_mode && (has_m06 || (cur_tool.is_none() && has_d_positive)) {
+            if let Some(st) = staged_tool.clone() {
+                cur_tool = Some(st);
+            }
+        }
+
+        if is_g68_2 {
+            active_plane = ActiveGcodePlane::from_g68_2(
+                [x_w.unwrap_or(0.0), y_w.unwrap_or(0.0), z_w.unwrap_or(0.0)],
+                i_w.unwrap_or(0.0),
+                j_w.unwrap_or(0.0),
+                k_w.unwrap_or(0.0),
+            );
+            motion_mode = 0;
+            continue;
+        }
+        if !skip_line {
+            if let Some(a) = a_w {
+                cur_a = a;
+            }
+            if let Some(b) = b_w {
+                cur_b = b;
+            }
+            if let Some(c) = c_w {
+                cur_c = c;
+            }
+        }
+        if activate_dwo {
+            active_plane = ActiveGcodePlane::from_dwo(cur_a, cur_b, cur_c);
+            motion_mode = 0;
+            continue;
+        }
+        if cancel_twp {
+            active_plane = ActiveGcodePlane::identity();
+            motion_mode = 0;
+            continue;
+        }
+
+        if !in_mill_mode || skip_line || rtcp_active || (x_w.is_none() && y_w.is_none() && z_w.is_none()) {
+            continue;
+        }
+
+        let next_x = match x_w {
+            Some(v) => if abs_mode { v } else { cur_x + v },
+            None => cur_x,
+        };
+        let next_y = match y_w {
+            Some(v) => if abs_mode { v } else { cur_y + v },
+            None => cur_y,
+        };
+        let next_z = match z_w {
+            Some(v) => if abs_mode { v } else { cur_z + v },
+            None => cur_z,
+        };
+
+        let has_rotary_move = a_w.is_some() || b_w.is_some() || c_w.is_some();
+        let is_cut = !mcall_active && !has_rotary_move && matches!(motion_mode, 1..=3);
+
+        if is_cut && step_index > 0 {
+            if let Some(step) = exp_setup.steps.iter().find(|s| s.index == step_index) {
+                let tool_ops: Vec<&ExpandedOp> = step
+                    .ops
+                    .iter()
+                    .filter(|op| match cur_tool.as_deref() {
+                        Some(ct) => op.fields.get("tool").and_then(EvalVal::as_str) == Some(ct),
+                        None => true,
+                    })
+                    .collect();
+
+                let mid_g = active_plane.to_global(
+                    0.5 * (cur_x + next_x),
+                    0.5 * (cur_y + next_y),
+                    0.5 * (cur_z + next_z),
+                );
+                let ops = select_plane_ops(&tool_ops, &active_plane, mid_g);
+
+                let all_inside = !ops.is_empty()
+                    && ops
+                        .iter()
+                        .all(|o| matches!(o.kind.as_str(), "pocket" | "rest_pocket" | "profile_inside"));
+                let all_outside = !ops.is_empty() && ops.iter().all(|o| o.kind == "profile_outside");
+
+                if all_inside || all_outside {
+                    let tool_r = cur_tool
+                        .as_deref()
+                        .or_else(|| ops[0].fields.get("tool").and_then(EvalVal::as_str))
+                        .and_then(|n| prog.tools.get(n))
+                        .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                        .map(|d| d * 0.5)
+                        .unwrap_or(0.0);
+
+                    if tool_r > 1e-6 {
+                        let (op_orig, op_basis) = op_plane_frame(ops[0].work_plane.as_ref());
+                        let from_g = active_plane.to_global(cur_x, cur_y, cur_z);
+                        let to_g = active_plane.to_global(next_x, next_y, next_z);
+                        let from_l = project_global_to_plane(from_g, op_orig, op_basis);
+                        let to_l = project_global_to_plane(to_g, op_orig, op_basis);
+
+                        let xy_dist = (to_l.0 - from_l.0).hypot(to_l.1 - from_l.1);
+                        let pure_up_retract = xy_dist < 1e-3 && to_l.2 > from_l.2 + 1e-4;
+
+                        if !pure_up_retract {
+                            let kind = match motion_mode {
+                                2 => "arc_cw",
+                                3 => "arc_ccw",
+                                _ => "linear",
+                            };
+                            let (eff_i, eff_j) = if matches!(motion_mode, 2 | 3)
+                                && i_w.is_none()
+                                && j_w.is_none()
+                            {
+                                if let Some(rv) = r_w {
+                                    match arc_ij_from_radius((cur_x, cur_y), (next_x, next_y), motion_mode == 3, rv) {
+                                        Some((ii, jj)) => (Some(ii), Some(jj)),
+                                        None => (i_w, j_w),
+                                    }
+                                } else {
+                                    (i_w, j_w)
+                                }
+                            } else {
+                                (i_w, j_w)
+                            };
+                            let (loc_i, loc_j) = if matches!(motion_mode, 2 | 3)
+                                && (eff_i.is_some() || eff_j.is_some())
+                            {
+                                let ctr_g = active_plane.to_global(
+                                    cur_x + eff_i.unwrap_or(0.0),
+                                    cur_y + eff_j.unwrap_or(0.0),
+                                    cur_z,
+                                );
+                                let ctr_l = project_global_to_plane(ctr_g, op_orig, op_basis);
+                                (Some(ctr_l.0 - from_l.0), Some(ctr_l.1 - from_l.1))
+                            } else {
+                                (None, None)
+                            };
+
+                            let samples = sample_mill_move_2d(from_l, to_l, kind, loc_i, loc_j);
+
+                            let min_leave_wall = ops
+                                .iter()
+                                .map(|o| q_val(o.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0))
+                                .fold(f64::INFINITY, f64::min);
+                            let min_z_allowed = ops
+                                .iter()
+                                .map(|o| {
+                                    let zt = q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz;
+                                    let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(zt - 5.0) + o.transform.dz;
+                                    let lf = q_val(o.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
+                                    zb + lf
+                                })
+                                .fold(f64::INFINITY, f64::min);
+                            let max_z_top = ops
+                                .iter()
+                                .map(|o| q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz)
+                                .fold(f64::NEG_INFINITY, f64::max);
+
+                            let op_kind_str = ops[0].kind.clone();
+                            let src_line = ops[0].span.line;
+                            let req_clear = tool_r + min_leave_wall;
+
+                            let mut record = |rule: &'static str, depth: f64, sx: f64, sy: f64, sz: f64, msg: String, hint: String| {
+                                if depth <= GOUGE_TOL_MM {
+                                    return;
+                                }
+                                let k = (step_index, op_kind_str.clone(), rule);
+                                if worst_map.get(&k).is_none_or(|c| depth > c.depth_mm) {
+                                    let gpos = local_to_global((sx, sy, sz), op_orig, op_basis);
+                                    worst_map.insert(
+                                        k,
+                                        WorstGouge {
+                                            depth_mm: depth,
+                                            rule,
+                                            message: msg,
+                                            hint,
+                                            setup_index: setup_idx,
+                                            source_line: src_line,
+                                            gcode_line,
+                                            program_key: program_key.into(),
+                                            position_xyz: [
+                                                (gpos[0] * 1000.0).round() / 1000.0,
+                                                (gpos[1] * 1000.0).round() / 1000.0,
+                                                (gpos[2] * 1000.0).round() / 1000.0,
+                                            ],
+                                        },
+                                    );
+                                }
+                            };
+
+                            for &(sx, sy, sz) in &samples {
+                                if sz >= max_z_top - 0.01 {
+                                    continue;
+                                }
+                                if sz < min_z_allowed - GOUGE_TOL_MM {
+                                    let gouge = min_z_allowed - sz;
+                                    record(
+                                        "part_gouge_floor",
+                                        gouge,
+                                        sx,
+                                        sy,
+                                        sz,
+                                        format!(
+                                            "Part gouge (G-code L{}): cut {:.3}mm below declared floor (Z{:.3} < min Z{:.3}) at ({:.2}, {:.2}).",
+                                            gcode_line, gouge, sz, min_z_allowed, sx, sy
+                                        ),
+                                        "Verify Z depth in G-code against declared z_bottom and leave_floor.".into(),
+                                    );
+                                }
+
+                                if all_inside {
+                                    let best_op = ops
+                                        .iter()
+                                        .copied()
+                                        .max_by(|a, b| {
+                                            let get_sd = |o: &ExpandedOp| {
+                                                let fname = if o.kind == "profile_inside" { "contour" } else { "boundary" };
+                                                o.fields
+                                                    .get(fname)
+                                                    .and_then(EvalVal::as_str)
+                                                    .and_then(|n| prog.contours.get(n))
+                                                    .and_then(|c| signed_dist_contour((sx, sy), c, &o.transform))
+                                                    .unwrap_or(f64::NEG_INFINITY)
+                                            };
+                                            get_sd(a).total_cmp(&get_sd(b))
+                                        });
+                                    if let Some(op) = best_op {
+                                        let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
+                                        if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
+                                            if let Some(bcont) = prog.contours.get(bname) {
+                                                if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                                                    let gouge = req_clear - sd;
+                                                    if gouge > GOUGE_TOL_MM {
+                                                        let rule = if op.kind == "profile_inside" {
+                                                            "part_gouge_profile_inside"
+                                                        } else {
+                                                            "part_gouge_pocket_wall"
+                                                        };
+                                                        record(
+                                                            rule,
+                                                            gouge,
+                                                            sx,
+                                                            sy,
+                                                            sz,
+                                                            format!(
+                                                                "Part gouge (G-code L{}): encroached {:.3}mm past '{}' wall at ({:.2}, {:.2}, Z{:.2}).",
+                                                                gcode_line, gouge, bname, sx, sy, sz
+                                                            ),
+                                                            format!("Keep cutter center >= {:.2}mm inside '{}'.", req_clear, bname),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+                                            for item in isl_list {
+                                                if let Some(iname) = item.as_str() {
+                                                    if let Some(icont) = prog.contours.get(iname) {
+                                                        if let Some(sd) = signed_dist_contour((sx, sy), icont, &op.transform) {
+                                                            let gouge = sd + req_clear;
+                                                            if gouge > GOUGE_TOL_MM {
+                                                                record(
+                                                                    "part_gouge_island",
+                                                                    gouge,
+                                                                    sx,
+                                                                    sy,
+                                                                    sz,
+                                                                    format!(
+                                                                        "Part gouge (G-code L{}): cut {:.3}mm into island '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                        gcode_line, gouge, iname, sx, sy, sz
+                                                                    ),
+                                                                    format!("Keep cutter center >= {:.2}mm outside island '{}'.", req_clear, iname),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if all_outside {
+                                    for op in &ops {
+                                        if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
+                                            if let Some(ccont) = prog.contours.get(cname) {
+                                                if let Some(sd) = signed_dist_contour((sx, sy), ccont, &op.transform) {
+                                                    let gouge = sd + req_clear;
+                                                    if gouge > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_profile_outside",
+                                                            gouge,
+                                                            sx,
+                                                            sy,
+                                                            sz,
+                                                            format!(
+                                                                "Part gouge (G-code L{}): cut {:.3}mm into outer contour '{}' at ({:.2}, {:.2}, Z{:.2}).",
+                                                                gcode_line, gouge, cname, sx, sy, sz
+                                                            ),
+                                                            format!("Keep cutter center >= {:.2}mm outside contour '{}'.", req_clear, cname),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_x = next_x;
+        cur_y = next_y;
+        cur_z = next_z;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_lathe_gcode_gouges(
     prog: &ExpandedProgram,
@@ -2145,6 +2874,7 @@ fn replay_lathe_gcode_gouges(
     prof_polys: &HashMap<&str, Vec<lathe_path::P>>,
     program_key: &str,
     nc_text: &str,
+    is_mill_turn: bool,
     worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
 ) {
     let mut step_index: usize = 0;
@@ -2152,6 +2882,7 @@ fn replay_lathe_gcode_gouges(
     let mut motion_mode: i32 = 0;
     let mut diameter_mode = true;
     let mut mcall_active = false;
+    let mut in_turn_mode = true;
     let mut cur_r = 50.0f64;
     let mut cur_z = 20.0f64;
 
@@ -2194,14 +2925,16 @@ fn replay_lathe_gcode_gouges(
         }
 
         for &(major, minor) in &parsed.g_sub_codes {
-            if matches!((major, minor), (5, 1) | (33, 1) | (84, 2)) {
+            if matches!((major, minor), (5, 1) | (33, 1) | (53, 1) | (68, 2) | (84, 2)) {
                 skip_line = true;
             }
         }
 
-        if let Some(ref tname) = parsed.named_tool {
-            if let Some(resolved) = resolve_named_tool(prog, tool_lookup, tname) {
-                cur_tool = Some(resolved);
+        if in_turn_mode {
+            if let Some(ref tname) = parsed.named_tool {
+                if let Some(resolved) = resolve_named_tool(prog, tool_lookup, tname) {
+                    cur_tool = Some(resolved);
+                }
             }
         }
 
@@ -2230,20 +2963,35 @@ fn replay_lathe_gcode_gouges(
                             skip_line = true;
                         }
                         // Non-contour/cycle/home/smoothing blocks (includes Haas 1-line G74,
-                        // G53 home, G187/G234/G254/G255, Siemens G71 metric / G75 home,
+                        // G53 home, G69, G187/G234/G254/G255, Siemens G71 metric / G75 home,
                         // Okuma G71 threading / G140/G141 spindle select / G169/G170, Fanuc G70..G76/G92)
-                        4 | 5 | 28 | 30 | 50 | 53 | 70..=76 | 92 | 140 | 141 | 169 | 170 | 187
-                        | 234 | 254 | 255 => {
+                        4 | 5 | 28 | 30 | 50 | 53 | 69 | 70..=76 | 92 | 140 | 141 | 169 | 170
+                        | 187 | 234 | 254 | 255 => {
                             skip_line = true;
                         }
                         _ => {}
                     }
                 }
+                'M' if is_mill_turn => match val.round() as i32 {
+                    200 | 110 => {
+                        in_turn_mode = false;
+                        motion_mode = 0;
+                        skip_line = true;
+                    }
+                    202 | 109 => {
+                        in_turn_mode = true;
+                        motion_mode = 0;
+                        skip_line = true;
+                    }
+                    _ => {}
+                },
                 'T' => {
-                    let raw_t = val.round().max(0.0) as usize;
-                    let station = decode_lathe_tool_station(raw_t);
-                    if let Some(name) = tool_lookup.get(&station) {
-                        cur_tool = Some(name.clone());
+                    if in_turn_mode {
+                        let raw_t = val.round().max(0.0) as usize;
+                        let station = decode_lathe_tool_station(raw_t);
+                        if let Some(name) = tool_lookup.get(&station) {
+                            cur_tool = Some(name.clone());
+                        }
                     }
                 }
                 'X' => x_w = Some(val),
@@ -2253,7 +3001,7 @@ fn replay_lathe_gcode_gouges(
             }
         }
 
-        if skip_line || (x_w.is_none() && z_w.is_none()) {
+        if !in_turn_mode || skip_line || (x_w.is_none() && z_w.is_none()) {
             continue;
         }
 

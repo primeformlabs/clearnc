@@ -72,9 +72,10 @@ pub fn verify_millturn_gcode(
         let mut modal_errors = 0usize;
         let mut eq_errors = 0usize;
         let mut sim_moves: Vec<Move> = Vec::new();
-        let mut replayed_endpoints: Vec<(usize, String, [f64; 3])> = Vec::new();
+        let mut replayed_endpoints: Vec<(usize, String, [f64; 3], Option<&'static str>)> = Vec::new();
 
         let mut in_mill_mode = false;
+        let mut active_feed_mode: Option<&'static str> = None;
         let mut cur_spindle = "main".to_string();
         let mut g50_set = false;
         let mut g96_active = false;
@@ -160,6 +161,27 @@ pub fn verify_millturn_gcode(
                 continue;
             }
             let (codes, words) = parse_word_map_5x(trim);
+
+            // Track modal feed-rate mode across turning & milling dialects
+            if is_okuma {
+                if has_g_code(&codes, "G95") {
+                    active_feed_mode = Some("mm_rev");
+                } else if has_g_code(&codes, "G94") {
+                    active_feed_mode = Some("mm_min");
+                }
+            } else if in_mill_mode {
+                if has_g_code(&codes, "G94") {
+                    active_feed_mode = Some("mm_min");
+                } else if has_g_code(&codes, "G95") {
+                    active_feed_mode = Some("mm_rev");
+                }
+            } else if has_g_code(&codes, "G99") {
+                active_feed_mode = Some("mm_rev");
+            } else if has_g_code(&codes, "G98") || has_g_code(&codes, "G94") {
+                active_feed_mode = Some("mm_min");
+            } else if has_g_code(&codes, "G95") {
+                active_feed_mode = Some("mm_rev");
+            }
 
             // Track TNRC G41/G42/G40 across both dialects
             if has_g_code(&codes, "G41") || has_g_code(&codes, "G42") {
@@ -995,8 +1017,25 @@ pub fn verify_millturn_gcode(
                 let ox = *words.get(&'X').unwrap_or(&0.0);
                 let oy = *words.get(&'Y').unwrap_or(&0.0);
                 let oz = *words.get(&'Z').unwrap_or(&0.0);
-                let c_deg = *words.get(&'I').unwrap_or(&0.0);
-                let b_deg = *words.get(&'J').unwrap_or(&0.0);
+                // I J K are Z-X-Z Euler angles; recover the head's B tilt and C rotation.
+                let ei = *words.get(&'I').unwrap_or(&0.0);
+                let ej = *words.get(&'J').unwrap_or(&0.0);
+                let ek = *words.get(&'K').unwrap_or(&0.0);
+                let (a_deg, b_deg, c_deg) = crate::compiler_mill5::abc_from_euler_zxz(ei, ej, ek);
+                if a_deg.abs() > 0.01 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC03".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_rotary_limit".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: format!("INTEGREX G68.2 plane needs an A rotation of {a_deg:.2}deg, which a B/C head cannot make."),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if b_deg < b_lim.0 - 0.01 || b_deg > b_lim.1 + 0.01 {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -1027,7 +1066,7 @@ pub fn verify_millturn_gcode(
                 }
                 twp_active = true;
                 twp_origin = [ox, oy, oz];
-                twp_basis = crate::compiler_millturn::integrex_work_plane_basis(b_deg, c_deg);
+                twp_basis = crate::compiler_mill5::basis_from_euler_zxz(ei, ej, ek);
                 cur_b = b_deg;
                 cur_c = c_deg;
                 cur_axis = twp_basis.2;
@@ -1080,6 +1119,20 @@ pub fn verify_millturn_gcode(
 
             // Threading G92
             if has_g_code(&codes, "G92") {
+                if active_feed_mode == Some("mm_min") {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_feed_mode_mismatch".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Threading pass G92 executed in feed-per-minute mode (G98) instead of feed-per-rev (G99).".into(),
+                        hint: Some("Restore G99 before threading.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if g96_active {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -1159,6 +1212,20 @@ pub fn verify_millturn_gcode(
                         source_line: None,
                     });
                     continue;
+                }
+                if active_feed_mode == Some("mm_min") {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_feed_mode_mismatch".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Okuma G71 threading cycle executed in feed-per-minute mode (G94) instead of feed-per-rev (G95).".into(),
+                        hint: Some("Restore G95 before Okuma G71 threading.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
                 }
                 if g96_active {
                     modal_errors += 1;
@@ -1535,11 +1602,28 @@ pub fn verify_millturn_gcode(
                     ..Default::default()
                 });
                 if matches!(kind, "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap") {
-                    replayed_endpoints.push((ln, kind.to_string(), g));
+                    replayed_endpoints.push((ln, kind.to_string(), g, active_feed_mode));
                 }
                 cur_local = [nx, ny, post_lz];
             } else {
                 // Turning mode block
+                if motion_mode != 0 && active_feed_mode == Some("mm_rev") && cur_feed > 10.0 {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_feed_mode_mismatch".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: format!(
+                            "Mill-turn turning cut commands F{cur_feed:.3} while feed-per-rev ({}) is active!",
+                            if is_okuma { "G95" } else { "G99" }
+                        ),
+                        hint: Some("Emit G98 (Mazak) or G94 (Okuma) for mm/min turning feeds, then restore G99/G95.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if is_okuma && motion_mode != 0 {
                     retracted_for_spindle_switch = false;
                     if spindle_mode_g.is_none() && !reported_missing_spindle_mode {
@@ -1631,7 +1715,7 @@ pub fn verify_millturn_gcode(
                         "rapid"
                     } else if tool_type == "id_bore" {
                         "bore_finish"
-                    } else if tool_type == "od_groove" {
+                    } else if matches!(tool_type, "od_groove" | "id_groove" | "face_groove") {
                         "groove"
                     } else if tool_type == "part_off" {
                         "part_off"
@@ -1659,7 +1743,7 @@ pub fn verify_millturn_gcode(
                         ..Default::default()
                     });
                     if !in_transfer_block && matches!(kind, "linear" | "arc_cw" | "arc_ccw") {
-                        replayed_endpoints.push((ln, kind.to_string(), g));
+                        replayed_endpoints.push((ln, kind.to_string(), g, active_feed_mode));
                     }
                 }
                 cur_dia = next_dia;
@@ -1714,7 +1798,7 @@ pub fn verify_millturn_gcode(
         // Compare replayed cutting endpoints against expected MotionPlan cutting endpoints
         let mut prog_max_dev = 0.0f64;
         if let Some(sp) = setup_plan {
-            let mut expected: Vec<(usize, &str, [f64; 3])> = Vec::new();
+            let mut expected: Vec<(usize, &str, [f64; 3], Option<&'static str>)> = Vec::new();
             let mut exp_mill = false;
             let mut emx: Option<String> = None;
             let mut emy: Option<String> = None;
@@ -1763,7 +1847,12 @@ pub fn verify_millturn_gcode(
                         };
                         if changed {
                             if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
-                                expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                                let exp_fm = match m.feed_mode.as_deref() {
+                                    Some("mm_min") => Some("mm_min"),
+                                    Some("mm_rev") => Some("mm_rev"),
+                                    _ => None,
+                                };
+                                expected.push((m.source_line, m.kind.as_str(), [x, y, z], exp_fm));
                             }
                         }
                     }
@@ -1777,14 +1866,19 @@ pub fn verify_millturn_gcode(
                             if let Some(v) = m.z { emz = Some(fmt_modal(v)); }
                         }
                         if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
-                            expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                            let exp_fm = match m.feed_mode.as_deref() {
+                                Some("mm_min") => Some("mm_min"),
+                                Some("mm_rev") => Some("mm_rev"),
+                                _ => None,
+                            };
+                            expected.push((m.source_line, m.kind.as_str(), [x, y, z], exp_fm));
                         }
                     }
                     "cycle_drill" | "cycle_peck" | "cycle_tap" => {
                         emx = None; emy = None; emz = None;
                         if exp_mill {
                             if let (Some(x), Some(y), Some(z)) = (m.x, m.y, m.z) {
-                                expected.push((m.source_line, m.kind.as_str(), [x, y, z]));
+                                expected.push((m.source_line, m.kind.as_str(), [x, y, z], Some("mm_min")));
                             }
                         }
                     }
@@ -1795,8 +1889,28 @@ pub fn verify_millturn_gcode(
             let n_cmp = expected.len().min(replayed_endpoints.len());
             let mut reported = 0usize;
             for k in 0..n_cmp {
-                let (src_ln, ek, ep) = expected[k];
-                let (gc_ln, ref ak, ap) = replayed_endpoints[k];
+                let (src_ln, ek, ep, efm) = expected[k];
+                let (gc_ln, ref ak, ap, afm) = replayed_endpoints[k];
+                if let (Some(e), Some(a)) = (efm, afm) {
+                    if e != a && reported < 5 {
+                        reported += 1;
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_feed_mode_mismatch".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: gc_ln,
+                            message: format!(
+                                "Mill-turn feed mode mismatch at cut #{}: G-code active mode is '{a}', expected '{e}'.",
+                                k + 1
+                            ),
+                            hint: Some("Ensure G98/G99 (Mazak) or G94/G95 (Okuma) matches programmed feed units.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: Some(src_ln),
+                        });
+                    }
+                }
                 if ek != ak {
                     eq_errors += 1;
                     issues.push(GcodeVerifyIssue {

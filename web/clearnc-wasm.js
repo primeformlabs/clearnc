@@ -61,8 +61,10 @@ async function callJsonExport(fnName, payload) {
   const ex = await initWasm();
   const encoded = textEncoder.encode(JSON.stringify(payload ?? {}));
   const len = encoded.length;
-  const ptr = len > 0 ? ex.clearnc_alloc(len) : 0;
+  let ptr = 0;
+  let trapped = false;
   try {
+    ptr = len > 0 ? ex.clearnc_alloc(len) : 0;
     if (len > 0) {
       new Uint8Array(ex.memory.buffer, ptr, len).set(encoded);
     }
@@ -72,9 +74,20 @@ async function callJsonExport(fnName, payload) {
       throw new Error(result.error);
     }
     return result;
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError || err?.name === 'RuntimeError') {
+      // A WASM trap (e.g. unreachable/panic) can leave module state poisoned; re-instantiate on next call.
+      trapped = true;
+      wasmReadyPromise = null;
+    }
+    throw err;
   } finally {
-    if (ptr && len > 0) {
-      ex.clearnc_free(ptr, len);
+    if (ptr && len > 0 && !trapped) {
+      try {
+        ex.clearnc_free(ptr, len);
+      } catch (_freeErr) {
+        wasmReadyPromise = null;
+      }
     }
   }
 }

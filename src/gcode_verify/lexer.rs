@@ -814,26 +814,65 @@ pub fn parse_word_map_5x(line: &str) -> (Vec<String>, HashMap<char, f64>) {
     (codes, words)
 }
 
-pub fn parse_cycle800_args(line: &str) -> Option<([f64; 3], f64, f64, f64)> {
+pub type PlaneBasis = ([f64; 3], [f64; 3], [f64; 3]);
+
+/// The trimmed arguments of a Siemens call `NAME(a, b, ...)` on `line`, empty ones kept as `""`;
+/// `None` when the line has no such call or it has no arguments.
+pub fn siemens_call_args(line: &str, name: &str) -> Option<Vec<String>> {
     let upper = line.to_ascii_uppercase();
-    let idx = upper.find("CYCLE800(")?;
-    let rest = &line[idx + "CYCLE800(".len()..];
-    let end = rest.find(')')?;
-    let inner = rest[..end].trim();
+    let open = format!("{name}(");
+    let idx = upper.find(&open)?;
+    let rest = &line[idx + open.len()..];
+    let inner = rest[..rest.find(')')?].trim();
     if inner.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    Some(inner.split(',').map(|s| s.trim().to_string()).collect())
+}
+
+/// Parse `CYCLE800(_FR,_TC,_ST,_MODE,_X0,_Y0,_Z0,_A,_B,_C,...)`.
+/// `None` for the cancel form `CYCLE800()`; `Some(Err(mode))` for a `_MODE` other than axis by axis;
+/// otherwise the plane origin and its basis.
+///
+/// Axis-by-axis `_MODE` names the rotation axes in two-bit pairs from the low bits
+/// (1 = X, 2 = Y, 3 = Z): 27 is Z, Y, X and 57 is X, Y, Z. `_A`, `_B`, `_C` rotate about them in turn,
+/// each about the frame the previous one left.
+pub fn parse_cycle800_args(line: &str) -> Option<Result<([f64; 3], PlaneBasis), i64>> {
+    let parts = siemens_call_args(line, "CYCLE800")?;
     if parts.len() < 10 {
         return None;
     }
+    let mode = parts[3].parse::<f64>().ok()? as i64;
     let ox = parts[4].parse::<f64>().ok()?;
     let oy = parts[5].parse::<f64>().ok()?;
     let oz = parts[6].parse::<f64>().ok()?;
-    let c = parts[7].parse::<f64>().ok()?;
-    let b = parts[8].parse::<f64>().ok()?;
-    let a = parts[9].parse::<f64>().ok()?;
-    Some(([ox, oy, oz], a, b, c))
+    let angles = [
+        parts[7].parse::<f64>().ok()?,
+        parts[8].parse::<f64>().ok()?,
+        parts[9].parse::<f64>().ok()?,
+    ];
+    if mode >> 6 != 0 {
+        return Some(Err(mode));
+    }
+    let mut r = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for (k, deg) in angles.iter().enumerate() {
+        let (s, c) = deg.to_radians().sin_cos();
+        let step = match (mode >> (2 * k)) & 3 {
+            1 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
+            2 => [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+            3 => [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+            _ => return Some(Err(mode)),
+        };
+        let mut next = [[0.0; 3]; 3];
+        for (i, row) in next.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = (0..3).map(|m| r[i][m] * step[m][j]).sum();
+            }
+        }
+        r = next;
+    }
+    let col = |j: usize| [r[0][j], r[1][j], r[2][j]];
+    Some(Ok(([ox, oy, oz], (col(0), col(1), col(2)))))
 }
 
 pub fn has_g_code(codes: &[String], target: &str) -> bool {

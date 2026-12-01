@@ -69,6 +69,13 @@ fn is_hpc_coolant(c: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LatheFeedMode {
+    #[default]
+    PerRev,
+    PerMin,
+}
+
 /// ISO modal state tracker per lathe setup.
 #[derive(Default)]
 struct LatheModalState {
@@ -76,11 +83,44 @@ struct LatheModalState {
     x: Option<String>,
     z: Option<String>,
     f: Option<String>,
+    feed_mode: LatheFeedMode,
 }
 
 impl LatheModalState {
     fn reset(&mut self) {
+        let fm = self.feed_mode;
         *self = Self::default();
+        self.feed_mode = fm;
+    }
+
+    fn ensure_feed_mode(
+        &mut self,
+        lines: &mut Vec<String>,
+        desired: Option<&str>,
+        per_min_code: &str,
+        per_rev_code: &str,
+    ) {
+        let target = match desired {
+            Some("mm_min") => LatheFeedMode::PerMin,
+            Some("mm_rev") => LatheFeedMode::PerRev,
+            _ => return,
+        };
+        if self.feed_mode != target {
+            lines.push(match target {
+                LatheFeedMode::PerMin => per_min_code.to_string(),
+                LatheFeedMode::PerRev => per_rev_code.to_string(),
+            });
+            self.feed_mode = target;
+            self.f = None;
+        }
+    }
+
+    fn restore_per_rev(&mut self, lines: &mut Vec<String>, per_rev_code: &str) {
+        if self.feed_mode != LatheFeedMode::PerRev {
+            lines.push(per_rev_code.to_string());
+            self.feed_mode = LatheFeedMode::PerRev;
+            self.f = None;
+        }
     }
 }
 
@@ -318,6 +358,7 @@ pub fn post_lathe_setups(
                 tools,
             });
         }
+        modal.restore_per_rev(&mut lines, "G99");
         if opts.use_g28_home {
             lines.push("G28 U0.".into());
             lines.push("G28 W0.".into());
@@ -432,6 +473,7 @@ fn post_lathe_iso(
                 tools,
             });
         }
+        modal.restore_per_rev(&mut lines, "G99");
     }
 
     if opts.use_g28_home {
@@ -461,6 +503,7 @@ fn emit_lathe_move_iso(
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
+            modal.restore_per_rev(lines, "G99");
             if opts.use_g28_home {
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
@@ -496,6 +539,7 @@ fn emit_lathe_move_iso(
             }
         }
         "pause" => {
+            modal.restore_per_rev(lines, "G99");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ({})", comment(reason)));
             modal.reset();
@@ -512,12 +556,15 @@ fn emit_lathe_move_iso(
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_linear(lines, mv, modal);
         }
         "arc_cw" | "arc_ccw" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_arc(lines, mv, modal, false);
         }
         "cycle_drill" | "cycle_peck" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
@@ -532,6 +579,7 @@ fn emit_lathe_move_iso(
             modal.reset();
         }
         "cycle_tap" => {
+            modal.restore_per_rev(lines, "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
@@ -539,6 +587,7 @@ fn emit_lathe_move_iso(
             modal.reset();
         }
         "cycle_thread" => {
+            modal.restore_per_rev(lines, "G99");
             let mode = opts.thread_cycle.unwrap_or_else(|| {
                 match mv.meta["cycle"].as_str().unwrap_or("g92") {
                     "g76" | "g76_two_line" => ThreadCycleMode::G76TwoLine,
@@ -553,6 +602,7 @@ fn emit_lathe_move_iso(
                 .as_f64()
                 .unwrap_or(if side == "id" { major } else { minor });
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
             let tdepth = mv.meta["thread_depth_mm"]
                 .as_f64()
@@ -564,6 +614,10 @@ fn emit_lathe_move_iso(
             let angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
             let fin_allow = mv.meta["finish_allowance_mm"].as_f64().unwrap_or(0.05).max(0.0);
             let taper = mv.meta["taper_mm"].as_f64().unwrap_or(0.0);
+            let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
 
             match mode {
                 ThreadCycleMode::G76TwoLine => {
@@ -592,9 +646,16 @@ fn emit_lathe_move_iso(
                     ));
                 }
                 ThreadCycleMode::G92 => {
+                    let mut cur_tz = z_start;
                     if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                        for d in arr {
+                        for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
+                                if let Some(&zp) = pass_z_starts.get(idx) {
+                                    if (zp - cur_tz).abs() > 1e-4 {
+                                        lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                        cur_tz = zp;
+                                    }
+                                }
                                 let pass_dia = if side == "id" {
                                     minor + 2.0 * dv
                                 } else {
@@ -710,6 +771,7 @@ fn post_lathe_haas(
                 tools,
             });
         }
+        modal.restore_per_rev(&mut lines, "G99");
     }
 
     if haas.tsc_active {
@@ -748,6 +810,7 @@ fn emit_lathe_move_haas(
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
+            modal.restore_per_rev(lines, "G99");
             if haas.tsc_active {
                 lines.push(tsc_off.into());
                 haas.tsc_active = false;
@@ -857,14 +920,17 @@ fn emit_lathe_move_haas(
         }
         "linear" => {
             haas.ensure_spindle_before_cut(lines);
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_linear(lines, mv, modal);
         }
         "arc_cw" | "arc_ccw" => {
             haas.ensure_spindle_before_cut(lines);
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_arc(lines, mv, modal, false);
         }
         "cycle_drill" | "cycle_peck" => {
             haas.ensure_spindle_before_cut(lines);
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
@@ -886,6 +952,7 @@ fn emit_lathe_move_haas(
         }
         "cycle_tap" => {
             haas.ensure_spindle_before_cut(lines);
+            modal.restore_per_rev(lines, "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             // Native Haas synchronous rigid tap (no M29)
@@ -895,13 +962,32 @@ fn emit_lathe_move_haas(
         }
         "cycle_thread" => {
             haas.ensure_spindle_before_cut(lines);
+            modal.restore_per_rev(lines, "G99");
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+            let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
+            let side = mv.meta["side"].as_str().unwrap_or("od");
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                for d in arr {
+                for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
-                        let pass_dia = major - 2.0 * dv;
+                        if let Some(&zp) = pass_z_starts.get(idx) {
+                            if (zp - cur_tz).abs() > 1e-4 {
+                                lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                cur_tz = zp;
+                            }
+                        }
+                        let pass_dia = if side == "id" {
+                            minor + 2.0 * dv
+                        } else {
+                            major - 2.0 * dv
+                        };
                         lines.push(format!(
                             "G92 X{} Z{} F{}",
                             fmt_num(pass_dia),
@@ -1004,6 +1090,7 @@ fn post_lathe_siemens(
                 tools,
             });
         }
+        modal.restore_per_rev(&mut lines, "G95");
     }
 
     lines.push("SUPA G00 X300. Z300. D0".into());
@@ -1033,6 +1120,7 @@ fn emit_lathe_move_siemens(
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
+            modal.restore_per_rev(lines, "G95");
             for hook in &machine.hooks.tool_change_prefix_lines {
                 lines.push(hook.clone());
             }
@@ -1078,6 +1166,7 @@ fn emit_lathe_move_siemens(
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             if let Some(d) = mv.dia {
                 st_state.cur_dia = Some(d);
             }
@@ -1087,6 +1176,7 @@ fn emit_lathe_move_siemens(
             emit_modal_linear(lines, mv, modal);
         }
         "arc_cw" | "arc_ccw" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             if let Some(d) = mv.dia {
                 st_state.cur_dia = Some(d);
             }
@@ -1096,6 +1186,7 @@ fn emit_lathe_move_siemens(
             emit_modal_arc(lines, mv, modal, true);
         }
         "cycle_drill" | "cycle_peck" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
@@ -1128,6 +1219,7 @@ fn emit_lathe_move_siemens(
             modal.reset();
         }
         "cycle_tap" => {
+            modal.restore_per_rev(lines, "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let pitch = mv.feed.unwrap_or(1.25);
@@ -1147,19 +1239,36 @@ fn emit_lathe_move_siemens(
             modal.reset();
         }
         "cycle_thread" => {
+            modal.restore_per_rev(lines, "G95");
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
+            let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
+            let side = mv.meta["side"].as_str().unwrap_or("od");
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
             let z_start = mv.meta["z_start_mm"].as_f64().or(st_state.cur_z).unwrap_or(2.0);
             let clear_dia = st_state.cur_dia.unwrap_or(major + 4.0).max(major + 2.0);
+            let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                for d in arr {
+                for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
-                        let pass_dia = major - 2.0 * dv;
+                        let zp = pass_z_starts.get(idx).copied().unwrap_or(z_start);
+                        if (zp - cur_tz).abs() > 1e-4 {
+                            lines.push(format!("G00 Z{}", fmt_num(zp)));
+                        }
+                        let pass_dia = if side == "id" {
+                            minor + 2.0 * dv
+                        } else {
+                            major - 2.0 * dv
+                        };
                         lines.push(format!("G00 X{}", fmt_num(pass_dia)));
                         lines.push(format!("G33 Z{} K{}", fmt_num(z_end), fmt_num(pitch)));
                         lines.push(format!("G00 X{}", fmt_num(clear_dia)));
                         lines.push(format!("G00 Z{}", fmt_num(z_start)));
+                        cur_tz = z_start;
                     }
                 }
             }
@@ -1261,6 +1370,7 @@ fn post_lathe_okuma(
                 tools,
             });
         }
+        modal.restore_per_rev(&mut lines, "G95");
     }
 
     for hook in &machine.hooks.program_footer_lines {
@@ -1288,6 +1398,7 @@ fn emit_lathe_move_okuma(
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
+            modal.restore_per_rev(lines, "G95");
             for hook in &machine.hooks.tool_change_prefix_lines {
                 lines.push(hook.clone());
             }
@@ -1327,12 +1438,15 @@ fn emit_lathe_move_okuma(
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             emit_modal_linear(lines, mv, modal);
         }
         "arc_cw" | "arc_ccw" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             emit_modal_arc(lines, mv, modal, false);
         }
         "cycle_drill" | "cycle_peck" => {
+            modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
@@ -1364,6 +1478,7 @@ fn emit_lathe_move_okuma(
             modal.reset();
         }
         "cycle_tap" => {
+            modal.restore_per_rev(lines, "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
@@ -1371,14 +1486,22 @@ fn emit_lathe_move_okuma(
             modal.reset();
         }
         "cycle_thread" => {
+            modal.restore_per_rev(lines, "G95");
             // Okuma OSP-L native G71 compound longitudinal threading cycle (NOT Fanuc roughing!).
-            // `X` = final thread diameter, `Z` = end Z, `B` = infeed angle (60 deg),
+            // `X` = final thread diameter, `Z` = end Z, `B` = infeed angle (60 deg / 0 deg),
             // `D` = first cut depth (diameter), `U` = finish allow (diameter),
             // `H` = thread height (diameter = 2 * radial depth), `F` = lead/pitch,
-            // `M32 M73` = straight flank infeed pattern.
+            // `M32`/`M31`/`M33` + `M73` = flank / radial / zigzag infeed pattern.
             let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(20.0);
             let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
             let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+            let infeed_angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
+            let infeed_mode = mv.meta["infeed"].as_str().unwrap_or("flank_29deg");
+            let infeed_m = match infeed_mode {
+                "radial" if infeed_angle == 0 => "M31",
+                "alternating" => "M33",
+                _ => "M32",
+            };
             let depths: Vec<f64> = mv.meta["pass_depths_mm"]
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
@@ -1390,7 +1513,7 @@ fn emit_lathe_move_okuma(
             let d_dia = (2.0 * first_rad_cut).max(0.05);
             let u_allow = 0.05f64.min(h_dia * 0.2);
             lines.push(format!(
-                "G71 X{} Z{} B60. D{} U{} H{} F{} M32 M73",
+                "G71 X{} Z{} B{infeed_angle}. D{} U{} H{} F{} {infeed_m} M73",
                 fmt_num(final_dia),
                 fmt_num(z_end),
                 fmt_num(d_dia),

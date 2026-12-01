@@ -127,7 +127,7 @@ export function buildDefaultIssueTitle(payload = {}) {
  * Build a crisp, structured Markdown diagnostic report for a ClearNC program.
  *
  * @param {object} payload
- * @param {string} [payload.version='v0.12.0']
+ * @param {string} [payload.version='v0.13.0']
  * @param {string} [payload.fileName='untitled.cnc']
  * @param {string} [payload.flavor='mill_3axis']
  * @param {string} [payload.machineId]
@@ -145,7 +145,7 @@ export function buildDefaultIssueTitle(payload = {}) {
  */
 export function buildReviewReport(payload = {}) {
   const {
-    version = 'v0.12.0',
+    version = 'v0.13.0',
     fileName = 'untitled.cnc',
     flavor = 'mill_3axis',
     machineId = '',
@@ -399,10 +399,10 @@ export const REVIEW_MODAL_CSS = /* css */ `
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(5, 9, 16, 0.72);
+  background: rgba(0, 0, 0, 0.68);
   backdrop-filter: blur(3px);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  color: var(--text-primary, #e6edf3);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text-primary, #ededec);
 }
 
 .cnr-modal {
@@ -410,11 +410,11 @@ export const REVIEW_MODAL_CSS = /* css */ `
   max-height: min(90vh, 860px);
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface, #131922);
-  color: var(--text-primary, #e6edf3);
-  border: 1px solid var(--border-strong, #37465e);
-  border-radius: 10px;
-  box-shadow: var(--shadow, 0 18px 48px rgba(0, 0, 0, 0.58));
+  background: var(--bg-surface, #0d0d0f);
+  color: var(--text-primary, #ededec);
+  border: 1px solid var(--border-strong, #303136);
+  border-radius: var(--radius, 6px);
+  box-shadow: var(--shadow, 0 18px 48px rgba(0, 0, 0, 0.6));
   overflow: hidden;
 }
 
@@ -424,15 +424,15 @@ export const REVIEW_MODAL_CSS = /* css */ `
   justify-content: space-between;
   gap: 12px;
   padding: 13px 16px;
-  background: var(--bg-elevated, #1a2230);
-  border-bottom: 1px solid var(--border, #263042);
+  background: var(--bg-elevated, #121214);
+  border-bottom: 1px solid var(--border, #1f2023);
 }
 
 .cnr-title {
   margin: 0;
   font-size: 14.5px;
-  font-weight: 700;
-  color: var(--text-primary, #e6edf3);
+  font-weight: 600;
+  color: var(--text-primary, #ededec);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -440,9 +440,9 @@ export const REVIEW_MODAL_CSS = /* css */ `
 
 .cnr-close {
   appearance: none;
-  border: 1px solid var(--border, #263042);
+  border: 1px solid var(--border, #1f2023);
   background: transparent;
-  color: var(--text-secondary, #98a6b8);
+  color: var(--text-secondary, #9d9ea3);
   width: 28px;
   height: 28px;
   border-radius: var(--radius-sm, 4px);
@@ -454,8 +454,8 @@ export const REVIEW_MODAL_CSS = /* css */ `
   justify-content: center;
 }
 .cnr-close:hover {
-  background: var(--bg-hover, #222c3c);
-  color: var(--text-primary, #e6edf3);
+  background: var(--bg-hover, #17171a);
+  color: var(--text-primary, #ededec);
 }
 
 .cnr-body {
@@ -468,15 +468,15 @@ export const REVIEW_MODAL_CSS = /* css */ `
 
 .cnr-privacy-banner {
   padding: 10px 12px;
-  border-radius: var(--radius, 6px);
-  background: var(--green-bg, rgba(34, 197, 94, 0.14));
-  border: 1px solid var(--green, #22c55e);
-  color: var(--text-primary, #e6edf3);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--green-bg, rgba(76, 194, 131, 0.11));
+  border: 1px solid color-mix(in srgb, var(--green, #4cc283) 40%, transparent);
+  color: var(--text-primary, #ededec);
   font-size: 12.5px;
   line-height: 1.45;
 }
 .cnr-privacy-banner strong {
-  color: var(--green, #22c55e);
+  color: var(--green, #4cc283);
 }
 
 .cnr-summary-chips {
@@ -491,23 +491,23 @@ export const REVIEW_MODAL_CSS = /* css */ `
   font-weight: 600;
   padding: 3px 8px;
   border-radius: 999px;
-  background: var(--bg-elevated, #1a2230);
-  border: 1px solid var(--border, #263042);
-  color: var(--text-secondary, #98a6b8);
+  background: var(--bg-elevated, #121214);
+  border: 1px solid var(--border, #1f2023);
+  color: var(--text-secondary, #9d9ea3);
 }
 .cnr-chip.is-error {
-  color: var(--red, #f87171);
-  background: var(--red-bg, rgba(248, 113, 113, 0.15));
+  color: var(--red, #f0645a);
+  background: var(--red-bg, rgba(240, 100, 90, 0.12));
   border-color: transparent;
 }
 .cnr-chip.is-warn {
-  color: var(--amber, #f59e0b);
-  background: var(--amber-bg, rgba(245, 158, 11, 0.16));
+  color: var(--amber, #e0b341);
+  background: var(--amber-bg, rgba(224, 179, 65, 0.12));
   border-color: transparent;
 }
 .cnr-chip.is-ok {
-  color: var(--green, #22c55e);
-  background: var(--green-bg, rgba(34, 197, 94, 0.14));
+  color: var(--green, #4cc283);
+  background: var(--green-bg, rgba(76, 194, 131, 0.11));
   border-color: transparent;
 }
 
@@ -528,12 +528,12 @@ export const REVIEW_MODAL_CSS = /* css */ `
 .cnr-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-secondary, #98a6b8);
+  color: var(--text-secondary, #9d9ea3);
 }
 
 .cnr-hint {
   font-size: 11.5px;
-  color: var(--text-muted, #64748b);
+  color: var(--text-muted, #66686e);
 }
 
 .cnr-checkbox-row {
@@ -542,12 +542,12 @@ export const REVIEW_MODAL_CSS = /* css */ `
   gap: 7px;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--text-primary, #e6edf3);
+  color: var(--text-primary, #ededec);
   cursor: pointer;
   user-select: none;
 }
 .cnr-checkbox-row input[type="checkbox"] {
-  accent-color: var(--accent, #38bdf8);
+  accent-color: var(--accent, #ededec);
   width: 15px;
   height: 15px;
   cursor: pointer;
@@ -556,10 +556,10 @@ export const REVIEW_MODAL_CSS = /* css */ `
 .cnr-textarea {
   width: 100%;
   box-sizing: border-box;
-  border-radius: var(--radius, 6px);
-  border: 1px solid var(--border-strong, #37465e);
-  background: var(--bg-app, #0d1117);
-  color: var(--text-primary, #e6edf3);
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border-strong, #303136);
+  background: var(--bg-app, #0a0a0b);
+  color: var(--text-primary, #ededec);
   padding: 9px 11px;
   font-size: 12.5px;
   line-height: 1.45;
@@ -567,8 +567,8 @@ export const REVIEW_MODAL_CSS = /* css */ `
   outline: none;
 }
 .cnr-textarea:focus {
-  border-color: var(--accent, #38bdf8);
-  box-shadow: 0 0 0 2px var(--accent-bg, rgba(56, 189, 248, 0.18));
+  border-color: var(--accent, #ededec);
+  box-shadow: 0 0 0 2px var(--accent-bg, rgba(237, 237, 236, 0.08));
 }
 .cnr-textarea.cnr-source-input {
   font-family: var(--font-mono, monospace);
@@ -588,20 +588,20 @@ export const REVIEW_MODAL_CSS = /* css */ `
   flex-direction: column;
   gap: 8px;
   padding: 12px 16px;
-  background: var(--bg-elevated, #1a2230);
-  border-top: 1px solid var(--border, #263042);
+  background: var(--bg-elevated, #121214);
+  border-top: 1px solid var(--border, #1f2023);
 }
 
 .cnr-status {
   font-size: 12px;
-  color: var(--text-secondary, #98a6b8);
+  color: var(--text-secondary, #9d9ea3);
   min-height: 16px;
 }
 .cnr-status.is-ok {
-  color: var(--green, #22c55e);
+  color: var(--green, #4cc283);
 }
 .cnr-status.is-warn {
-  color: var(--amber, #f59e0b);
+  color: var(--amber, #e0b341);
 }
 
 .cnr-actions {
@@ -620,28 +620,30 @@ export const REVIEW_MODAL_CSS = /* css */ `
   gap: 6px;
   height: 33px;
   padding: 0 13px;
-  border-radius: var(--radius, 6px);
-  border: 1px solid var(--border-strong, #37465e);
-  background: var(--bg-surface, #131922);
-  color: var(--text-primary, #e6edf3);
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border-strong, #303136);
+  background: var(--bg-surface, #0d0d0f);
+  color: var(--text-primary, #ededec);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .cnr-btn:hover {
-  background: var(--bg-hover, #222c3c);
-  border-color: var(--accent, #38bdf8);
+  background: var(--bg-hover, #17171a);
+  border-color: var(--hover-border, #4a4c52);
 }
 
 .cnr-btn-primary {
-  background: var(--accent-strong, #0284c7);
-  border-color: var(--accent, #38bdf8);
-  color: #ffffff;
+  background: var(--accent-strong, #ededec);
+  border-color: var(--accent-strong, #ededec);
+  color: var(--on-accent, #0a0a0b);
+  font-weight: 600;
 }
 .cnr-btn-primary:hover {
-  background: var(--accent, #38bdf8);
-  color: #08121f;
+  background: var(--accent-hover, #ffffff);
+  border-color: var(--accent-hover, #ffffff);
+  color: var(--on-accent, #0a0a0b);
 }
 `;
 

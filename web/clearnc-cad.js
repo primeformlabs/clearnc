@@ -127,6 +127,39 @@ export function tessellateContour2D(contour, offsetMm = 0, opts = {}) {
     return dedupeLoop(pts);
   }
 
+  if (contour.shape === 'slot') {
+    const x1 = Array.isArray(contour.from) ? contour.from[0] : (contour.x1 ?? 0);
+    const y1 = Array.isArray(contour.from) ? contour.from[1] : (contour.y1 ?? 0);
+    const x2 = Array.isArray(contour.to) ? contour.to[0] : (contour.x2 ?? x1);
+    const y2 = Array.isArray(contour.to) ? contour.to[1] : (contour.y2 ?? y1);
+    const r = Math.max(0.05, (contour.width || 8) * 0.5 + offsetMm);
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-4) {
+      const pts = [];
+      for (let i = 0; i < circleSegs; i++) {
+        const a = (i / circleSegs) * Math.PI * 2;
+        pts.push([x1 + Math.cos(a) * r, y1 + Math.sin(a) * r]);
+      }
+      return pts;
+    }
+    const ang = Math.atan2(dy, dx);
+    const capSegs = Math.max(8, arcSegs);
+    const pts = [];
+    // Semicircle around end (x2, y2): ang - PI/2 -> ang + PI/2 (CCW)
+    for (let i = 0; i <= capSegs; i++) {
+      const a = ang - Math.PI * 0.5 + (i / capSegs) * Math.PI;
+      pts.push([x2 + Math.cos(a) * r, y2 + Math.sin(a) * r]);
+    }
+    // Semicircle around start (x1, y1): ang + PI/2 -> ang + 3*PI/2 (CCW)
+    for (let i = 0; i <= capSegs; i++) {
+      const a = ang + Math.PI * 0.5 + (i / capSegs) * Math.PI;
+      pts.push([x1 + Math.cos(a) * r, y1 + Math.sin(a) * r]);
+    }
+    return dedupeLoop(pts);
+  }
+
   if (contour.shape === 'polygon' && Array.isArray(contour.pts) && contour.pts.length >= 3) {
     const base = ensureCCW(dedupeLoop(contour.pts));
     if (Math.abs(offsetMm) < 1e-5) return base;
@@ -597,7 +630,19 @@ function contourSignature(c) {
   if (!c) return '';
   if (c.shape === 'rect') return `r:${(c.cx || 0).toFixed(2)},${(c.cy || 0).toFixed(2)},${(c.w || 0).toFixed(2)},${(c.h || 0).toFixed(2)},${(c.corner_rad || 0).toFixed(2)}`;
   if (c.shape === 'circle') return `c:${(c.cx || 0).toFixed(2)},${(c.cy || 0).toFixed(2)},${(c.dia || 0).toFixed(2)}`;
-  return `p:${(c.pts || []).length}`;
+  if (c.shape === 'slot') {
+    const x1 = Array.isArray(c.from) ? c.from[0] : (c.x1 ?? 0);
+    const y1 = Array.isArray(c.from) ? c.from[1] : (c.y1 ?? 0);
+    const x2 = Array.isArray(c.to) ? c.to[0] : (c.x2 ?? x1);
+    const y2 = Array.isArray(c.to) ? c.to[1] : (c.y2 ?? y1);
+    return `s:${Number(x1).toFixed(2)},${Number(y1).toFixed(2)},${Number(x2).toFixed(2)},${Number(y2).toFixed(2)},${Number(c.width || 0).toFixed(2)}`;
+  }
+  if (Array.isArray(c.pts) && c.pts.length > 0) {
+    // Include actual coordinates so distinct polygons/slots with the same vertex count never collide in pocketsMap
+    const coords = c.pts.map((p) => `${Number(p[0]).toFixed(2)},${Number(p[1]).toFixed(2)}`).join(';');
+    return `p:${c.pts.length}:${coords}`;
+  }
+  return 'p:0';
 }
 
 function getEdgeColor(theme) {
@@ -1343,6 +1388,19 @@ function contourBounds2D(c) {
   if (c.shape === 'circle') {
     const cx = c.cx || 0, cy = c.cy || 0, r = (c.dia || 20) * 0.5;
     return { xMin: cx - r, xMax: cx + r, yMin: cy - r, yMax: cy + r };
+  }
+  if (c.shape === 'slot') {
+    const x1 = Array.isArray(c.from) ? c.from[0] : (c.x1 ?? 0);
+    const y1 = Array.isArray(c.from) ? c.from[1] : (c.y1 ?? 0);
+    const x2 = Array.isArray(c.to) ? c.to[0] : (c.x2 ?? x1);
+    const y2 = Array.isArray(c.to) ? c.to[1] : (c.y2 ?? y1);
+    const r = (c.width || 8) * 0.5;
+    return {
+      xMin: Math.min(x1, x2) - r,
+      xMax: Math.max(x1, x2) + r,
+      yMin: Math.min(y1, y2) - r,
+      yMax: Math.max(y1, y2) + r,
+    };
   }
   if (c.shape === 'polygon' && Array.isArray(c.pts) && c.pts.length >= 3) {
     let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;

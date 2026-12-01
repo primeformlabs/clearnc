@@ -101,8 +101,18 @@ fn emit_safe_home(lines: &mut Vec<String>, style: SafeHomeStyle, cancel_siemens_
 
 /// Build a native Siemens SINUMERIK `MCALL CYCLE81/83/84(...)` line + optional required feedrate + R-plane.
 fn build_siemens_mcall(mv: &Move, active_rpm: i64) -> Option<(String, Option<f64>, f64)> {
+    siemens_drill_cycle(mv, mv.z.unwrap_or(-10.0), active_rpm)
+        .map(|(call, feed, r_plane)| (format!("MCALL {call}"), feed, r_plane))
+}
+
+/// Native Siemens SINUMERIK `CYCLE81/83/84(...)` call for a hole cycle move bottoming at `z_bot`,
+/// with its optional required feedrate and R-plane. The 5-axis post calls it in the tilted plane.
+pub(crate) fn siemens_drill_cycle(
+    mv: &Move,
+    z_bot: f64,
+    active_rpm: i64,
+) -> Option<(String, Option<f64>, f64)> {
     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
-    let z_bot = mv.z.unwrap_or(-10.0);
     let z_top = mv.meta["depth_mm"]
         .as_f64()
         .map(|d| z_bot + d)
@@ -113,7 +123,7 @@ fn build_siemens_mcall(mv: &Move, active_rpm: i64) -> Option<(String, Option<f64
         "cycle_drill" => {
             let f = mv.feed.unwrap_or(300.0);
             let cmd = format!(
-                "MCALL CYCLE81({}, {}, {}, {}, )",
+                "CYCLE81({}, {}, {}, {}, )",
                 fmt_num(r_plane),
                 fmt_num(z_top),
                 fmt_num(sdis),
@@ -125,7 +135,7 @@ fn build_siemens_mcall(mv: &Move, active_rpm: i64) -> Option<(String, Option<f64
             let f = mv.feed.unwrap_or(300.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
             let cmd = format!(
-                "MCALL CYCLE83({}, {}, {}, {}, , , {}, 0., 0., 0., 1., 1)",
+                "CYCLE83({}, {}, {}, {}, , , {}, 0., 0., 0., 1., 1)",
                 fmt_num(r_plane),
                 fmt_num(z_top),
                 fmt_num(sdis),
@@ -140,7 +150,7 @@ fn build_siemens_mcall(mv: &Move, active_rpm: i64) -> Option<(String, Option<f64
                 .as_f64()
                 .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
             let cmd = format!(
-                "MCALL CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
+                "CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
                 fmt_num(r_plane),
                 fmt_num(z_top),
                 fmt_num(sdis),

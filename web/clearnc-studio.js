@@ -4,28 +4,28 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.12.0';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.13.0';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.12.0';
+} from './clearnc-schema.js?v=0.13.0';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.12.0';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.12.0';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.12.0';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.12.0';
+} from './clearnc-highlighter.js?v=0.13.0';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.13.0';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.13.0';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.13.0';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.12.0';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.12.0';
+} from './clearnc-workspace.js?v=0.13.0';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.13.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -135,6 +135,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.lastCompile = null;
     this.lastSimulation = null;
     this.lastOptimization = null;
+    this._lastCompileError = null;
     this.selectedTrace = null; // TraceEntry or { setup_index, step_index, source_line, ... }
     this.programCtx = extractProgramContext('');
     this._debounceTimer = null;
@@ -270,9 +271,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this.setAttribute('theme', val === 'light' ? 'light' : 'dark');
   }
 
-  setSource(text, { compile = true } = {}) {
+  setSource(text, { compile = true, keepHistory = false } = {}) {
     if (!this.editor) return;
-    this.editor.setValue(text, { silent: true });
+    this.editor.setValue(text, { silent: true, keepHistory });
     this.programCtx = extractProgramContext(text);
     this.selectedTrace = null;
     this.editor.setHighlightRange(null);
@@ -282,7 +283,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (compile) this.compileNow();
   }
 
-  loadExample(id) {
+  loadExample(id, { keepHistory = false } = {}) {
     const ex = this.examples.find((e) => e.id === id);
     if (!ex) return;
     this._saveCurrentViewState();
@@ -294,7 +295,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.workspace.setActiveTab(null).catch(() => {});
     }
     this.exampleSelectEl.value = ex.id;
-    this.setSource(ex.source, { compile: true });
+    this.setSource(ex.source, { compile: true, keepHistory });
     this._restoreViewState(`ex:${ex.id}`);
     this._renderEditorTabs();
     this._renderWorkspaceSidebar();
@@ -396,6 +397,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
       if (seq !== this._reqSeq) return;
       this.online = true;
+      this._lastCompileError = null;
       this.lastValidate = valJson;
       this.lastCompile = compJson;
       this.lastSimulation = sim;
@@ -465,14 +467,57 @@ export class ClearNCStudioElement extends HTMLElement {
           composed: true,
         })
       );
-    } catch (_err) {
+    } catch (err) {
       if (seq !== this._reqSeq) return;
-      this.online = false;
-      this._setStatus('Offline Mode', '');
-      this._renderOptimizationBanner(null);
-      this._renderTimeline();
-      this._renderGcode();
-      this._renderDiagnostics([]);
+      // Safety: immediately clear all stale compiled NC, verification state, and 3D simulation so
+      // an operator can never view a stale green "Verified" badge or download stale NC after a failure.
+      this.lastValidate = null;
+      this.lastCompile = null;
+      this.lastSimulation = null;
+      this.lastOptimization = null;
+      this._selectedGcodeSetup = null;
+      this.selectedTrace = null;
+      this.editor?.setHighlightRange(null);
+
+      const isWasmFailure = this._backend === 'wasm';
+      const errMsg = err && err.message ? String(err.message) : 'Unexpected compiler error';
+      this._lastCompileError = isWasmFailure ? errMsg : null;
+
+      if (isWasmFailure) {
+        this.online = true;
+        const errDiags = [
+          {
+            severity: 'error',
+            code: 'CNC-INTERNAL',
+            message: `Compiler runtime error: ${errMsg}. Previous G-code output was cleared for safety.`,
+            line: 1,
+          },
+        ];
+        this._setStatus('Compiler Error', 'is-error');
+        this.editor?.setDiagnostics(errDiags);
+        this._updateProgramHeader();
+        this._updateVisualizeBadge(null, 0);
+        this._renderOptimizationBanner(null);
+        if (this.visualizer) {
+          this.visualizer.setSimulation(null, { gouges: [] });
+        }
+        this._renderTimeline();
+        this._renderGcode();
+        this._renderDiagnostics(errDiags);
+      } else {
+        this.online = false;
+        this._setStatus('Offline Mode', '');
+        this.editor?.setDiagnostics([]);
+        this._updateProgramHeader();
+        this._updateVisualizeBadge(null, 0);
+        this._renderOptimizationBanner(null);
+        if (this.visualizer) {
+          this.visualizer.setSimulation(null, { gouges: [] });
+        }
+        this._renderTimeline();
+        this._renderGcode();
+        this._renderDiagnostics([]);
+      }
     }
   }
 
@@ -487,11 +532,11 @@ export class ClearNCStudioElement extends HTMLElement {
             <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
               &#9776; Files <span class="btn-files-badge" data-el="files-count-badge">0</span>
             </button>
-            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial">&#8592; Docs &amp; Tutorial</a>
+            <a class="btn btn-docs" href="./index.html" title="Back to ClearNC Documentation &amp; Tutorial"><svg class="icon-left" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.7 12.3 2.9 8.5 15 8.5 15 7.5 2.9 7.5 6.7 3.7 6 3 1 8 6 13z"/></svg><span>Docs &amp; Tutorial</span></a>
             <div class="brand">
-              <span class="brand-mark">NC</span>
-              <span>ClearNC Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.12.0 Release Notes">v0.12.0</a>
+              <span>ClearNC</span>
+              <span class="brand-sub">Studio</span>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.13.0 Release Notes">v0.13.0</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -532,7 +577,7 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
 
             <div class="segmented" role="group" aria-label="Tool-Change Order">
-              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">&#9889; Batch Tools</button>
+              <button type="button" data-opt-btn="batched" class="active" title="Dependency-safe tool batching to minimize tool changes">Batch Tools</button>
               <button type="button" data-opt-btn="strict" title="Keep exact feature-by-feature step order">Strict Order</button>
             </div>
 
@@ -547,7 +592,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <button type="button" data-mode-btn="view">View</button>
             </div>
 
-            <button type="button" class="btn" data-action="theme" title="Toggle Dark/Light theme">Light</button>
+            <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
             <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
             <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-text">Ready</span></span>
@@ -1067,8 +1112,9 @@ export class ClearNCStudioElement extends HTMLElement {
       } else if (e.key === 'Enter') {
         const onFilterControl = e.target.closest('[data-dialect-filter], [data-flavor-tab]');
         if (!onFilterControl) {
+          // A machine reached with Tab has focus but no arrow-key index: Enter picks it.
           const items = this.machinePopoverListEl.querySelectorAll('.machine-item');
-          const target = items[this._machineFocusIndex] || items[0];
+          const target = e.target.closest('.machine-item') || items[this._machineFocusIndex] || items[0];
           if (target?.dataset.machineId) {
             e.preventDefault();
             this._selectMachineFromPicker(target.dataset.machineId, target.dataset.machineFlavor);
@@ -1370,11 +1416,11 @@ export class ClearNCStudioElement extends HTMLElement {
       this.optMetaEl.textContent = 'Original feature-by-feature order';
     } else if (saved > 0) {
       this.optPillEl.classList.add('is-saved');
-      this.optPillEl.textContent = `⚡ Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
+      this.optPillEl.textContent = `Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
       this.optMetaEl.textContent = `${reordered} op${reordered === 1 ? '' : 's'} reordered · Dependency-safe`;
     } else {
       this.optPillEl.classList.add('is-optimal');
-      this.optPillEl.textContent = `⚡ Tool changes: ${after} (already optimal)`;
+      this.optPillEl.textContent = `Tool changes: ${after} (already optimal)`;
       this.optMetaEl.textContent = 'Dependency-safe batching active';
     }
   }
@@ -1545,7 +1591,9 @@ export class ClearNCStudioElement extends HTMLElement {
   _applyModeAndTheme() {
     this.rootEl.dataset.mode = this._mode;
     this.rootEl.dataset.theme = this._theme;
-    this.themeBtnEl.textContent = this._theme === 'dark' ? 'Light' : 'Dark';
+    const themeLabel = this._theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+    this.themeBtnEl.title = themeLabel;
+    this.themeBtnEl.setAttribute('aria-label', themeLabel);
 
     this.shadowRoot.querySelectorAll('[data-mode-btn]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.modeBtn === this._mode);
@@ -1614,7 +1662,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     if (this.lastOptimization?.tool_changes_saved > 0) {
       const o = this.lastOptimization;
-      tags.push(`⚡ Tool changes: ${o.tool_changes_before} → ${o.tool_changes_after} (-${o.tool_changes_saved})`);
+      tags.push(`Tool changes: ${o.tool_changes_before} → ${o.tool_changes_after} (-${o.tool_changes_saved})`);
     }
     this.viewerMetaEl.innerHTML = tags
       .map((t) => `<span class="viewer-tag">${escapeHtml(t)}</span>`)
@@ -1795,12 +1843,13 @@ export class ClearNCStudioElement extends HTMLElement {
     // Cross-flavor catalog selection: safely load a matching flavor example/template on the chosen machine
     this._setMachinePickerOpen(false);
     this._controller = id;
+    // The replaced program stays one undo away (Ctrl+Z).
     const matchEx = this.examples.find((ex) => ex.flavor === targetFlavor);
     if (matchEx) {
-      this.loadExample(matchEx.id);
+      this.loadExample(matchEx.id, { keepHistory: true });
     } else {
       this.exampleSelectEl.value = '';
-      this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true });
+      this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true, keepHistory: true });
     }
   }
 
@@ -2403,16 +2452,25 @@ export class ClearNCStudioElement extends HTMLElement {
     const gv = this.lastCompile?.gcode_verification || null;
 
     if (!gc) {
-      badgeEl.textContent = '—';
-      badgeEl.className = 'tab-badge';
+      if (this._lastCompileError) {
+        badgeEl.textContent = 'ERR';
+        badgeEl.className = 'tab-badge has-errors';
+      } else {
+        badgeEl.textContent = '—';
+        badgeEl.className = 'tab-badge';
+      }
+      if (this.downloadGcodeBtnEl) this.downloadGcodeBtnEl.disabled = true;
       this.setupSwitcherEl.innerHTML = '';
       this._renderGcodeVerificationBanner(null);
       this.traceBannerEl.classList.remove('visible');
-      this.gcodeViewerEl.innerHTML = this.online
-        ? '<div class="empty-state">Fix compile-time safety diagnostics to generate verified G-code.</div>'
-        : '<div class="empty-state">Start <code>clearnc serve</code> to compile live G-code. Syntax highlighting &amp; Tab-Tab-Tab editing work offline.</div>';
+      this.gcodeViewerEl.innerHTML = this._lastCompileError
+        ? `<div class="empty-state">Compiler error &mdash; no G-code generated. Previous output cleared for safety.<br><code>${escapeHtml(this._lastCompileError)}</code></div>`
+        : this.online
+          ? '<div class="empty-state">Fix compile-time safety diagnostics to generate verified G-code.</div>'
+          : '<div class="empty-state">Start <code>clearnc serve</code> to compile live G-code. Syntax highlighting &amp; Tab-Tab-Tab editing work offline.</div>';
       return;
     }
+    if (this.downloadGcodeBtnEl) this.downloadGcodeBtnEl.disabled = false;
 
     const failedKeys = new Set(
       (gv?.issues || [])
@@ -3030,7 +3088,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.12.0';
+      : 'v0.13.0';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     openReviewSubmitModal(this.shadowRoot, {
@@ -3194,7 +3252,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _readSavedTheme() {
     try {
-      return localStorage.getItem('clearnc-studio-theme');
+      return localStorage.getItem('clearnc-studio-theme') || localStorage.getItem('clearnc-landing-theme');
     } catch (_e) {
       return null;
     }

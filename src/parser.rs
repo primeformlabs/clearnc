@@ -294,6 +294,12 @@ impl Parser {
         while self.match_kind(TokenKind::RBrace).is_none() {
             let t = self.expect_ident("tool")?;
             let name = self.expect(TokenKind::Ident)?.value;
+            if out.iter().any(|existing| existing.name == name) {
+                return Err(ParseError {
+                    message: format!("Duplicate tool declaration '{name}'"),
+                    span: t.span,
+                });
+            }
             let fields = self.parse_field_block()?;
             out.push(ToolDecl {
                 name,

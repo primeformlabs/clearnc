@@ -10,8 +10,7 @@ use serde_json::json;
 
 use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, Transform2D};
 use crate::geom2d::{
-    contour_is_polygonal, contour_is_pre_offset, contour_to_polygon, is_convex, offset_polygon,
-    point_to_polygon_signed_dist, polygon_bounds, polygon_x_intervals_at_y,
+    contour_is_pre_offset, contour_to_polygon, offset_polygon, polygon_bounds,
 };
 use crate::motion::{MotionPlan, Move, SetupMotion, SoftJawSpec};
 use crate::units::Dimension;
@@ -1814,13 +1813,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                 }
 
                 // Spindle & coolant
-                if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
-                    let rpm = if sp.dimension == Dimension::SpindleSpeed {
-                        sp.value
-                    } else {
-                        let dia = q_or(tool.get("dia"), 10.0).max(0.5);
-                        ((1000.0 * sp.value) / (PI * dia)).round()
-                    };
+                let resolved_rpm = resolve_mill3_rpm(op, tool);
+                if let Some(rpm) = resolved_rpm {
                     moves.push(Move {
                         kind: "spindle".into(),
                         spindle_rpm: Some(rpm),
@@ -1938,16 +1932,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
                             let wall_pts = contour_polyline(cont, -eff_inset, &op.transform, true, cut_dir);
                             if !wall_pts.is_empty() {
-                                let (use_helix, req_helix_r) = match op.fields.get("entry") {
-                                    Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => {
-                                        (true, q_or(kwargs.get("dia"), tdia * 0.8) / 2.0)
-                                    }
+                                let entry_strategy = parse_entry_strategy(op, tdia);
+                                let (use_helix, req_helix_r) = match entry_strategy {
+                                    EntryStrategy::Helix { req_r, .. } => (true, req_r),
                                     _ => (false, 0.0),
                                 };
 
                                 let target_bot = z_bottom + leave_f;
-                                let is_concave_poly = contour_is_polygonal(cont)
-                                    && contour_to_polygon(cont).is_some_and(|p| !is_convex(&p));
                                 let cad_boundary = contour_to_cad_json(cont, &op.transform);
                                 let cad_islands: Vec<serde_json::Value> = island_contours
                                     .iter()
@@ -1955,21 +1946,63 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     .collect();
 
                                 if op.kind == "rest_pocket" {
-                                    // Rest-pocket traces the tight rounded wall contour (and island contours if any)
+                                    // Rest-pocket traces the tight rounded wall contour, using exact
+                                    // polygon insets where corner-offsetting would self-intersect,
+                                    // and clipping around any tight-clearance islands.
+                                    let keep = tr + leave_w;
+                                    let raw_poly = plain_polygon(cont);
+                                    let needs_exact_poly = raw_poly.as_ref().is_some_and(|raw| {
+                                        polygon_offset_path(raw, -keep).is_none_or(|p| {
+                                            !keeps_clear(&p, raw, keep, true)
+                                                || !offset_edges_keep_direction(raw, -keep)
+                                        })
+                                    });
+                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                        .iter()
+                                        .filter_map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
+                                        .collect();
+                                    let clipped_paths: Option<Vec<ContourPath2D>> = if needs_exact_poly {
+                                        Some(
+                                            contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                                .into_iter()
+                                                .flat_map(|wp| {
+                                                    wall_loop_outside_islands(&wp, &island_keepouts)
+                                                        .unwrap_or_else(|| vec![wp])
+                                                })
+                                                .collect(),
+                                        )
+                                    } else if !island_keepouts.is_empty() {
+                                        contour_path(cont, -keep, &op.transform, true, cut_dir)
+                                            .and_then(|wp| wall_loop_outside_islands(&wp, &island_keepouts))
+                                    } else {
+                                        None
+                                    };
+
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
-                                        emit_closed_loop(
-                                            &mut moves,
-                                            &base,
-                                            &wall_pts,
-                                            z_cur,
-                                            z_next,
-                                            retract_z,
-                                            clearance_z,
-                                            feed,
-                                            plunge_feed,
-                                        );
+                                        if let Some(ref paths) = clipped_paths {
+                                            for wp in paths {
+                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                emit_contour_path_moves(&mut moves, wp, z_next, feed, &base);
+                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                            }
+                                        } else {
+                                            emit_closed_loop(
+                                                &mut moves,
+                                                &base,
+                                                &wall_pts,
+                                                z_cur,
+                                                z_next,
+                                                retract_z,
+                                                clearance_z,
+                                                feed,
+                                                plunge_feed,
+                                            );
+                                        }
                                         if let Some(ref cb) = cad_boundary {
                                             attach_cad_to_last_cut(
                                                 &mut moves,
@@ -2006,6 +2039,52 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 .collect()
                                         });
                                     let wall = wall_poly.as_deref();
+                                    let inv_tf = |p: (f64, f64)| -> (f64, f64) {
+                                        let rx = p.0 - op.transform.tx;
+                                        let ry = p.1 - op.transform.ty;
+                                        let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+                                        if det.abs() < 1e-12 {
+                                            (rx, ry)
+                                        } else {
+                                            (
+                                                (op.transform.d * rx - op.transform.b * ry) / det,
+                                                (-op.transform.c * rx + op.transform.a * ry) / det,
+                                            )
+                                        }
+                                    };
+                                    enum ShapeFit {
+                                        Rect { cx: f64, cy: f64, hx: f64, hy: f64, cr: f64 },
+                                        Circle { cx: f64, cy: f64, rad: f64 },
+                                        Slot { p1: (f64, f64), p2: (f64, f64), rad: f64 },
+                                    }
+                                    let shape_fit = if wall.is_none() {
+                                        cont.items.iter().rev().find_map(|it| match it.kind.as_str() {
+                                            "rect" => {
+                                                let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+                                                let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+                                                let (hx, hy) = (w * 0.5, h * 0.5);
+                                                let cr = q_or(it.fields.get("corner_rad"), 0.0).clamp(0.0, hx.min(hy));
+                                                Some(ShapeFit::Rect { cx, cy, hx, hy, cr })
+                                            }
+                                            "circle" => {
+                                                let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+                                                let rad = q_opt(it.fields.get("dia"))
+                                                    .map(|d| d * 0.5)
+                                                    .or_else(|| q_opt(it.fields.get("rad")))
+                                                    .unwrap_or(10.0);
+                                                Some(ShapeFit::Circle { cx, cy, rad })
+                                            }
+                                            "polygon" => {
+                                                let p1 = tuple_xy(it.fields.get("from"))?;
+                                                let p2 = tuple_xy(it.fields.get("to"))?;
+                                                let width = q_opt(it.fields.get("width"))?;
+                                                Some(ShapeFit::Slot { p1, p2, rad: width * 0.5 })
+                                            }
+                                            _ => None,
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     // A helix into a ring: about its centroid where there is room
                                     // for it, else where in the ring there is most, narrowed to fit.
                                     let helix =
@@ -2015,6 +2094,37 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                             let c = ring.centroid();
                                             let Some(w) = wall else {
+                                                if let Some(ref fit) = shape_fit {
+                                                    let (lx, ly) = inv_tf(c);
+                                                    let (clr, center_local, room) = match *fit {
+                                                        ShapeFit::Rect { cx, cy, hx, hy, cr } => {
+                                                            let dx = (lx - cx).abs();
+                                                            let dy = (ly - cy).abs();
+                                                            let d = if cr > 1e-6 && dx > hx - cr && dy > hy - cr {
+                                                                cr - (dx - (hx - cr)).hypot(dy - (hy - cr))
+                                                            } else {
+                                                                (hx - dx).min(hy - dy)
+                                                            };
+                                                            (d, (cx, cy), hx.min(hy))
+                                                        }
+                                                        ShapeFit::Circle { cx, cy, rad } => {
+                                                            (rad - (lx - cx).hypot(ly - cy), (cx, cy), rad)
+                                                        }
+                                                        ShapeFit::Slot { p1, p2, rad } => {
+                                                            let d = rad - point_segment_distance((lx, ly), p1, p2);
+                                                            let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
+                                                            (d, mid, rad)
+                                                        }
+                                                    };
+                                                    if clr >= keep + req_helix_r - 1e-6 {
+                                                        return Some((c, req_helix_r));
+                                                    }
+                                                    let r = req_helix_r.min(room - keep - 0.05);
+                                                    return (r > 0.2).then_some((
+                                                        op.transform.apply_xy(center_local.0, center_local.1),
+                                                        r,
+                                                    ));
+                                                }
                                                 return Some((c, req_helix_r));
                                             };
                                             if point_inside_polygon(c, w)
@@ -2099,12 +2209,27 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         });
                                                         path
                                                     }
-                                                    None => {
-                                                        moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
-                                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                        ring.clone()
-                                                    }
+                                                    None => match entry_strategy {
+                                                        EntryStrategy::Ramp { angle_deg } => {
+                                                            emit_path_ramp_entry(
+                                                                &mut moves,
+                                                                &base,
+                                                                ring,
+                                                                z_cur,
+                                                                z_next,
+                                                                clearance_z,
+                                                                angle_deg,
+                                                                plunge_feed,
+                                                                feed,
+                                                            )
+                                                        }
+                                                        _ => {
+                                                            moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                            ring.clone()
+                                                        }
+                                                    },
                                                 };
                                                 emit_contour_path_moves(&mut moves, &path, z_next, feed, &base);
                                                 at = Some(path.end());
@@ -2154,15 +2279,38 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         let first_r = ring_radii[0];
                                         let (sx0, sy0) = op.transform.apply_xy(acx + first_r, acy);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                        moves.push(Move {
-                                            kind: "linear".into(),
-                                            z: Some(z_next),
-                                            feed: Some(plunge_feed),
-                                            feed_mode: Some("mm_min".into()),
-                                            ..base.clone()
-                                        });
+                                        if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                                            let (sx_neg, sy_neg) = op.transform.apply_xy(acx - first_r, acy);
+                                            let want_ccw = if ring_radii.len() > 1 { !climb } else { climb };
+                                            let ramp_ring = ContourPath2D {
+                                                start: (sx0, sy0),
+                                                segs: vec![
+                                                    PathSeg2D::Arc { to: (sx_neg, sy_neg), center: (wcx, wcy), ccw: want_ccw },
+                                                    PathSeg2D::Arc { to: (sx0, sy0), center: (wcx, wcy), ccw: want_ccw },
+                                                ],
+                                            };
+                                            emit_path_ramp_entry(
+                                                &mut moves,
+                                                &base,
+                                                &ramp_ring,
+                                                z_cur,
+                                                z_next,
+                                                clearance_z,
+                                                angle_deg,
+                                                plunge_feed,
+                                                feed,
+                                            );
+                                        } else {
+                                            moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                z: Some(z_next),
+                                                feed: Some(plunge_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                        }
 
                                         for (r_idx, &rad) in ring_radii.iter().enumerate() {
                                             let (p_pos_x, p_pos_y) = op.transform.apply_xy(acx + rad, acy);
@@ -2229,46 +2377,92 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     }
                                 } else {
                                     // Full interior raster clearing WITH island avoidance + climb-milled wall & island arc loops
-                                    let entry_local = find_island_safe_entry(cont, eff_inset, &island_zones, req_helix_r);
-                                    let raster_segs = build_island_clipped_raster(cont, eff_inset, step_over_mm, &island_zones);
-                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                    let keep = eff_inset;
+                                    let local_wall_poly = plain_polygon(cont);
+                                    let world_wall_poly: Option<Vec<(f64, f64)>> = local_wall_poly
+                                        .as_ref()
+                                        .map(|raw| {
+                                            raw.iter()
+                                                .map(|&(x, y)| op.transform.apply_xy(x, y))
+                                                .collect()
+                                        });
+                                    let entry_local = find_island_safe_entry(cont, keep, &island_zones, req_helix_r);
+                                    let raster_segs = build_island_clipped_raster(cont, keep, step_over_mm, &island_zones);
+                                    let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
                                         .iter()
-                                        .filter_map(|ic| {
+                                        .map(|ic| {
                                             let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
                                             build_island_keepout(ic, exp, &op.transform, cut_dir)
                                         })
                                         .collect();
-                                    let wall_paths: Vec<ContourPath2D> = contour_path(cont, -eff_inset, &op.transform, true, cut_dir)
-                                        .map(|wp| wall_loop_outside_islands(&wp, &island_keepouts).unwrap_or_else(|| vec![wp]))
-                                        .unwrap_or_default();
+                                    let all_island_keepouts: Vec<&IslandKeepout2D> =
+                                        island_keepouts.iter().flatten().collect();
+                                    let wall_paths: Vec<ContourPath2D> =
+                                        contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                            .into_iter()
+                                            .flat_map(|wp| {
+                                                wall_loop_outside_island_refs(&wp, &all_island_keepouts)
+                                                    .unwrap_or_else(|| vec![wp])
+                                            })
+                                            .collect();
                                     let island_paths: Vec<ContourPath2D> = island_contours
                                         .iter()
-                                        .filter_map(|ic| {
+                                        .enumerate()
+                                        .flat_map(|(idx, ic)| {
                                             let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
-                                            contour_path(ic, exp, &op.transform, false, cut_dir)
+                                            let others: Vec<&IslandKeepout2D> = island_keepouts
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|&(j, _)| j != idx)
+                                                .filter_map(|(_, k)| k.as_ref())
+                                                .collect();
+                                            contour_paths(ic, exp, &op.transform, false, cut_dir)
+                                                .into_iter()
+                                                .flat_map(|ip| {
+                                                    if let Some(ref wp) = world_wall_poly {
+                                                        path_inside_polygon_clearance(&ip, wp, keep)
+                                                            .unwrap_or_else(|| vec![ip])
+                                                    } else {
+                                                        island_loop_inside_wall(&ip, &wall_pts)
+                                                            .unwrap_or_else(|| vec![ip])
+                                                    }
+                                                })
+                                                .flat_map(move |ip| {
+                                                    wall_loop_outside_island_refs(&ip, &others)
+                                                        .unwrap_or_else(|| vec![ip])
+                                                })
                                         })
-                                        .flat_map(|ip| island_loop_inside_wall(&ip, &wall_pts).unwrap_or_else(|| vec![ip]))
                                         .collect();
 
+                                    let has_island_pocket_work = entry_local.is_some()
+                                        || !raster_segs.is_empty()
+                                        || !wall_paths.is_empty()
+                                        || !island_paths.is_empty();
                                     let mut z_cur = z_top;
-                                    while z_cur > target_bot + 1e-6 {
+                                    while has_island_pocket_work && z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 
-                                        // 1. Island-safe entry plunge (helical or vertical)
+                                        // 1. Island-safe entry plunge (helical or vertical; ramp enters along raster segments below)
                                         let mut cur_local: Option<(f64, f64)> = None;
+                                        let entry_local = if matches!(entry_strategy, EntryStrategy::Ramp { .. }) && !raster_segs.is_empty() {
+                                            None
+                                        } else {
+                                            entry_local
+                                        };
                                         if let Some((ex, ey, hr)) = entry_local {
                                             let (wx, wy) = op.transform.apply_xy(ex, ey);
                                             if use_helix && hr > 0.25 {
-                                                moves.push(Move { kind: "rapid".into(), x: Some(wx + hr), y: Some(wy), ..base.clone() });
+                                                let (hx, hy) = op.transform.apply_xy(ex + hr, ey);
+                                                moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                                 moves.push(Move {
                                                     kind: "arc_ccw".into(),
-                                                    x: Some(wx + hr),
-                                                    y: Some(wy),
+                                                    x: Some(hx),
+                                                    y: Some(hy),
                                                     z: Some(z_next),
-                                                    i: Some(-hr),
-                                                    j: Some(0.0),
+                                                    i: Some(wx - hx),
+                                                    j: Some(wy - hy),
                                                     feed: Some(plunge_feed),
                                                     feed_mode: Some("mm_min".into()),
                                                     ..base.clone()
@@ -2290,7 +2484,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 let d = ((p0.0 - prev.0).powi(2) + (p0.1 - prev.1).powi(2)).sqrt();
                                                 d <= step_over_mm * 2.5
                                                     && segment_clear_of_islands(prev, p0, &island_zones)
-                                                    && (!is_concave_poly || segment_inside_pocket(cont, eff_inset, prev, p0))
+                                                    && local_wall_poly
+                                                        .as_deref()
+                                                        .is_none_or(|w| link_keeps_clear(prev, p0, w, keep))
+
                                             });
                                             if can_link {
                                                 moves.push(Move {
@@ -2306,9 +2503,24 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 if cur_local.is_some() {
                                                     moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                 }
-                                                moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                                                    emit_zigzag_ramp(
+                                                        &mut moves,
+                                                        &base,
+                                                        (w0x, w0y),
+                                                        (w1x, w1y),
+                                                        z_cur,
+                                                        z_next,
+                                                        clearance_z,
+                                                        angle_deg,
+                                                        plunge_feed,
+                                                        feed,
+                                                    );
+                                                } else {
+                                                    moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                }
                                             }
                                             moves.push(Move {
                                                 kind: "linear".into(),
@@ -2381,11 +2593,36 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             (zt, zb, sd, ins, if ins { -(tr + lw) } else { tr + lw }, lw)
                         };
 
-                        let contour_name = op.fields.get("contour").and_then(EvalVal::as_str);
+                        let is_cyl_stock = prog
+                            .stock
+                            .get("orientation")
+                            .and_then(EvalVal::as_str)
+                            .is_some_and(|o| o == "spindle_axis_along_x")
+                            || prog
+                                .stock
+                                .get("form")
+                                .and_then(EvalVal::as_str)
+                                .is_some_and(|f| matches!(f, "round_bar" | "cylinder" | "cylinder_x"));
+                        let contour_name = op
+                            .fields
+                            .get("contour")
+                            .or_else(|| {
+                                if op.kind == "slot" {
+                                    op.fields.get("path").or_else(|| op.fields.get("boundary"))
+                                } else {
+                                    None
+                                }
+                            })
+                            .and_then(EvalVal::as_str);
+                        let mut slot_cad_boundary: Option<serde_json::Value> = None;
                         let (passes, line_flat_info): (Vec<ContourPath2D>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
+                                if op.kind == "slot" && !is_cyl_stock {
+                                    let slot_w = q_opt(op.fields.get("width")).unwrap_or(tdia).max(tdia);
+                                    slot_cad_boundary = Some(obround_capsule_cad_json(p1, p2, slot_w));
+                                }
                                 let flat_meta = if (p1.1 - p2.1).abs() < 1e-3 {
                                     Some((p1.0.min(p2.0), p1.0.max(p2.0), p1.1))
                                 } else {
@@ -2404,33 +2641,79 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 let cont = contour_name.and_then(|n| prog.contours.get(n));
                                 let mut rings: Vec<ContourPath2D> = Vec::new();
                                 if let Some(c) = cont {
-                                    let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
-                                    // For outer profile roughing on oversized stock, add radial step-in passes
-                                    // from stock perimeter inward so outer waste is completely removed.
-                                    if op.kind == "profile_outside" && leave_w > 0.0 && !contour_is_pre_offset(c) {
-                                        let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
-                                        for off in extra {
-                                            if let Some(rp) = contour_path(c, off, &op.transform, false, cut_dir) {
-                                                rings.push(rp);
+                                    if op.kind == "slot" {
+                                        if !is_cyl_stock {
+                                            slot_cad_boundary = contour_to_cad_json(c, &op.transform);
+                                        }
+                                        let slot_inset = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
+                                        if let Some((p1, p2, r_half)) = slot_contour_geom(c) {
+                                            if slot_inset <= r_half + 1e-6 {
+                                                if (r_half - slot_inset).abs() < 1e-3 {
+                                                    let a = op.transform.apply_xy(p1.0, p1.1);
+                                                    let b = op.transform.apply_xy(p2.0, p2.1);
+                                                    let (a, b) = if op.transform.is_reflected() { (b, a) } else { (a, b) };
+                                                    rings.push(ContourPath2D {
+                                                        start: a,
+                                                        segs: vec![PathSeg2D::Line { to: b }],
+                                                    });
+                                                } else {
+                                                    rings.extend(contour_paths(c, -slot_inset, &op.transform, true, cut_dir));
+                                                }
+                                            }
+                                        } else if pocket_local_bounds(c, slot_inset).is_some() {
+                                            rings.extend(contour_paths(c, -slot_inset, &op.transform, true, cut_dir));
+                                        }
+                                    } else {
+                                        let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
+                                        // For outer profile roughing on oversized stock, add radial step-in passes
+                                        // from stock perimeter inward so outer waste is completely removed.
+                                        if op.kind == "profile_outside" && leave_w > 0.0 && !contour_is_pre_offset(c) {
+                                            let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
+                                            for off in extra {
+                                                rings.extend(contour_paths(c, off, &op.transform, false, cut_dir));
                                             }
                                         }
+                                        rings.extend(contour_paths(c, eff_offset, &op.transform, inside, cut_dir));
                                     }
-                                    rings.extend(contour_paths(c, eff_offset, &op.transform, inside, cut_dir));
                                 }
                                 (rings, None)
                             }
                         };
 
                         if !passes.is_empty() {
+                            let slot_entry = if op.kind == "slot" {
+                                parse_entry_strategy(op, tdia)
+                            } else {
+                                EntryStrategy::Plunge
+                            };
                             let mut z_cur = z_top;
                             while z_cur > z_bot + 1e-6 {
                                 let z_next = (z_cur - step_down).max(z_bot);
                                 for path in &passes {
                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                    emit_contour_path_moves(&mut moves, path, z_next, feed, &base);
+                                    let cut_path = match slot_entry {
+                                        EntryStrategy::Ramp { angle_deg }
+                                        | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                                            emit_path_ramp_entry(
+                                                &mut moves,
+                                                &base,
+                                                path,
+                                                z_cur,
+                                                z_next,
+                                                clearance_z,
+                                                angle_deg,
+                                                plunge_feed,
+                                                feed,
+                                            )
+                                        }
+                                        EntryStrategy::Plunge => {
+                                            moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            path.clone()
+                                        }
+                                    };
+                                    emit_contour_path_moves(&mut moves, &cut_path, z_next, feed, &base);
                                 }
 
                                 // Emit progressive CAD event on the final cutting move of this Z pass
@@ -2452,6 +2735,21 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 );
                                             }
                                         }
+                                    }
+                                } else if op.kind == "slot" && !is_cyl_stock {
+                                    if let Some(ref cj) = slot_cad_boundary {
+                                        attach_cad_to_last_cut(
+                                            &mut moves,
+                                            json!({
+                                                "kind": "pocket",
+                                                "boundary": cj,
+                                                "islands": [],
+                                                "z_top": r2(z_top),
+                                                "z_bottom": r2(z_next),
+                                                "wall_alw": r2(leave_w),
+                                                "floor_alw": 0.0,
+                                            }),
+                                        );
                                     }
                                 } else if let Some((fx0, fx1, fy_plane)) = line_flat_info {
                                     attach_cad_to_last_cut(
@@ -2553,7 +2851,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let peck = q_or(op.fields.get("peck"), 0.0);
                             let dwell_s = q_or(op.fields.get("dwell"), 0.0);
                             let r_plane = z_top + clearance_z;
-                            let rpm = q_or(op.fields.get("speed"), 800.0);
+                            let rpm = resolved_rpm.unwrap_or(800.0);
                             let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
                                 let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
                                 let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
@@ -2625,12 +2923,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let op_retract = q_or(op.fields.get("retract_z"), retract_z).max(retract_z);
                             emit_raw_toolpath_moves(&mut moves, &base, op, feed, op_retract);
                         } else {
-                            let z_bot = q_or(op.fields.get("z_bottom"), -5.0);
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), x: Some(-sx / 4.0), y: Some(-sy / 4.0), ..base.clone() });
-                            moves.push(Move { kind: "linear".into(), z: Some(z_bot), feed: Some((feed * 4.0).round() / 10.0), feed_mode: Some("mm_min".into()), ..base.clone() });
-                            moves.push(Move { kind: "linear".into(), x: Some(sx / 4.0), y: Some(sy / 4.0), z: Some(z_bot), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            emit_level_rough_or_surface_finish(
+                                &mut moves,
+                                &base,
+                                prog,
+                                op,
+                                tool,
+                                sx,
+                                sy,
+                                retract_z,
+                                clearance_z,
+                                cut_dir,
+                                feed,
+                            );
                         }
                     }
                     _ => {}
@@ -2691,6 +2996,331 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         material: prog.material.clone(),
         tools_used,
         setups,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_level_rough_or_surface_finish(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    sx: f64,
+    sy: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    feed: f64,
+) {
+    let is_finish = op.kind == "surface_finish";
+    let tdia = q_or(tool.get("dia"), 10.0).max(0.5);
+    let tr = tdia * 0.5;
+    let z_top = q_or(op.fields.get("z_top"), 0.0);
+    let z_bottom = q_or(op.fields.get("z_bottom"), -5.0);
+    let leave_s = q_or(op.fields.get("leave_stock"), 0.0);
+    let leave_w = q_or(op.fields.get("leave_wall"), leave_s);
+    let leave_f = q_or(op.fields.get("leave_floor"), leave_s);
+    let target_bot = z_bottom + leave_f;
+    if target_bot >= z_top - 1e-6 {
+        return;
+    }
+
+    let step_down = if is_finish {
+        q_opt(op.fields.get("step_down"))
+            .map(|v| v.max(0.1))
+            .unwrap_or_else(|| (z_top - target_bot).max(0.1))
+    } else {
+        q_or(op.fields.get("step_down"), (tdia * 0.25).clamp(0.5, 4.0)).max(0.1)
+    };
+
+    let step_over_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => (tdia * (q.value / 100.0)).max(0.25),
+        Some(q) if q.dimension == Dimension::Length => q.value.max(0.25),
+        _ if is_finish => {
+            if let Some(h_raw) = q_opt(op.fields.get("scallop")) {
+                let h = h_raw.max(0.001);
+                let ball_r = q_opt(tool.get("ball_rad"))
+                    .or_else(|| q_opt(tool.get("corner_rad")))
+                    .unwrap_or(tr)
+                    .max(0.25);
+                let so = 2.0 * (2.0 * ball_r * h - h * h).max(0.0).sqrt();
+                so.clamp(0.25, (tdia * 0.4).max(0.25))
+            } else {
+                (tdia * 0.15).max(0.5)
+            }
+        }
+        _ => (tdia * 0.45).max(0.5),
+    };
+
+    let plunge_feed = (feed * 4.0).round() / 10.0;
+    let safe_link_z = (z_top + clearance_z).min(retract_z);
+    let entry_strategy = parse_entry_strategy(op, tdia);
+
+    let bname = op
+        .fields
+        .get("boundary")
+        .or_else(|| op.fields.get("contour"))
+        .and_then(EvalVal::as_str);
+
+    if let Some(cont) = bname.and_then(|n| prog.contours.get(n)) {
+        let eff_inset = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
+        let mut island_contours: Vec<&EvaluatedContour> = Vec::new();
+        if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
+            for iv in isl_list {
+                if let Some(iname) = iv.as_str() {
+                    if let Some(ic) = prog.contours.get(iname) {
+                        island_contours.push(ic);
+                    }
+                }
+            }
+        }
+        let island_zones: Vec<IslandZone> = island_contours
+            .iter()
+            .filter_map(|ic| {
+                let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                IslandZone::from_contour(ic, exp)
+            })
+            .collect();
+        let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
+            .iter()
+            .map(|ic| {
+                let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                build_island_keepout(ic, exp, &op.transform, cut_dir)
+            })
+            .collect();
+        let all_island_keepouts: Vec<&IslandKeepout2D> = island_keepouts.iter().flatten().collect();
+
+        let local_wall_poly = plain_polygon(cont);
+        let raster_segs = build_island_clipped_raster(cont, eff_inset, step_over_mm, &island_zones);
+        let wall_paths: Vec<ContourPath2D> =
+            contour_paths(cont, -eff_inset, &op.transform, true, cut_dir)
+                .into_iter()
+                .flat_map(|wp| {
+                    wall_loop_outside_island_refs(&wp, &all_island_keepouts)
+                        .unwrap_or_else(|| vec![wp])
+                })
+                .collect();
+
+        if raster_segs.is_empty() && wall_paths.is_empty() {
+            return;
+        }
+
+        let cad_boundary = contour_to_cad_json(cont, &op.transform);
+        let cad_islands: Vec<serde_json::Value> = island_contours
+            .iter()
+            .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+            .collect();
+
+        let mut z_cur = z_top;
+        while z_cur > target_bot + 1e-6 {
+            let z_next = (z_cur - step_down).max(target_bot);
+            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+
+            let mut cur_local: Option<(f64, f64)> = None;
+            for &(p0, p1) in &raster_segs {
+                let (w0x, w0y) = op.transform.apply_xy(p0.0, p0.1);
+                let (w1x, w1y) = op.transform.apply_xy(p1.0, p1.1);
+                let can_link = cur_local.is_some_and(|prev| {
+                    let d = (p0.0 - prev.0).hypot(p0.1 - prev.1);
+                    d <= step_over_mm * 2.5
+                        && segment_clear_of_islands(prev, p0, &island_zones)
+                        && local_wall_poly
+                            .as_deref()
+                            .is_none_or(|w| link_keeps_clear(prev, p0, w, eff_inset))
+                });
+                if can_link {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(w0x),
+                        y: Some(w0y),
+                        z: Some(z_next),
+                        feed: Some(feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                } else {
+                    if cur_local.is_some() {
+                        moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                    }
+                    match entry_strategy {
+                        EntryStrategy::Ramp { angle_deg }
+                        | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                            emit_zigzag_ramp(
+                                moves,
+                                base,
+                                (w0x, w0y),
+                                (w1x, w1y),
+                                z_cur,
+                                z_next,
+                                clearance_z,
+                                angle_deg,
+                                plunge_feed,
+                                feed,
+                            );
+                        }
+                        EntryStrategy::Plunge => {
+                            moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                z: Some(z_next),
+                                feed: Some(plunge_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                        }
+                    }
+                }
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(w1x),
+                    y: Some(w1y),
+                    z: Some(z_next),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                cur_local = Some(p1);
+            }
+
+            // Finish/clean perimeter wall at this Z level
+            for wpath in &wall_paths {
+                if cur_local.is_some() {
+                    moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                }
+                let cut_wp = if cur_local.is_none() {
+                    match entry_strategy {
+                        EntryStrategy::Ramp { angle_deg }
+                        | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => emit_path_ramp_entry(
+                            moves,
+                            base,
+                            wpath,
+                            z_cur,
+                            z_next,
+                            clearance_z,
+                            angle_deg,
+                            plunge_feed,
+                            feed,
+                        ),
+                        EntryStrategy::Plunge => {
+                            moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                            wpath.clone()
+                        }
+                    }
+                } else {
+                    moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                    wpath.clone()
+                };
+                emit_contour_path_moves(moves, &cut_wp, z_next, feed, base);
+                cur_local = Some(cut_wp.end());
+            }
+
+            if let Some(ref cb) = cad_boundary {
+                attach_cad_to_last_cut(
+                    moves,
+                    json!({
+                        "kind": "pocket",
+                        "boundary": cb,
+                        "islands": cad_islands,
+                        "z_top": r2(z_top),
+                        "z_bottom": r2(z_next),
+                        "wall_alw": r2(leave_w),
+                        "floor_alw": r2(leave_f),
+                    }),
+                );
+            }
+
+            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+            z_cur = z_next;
+        }
+        return;
+    }
+
+    // No explicit boundary: clear/finish stock footprint with multi-pass bidirectional raster passes.
+    let hx = (sx * 0.5 - tr - leave_w).max(0.5);
+    let hy = (sy * 0.5 - tr - leave_w).max(0.5);
+    let span_y = 2.0 * hy;
+    let n_rows = ((span_y / step_over_mm).ceil() as usize).max(1);
+    let mut rows: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(n_rows + 1);
+    for k in 0..=n_rows {
+        let y = -hy + (k as f64) * (span_y / (n_rows as f64));
+        let (p0, p1) = if k % 2 == 0 {
+            ((-hx, y), (hx, y))
+        } else {
+            ((hx, y), (-hx, y))
+        };
+        rows.push((op.transform.apply_xy(p0.0, p0.1), op.transform.apply_xy(p1.0, p1.1)));
+    }
+
+    let mut z_cur = z_top;
+    while z_cur > target_bot + 1e-6 {
+        let z_next = (z_cur - step_down).max(target_bot);
+        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+        let (a0, b0) = rows[0];
+        match entry_strategy {
+            EntryStrategy::Ramp { angle_deg }
+            | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                emit_zigzag_ramp(
+                    moves,
+                    base,
+                    a0,
+                    b0,
+                    z_cur,
+                    z_next,
+                    clearance_z,
+                    angle_deg,
+                    plunge_feed,
+                    feed,
+                );
+            }
+            EntryStrategy::Plunge => {
+                moves.push(Move { kind: "rapid".into(), x: Some(a0.0), y: Some(a0.1), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    z: Some(z_next),
+                    feed: Some(plunge_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            }
+        }
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(b0.0),
+            y: Some(b0.1),
+            z: Some(z_next),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+        for &(ai, bi) in &rows[1..] {
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(ai.0),
+                y: Some(ai.1),
+                z: Some(z_next),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(bi.0),
+                y: Some(bi.1),
+                z: Some(z_next),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+        }
+        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+        z_cur = z_next;
     }
 }
 
@@ -2907,6 +3537,231 @@ fn extract_string_list(v: Option<&EvalVal>) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EntryStrategy {
+    Plunge,
+    Helix { req_r: f64, ramp_deg: f64 },
+    Ramp { angle_deg: f64 },
+}
+
+fn parse_entry_strategy(op: &ExpandedOp, tdia: f64) -> EntryStrategy {
+    match op.fields.get("entry") {
+        Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => EntryStrategy::Helix {
+            req_r: q_or(kwargs.get("dia"), tdia * 0.8) / 2.0,
+            ramp_deg: q_or(kwargs.get("ramp"), 3.0).clamp(0.5, 45.0),
+        },
+        Some(EvalVal::Ident(name) | EvalVal::Str(name)) if name == "helix" => {
+            EntryStrategy::Helix {
+                req_r: (tdia * 0.8) / 2.0,
+                ramp_deg: 3.0,
+            }
+        }
+        Some(EvalVal::Call { name, kwargs, .. }) if name == "ramp" => EntryStrategy::Ramp {
+            angle_deg: q_or(kwargs.get("angle"), 3.0).clamp(0.5, 45.0),
+        },
+        Some(EvalVal::Ident(name) | EvalVal::Str(name)) if name == "ramp" => EntryStrategy::Ramp {
+            angle_deg: 3.0,
+        },
+        _ => EntryStrategy::Plunge,
+    }
+}
+
+/// Emit a linear zigzag ramp along `a <-> b` from `z_cur + clearance_z.min(0.5)` down to
+/// `z_next` at `<= angle_deg`, finishing flat back at `a` so the caller can cut straight from `a`.
+#[allow(clippy::too_many_arguments)]
+fn emit_zigzag_ramp(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    a: (f64, f64),
+    b: (f64, f64),
+    z_cur: f64,
+    z_next: f64,
+    clearance_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) {
+    let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+    let z_clear = z_cur + clearance_z;
+    let z_ramp_top = z_cur + clearance_z.min(0.5);
+    let dz = (z_ramp_top - z_next).max(0.0);
+    moves.push(Move { kind: "rapid".into(), x: Some(a.0), y: Some(a.1), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+    if seg_len < 0.5 || dz <= 1e-6 {
+        moves.push(Move {
+            kind: "linear".into(),
+            z: Some(z_next),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+        return;
+    }
+    if z_clear - z_ramp_top > 1e-6 {
+        moves.push(Move {
+            kind: "linear".into(),
+            z: Some(z_ramp_top),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+    let slope = angle_deg.clamp(0.5, 45.0).to_radians().tan();
+    let max_drop = (seg_len * slope).max(0.05);
+    let n_legs = (dz / max_drop).ceil().clamp(1.0, 200.0) as usize;
+    for leg in 1..=n_legs {
+        let z_leg = if leg == n_legs {
+            z_next
+        } else {
+            z_ramp_top - dz * (leg as f64) / (n_legs as f64)
+        };
+        let target = if leg % 2 == 1 { b } else { a };
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(target.0),
+            y: Some(target.1),
+            z: Some(z_leg),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+    // If we reached `z_next` at `b`, sweep flat back to `a` to clear the ramp wedge and align at `a`.
+    if n_legs % 2 == 1 {
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(a.0),
+            y: Some(a.1),
+            z: Some(z_next),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+}
+
+/// Enter `path` down to `z_next` by ramping smoothly at `<= angle_deg` without a vertical plunge.
+/// Returns the (possibly rotated) path starting right where the ramp reached `z_next`.
+#[allow(clippy::too_many_arguments)]
+fn emit_path_ramp_entry(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    path: &ContourPath2D,
+    z_cur: f64,
+    z_next: f64,
+    clearance_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) -> ContourPath2D {
+    let z_clear = z_cur + clearance_z;
+    let z_ramp_top = z_cur + clearance_z.min(0.5);
+    let elements = path.elements();
+    let is_closed = !elements.is_empty()
+        && (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+
+    // 1. Prefer zigzag ramping along a straight segment of `path` (>= 2mm for closed loops,
+    //    or >= 0.5mm for open paths like slots).
+    let best_line = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (from, seg))| match *seg {
+            PathSeg2D::Line { to } => Some((k, *from, to, (to.0 - from.0).hypot(to.1 - from.1))),
+            _ => None,
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3));
+
+    let min_line = if is_closed { 2.0 } else { 0.5 };
+    if let Some((k, a, b, _len)) = best_line.filter(|x| x.3 >= min_line) {
+        if is_closed {
+            let mut segs = Vec::with_capacity(path.segs.len());
+            segs.extend(path.segs[k..].iter().cloned());
+            segs.extend(path.segs[..k].iter().cloned());
+            emit_zigzag_ramp(moves, base, a, b, z_cur, z_next, clearance_z, angle_deg, plunge_feed, feed);
+            return ContourPath2D { start: a, segs };
+        } else if k == 0 {
+            emit_zigzag_ramp(moves, base, a, b, z_cur, z_next, clearance_z, angle_deg, plunge_feed, feed);
+            return path.clone();
+        }
+    }
+
+    // 2. Closed all-arc / short-segment loop (e.g. circle or annular groove):
+    //    helically ramp around `path`'s own segments at `<= angle_deg` until reaching `z_next`.
+    let perim: f64 = elements.iter().map(|(from, seg)| seg.length(*from)).sum();
+    let dz = (z_ramp_top - z_next).max(0.0);
+    if is_closed && perim >= 1.0 && dz > 1e-6 {
+        let slope = angle_deg.clamp(0.5, 45.0).to_radians().tan();
+        let max_drop_per_lap = (perim * slope).max(0.05);
+        let n_laps = (dz / max_drop_per_lap).ceil().clamp(1.0, 200.0) as usize;
+        let dz_per_lap = dz / (n_laps as f64);
+        moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+        moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+        if z_clear - z_ramp_top > 1e-6 {
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_ramp_top),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+        }
+        let mut cur_z = z_ramp_top;
+        for lap in 0..n_laps {
+            let lap_target_z = if lap + 1 == n_laps {
+                z_next
+            } else {
+                z_ramp_top - dz_per_lap * ((lap + 1) as f64)
+            };
+            let lap_start_z = cur_z;
+            let mut walked = 0.0;
+            for (s_idx, (from, seg)) in elements.iter().enumerate() {
+                walked += seg.length(*from);
+                let z_seg = if s_idx + 1 == elements.len() {
+                    lap_target_z
+                } else {
+                    lap_start_z - (lap_start_z - lap_target_z) * (walked / perim)
+                };
+                match *seg {
+                    PathSeg2D::Line { to } => moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_seg),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    }),
+                    PathSeg2D::Arc { to, center, ccw } => moves.push(Move {
+                        kind: if ccw { "arc_ccw" } else { "arc_cw" }.into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_seg),
+                        i: Some(center.0 - from.0),
+                        j: Some(center.1 - from.1),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    }),
+                }
+                cur_z = z_seg;
+            }
+        }
+        return path.clone();
+    }
+
+    // 3. Fallback when path is too short (< 0.5mm) to ramp.
+    moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+    moves.push(Move {
+        kind: "linear".into(),
+        z: Some(z_next),
+        feed: Some(plunge_feed),
+        feed_mode: Some("mm_min".into()),
+        ..base.clone()
+    });
+    path.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_closed_loop(
     moves: &mut Vec<Move>,
@@ -2933,11 +3788,103 @@ fn emit_closed_loop(
     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 }
 
+/// Horizontal scanline interior X-intervals of `poly` at `y` (even-odd rule).
+fn polygon_x_intervals_at_y(poly: &[(f64, f64)], y: f64) -> Vec<(f64, f64)> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut xs = Vec::new();
+    for k in 0..n {
+        let (a, b) = (poly[k], poly[(k + 1) % n]);
+        if (a.1 > y) != (b.1 > y) {
+            let x = a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            xs.push(x);
+        }
+    }
+    xs.sort_by(f64::total_cmp);
+    let mut out = Vec::with_capacity(xs.len() / 2);
+    for &[a, b] in xs.as_chunks::<2>().0 {
+        if b > a + 1e-9 {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Exact X-interval where horizontal line `Y = y` stays within distance `r` of segment `a..b`.
+fn segment_capsule_x_interval(a: (f64, f64), b: (f64, f64), r: f64, y: f64) -> Option<(f64, f64)> {
+    if y < a.1.min(b.1) - r - 1e-12 || y > a.1.max(b.1) + r + 1e-12 {
+        return None;
+    }
+    let mut x_lo = f64::INFINITY;
+    let mut x_hi = f64::NEG_INFINITY;
+    let mut include = |x: f64| {
+        x_lo = x_lo.min(x);
+        x_hi = x_hi.max(x);
+    };
+    for p in [a, b] {
+        let dy = y - p.1;
+        if dy.abs() <= r {
+            let dx = (r * r - dy * dy).max(0.0).sqrt();
+            include(p.0 - dx);
+            include(p.0 + dx);
+        }
+    }
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len > 1e-12 {
+        let nx = -dy / len * r;
+        let ny = dx / len * r;
+        let rect = [
+            (a.0 + nx, a.1 + ny),
+            (b.0 + nx, b.1 + ny),
+            (b.0 - nx, b.1 - ny),
+            (a.0 - nx, a.1 - ny),
+        ];
+        for k in 0..4 {
+            let (u, v) = (rect[k], rect[(k + 1) % 4]);
+            if (u.1 - y).abs() < 1e-12 && (v.1 - y).abs() < 1e-12 {
+                include(u.0);
+                include(v.0);
+            } else if (u.1 <= y && v.1 >= y) || (v.1 <= y && u.1 >= y) {
+                let denom = v.1 - u.1;
+                if denom.abs() > 1e-12 {
+                    let t = (y - u.1) / denom;
+                    include(u.0 + t * (v.0 - u.0));
+                }
+            }
+        }
+    }
+    (x_lo < x_hi).then_some((x_lo, x_hi))
+}
+
+fn subtract_interval(intervals: Vec<(f64, f64)>, cut: (f64, f64), min_len: f64) -> Vec<(f64, f64)> {
+    let (ia, ib) = cut;
+    let mut next = Vec::with_capacity(intervals.len() + 1);
+    for (a, b) in intervals {
+        if ib <= a || ia >= b {
+            next.push((a, b));
+        } else {
+            if ia > a + min_len {
+                next.push((a, ia));
+            }
+            if ib < b - min_len {
+                next.push((ib, b));
+            }
+        }
+    }
+    next
+}
+
 #[derive(Debug, Clone)]
 enum IslandZone {
     Circle { cx: f64, cy: f64, r_excl: f64 },
     Rect { cx: f64, cy: f64, hx_excl: f64, hy_excl: f64 },
-    Polygon { pts: Vec<(f64, f64)>, bounds: (f64, f64, f64, f64) },
+    Slot { p1: (f64, f64), p2: (f64, f64), r_excl: f64 },
+    Poly { raw: Vec<(f64, f64)>, expand: f64 },
+
 }
 
 impl IslandZone {
@@ -2945,11 +3892,14 @@ impl IslandZone {
         for it in &cont.items {
             if it.kind == "circle" {
                 let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-                let dia = q_or(it.fields.get("dia"), 20.0);
+                let r_base = q_opt(it.fields.get("dia"))
+                    .map(|d| d * 0.5)
+                    .or_else(|| q_opt(it.fields.get("rad")))
+                    .unwrap_or(10.0);
                 return Some(Self::Circle {
                     cx,
                     cy,
-                    r_excl: dia / 2.0 + expand,
+                    r_excl: r_base + expand,
                 });
             } else if it.kind == "rect" {
                 let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -2960,19 +3910,32 @@ impl IslandZone {
                     hx_excl: w / 2.0 + expand,
                     hy_excl: h / 2.0 + expand,
                 });
+            } else if it.kind == "polygon" {
+                if let (Some(p1), Some(p2), Some(width)) = (
+                    tuple_xy(it.fields.get("from")),
+                    tuple_xy(it.fields.get("to")),
+                    q_opt(it.fields.get("width")),
+                ) {
+                    return Some(Self::Slot {
+                        p1,
+                        p2,
+                        r_excl: width * 0.5 + expand,
+                    });
+                }
             }
         }
-        let raw = contour_to_polygon(cont)?;
-        let expanded = offset_polygon(&raw, expand);
-        let pts = if expanded.len() >= 3 { expanded } else { raw };
-        let bounds = polygon_bounds(&pts)?;
-        Some(Self::Polygon { pts, bounds })
+        if let Some(raw) = plain_polygon(cont) {
+            return Some(Self::Poly { raw, expand });
+        }
+        None
+
     }
 
     fn x_intervals_at_y(&self, y: f64) -> Vec<(f64, f64)> {
         match self {
             Self::Circle { cx, cy, r_excl } => {
-                let dy = y - cy;
+                let dy = y - *cy;
+
                 if dy.abs() < *r_excl {
                     let dx = (r_excl * r_excl - dy * dy).max(0.0).sqrt();
                     vec![(cx - dx, cx + dx)]
@@ -2981,18 +3944,27 @@ impl IslandZone {
                 }
             }
             Self::Rect { cx, cy, hx_excl, hy_excl } => {
-                if (y - cy).abs() < *hy_excl {
+                if (y - *cy).abs() < *hy_excl {
+
                     vec![(cx - hx_excl, cx + hx_excl)]
                 } else {
                     Vec::new()
                 }
             }
-            Self::Polygon { pts, bounds } => {
-                if y < bounds.2 - 1e-6 || y > bounds.3 + 1e-6 {
-                    Vec::new()
-                } else {
-                    polygon_x_intervals_at_y(pts, y)
+            Self::Slot { p1, p2, r_excl } => segment_capsule_x_interval(*p1, *p2, *r_excl, y)
+                .into_iter()
+                .collect(),
+            Self::Poly { raw, expand } => {
+                let mut blocked = polygon_x_intervals_at_y(raw, y);
+                for k in 0..raw.len() {
+                    if let Some(iv) =
+                        segment_capsule_x_interval(raw[k], raw[(k + 1) % raw.len()], *expand, y)
+                    {
+                        blocked.push(iv);
+                    }
+
                 }
+                blocked
             }
         }
     }
@@ -3009,22 +3981,31 @@ impl IslandZone {
                     dx.max(dy)
                 }
             }
-            Self::Polygon { pts, .. } => point_to_polygon_signed_dist(x, y, pts),
+            Self::Slot { p1, p2, r_excl } => point_segment_distance((x, y), *p1, *p2) - r_excl,
+            Self::Poly { raw, expand } => {
+                let d = point_clearance((x, y), raw);
+                if point_inside_polygon((x, y), raw) {
+                    -d - expand
+                } else {
+                    d - expand
+                }
+            }
         }
     }
 }
 
-fn pocket_inset_polygon(cont: &EvaluatedContour, inset: f64) -> Option<Vec<(f64, f64)>> {
-    let raw = contour_to_polygon(cont)?;
-    if inset.abs() < 1e-6 {
-        return Some(raw);
-    }
-    let shrunk = offset_polygon(&raw, -inset);
-    if shrunk.len() >= 3 {
-        Some(shrunk)
-    } else {
-        None
-    }
+fn slot_contour_geom(cont: &EvaluatedContour) -> Option<((f64, f64), (f64, f64), f64)> {
+    cont.items.iter().find_map(|it| {
+        if it.kind == "polygon" {
+            let p1 = tuple_xy(it.fields.get("from"))?;
+            let p2 = tuple_xy(it.fields.get("to"))?;
+            let width = q_opt(it.fields.get("width"))?;
+            Some((p1, p2, width * 0.5))
+        } else {
+            None
+        }
+    })
+
 }
 
 fn pocket_local_x_spans_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Vec<(f64, f64)> {
@@ -3057,8 +4038,31 @@ fn pocket_local_x_spans_at_y(cont: &EvaluatedContour, inset: f64, y: f64) -> Vec
             return vec![(cx - dx, cx + dx)];
         }
     }
-    if let Some(poly) = pocket_inset_polygon(cont, inset) {
-        return polygon_x_intervals_at_y(&poly, y);
+    if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
+        let r_in = r_half - inset;
+        if r_in <= 0.1 {
+            return Vec::new();
+        }
+        return segment_capsule_x_interval(p1, p2, r_in, y)
+            .into_iter()
+            .filter(|&(a, b)| b - a >= 0.2)
+            .collect();
+    }
+    if let Some(raw) = plain_polygon(cont) {
+        let mut spans = polygon_x_intervals_at_y(&raw, y);
+        for k in 0..raw.len() {
+            if let Some(cap) =
+                segment_capsule_x_interval(raw[k], raw[(k + 1) % raw.len()], inset, y)
+            {
+                spans = subtract_interval(spans, cap, 1e-9);
+                if spans.is_empty() {
+                    break;
+                }
+            }
+        }
+        spans.retain(|&(a, b)| b - a >= 0.2);
+        return spans;
+
     }
     Vec::new()
 }
@@ -3077,24 +4081,36 @@ fn pocket_local_bounds(cont: &EvaluatedContour, inset: f64) -> Option<(f64, f64,
             return Some((cx - r, cx + r, cy - r, cy + r));
         }
     }
-    let poly = pocket_inset_polygon(cont, inset)?;
-    polygon_bounds(&poly)
-}
-
-fn segment_inside_pocket(cont: &EvaluatedContour, inset: f64, a: (f64, f64), b: (f64, f64)) -> bool {
-    let Some(poly) = pocket_inset_polygon(cont, inset) else {
-        return true;
-    };
-    let steps = 8usize;
-    for s in 1..steps {
-        let t = (s as f64) / (steps as f64);
-        let x = a.0 + (b.0 - a.0) * t;
-        let y = a.1 + (b.1 - a.1) * t;
-        if point_to_polygon_signed_dist(x, y, &poly) > 0.1 {
-            return false;
+    if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
+        let r_in = r_half - inset;
+        if r_in > 0.1 {
+            return Some((
+                p1.0.min(p2.0) - r_in,
+                p1.0.max(p2.0) + r_in,
+                p1.1.min(p2.1) - r_in,
+                p1.1.max(p2.1) + r_in,
+            ));
         }
     }
-    true
+    if let Some(raw) = plain_polygon(cont) {
+        let (mut x0, mut x1, mut y0, mut y1) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for (x, y) in raw {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        if x1 - x0 > 2.0 * inset && y1 - y0 > 2.0 * inset {
+            return Some((x0 + inset, x1 - inset, y0 + inset, y1 - inset));
+        }
+    }
+    None
+
 }
 
 fn find_island_safe_entry(
@@ -3104,27 +4120,24 @@ fn find_island_safe_entry(
     req_helix_r: f64,
 ) -> Option<(f64, f64, f64)> {
     let (_x0, _x1, y0, y1) = pocket_local_bounds(cont, inset)?;
-    let poly_opt = if contour_is_polygonal(cont) {
-        pocket_inset_polygon(cont, inset)
-    } else {
-        None
-    };
+    let raw_poly = plain_polygon(cont);
+    let slot_geom = slot_contour_geom(cont);
+
     let mut best: Option<(f64, f64, f64)> = None;
     let nx = 13usize;
     let ny = 9usize;
     for iy in 0..ny {
         let fy = (iy as f64 + 0.5) / (ny as f64);
         let y = y0 + fy * (y1 - y0);
-        let spans = pocket_local_x_spans_at_y(cont, inset, y);
-        for (sx0, sx1) in spans {
-            if sx1 - sx0 < 0.2 {
-                continue;
-            }
+        for (sx0, sx1) in pocket_local_x_spans_at_y(cont, inset, y) {
             for ix in 0..nx {
                 let fx = (ix as f64 + 0.5) / (nx as f64);
                 let x = sx0 + fx * (sx1 - sx0);
-                let wall_clr = if let Some(ref poly) = poly_opt {
-                    -point_to_polygon_signed_dist(x, y, poly)
+                let wall_clr = if let Some(poly) = raw_poly.as_deref() {
+                    point_clearance((x, y), poly) - inset
+                } else if let Some((p1, p2, r_half)) = slot_geom {
+                    r_half - inset - point_segment_distance((x, y), p1, p2)
+
                 } else {
                     (x - sx0).min(sx1 - x).min(y - y0).min(y1 - y)
                 };
@@ -3133,7 +4146,8 @@ fn find_island_safe_entry(
                     .map(|z| z.signed_dist(x, y))
                     .fold(f64::INFINITY, f64::min);
                 let clr = wall_clr.min(isl_clr);
-                if clr > 0.25 && best.map_or(true, |b| clr > b.2) {
+                if clr > 0.25 && best.is_none_or(|b| clr > b.2) {
+
                     best = Some((x, y, clr));
                 }
             }
@@ -3168,29 +4182,22 @@ fn build_island_clipped_raster(
 
     let mut out = Vec::new();
     for (row_idx, y) in ys.into_iter().enumerate() {
-        let mut intervals: Vec<(f64, f64)> = pocket_local_x_spans_at_y(cont, inset, y)
-            .into_iter()
-            .filter(|&(a, b)| b - a >= 0.2)
-            .collect();
+        let mut intervals = pocket_local_x_spans_at_y(cont, inset, y);
+        intervals.retain(|&(a, b)| b - a >= 0.2);
+
         if intervals.is_empty() {
             continue;
         }
         for isl in islands {
-            for (ia, ib) in isl.x_intervals_at_y(y) {
-                let mut next = Vec::new();
-                for (a, b) in intervals {
-                    if ib <= a || ia >= b {
-                        next.push((a, b));
-                    } else {
-                        if ia > a + 0.2 {
-                            next.push((a, ia));
-                        }
-                        if ib < b - 0.2 {
-                            next.push((ib, b));
-                        }
-                    }
+            for cut in isl.x_intervals_at_y(y) {
+                intervals = subtract_interval(intervals, cut, 0.2);
+                if intervals.is_empty() {
+                    break;
+
                 }
-                intervals = next;
+            }
+            if intervals.is_empty() {
+                break;
             }
         }
         if row_idx % 2 == 1 {
@@ -3208,12 +4215,20 @@ fn build_island_clipped_raster(
 }
 
 fn segment_clear_of_islands(a: (f64, f64), b: (f64, f64), islands: &[IslandZone]) -> bool {
-    let steps = 8usize;
+    let exact_sampling = islands
+        .iter()
+        .any(|z| matches!(z, IslandZone::Poly { .. } | IslandZone::Slot { .. }));
+    let steps = if exact_sampling {
+        (((b.0 - a.0).hypot(b.1 - a.1) / 0.5).ceil() as usize).clamp(8, 128)
+    } else {
+        8usize
+    };
+    let tol = if exact_sampling { 0.0 } else { -0.05 };
     for s in 0..=steps {
         let t = (s as f64) / (steps as f64);
         let x = a.0 + (b.0 - a.0) * t;
         let y = a.1 + (b.1 - a.1) * t;
-        if islands.iter().any(|z| z.signed_dist(x, y) < -0.05) {
+        if islands.iter().any(|z| z.signed_dist(x, y) < tol) {
             return false;
         }
     }
@@ -3596,13 +4611,15 @@ fn link_keeps_clear(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)], keep: f64
 
 /// Splits each segment, given with the point it starts at, wherever the cutter's centre comes to
 /// or leaves `d` from one of the polygon's edges: the two lines `d` either side of the edge, and
-/// the circles of radius `d` about its ends. Between those points a piece is all inside the
-/// polygon and `d` from every edge, or not at all, and its midpoint tells which: each piece comes
-/// with whether it is. Adjacent pieces of a segment that are both clear, or both not, are one.
+/// the circles of radius `d` about its ends. Between those points a piece is all on the `inside`
+/// (or outside, when `!inside`) of the polygon and `d` from every edge, or not at all, and its
+/// midpoint tells which: each piece comes with whether it is. Adjacent pieces of a segment that
+/// are both clear, or both not, are one.
 fn clearance_pieces(
     elements: &[((f64, f64), PathSeg2D)],
     poly: &[(f64, f64)],
     d: f64,
+    inside: bool,
 ) -> Vec<((f64, f64), PathSeg2D, bool)> {
     let n = poly.len();
     let mut out = Vec::new();
@@ -3634,7 +4651,8 @@ fn clearance_pieces(
             // Just past a nearly straight corner, an edge's offset is nearer the next edge than `d`
             // by only half `d` times the turn squared: the margin is small enough to catch that,
             // yet larger than rounding.
-            let clear = point_inside_polygon(mid, poly) && point_clearance(mid, poly) >= d - 1e-9;
+            let clear = (point_inside_polygon(mid, poly) == inside)
+                && point_clearance(mid, poly) >= d - 1e-9;
             match run {
                 Some((_, c)) if c == clear => {}
                 Some((t0, c)) => {
@@ -3653,19 +4671,21 @@ fn clearance_pieces(
     out
 }
 
-/// Whether the cutter's centre, following `path`, stays inside the polygon and `d` from every
-/// edge.
-fn keeps_clear(path: &ContourPath2D, poly: &[(f64, f64)], d: f64) -> bool {
-    clearance_pieces(&path.elements(), poly, d)
+/// Whether the cutter's centre, following `path`, stays on the `inside` (or outside, when
+/// `!inside`) of the polygon and `d` from every edge.
+fn keeps_clear(path: &ContourPath2D, poly: &[(f64, f64)], d: f64, inside: bool) -> bool {
+    clearance_pieces(&path.elements(), poly, d, inside)
         .iter()
         .all(|piece| piece.2)
 }
 
-/// The exact inset of a polygon by `d`: the loops along which the cutter's centre is inside it
-/// and `d` from its nearest edge, one for each part the inset splits it into, counter-clockwise.
-/// Each edge is moved `d` inward and each inside corner rounded by an arc about it; what of that
-/// stays `d` from every edge is joined end to end.
-fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
+/// The exact offset of a polygon by `d`, inward when `inside` and outward otherwise: the loops
+/// along which the cutter's centre stays on that side of the polygon and `d` from its nearest
+/// edge, joined end to end with the polygon's interior on the left (so `place_path` turns every
+/// loop into climb or conventional cutting). Each edge is moved `d` to that side and each corner
+/// the offset moves away from is rounded by an arc about it; what of that stays `d` from every
+/// edge is joined into closed loops.
+fn polygon_offset_loops(raw: &[(f64, f64)], d: f64, inside: bool) -> Vec<ContourPath2D> {
     let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
     let mut poly: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
     for &p in raw {
@@ -3686,10 +4706,14 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
     if area2 < 0.0 {
         poly.reverse();
     }
+    let side_sign = if inside { 1.0 } else { -1.0 };
     let shift = |k: usize| {
         let (a, b) = (poly[k], poly[(k + 1) % n]);
         let len = dist(a, b);
-        (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d)
+        (
+            -(b.1 - a.1) / len * d * side_sign,
+            (b.0 - a.0) / len * d * side_sign,
+        )
     };
     let mut elements = Vec::with_capacity(2 * n);
     for k in 0..n {
@@ -3697,20 +4721,25 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
         let (s, s_next) = (shift(k), shift((k + 1) % n));
         let end = (b.0 + s.0, b.1 + s.1);
         elements.push(((a.0 + s.0, a.1 + s.1), PathSeg2D::Line { to: end }));
-        // An inside corner, where the polygon turns right, is rounded about the corner.
-        if (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) < 0.0 {
+        // Round every corner the offset moves away from: reflex corners when offsetting inward
+        // (turning right, cross < 0), convex corners when offsetting outward (turning left,
+        // cross > 0).
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross * side_sign < 0.0 {
             let to = (b.0 + s_next.0, b.1 + s_next.1);
-            elements.push((
-                end,
-                PathSeg2D::Arc {
-                    to,
-                    center: b,
-                    ccw: false,
-                },
-            ));
+            if dist(end, to) > 1e-6 {
+                elements.push((
+                    end,
+                    PathSeg2D::Arc {
+                        to,
+                        center: b,
+                        ccw: !inside,
+                    },
+                ));
+            }
         }
     }
-    let pieces: Vec<((f64, f64), PathSeg2D)> = clearance_pieces(&elements, &poly, d)
+    let pieces: Vec<((f64, f64), PathSeg2D)> = clearance_pieces(&elements, &poly, d, inside)
         .into_iter()
         .filter(|piece| piece.2)
         .map(|(from, seg, _)| (from, seg))
@@ -3769,6 +4798,16 @@ fn polygon_inset_loops(raw: &[(f64, f64)], d: f64) -> Vec<ContourPath2D> {
             loops.push(ContourPath2D { start, segs });
         }
     }
+    if !inside && loops.len() > 1 {
+        // Put the outer boundary (positive signed area) ahead of any enclosed cavity loops.
+        let signed_area2 = |p: &ContourPath2D| -> f64 {
+            let pts = p.outline();
+            (0..pts.len())
+                .map(|k| pts[k].0 * pts[(k + 1) % pts.len()].1 - pts[(k + 1) % pts.len()].0 * pts[k].1)
+                .sum()
+        };
+        loops.sort_by(|a, b| signed_area2(b).total_cmp(&signed_area2(a)));
+    }
     loops
 }
 
@@ -3825,7 +4864,58 @@ fn island_loop_inside_wall(
     }
     // Start at a piece outside, so that no stretch inside runs across the loop's start.
     let first_out = pieces.iter().position(|p| !p.2)?;
-    pieces.rotate_left(first_out);
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_out);
+    }
+    let mut runs = Vec::new();
+    let mut run: Option<ContourPath2D> = None;
+    for (from, piece, inside) in pieces {
+        if inside {
+            match run.as_mut() {
+                Some(r) => r.segs.push(piece),
+                None => {
+                    run = Some(ContourPath2D {
+                        start: from,
+                        segs: vec![piece],
+                    })
+                }
+            }
+        } else if let Some(r) = run.take() {
+            runs.push(r);
+        }
+    }
+    runs.extend(run);
+    runs.retain(|r| {
+        let mut at = r.start;
+        let mut len = 0.0;
+        for seg in &r.segs {
+            len += seg.length(at);
+            at = seg.end();
+        }
+        len > 0.05
+    });
+    Some(runs)
+}
+
+/// Mirror of `island_loop_inside_wall` for a plain polygon pocket: splits `path` analytically
+/// wherever it comes nearer than `keep` to any edge or corner of `wall_poly`, keeping only the
+/// runs that stay inside `wall_poly` and at least `keep` from every edge. Returns `None` when the
+/// entire loop stays clear.
+fn path_inside_polygon_clearance(
+    path: &ContourPath2D,
+    wall_poly: &[(f64, f64)],
+    keep: f64,
+) -> Option<Vec<ContourPath2D>> {
+    if wall_poly.len() < 3 {
+        return None;
+    }
+    let mut pieces = clearance_pieces(&path.elements(), wall_poly, keep, true);
+    let first_out = pieces.iter().position(|p| !p.2)?;
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_out);
+    }
     let mut runs = Vec::new();
     let mut run: Option<ContourPath2D> = None;
     for (from, piece, inside) in pieces {
@@ -3858,7 +4948,9 @@ fn island_loop_inside_wall(
 
 enum IslandKeepout2D {
     Circle { cx: f64, cy: f64, r: f64 },
+    Slot { p1: (f64, f64), p2: (f64, f64), r: f64 },
     Poly(Vec<(f64, f64)>),
+    ExactPoly { raw: Vec<(f64, f64)>, offset: f64 },
 }
 
 fn build_island_keepout(
@@ -3879,6 +4971,23 @@ fn build_island_keepout(
             return Some(IslandKeepout2D::Circle { cx, cy, r: r_base + offset });
         }
     }
+    if let Some((p1, p2, r_half)) = slot_contour_geom(ic) {
+        let r = r_half + offset;
+        if r > 1e-6 {
+            return Some(IslandKeepout2D::Slot {
+                p1: tf.apply_xy(p1.0, p1.1),
+                p2: tf.apply_xy(p2.0, p2.1),
+                r,
+            });
+        }
+    }
+    if let Some(raw) = plain_polygon(ic) {
+        let world_raw: Vec<(f64, f64)> = raw.iter().map(|&(x, y)| tf.apply_xy(x, y)).collect();
+        return Some(IslandKeepout2D::ExactPoly {
+            raw: world_raw,
+            offset,
+        });
+    }
     let poly = contour_polyline(ic, offset, tf, false, cut_dir);
     (poly.len() >= 3).then_some(IslandKeepout2D::Poly(poly))
 }
@@ -3887,7 +4996,11 @@ impl IslandKeepout2D {
     fn contains(&self, p: (f64, f64)) -> bool {
         match self {
             Self::Circle { cx, cy, r } => (p.0 - cx).hypot(p.1 - cy) < *r - 1e-4,
+            Self::Slot { p1, p2, r } => point_segment_distance(p, *p1, *p2) < *r - 1e-4,
             Self::Poly(poly) => point_inside_polygon(p, poly),
+            Self::ExactPoly { raw, offset } => {
+                point_inside_polygon(p, raw) || point_clearance(p, raw) < *offset - 1e-4
+            }
         }
     }
 
@@ -3896,6 +5009,44 @@ impl IslandKeepout2D {
             Self::Poly(poly) => {
                 for k in 0..poly.len() {
                     seg.crossings(from, poly[k], poly[(k + 1) % poly.len()], ts);
+                }
+            }
+            Self::Slot { p1, p2, r } => {
+                let len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+                if len > 1e-12 {
+                    let s = (-(p2.1 - p1.1) / len * r, (p2.0 - p1.0) / len * r);
+                    for side in [1.0, -1.0] {
+                        let o = (side * s.0, side * s.1);
+                        seg.crossings(
+                            from,
+                            (p1.0 + o.0, p1.1 + o.1),
+                            (p2.0 + o.0, p2.1 + o.1),
+                            ts,
+                        );
+                    }
+                }
+                seg.circle_crossings(from, *p1, *r, ts);
+                seg.circle_crossings(from, *p2, *r, ts);
+            }
+            Self::ExactPoly { raw, offset } => {
+                let n = raw.len();
+                let d = *offset;
+                for k in 0..n {
+                    let (a, b) = (raw[k], raw[(k + 1) % n]);
+                    let len = (b.0 - a.0).hypot(b.1 - a.1);
+                    if len > 1e-12 {
+                        let s = (-(b.1 - a.1) / len * d, (b.0 - a.0) / len * d);
+                        for side in [1.0, -1.0] {
+                            let o = (side * s.0, side * s.1);
+                            seg.crossings(
+                                from,
+                                (a.0 + o.0, a.1 + o.1),
+                                (b.0 + o.0, b.1 + o.1),
+                                ts,
+                            );
+                        }
+                    }
+                    seg.circle_crossings(from, a, d, ts);
                 }
             }
             Self::Circle { cx, cy, r } => match *seg {
@@ -3948,6 +5099,14 @@ fn wall_loop_outside_islands(
     path: &ContourPath2D,
     islands: &[IslandKeepout2D],
 ) -> Option<Vec<ContourPath2D>> {
+    let refs: Vec<&IslandKeepout2D> = islands.iter().collect();
+    wall_loop_outside_island_refs(path, &refs)
+}
+
+fn wall_loop_outside_island_refs(
+    path: &ContourPath2D,
+    islands: &[&IslandKeepout2D],
+) -> Option<Vec<ContourPath2D>> {
     if islands.is_empty() {
         return None;
     }
@@ -3973,7 +5132,10 @@ fn wall_loop_outside_islands(
         cur = seg.end();
     }
     let first_blocked = pieces.iter().position(|p| !p.2)?;
-    pieces.rotate_left(first_blocked);
+    let is_closed = (path.start.0 - path.end().0).hypot(path.start.1 - path.end().1) < 1e-3;
+    if is_closed {
+        pieces.rotate_left(first_blocked);
+    }
     let mut runs = Vec::new();
     let mut run: Option<ContourPath2D> = None;
     for (from, piece, outside_all) in pieces {
@@ -4114,6 +5276,17 @@ fn contour_path(
                         ],
                     });
                 }
+            } else if let Some(bulged) = extract_polygon_bulged(it.fields.get("points")) {
+                let tess = tessellate_bulged_polygon(&bulged);
+                if let Some(path) = bulged_polygon_offset_path(&bulged, offset)
+                    .filter(|p| bulged_offset_stays_clear(p, &tess, offset))
+                {
+                    local_path = Some(path);
+                } else if tess.len() >= 3 {
+                    if let Some(path) = polygon_offset_path(&tess, offset) {
+                        local_path = Some(path);
+                    }
+                }
             } else {
                 let raw = if it.fields.contains_key("bulges") {
                     contour_to_polygon(cont).unwrap_or_default()
@@ -4229,9 +5402,63 @@ fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
     contour_to_polygon(cont).filter(|p| p.len() >= 3)
 }
 
+/// Whether every edge's corner-to-corner offset segment still runs forward along its original
+/// edge (fails when adjacent miters cross past each other into a self-intersecting bow-tie).
+fn offset_edges_keep_direction(raw: &[(f64, f64)], offset: f64) -> bool {
+    if raw.len() < 3 || offset.abs() < 1e-6 {
+        return true;
+    }
+    let mut poly = raw.to_vec();
+    let area2: f64 = (0..poly.len())
+        .map(|i| {
+            let j = (i + 1) % poly.len();
+            poly[i].0 * poly[j].1 - poly[j].0 * poly[i].1
+        })
+        .sum();
+    if area2 < 0.0 {
+        poly.reverse();
+    }
+    let corners = offset_polygon_corners(&poly, offset);
+    if corners.len() != poly.len() {
+        return false;
+    }
+    let leave = |c: &OffsetCorner| match *c {
+        OffsetCorner::Point(p) => p,
+        OffsetCorner::Round { to, .. } => to,
+    };
+    let reach = |c: &OffsetCorner| match *c {
+        OffsetCorner::Point(p) => p,
+        OffsetCorner::Round { from, .. } => from,
+    };
+    let n = poly.len();
+    (0..n).all(|i| {
+        let j = (i + 1) % n;
+        let e = (poly[j].0 - poly[i].0, poly[j].1 - poly[i].1);
+        let a = leave(&corners[i]);
+        let b = reach(&corners[j]);
+        (b.0 - a.0) * e.0 + (b.1 - a.1) * e.1 >= -1e-6
+    })
+}
+
+fn contour_bulged_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64, f64)>> {
+    let it = cont
+        .items
+        .iter()
+        .rev()
+        .find(|it| matches!(it.kind.as_str(), "rect" | "circle" | "polygon"))?;
+    let slot = tuple_xy(it.fields.get("from")).is_some()
+        && tuple_xy(it.fields.get("to")).is_some()
+        && q_opt(it.fields.get("width")).is_some();
+    if it.kind != "polygon" || slot {
+        return None;
+    }
+    extract_polygon_bulged(it.fields.get("points"))
+}
+
 /// The closed paths `offset` from the contour, as `contour_path` places them. Offset inward past
-/// a polygon's narrow parts, its corners' path turns back across the walls it should keep clear
-/// of: the exact inset is cut instead, a loop for each part the inset splits the polygon into.
+/// a polygon's narrow parts, or outward past a narrow notch or gap, its corners' path turns back
+/// across the walls it should keep clear of (or reverses an edge into a bow-tie): the exact offset
+/// is cut instead, a loop for each piece it separates into.
 fn contour_paths(
     cont: &EvaluatedContour,
     offset: f64,
@@ -4239,11 +5466,23 @@ fn contour_paths(
     inside: bool,
     cut_dir: &str,
 ) -> Vec<ContourPath2D> {
-    if offset < 0.0 {
+    if let Some(bulged) = contour_bulged_polygon(cont) {
+        let tess = tessellate_bulged_polygon(&bulged);
+        if let Some(path) = bulged_polygon_offset_path(&bulged, offset)
+            .filter(|p| bulged_offset_stays_clear(p, &tess, offset))
+        {
+            return vec![place_path(path, transform, inside, cut_dir)];
+        }
+    }
+    if offset.abs() > 1e-6 {
         if let Some(raw) = plain_polygon(cont) {
+            let inward = offset < 0.0;
+            let d = offset.abs();
             if let Some(path) = polygon_offset_path(&raw, offset) {
-                if !keeps_clear(&path, &raw, -offset) {
-                    return polygon_inset_loops(&raw, -offset)
+                if !keeps_clear(&path, &raw, d, inward)
+                    || !offset_edges_keep_direction(&raw, offset)
+                {
+                    return polygon_offset_loops(&raw, d, inward)
                         .into_iter()
                         .map(|p| place_path(p, transform, inside, cut_dir))
                         .collect();
@@ -4562,6 +5801,24 @@ fn contour_polyline(
     tpts
 }
 
+fn resolve_mill3_rpm(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> Option<f64> {
+    let sp = op.fields.get("speed").and_then(EvalVal::as_qty)?;
+    if sp.dimension == Dimension::SurfaceSpeed {
+        let dia = q_opt(tool.get("dia"))
+            .or_else(|| {
+                tool.get("spec")
+                    .and_then(EvalVal::as_str)
+                    .and_then(parse_iso_metric)
+                    .map(|(d, _)| d)
+            })
+            .unwrap_or(10.0)
+            .max(0.5);
+        Some(((1000.0 * sp.value) / (PI * dia)).round())
+    } else {
+        Some(sp.value)
+    }
+}
+
 fn mill_feed(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
     if let Some(q) = op.fields.get("feed").and_then(EvalVal::as_qty) {
         if q.dimension == Dimension::FeedPerMin {
@@ -4569,7 +5826,7 @@ fn mill_feed(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
         }
         if q.dimension == Dimension::FeedPerTooth {
             let flutes = q_or(tool.get("flutes"), 4.0);
-            let rpm = q_or(op.fields.get("speed"), 4000.0);
+            let rpm = resolve_mill3_rpm(op, tool).unwrap_or(4000.0);
             return (q.value * flutes * rpm * 10.0).round() / 10.0;
         }
     }
@@ -4627,7 +5884,76 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
     None
 }
 
+/// Parse polygon vertices when any vertex carries a non-zero bulge `(x, y, bulge)`.
+/// Returns `None` for ordinary unbulged polygons so existing paths stay untouched.
+fn extract_polygon_bulged(v: Option<&EvalVal>) -> Option<Vec<(f64, f64, f64)>> {
+    let EvalVal::List(items) = v? else {
+        return None;
+    };
+    let mut raw = Vec::with_capacity(items.len());
+    let mut has_bulge = false;
+    for item in items {
+        if let EvalVal::Tuple(t) = item {
+            if t.len() >= 2 {
+                if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
+                    let b = t.get(2).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
+                    if b.abs() > 1e-9 {
+                        has_bulge = true;
+                    }
+                    raw.push((x.value, y.value, b));
+                }
+            }
+        }
+    }
+    (has_bulge && raw.len() >= 2).then_some(raw)
+}
+
+/// Center, radius, signed sweep (rad), and `ccw` for a bulged arc from `p0` to `p1`.
+/// Uses `cot(sweep / 2) = (1 - b^2) / (2b)`, exact for minor and major arcs alike.
+fn bulge_arc_geom(p0: (f64, f64), p1: (f64, f64), bulge: f64) -> Option<((f64, f64), f64, f64, bool)> {
+    if bulge.abs() <= 1e-9 {
+        return None;
+    }
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    if dx.hypot(dy) <= 1e-9 {
+        return None;
+    }
+    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+    let cx = 0.5 * (p0.0 + p1.0) - dy * k;
+    let cy = 0.5 * (p0.1 + p1.1) + dx * k;
+    let r = (p0.0 - cx).hypot(p0.1 - cy);
+    let sweep = 4.0 * bulge.atan();
+    Some(((cx, cy), r, sweep, bulge > 0.0))
+}
+
+/// Tessellate a bulged polygon every ~3° along curved edges for clearance/inset/CAD queries.
+fn tessellate_bulged_polygon(raw: &[(f64, f64, f64)]) -> Vec<(f64, f64)> {
+    let n = raw.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let (x0, y0, b) = raw[i];
+        let (x1, y1, _) = raw[(i + 1) % n];
+        pts.push((x0, y0));
+        if let Some(((cx, cy), r, sweep, _)) = bulge_arc_geom((x0, y0), (x1, y1), b) {
+            let a0 = (y0 - cy).atan2(x0 - cx);
+            let steps = ((sweep.abs().to_degrees() / 3.0).ceil() as usize).max(4);
+            for k in 1..steps {
+                let ang = a0 + sweep * (k as f64) / (steps as f64);
+                pts.push((cx + r * ang.cos(), cy + r * ang.sin()));
+            }
+        }
+    }
+    pts
+}
+
 fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
+    if let Some(bulged) = extract_polygon_bulged(v) {
+        return tessellate_bulged_polygon(&bulged);
+    }
     let mut out = Vec::new();
     if let Some(EvalVal::List(items)) = v {
         for item in items {
@@ -4637,6 +5963,343 @@ fn extract_polygon_xy(v: Option<&EvalVal>) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum BulgeOffsetPrim {
+    Line {
+        start: (f64, f64),
+        end: (f64, f64),
+        tan: (f64, f64),
+    },
+    Arc {
+        start: (f64, f64),
+        end: (f64, f64),
+        center: (f64, f64),
+        r: f64,
+        a0: f64,
+        sweep: f64,
+        ccw: bool,
+    },
+}
+
+impl BulgeOffsetPrim {
+    fn start(self) -> (f64, f64) {
+        match self {
+            Self::Line { start, .. } | Self::Arc { start, .. } => start,
+        }
+    }
+
+    fn end(self) -> (f64, f64) {
+        match self {
+            Self::Line { end, .. } | Self::Arc { end, .. } => end,
+        }
+    }
+
+    fn start_tan(self) -> (f64, f64) {
+        match self {
+            Self::Line { tan, .. } => tan,
+            Self::Arc { start, center, r, ccw, .. } => {
+                let (ux, uy) = ((start.0 - center.0) / r, (start.1 - center.1) / r);
+                if ccw { (-uy, ux) } else { (uy, -ux) }
+            }
+        }
+    }
+
+    fn end_tan(self) -> (f64, f64) {
+        match self {
+            Self::Line { tan, .. } => tan,
+            Self::Arc { end, center, r, ccw, .. } => {
+                let (ux, uy) = ((end.0 - center.0) / r, (end.1 - center.1) / r);
+                if ccw { (-uy, ux) } else { (uy, -ux) }
+            }
+        }
+    }
+
+    fn point_at(self, t: f64) -> (f64, f64) {
+        match self {
+            Self::Line { start, end, .. } => (
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            ),
+            Self::Arc { center, r, a0, sweep, .. } => {
+                let ang = a0 + sweep * t;
+                (center.0 + r * ang.cos(), center.1 + r * ang.sin())
+            }
+        }
+    }
+
+    fn param_of(self, p: (f64, f64)) -> Option<f64> {
+        match self {
+            Self::Line { start, end, .. } => {
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                let len2 = dx * dx + dy * dy;
+                if len2 < 1e-18 {
+                    return None;
+                }
+                Some(((p.0 - start.0) * dx + (p.1 - start.1) * dy) / len2)
+            }
+            Self::Arc { center, a0, sweep, ccw, .. } => {
+                let ang = (p.1 - center.1).atan2(p.0 - center.0);
+                let delta = if ccw {
+                    (ang - a0).rem_euclid(2.0 * PI)
+                } else {
+                    (a0 - ang).rem_euclid(2.0 * PI)
+                };
+                Some(delta / sweep.abs().max(1e-12))
+            }
+        }
+    }
+}
+
+/// Find the intersection point between two offset primitives nearest `hint` that lies within
+/// both primitives' `[0, 1]` parameter spans.
+fn intersect_bulge_prims(
+    prev: BulgeOffsetPrim,
+    cur: BulgeOffsetPrim,
+    hint: (f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let mut candidates: Vec<(f64, f64)> = Vec::new();
+    match (prev, cur) {
+        (
+            BulgeOffsetPrim::Line { start: a0, end: a1, .. },
+            BulgeOffsetPrim::Line { start: b0, end: b1, .. },
+        ) => {
+            let (dax, day) = (a1.0 - a0.0, a1.1 - a0.1);
+            let (dbx, dby) = (b1.0 - b0.0, b1.1 - b0.1);
+            let det = dax * dby - day * dbx;
+            if det.abs() > 1e-12 {
+                let t = ((b0.0 - a0.0) * dby - (b0.1 - a0.1) * dbx) / det;
+                candidates.push((a0.0 + t * dax, a0.1 + t * day));
+            }
+        }
+        (
+            BulgeOffsetPrim::Line { start: l0, end: l1, .. },
+            BulgeOffsetPrim::Arc { center: c, r, .. },
+        )
+        | (
+            BulgeOffsetPrim::Arc { center: c, r, .. },
+            BulgeOffsetPrim::Line { start: l0, end: l1, .. },
+        ) => {
+            let (dx, dy) = (l1.0 - l0.0, l1.1 - l0.1);
+            let (fx, fy) = (l0.0 - c.0, l0.1 - c.1);
+            let qa = dx * dx + dy * dy;
+            let qb = 2.0 * (fx * dx + fy * dy);
+            let qc = fx * fx + fy * fy - r * r;
+            let disc = qb * qb - 4.0 * qa * qc;
+            if qa > 1e-18 && disc >= -1e-7 {
+                let sq = disc.max(0.0).sqrt();
+                for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                    candidates.push((l0.0 + t * dx, l0.1 + t * dy));
+                }
+            }
+        }
+        (
+            BulgeOffsetPrim::Arc { center: c1, r: r1, .. },
+            BulgeOffsetPrim::Arc { center: c2, r: r2, .. },
+        ) => {
+            let dx = c2.0 - c1.0;
+            let dy = c2.1 - c1.1;
+            let d = dx.hypot(dy);
+            if d > 1e-9 && d <= r1 + r2 + 1e-6 && d >= (r1 - r2).abs() - 1e-6 {
+                let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+                let h = (r1 * r1 - a * a).max(0.0).sqrt();
+                let mx = c1.0 + a * dx / d;
+                let my = c1.1 + a * dy / d;
+                let rx = -dy * (h / d);
+                let ry = dx * (h / d);
+                candidates.push((mx + rx, my + ry));
+                candidates.push((mx - rx, my - ry));
+            }
+        }
+    }
+
+    let mut best: Option<(f64, (f64, f64, f64, f64))> = None;
+    for p in candidates {
+        let Some(tp) = prev.param_of(p) else { continue };
+        let Some(tc) = cur.param_of(p) else { continue };
+        if (-1e-4..=1.0 + 1e-4).contains(&tp) && (-1e-4..=1.0 + 1e-4).contains(&tc) {
+            let d = (p.0 - hint.0).hypot(p.1 - hint.1);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, (p.0, p.1, tp.clamp(0.0, 1.0), tc.clamp(0.0, 1.0))));
+            }
+        }
+    }
+    best.map(|(_, res)| res)
+}
+
+/// Exact parallel-line & concentric-arc offset of a bulged polygon `(x, y, bulge)`, oriented CCW
+/// (positive `offset` = outward, negative = inward). Returns `None` if any arc collapses or a
+/// trimmed edge inverts, allowing fallback to exact tessellated polygon offsetting.
+fn bulged_polygon_offset_path(raw: &[(f64, f64, f64)], offset: f64) -> Option<ContourPath2D> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let tess = tessellate_bulged_polygon(raw);
+    if tess.len() < 3 {
+        return None;
+    }
+    let area2: f64 = (0..tess.len())
+        .map(|i| {
+            let j = (i + 1) % tess.len();
+            tess[i].0 * tess[j].1 - tess[j].0 * tess[i].1
+        })
+        .sum();
+    let ccw_raw: Vec<(f64, f64, f64)> = if area2 < 0.0 {
+        let n = raw.len();
+        (0..n)
+            .map(|k| {
+                let src = (n - 1 - k) % n;
+                let prev = (src + n - 1) % n;
+                (raw[src].0, raw[src].1, -raw[prev].2)
+            })
+            .collect()
+    } else {
+        raw.to_vec()
+    };
+
+    let n = ccw_raw.len();
+    let mut prims: Vec<BulgeOffsetPrim> = Vec::with_capacity(n);
+    for k in 0..n {
+        let p0 = (ccw_raw[k].0, ccw_raw[k].1);
+        let p1 = (ccw_raw[(k + 1) % n].0, ccw_raw[(k + 1) % n].1);
+        let bulge = ccw_raw[k].2;
+        if let Some((center, r, sweep, ccw)) = bulge_arc_geom(p0, p1, bulge) {
+            let r_off = if ccw { r + offset } else { r - offset };
+            if r_off <= 0.05 {
+                return None;
+            }
+            let scale = r_off / r;
+            let start = (center.0 + (p0.0 - center.0) * scale, center.1 + (p0.1 - center.1) * scale);
+            let end = (center.0 + (p1.0 - center.0) * scale, center.1 + (p1.1 - center.1) * scale);
+            let a0 = (start.1 - center.1).atan2(start.0 - center.0);
+            prims.push(BulgeOffsetPrim::Arc {
+                start,
+                end,
+                center,
+                r: r_off,
+                a0,
+                sweep,
+                ccw,
+            });
+        } else {
+            let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+            let len = dx.hypot(dy);
+            if len <= 1e-9 {
+                return None;
+            }
+            let tan = (dx / len, dy / len);
+            let nrm = (dy / len, -dx / len); // outward right normal for CCW polygon
+            let start = (p0.0 + offset * nrm.0, p0.1 + offset * nrm.1);
+            let end = (p1.0 + offset * nrm.0, p1.1 + offset * nrm.1);
+            prims.push(BulgeOffsetPrim::Line { start, end, tan });
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BulgeCornerArc {
+        from: (f64, f64),
+        to: (f64, f64),
+        center: (f64, f64),
+        ccw: bool,
+    }
+    let mut t_start = vec![0.0f64; n];
+    let mut t_end = vec![1.0f64; n];
+    // Optional corner rounding arc emitted BEFORE primitive `k` (connecting `prev` to `k`).
+    let mut corner_arc: Vec<Option<BulgeCornerArc>> = vec![None; n];
+
+    if offset.abs() > 1e-9 {
+        for k in 0..n {
+            let prev_idx = (k + n - 1) % n;
+            let prev = prims[prev_idx];
+            let cur = prims[k];
+            let ep = prev.end();
+            let sc = cur.start();
+            if (ep.0 - sc.0).hypot(ep.1 - sc.1) < 1e-4 {
+                continue; // Tangent join
+            }
+            let tp = prev.end_tan();
+            let tc = cur.start_tan();
+            let turn = tp.0 * tc.1 - tp.1 * tc.0;
+            let v = (ccw_raw[k].0, ccw_raw[k].1);
+            if (offset > 0.0 && turn > 1e-6) || (offset < 0.0 && turn < -1e-6) {
+                // Offset diverges around vertex `v`: connect with exact tangent corner arc about `v`.
+                corner_arc[k] = Some(BulgeCornerArc {
+                    from: ep,
+                    to: sc,
+                    center: v,
+                    ccw: offset > 0.0,
+                });
+            } else {
+                // Offset converges into corner: trim both primitives to their exact intersection.
+                let hint = (0.5 * (ep.0 + sc.0), 0.5 * (ep.1 + sc.1));
+                let (_ix, _iy, t_p, t_c) = intersect_bulge_prims(prev, cur, hint)?;
+                t_end[prev_idx] = t_p;
+                t_start[k] = t_c;
+            }
+        }
+    }
+
+    for k in 0..n {
+        if t_start[k] >= t_end[k] - 1e-5 {
+            return None; // Edge/arc inverted or collapsed
+        }
+    }
+
+    let start = if let Some(ref ca) = corner_arc[0] {
+        ca.from
+    } else {
+        prims[0].point_at(t_start[0])
+    };
+    let mut segs: Vec<PathSeg2D> = Vec::with_capacity(n * 2);
+    for k in 0..n {
+        if let Some(ref ca) = corner_arc[k] {
+            segs.push(PathSeg2D::Arc {
+                to: ca.to,
+                center: ca.center,
+                ccw: ca.ccw,
+            });
+        }
+        let to = prims[k].point_at(t_end[k]);
+        match prims[k] {
+            BulgeOffsetPrim::Line { .. } => segs.push(PathSeg2D::Line { to }),
+            BulgeOffsetPrim::Arc { center, ccw, .. } => segs.push(PathSeg2D::Arc { to, center, ccw }),
+        }
+    }
+    if let Some(PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. }) = segs.last_mut() {
+        *to = start;
+    }
+    Some(ContourPath2D { start, segs })
+}
+
+/// Verify that a bulged offset path stays on the intended side of the tessellated boundary and
+/// maintains `|offset|` clearance (within 3°-tessellation sagitta tolerance).
+fn bulged_offset_stays_clear(path: &ContourPath2D, tess: &[(f64, f64)], offset: f64) -> bool {
+    let d = offset.abs();
+    if d < 1e-6 || tess.len() < 3 {
+        return true;
+    }
+    let want_inside = offset < 0.0;
+    let tol = 0.025;
+    for (from, seg) in path.elements() {
+        let n = match seg {
+            PathSeg2D::Line { to } => (((to.0 - from.0).hypot(to.1 - from.1) / 0.5).ceil() as usize).max(2),
+            PathSeg2D::Arc { to, center, ccw } => {
+                let sweep = PathSeg2D::arc_angles(from, center, to, ccw).2.abs();
+                ((sweep.to_degrees() / 3.0).ceil() as usize).max(4)
+            }
+        };
+        for k in 0..=n {
+            let p = seg.point_at(from, k as f64 / n as f64);
+            if point_inside_polygon(p, tess) != want_inside {
+                return false;
+            }
+            if point_clearance(p, tess) < d - tol {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// A corner of an offset polygon: where its offset edges meet, or, about a corner they are offset
@@ -4825,7 +6488,51 @@ fn attach_cad_to_last_cut(moves: &mut [Move], cad_ev: serde_json::Value) {
     }
 }
 
+fn obround_capsule_cad_json(p1: (f64, f64), p2: (f64, f64), width: f64) -> serde_json::Value {
+    let r = (width * 0.5).max(0.25);
+    let dx = p2.0 - p1.0;
+    let dy = p2.1 - p1.1;
+    let len = dx.hypot(dy);
+    if len < 1e-4 {
+        return json!({
+            "shape": "circle",
+            "cx": r2(p1.0),
+            "cy": r2(p1.1),
+            "dia": r2(r * 2.0),
+        });
+    }
+    let ang = dy.atan2(dx);
+    const HALF_SEGS: usize = 12;
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(2 * (HALF_SEGS + 1));
+    let mut push_pt = |x: f64, y: f64| {
+        let pt = [r2(x), r2(y)];
+        if pts.last().copied() != Some(pt) {
+            pts.push(pt);
+        }
+    };
+    // CCW semicircular end-cap at p2: from ang - PI/2 to ang + PI/2
+    for k in 0..=HALF_SEGS {
+        let a = (ang - PI * 0.5) + PI * (k as f64) / (HALF_SEGS as f64);
+        push_pt(p2.0 + r * a.cos(), p2.1 + r * a.sin());
+    }
+    // CCW semicircular end-cap at p1: from ang + PI/2 to ang + 3*PI/2
+    for k in 0..=HALF_SEGS {
+        let a = (ang + PI * 0.5) + PI * (k as f64) / (HALF_SEGS as f64);
+        push_pt(p1.0 + r * a.cos(), p1.1 + r * a.sin());
+    }
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    json!({ "shape": "polygon", "pts": pts })
+}
+
 fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> Option<serde_json::Value> {
+    if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
+        let wp1 = tr.apply_xy(p1.0, p1.1);
+        let wp2 = tr.apply_xy(p2.0, p2.1);
+        let scale = tr.a.hypot(tr.c);
+        return Some(obround_capsule_cad_json(wp1, wp2, r_half * 2.0 * scale));
+    }
     let axis_aligned = tr.b.abs() < 1e-6 && tr.c.abs() < 1e-6;
     for it in &cont.items {
         if it.kind == "rect" {
@@ -4869,5 +6576,257 @@ fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> Option<serd
         None
     } else {
         Some(json!({ "shape": "polygon", "pts": pts }))
+    }
+}
+
+#[cfg(test)]
+mod issue18_mill3_tests {
+    use crate::diagnostics::ValidationReport;
+    use crate::expander::expand_program;
+    use crate::parser::parse;
+    use crate::{compile_program_full, CompiledGcode};
+
+    fn gcode_text(gc: &CompiledGcode) -> String {
+        match gc {
+            CompiledGcode::Single(s) => s.clone(),
+            CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+        }
+    }
+
+    fn mill3_wrap(body: &str) -> String {
+        format!(
+            r#"clearnc v1
+program "Issue18_Mill3" {{
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}}
+stock {{ form: block, size: (100mm, 80mm, 25mm) }}
+tools {{
+  tool em12  {{ type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 42mm, center_cutting: true }}
+  tool ball6 {{ type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 18mm, reach: 35mm, center_cutting: true }}
+  tool d68   {{ type: twist_drill, dia: 6.8mm, max_depth: 40mm }}
+  tool tapm8 {{ type: rigid_tap, spec: "M8x1.25", lead_threads: 2.5, max_depth: 25mm }}
+}}
+contour pk {{ rect center: (0mm, 0mm), size: (50mm, 36mm), corner_rad: 8mm }}
+contour big {{ circle center: (0mm, 0mm), dia: 90mm }}
+setup "Op1" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 5mm, jaw_top_z: -20mm }}
+  datum {{ x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  safety {{ retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }}
+  step "s1" {{
+    {body}
+  }}
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn bug3_level_rough_and_surface_finish_emit_real_multipass_toolpaths() {
+        let lr_src = mill3_wrap(
+            "level_rough { tool: em12, boundary: pk, z_top: 0mm, z_bottom: -8mm, step_down: 2mm, speed: 6000 rpm, feed: 600 mm/min }",
+        );
+        let lr = compile_program_full(&lr_src, Some("fanuc_mill"), None, None, Some(false), Some("standard"));
+        assert!(lr.ok, "level_rough failed:\n{}", lr.validation.format_human());
+        let gv = lr.gcode_verification.as_ref().expect("gv");
+        assert!(gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0, "level_rough gv: {:?}", gv.issues);
+        let moves = &lr.motion_plan.as_ref().unwrap().setups[0].moves;
+        let cut_moves: Vec<_> = moves.iter().filter(|m| m.op_kind == "level_rough" && matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")).collect();
+        assert!(cut_moves.len() >= 20, "level_rough must emit multi-pass clearing, got {} cut moves", cut_moves.len());
+        // Must hit all 4 Z levels: -2, -4, -6, -8
+        for z_exp in [-2.0f64, -4.0, -6.0, -8.0] {
+            assert!(
+                cut_moves.iter().any(|m| m.z.is_some_and(|z| (z - z_exp).abs() < 1e-3)),
+                "level_rough missing Z level {z_exp}"
+            );
+        }
+
+        let sf_src = mill3_wrap(
+            "surface_finish { tool: ball6, boundary: pk, z_top: 0mm, z_bottom: -8mm, scallop: 0.05mm, speed: 9000 rpm, feed: 900 mm/min }",
+        );
+        let sf = compile_program_full(&sf_src, Some("fanuc_mill"), None, None, Some(false), Some("standard"));
+        assert!(sf.ok, "surface_finish failed:\n{}", sf.validation.format_human());
+        let sf_gv = sf.gcode_verification.as_ref().expect("gv");
+        assert!(sf_gv.ok && sf_gv.sim_collisions_total == 0 && sf_gv.part_gouges_total == 0, "surface_finish gv: {:?}", sf_gv.issues);
+        let sf_moves = &sf.motion_plan.as_ref().unwrap().setups[0].moves;
+        let sf_cuts = sf_moves.iter().filter(|m| m.op_kind == "surface_finish" && matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")).count();
+        assert!(sf_cuts >= 15, "surface_finish must emit fine raster passes, got {sf_cuts} cut moves");
+    }
+
+    #[test]
+    fn bug4_tap_surface_speed_m_per_min_uses_resolved_rpm_across_dialects() {
+        let src = mill3_wrap(
+            r#"drill { tool: d68, at: [(20mm, 10mm)], z_top: 0mm, depth: 20mm, peck: 5mm, speed: 3000 rpm, feed: 300 mm/min }
+            tap { tool: tapm8, at: [(20mm, 10mm)], z_top: 0mm, depth: 12mm, speed: 10 m/min }"#,
+        );
+        // M8x1.25 at 10 m/min => 1000 * 10 / (PI * 8) = 398 rpm; F = 398 * 1.25 = 497.5 mm/min
+        for (ctrl, expect_snippets, forbid_snippets) in [
+            ("fanuc_mill", vec!["S398 M03", "M29 S398", "F497.5"], vec!["M29 S10", "F12.5"]),
+            ("siemens_828d_mill", vec!["S398 M03", "CYCLE84(", "1.25, 0., 398., 398.)"], vec!["10., 10.)"]),
+            ("brother_speedio_s700xd1", vec!["S398 M03", "G99 G77 Z-12. R2. I1.25 S398"], vec!["M29 ", "F497.5", "S10"]),
+            ("okuma_genos_m560v", vec!["S398 M03", "G284 Z-12. R2. F497.5 M53"], vec!["F12.5", "S10"]),
+            ("mitsubishi_m80", vec!["S398 M03", ",R1 S398 ,S398"], vec!["S10"]),
+            ("makino_a51nx", vec!["S398 M03", "M29 S398", "F497.5"], vec!["M29 S10", "F12.5"]),
+        ] {
+            let res = compile_program_full(&src, Some(ctrl), None, None, Some(false), Some("standard"));
+            assert!(res.ok, "{ctrl} compile failed:\n{}", res.validation.format_human());
+            let nc = gcode_text(res.gcode.as_ref().unwrap());
+            for s in expect_snippets {
+                assert!(nc.contains(s), "{ctrl}: expected `{s}` in G-code:\n{nc}");
+            }
+            for f in forbid_snippets {
+                assert!(!nc.contains(f), "{ctrl}: forbidden `{f}` appeared in G-code:\n{nc}");
+            }
+        }
+    }
+
+    #[test]
+    fn bug5_unitless_speed_never_explodes_into_surface_speed_in_compiler() {
+        let src = mill3_wrap(
+            "drill { tool: d68, at: [(20mm, 10mm)], z_top: 0mm, depth: 10mm, speed: 8000, feed: 300 mm/min }",
+        );
+        let ast = parse(&src).expect("parse");
+        let mut rep = ValidationReport::default();
+        let prog = expand_program(&ast, &mut rep);
+        let plan = super::compile_mill3(&prog);
+        let sp = plan.setups[0]
+            .moves
+            .iter()
+            .find(|m| m.kind == "spindle" && m.spindle_rpm.is_some())
+            .and_then(|m| m.spindle_rpm)
+            .expect("spindle move");
+        assert!((sp - 8000.0).abs() < 1e-6, "unitless speed 8000 must stay 8000 RPM, got {sp}");
+    }
+
+    #[test]
+    fn bug20_compiler_guards_swallowed_pocket_and_slot_contour_fit() {
+        // Slot referencing a contour by `path: pk` with fitting cutter (em12) emits valid inside slot cut.
+        let good_slot = mill3_wrap(
+            "slot { tool: em12, path: pk, z_top: 0mm, z_bottom: -2mm, step_down: 1mm, entry: plunge, speed: 6000 rpm, feed: 600 mm/min }",
+        );
+        let ast = parse(&good_slot).expect("parse");
+        let mut rep = ValidationReport::default();
+        let prog = expand_program(&ast, &mut rep);
+        let plan = super::compile_mill3(&prog);
+        let cuts = plan.setups[0].moves.iter().filter(|m| m.op_kind == "slot" && matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")).count();
+        assert!(cuts >= 4, "valid slot with contour path should emit cuts, got {cuts}");
+
+        // Island larger than pocket emits zero bogus island-gouging cuts even if compiler called directly.
+        let swallowed = mill3_wrap(
+            "pocket { tool: em12, boundary: pk, islands: [big], z_top: 0mm, z_bottom: -8mm, step_down: 4mm, step_over: 45%, speed: 6000 rpm, feed: 600 mm/min }",
+        );
+        let ast2 = parse(&swallowed).expect("parse");
+        let mut rep2 = ValidationReport::default();
+        let prog2 = expand_program(&ast2, &mut rep2);
+        let plan2 = super::compile_mill3(&prog2);
+        let bad_cuts = plan2.setups[0].moves.iter().filter(|m| m.op_kind == "pocket" && matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw")).count();
+        assert_eq!(bad_cuts, 0, "island larger than pocket must emit 0 cuts");
+    }
+
+    #[test]
+    fn issue19_block_stock_slots_emit_progressive_cad_pocket_events() {
+        let src = r#"clearnc v1
+program "Slot_CAD_Repro" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (120mm, 100mm, 20mm) }
+tools {
+  tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 24mm, reach: 35mm, center_cutting: true }
+}
+contour slot_cont { slot from: (10mm, -28mm), to: (38mm, -28mm), width: 10mm }
+contour poly_cont { polygon points: [(10mm, 2mm), (40mm, 2mm), (40mm, 18mm), (10mm, 18mm)] }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -15mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "X slot" {
+    slot { tool: em8, path: line from (-40mm, 30mm) to (0mm, 30mm), width: 8mm, z_top: 0mm, z_bottom: -6mm, step_down: 2mm, speed: 3000 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Y slot" {
+    slot { tool: em8, path: line from (-40mm, -30mm) to (-40mm, 10mm), width: 8mm, z_top: 0mm, z_bottom: -6mm, step_down: 2mm, speed: 3000 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Diagonal slot" {
+    slot { tool: em8, path: line from (-20mm, -25mm) to (0mm, -5mm), width: 10mm, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 3000 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Contour slot" {
+    slot { tool: em8, path: slot_cont, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 3000 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Polygon contour slot" {
+    slot { tool: em8, boundary: poly_cont, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 3000 rpm, feed: 200 mm/min, coolant: flood }
+  }
+}
+"#;
+        let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+        assert!(res.ok, "Slot_CAD_Repro failed:\n{}", res.validation.format_human());
+        let gv = res.gcode_verification.as_ref().expect("gv");
+        assert!(gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0, "gv issues: {:?}", gv.issues);
+
+        let moves = &res.motion_plan.as_ref().unwrap().setups[0].moves;
+        let cad_for_step = |idx: usize| -> Vec<&serde_json::Value> {
+            moves
+                .iter()
+                .filter(|m| m.step_index == idx)
+                .filter_map(|m| m.meta.get("cad_event"))
+                .collect()
+        };
+
+        // Step 1 (X slot): 3 progressive pocket CAD events at z_bottom = -2, -4, -6 (NO flat_cut!)
+        let x_evs = cad_for_step(1);
+        assert_eq!(x_evs.len(), 3, "X slot expected 3 progressive CAD events");
+        assert_eq!(x_evs[0]["kind"], "pocket");
+        assert_eq!(x_evs[0]["z_bottom"], -2.0);
+        assert_eq!(x_evs[2]["z_bottom"], -6.0);
+        let x_pts = x_evs[0]["boundary"]["pts"].as_array().expect("X slot obround pts");
+        assert!(x_pts.len() >= 20, "X slot should have smooth semicircular end caps");
+        let x_min = x_pts.iter().map(|p| p[0].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let x_max = x_pts.iter().map(|p| p[0].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        let y_min = x_pts.iter().map(|p| p[1].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let y_max = x_pts.iter().map(|p| p[1].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((x_min - (-44.0)).abs() < 0.05 && (x_max - 4.0).abs() < 0.05, "X slot X bounds: [{x_min}, {x_max}]");
+        assert!((y_min - 26.0).abs() < 0.05 && (y_max - 34.0).abs() < 0.05, "X slot Y bounds: [{y_min}, {y_max}]");
+
+        // Step 2 (Y slot): 3 progressive pocket CAD events at z_bottom = -2, -4, -6
+        let y_evs = cad_for_step(2);
+        assert_eq!(y_evs.len(), 3, "Y slot expected 3 progressive CAD events");
+        assert_eq!(y_evs[0]["kind"], "pocket");
+        let y_pts = y_evs[0]["boundary"]["pts"].as_array().expect("Y slot obround pts");
+        assert_ne!(x_pts, y_pts, "X and Y slots must have distinct boundary vertices");
+        let yx_min = y_pts.iter().map(|p| p[0].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let yy_max = y_pts.iter().map(|p| p[1].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((yx_min - (-44.0)).abs() < 0.05 && (yy_max - 14.0).abs() < 0.05, "Y slot bounds: x_min={yx_min}, y_max={yy_max}");
+
+        // Step 3 (Diagonal slot, width 10mm): 2 progressive pocket CAD events
+        let d_evs = cad_for_step(3);
+        assert_eq!(d_evs.len(), 2, "Diagonal slot expected 2 progressive CAD events");
+        assert_eq!(d_evs[0]["kind"], "pocket");
+        assert_eq!(d_evs[1]["z_bottom"], -4.0);
+        let d_pts = d_evs[0]["boundary"]["pts"].as_array().expect("Diagonal slot obround pts");
+        let dx_min = d_pts.iter().map(|p| p[0].as_f64().unwrap()).fold(f64::INFINITY, f64::min);
+        let dx_max = d_pts.iter().map(|p| p[0].as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+        assert!((dx_min - (-25.0)).abs() < 0.1 && (dx_max - 5.0).abs() < 0.1, "Diagonal slot X bounds: [{dx_min}, {dx_max}]");
+
+        // Step 4 (Contour slot): 2 progressive pocket CAD events with obround capsule
+        let cs_evs = cad_for_step(4);
+        assert_eq!(cs_evs.len(), 2, "Contour slot expected 2 progressive CAD events");
+        assert_eq!(cs_evs[0]["kind"], "pocket");
+        assert!(cs_evs[0]["boundary"]["pts"].as_array().is_some_and(|p| p.len() >= 20));
+
+        // Step 5 (Polygon contour slot): 2 progressive pocket CAD events
+        let ps_evs = cad_for_step(5);
+        assert_eq!(ps_evs.len(), 2, "Polygon contour slot expected 2 progressive CAD events");
+        assert_eq!(ps_evs[0]["kind"], "pocket");
+
+        // Cylinder stock (`drive_shaft_op2_flats.cnc`) MUST keep `flat_cut` unchanged!
+        let flats_src = include_str!("../examples/drive_shaft_op2_flats.cnc");
+        let flats_res = compile_program_full(flats_src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+        assert!(flats_res.ok, "drive_shaft_op2_flats failed:\n{}", flats_res.validation.format_human());
+        let flats_moves = &flats_res.motion_plan.as_ref().unwrap().setups[0].moves;
+        assert!(
+            flats_moves.iter().any(|m| m.meta.get("cad_event").and_then(|e| e.get("kind")).and_then(|k| k.as_str()) == Some("flat_cut")),
+            "cylinder stock must keep flat_cut CAD events"
+        );
     }
 }

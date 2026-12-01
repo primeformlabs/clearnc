@@ -11,17 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.12.0';
+} from './clearnc-highlighter.js?v=0.13.0';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=0.12.0';
+} from './clearnc-schema.js?v=0.13.0';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=0.12.0';
+} from './clearnc-context.js?v=0.13.0';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;
@@ -33,13 +33,13 @@ const EDITOR_IDE_CSS = /* css */ `
 .editor-ide-bar {
   display: none;
   flex-shrink: 0;
-  background: var(--bg-surface, #131922);
-  border-bottom: 1px solid var(--border, #263042);
+  background: var(--bg-surface, #0d0d0f);
+  border-bottom: 1px solid var(--border, #1f2023);
   padding: 6px 10px;
   gap: 6px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   font-size: 12px;
-  color: var(--text-primary, #e6edf3);
+  color: var(--text-primary, #ededec);
   z-index: 25;
 }
 .editor-find-bar.visible {
@@ -74,27 +74,27 @@ const EDITOR_IDE_CSS = /* css */ `
   max-width: 300px;
   padding: 0 8px;
   border-radius: var(--radius-sm, 4px);
-  border: 1px solid var(--border-strong, #37465e);
-  background: var(--bg-elevated, #1a2230);
-  color: var(--text-primary, #e6edf3);
+  border: 1px solid var(--border-strong, #303136);
+  background: var(--bg-elevated, #121214);
+  color: var(--text-primary, #ededec);
   font-family: var(--font-mono, monospace);
   font-size: 12px;
   outline: none;
 }
 .ef-input:focus {
-  border-color: var(--accent, #38bdf8);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #38bdf8) 40%, transparent);
+  border-color: var(--accent, #ededec);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #ededec) 35%, transparent);
 }
 .ef-input.is-invalid {
-  border-color: var(--red, #f87171);
+  border-color: var(--red, #f0645a);
 }
 .ef-btn,
 .ef-icon-btn {
   height: 26px;
   border-radius: var(--radius-sm, 4px);
-  border: 1px solid var(--border-strong, #37465e);
-  background: var(--bg-elevated, #1a2230);
-  color: var(--text-primary, #e6edf3);
+  border: 1px solid var(--border-strong, #303136);
+  background: var(--bg-elevated, #121214);
+  color: var(--text-primary, #ededec);
   font-size: 11.5px;
   font-family: inherit;
   cursor: pointer;
@@ -114,8 +114,8 @@ const EDITOR_IDE_CSS = /* css */ `
 }
 .ef-btn:hover:not(:disabled),
 .ef-icon-btn:hover:not(:disabled) {
-  background: var(--bg-hover, #222c3c);
-  border-color: var(--accent, #38bdf8);
+  background: var(--bg-hover, #17171a);
+  border-color: var(--hover-border, #4a4c52);
 }
 .ef-btn:disabled,
 .ef-icon-btn:disabled {
@@ -129,26 +129,26 @@ const EDITOR_IDE_CSS = /* css */ `
   min-width: 28px;
 }
 .ef-case-btn.is-active {
-  background: var(--accent-bg, rgba(56, 189, 248, 0.16));
-  border-color: var(--accent, #38bdf8);
-  color: var(--accent, #38bdf8);
+  background: var(--accent-bg, rgba(237, 237, 236, 0.08));
+  border-color: var(--accent, #ededec);
+  color: var(--accent, #ededec);
 }
 .ef-count {
   min-width: 66px;
   text-align: center;
   font-family: var(--font-mono, monospace);
   font-size: 11.5px;
-  color: var(--text-secondary, #98a6b8);
+  color: var(--text-secondary, #9d9ea3);
   padding: 0 4px;
   user-select: none;
 }
 .ef-count.is-empty {
-  color: var(--red, #f87171);
+  color: var(--red, #f0645a);
 }
 .eg-label {
   font-weight: 600;
   font-size: 12px;
-  color: var(--text-secondary, #98a6b8);
+  color: var(--text-secondary, #9d9ea3);
   white-space: nowrap;
 }
 .eg-input {
@@ -158,11 +158,11 @@ const EDITOR_IDE_CSS = /* css */ `
 .eg-hint {
   font-family: var(--font-mono, monospace);
   font-size: 11.5px;
-  color: var(--text-muted, #64748b);
+  color: var(--text-muted, #66686e);
   margin-right: auto;
 }
 .eg-hint.is-error {
-  color: var(--red, #f87171);
+  color: var(--red, #f0645a);
 }
 .editor-find-layer {
   position: absolute;
@@ -173,18 +173,18 @@ const EDITOR_IDE_CSS = /* css */ `
 }
 .ef-match-box {
   position: absolute;
-  background: var(--amber-bg, rgba(245, 158, 11, 0.22));
+  background: var(--amber-bg, rgba(224, 179, 65, 0.16));
   border-radius: 2px;
 }
 .ef-match-box.is-current {
-  background: var(--accent-bg, rgba(56, 189, 248, 0.30));
-  outline: 1px solid var(--accent, #38bdf8);
+  background: var(--bg-traced, rgba(224, 179, 65, 0.28));
+  outline: 1px solid var(--amber, #e0b341);
 }
 .sb-cursor {
   cursor: pointer;
 }
 .sb-cursor:hover {
-  color: var(--accent, #38bdf8);
+  color: var(--text-primary, #ededec);
   text-decoration: underline;
 }
 `;
@@ -674,13 +674,20 @@ export class ClearNCEditor {
     return this.value;
   }
 
-  setValue(text, { silent = false } = {}) {
+  /** Replace the whole text. `keepHistory` makes it one undoable edit instead of a fresh document. */
+  setValue(text, { silent = false, keepHistory = false } = {}) {
     const normalized = String(text ?? '').replace(/\r\n/g, '\n');
+    if (keepHistory) {
+      this._pushUndoSnapshot(this.value, this.textareaEl.selectionStart || 0, this.textareaEl.selectionEnd || 0, {
+        force: true,
+      });
+    } else {
+      this._undoStack = [];
+      this._redoStack = [];
+    }
     this.value = normalized;
     this.lastValue = normalized;
     this.textareaEl.value = normalized;
-    this._undoStack = [];
-    this._redoStack = [];
     this._navBackStack = [];
     this._navForwardStack = [];
     this._clearHoverTooltip();

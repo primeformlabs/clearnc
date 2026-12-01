@@ -24,18 +24,31 @@ fn fmt_num(v: f64) -> String {
 
 fn comment(text: &str) -> String {
     let mut out = String::new();
-    for ch in text.to_ascii_uppercase().chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-') {
-            out.push(ch);
-        } else {
-            out.push(' ');
+    for ch in text.chars() {
+        if ch == '°' {
+            continue;
         }
+        let mapped = match ch {
+            '—' | '–' | '−' => '-',
+            c if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '/' | '+' | '-') => {
+                c.to_ascii_uppercase()
+            }
+            _ => ' ',
+        };
+        out.push(mapped);
         if out.len() >= 68 {
             break;
         }
     }
     let trimmed = out.trim();
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum MtTurnFeedMode {
+    #[default]
+    PerRev,
+    PerMin,
 }
 
 #[derive(Default)]
@@ -45,11 +58,44 @@ struct MtModalState {
     y: Option<String>,
     z: Option<String>,
     f: Option<String>,
+    turn_feed_mode: MtTurnFeedMode,
 }
 
 impl MtModalState {
     fn reset(&mut self) {
+        let tfm = self.turn_feed_mode;
         *self = Self::default();
+        self.turn_feed_mode = tfm;
+    }
+
+    fn ensure_turn_feed_mode(
+        &mut self,
+        lines: &mut Vec<String>,
+        desired: Option<&str>,
+        per_min_code: &str,
+        per_rev_code: &str,
+    ) {
+        let target = match desired {
+            Some("mm_min") => MtTurnFeedMode::PerMin,
+            Some("mm_rev") => MtTurnFeedMode::PerRev,
+            _ => return,
+        };
+        if self.turn_feed_mode != target {
+            lines.push(match target {
+                MtTurnFeedMode::PerMin => per_min_code.to_string(),
+                MtTurnFeedMode::PerRev => per_rev_code.to_string(),
+            });
+            self.turn_feed_mode = target;
+            self.f = None;
+        }
+    }
+
+    fn restore_turn_per_rev(&mut self, lines: &mut Vec<String>, per_rev_code: &str) {
+        if self.turn_feed_mode != MtTurnFeedMode::PerRev {
+            lines.push(per_rev_code.to_string());
+            self.turn_feed_mode = MtTurnFeedMode::PerRev;
+            self.f = None;
+        }
     }
 }
 
@@ -175,9 +221,13 @@ pub fn post_millturn(
                     lines.push("M202 (MAZAK TURNING MODE)".into());
                     lines.push("G18 G99".into());
                     in_mill_mode = false;
+                    modal.turn_feed_mode = MtTurnFeedMode::PerRev;
                     modal.reset();
                 }
                 "mode_mill" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
                     lines.push("M05 (STOP TURNING SPINDLE)".into());
                     lines.push("M200 (MAZAK MILLING MODE / C-AXIS ENABLE)".into());
@@ -187,6 +237,9 @@ pub fn post_millturn(
                     modal.reset();
                 }
                 "tool_change" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
                     if twp_active {
                         lines.push("G69".into());
                         twp_active = false;
@@ -253,13 +306,16 @@ pub fn post_millturn(
                         fmt_num(b),
                         fmt_num(c)
                     ));
+                    // The B head tilts about Y: Rz(C) * Ry(B) is Z-X-Z (C + 90, B, -90).
+                    let (ei, ej, ek) = crate::compiler_mill5::g68_2_euler_zxz(0.0, b, c);
                     lines.push(format!(
-                        "G68.2 X{} Y{} Z{} I{} J{} K0.",
+                        "G68.2 X{} Y{} Z{} I{} J{} K{}",
                         fmt_num(ox),
                         fmt_num(oy),
                         fmt_num(oz),
-                        fmt_num(c),
-                        fmt_num(b)
+                        fmt_num(ei),
+                        fmt_num(ej),
+                        fmt_num(ek)
                     ));
                     lines.push("G53.1 (ALIGN B-AXIS HEAD TO WORK PLANE)".into());
                     lines.push("M210 (CLAMP C-AXIS BRAKE)".into());
@@ -297,7 +353,9 @@ pub fn post_millturn(
                     lines.push(format!("G96 S{vc} M03"));
                     lines.push(if cool == "through_spindle" { "M51".into() } else { "M08".into() });
                     lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
+                    modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
                     lines.push(format!("G01 X0. F{} (SYNCHRONIZED PART-OFF)", fmt_num(feed)));
+                    modal.restore_turn_per_rev(&mut lines, "G99");
                     lines.push(format!("G00 X{}", fmt_num(start_dia)));
                     lines.push("M09".into());
                     lines.push("M510 (CANCEL SPINDLE SYNC)".into());
@@ -417,6 +475,7 @@ pub fn post_millturn(
                             lines.push(w.join(" "));
                         }
                     } else {
+                        modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
                         let fx = mv.dia.map(fmt_num);
                         let fz = mv.z.map(fmt_num);
                         let mut axis_words = Vec::new();
@@ -447,6 +506,9 @@ pub fn post_millturn(
                     }
                 }
                 "arc_cw" | "arc_ccw" => {
+                    if !in_mill_mode {
+                        modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
+                    }
                     let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
                     let g = if code_num == 2 { "G02" } else { "G03" };
                     let mut w = vec![g.to_string()];
@@ -542,9 +604,11 @@ pub fn post_millturn(
                         let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
                         let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
                         if mv.kind == "cycle_tap" {
+                            modal.restore_turn_per_rev(&mut lines, "G99");
                             lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
                             lines.push("G80".into());
                         } else if peck > 0.0 {
+                            modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
                             lines.push("G74 R1.".into());
                             lines.push(format!(
                                 "G74 Z{} Q{}{}",
@@ -553,6 +617,7 @@ pub fn post_millturn(
                                 fword
                             ));
                         } else {
+                            modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
                             lines.push(format!("G01 Z{}{}", fmt_num(z_target), fword));
                             lines.push(format!("G00 Z{}", fmt_num(retract)));
                         }
@@ -560,13 +625,32 @@ pub fn post_millturn(
                     }
                 }
                 "cycle_thread" => {
+                    modal.restore_turn_per_rev(&mut lines, "G99");
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(24.0);
+                    let minor = mv.meta["minor_dia_mm"].as_f64().unwrap_or(major - 1.84);
+                    let side = mv.meta["side"].as_str().unwrap_or("od");
                     let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+                    let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(2.0);
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+                    let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                        .unwrap_or_default();
+                    let mut cur_tz = z_start;
                     if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                        for d in arr {
+                        for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
-                                let pass_dia = major - 2.0 * dv;
+                                if let Some(&zp) = pass_z_starts.get(idx) {
+                                    if (zp - cur_tz).abs() > 1e-4 {
+                                        lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                        cur_tz = zp;
+                                    }
+                                }
+                                let pass_dia = if side == "id" {
+                                    minor + 2.0 * dv
+                                } else {
+                                    major - 2.0 * dv
+                                };
                                 lines.push(format!(
                                     "G92 X{} Z{} F{}",
                                     fmt_num(pass_dia),
@@ -605,6 +689,9 @@ pub fn post_millturn(
             });
         }
 
+        if !in_mill_mode {
+            modal.restore_turn_per_rev(&mut lines, "G99");
+        }
         lines.push("M09".into());
         lines.push("M05".into());
         lines.push("M205".into());
@@ -802,9 +889,13 @@ fn post_millturn_okuma_osp(
                     lines.push("G18 G95 (OKUMA TURNING MODE)".into());
                     in_mill_mode = false;
                     g71_ret_plane = None;
+                    modal.turn_feed_mode = MtTurnFeedMode::PerRev;
                     modal.reset();
                 }
                 "mode_mill" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
                     lines.push("M05 (STOP TURNING SPINDLE)".into());
                     lines.push("M110 (ENGAGE C-AXIS MILLING MODE)".into());
@@ -816,6 +907,9 @@ fn post_millturn_okuma_osp(
                     modal.reset();
                 }
                 "tool_change" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
                     if twp_active {
                         lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
                         twp_active = false;
@@ -953,7 +1047,9 @@ fn post_millturn_okuma_osp(
                         "M08".into()
                     });
                     lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
+                    modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
                     lines.push(format!("G01 X0. F{} (SYNCHRONIZED PART-OFF)", fmt_num(feed)));
+                    modal.restore_turn_per_rev(&mut lines, "G95");
                     lines.push(format!("G00 X{}", fmt_num(start_dia)));
                     lines.push("M09".into());
                     lines.push("M150 (CANCEL SPINDLE SYNC)".into());
@@ -1076,6 +1172,7 @@ fn post_millturn_okuma_osp(
                             lines.push(w.join(" "));
                         }
                     } else {
+                        modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
                         let fx = mv.dia.map(fmt_num);
                         let fz = mv.z.map(fmt_num);
                         let mut axis_words = Vec::new();
@@ -1106,6 +1203,9 @@ fn post_millturn_okuma_osp(
                     }
                 }
                 "arc_cw" | "arc_ccw" => {
+                    if !in_mill_mode {
+                        modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
+                    }
                     let code_num = if mv.kind == "arc_cw" { 2u8 } else { 3u8 };
                     let g = if code_num == 2 { "G02" } else { "G03" };
                     let mut w = vec![g.to_string()];
@@ -1202,9 +1302,11 @@ fn post_millturn_okuma_osp(
                         let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
                         let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
                         if mv.kind == "cycle_tap" {
+                            modal.restore_turn_per_rev(&mut lines, "G95");
                             lines.push(format!("G284 Z{}{}", fmt_num(z_target), fword));
                             lines.push("G80".into());
                         } else if peck > 0.0 {
+                            modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
                             lines.push(format!(
                                 "G74 X0. Z{} D{} L{}{}",
                                 fmt_num(z_target),
@@ -1213,6 +1315,7 @@ fn post_millturn_okuma_osp(
                                 fword
                             ));
                         } else {
+                            modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
                             lines.push(format!("G01 Z{}{}", fmt_num(z_target), fword));
                             lines.push(format!("G00 Z{}", fmt_num(retract)));
                         }
@@ -1220,9 +1323,17 @@ fn post_millturn_okuma_osp(
                     }
                 }
                 "cycle_thread" => {
+                    modal.restore_turn_per_rev(&mut lines, "G95");
                     let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(24.0);
                     let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
+                    let infeed_angle = mv.meta["infeed_angle_deg"].as_i64().unwrap_or(60).clamp(0, 80);
+                    let infeed_mode = mv.meta["infeed"].as_str().unwrap_or("flank_29deg");
+                    let infeed_m = match infeed_mode {
+                        "radial" if infeed_angle == 0 => "M31",
+                        "alternating" => "M33",
+                        _ => "M32",
+                    };
                     let depths = mv.meta["pass_depths_mm"].as_array();
                     let tdepth_rad = depths
                         .and_then(|arr| arr.last())
@@ -1237,7 +1348,7 @@ fn post_millturn_okuma_osp(
                     let d_first_dia = (2.0 * d_first_rad).min(h_dia).max(0.05);
                     let u_fin_dia = 0.1_f64.min(h_dia * 0.25);
                     lines.push(format!(
-                        "G71 X{} Z{} B60. D{} U{} H{} F{} M32 M73",
+                        "G71 X{} Z{} B{infeed_angle}. D{} U{} H{} F{} {infeed_m} M73",
                         fmt_num(final_dia),
                         fmt_num(z_end),
                         fmt_num(d_first_dia),
@@ -1274,6 +1385,9 @@ fn post_millturn_okuma_osp(
             });
         }
 
+        if !in_mill_mode {
+            modal.restore_turn_per_rev(&mut lines, "G95");
+        }
         lines.push("G130 (SUPER-NURBS OFF)".into());
         lines.push("M09".into());
         lines.push("M05".into());

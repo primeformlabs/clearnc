@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use crate::diagnostics::ValidationReport;
 use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::geom2d::{
-    contour_to_polygon, parse_eval_vertices, point_in_polygon, polygon_min_span, tessellate_loop,
-    DEFAULT_ARC_SEGS,
+    contour_to_polygon, parse_eval_vertices, point_in_polygon, point_to_polygon_signed_dist,
+    polygon_bounds, polygon_min_span, polygon_signed_area, tessellate_loop, DEFAULT_ARC_SEGS,
 };
 use crate::units::Dimension;
 
@@ -49,19 +49,205 @@ const MILLTURN_HOLE_OPS: &[&str] = &[
     "center_drill", "drill", "ream", "tap",
 ];
 
-const TURN_TOOL_TYPES: &[&str] = &[
-    "od_turn", "id_bore", "od_groove", "id_groove", "od_thread", "id_thread", "part_off",
+const KNOWN_TOOL_TYPES: &[&str] = &[
+    "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
+    "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+    "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
+    "countersink", "rigid_tap", "tap", "reamer", "bore_head", "touch_probe",
 ];
 
-const HOLE_TOOL_TYPES: &[&str] = &[
-    "center_drill", "spot_drill", "twist_drill", "rigid_tap", "reamer", "bore_head",
+const KNOWN_CHUCK_TYPES: &[&str] = &[
+    "hard_3jaw", "soft_3jaw", "soft_jaws", "collet", "collet_chuck",
+    "4jaw", "hard_4jaw", "chuck_3jaw", "chuck_4jaw", "faceplate", "between_centers",
 ];
 
-const MILL_TOOL_TYPES: &[&str] = &[
-    "face_mill", "flat_end_mill", "ball_end_mill", "chamfer_mill",
-    "spot_drill", "twist_drill", "rigid_tap", "reamer", "bore_head",
-    "touch_probe",
+const KNOWN_WORKHOLDING_TYPES: &[&str] = &[
+    "vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block",
+    "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck",
+    "chuck_3jaw", "hard_3jaw", "soft_3jaw", "collet", "fixture_plate", "tombstone",
+    "pallet", "vacuum_chuck",
 ];
+
+const STOCK_ALLOWED_KEYS: &[&str] = &[
+    "form", "size", "dia", "od", "id", "length", "height", "thickness", "axis",
+    "dovetail_height", "dovetail_angle", "allowance", "allowance_face", "allowance_top",
+    "stick_out", "pre_bore", "bore", "from_program", "orientation", "part_length",
+    "top_z", "points", "vertices", "bulges",
+];
+
+const MACHINE_ALLOWED_KEYS: &[&str] = &[
+    "kinematics", "a_limits", "b_limits", "c_limits", "clearance_sphere_rad",
+    "has_sub_spindle", "chuck_dia", "trunnion_dia",
+];
+
+const TOOL_ALLOWED_KEYS: &[&str] = &[
+    "type", "dia", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
+    "shank_dia", "holder_dia", "holder_len", "gauge_len", "center_cutting",
+    "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
+    "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
+    "hand", "insert", "form", "pitch_range",
+];
+
+const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
+    "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
+    "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
+    "riser_height", "from_setup", "flip", "flipped", "pins", "keep_out",
+    "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
+    "tailstock_center_z", "chuck_dia", "trunnion_dia", "clamp_on_dia", "part_length",
+    "size", "vise_stop_x", "soft_jaw_contour", "soft_jaw_depth", "soft_jaw_feed",
+    "soft_jaw_speed", "soft_jaw_step_down", "soft_jaw_tool",
+];
+
+const DATUM_ALLOWED_KEYS: &[&str] = &[
+    "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
+    "z0", "origin", "shift", "g52_shift", "notes", "instructions",
+];
+
+const SAFETY_ALLOWED_KEYS: &[&str] = &[
+    "retract_z", "clearance_z", "cut_direction", "safe_index", "max_spindle",
+    "clearance_rad", "clearance_sphere_rad", "jaw_margin", "tool_order",
+];
+
+fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "face" | "back_face" => Some(&["tool", "from_z", "to_z", "doc", "depth_of_cut", "speed", "feed", "coolant"]),
+        "turn_rough" | "bore_rough" => Some(&[
+            "tool", "profile", "doc", "depth_of_cut", "leave_dia", "leave_x", "leave_z",
+            "speed", "feed", "coolant",
+        ]),
+        "turn_finish" | "bore_finish" => Some(&["tool", "profile", "speed", "feed", "coolant"]),
+        "groove" => Some(&[
+            "tool", "side", "z_start", "z_end", "z_face", "width", "to_dia", "peck",
+            "edge_chamfer", "speed", "feed", "coolant",
+        ]),
+        "thread" => Some(&[
+            "tool", "side", "spec", "class", "z_start", "z_end", "infeed", "first_pass",
+            "min_pass", "spring_passes", "cycle", "chamfer", "finish_allowance", "speed", "coolant",
+        ]),
+        "corner_break" => Some(&[
+            "tool", "side", "at_dia", "dia", "at_z", "kind", "size", "speed", "feed", "coolant",
+        ]),
+        "part_off" => Some(&[
+            "tool", "at_z", "to_dia", "back_chamfer", "slow_feed_below", "speed", "feed", "coolant",
+        ]),
+        "part_transfer" => Some(&[
+            "sub_grip_len", "sync_rpm", "part_off_tool", "at_z", "speed", "feed", "coolant",
+        ]),
+        "tailstock" => Some(&["action", "center_z"]),
+        "dwell" => Some(&["seconds", "dwell"]),
+        "center_drill" | "spot_drill" | "countersink" => Some(&[
+            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "drill" => Some(&[
+            "tool", "at", "z_top", "z_bottom", "depth", "peck", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "ream" | "bore" => Some(&[
+            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "tap" => Some(&[
+            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "speed", "feed", "coolant",
+            "datum_tag", "datum_tags",
+        ]),
+        "face_mill" => Some(&[
+            "tool", "from_z", "to_z", "step_down", "step_over", "speed", "feed", "coolant",
+        ]),
+        "pocket" => Some(&[
+            "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "step_down", "step_over", "entry", "leave_wall", "leave_floor", "plunge_feed",
+            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "rest_pocket" => Some(&[
+            "tool", "from_tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "step_down", "step_over", "entry", "leave_wall", "leave_floor",
+            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "profile_outside" | "profile_inside" => Some(&[
+            "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
+            "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
+            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "slot" => Some(&[
+            "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
+            "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "level_rough" => Some(&[
+            "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "step_down",
+            "step_over", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
+            "speed", "feed", "coolant",
+        ]),
+        "surface_finish" => Some(&[
+            "tool", "boundary", "contour", "z_top", "z_bottom", "step_over", "scallop",
+            "moves", "speed", "feed", "coolant",
+        ]),
+        "edge_break" => Some(&[
+            "tool", "contour", "path", "side", "size", "z_face", "z_top", "speed", "feed", "coolant",
+        ]),
+        "sampled_surface" | "raw_toolpath" => Some(&[
+            "tool", "boundary", "moves", "retract_z", "z_top", "z_bottom", "speed", "feed", "coolant",
+        ]),
+        "sampled_5axis" => Some(&[
+            "tool", "moves", "rtcp", "feed_mode", "speed", "feed", "coolant",
+        ]),
+        "clamp_swap" => Some(&["pause_reason", "release_clamps"]),
+        "reclamp" => Some(&["action", "instruction", "release", "release_clamps", "seats"]),
+        "datum_pickup" => Some(&[
+            "feature_type", "flip_note", "from_datum", "manual_method", "manual_note",
+            "nominal_dia", "probe_tool", "tol_dia", "work_offset", "z_surface",
+        ]),
+        "locate_datum" => Some(&[
+            "manual_method", "manual_note", "probe_tool", "rotation", "seed", "work_offset", "xy", "z",
+        ]),
+        _ => None,
+    }
+}
+
+fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static [&'static str]> {
+    match op_kind {
+        "face" | "back_face" | "turn_rough" | "turn_finish" => Some(&["od_turn"]),
+        "bore_rough" | "bore_finish" => Some(&["id_bore"]),
+        "groove" => {
+            let side = op.fields.get("side").and_then(EvalVal::as_str);
+            match side {
+                Some("id") => Some(&["id_groove"]),
+                Some("face") => Some(&["face_groove", "od_groove"]),
+                Some("od") => Some(&["od_groove", "part_off"]),
+                _ => Some(&["od_groove", "id_groove", "face_groove", "part_off"]),
+            }
+        }
+        "thread" => {
+            let side = op.fields.get("side").and_then(EvalVal::as_str);
+            match side {
+                Some("id") => Some(&["id_thread"]),
+                Some("od") => Some(&["od_thread"]),
+                _ => Some(&["od_thread", "id_thread"]),
+            }
+        }
+        "part_off" => Some(&["part_off"]),
+        "corner_break" => Some(&["od_turn", "id_bore"]),
+        "center_drill" => Some(&["center_drill", "spot_drill"]),
+        "spot_drill" => Some(&["spot_drill", "center_drill", "chamfer_mill"]),
+        "drill" => Some(&["twist_drill", "center_drill", "spot_drill", "indexable_drill", "u_drill"]),
+        "countersink" => Some(&["countersink", "spot_drill", "chamfer_mill"]),
+        "ream" => Some(&["reamer"]),
+        "bore" => Some(&["bore_head", "flat_end_mill", "id_bore"]),
+        "tap" => Some(&["rigid_tap", "tap"]),
+        "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
+        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
+            Some(&["flat_end_mill", "ball_end_mill", "bull_nose_end_mill"])
+        }
+        "surface_finish" | "sampled_surface" | "sampled_5axis" => {
+            Some(&["ball_end_mill", "flat_end_mill", "bull_nose_end_mill"])
+        }
+        "edge_break" => Some(&["chamfer_mill", "spot_drill", "ball_end_mill", "flat_end_mill"]),
+        "raw_toolpath" => Some(&[
+            "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
+            "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+            "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
+            "countersink", "rigid_tap", "tap", "reamer", "bore_head",
+        ]),
+        _ => None,
+    }
+}
 
 pub fn parse_iso_metric(spec: &str) -> Option<(f64, f64)> {
     let s = spec.trim();
@@ -161,6 +347,7 @@ pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
     }
 
     validate_stock_forms(prog, report);
+    validate_blocks_and_tools(prog, report);
 
     if prog.flavor == "lathe" {
         validate_lathe(prog, report);
@@ -369,6 +556,36 @@ impl LatheBoreProfile {
         if min_d.is_finite() { min_d } else { self.base_dia }
     }
 
+    /// Maximum existing bore diameter across axial range `[z_a, z_b]`.
+    fn max_dia_on_range(&self, z_a: f64, z_b: f64) -> f64 {
+        let lo = z_a.min(z_b);
+        let hi = z_a.max(z_b);
+        if (hi - lo).abs() < 1e-6 {
+            return self.dia_at_z(lo);
+        }
+        let mut pts = vec![lo, hi];
+        for seg in &self.cuts {
+            if seg.z_lo > lo + 1e-5 && seg.z_lo < hi - 1e-5 {
+                pts.push(seg.z_lo);
+            }
+            if seg.z_hi > lo + 1e-5 && seg.z_hi < hi - 1e-5 {
+                pts.push(seg.z_hi);
+            }
+        }
+        pts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        pts.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+
+        let mut max_d = self.base_dia;
+        for &z in &pts {
+            max_d = max_d.max(self.dia_at_z(z));
+        }
+        for w in pts.windows(2) {
+            let mid = 0.5 * (w[0] + w[1]);
+            max_d = max_d.max(self.dia_at_z(mid));
+        }
+        max_d
+    }
+
     /// Map bore segments from previous setup to a flipped (180°) setup via `z_new = -flip_len - z_old`.
     fn flip(&self, flip_len: f64) -> Self {
         let cuts = self
@@ -384,6 +601,1275 @@ impl LatheBoreProfile {
         Self {
             base_dia: self.base_dia,
             cuts,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignRule {
+    Any,
+    NonNeg,
+    Positive,
+}
+
+fn expected_unit_label(allowed: &[Dimension]) -> &'static str {
+    if allowed.contains(&Dimension::SpindleSpeed) && allowed.contains(&Dimension::SurfaceSpeed) {
+        "'rpm' or 'm/min'"
+    } else if allowed.contains(&Dimension::SpindleSpeed) {
+        "'rpm'"
+    } else if allowed.contains(&Dimension::FeedPerRev) && allowed.contains(&Dimension::FeedPerMin) {
+        "'mm/rev' or 'mm/min'"
+    } else if allowed.contains(&Dimension::Percent) && allowed.contains(&Dimension::Length) {
+        "'%' or 'mm'"
+    } else if allowed.contains(&Dimension::Percent) {
+        "'%'"
+    } else if allowed.contains(&Dimension::Angle) {
+        "'deg'"
+    } else if allowed.contains(&Dimension::Diameter) {
+        "'mm' or 'dia ... mm'"
+    } else {
+        "'mm'"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_qty_unit_and_sign(
+    val: &EvalVal,
+    allowed: &[Dimension],
+    sign: SignRule,
+    field_label: &str,
+    span: Option<crate::diagnostics::SourceSpan>,
+    s_title: Option<&str>,
+    st_title: Option<&str>,
+    report: &mut ValidationReport,
+) -> Option<f64> {
+    let Some(q) = val.as_qty() else {
+        report.add_error(
+            "CNC-U01",
+            "unit_mismatch",
+            format!(
+                "Field '{field_label}' requires a numeric value with unit {}, got non-numeric value.",
+                expected_unit_label(allowed)
+            ),
+            span,
+            s_title,
+            st_title,
+            Some("Specify an explicit physical unit (e.g. mm, rpm, m/min, mm/min, mm/rev, deg, %)."),
+        );
+        return None;
+    };
+    if !allowed.contains(&q.dimension) {
+        report.add_error(
+            "CNC-U01",
+            "unit_mismatch",
+            format!(
+                "Field '{field_label}' requires unit {}, got '{q}' (missing or incompatible unit).",
+                expected_unit_label(allowed)
+            ),
+            span,
+            s_title,
+            st_title,
+            Some("Add the explicit physical unit so safety limits and cutting parameters are never misinterpreted."),
+        );
+        return None;
+    }
+    if !q.value.is_finite() {
+        report.add_error(
+            "CNC-U03",
+            "invalid_numeric_value",
+            format!("Field '{field_label}' must be a finite number."),
+            span,
+            s_title,
+            st_title,
+            None,
+        );
+        return None;
+    }
+    match sign {
+        SignRule::Positive if q.value <= 0.0 => {
+            report.add_error(
+                "CNC-U03",
+                "non_positive_value",
+                format!("Field '{field_label}' ({q}) must be strictly positive (> 0)."),
+                span,
+                s_title,
+                st_title,
+                None,
+            );
+            return None;
+        }
+        SignRule::NonNeg if q.value < -1e-9 => {
+            report.add_error(
+                "CNC-U04",
+                "negative_value",
+                format!("Field '{field_label}' ({q}) cannot be negative."),
+                span,
+                s_title,
+                st_title,
+                None,
+            );
+            return None;
+        }
+        _ => {}
+    }
+    Some(q.value)
+}
+
+fn check_unknown_keys(
+    fields: &HashMap<String, EvalVal>,
+    allowed: &[&str],
+    context_label: &str,
+    span: Option<crate::diagnostics::SourceSpan>,
+    s_title: Option<&str>,
+    st_title: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    let mut keys: Vec<&String> = fields.keys().collect();
+    keys.sort();
+    for k in keys {
+        if !allowed.contains(&k.as_str()) {
+            report.add_error(
+                "CNC-U00",
+                "unknown_parameter",
+                format!("Unknown parameter '{k}' in {context_label}."),
+                span,
+                s_title,
+                st_title,
+                Some("Check spelling and remove unrecognized keys."),
+            );
+        }
+    }
+}
+
+fn validate_op_unknown_keys(
+    op: &ExpandedOp,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if let Some(allowed) = allowed_op_keys(&op.kind) {
+        check_unknown_keys(
+            &op.fields,
+            allowed,
+            &format!("operation '{}'", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+}
+
+fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    // 1. Validate stock block keys & units
+    check_unknown_keys(&prog.stock, STOCK_ALLOWED_KEYS, "stock block", None, None, None, report);
+    if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+        for (idx, item) in t.iter().enumerate() {
+            check_qty_unit_and_sign(
+                item,
+                &[Dimension::Length],
+                SignRule::Positive,
+                &format!("stock.size[{idx}]"),
+                None,
+                None,
+                None,
+                report,
+            );
+        }
+    }
+    for (k, allowed, sign) in [
+        ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("od", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("id", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
+        ("pre_bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
+        ("bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
+        ("stick_out", &[Dimension::Length][..], SignRule::Positive),
+        ("length", &[Dimension::Length][..], SignRule::Positive),
+        ("height", &[Dimension::Length][..], SignRule::Positive),
+        ("thickness", &[Dimension::Length][..], SignRule::Positive),
+        ("part_length", &[Dimension::Length][..], SignRule::Positive),
+        ("dovetail_height", &[Dimension::Length][..], SignRule::Positive),
+        ("dovetail_angle", &[Dimension::Angle][..], SignRule::Positive),
+        ("allowance", &[Dimension::Length][..], SignRule::NonNeg),
+        ("allowance_face", &[Dimension::Length][..], SignRule::NonNeg),
+        ("allowance_top", &[Dimension::Length][..], SignRule::NonNeg),
+        ("top_z", &[Dimension::Length][..], SignRule::Any),
+    ] {
+        if let Some(v) = prog.stock.get(k) {
+            check_qty_unit_and_sign(v, allowed, sign, &format!("stock.{k}"), None, None, None, report);
+        }
+    }
+
+    // 2. Validate machine block keys & units
+    check_unknown_keys(&prog.machine, MACHINE_ALLOWED_KEYS, "machine block", None, None, None, report);
+    for (k, allowed, sign) in [
+        ("clearance_sphere_rad", &[Dimension::Length][..], SignRule::Positive),
+        ("chuck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("trunnion_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+    ] {
+        if let Some(v) = prog.machine.get(k) {
+            check_qty_unit_and_sign(v, allowed, sign, &format!("machine.{k}"), None, None, None, report);
+        }
+    }
+
+    // 3. Validate all tool declarations (unknown keys, tool type, dimensional units & bounds)
+    let mut tool_names: Vec<&String> = prog.tools.keys().collect();
+    tool_names.sort();
+    for tname in tool_names {
+        let tf = &prog.tools[tname];
+        check_unknown_keys(tf, TOOL_ALLOWED_KEYS, &format!("tool '{tname}'"), None, None, None, report);
+        match tf.get("type").and_then(EvalVal::as_str) {
+            Some(tt) if KNOWN_TOOL_TYPES.contains(&tt) => {}
+            Some(other) => {
+                report.add_error(
+                    "CNC-U10",
+                    "unknown_tool_type",
+                    format!("Tool '{tname}' has unknown type '{other}'."),
+                    None,
+                    None,
+                    None,
+                    Some("Use a standard ClearNC tool type (e.g. flat_end_mill, twist_drill, rigid_tap, od_turn, id_bore, od_groove, od_thread, part_off)."),
+                );
+            }
+            None => {
+                report.add_error(
+                    "CNC-U10",
+                    "missing_tool_type",
+                    format!("Tool '{tname}' must declare a valid 'type'."),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        for (k, allowed, sign) in [
+            ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("tip_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("shank_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("holder_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("min_bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("max_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("flute_len", &[Dimension::Length][..], SignRule::Positive),
+            ("reach", &[Dimension::Length][..], SignRule::Positive),
+            ("max_reach", &[Dimension::Length][..], SignRule::Positive),
+            ("max_depth", &[Dimension::Length][..], SignRule::Positive),
+            ("holder_len", &[Dimension::Length][..], SignRule::Positive),
+            ("gauge_len", &[Dimension::Length][..], SignRule::Positive),
+            ("width", &[Dimension::Length][..], SignRule::Positive),
+            ("nose_rad", &[Dimension::Length][..], SignRule::NonNeg),
+            ("tip_rad", &[Dimension::Length][..], SignRule::NonNeg),
+            ("angle", &[Dimension::Angle][..], SignRule::Positive),
+            ("approach", &[Dimension::Angle][..], SignRule::Positive),
+            ("max_step_over", &[Dimension::Percent][..], SignRule::Positive),
+        ] {
+            if let Some(v) = tf.get(k) {
+                check_qty_unit_and_sign(v, allowed, sign, &format!("tool '{tname}'.{k}"), None, None, None, report);
+            }
+        }
+        if let Some(pr) = tf.get("pitch_range") {
+            match pr {
+                EvalVal::Range(a, b) => {
+                    check_qty_unit_and_sign(a, &[Dimension::Length], SignRule::Positive, &format!("tool '{tname}'.pitch_range.start"), None, None, None, report);
+                    check_qty_unit_and_sign(b, &[Dimension::Length], SignRule::Positive, &format!("tool '{tname}'.pitch_range.end"), None, None, None, report);
+                }
+                _ => {
+                    report.add_error(
+                        "CNC-U01",
+                        "unit_mismatch",
+                        format!("Tool '{tname}' pitch_range must be a length range (e.g. 1.0mm..3.0mm)."),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Validate setup workholding, datum, and safety blocks
+    for setup in &prog.setups {
+        let s_title = setup.title.as_str();
+        check_unknown_keys(&setup.workholding, WORKHOLDING_ALLOWED_KEYS, "workholding block", Some(setup.span), Some(s_title), None, report);
+        check_unknown_keys(&setup.datum, DATUM_ALLOWED_KEYS, "datum block", Some(setup.span), Some(s_title), None, report);
+        check_unknown_keys(&setup.safety, SAFETY_ALLOWED_KEYS, "safety block", Some(setup.span), Some(s_title), None, report);
+
+        for ck_key in ["chuck", "main_chuck"] {
+            if let Some(v) = setup.workholding.get(ck_key) {
+                let s = v.as_str().unwrap_or("");
+                if !KNOWN_CHUCK_TYPES.contains(&s) {
+                    report.add_error(
+                        "CNC-U00",
+                        "unknown_workholding_chuck",
+                        format!("Unknown workholding {ck_key} '{s}'. Expected hard_3jaw, soft_jaws, collet, etc."),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        if let Some(v) = setup.workholding.get("type") {
+            let s = v.as_str().unwrap_or("");
+            if !KNOWN_WORKHOLDING_TYPES.contains(&s) {
+                report.add_error(
+                    "CNC-U00",
+                    "unknown_workholding_type",
+                    format!("Unknown workholding type '{s}'."),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    None,
+                );
+            }
+        }
+
+        for (k, allowed, sign) in [
+            ("jaw_face_z", &[Dimension::Length][..], SignRule::Any),
+            ("sub_jaw_face_z", &[Dimension::Length][..], SignRule::Any),
+            ("jaw_top_z", &[Dimension::Length][..], SignRule::Any),
+            ("jaw_clear_z", &[Dimension::Length][..], SignRule::Any),
+            ("jaw_height", &[Dimension::Length][..], SignRule::Positive),
+            ("vise_top_z", &[Dimension::Length][..], SignRule::Any),
+            ("parallels_top_z", &[Dimension::Length][..], SignRule::Any),
+            ("grip_z", &[Dimension::Length][..], SignRule::Any),
+            ("grip_len", &[Dimension::Length][..], SignRule::Positive),
+            ("riser_height", &[Dimension::Length][..], SignRule::NonNeg),
+            ("pocket_depth", &[Dimension::Length][..], SignRule::Positive),
+            ("part_length", &[Dimension::Length][..], SignRule::Positive),
+            ("vise_stop_x", &[Dimension::Length][..], SignRule::Any),
+            ("tailstock_center_z", &[Dimension::Length][..], SignRule::Any),
+            ("soft_jaw_depth", &[Dimension::Length][..], SignRule::Positive),
+            ("soft_jaw_step_down", &[Dimension::Length][..], SignRule::Positive),
+            ("chuck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("trunnion_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("clamp_on_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ] {
+            if let Some(v) = setup.workholding.get(k) {
+                check_qty_unit_and_sign(v, allowed, sign, &format!("workholding.{k}"), Some(setup.span), Some(s_title), None, report);
+            }
+        }
+
+        // Validate keep_out clamp geometry (Bug #21: negative or zero clamp dimensions must be rejected!)
+        if let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") {
+            for (idx, it) in items.iter().enumerate() {
+                if let EvalVal::Call { name, kwargs, .. } = it {
+                    if name == "clamp" || name == "polygon_clamp" {
+                        let cname = kwargs
+                            .get("name")
+                            .and_then(EvalVal::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("clamp_{}", idx + 1));
+                        if let Some(zt) = kwargs.get("z_top") {
+                            check_qty_unit_and_sign(zt, &[Dimension::Length], SignRule::Any, &format!("clamp '{cname}'.z_top"), Some(setup.span), Some(s_title), None, report);
+                        }
+                        if let Some(EvalVal::Tuple(c)) = kwargs.get("center") {
+                            for (ci, cv) in c.iter().enumerate() {
+                                check_qty_unit_and_sign(cv, &[Dimension::Length], SignRule::Any, &format!("clamp '{cname}'.center[{ci}]"), Some(setup.span), Some(s_title), None, report);
+                            }
+                        }
+                        if let Some(sz) = kwargs.get("size") {
+                            match sz {
+                                EvalVal::Tuple(t) if t.len() == 2 => {
+                                    let sx = check_qty_unit_and_sign(&t[0], &[Dimension::Length], SignRule::Positive, &format!("clamp '{cname}'.size.x"), Some(setup.span), Some(s_title), None, report);
+                                    let sy = check_qty_unit_and_sign(&t[1], &[Dimension::Length], SignRule::Positive, &format!("clamp '{cname}'.size.y"), Some(setup.span), Some(s_title), None, report);
+                                    if sx.is_none() || sy.is_none() {
+                                        report.add_error(
+                                            "CNC-M06",
+                                            "invalid_clamp_geometry",
+                                            format!("Clamp '{cname}' size must specify strictly positive (X mm, Y mm) dimensions."),
+                                            Some(setup.span),
+                                            Some(s_title),
+                                            None,
+                                            Some("Use positive width and depth for every keep_out clamp (e.g. size: (30mm, 40mm))."),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    report.add_error(
+                                        "CNC-M06",
+                                        "invalid_clamp_geometry",
+                                        format!("Clamp '{cname}' size must be a (X mm, Y mm) tuple."),
+                                        Some(setup.span),
+                                        Some(s_title),
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(pt) = setup.datum.get("part_thickness") {
+            check_qty_unit_and_sign(pt, &[Dimension::Length], SignRule::Positive, "datum.part_thickness", Some(setup.span), Some(s_title), None, report);
+        }
+
+        for (k, allowed, sign) in [
+            ("retract_z", &[Dimension::Length][..], SignRule::Any),
+            ("clearance_z", &[Dimension::Length][..], SignRule::Positive),
+            ("clearance_rad", &[Dimension::Length][..], SignRule::Positive),
+            ("clearance_sphere_rad", &[Dimension::Length][..], SignRule::Positive),
+            ("jaw_margin", &[Dimension::Length][..], SignRule::NonNeg),
+            ("max_spindle", &[Dimension::SpindleSpeed][..], SignRule::Positive),
+        ] {
+            if let Some(v) = setup.safety.get(k) {
+                check_qty_unit_and_sign(v, allowed, sign, &format!("safety.{k}"), Some(setup.span), Some(s_title), None, report);
+            }
+        }
+        if let Some(cd) = setup.safety.get("cut_direction") {
+            let s = cd.as_str().unwrap_or("");
+            if !matches!(s, "climb" | "conventional") {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_cut_direction",
+                    format!("Unknown safety cut_direction '{s}'. Expected 'climb' or 'conventional'."),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_common_op(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    flavor: &str,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    // 1. Unknown op parameters (Bug #22)
+    validate_op_unknown_keys(op, s_title, st_title, report);
+
+    // 2. Tool-type vs operation compatibility (Bugs #15 & #16)
+    let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    if let Some(allowed_types) = allowed_tool_types_for_op(&op.kind, op) {
+        if !allowed_types.contains(&ttype) {
+            let code = match flavor {
+                "lathe" => "CNC-L10",
+                "mill_turn" => "CNC-MT04",
+                _ => "CNC-M08",
+            };
+            report.add_error(
+                code,
+                "tool_type_mismatch",
+                format!(
+                    "Operation '{}' cannot use tool '{tool_name}' of type '{ttype}' (expected one of: {}).",
+                    op.kind,
+                    allowed_types.join(", ")
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Assign a tool whose declared `type` matches the machining operation."),
+            );
+        }
+    }
+
+    // 3. Spindle speed unit & strict positivity (Bugs #5 & #6)
+    if let Some(sv) = op.fields.get("speed") {
+        check_qty_unit_and_sign(
+            sv,
+            &[Dimension::SpindleSpeed, Dimension::SurfaceSpeed],
+            SignRule::Positive,
+            &format!("{}.speed", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+
+    // 4. Feed rate unit & strict positivity (Bug #6)
+    if let Some(fv) = op.fields.get("feed") {
+        let allowed_feed = if flavor == "lathe" {
+            &[Dimension::FeedPerRev, Dimension::FeedPerMin][..]
+        } else {
+            &[Dimension::FeedPerMin, Dimension::FeedPerRev, Dimension::FeedPerTooth][..]
+        };
+        check_qty_unit_and_sign(
+            fv,
+            allowed_feed,
+            SignRule::Positive,
+            &format!("{}.feed", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+    if let Some(pf) = op.fields.get("plunge_feed") {
+        check_qty_unit_and_sign(
+            pf,
+            &[Dimension::FeedPerMin, Dimension::FeedPerRev, Dimension::FeedPerTooth],
+            SignRule::Positive,
+            &format!("{}.plunge_feed", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+
+    // 5. Stock allowance non-negative & unit checks (Bug #7 & #13/#14)
+    for k in ["leave_floor", "leave_wall", "leave_z", "leave_stock", "finish_allowance", "leave_x"] {
+        if let Some(v) = op.fields.get(k) {
+            if let Some(q) = v.as_qty() {
+                if q.dimension == Dimension::Length && q.value < -1e-9 {
+                    report.add_error(
+                        "CNC-U04",
+                        "negative_stock_allowance",
+                        format!(
+                            "Operation '{}' {k} ({q}) cannot be negative — negative stock allowance cuts below finished part geometry.",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Use a non-negative stock allowance (>= 0mm)."),
+                    );
+                } else {
+                    check_qty_unit_and_sign(v, &[Dimension::Length], SignRule::NonNeg, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
+                }
+            } else {
+                check_qty_unit_and_sign(v, &[Dimension::Length], SignRule::NonNeg, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
+            }
+        }
+    }
+    if let Some(v) = op.fields.get("leave_dia") {
+        check_qty_unit_and_sign(
+            v,
+            &[Dimension::Length, Dimension::Diameter],
+            SignRule::NonNeg,
+            &format!("{}.leave_dia", op.kind),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+
+    // 6. Op dimensional field units & signs (Bugs #13, #14, #20)
+    for (k, allowed, sign) in [
+        ("z_top", &[Dimension::Length][..], SignRule::Any),
+        ("z_bottom", &[Dimension::Length][..], SignRule::Any),
+        ("from_z", &[Dimension::Length][..], SignRule::Any),
+        ("to_z", &[Dimension::Length][..], SignRule::Any),
+        ("z_start", &[Dimension::Length][..], SignRule::Any),
+        ("z_end", &[Dimension::Length][..], SignRule::Any),
+        ("at_z", &[Dimension::Length][..], SignRule::Any),
+        ("z_face", &[Dimension::Length][..], SignRule::Any),
+        ("z_surface", &[Dimension::Length][..], SignRule::Any),
+        ("retract_z", &[Dimension::Length][..], SignRule::Any),
+        ("depth", &[Dimension::Length][..], SignRule::Positive),
+        ("peck", &[Dimension::Length][..], SignRule::Positive),
+        ("doc", &[Dimension::Length][..], SignRule::Positive),
+        ("depth_of_cut", &[Dimension::Length][..], SignRule::Positive),
+        ("step_down", &[Dimension::Length][..], SignRule::Positive),
+        ("width", &[Dimension::Length][..], SignRule::Positive),
+        ("size", &[Dimension::Length][..], SignRule::Positive),
+        ("edge_chamfer", &[Dimension::Length][..], SignRule::NonNeg),
+        ("back_chamfer", &[Dimension::Length][..], SignRule::NonNeg),
+        ("first_pass", &[Dimension::Length][..], SignRule::Positive),
+        ("min_pass", &[Dimension::Length][..], SignRule::Positive),
+        ("sub_grip_len", &[Dimension::Length][..], SignRule::Positive),
+        ("scallop", &[Dimension::Length][..], SignRule::Positive),
+        ("to_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
+        ("at_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("slow_feed_below", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
+        ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
+    ] {
+        if let Some(v) = op.fields.get(k) {
+            check_qty_unit_and_sign(v, allowed, sign, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
+        }
+    }
+
+    // 7. Unknown contour / island / points / from_tool identifiers (Bug #8)
+    for k in ["boundary", "contour"] {
+        if let Some(v) = op.fields.get(k) {
+            if let Some(cname) = v.as_str() {
+                if !prog.contours.contains_key(cname) {
+                    report.add_error(
+                        "CNC-U12",
+                        "unknown_contour",
+                        format!("Operation '{}' references unknown contour '{cname}' in '{k}'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Check contour spelling or declare `contour {name} { ... }` before use."),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(v) = op.fields.get("path") {
+        if let Some(cname) = v.as_str() {
+            if !prog.contours.contains_key(cname) {
+                report.add_error(
+                    "CNC-U12",
+                    "unknown_contour",
+                    format!("Operation '{}' references unknown path contour '{cname}'.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(iv) = op.fields.get("islands") {
+        match iv {
+            EvalVal::List(items) => {
+                for it in items {
+                    match it.as_str() {
+                        Some(iname) if prog.contours.contains_key(iname) => {}
+                        Some(iname) => {
+                            report.add_error(
+                                "CNC-U12",
+                                "unknown_island_contour",
+                                format!(
+                                    "Operation '{}' references unknown island contour '{iname}' (not declared in program).",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Check island contour spelling — an unrecognized island name would mill away the boss."),
+                            );
+                        }
+                        None => {
+                            report.add_error(
+                                "CNC-U12",
+                                "invalid_island_entry",
+                                format!("Operation '{}' islands list entries must be contour names.", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_island_entry",
+                    format!("Operation '{}' islands field must be a list of contour names (e.g. islands: [boss]).", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(ft) = op.fields.get("from_tool").and_then(EvalVal::as_str) {
+        if !prog.tools.contains_key(ft) {
+            report.add_error(
+                "CNC-U10",
+                "unknown_tool",
+                format!("Operation '{}' references unknown from_tool '{ft}'.", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+        }
+    }
+    if let Some(av) = op.fields.get("at") {
+        match av {
+            EvalVal::Ident(pname) | EvalVal::Str(pname) => {
+                if !prog.points.contains_key(pname) {
+                    report.add_error(
+                        "CNC-U13",
+                        "unknown_points",
+                        format!("Operation '{}' references unknown points list '{pname}' in 'at'.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Declare `points {name} { ... }` or check the spelling of `at:`."),
+                    );
+                } else if prog.points[pname].is_empty() {
+                    report.add_error(
+                        "CNC-U13",
+                        "empty_points",
+                        format!("Points list '{pname}' referenced by '{}' is empty.", op.kind),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+            EvalVal::List(items) if items.is_empty() => {
+                report.add_error(
+                    "CNC-U13",
+                    "empty_points",
+                    format!("Operation '{}' 'at' point list cannot be empty.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // 8. Required parameters (Bug #19) — reject missing values rather than silently machining hardcoded defaults
+    let is_hole_op = matches!(
+        op.kind.as_str(),
+        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+    );
+    if is_hole_op {
+        let has_depth = op.fields.contains_key("depth") || op.fields.contains_key("z_bottom");
+        if !has_depth {
+            report.add_error(
+                "CNC-U14",
+                "missing_required_parameter",
+                format!("Hole operation '{}' must explicitly specify 'depth' (or 'z_bottom').", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Add an explicit `depth: <N>mm` instead of relying on defaults."),
+            );
+        }
+        if matches!(flavor, "mill_3axis" | "mill_5axis") && !op.fields.contains_key("at") {
+            report.add_error(
+                "CNC-U14",
+                "missing_required_parameter",
+                format!("Milling hole operation '{}' must explicitly specify 'at' coordinates or points list.", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+        }
+        if op.kind == "tap" {
+            let spec = op
+                .fields
+                .get("spec")
+                .or_else(|| tool.get("spec"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            if parse_iso_metric(spec).is_none() {
+                report.add_error(
+                    "CNC-U14",
+                    "invalid_tap_spec",
+                    format!(
+                        "Tap operation using tool '{tool_name}' requires a valid ISO metric thread spec (e.g. spec: \"M8x1.25\"), got '{spec}'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Declare `spec: \"M<dia>x<pitch>\"` on the rigid_tap tool."),
+                );
+            }
+        }
+    }
+
+    match op.kind.as_str() {
+        "thread" => {
+            let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+            if parse_iso_metric(spec).is_none() {
+                report.add_error(
+                    "CNC-L05",
+                    "invalid_thread_spec",
+                    format!(
+                        "Thread operation requires a valid ISO metric 'spec' (e.g. \"M24x1.5\"), got '{spec}'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Provide an explicit ISO thread designation such as `spec: \"M24x1.5\"`."),
+                );
+            }
+            for req in ["z_start", "z_end", "speed"] {
+                if !op.fields.contains_key(req) {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        format!("Operation 'thread' requires explicit parameter '{req}'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+            if let Some(inf) = op.fields.get("infeed").and_then(EvalVal::as_str) {
+                if !matches!(inf, "flank_29deg" | "radial" | "alternating") {
+                    report.add_error(
+                        "CNC-L05",
+                        "invalid_thread_infeed",
+                        format!("Unknown thread infeed '{inf}'. Expected 'flank_29deg', 'radial', or 'alternating'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+        }
+        "part_off" => {
+            for req in ["at_z", "speed", "feed"] {
+                if !op.fields.contains_key(req) {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        format!("Operation 'part_off' requires explicit parameter '{req}'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+        }
+        "groove" => {
+            let is_face = op.fields.get("side").and_then(EvalVal::as_str) == Some("face");
+            if !is_face && !op.fields.contains_key("z_start") {
+                report.add_error(
+                    "CNC-U14",
+                    "missing_required_parameter",
+                    "Operation 'groove' requires explicit parameter 'z_start'.",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+            for req in ["to_dia", "speed", "feed"] {
+                if !op.fields.contains_key(req) {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        format!("Operation 'groove' requires explicit parameter '{req}'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+        }
+        "corner_break" => {
+            if !op.fields.contains_key("at_dia") && !op.fields.contains_key("dia") {
+                report.add_error(
+                    "CNC-U14",
+                    "missing_required_parameter",
+                    "Operation 'corner_break' requires explicit 'at_dia' (or 'dia').",
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+            for req in ["at_z", "size", "speed", "feed"] {
+                if !op.fields.contains_key(req) {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        format!("Operation 'corner_break' requires explicit parameter '{req}'."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        None,
+                    );
+                }
+            }
+        }
+        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" => {
+            if !op.fields.contains_key("z_bottom") && !op.fields.contains_key("depth") {
+                report.add_error(
+                    "CNC-U14",
+                    "missing_required_parameter",
+                    format!("Operation '{}' requires explicit 'z_bottom' (or 'depth').", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+        "face_mill" | "face" | "back_face" => {
+            if !op.fields.contains_key("to_z") {
+                report.add_error(
+                    "CNC-U14",
+                    "missing_required_parameter",
+                    format!("Operation '{}' requires explicit 'to_z'.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+        _ => {}
+    }
+
+    // 9. Inverted Z bounds (Bug #20)
+    if matches!(
+        op.kind.as_str(),
+        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" | "surface_finish"
+    ) {
+        if let Some(zb) = q_val(op.fields.get("z_bottom"), &[Dimension::Length]) {
+            let zt = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+            if zb >= zt - 1e-6 {
+                report.add_error(
+                    "CNC-M10",
+                    "invalid_z_bounds",
+                    format!(
+                        "Operation '{}' z_bottom ({zb:.2}mm) must be strictly below z_top ({zt:.2}mm).",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `z_bottom` lower than `z_top` so the operation removes material."),
+                );
+            }
+        }
+    } else if matches!(op.kind.as_str(), "face_mill" | "face") {
+        if let (Some(fz), Some(tz)) = (
+            q_val(op.fields.get("from_z"), &[Dimension::Length]),
+            q_val(op.fields.get("to_z"), &[Dimension::Length]),
+        ) {
+            if tz >= fz - 1e-6 {
+                report.add_error(
+                    "CNC-M10",
+                    "invalid_z_bounds",
+                    format!(
+                        "Operation '{}' to_z ({tz:.2}mm) must be strictly below from_z ({fz:.2}mm).",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    } else if op.kind == "back_face" {
+        if let (Some(fz), Some(tz)) = (
+            q_val(op.fields.get("from_z"), &[Dimension::Length]),
+            q_val(op.fields.get("to_z"), &[Dimension::Length]),
+        ) {
+            if tz <= fz + 1e-6 {
+                report.add_error(
+                    "CNC-MT03",
+                    "invalid_z_bounds",
+                    format!("Operation 'back_face' to_z ({tz:.2}mm) must be strictly greater than from_z ({fz:.2}mm)."),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    } else if op.kind == "thread" {
+        if let (Some(zs), Some(ze)) = (
+            q_val(op.fields.get("z_start"), &[Dimension::Length]),
+            q_val(op.fields.get("z_end"), &[Dimension::Length]),
+        ) {
+            if (zs - ze).abs() < 1e-6 {
+                report.add_error(
+                    "CNC-L05",
+                    "invalid_z_bounds",
+                    format!("Thread z_start ({zs:.2}mm) and z_end ({ze:.2}mm) produce zero thread length."),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// Validate that an explicit `feed` on a `tap` operation matches the thread pitch of `spec`.
+fn validate_tap_feed_vs_pitch(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    code: &str,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let spec = op
+        .fields
+        .get("spec")
+        .or_else(|| tool.get("spec"))
+        .and_then(EvalVal::as_str)
+        .unwrap_or("");
+    let Some((_, pitch)) = parse_iso_metric(spec) else {
+        return;
+    };
+    let Some(fqty) = op.fields.get("feed").and_then(EvalVal::as_qty) else {
+        return;
+    };
+    match fqty.dimension {
+        Dimension::FeedPerRev => {
+            if (fqty.value - pitch).abs() > 0.02 {
+                report.add_error(
+                    code,
+                    "tap_feed_pitch_mismatch",
+                    format!(
+                        "Tap feed ({fqty}) does not match thread '{spec}' pitch ({pitch:.3} mm/rev) — would strip threads or break the tap."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set tap `feed` equal to the thread pitch in mm/rev (or omit `feed` to auto-compute from `spec`)."),
+                );
+            }
+        }
+        Dimension::FeedPerMin => {
+            if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
+                if sp.dimension == Dimension::SpindleSpeed && sp.value > 0.0 {
+                    let expected = sp.value * pitch;
+                    if (fqty.value - expected).abs() > (expected * 0.02).max(1.0) {
+                        report.add_error(
+                            code,
+                            "tap_feed_pitch_mismatch",
+                            format!(
+                                "Tap feed ({fqty}) does not match {spec} pitch × RPM ({expected:.1} mm/min at {:.0} rpm).",
+                                sp.value
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Return `(min_od, max_od)` across axial range `[z_lo, z_hi]` from the turned OD profile
+/// (skipping pure-radial face segments at endpoints so Z=0 front-face `dia 0 -> dia 24` does not skew min_od).
+fn od_dia_range_on_z(
+    prof: Option<&EvaluatedProfile>,
+    z_lo: f64,
+    z_hi: f64,
+    fallback_stock_dia: Option<f64>,
+) -> Option<(f64, f64)> {
+    let lo = z_lo.min(z_hi);
+    let hi = z_lo.max(z_hi);
+    let Some(p) = prof else {
+        return fallback_stock_dia.map(|d| (d, d));
+    };
+    let mut min_d = f64::INFINITY;
+    let mut max_d = f64::NEG_INFINITY;
+    for pair in p.segments.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let dz = b.z_mm - a.z_mm;
+        if dz.abs() > 1e-6 {
+            let seg_lo = a.z_mm.min(b.z_mm);
+            let seg_hi = a.z_mm.max(b.z_mm);
+            let ov_lo = lo.max(seg_lo);
+            let ov_hi = hi.min(seg_hi);
+            if ov_hi >= ov_lo - 1e-5 {
+                let t0 = ((ov_lo - a.z_mm) / dz).clamp(0.0, 1.0);
+                let t1 = ((ov_hi - a.z_mm) / dz).clamp(0.0, 1.0);
+                let d0 = a.dia_mm + t0 * (b.dia_mm - a.dia_mm);
+                let d1 = a.dia_mm + t1 * (b.dia_mm - a.dia_mm);
+                min_d = min_d.min(d0).min(d1);
+                max_d = max_d.max(d0).max(d1);
+            }
+        } else {
+            // Vertical shoulder strictly inside the Z interval (not at the endpoints)
+            let z = a.z_mm;
+            if z > lo + 1e-3 && z < hi - 1e-3 {
+                let top_d = a.dia_mm.max(b.dia_mm);
+                max_d = max_d.max(top_d);
+            }
+        }
+    }
+    if min_d.is_finite() && max_d.is_finite() {
+        Some((min_d, max_d))
+    } else {
+        fallback_stock_dia.map(|d| (d, d))
+    }
+}
+
+/// Check that a pocket with `islands` leaves non-empty machinable clearance for the tool (Bug #20).
+fn validate_pocket_islands_clearance(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let Some(EvalVal::List(island_vals)) = op.fields.get("islands") else {
+        return;
+    };
+    if island_vals.is_empty() {
+        return;
+    }
+    let Some(bname) = op
+        .fields
+        .get("boundary")
+        .or_else(|| op.fields.get("contour"))
+        .and_then(EvalVal::as_str)
+    else {
+        return;
+    };
+    let Some(pcont) = prog.contours.get(bname) else {
+        return;
+    };
+    let Some(ppoly) = contour_to_polygon(pcont) else {
+        return;
+    };
+    let Some((px0, px1, py0, py1)) = polygon_bounds(&ppoly) else {
+        return;
+    };
+    let Some(tdia) = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]) else {
+        return;
+    };
+    let lw = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
+    let req = tdia * 0.5 + lw - 0.05;
+
+    let mut island_polys: Vec<(String, Vec<(f64, f64)>)> = Vec::new();
+    for iv in island_vals {
+        if let Some(iname) = iv.as_str() {
+            if let Some(icont) = prog.contours.get(iname) {
+                if let Some(ipoly) = contour_to_polygon(icont) {
+                    // Immediate check: island completely covers the pocket boundary
+                    let covers_all = ppoly
+                        .iter()
+                        .all(|&(x, y)| point_to_polygon_signed_dist(x, y, &ipoly) <= 1e-3);
+                    if covers_all || polygon_signed_area(&ipoly).abs() >= polygon_signed_area(&ppoly).abs() - 1e-3 {
+                        if covers_all {
+                            report.add_error(
+                                "CNC-M10",
+                                "mill_pocket_island_larger_than_pocket",
+                                format!(
+                                    "Island '{iname}' completely covers pocket '{bname}' — operation would produce no cutting moves."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Reduce the island dimensions or enlarge the pocket boundary."),
+                            );
+                            return;
+                        }
+                    }
+                    island_polys.push((iname.to_string(), ipoly));
+                }
+            }
+        }
+    }
+    if island_polys.is_empty() {
+        return;
+    }
+
+    // Grid check: verify at least one tool-center point exists inside pocket and outside all islands
+    let n = 28usize;
+    let dx = (px1 - px0) / (n as f64);
+    let dy = (py1 - py0) / (n as f64);
+    let mut found_fit = false;
+    'outer: for ix in 1..n {
+        let x = px0 + (ix as f64) * dx;
+        for iy in 1..n {
+            let y = py0 + (iy as f64) * dy;
+            if point_to_polygon_signed_dist(x, y, &ppoly) <= -req
+                && island_polys
+                    .iter()
+                    .all(|(_, ip)| point_to_polygon_signed_dist(x, y, ip) >= req)
+            {
+                found_fit = true;
+                break 'outer;
+            }
+        }
+    }
+    if !found_fit {
+        report.add_error(
+            "CNC-M10",
+            "mill_pocket_island_no_clearance",
+            format!(
+                "Cutter '{tool_name}' (Ø{tdia:.2}mm) has no machinable clearance inside pocket '{bname}' around declared islands."
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Use a smaller-diameter cutter or reduce the island size so the tool can fit between walls."),
+        );
+    }
+}
+
+/// Check that a `slot` operation referencing a contour or explicit `width` fits the cutter diameter (Bug #20).
+fn validate_slot_cutter_fit(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let Some(tdia) = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]) else {
+        return;
+    };
+    if let Some(slot_w) = q_val(op.fields.get("width"), &[Dimension::Length]) {
+        if tdia > slot_w + 1e-6 {
+            report.add_error(
+                "CNC-M10",
+                "mill_slot_tool_oversize",
+                format!(
+                    "Cutter '{tool_name}' (Ø{tdia:.2}mm) is wider than slot width ({slot_w:.2}mm)."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Select a cutter with diameter <= slot width."),
+            );
+            return;
+        }
+    }
+    let Some(cname) = op
+        .fields
+        .get("path")
+        .or_else(|| op.fields.get("contour"))
+        .or_else(|| op.fields.get("boundary"))
+        .and_then(EvalVal::as_str)
+    else {
+        return;
+    };
+    let Some(cont) = prog.contours.get(cname) else {
+        return;
+    };
+    if let Some(min_span) = contour_min_span_mm(cont) {
+        if tdia > min_span + 1e-6 {
+            report.add_error(
+                "CNC-M10",
+                "mill_slot_tool_oversize",
+                format!(
+                    "Cutter '{tool_name}' (Ø{tdia:.2}mm) is wider than slot contour '{cname}' (min width {min_span:.2}mm)."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Select a cutter with diameter <= slot width."),
+            );
         }
     }
 }
@@ -486,6 +1972,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 }
                 if op.kind == "tailstock" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     let act = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("retract");
                     match act {
                         "engage" | "advance" | "in" => {
@@ -512,6 +1999,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 }
                 if op.kind == "dwell" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
                 if part_off_seen {
@@ -540,6 +2028,8 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 };
 
+                validate_common_op(op, prog, tool_name, tool, "lathe", s_title, st_title, report);
+
                 // Rule L01: CSS requires max_spindle
                 let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
                 if let Some(sp) = speed {
@@ -552,23 +2042,6 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             Some(s_title),
                             Some(st_title),
                             Some("Add 'max_spindle: <N> rpm' to the setup safety block."),
-                        );
-                    }
-                }
-
-                if let Some(fv) = op.fields.get("feed") {
-                    let ok_feed = fv
-                        .as_qty()
-                        .is_some_and(|q| matches!(q.dimension, Dimension::FeedPerRev | Dimension::FeedPerMin));
-                    if !ok_feed {
-                        report.add_error(
-                            "CNC-U01",
-                            "unit_mismatch",
-                            format!("Lathe operation '{}' feed must be in mm/rev or mm/min.", op.kind),
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            None,
                         );
                     }
                 }
@@ -605,6 +2078,30 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 None,
                             );
                         } else if expected_side == "od" {
+                            // Bug #11: OD profile must not cut into or below an existing internal bore
+                            for pair in prof.segments.windows(2) {
+                                let (a, b) = (&pair[0], &pair[1]);
+                                if (a.z_mm - b.z_mm).abs() > 1e-6 {
+                                    let z_lo = a.z_mm.min(b.z_mm);
+                                    let z_hi = a.z_mm.max(b.z_mm);
+                                    let min_seg_od = a.dia_mm.min(b.dia_mm);
+                                    let max_bore = bore_profile.max_dia_on_range(z_lo, z_hi);
+                                    if max_bore > 1e-3 && min_seg_od <= max_bore + 1e-6 {
+                                        report.add_error(
+                                            "CNC-L09",
+                                            "lathe_od_breaks_through_bore",
+                                            format!(
+                                                "OD profile '{pname}' turns down to Ø{min_seg_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm, cutting into existing internal bore Ø{max_bore:.2}mm."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Ensure OD diameters stay strictly larger than any pre-existing internal bore."),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
                             turned_od_profile = Some(prof);
                         }
                         if let Some(jfz) = jaw_face_z {
@@ -659,6 +2156,31 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                         Some(st_title),
                                         None,
                                     );
+                                }
+                            }
+                            // Bug #11: ID bore must remain strictly smaller than OD
+                            for pair in prof.segments.windows(2) {
+                                let (a, b) = (&pair[0], &pair[1]);
+                                if (a.z_mm - b.z_mm).abs() > 1e-6 {
+                                    let z_lo = a.z_mm.min(b.z_mm);
+                                    let z_hi = a.z_mm.max(b.z_mm);
+                                    let max_seg_id = a.dia_mm.max(b.dia_mm);
+                                    if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia) {
+                                        if max_seg_id >= min_od - 1e-6 {
+                                            report.add_error(
+                                                "CNC-L04",
+                                                "lathe_bore_exceeds_od",
+                                                format!(
+                                                    "ID bore profile '{pname}' diameter Ø{max_seg_id:.2}mm reaches or exceeds workpiece OD Ø{min_od:.2}mm."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             bore_profile.add_bore_profile(prof);
@@ -720,10 +2242,86 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 );
                             }
                         }
-                        if let Some(td) = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]) {
-                            if op.kind != "tap" {
-                                bore_profile.add_axial_hole(current_front_z.max(0.0), -eff_depth, td);
+                        let tool_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).or_else(|| {
+                            tool.get("spec")
+                                .and_then(EvalVal::as_str)
+                                .and_then(parse_iso_metric)
+                                .map(|(d, _)| d)
+                        });
+                        // Bug #11: centerline hole tool must be smaller than stock bar & turned OD
+                        if let Some(td) = tool_dia {
+                            if let Some(sd) = stock_dia {
+                                if td >= sd - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L08",
+                                        "lathe_drill_exceeds_stock",
+                                        format!(
+                                            "Centerline '{}' tool '{tool_name}' diameter (Ø{td:.2}mm) must be smaller than bar stock diameter (Ø{sd:.2}mm).",
+                                            op.kind
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Use a drill smaller than the workpiece diameter or larger bar stock."),
+                                    );
+                                }
                             }
+                            if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, -eff_depth, current_front_z.min(-1e-3), None) {
+                                if td >= min_od - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L08",
+                                        "lathe_drill_exceeds_od",
+                                        format!(
+                                            "Centerline '{}' tool '{tool_name}' diameter (Ø{td:.2}mm) meets or exceeds turned OD (Ø{min_od:.2}mm).",
+                                            op.kind
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        // Bug #12: Lathe tap pilot hole & feed-vs-pitch validation
+                        if op.kind == "tap" {
+                            validate_tap_feed_vs_pitch(op, tool, "CNC-L08", s_title, st_title, report);
+                            let spec = op
+                                .fields
+                                .get("spec")
+                                .or_else(|| tool.get("spec"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("");
+                            let avail_bore = bore_profile.min_dia_on_range(-eff_depth, current_front_z.min(0.0));
+                            if avail_bore < 1e-3 {
+                                report.add_error(
+                                    "CNC-L08",
+                                    "lathe_tap_requires_pilot",
+                                    format!(
+                                        "Lathe tap '{tool_name}' ({spec}) requires a prior drilled/bored pilot hole across Z=0..-{eff_depth:.1}mm."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Add a prior centerline `drill` at the ISO minor diameter deeper than tap depth + lead."),
+                                );
+                            } else if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
+                                if avail_bore < p_min || avail_bore > p_max {
+                                    report.add_error(
+                                        "CNC-L08",
+                                        "lathe_tap_pilot_band",
+                                        format!(
+                                            "Lathe tap '{spec}' has pilot bore Ø{avail_bore:.2}mm outside ISO minor-diameter band ({p_min:.2}..{p_max:.2}mm)."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        } else if let Some(td) = tool_dia {
+                            bore_profile.add_axial_hole(current_front_z.max(0.0), -eff_depth, td);
                         }
                     }
                     "groove" => {
@@ -845,6 +2443,103 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                         let z_start = q_val(op.fields.get("z_start"), &[Dimension::Length]);
                         let z_end = q_val(op.fields.get("z_end"), &[Dimension::Length]);
+                        let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+                        let thread_side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or(
+                            if tool.get("type").and_then(EvalVal::as_str) == Some("id_thread") {
+                                "id"
+                            } else {
+                                "od"
+                            },
+                        );
+                        if let Some((major_dia, pitch)) = parse_iso_metric(spec) {
+                            // Bug #12: Validate thread pitch against threading insert pitch_range
+                            if let Some(EvalVal::Range(a, b)) = tool.get("pitch_range") {
+                                if let (Some(pa), Some(pb)) = (
+                                    q_val(Some(a), &[Dimension::Length]),
+                                    q_val(Some(b), &[Dimension::Length]),
+                                ) {
+                                    let (p_lo, p_hi) = (pa.min(pb), pa.max(pb));
+                                    if pitch < p_lo - 1e-6 || pitch > p_hi + 1e-6 {
+                                        report.add_error(
+                                            "CNC-L05",
+                                            "lathe_thread_pitch_range",
+                                            format!(
+                                                "Thread '{spec}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Use a threading insert whose pitch_range covers this thread pitch."),
+                                        );
+                                    }
+                                }
+                            }
+                            // Bug #10: Validate thread major diameter & Z span against part OD/shoulders or bore
+                            if let (Some(zs), Some(ze)) = (z_start, z_end) {
+                                let z_lo = zs.min(ze);
+                                let z_hi = zs.max(ze);
+                                if thread_side == "od" {
+                                    if let Some((_, max_od)) =
+                                        od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia)
+                                    {
+                                        if max_od > major_dia + 1.0 {
+                                            report.add_error(
+                                                "CNC-L05",
+                                                "lathe_thread_diameter_mismatch",
+                                                format!(
+                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm) — threading tool would crash into larger diameter/shoulder."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                Some("Match thread `spec` to the turned diameter and keep `z_end` clear of larger shoulders."),
+                                            );
+                                        } else if max_od < major_dia - 0.5 * pitch - 0.5 {
+                                            report.add_error(
+                                                "CNC-L05",
+                                                "lathe_thread_diameter_mismatch",
+                                                format!(
+                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) exceeds workpiece diameter (Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                } else if thread_side == "id" {
+                                    let avail_bore = bore_profile.min_dia_on_range(z_lo, z_hi);
+                                    if avail_bore < 1e-3 {
+                                        report.add_error(
+                                            "CNC-L05",
+                                            "lathe_id_thread_requires_bore",
+                                            format!(
+                                                "ID thread '{spec}' requires a pre-drilled/bored hole across Z={z_lo:.1}..{z_hi:.1}mm."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    } else if let Some((_, d1_min, d1_max)) = iso_metric_minor_band(spec) {
+                                        if avail_bore < d1_min - 0.5 || avail_bore > major_dia - 0.25 * pitch {
+                                            report.add_error(
+                                                "CNC-L05",
+                                                "lathe_thread_diameter_mismatch",
+                                                format!(
+                                                    "ID thread '{spec}' has bore Ø{avail_bore:.2}mm incompatible with minor-diameter band ({d1_min:.2}..{d1_max:.2}mm)."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let (Some(jfz), Some(ze)) = (jaw_face_z, z_end) {
                             if ze <= jfz + jaw_margin {
                                 report.add_error(
@@ -1365,6 +3060,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 if op.kind == "clamp_swap" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     if let Some(EvalVal::List(names)) = op.fields.get("release_clamps") {
                         for n in names {
                             if let Some(s) = n.as_str() {
@@ -1378,10 +3074,12 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 if op.kind == "dwell" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
 
                 if op.kind == "reclamp" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     let action = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("");
                     if let Some(EvalVal::List(names)) = op.fields.get("release").or_else(|| op.fields.get("release_clamps")) {
                         for n in names {
@@ -1428,6 +3126,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 if op.kind == "locate_datum" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     if seen_precision_op {
                         report.add_error(
                             "CNC-M12",
@@ -1566,6 +3265,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 if op.kind == "datum_pickup" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     if seen_cutting_op {
                         report.add_error(
                             "CNC-M12",
@@ -1667,6 +3367,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     );
                     continue;
                 };
+                validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
 
                 let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
                 let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
@@ -1925,6 +3626,22 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
 
                 if op.kind == "face_mill" {
+                    // Bug #9: Enforce vise jaw clearance on face_mill just like profile_outside
+                    if let Some(jtz) = jaw_top_z {
+                        if eff_z_bot <= jtz + 0.5 {
+                            report.add_error(
+                                "CNC-M06",
+                                "mill_vise_jaw_collision",
+                                format!(
+                                    "Face mill cuts to Z={eff_z_bot:.2}mm, colliding with vise jaw top at Z={jtz:.2}mm."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Keep face_mill to_z strictly above vise jaw_top_z (+0.5mm margin)."),
+                            );
+                        }
+                    }
                     let so = q_val(op.fields.get("step_over"), &[Dimension::Percent]);
                     let max_so = q_val(tool.get("max_step_over"), &[Dimension::Percent]).unwrap_or(80.0);
                     if let Some(s) = so {
@@ -1962,8 +3679,13 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     }
                 }
 
-                if op.kind == "pocket" {
-                    let bname = op.fields.get("boundary").and_then(EvalVal::as_str).unwrap_or("");
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                    let bname = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
                     if let (Some(cont), Some(tdia)) = (
                         prog.contours.get(bname),
                         q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]),
@@ -1982,6 +3704,13 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             }
                         }
                     }
+                    // Bug #20: Reject islands larger than pocket or leaving zero cutter room
+                    validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                }
+
+                if op.kind == "slot" {
+                    // Bug #20: Reject oversize slot cutter
+                    validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
 
                 if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap") {
@@ -2046,6 +3775,7 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 continue;
                             };
                             if op.kind == "tap" {
+                                validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
                                 let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
                                 if let Some((_, p_min, p_max)) = iso_metric_minor_band(spec) {
                                     if pilot_dia < p_min || pilot_dia > p_max {
@@ -2217,13 +3947,15 @@ fn extract_clamps(wh: &HashMap<String, EvalVal>) -> HashMap<String, ClampZone> {
                         _ => None,
                     };
                     if let (Some((cx, cy)), Some((sx, sy)), Some(z_top)) = (center, size, zt) {
+                        let hx = sx.abs() / 2.0;
+                        let hy = sy.abs() / 2.0;
                         out.insert(
                             cname,
                             ClampZone::Box {
-                                x_min: cx - sx / 2.0,
-                                x_max: cx + sx / 2.0,
-                                y_min: cy - sy / 2.0,
-                                y_max: cy + sy / 2.0,
+                                x_min: cx - hx,
+                                x_max: cx + hx,
+                                y_min: cy - hy,
+                                y_max: cy + hy,
                                 z_top,
                             },
                         );
@@ -2532,7 +4264,8 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     }
                 }
 
-                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum") {
+                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "dwell") {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
 
@@ -2549,6 +4282,7 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     );
                     continue;
                 };
+                validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
 
                 // CNC-5X05: sampled_5axis simultaneous moves require rtcp: true and valid rotary bounds
                 if op.kind == "sampled_5axis" {
@@ -2690,11 +4424,15 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     }
                 }
 
-                // Per-plane center-cutting and drill-before-tap checks
+                // Per-plane center-cutting, pocket/slot fit, and drill-before-tap checks
                 let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
-                if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "slot") {
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket" | "slot" | "level_rough") {
                     let cc = tool.get("center_cutting").and_then(EvalVal::as_bool).unwrap_or(true);
-                    let entry = op.fields.get("entry").and_then(EvalVal::as_str).unwrap_or("plunge");
+                    let entry = match op.fields.get("entry") {
+                        Some(EvalVal::Call { name, .. }) => name.as_str(),
+                        Some(v) => v.as_str().unwrap_or("plunge"),
+                        None => "plunge",
+                    };
                     if !cc && entry == "plunge" {
                         report.add_error(
                             "CNC-M01",
@@ -2707,6 +4445,12 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         );
                     }
                 }
+                if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
+                    validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                }
+                if op.kind == "slot" {
+                    validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
+                }
                 if op.kind == "drill" {
                     let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
                     for (x, y) in resolve_op_points(op, prog) {
@@ -2716,6 +4460,7 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         );
                     }
                 } else if op.kind == "tap" {
+                    validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
                     let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
                     let lead = tool.get("lead_threads").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(2.0);
                     let pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.0);
@@ -2780,6 +4525,8 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
         .and_then(EvalVal::as_bool)
         .unwrap_or(false);
 
+    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
+        .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]));
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter])
         .or_else(|| q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]))
         .unwrap_or(0.0);
@@ -2797,6 +4544,8 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
             .unwrap_or(machine_sub_spindle);
 
         let mut current_bore_dia = stock_bore;
+        let mut bore_profile = LatheBoreProfile::new(stock_bore);
+        let mut turned_od_profile: Option<&EvaluatedProfile> = None;
         let mut transferred_to_sub = false;
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64)> = HashMap::new();
 
@@ -2804,6 +4553,7 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
             let st_title = step.title.as_str();
             for op in &step.ops {
                 if op.kind == "part_transfer" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
                     if !setup_sub_spindle {
                         report.add_error(
                             "CNC-MT05",
@@ -2999,51 +4749,9 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 };
                 let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
 
-                // CNC-MT04: Tool-type vs op-mode safety check
-                if is_turn_op {
-                    if !TURN_TOOL_TYPES.contains(&ttype) {
-                        report.add_error(
-                            "CNC-MT04",
-                            "millturn_tool_mode_mismatch",
-                            format!(
-                                "Turning operation '{}' cannot use non-turning tool '{tool_name}' (type '{ttype}').",
-                                op.kind
-                            ),
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            Some("Select a turning insert/boring/grooving/threading/parting tool for turning ops."),
-                        );
-                    }
-                } else if is_mill_op {
-                    if !MILL_TOOL_TYPES.contains(&ttype) {
-                        report.add_error(
-                            "CNC-MT04",
-                            "millturn_tool_mode_mismatch",
-                            format!(
-                                "Milling operation '{}' cannot use turning tool '{tool_name}' (type '{ttype}').",
-                                op.kind
-                            ),
-                            Some(op.span),
-                            Some(s_title),
-                            Some(st_title),
-                            Some("Select a live milling cutter (flat_end_mill, ball_end_mill, chamfer_mill, etc.) for milling ops."),
-                        );
-                    }
-                } else if is_hole_op && !HOLE_TOOL_TYPES.contains(&ttype) {
-                    report.add_error(
-                        "CNC-MT04",
-                        "millturn_tool_mode_mismatch",
-                        format!(
-                            "Hole operation '{}' cannot use tool '{tool_name}' (type '{ttype}').",
-                            op.kind
-                        ),
-                        Some(op.span),
-                        Some(s_title),
-                        Some(st_title),
-                        None,
-                    );
-                }
+                // Common op checks: unknown keys, strict tool-type match (CNC-MT04), speed/feed units & positivity,
+                // non-negative allowances, unknown contour/island/points, required params, inverted Z
+                validate_common_op(op, prog, tool_name, tool, "mill_turn", s_title, st_title, report);
 
                 // CNC-MT02: Turning CSS requires max_spindle; threading requires fixed RPM (G97)
                 if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
@@ -3220,6 +4928,32 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                 }
                             }
                         }
+                        if op.kind.starts_with("turn_") {
+                            for pair in prof.segments.windows(2) {
+                                let (a, b) = (&pair[0], &pair[1]);
+                                if (a.z_mm - b.z_mm).abs() > 1e-6 {
+                                    let z_lo = a.z_mm.min(b.z_mm);
+                                    let z_hi = a.z_mm.max(b.z_mm);
+                                    let min_seg_od = a.dia_mm.min(b.dia_mm);
+                                    let max_bore = bore_profile.max_dia_on_range(z_lo, z_hi);
+                                    if max_bore > 1e-3 && min_seg_od <= max_bore + 1e-6 {
+                                        report.add_error(
+                                            "CNC-L09",
+                                            "lathe_od_breaks_through_bore",
+                                            format!(
+                                                "OD profile '{pname}' turns down to Ø{min_seg_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm, cutting into existing internal bore Ø{max_bore:.2}mm."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            turned_od_profile = Some(prof);
+                        }
                         if op.kind.starts_with("bore_") {
                             if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
                                 if current_bore_dia < mb - 1e-6 {
@@ -3263,9 +4997,29 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             if let Some(max_d) = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max) {
                                 current_bore_dia = current_bore_dia.max(max_d);
                             }
+                            bore_profile.add_bore_profile(prof);
                         }
                     }
                     "groove" => {
+                        let is_id_groove = op.fields.get("side").and_then(EvalVal::as_str) == Some("id")
+                            || ttype == "id_groove";
+                        if is_id_groove {
+                            if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
+                                if current_bore_dia < mb - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L04",
+                                        "lathe_boring_bar_fit",
+                                        format!(
+                                            "ID grooving tool '{tool_name}' requires pre-existing bore >= {mb}mm, but current bore is {current_bore_dia}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a prior centerline `drill` or `bore` wider than `min_bore` before ID grooving."),
+                                    );
+                                }
+                            }
+                        }
                         if !transferred_to_sub {
                             if let (Some(zs), Some(jfz)) = (
                                 q_val(op.fields.get("z_start"), &[Dimension::Length]),
@@ -3290,11 +5044,60 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         }
                     }
                     "thread" => {
+                        let z_start = q_val(op.fields.get("z_start"), &[Dimension::Length]);
+                        let z_end = q_val(op.fields.get("z_end"), &[Dimension::Length]);
+                        let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("");
+                        let thread_side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or(
+                            if ttype == "id_thread" { "id" } else { "od" },
+                        );
+                        if let Some((major_dia, pitch)) = parse_iso_metric(spec) {
+                            if let Some(EvalVal::Range(a, b)) = tool.get("pitch_range") {
+                                if let (Some(pa), Some(pb)) = (
+                                    q_val(Some(a), &[Dimension::Length]),
+                                    q_val(Some(b), &[Dimension::Length]),
+                                ) {
+                                    let (p_lo, p_hi) = (pa.min(pb), pa.max(pb));
+                                    if pitch < p_lo - 1e-6 || pitch > p_hi + 1e-6 {
+                                        report.add_error(
+                                            "CNC-L05",
+                                            "lathe_thread_pitch_range",
+                                            format!(
+                                                "Thread '{spec}' pitch ({pitch:.3}mm) is outside tool '{tool_name}' pitch_range ({p_lo:.3}mm..{p_hi:.3}mm)."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            if let (Some(zs), Some(ze)) = (z_start, z_end) {
+                                let z_lo = zs.min(ze);
+                                let z_hi = zs.max(ze);
+                                if thread_side == "od" {
+                                    if let Some((_, max_od)) =
+                                        od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia)
+                                    {
+                                        if max_od > major_dia + 1.0 {
+                                            report.add_error(
+                                                "CNC-L05",
+                                                "lathe_thread_diameter_mismatch",
+                                                format!(
+                                                    "OD thread '{spec}' (major Ø{major_dia:.2}mm) does not match workpiece OD (up to Ø{max_od:.2}mm across Z={z_lo:.1}..{z_hi:.1}mm)."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if !transferred_to_sub {
-                            if let (Some(ze), Some(jfz)) = (
-                                q_val(op.fields.get("z_end"), &[Dimension::Length]),
-                                jaw_face_z,
-                            ) {
+                            if let (Some(ze), Some(jfz)) = (z_end, jaw_face_z) {
                                 if ze <= jfz + jaw_margin {
                                     report.add_error(
                                         "CNC-MT03",
@@ -3315,7 +5118,25 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
                         if op.work_plane.is_none() && op.fields.get("at").is_none() {
+                            if let Some(sd) = stock_dia {
+                                if tdia >= sd - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L08",
+                                        "lathe_drill_exceeds_stock",
+                                        format!(
+                                            "Centerline drill '{tool_name}' diameter (Ø{tdia:.2}mm) must be smaller than bar stock diameter (Ø{sd:.2}mm)."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
                             current_bore_dia = current_bore_dia.max(tdia);
+                            if !transferred_to_sub {
+                                bore_profile.add_axial_hole(0.0, -depth, tdia);
+                            }
                         } else {
                             let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
                             for (x, y) in resolve_op_points(op, prog) {
@@ -3326,7 +5147,14 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             }
                         }
                     }
+                    "pocket" | "rest_pocket" => {
+                        validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                    }
+                    "slot" => {
+                        validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
+                    }
                     "tap" if op.work_plane.is_some() || op.fields.get("at").is_some() => {
+                        validate_tap_feed_vs_pitch(op, tool, "CNC-M02", s_title, st_title, report);
                         let wp_key = op.work_plane.as_ref().map(|w| w.name.clone()).unwrap_or_default();
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
                         let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("");
@@ -3359,6 +5187,26 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                                     }
                                 }
                             }
+                        }
+                    }
+                    "tap" => {
+                        validate_tap_feed_vs_pitch(op, tool, "CNC-L08", s_title, st_title, report);
+                        let spec = op
+                            .fields
+                            .get("spec")
+                            .or_else(|| tool.get("spec"))
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or("");
+                        if current_bore_dia < 1e-3 {
+                            report.add_error(
+                                "CNC-L08",
+                                "lathe_tap_requires_pilot",
+                                format!("Centerline tap '{tool_name}' ({spec}) requires a prior drilled/bored pilot hole."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                None,
+                            );
                         }
                     }
                     _ => {}

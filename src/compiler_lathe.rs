@@ -635,19 +635,32 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                         }
                     }
                     "groove" => {
-                        let z_start = q_or(op.fields.get("z_start"), -10.0) + op.transform.dz;
+                        let Some(z_start_raw) = op.fields.get("z_start").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
+                        let Some(to_dia) = op.fields.get("to_dia").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
+                        let z_start = z_start_raw + op.transform.dz;
                         let width = q_or(op.fields.get("width"), 3.0);
-                        let to_dia = q_or(op.fields.get("to_dia"), stock_dia - 6.0);
                         let tool_fields = prog.tools.get(&tool_name);
                         let tw = tool_fields.and_then(|t| t.get("width")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(3.0);
                         let peck = q_or(op.fields.get("peck"), 2.0).max(0.2);
+                        let edge_chamfer = q_or(op.fields.get("edge_chamfer"), 0.0).max(0.0);
                         let tool_type = tool_fields.and_then(|t| t.get("type")).and_then(EvalVal::as_str).unwrap_or("");
                         let side = op
                             .fields
                             .get("side")
                             .and_then(EvalVal::as_str)
-                            .unwrap_or(if tool_type == "id_groove" { "id" } else { "od" });
-                        let is_id = side == "id" || tool_type == "id_groove";
+                            .unwrap_or(if tool_type == "id_groove" {
+                                "id"
+                            } else if tool_type == "face_groove" {
+                                "face"
+                            } else {
+                                "od"
+                            });
+                        let is_face = side == "face" || tool_type == "face_groove";
+                        let is_id = !is_face && (side == "id" || tool_type == "id_groove");
                         let mut stations = vec![z_start];
                         if width > tw + 0.05 {
                             let step_w = (tw * 0.75).max(0.5);
@@ -660,7 +673,36 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                             stations.push(end_z);
                         }
 
-                        if is_id {
+                        if is_face {
+                            // Axial face groove: plunge axially along -Z from front face at radial stations.
+                            let z_face = q_or(op.fields.get("z_face"), 0.0) + op.transform.dz;
+                            let z_end = q_or(op.fields.get("z_end"), z_start);
+                            let z_entry = z_face + clr_z;
+                            let mut dia_stations = vec![to_dia];
+                            if width > tw + 0.05 {
+                                let step_w = (tw * 0.75).max(0.5);
+                                let end_d = (to_dia - 2.0 * (width - tw)).max(2.0 * tw);
+                                let mut cur_d = to_dia - 2.0 * step_w;
+                                while cur_d > end_d + 1e-6 {
+                                    dia_stations.push(cur_d);
+                                    cur_d -= 2.0 * step_w;
+                                }
+                                dia_stations.push(end_d);
+                            }
+                            for d_pos in dia_stations {
+                                moves.push(Move { kind: "rapid".into(), dia: Some(d_pos), z: Some(z_entry), ..base.clone() });
+                                let mut cur_z_p = z_face;
+                                while cur_z_p > z_end + 1e-6 {
+                                    let next_z_p = (cur_z_p - peck).max(z_end);
+                                    moves.push(Move { kind: "linear".into(), dia: Some(d_pos), z: Some(next_z_p), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                    if next_z_p > z_end + 1e-6 {
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(d_pos), z: Some((next_z_p + 1.0).min(z_entry)), ..base.clone() });
+                                    }
+                                    cur_z_p = next_z_p;
+                                }
+                                moves.push(Move { kind: "rapid".into(), dia: Some(d_pos), z: Some(z_entry), ..base.clone() });
+                            }
+                        } else if is_id {
                             // Internal (ID) groove: enter axially inside the existing bore at a
                             // safe clearance diameter strictly smaller than the entry throat,
                             // peck radially OUTWARD to `to_dia`, then exit axially back to `clr_z`.
@@ -707,6 +749,16 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                 }
                                 moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_pos), ..base.clone() });
                             }
+                            if edge_chamfer > 1e-4 {
+                                let ec = edge_chamfer.min(((to_dia - local_id) * 0.5).max(0.0));
+                                if ec > 1e-4 {
+                                    let z_ch = z_start + ec;
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_ch), ..base.clone() });
+                                    moves.push(Move { kind: "linear".into(), dia: Some(local_id), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                    moves.push(Move { kind: "linear".into(), dia: Some(local_id + 2.0 * ec), z: Some(z_start), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_start), ..base.clone() });
+                                }
+                            }
                             moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(clr_z), ..base.clone() });
                         } else {
                             let local_od = od_dia_at_z(turned_od_profile, Some(z_start), stock_dia);
@@ -725,31 +777,51 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                 }
                                 moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_pos), ..base.clone() });
                             }
+                            if edge_chamfer > 1e-4 {
+                                let ec = edge_chamfer.min(((local_od - to_dia) * 0.5).max(0.0));
+                                if ec > 1e-4 {
+                                    let z_ch = z_start + ec;
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(z_ch), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_ch), ..base.clone() });
+                                    moves.push(Move { kind: "linear".into(), dia: Some(local_od), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                    moves.push(Move { kind: "linear".into(), dia: Some(local_od - 2.0 * ec), z: Some(z_start), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_start), ..base.clone() });
+                                }
+                            }
                         }
                     }
                     "thread" => {
-                        let spec = op.fields.get("spec").and_then(EvalVal::as_str).unwrap_or("M20x1.5");
+                        let Some(spec) = op.fields.get("spec").and_then(EvalVal::as_str) else {
+                            continue;
+                        };
+                        let Some((major, pitch)) = parse_iso_metric(spec) else {
+                            continue;
+                        };
+                        let Some(z_end) = op.fields.get("z_end").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
                         let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
-                        let (major, pitch) = parse_iso_metric(spec).unwrap_or((20.0, 1.5));
                         let tdepth = if side == "id" { 0.5413 * pitch } else { 0.6134 * pitch };
                         let minor = major - 2.0 * tdepth;
                         let z_start = q_or(op.fields.get("z_start"), 0.0);
-                        let z_end = q_or(op.fields.get("z_end"), -20.0);
                         let first_pass = q_or(op.fields.get("first_pass"), 0.25).max(0.05);
                         let min_pass = q_or(op.fields.get("min_pass"), 0.05).max(0.02);
                         let spring = q_or(op.fields.get("spring_passes"), 2.0).clamp(0.0, 99.0) as usize;
                         let chamfer = q_or(op.fields.get("chamfer"), 10.0).clamp(0.0, 99.0) as i64;
                         let finish_allowance = q_or(op.fields.get("finish_allowance"), 0.05).max(0.0);
                         let taper = q_or(op.fields.get("taper"), 0.0);
+                        let infeed_opt = op.fields.get("infeed").and_then(EvalVal::as_str);
+                        let infeed_mode = infeed_opt.unwrap_or("radial");
                         let infeed_angle = op
                             .fields
                             .get("infeed_angle")
                             .or_else(|| op.fields.get("angle"))
                             .and_then(EvalVal::as_qty)
                             .map(|q| q.value.round() as i64)
-                            .unwrap_or_else(|| match op.fields.get("infeed").and_then(EvalVal::as_str) {
+                            .unwrap_or_else(|| match infeed_opt {
                                 Some("radial") => 0,
-                                Some("flank_29deg") | Some("flank_60deg") => 60,
+                                Some("flank_29deg") | Some("flank_60deg") | Some("alternating") => 60,
                                 _ => 60,
                             });
                         let cycle_str = op
@@ -778,6 +850,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                             depths.push((tdepth * 1000.0).round() / 1000.0);
                         }
                         let lead_z = z_start + run_in;
+                        let pass_z_starts = thread_pass_z_starts(lead_z, &depths, infeed_mode, spring);
                         let (start_dia, final_dia) = if side == "id" {
                             ((minor - 2.0 * clr_r).max(1.0), major)
                         } else {
@@ -802,10 +875,12 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                 "length_mm": (z_end - lead_z).abs(),
                                 "passes": depths.len(),
                                 "pass_depths_mm": depths,
+                                "pass_z_starts_mm": pass_z_starts,
                                 "first_pass_mm": first_pass,
                                 "min_pass_mm": min_pass,
                                 "spring_passes": spring,
                                 "chamfer": chamfer,
+                                "infeed": infeed_mode,
                                 "infeed_angle_deg": infeed_angle,
                                 "finish_allowance_mm": finish_allowance,
                                 "taper_mm": taper,
@@ -815,7 +890,9 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                         moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z + clr_z), ..base.clone() });
                     }
                     "center_drill" | "drill" | "ream" | "tap" => {
-                        let depth = q_or(op.fields.get("depth"), 20.0);
+                        let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
                         let peck = q_or(op.fields.get("peck"), 0.0);
                         if matches!(op.kind.as_str(), "drill" | "ream") {
                             let td = prog.tools.get(&tool_name).and_then(|t| t.get("dia")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
@@ -842,13 +919,94 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                         });
                         moves.push(Move { kind: "rapid".into(), dia: Some(0.0), z: Some(clr_z), ..base.clone() });
                     }
+                    "corner_break" => {
+                        let Some(corner_dia) = op
+                            .fields
+                            .get("at_dia")
+                            .or_else(|| op.fields.get("dia"))
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value)
+                        else {
+                            continue;
+                        };
+                        let Some(at_z_raw) = op.fields.get("at_z").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
+                        let Some(size) = op.fields.get("size").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
+                        if size > 1e-4 {
+                            let at_z = at_z_raw + op.transform.dz;
+                            let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("od");
+                            let kind = op.fields.get("kind").and_then(EvalVal::as_str).unwrap_or("chamfer");
+                            let is_radius = matches!(kind, "radius" | "fillet");
+                            if side == "id" {
+                                let d_start = corner_dia + 2.0 * size;
+                                let z_end = at_z - size;
+                                let safe_id = (corner_dia - 2.0 * clr_r).max(0.5);
+                                let z_app = at_z + clr_z;
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(z_app), ..base.clone() });
+                                if at_z >= -0.05 {
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(d_start), z: Some(z_app), ..base.clone() });
+                                } else {
+                                    moves.push(Move { kind: "linear".into(), dia: Some(d_start), z: Some(z_app), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                }
+                                moves.push(Move { kind: "linear".into(), dia: Some(d_start), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                if is_radius {
+                                    moves.push(Move { kind: "arc_cw".into(), dia: Some(corner_dia), z: Some(z_end), r: Some(size), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                } else {
+                                    moves.push(Move { kind: "linear".into(), dia: Some(corner_dia), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                }
+                                moves.push(Move { kind: "linear".into(), dia: Some(safe_id), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(z_app), ..base.clone() });
+                            } else {
+                                let d_start = (corner_dia - 2.0 * size).max(0.0);
+                                let z_end = at_z - size;
+                                let safe_od = stock_dia.max(corner_dia) + 2.0 * clr_r;
+                                let z_app = at_z + clr_z;
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: None, ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(z_app), ..base.clone() });
+                                if at_z >= -0.05 {
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(d_start), z: Some(z_app), ..base.clone() });
+                                } else {
+                                    moves.push(Move { kind: "linear".into(), dia: Some(d_start), z: Some(z_app), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                }
+                                moves.push(Move { kind: "linear".into(), dia: Some(d_start), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                if is_radius {
+                                    moves.push(Move { kind: "arc_ccw".into(), dia: Some(corner_dia), z: Some(z_end), r: Some(size), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                } else {
+                                    moves.push(Move { kind: "linear".into(), dia: Some(corner_dia), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                }
+                                moves.push(Move { kind: "linear".into(), dia: Some(safe_od), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(z_app), ..base.clone() });
+                            }
+                        }
+                    }
                     "part_off" => {
-                        let at_z = q_or(op.fields.get("at_z"), -50.0);
+                        let Some(at_z) = op.fields.get("at_z").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            continue;
+                        };
                         let to_dia = q_or(op.fields.get("to_dia"), 0.0);
                         let slow_below = q_or(op.fields.get("slow_feed_below"), 12.0);
-                        let start_dia = stock_dia + 2.0 * clr_r;
+                        let back_chamfer = q_or(op.fields.get("back_chamfer"), 0.0).max(0.0);
+                        let local_od = od_dia_at_z(turned_od_profile, Some(at_z), stock_dia);
+                        let start_dia = stock_dia.max(local_od) + 2.0 * clr_r;
                         moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(at_z), ..base.clone() });
-                        if slow_below > to_dia {
+                        let bc = back_chamfer.min(((local_od - to_dia) * 0.5 - 0.1).max(0.0));
+                        if bc > 1e-4 {
+                            let pre_d = (local_od - 2.0 * bc - 1.0).max(to_dia);
+                            moves.push(Move { kind: "linear".into(), dia: Some(pre_d), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(at_z), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(at_z + bc), ..base.clone() });
+                            moves.push(Move { kind: "linear".into(), dia: Some(local_od), z: Some(at_z + bc), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                            moves.push(Move { kind: "linear".into(), dia: Some(local_od - 2.0 * bc), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                            if slow_below > to_dia && slow_below < local_od - 2.0 * bc - 1e-4 {
+                                moves.push(Move { kind: "linear".into(), dia: Some(slow_below), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                moves.push(Move { kind: "linear".into(), dia: Some(to_dia), z: Some(at_z), feed: Some((feed * 500.0).round() / 1000.0), feed_mode: Some(fmode.clone()), ..base.clone() });
+                            } else {
+                                moves.push(Move { kind: "linear".into(), dia: Some(to_dia), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                            }
+                        } else if slow_below > to_dia {
                             moves.push(Move { kind: "linear".into(), dia: Some(slow_below), z: Some(at_z), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                             moves.push(Move { kind: "linear".into(), dia: Some(to_dia), z: Some(at_z), feed: Some((feed * 500.0).round() / 1000.0), feed_mode: Some(fmode.clone()), ..base.clone() });
                         } else {
@@ -1019,7 +1177,7 @@ fn compute_profile_normals(prof: &EvaluatedProfile, is_od: bool) -> Vec<(f64, f6
 }
 
 /// Sample a lathe profile (including explicit corner chamfers/fillets and arcs) into `(z_mm, dia_mm)` vertices.
-fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
+pub(crate) fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
     let poly = lathe_path::polyline(&lathe_path::explicit(prof));
     if poly.len() >= 2 {
         return poly.into_iter().map(|p| (p.z, p.r * 2.0)).collect();
@@ -1029,7 +1187,7 @@ fn sample_profile_polyline(prof: &EvaluatedProfile) -> Vec<(f64, f64)> {
 
 /// Compute the minimum Z coordinate reached by any subsequent `turn_finish` pass on `profile_name`
 /// in this setup (accounting for tool-nose radius compensation on terminal back chamfers/tapers).
-fn profile_finish_min_z(
+pub(crate) fn profile_finish_min_z(
     setup: &ExpandedSetup,
     prog: &ExpandedProgram,
     profile_name: &str,
@@ -1085,7 +1243,7 @@ fn profile_finish_min_z(
 /// profile lies at or below `target_dia`, supporting non-monotonic / behind-flange valleys,
 /// right-hand OD circular insert-nose trailing-edge clearance (`2 * nose_r`), and terminal
 /// back-chamfer clearance (`z_back_clear`).
-fn od_rough_z_intervals(
+pub(crate) fn od_rough_z_intervals(
     sampled: &[(f64, f64)],
     target_dia: f64,
     leave_z: f64,
@@ -1230,6 +1388,45 @@ fn eval_polyline_dia_at_z(sampled: &[(f64, f64)], z: f64, take_max: bool) -> f64
         }
     }
     best.unwrap_or_else(|| sampled.last().map(|&(_, d)| d).unwrap_or(0.0))
+}
+
+/// Compute per-pass Z start positions for compound flank (`flank_29deg`/`flank_60deg`),
+/// `alternating`, or `radial` single-point threading infeed strategies.
+pub(crate) fn thread_pass_z_starts(
+    lead_z: f64,
+    depths: &[f64],
+    infeed_mode: &str,
+    spring_passes: usize,
+) -> Vec<f64> {
+    let n_total = depths.len();
+    let n_cut = n_total.saturating_sub(spring_passes);
+    let tan_flank = (29.5_f64).to_radians().tan();
+    let mut out = Vec::with_capacity(n_total);
+    let mut last_cut_z = lead_z;
+    for (idx, &dv) in depths.iter().enumerate() {
+        let zp = match infeed_mode {
+            "radial" => lead_z,
+            "alternating" => {
+                if idx >= n_cut {
+                    lead_z
+                } else {
+                    let sign = if idx % 2 == 0 { -1.0 } else { 1.0 };
+                    lead_z + sign * dv * tan_flank * 0.5
+                }
+            }
+            _ => {
+                if idx >= n_cut {
+                    last_cut_z
+                } else {
+                    let z = lead_z - dv * tan_flank;
+                    last_cut_z = z;
+                    z
+                }
+            }
+        };
+        out.push((zp * 1000.0).round() / 1000.0);
+    }
+    out
 }
 
 fn feed_args(op: &ExpandedOp) -> (f64, String) {

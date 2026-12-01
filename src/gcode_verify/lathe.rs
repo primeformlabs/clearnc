@@ -38,9 +38,9 @@ enum LatheReplayEvent {
     Pause { line: usize },
     Tailstock { line: usize, engage: bool },
     Rapid { line: usize, dia: f64, z: f64 },
-    Linear { line: usize, dia: f64, z: f64 },
-    Arc { line: usize, cw: bool, dia: f64, z: f64, r: Option<f64> },
-    PeckDrill { line: usize, z: f64, peck_mm: f64 },
+    Linear { line: usize, dia: f64, z: f64, feed_mode: Option<&'static str> },
+    Arc { line: usize, cw: bool, dia: f64, z: f64, r: Option<f64>, feed_mode: Option<&'static str> },
+    PeckDrill { line: usize, z: f64, peck_mm: f64, feed_mode: Option<&'static str> },
     Tap { line: usize, z: f64 },
     ThreadPass { line: usize, dia: f64, z: f64, pitch: f64 },
     ThreadCycle { line: usize, final_dia: f64, z: f64, pitch: f64 },
@@ -316,6 +316,7 @@ fn replay_and_verify_lathe_program(
     let mut tnrc_active: Option<i32> = None;
     let mut feed_rev_g99 = false;
     let mut feed_rev_g95 = false;
+    let mut active_feed_mode: Option<&'static str> = None;
     let mut diamon_active = false;
     let mut g50_clamp_set = false;
     let mut lims_rpm: Option<f64> = None;
@@ -484,7 +485,7 @@ fn replay_and_verify_lathe_program(
             }
         } else if is_siemens {
             for &g in &pl.g_codes {
-                if matches!(g, 20 | 21 | 28 | 43 | 49 | 50 | 74 | 92 | 99 | 187) {
+                if matches!(g, 20 | 21 | 28 | 43 | 49 | 50 | 74 | 92 | 98 | 99 | 187) {
                     push_issue(
                         &mut issues,
                         "CNC-GC02",
@@ -524,7 +525,7 @@ fn replay_and_verify_lathe_program(
                         "Fanuc threading cycle G76 is invalid on Okuma OSP-L; use native Okuma G71 compound threading.",
                         None,
                     );
-                } else if g == 99 {
+                } else if matches!(g, 98 | 99) {
                     push_issue(
                         &mut issues,
                         "CNC-GC02",
@@ -532,7 +533,7 @@ fn replay_and_verify_lathe_program(
                         program_key,
                         line_no,
                         cur_setup_idx,
-                        "Fanuc feed/rev code G99 is invalid on Okuma OSP-L; use native Okuma G95 (mm/rev).",
+                        format!("Fanuc feed mode code G{g} is invalid on Okuma OSP-L; use native Okuma G94 (mm/min) or G95 (mm/rev)."),
                         None,
                     );
                 } else if g == 74 {
@@ -621,8 +622,20 @@ fn replay_and_verify_lathe_program(
                 41 | 42 => {
                     tnrc_active = Some(g);
                 }
-                99 if !is_siemens && !is_okuma => feed_rev_g99 = true,
-                95 if is_siemens || is_okuma => feed_rev_g95 = true,
+                99 if !is_siemens && !is_okuma => {
+                    feed_rev_g99 = true;
+                    active_feed_mode = Some("mm_rev");
+                }
+                98 if !is_siemens && !is_okuma => {
+                    active_feed_mode = Some("mm_min");
+                }
+                95 if is_siemens || is_okuma => {
+                    feed_rev_g95 = true;
+                    active_feed_mode = Some("mm_rev");
+                }
+                94 if is_siemens || is_okuma => {
+                    active_feed_mode = Some("mm_min");
+                }
                 140 | 141 if is_okuma => {
                     if let Some(gc) = tnrc_active {
                         push_issue(
@@ -1378,10 +1391,26 @@ fn replay_and_verify_lathe_program(
                     );
                 }
                 let retract_z = cur_z.max(2.0);
+                if active_feed_mode == Some("mm_rev") && feed.unwrap_or(0.0) > 10.0 {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_feed_mode_mismatch",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Haas G74 peck drill commands F{:.3} while feed-per-rev mode (G99) is active!",
+                            feed.unwrap_or(0.0)
+                        ),
+                        Some("Emit G98 (feed-per-minute) for mm/min feeds, or reduce F to mm/rev."),
+                    );
+                }
                 events.push(LatheReplayEvent::PeckDrill {
                     line: line_no,
                     z: z_end,
                     peck_mm: k_mm,
+                    feed_mode: active_feed_mode,
                 });
                 moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
                     kind: "cycle_peck".into(),
@@ -1438,10 +1467,26 @@ fn replay_and_verify_lathe_program(
             let peck_mm = q_um / 1000.0;
             let retract_z = cur_z.max(pending_g74_r.unwrap_or(2.0));
             pending_g74_r = None;
+            if active_feed_mode == Some("mm_rev") && feed.unwrap_or(0.0) > 10.0 {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_feed_mode_mismatch",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    format!(
+                        "Lathe G74 peck drill commands F{:.3} while feed-per-rev mode (G99) is active!",
+                        feed.unwrap_or(0.0)
+                    ),
+                    Some("Emit G98 (feed-per-minute) for mm/min feeds, or use mm/rev."),
+                );
+            }
             events.push(LatheReplayEvent::PeckDrill {
                 line: line_no,
                 z: z_end,
                 peck_mm,
+                feed_mode: active_feed_mode,
             });
             moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
                 kind: "cycle_peck".into(),
@@ -1467,6 +1512,18 @@ fn replay_and_verify_lathe_program(
         // ISO / Haas G84 rigid tap
         if pl.has_g(84) && !is_siemens {
             in_tap_cycle = true;
+            if active_feed_mode == Some("mm_min") {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_feed_mode_mismatch",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Lathe tap cycle G84 executed in feed-per-minute mode (G98/G94) instead of feed-per-rev (G99/G95).",
+                    Some("Restore G99 (or G95) before tapping."),
+                );
+            }
             if css_g96_active {
                 push_issue(
                     &mut issues,
@@ -1703,6 +1760,18 @@ fn replay_and_verify_lathe_program(
 
         // ISO / Haas G92 threading pass
         if pl.has_g(92) && !is_siemens {
+            if active_feed_mode == Some("mm_min") {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_feed_mode_mismatch",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Threading pass G92 executed in feed-per-minute mode (G98) instead of feed-per-rev (G99).",
+                    Some("Restore G99 before threading."),
+                );
+            }
             if css_g96_active {
                 push_issue(
                     &mut issues,
@@ -2031,6 +2100,22 @@ fn replay_and_verify_lathe_program(
                         format!("Lathe cutting move G{mode:02} has missing or zero feedrate F."),
                         None,
                     );
+                } else if active_feed_mode == Some("mm_rev") && feed.unwrap_or(0.0) > 10.0 {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_feed_mode_mismatch",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Lathe cutting move G{mode:02} commands F{:.3} while feed-per-rev ({}) is active (looks like mm/min feed without {})!",
+                            feed.unwrap_or(0.0),
+                            if is_siemens || is_okuma { "G95" } else { "G99" },
+                            if is_siemens || is_okuma { "G94" } else { "G98" }
+                        ),
+                        Some("Emit G98 (Fanuc/Haas) or G94 (Siemens/Okuma) before mm/min feed moves, then restore G99/G95."),
+                    );
                 }
             }
 
@@ -2077,13 +2162,19 @@ fn replay_and_verify_lathe_program(
 
             match mode {
                 0 => events.push(LatheReplayEvent::Rapid { line: line_no, dia: next_dia, z: next_z }),
-                1 => events.push(LatheReplayEvent::Linear { line: line_no, dia: next_dia, z: next_z }),
+                1 => events.push(LatheReplayEvent::Linear {
+                    line: line_no,
+                    dia: next_dia,
+                    z: next_z,
+                    feed_mode: active_feed_mode,
+                }),
                 2 | 3 => events.push(LatheReplayEvent::Arc {
                     line: line_no,
                     cw: mode == 2,
                     dia: next_dia,
                     z: next_z,
                     r: arc_radius,
+                    feed_mode: active_feed_mode,
                 }),
                 _ => {}
             }
@@ -2478,7 +2569,12 @@ fn expand_expected_lathe_events(
                         cz = mv.z.unwrap_or(cz);
                         if let Some(s) = fx { mx = Some(s); }
                         if let Some(s) = fz { mz = Some(s); }
-                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: cz });
+                        let exp_fm = match mv.feed_mode.as_deref() {
+                            Some("mm_min") => Some("mm_min"),
+                            Some("mm_rev") => Some("mm_rev"),
+                            _ => None,
+                        };
+                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: cz, feed_mode: exp_fm });
                     }
                 }
                 "arc_cw" | "arc_ccw" => {
@@ -2486,18 +2582,29 @@ fn expand_expected_lathe_events(
                     cz = mv.z.unwrap_or(cz);
                     if let Some(d) = mv.dia { mx = Some(fmt_modal(d)); }
                     if let Some(z) = mv.z { mz = Some(fmt_modal(z)); }
+                    let exp_fm = match mv.feed_mode.as_deref() {
+                        Some("mm_min") => Some("mm_min"),
+                        Some("mm_rev") => Some("mm_rev"),
+                        _ => None,
+                    };
                     out.push(LatheReplayEvent::Arc {
                         line: mv.source_line,
                         cw: mv.kind == "arc_cw",
                         dia: cd,
                         z: cz,
                         r: mv.r,
+                        feed_mode: exp_fm,
                     });
                 }
                 "cycle_drill" | "cycle_peck" => {
                     let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                     let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
+                    let exp_fm = match mv.feed_mode.as_deref() {
+                        Some("mm_min") => Some("mm_min"),
+                        Some("mm_rev") => Some("mm_rev"),
+                        _ => None,
+                    };
                     if peck > 0.0 && (is_siemens || is_okuma) {
                         let mut z_cur = 0.0f64;
                         let clearance = 1.0f64;
@@ -2516,6 +2623,7 @@ fn expand_expected_lathe_events(
                                 line: mv.source_line,
                                 dia: cd,
                                 z: -z_next,
+                                feed_mode: exp_fm,
                             });
                             out.push(LatheReplayEvent::Rapid {
                                 line: mv.source_line,
@@ -2530,9 +2638,10 @@ fn expand_expected_lathe_events(
                             line: mv.source_line,
                             z: -depth,
                             peck_mm: peck,
+                            feed_mode: exp_fm,
                         });
                     } else {
-                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: -depth });
+                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: -depth, feed_mode: exp_fm });
                         out.push(LatheReplayEvent::Rapid { line: mv.source_line, dia: cd, z: retract });
                     }
                     cz = retract;
@@ -2556,6 +2665,10 @@ fn expand_expected_lathe_events(
                     let z_end = mv.meta["z_end_mm"].as_f64().unwrap_or(-20.0);
                     let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(cz);
                     let clear_dia = cd.max(major + 2.0);
+                    let pass_z_starts: Vec<f64> = mv.meta["pass_z_starts_mm"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                        .unwrap_or_default();
                     let mode = if is_iso {
                         opts.thread_cycle.unwrap_or_else(|| {
                             match mv.meta["cycle"].as_str().unwrap_or("g92") {
@@ -2588,18 +2701,27 @@ fn expand_expected_lathe_events(
                             pitch,
                         });
                     } else if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
-                        for d in arr {
+                        let mut cur_tz = z_start;
+                        for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
+                                let zp = pass_z_starts.get(idx).copied().unwrap_or(z_start);
                                 let pass_dia = if side == "id" {
                                     minor + 2.0 * dv
                                 } else {
                                     major - 2.0 * dv
                                 };
                                 if is_siemens {
+                                    if (zp - cur_tz).abs() > 1e-4 {
+                                        out.push(LatheReplayEvent::Rapid {
+                                            line: mv.source_line,
+                                            dia: clear_dia,
+                                            z: zp,
+                                        });
+                                    }
                                     out.push(LatheReplayEvent::Rapid {
                                         line: mv.source_line,
                                         dia: pass_dia,
-                                        z: z_start,
+                                        z: zp,
                                     });
                                     out.push(LatheReplayEvent::ThreadPass {
                                         line: mv.source_line,
@@ -2617,7 +2739,16 @@ fn expand_expected_lathe_events(
                                         dia: clear_dia,
                                         z: z_start,
                                     });
+                                    cur_tz = z_start;
                                 } else {
+                                    if (zp - cur_tz).abs() > 1e-4 {
+                                        out.push(LatheReplayEvent::Rapid {
+                                            line: mv.source_line,
+                                            dia: cd,
+                                            z: zp,
+                                        });
+                                        cur_tz = zp;
+                                    }
                                     out.push(LatheReplayEvent::ThreadPass {
                                         line: mv.source_line,
                                         dia: pass_dia,
@@ -2626,6 +2757,9 @@ fn expand_expected_lathe_events(
                                     });
                                 }
                             }
+                        }
+                        if !is_siemens {
+                            cz = cur_tz;
                         }
                     }
                     if is_siemens {
@@ -2683,10 +2817,6 @@ fn compare_lathe_events(
             (
                 LatheReplayEvent::Rapid { dia: ed, z: ez, line: src_ln },
                 LatheReplayEvent::Rapid { dia: ad, z: az, line: gc_ln },
-            )
-            | (
-                LatheReplayEvent::Linear { dia: ed, z: ez, line: src_ln },
-                LatheReplayEvent::Linear { dia: ad, z: az, line: gc_ln },
             ) => {
                 let d = ((ed - ad).powi(2) + (ez - az).powi(2)).sqrt();
                 max_dev = max_dev.max(d);
@@ -2714,9 +2844,74 @@ fn compare_lathe_events(
                 }
             }
             (
-                LatheReplayEvent::Arc { cw: ecw, dia: ed, z: ez, r: er, line: src_ln },
-                LatheReplayEvent::Arc { cw: acw, dia: ad, z: az, r: ar, line: gc_ln },
+                LatheReplayEvent::Linear { dia: ed, z: ez, feed_mode: efm, line: src_ln },
+                LatheReplayEvent::Linear { dia: ad, z: az, feed_mode: afm, line: gc_ln },
             ) => {
+                if let (Some(e), Some(a)) = (efm, afm) {
+                    if e != a {
+                        reported += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_feed_mode_mismatch".into(),
+                            program_key: program_key.into(),
+                            gcode_line: *gc_ln,
+                            message: format!(
+                                "Lathe feed mode mismatch: G-code active mode is '{a}', expected '{e}'."
+                            ),
+                            hint: Some("Ensure G98/G99 (or G94/G95) matches the programmed feed units.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: Some(*src_ln),
+                        });
+                    }
+                }
+                let d = ((ed - ad).powi(2) + (ez - az).powi(2)).sqrt();
+                max_dev = max_dev.max(d);
+                if d > POS_TOL_MM {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Lathe {} endpoint diverged by {:.3}mm: G-code (X{:.3}, Z{:.3}) vs ClearNC (X{:.3}, Z{:.3}).",
+                            actual[idx].label(),
+                            d,
+                            ad,
+                            az,
+                            ed,
+                            ez
+                        ),
+                        hint: None,
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                LatheReplayEvent::Arc { cw: ecw, dia: ed, z: ez, r: er, feed_mode: efm, line: src_ln },
+                LatheReplayEvent::Arc { cw: acw, dia: ad, z: az, r: ar, feed_mode: afm, line: gc_ln },
+            ) => {
+                if let (Some(e), Some(a)) = (efm, afm) {
+                    if e != a {
+                        reported += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_feed_mode_mismatch".into(),
+                            program_key: program_key.into(),
+                            gcode_line: *gc_ln,
+                            message: format!(
+                                "Lathe arc feed mode mismatch: G-code active mode is '{a}', expected '{e}'."
+                            ),
+                            hint: Some("Ensure G98/G99 (or G94/G95) matches the programmed feed units.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: Some(*src_ln),
+                        });
+                    }
+                }
                 if ecw != acw {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
@@ -2760,9 +2955,27 @@ fn compare_lathe_events(
                 }
             }
             (
-                LatheReplayEvent::PeckDrill { z: ez, peck_mm: ep, line: src_ln },
-                LatheReplayEvent::PeckDrill { z: az, peck_mm: ap, line: gc_ln },
+                LatheReplayEvent::PeckDrill { z: ez, peck_mm: ep, feed_mode: efm, line: src_ln },
+                LatheReplayEvent::PeckDrill { z: az, peck_mm: ap, feed_mode: afm, line: gc_ln },
             ) => {
+                if let (Some(e), Some(a)) = (efm, afm) {
+                    if e != a {
+                        reported += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_feed_mode_mismatch".into(),
+                            program_key: program_key.into(),
+                            gcode_line: *gc_ln,
+                            message: format!(
+                                "Lathe G74 peck drill feed mode mismatch: G-code active mode is '{a}', expected '{e}'."
+                            ),
+                            hint: Some("Ensure G98/G99 matches the programmed feed units.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: Some(*src_ln),
+                        });
+                    }
+                }
                 let d = (ez - az).abs().max((ep - ap).abs());
                 max_dev = max_dev.max(d);
                 if d > POS_TOL_MM {

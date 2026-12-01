@@ -36,13 +36,19 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x4a14cd438a8addf1, 980),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc9093ebe419a139f, 984),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x850d6dd564e5800e, 995),
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x9125c8653f4574ed, 502),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x81189e9a70d38490, 503),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x4fda8d81e9db1321, 374),
-        // Updated after Finished-Part Gouge Verifier caught & fixed a 0.60mm turn_rough gouge into od_shaft's Z-58 chamfer
-        ("drive_shaft_lathe.cnc", "syntec_22ta", 0xef6de6121fe03dbc, 195),
-        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x168da9329162625c, 195),
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xd40c50db1a9b1622, 351),
+        // Updated in v0.13.0 (line-by-line audited): PR #17 G68.2 Euler Z-X-Z planes & ASCII comments,
+        // PR #12 helical pocket/slot entry, and Issue #18 Bug #1 rigid tap M29 S600 -> M29 S700
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd35ac7f88a1cc6c4, 516),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xd88f78f8b5b063e3, 517),
+        // Updated in v0.13.0 (line-by-line audited): PR #17 Siemens CYCLE800 _MODE 27, native
+        // CYCLE81/83/84 cycles & ASCII comments, plus PR #12 helical pocket/slot entry
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x72d5a27d41acf02b, 373),
+        // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
+        // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
+        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),
+        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0xe748531a847b3d15, 228),
+        // Updated in v0.13.0 (line-by-line audited): PR #17 G68.2 Euler Z-X-Z tilted work planes (4 lines only)
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0x97ec8e3f2382855d, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");

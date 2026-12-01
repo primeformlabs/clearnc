@@ -4,7 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClearNC Studio — Manufacturing Language Editor &amp; Viewer</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='800' font-size='14' fill='white'%3ENC%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Etext%7Bfill:%230c0c0d%7D%40media (prefers-color-scheme:dark)%7Btext%7Bfill:%23ededec%7D%7D%3C/style%3E%3Ctext x='12' y='20.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif' font-weight='700' font-size='23'%3EC%3C/text%3E%3C/svg%3E" />
+  <script>
+    // paint the page in the reader's theme before the studio loads, so it never flashes the other one
+    (function () {
+      try {
+        var t = localStorage.getItem('clearnc-studio-theme') || localStorage.getItem('clearnc-landing-theme');
+        if (t === 'light') document.documentElement.setAttribute('data-theme', 'light');
+      } catch (e) {}
+    })();
+  </script>
   <style>
     html, body {
       margin: 0;
@@ -12,7 +21,11 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #0d1117;
+      background: #0a0a0b;
+    }
+    html[data-theme="light"],
+    html[data-theme="light"] body {
+      background: #fbfbfa;
     }
     clearnc-studio {
       width: 100vw;
@@ -22,6 +35,6 @@
 </head>
 <body>
   <clearnc-studio id="studio" mode="edit"></clearnc-studio>
-  <script type="module" src="./clearnc-studio.js?v=0.12.0"></script>
+  <script type="module" src="./clearnc-studio.js?v=0.13.0"></script>
 </body>
 </html>

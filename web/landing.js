@@ -13,6 +13,13 @@
 (() => {
   'use strict';
 
+  /* ===== 0. OLD LESSON LINKS ===== */
+  // The lessons lived on index.html before tutorial.html; send old #lesson-N links there.
+  if (/^#lesson-\d+$/.test(window.location.hash) && /(^|\/)(index\.html)?$/.test(window.location.pathname)) {
+    window.location.replace('./tutorial.html' + window.location.hash);
+    return;
+  }
+
   /* ===== 1. THEME TOGGLE ===== */
   const THEME_KEY = 'clearnc-landing-theme';
   const rootEl = document.documentElement;
@@ -49,7 +56,7 @@
     if (toggleBtn) {
       toggleBtn.addEventListener('click', () => {
         const current = rootEl.getAttribute('data-theme') || 'dark';
-        applyTheme(current === 'dark' ? 'light' : 'dark');
+        switchTheme(current === 'dark' ? 'light' : 'dark', toggleBtn);
       });
     }
   }
@@ -75,7 +82,7 @@
     });
 
     window.addEventListener('resize', () => {
-      if (window.innerWidth > 720) closeDrawer();
+      if (window.innerWidth > 900) closeDrawer();
     });
   }
 
@@ -273,7 +280,7 @@
     const finish = () => {
       const original = btn.dataset.label || btn.textContent;
       btn.dataset.label = original;
-      btn.textContent = 'Copied ✓';
+      btn.textContent = 'Copied';
       btn.classList.add('copied');
       window.clearTimeout(btn._copyTimer);
       btn._copyTimer = window.setTimeout(() => {
@@ -481,10 +488,192 @@
       btn.addEventListener('click', () => {
         const cat = btn.getAttribute('data-filter') || 'all';
         applyFilter(cat);
+        flashIn(entries.filter((entry) => !entry.hidden));
       });
     });
 
     applyFilter('all');
+  }
+
+  /* ===== 7. MOTION ===== */
+  // Decoration only: without JavaScript, or with reduced motion, every page is whole and still.
+  const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const motionOK = () => !prefersReduced.matches;
+
+  // Below the fold, sections draw their rule and their contents rise as they come into view, a
+  // row's cells one after another. What is in view on load is left as it is.
+  function initReveal() {
+    if (!motionOK() || !('IntersectionObserver' in window)) return;
+    const fold = window.innerHeight * 0.94;
+    const below = (el) => el.getBoundingClientRect().top > fold;
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        entry.target.classList.add('is-in');
+        io.unobserve(entry.target);
+      });
+    }, { rootMargin: '0px 0px -6% 0px', threshold: 0.04 });
+    const watch = (el, cls) => {
+      if (!below(el)) return;
+      el.classList.add(cls);
+      io.observe(el);
+    };
+
+    rootEl.classList.add('motion');
+    document.querySelectorAll('.section-header').forEach((head) => {
+      Array.from(head.children).forEach((el, i) => el.style.setProperty('--i', i));
+    });
+    document.querySelectorAll('.compare-grid, .problems-grid, .gallery-grid, .lesson-index, .controllers-grid, .examples-grid').forEach((grid) => {
+      let top = null;
+      let k = 0;
+      Array.from(grid.children).forEach((el) => {
+        if (el.offsetTop !== top) { top = el.offsetTop; k = 0; }
+        el.style.setProperty('--i', Math.min(k++, 5));
+      });
+    });
+    document.querySelectorAll('.section-header > *, .problems-title, .section-actions, .footer-cta-band > *, .lesson-card, .release-entry, '
+      + '.compare-grid > *, .problems-grid > *, .gallery-grid > *, .lesson-index > *, .controllers-grid > *, .examples-grid > *')
+      .forEach((el) => watch(el, 'reveal'));
+    document.querySelectorAll('main .section, .changelog-section, .site-footer').forEach((el) => watch(el, 'rule-draw'));
+  }
+
+  // Figures count up the first time they are seen, odometer style.
+  function initCounters() {
+    const els = Array.from(document.querySelectorAll('.count[data-to]'));
+    if (!els.length || !motionOK() || !('IntersectionObserver' in window)) return;
+    const run = (el) => {
+      const to = Number(el.getAttribute('data-to')) || 0;
+      const digits = String(to).length;
+      const start = performance.now();
+      const tick = (now) => {
+        const t = Math.min(1, (now - start) / 1200);
+        el.textContent = String(Math.round(to * (1 - Math.pow(1 - t, 3)))).padStart(digits, '0');
+        if (t < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    };
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        io.unobserve(entry.target);
+        run(entry.target);
+      });
+    }, { threshold: 1 });
+    els.forEach((el) => {
+      if (el.getBoundingClientRect().top < window.innerHeight) return;
+      el.textContent = '0'.repeat(el.textContent.length);
+      io.observe(el);
+    });
+  }
+
+  // Screenshots lean towards a mouse pointer, lit where it is.
+  function initTilt() {
+    if (!motionOK()) return;
+    document.querySelectorAll('.gallery-media').forEach((el) => {
+      let frame = 0;
+      el.addEventListener('pointermove', (evt) => {
+        if (evt.pointerType !== 'mouse') return;
+        const r = el.getBoundingClientRect();
+        const x = (evt.clientX - r.left) / r.width;
+        const y = (evt.clientY - r.top) / r.height;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => {
+          el.classList.add('is-tilting');
+          el.style.setProperty('--rx', ((0.5 - y) * 6).toFixed(2) + 'deg');
+          el.style.setProperty('--ry', ((x - 0.5) * 8).toFixed(2) + 'deg');
+          el.style.setProperty('--mx', (x * 100).toFixed(1) + '%');
+          el.style.setProperty('--my', (y * 100).toFixed(1) + '%');
+        });
+      });
+      el.addEventListener('pointerleave', () => {
+        cancelAnimationFrame(frame);
+        el.classList.remove('is-tilting');
+        el.style.setProperty('--rx', '0deg');
+        el.style.setProperty('--ry', '0deg');
+      });
+    });
+  }
+
+  // On wide screens a marker rides the left rail, carrying the number of the section in view.
+  function initRailMarker() {
+    const sections = Array.from(document.querySelectorAll('main .section')).filter((s) => s.querySelector('.section-kicker'));
+    if (sections.length < 2) return;
+    const marker = document.createElement('div');
+    marker.className = 'rail-marker';
+    marker.setAttribute('aria-hidden', 'true');
+    marker.innerHTML = '<span class="rail-marker-num"></span>';
+    document.body.appendChild(marker);
+    const num = marker.firstChild;
+    const header = document.querySelector('.site-header');
+    let shown = -1;
+    let queued = false;
+    const update = () => {
+      queued = false;
+      const head = header ? header.offsetHeight : 0;
+      const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const progress = Math.min(1, Math.max(0, window.scrollY / max));
+      const travel = window.innerHeight - head - 32 - marker.offsetHeight;
+      marker.style.transform = 'translateY(' + Math.round(head + 16 + progress * Math.max(0, travel)) + 'px)';
+      let current = -1;
+      sections.forEach((s, i) => {
+        if (s.getBoundingClientRect().top < window.innerHeight * 0.45) current = i;
+      });
+      marker.classList.toggle('is-on', current >= 0);
+      if (current < 0 || current === shown) return;
+      shown = current;
+      num.textContent = String(current + 1).padStart(2, '0');
+      if (motionOK()) {
+        num.classList.remove('flip');
+        void num.offsetWidth;
+        num.classList.add('flip');
+      }
+    };
+    const queue = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(update);
+    };
+    window.addEventListener('scroll', queue, { passive: true });
+    window.addEventListener('resize', queue);
+    update();
+  }
+
+  // The theme toggle repaints the page in a circle that opens from the button.
+  function switchTheme(next, fromEl) {
+    rootEl.classList.add('theme-anim');
+    if (!document.startViewTransition || !motionOK() || !fromEl) {
+      applyTheme(next);
+      return;
+    }
+    const r = fromEl.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const end = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+    const transition = document.startViewTransition(() => applyTheme(next));
+    transition.ready.then(() => {
+      rootEl.animate(
+        { clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + end + 'px at ' + x + 'px ' + y + 'px)'] },
+        { duration: 650, easing: 'cubic-bezier(0.2, 0.7, 0.1, 1)', pseudoElement: '::view-transition-new(root)' }
+      );
+    }).catch(() => {});
+  }
+
+  // Filtered changelog entries settle in one after another.
+  function flashIn(els) {
+    if (!motionOK() || !Element.prototype.animate) return;
+    els.slice(0, 8).forEach((el, i) => {
+      el.animate(
+        [{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }],
+        { duration: 420, delay: i * 45, easing: 'cubic-bezier(0.2, 0.7, 0.1, 1)', fill: 'backwards' }
+      );
+    });
+  }
+
+  function initMotion() {
+    initReveal();
+    initCounters();
+    initTilt();
+    initRailMarker();
   }
 
   /* ===== BOOTSTRAP ===== */
@@ -495,5 +684,6 @@
     initLightbox();
     initTutorialScrollSpy();
     initChangelogFilters();
+    initMotion();
   });
 })();

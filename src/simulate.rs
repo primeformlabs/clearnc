@@ -1187,7 +1187,8 @@ fn simulate_lathe_setup(
                             for i in 0..n_bins {
                                 let z = z_bins[i];
                                 if z >= zb - 0.05 && z <= zb + 2.0 * tool_od_nose_r + 0.05 && od_r[i] > 0.0 {
-                                    let dz = (z - z_c).clamp(-tool_od_nose_r, tool_od_nose_r);
+                                    let nr = tool_od_nose_r.abs();
+                                    let dz = (z - z_c).clamp(-nr, nr);
                                     let r_nose = r_c - (tool_od_nose_r * tool_od_nose_r - dz * dz).max(0.0).sqrt();
                                     od_r[i] = od_r[i].min(r_nose);
                                 }
@@ -1865,14 +1866,15 @@ fn simulate_mill_setup(
                 break;
             }
         }
-        if mv.op_kind == "profile_outside" {
+        if matches!(mv.op_kind.as_str(), "profile_outside" | "face_mill") {
             if let Some(jtz) = jaw_top_z {
                 if next_z <= jtz + 0.5 - 0.05 {
                     push_collision(
                         "CNC-SIM02",
                         "workholding_collision",
                         format!(
-                            "Outer profile with '{}' cuts to Z={:.2}mm, colliding with vise jaws at Z={:.2}mm.",
+                            "{} with '{}' cuts to Z={:.2}mm, colliding with vise jaws at Z={:.2}mm.",
+                            if mv.op_kind == "face_mill" { "Face mill" } else { "Outer profile" },
                             cur_tool.as_deref().unwrap_or("tool"),
                             next_z,
                             jtz
@@ -2747,12 +2749,14 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                 _ => None,
             };
             if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
+                let hx = sx.abs() / 2.0;
+                let hy = sy.abs() / 2.0;
                 out.push(SimClampBox {
                     name: cname,
-                    x_min: r2(cx - sx / 2.0),
-                    x_max: r2(cx + sx / 2.0),
-                    y_min: r2(cy - sy / 2.0),
-                    y_max: r2(cy + sy / 2.0),
+                    x_min: r2(cx - hx),
+                    x_max: r2(cx + hx),
+                    y_min: r2(cy - hy),
+                    y_max: r2(cy + hy),
                     z_top: r2(z_top),
                     released_at_segment: None,
                     polygon: None,
@@ -2764,8 +2768,27 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
 }
 
 fn disk_hits_box(x: f64, y: f64, r: f64, c: &SimClampBox) -> bool {
-    let cx = x.clamp(c.x_min, c.x_max);
-    let cy = y.clamp(c.y_min, c.y_max);
+    if !x.is_finite()
+        || !y.is_finite()
+        || !c.x_min.is_finite()
+        || !c.x_max.is_finite()
+        || !c.y_min.is_finite()
+        || !c.y_max.is_finite()
+    {
+        return false;
+    }
+    let (x_lo, x_hi) = if c.x_min <= c.x_max {
+        (c.x_min, c.x_max)
+    } else {
+        (c.x_max, c.x_min)
+    };
+    let (y_lo, y_hi) = if c.y_min <= c.y_max {
+        (c.y_min, c.y_max)
+    } else {
+        (c.y_max, c.y_min)
+    };
+    let cx = x.clamp(x_lo, x_hi);
+    let cy = y.clamp(y_lo, y_hi);
     let dx = x - cx;
     let dy = y - cy;
     if (dx * dx + dy * dy) > r.max(0.0).powi(2) {
