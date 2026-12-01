@@ -1598,6 +1598,11 @@ pub fn simulate_millturn_setup(
                 from_tool_axis: Some([r4(cur_axis[0]), r4(cur_axis[1]), r4(cur_axis[2])]),
                 rotary_deg: Some([0.0, 180.0, 0.0]),
                 work_plane: Some("Sub-Spindle Transfer".into()),
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
             });
             continue;
         }
@@ -1624,6 +1629,11 @@ pub fn simulate_millturn_setup(
                 from_tool_axis: Some([r4(cur_axis[0]), r4(cur_axis[1]), r4(cur_axis[2])]),
                 rotary_deg: Some([r2(cur_rotary[0]), r2(cur_rotary[1]), r2(cur_rotary[2])]),
                 work_plane: cur_work_plane.clone(),
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
             });
             continue;
         }
@@ -2058,6 +2068,11 @@ pub fn simulate_millturn_setup(
                 from_tool_axis: Some([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
                 rotary_deg: Some([0.0, r2(next_rotary[1]), r2(next_rotary[2])]),
                 work_plane: Some(wp_lbl),
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
             });
 
             if mv.kind == "cycle_thread" {
@@ -2386,6 +2401,11 @@ pub fn simulate_millturn_setup(
                 from_tool_axis: Some([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
                 rotary_deg: Some([r2(next_rotary[0]), r2(next_rotary[1]), r2(next_rotary[2])]),
                 work_plane: seg_wp,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
             });
 
             cur_pos = if is_drill_cycle {

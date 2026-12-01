@@ -864,6 +864,7 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       islands.push({ loop: islLoop, contour: isl.contour, holes: [], childPockets: [] });
     }
     pocketEntries.push({
+      sig: contourSignature(pkt.boundary),
       zFloor,
       isThrough: isThroughPkt,
       hostZ: zTop,
@@ -1004,6 +1005,75 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     });
   }
 
+  // Classify Op 1 inherited through-pockets (non-circular flipped through slots, rects, polygons!)
+  const inheritedThroughPockets = [];
+  const rawInheritedThroughPkts = Array.isArray(cad.inherited_through_pockets)
+    ? cad.inherited_through_pockets
+    : [];
+  const seenThroughSigs = new Set();
+  for (const pe of pocketEntries) {
+    if (pe.isThrough) seenThroughSigs.add(pe.sig || '');
+  }
+  for (const tp of rawInheritedThroughPkts) {
+    if (!tp) continue;
+    const boundary = tp.boundary || (tp.shape ? tp : null);
+    if (!boundary) continue;
+    const sig = contourSignature(boundary);
+    if (sig && seenThroughSigs.has(sig)) continue;
+    seenThroughSigs.add(sig);
+
+    const tpLoop = tessellateContour2D(boundary, 0, { arcSegs: 14, circleSegs: 48 });
+    if (tpLoop.length < 3) continue;
+
+    let sx = 0, sy = 0;
+    for (const pt of tpLoop) { sx += pt[0]; sy += pt[1]; }
+    const cxP = sx / tpLoop.length;
+    const cyP = sy / tpLoop.length;
+    const probe = pointInPolygon2D(cxP, cyP, tpLoop) ? [cxP, cyP] : tpLoop[0];
+
+    // Bottom opening: either through an inherited bottom pocket ceiling or directly through zMin
+    let zBotStart = zMin;
+    const hitBotPkt = inheritedBottomPockets.find((bp) => pointInPolygon2D(probe[0], probe[1], bp.loop));
+    if (hitBotPkt) {
+      zBotStart = hitBotPkt.zCeil;
+      hitBotPkt.ceilHoles.push(tpLoop);
+    } else {
+      bottomCutouts.push(tpLoop);
+    }
+
+    const tpIslands = (Array.isArray(tp.islands) ? tp.islands : [])
+      .map((ic) => tessellateContour2D(ic, 0, { arcSegs: 14, circleSegs: 48 }))
+      .filter((l) => l.length >= 3);
+
+    // If an un-faced Op 2 carrier tab cap still covers inherited_z_split, cap the through-slot cleanly
+    // at the split plane so the face mill breaks it open on screen; once faced (or no cap), punch all the way through!
+    if (hasUnfacedCapOverInherited && !tp.punch_cap) {
+      const zCeil = clamp(
+        typeof tp.z_top === 'number' ? tp.z_top : inheritedSplitZ,
+        zBotStart + 0.1,
+        zTop - 0.05
+      );
+      inheritedThroughPockets.push({
+        loop: tpLoop,
+        zBot: zBotStart,
+        zTop: zCeil,
+        capped: true,
+        islands: tpIslands,
+      });
+    } else {
+      const { hostZ, targetHoleList, insideThrough } = findTopHostAt(probe[0], probe[1]);
+      if (insideThrough) continue;
+      if (targetHoleList) targetHoleList.push(tpLoop);
+      inheritedThroughPockets.push({
+        loop: tpLoop,
+        zBot: zBotStart,
+        zTop: hostZ,
+        capped: false,
+        islands: tpIslands,
+      });
+    }
+  }
+
   // Classify Op 1 inherited through-holes (punched through bottom, pocket floors, and faced top!)
   const inheritedThroughMeshList = [];
   const rawInheritedHoles = Array.isArray(cad.inherited_through_holes) ? cad.inherited_through_holes : [];
@@ -1012,11 +1082,15 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
     const tx = th.x || 0;
     const ty = th.y || 0;
     const r = th.dia * 0.5;
-    // Skip if already covered by an Op 2 hole of >= dia at same XY
+    // Skip if already covered by an Op 2 hole of >= dia at same XY or inside an inherited through-pocket
     const dupHole = holeMeshList.some(
       (hm) => Math.hypot(hm.x - tx, hm.y - ty) < 0.2 && hm.rCyl >= r - 0.05
     );
     if (dupHole) continue;
+    const inThroughPkt = inheritedThroughPockets.some(
+      (itp) => !itp.capped && pointInPolygon2D(tx, ty, itp.loop)
+    );
+    if (inThroughPkt) continue;
 
     const thLoop = tessellateContour2D({ shape: 'circle', cx: tx, cy: ty, dia: th.dia }, 0, { circleSegs: 44 });
 
@@ -1127,6 +1201,28 @@ export function buildCadMillMesh(cad, M, fullCount, theme = 'dark') {
       if (ith.capped) {
         // Blind from underside until Op 2 faces away the allowance cap
         mb.addHorizontalFace(ith.loop, [], ith.zTop, false, COL_HOLE_WALL);
+      }
+    }
+  }
+
+  // 5d. Inherited Through-Pockets (Op 1 flipped non-circular through slots, rects, polygons!)
+  for (const itp of inheritedThroughPockets) {
+    if (itp.zTop > itp.zBot + 0.02) {
+      mb.addExtrudedWall(itp.loop, itp.zBot, itp.zTop, false, COL_WALL, false);
+      mb.addEdgeLoop2D(itp.loop, itp.zBot);
+      mb.addEdgeLoop2D(itp.loop, itp.zTop);
+      if (itp.capped) {
+        // Underside ceiling beneath unfaced carrier tab faces downward (-Z)
+        mb.addHorizontalFace(itp.loop, itp.islands, itp.zTop, false, COL_POCKET_FLOOR);
+      }
+      for (const islLoop of itp.islands) {
+        mb.addExtrudedWall(islLoop, itp.zBot, itp.zTop, true, COL_BOSS_WALL, false);
+        mb.addHorizontalFace(islLoop, [], itp.zBot, false, COL_BOTTOM);
+        if (!itp.capped) {
+          mb.addHorizontalFace(islLoop, [], itp.zTop, true, topColor);
+        }
+        mb.addEdgeLoop2D(islLoop, itp.zBot);
+        mb.addEdgeLoop2D(islLoop, itp.zTop);
       }
     }
   }
@@ -1813,6 +1909,193 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark') {
       for (const [p, q] of pairs) mb.addEdge(p[0], p[1], p[2], q[0], q[1], q[2]);
     }
   }
+
+  return mb.finish();
+}
+
+/* ===== LATHE 3D ANIMATED TAILSTOCK LIVE CENTER, QUILL & BODY ===== */
+
+/**
+ * Build a realistic hardware-accelerated 3D machined-steel lathe tailstock assembly along +X (= lathe +Z):
+ * - 60° hardened live-center cone (with animated rotation flutes/stripes when engaged & spindle running)
+ * - Tapered bearing nose & cylindrical bearing collar
+ * - Ground cylindrical steel quill with 10mm graduation rings (telescoping in/out of the body)
+ * - Cast-iron tailstock body housing, saddle base, quill lock handle, and rear handwheel
+ * - Vivid red danger highlight on collision frames
+ */
+export function buildLathe3DTailstockMesh(ts, theme = 'dark') {
+  const isColl = Boolean(ts && ts.isColliding);
+  const ec = isColl ? [0.96, 0.18, 0.18] : getEdgeColor(theme);
+  const mb = new MeshBuilder(ec);
+  if (!ts || !Number.isFinite(ts.tipZ)) return mb.finish();
+
+  const xTip = ts.tipZ;
+  const stockR = Math.max(8, ts.stockRad || 20);
+  const coneLen = clamp(ts.coneLen || Math.max(10, stockR * 0.55), 8, 22);
+  const rCone = coneLen * Math.tan(Math.PI / 6); // exact 60° included angle (30° half-angle)
+  const rNose = clamp(ts.noseRad || stockR * 0.68, Math.max(rCone + 2.5, 10), 22);
+  const rQuill = clamp(ts.quillRad || stockR * 0.82, Math.max(rNose + 1.5, 13), 26);
+  const noseTaperLen = 5.5;
+  const collarLen = 15.0;
+  const quillShoulderLen = 3.0;
+
+  const xConeEnd = xTip + coneLen;
+  const xCollarFront = xConeEnd + noseTaperLen;
+  const xCollarBack = xCollarFront + collarLen;
+  const xQuillStart = xCollarBack + quillShoulderLen;
+  // Tailstock body stays anchored behind the retracted quill so the quill visually telescopes out!
+  const minBodyFront = xQuillStart + 10.0;
+  const xBodyFront = Math.max(minBodyFront, Number.isFinite(ts.bodyFrontZ) ? ts.bodyFrontZ : xQuillStart + 26.0);
+  const bodyLen = clamp(ts.bodyLen || Math.max(38, stockR * 1.9), 34, 64);
+  const xBodyBack = xBodyFront + bodyLen;
+
+  const spinAngle = Number.isFinite(ts.spinAngle) ? ts.spinAngle : 0;
+  const slices = 36;
+
+  // Color palette (machined steel + dark cast iron, or collision-red highlight)
+  const COL_CONE = isColl ? [0.95, 0.30, 0.30] : [0.88, 0.92, 0.96];
+  const COL_SEAL = isColl ? [0.78, 0.18, 0.18] : [0.30, 0.36, 0.44];
+  const COL_COLLAR = isColl ? [0.90, 0.28, 0.28] : [0.68, 0.74, 0.81];
+  const COL_QUILL = isColl ? [0.84, 0.34, 0.34] : [0.78, 0.82, 0.88];
+  const COL_BODY = isColl ? [0.62, 0.22, 0.24] : [0.28, 0.34, 0.42];
+  const COL_BODY_DARK = isColl ? [0.50, 0.16, 0.18] : [0.21, 0.26, 0.33];
+  const COL_ACCENT = isColl ? [0.98, 0.38, 0.24] : [0.84, 0.48, 0.18]; // lock lever / active collar accent
+  const COL_SPIN_MARK = isColl ? [1.0, 0.85, 0.85] : (ts.engaged ? [0.16, 0.62, 0.94] : [0.20, 0.26, 0.34]);
+
+  const angles = [];
+  for (let s = 0; s <= slices; s++) {
+    const a = (s / slices) * Math.PI * 2;
+    angles.push([a, Math.cos(a), Math.sin(a)]);
+  }
+
+  const addRevolvedFrustum = (xa, xb, ra, rb, col, ringA = false, ringB = false) => {
+    if (xb <= xa + 1e-4) return;
+    const dx = xb - xa;
+    const dr = rb - ra;
+    const len = Math.hypot(dx, dr) || 1;
+    const nx = -dr / len;
+    const nr = dx / len;
+    for (let s = 0; s < slices; s++) {
+      const [, c0, s0] = angles[s];
+      const [, c1, s1] = angles[s + 1];
+      if (ra <= 1e-4) {
+        // Pointed cone apex at xa
+        const am = (angles[s][0] + angles[s + 1][0]) * 0.5;
+        const cm = Math.cos(am), sm = Math.sin(am);
+        mb.addTri(
+          xa, 0, 0, nx, cm * nr, sm * nr,
+          xb, c1 * rb, s1 * rb, nx, c1 * nr, s1 * nr,
+          xb, c0 * rb, s0 * rb, nx, c0 * nr, s0 * nr,
+          col
+        );
+      } else {
+        mb.addTri(
+          xa, c0 * ra, s0 * ra, nx, c0 * nr, s0 * nr,
+          xb, c1 * rb, s1 * rb, nx, c1 * nr, s1 * nr,
+          xb, c0 * rb, s0 * rb, nx, c0 * nr, s0 * nr,
+          col
+        );
+        mb.addTri(
+          xa, c0 * ra, s0 * ra, nx, c0 * nr, s0 * nr,
+          xa, c1 * ra, s1 * ra, nx, c1 * nr, s1 * nr,
+          xb, c1 * rb, s1 * rb, nx, c1 * nr, s1 * nr,
+          col
+        );
+      }
+      if (ringA && ra > 0.2) mb.addEdge(xa, c0 * ra, s0 * ra, xa, c1 * ra, s1 * ra);
+      if (ringB && rb > 0.2) mb.addEdge(xb, c0 * rb, s0 * rb, xb, c1 * rb, s1 * rb);
+    }
+  };
+
+  const addAnnularCapX = (x, rIn, rOut, isRight, col) => {
+    if (rOut <= rIn + 0.05) return;
+    const nx = isRight ? 1 : -1;
+    for (let s = 0; s < slices; s++) {
+      const [, c0, s0] = angles[s];
+      const [, c1, s1] = angles[s + 1];
+      if (isRight) {
+        mb.addFlatQuad(
+          x, c0 * rIn, s0 * rIn,
+          x, c0 * rOut, s0 * rOut,
+          x, c1 * rOut, s1 * rOut,
+          x, c1 * rIn, s1 * rIn,
+          nx, 0, 0, col
+        );
+      } else {
+        mb.addFlatQuad(
+          x, c0 * rOut, s0 * rOut,
+          x, c0 * rIn, s0 * rIn,
+          x, c1 * rIn, s1 * rIn,
+          x, c1 * rOut, s1 * rOut,
+          nx, 0, 0, col
+        );
+      }
+    }
+  };
+
+  // 1. 60° Hardened Live-Center Cone
+  addRevolvedFrustum(xTip, xConeEnd, 0, rCone, COL_CONE, false, true);
+
+  // Rotating live-center visual cues (4 axial flutes along the cone + front nose bevel rotating at spinAngle)
+  for (let k = 0; k < 4; k++) {
+    const a = spinAngle + (k * Math.PI) / 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const xStart = xTip + coneLen * 0.22;
+    const rStart = (xStart - xTip) * Math.tan(Math.PI / 6) + 0.06;
+    const rEnd = rCone + 0.06;
+    mb.addEdge(xStart, ca * rStart, sa * rStart, xConeEnd, ca * rEnd, sa * rEnd, COL_SPIN_MARK);
+    mb.addEdge(xConeEnd, ca * rEnd, sa * rEnd, xCollarFront, ca * (rNose + 0.08), sa * (rNose + 0.08), COL_SPIN_MARK);
+  }
+
+  // 2. Tapered Bearing Nose Seal + Bearing Collar Housing
+  addRevolvedFrustum(xConeEnd, xCollarFront, rCone, rNose, COL_SEAL, false, true);
+  addRevolvedFrustum(xCollarFront, xCollarBack, rNose, rNose, COL_COLLAR, false, true);
+  // Subtle accent ring band on front of bearing housing
+  addRevolvedFrustum(xCollarFront + 2.0, xCollarFront + 4.2, rNose + 0.15, rNose + 0.15, COL_ACCENT, false, false);
+  // Step shoulder from bearing collar up to quill
+  addRevolvedFrustum(xCollarBack, xQuillStart, rNose, rQuill, COL_SEAL, false, true);
+
+  // 3. Cylindrical Ground-Steel Tailstock Quill
+  addRevolvedFrustum(xQuillStart, xBodyFront, rQuill, rQuill, COL_QUILL, false, true);
+  // 10mm graduation rings along the exposed quill so telescoping motion is unmistakable
+  for (let gx = xQuillStart + 8; gx < xBodyFront - 3; gx += 10) {
+    for (let s = 0; s < slices; s += 2) {
+      const [, c0, s0] = angles[s];
+      const [, c1, s1] = angles[s + 1];
+      mb.addEdge(gx, c0 * (rQuill + 0.05), s0 * (rQuill + 0.05), gx, c1 * (rQuill + 0.05), s1 * (rQuill + 0.05));
+    }
+  }
+
+  // 4. Cast-Iron Tailstock Body Housing (front boss + cylindrical barrel + cast saddle base + lock lever + handwheel)
+  const rBoss = rQuill + 4.5;
+  const rBarrel = rQuill + 6.5;
+  const xBossEnd = xBodyFront + 7.0;
+  addAnnularCapX(xBodyFront, rQuill, rBoss, false, COL_BODY_DARK);
+  addRevolvedFrustum(xBodyFront, xBossEnd, rBoss, rBoss, COL_BODY, true, true);
+  addAnnularCapX(xBossEnd, rBoss, rBarrel, false, COL_BODY_DARK);
+  addRevolvedFrustum(xBossEnd, xBodyBack, rBarrel, rBarrel, COL_BODY, true, true);
+  addAnnularCapX(xBodyBack, 0, rBarrel, true, COL_BODY_DARK);
+
+  // Lower cast saddle & base foot resting beneath the barrel down toward the bedways (-Z)
+  const saddleHalfY = rBarrel * 0.88;
+  const saddleBotZ = -Math.max(stockR * 1.55, rBarrel + 14);
+  const saddleTopZ = -rBarrel * 0.25;
+  mb.addSolidBox(xBossEnd + 1, xBodyBack - 2, -saddleHalfY, saddleHalfY, saddleBotZ, saddleTopZ, COL_BODY_DARK, true);
+  // Wider bedway foot plate at the bottom
+  mb.addSolidBox(xBossEnd - 3, xBodyBack + 2, -saddleHalfY * 1.25, saddleHalfY * 1.25, saddleBotZ - 6, saddleBotZ, COL_BODY, true);
+
+  // Top quill-lock clamp lever on +Z
+  const lockX = xBossEnd + 10;
+  mb.addSolidBox(lockX - 3.5, lockX + 3.5, -3.5, 3.5, rBarrel - 1, rBarrel + 10, COL_ACCENT, true);
+  mb.addSolidBox(lockX - 2.5, lockX + 12, -2.2, 2.2, rBarrel + 7.5, rBarrel + 11.5, COL_ACCENT, true);
+
+  // Rear handwheel shaft & rim on +X
+  const hwShaftEnd = xBodyBack + 10;
+  const hwRimR = rBarrel * 0.78;
+  addRevolvedFrustum(xBodyBack, hwShaftEnd, 4.5, 4.5, COL_QUILL, false, true);
+  addRevolvedFrustum(hwShaftEnd, hwShaftEnd + 4.5, hwRimR, hwRimR, COL_BODY_DARK, true, true);
+  addAnnularCapX(hwShaftEnd, 4.5, hwRimR, false, COL_BODY);
+  addAnnularCapX(hwShaftEnd + 4.5, 0, hwRimR, true, COL_BODY);
 
   return mb.finish();
 }

@@ -71,7 +71,8 @@ pub use parser::{parse, ParseError};
 pub use pretty::format_program;
 pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
 pub use simulate::{
-    simulate_program, simulate_program_with_resolution, SimCollision, SimResolution, SimSegment, SimulationResult,
+    simulate_program, simulate_program_with_lathe_context, simulate_program_with_resolution,
+    SimCollision, SimResolution, SimSegment, SimulationResult, TailstockSimEvent,
 };
 pub use units::{Dimension, Quantity};
 
@@ -399,7 +400,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                let s = simulate::simulate_program_with_lathe_context(
+                    &optimized,
+                    &plan,
+                    sim_res,
+                    Some(ctrl),
+                    Some(&options.lathe_post),
+                );
                 s.append_diagnostics(&mut report);
                 Some(s)
             };
@@ -498,7 +505,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                let s = simulate::simulate_program_with_lathe_context(
+                    &optimized,
+                    &plan,
+                    sim_res,
+                    Some(ctrl),
+                    Some(&options.lathe_post),
+                );
                 s.append_diagnostics(&mut report);
                 Some(s)
             };
@@ -584,7 +597,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                let s = simulate::simulate_program_with_lathe_context(
+                    &optimized,
+                    &plan,
+                    sim_res,
+                    Some(ctrl),
+                    Some(&options.lathe_post),
+                );
                 s.append_diagnostics(&mut report);
                 Some(s)
             };
@@ -668,7 +687,13 @@ fn compile_expanded(
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
-                let s = simulate::simulate_program_with_resolution(&optimized, &plan, sim_res);
+                let s = simulate::simulate_program_with_lathe_context(
+                    &optimized,
+                    &plan,
+                    sim_res,
+                    Some(ctrl),
+                    Some(&options.lathe_post),
+                );
                 s.append_diagnostics(&mut report);
                 Some(s)
             };

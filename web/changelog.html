@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.14.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.14.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.14.0</span>
+        <span class="brand-tag">v0.14.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.14.0
+            Release Notes &middot; ClearNC v0.14.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 15 of 15 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 16 of 16 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,56 @@
           </article>
           -->
 
-          <!-- ===== v0.14.0 (LATEST): Machine-Aware Tailstock, Issue #20 Turning Insert/Hand Physics & Shop-Floor Deflection/Tap Safety ===== -->
-          <article id="v0.14.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.14.1 (LATEST): Animated 2D/3D Lathe Tailstock Playback (#21) & Op 2 Flipped Feature Carryover (#22) ===== -->
+          <article id="v0.14.1" class="release-entry latest" data-categories="sim gcode">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.1" target="_blank" rel="noopener noreferrer">v0.14.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issues #21 &amp; #22 Simulation Fidelity</span>
+                  <h2>Step-by-Step Animated 2D/3D Lathe Tailstock Playback &amp; Op 2 Flipped CAD/Voxel Feature Carryover</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.14.1 highlights">
+                <span class="metric-chip">Issue #21: <strong>2D Section &amp; 3D Cutaway Tailstock</strong></span>
+                <span class="metric-chip">Issue #22: <strong>Op 2 CAD &amp; Voxel: High Carryover</strong></span>
+                <span class="metric-chip">Playback UX: <strong>Auto M-Code &amp; Manual M00 Pause</strong></span>
+                <span class="metric-chip">Verified Gate: <strong>55 Machines &middot; 15 Examples &middot; 0 Gouges</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Step-by-Step Animated 2D &amp; 3D Lathe Tailstock Playback (Issue #21):</strong> Upgraded the lathe simulator to emit frame-accurate <code>tailstock_events</code> and timeline segments (<code>tailstock_engage</code> / <code>tailstock_retract</code>) with resolved machine M-codes or <code>M00</code> manual checkpoints. Both the 2D Lathe Section and 3D Lathe Cutaway now smoothly slide a realistic 60&deg; live-center cone, bearing nose, graduated quill, and cast tailstock body in/out at the exact engage/retract frames, complete with HUD status pills, clickable scrubber tick markers, chuck grip &amp; stick-out callouts, collision highlighting, and Auto-Pause operator checklists for manual tailstocks.</span>
+                </li>
+                <li>
+                  <span class="change-badge improved">Improved</span>
+                  <span><strong>Op 1 &rarr; Op 2 Flipped Non-Circular Feature Carryover in CAD Solid &amp; Voxel: High (Issue #22):</strong> Extended Op 2 CAD Solid carryover with <code>inherited_through_pockets</code> so flipped through-slots, rectangular cutouts, and polygon through-pockets punch cleanly through the part once the carrier tab is faced off. Upgraded Op 2 <strong>Voxel: High</strong> height grids and live <code>breakthrough_z_b64</code> peeling so flipped through-holes, through-slots, and outer-profile silhouettes open cleanly in real time as Op 2 faces away the carrier tab.</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Zero-Regression Proof Across 55 Machines &amp; 15 Examples:</strong> All 9 legacy golden controller hashes remain byte-for-byte identical, dedicated Issue #21 &amp; #22 regression tests pass with 0 warnings, and the rebuilt release WebAssembly binary passes 55/55 machines and 15/15 examples with 0 errors, 0 crashes, and 0 gouges.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html">Launch ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./tutorial.html">Open 9-Lesson Tutorial <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.1" target="_blank" rel="noopener noreferrer">GitHub Release v0.14.1 <svg class="ext" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13,14H3c-0.6,0-1-0.4-1-1V3c0-0.6,0.4-1,1-1h5v1H3v10h10V8h1v5C14,13.6,13.6,14,13,14z"/><path d="M10 1 10 2 13.3 2 9 6.3 9.7 7 14 2.7 14 6 15 6 15 1z"/></svg></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.14.0: Machine-Aware Tailstock, Issue #20 Turning Insert/Hand Physics & Shop-Floor Deflection/Tap Safety ===== -->
+          <article id="v0.14.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.0" target="_blank" rel="noopener noreferrer">v0.14.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
@@ -139,7 +187,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Physics Safety Wave &amp; Issue #20</span>
+                  <span class="release-kicker">Shop-Floor Physics Safety Wave &amp; Issue #20</span>
                   <h2>Machine-Aware Tailstock Safety, Turning Insert &amp; Tool-Hand Physics (Issue #20), Chatter Deflection &amp; Blind-Hole Tap Protection</h2>
                 </div>
               </div>
@@ -911,7 +959,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.14.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.14.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -926,6 +974,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.14.0"></script>
+  <script src="./landing.js?v=0.14.1"></script>
 </body>
 </html>

@@ -188,6 +188,35 @@ pub struct SimSegment {
     pub rotary_deg: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_plane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_checkpoint: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TailstockSimEvent {
+    /// 0-based index into `SetupSimulation.segments` for the emitted `tailstock_engage`/`tailstock_retract` segment.
+    pub segment_index: usize,
+    /// `"engage"` or `"retract"`.
+    pub action: String,
+    /// Live center tip contact / seating Z position in mm (defaults to `0.0` machined front face if omitted).
+    pub center_z_mm: f64,
+    /// Retracted live center tip Z position in mm (parked clear in `+Z`).
+    pub retracted_z_mm: f64,
+    /// Resolved actuation mode: `"auto"` or `"manual"`.
+    pub mode: String,
+    /// Controller command for the selected machine (e.g. `"M21"`, `"M22"`, `"M56"`, `"M55"`, `"M78"`, `"M79"`, `"M25"`, `"M26"`, or `"M00"` for manual).
+    pub controller_code: String,
+    pub step_index: usize,
+    pub step_title: String,
+    pub source_line: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,8 +237,14 @@ pub struct LatheSimData {
     pub z_max_mm: f64,
     pub jaw_face_z_mm: Option<f64>,
     pub grip_len_mm: f64,
+    #[serde(default)]
+    pub stick_out_mm: f64,
     pub tailstock_active: bool,
+    #[serde(default)]
+    pub tailstock_initial_active: bool,
     pub tailstock_center_z_mm: Option<f64>,
+    #[serde(default)]
+    pub tailstock_events: Vec<TailstockSimEvent>,
     pub bin_size_mm: f64,
     pub z_bins: Vec<f64>,
     pub initial_od_r: Vec<f64>,
@@ -341,6 +376,8 @@ pub struct CadMillModel {
     pub inherited_bottom_pockets: Vec<CadInheritedPocket>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_through_holes: Vec<CadInheritedHole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_through_pockets: Vec<CadInheritedPocket>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +448,8 @@ pub struct MillSimData {
     pub height_scale: f64,
     pub initial_z_b64: String,
     pub final_z_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakthrough_z_b64: Option<String>,
     pub jaw_top_z_mm: Option<f64>,
     pub parallels_top_z_mm: Option<f64>,
     pub workholding_type: Option<String>,
@@ -533,8 +572,9 @@ impl FinishedLatheSetupState {
 #[derive(Debug, Clone)]
 struct FinishedMillSetupGeom {
     outer: Option<CadContour2D>,
+    outer_z_bottom: Option<f64>,
     pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64)>, // (boundary, islands, z_top, z_bottom)
-    holes: Vec<(f64, f64, f64, f64)>,                          // (x, y, dia, depth)
+    holes: Vec<(f64, f64, f64, f64, f64)>,                     // (x, y, dia, depth, z_bottom)
     removed_top_alw: f64,
 }
 
@@ -543,11 +583,27 @@ pub fn simulate_program_with_resolution(
     plan: &MotionPlan,
     res: SimResolution,
 ) -> SimulationResult {
+    simulate_program_with_lathe_context(prog, plan, res, None, None)
+}
+
+pub fn simulate_program_with_lathe_context(
+    prog: &ExpandedProgram,
+    plan: &MotionPlan,
+    res: SimResolution,
+    controller: Option<&str>,
+    lathe_post: Option<&crate::motion::LathePostOptions>,
+) -> SimulationResult {
     let tools = build_tool_info(prog);
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
     let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
     let mut prev_lathe: Option<(usize, FinishedLatheSetupState)> = None;
+    let lathe_machine = if prog.flavor == "lathe" {
+        let ctrl_id = controller.unwrap_or("syntec_22ta");
+        crate::machines::resolve_machine_for_flavor(ctrl_id, "lathe").ok()
+    } else {
+        None
+    };
 
     for (idx, sm) in plan.setups.iter().enumerate() {
         let Some(exp_setup) = prog.setups.get(idx) else {
@@ -564,6 +620,8 @@ pub fn simulate_program_with_resolution(
                 &tools,
                 res,
                 prev_ref,
+                lathe_machine.as_ref(),
+                lathe_post,
                 &mut all_collisions,
             );
             prev_lathe = Some((idx, fin_lathe));
@@ -710,6 +768,7 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
 // LATHE 2D AXISYMMETRIC SIMULATION
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_lathe_setup(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
@@ -717,6 +776,8 @@ fn simulate_lathe_setup(
     tools: &BTreeMap<String, SimToolInfo>,
     res: SimResolution,
     prev_lathe: Option<(&ExpandedSetup, &FinishedLatheSetupState)>,
+    lathe_machine: Option<&crate::machines::MachineProfile>,
+    lathe_post: Option<&crate::motion::LathePostOptions>,
     all_collisions: &mut Vec<SimCollision>,
 ) -> (SetupSimulation, FinishedLatheSetupState) {
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
@@ -725,12 +786,15 @@ fn simulate_lathe_setup(
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
     let grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]).unwrap_or(25.0);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
-    let mut tailstock_active = exp_setup
+    let tailstock_initial_active = exp_setup
         .workholding
         .get("tailstock_active")
         .and_then(EvalVal::as_bool)
         .unwrap_or(false);
+    let mut tailstock_active = tailstock_initial_active;
     let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
+    let default_lathe_post = crate::motion::LathePostOptions::default();
+    let eff_lathe_post = lathe_post.unwrap_or(&default_lathe_post);
 
     let mut z_max = 0.0f64;
     for st in &exp_setup.steps {
@@ -802,6 +866,7 @@ fn simulate_lathe_setup(
     let mut cur_tool: Option<String> = None;
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<LatheStepSnapshot> = Vec::new();
+    let mut tailstock_events: Vec<TailstockSimEvent> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
 
     let z_to_bin = |z: f64| -> Option<usize> {
@@ -823,14 +888,6 @@ fn simulate_lathe_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
-        if mv.kind == "tailstock" {
-            let act = mv.meta["action"].as_str().unwrap_or("retract");
-            tailstock_active = matches!(act, "engage" | "advance" | "in");
-            if let Some(cz) = mv.meta["center_z_mm"].as_f64() {
-                tailstock_center_z = Some(cz);
-            }
-            continue;
-        }
         if matches!(mv.kind.as_str(), "spindle" | "coolant" | "dwell") {
             continue;
         }
@@ -848,6 +905,118 @@ fn simulate_lathe_setup(
                 }
             }
             last_step = Some((mv.step_index, mv.step_title.clone()));
+        }
+
+        if mv.kind == "tailstock" {
+            let act_raw = mv.meta["action"].as_str().unwrap_or("retract");
+            let is_engage = matches!(act_raw, "engage" | "advance" | "in");
+            let act_norm = if is_engage { "engage" } else { "retract" };
+            tailstock_active = is_engage;
+            if let Some(cz) = mv.meta["center_z_mm"].as_f64() {
+                tailstock_center_z = Some(cz);
+            }
+            let event_center_z = r2(mv.meta["center_z_mm"]
+                .as_f64()
+                .or(tailstock_center_z)
+                .unwrap_or(0.0));
+            let retracted_z = r2(z_max.max(0.0).max(event_center_z) + 60.0);
+
+            let is_manual = match lathe_machine {
+                Some(m) => crate::post_lathe::tailstock_is_manual(mv, m),
+                None => mv.meta["mode"].as_str() == Some("manual"),
+            };
+            let mode_str = if is_manual { "manual" } else { "auto" };
+            let controller_code = if is_manual {
+                "M00".to_string()
+            } else if let Some(m) = lathe_machine {
+                let (eng, ret) = crate::post_lathe::resolve_tailstock_mcodes(m, eff_lathe_post);
+                if is_engage { eng.to_string() } else { ret.to_string() }
+            } else if is_engage {
+                eff_lathe_post.tailstock_engage_code.clone()
+            } else {
+                eff_lathe_post.tailstock_retract_code.clone()
+            };
+
+            let seg_idx = segments.len();
+            tailstock_events.push(TailstockSimEvent {
+                segment_index: seg_idx,
+                action: act_norm.to_string(),
+                center_z_mm: event_center_z,
+                retracted_z_mm: retracted_z,
+                mode: mode_str.to_string(),
+                controller_code: controller_code.clone(),
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                source_line: mv.source_line,
+            });
+
+            let (pause_reason, checkpoint) = if is_manual {
+                if is_engage {
+                    (
+                        Some("OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START".into()),
+                        Some(SimCheckpoint {
+                            kind: "tailstock_engage".into(),
+                            title: "Manual Tailstock Engage (M00)".into(),
+                            work_offset: None,
+                            action: Some("engage".into()),
+                            checklist: vec![
+                                format!("Confirm spindle is stopped (M05) and turret is at safe index."),
+                                format!("Advance tailstock live center into center-drilled hole (Z={event_center_z:.2}mm)."),
+                                "Verify tailstock thrust pressure and lock quill securely.".into(),
+                                "Press Cycle Start to resume machining between centers.".into(),
+                            ],
+                            confirm_label: "Tailstock Locked — Resume".into(),
+                        }),
+                    )
+                } else {
+                    (
+                        Some("OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START".into()),
+                        Some(SimCheckpoint {
+                            kind: "tailstock_retract".into(),
+                            title: "Manual Tailstock Retract (M00)".into(),
+                            work_offset: None,
+                            action: Some("retract".into()),
+                            checklist: vec![
+                                "Confirm spindle is stopped (M05) and turret is at safe index.".into(),
+                                "Unlock quill and retract tailstock live center clear of the bar.".into(),
+                                "Press Cycle Start to continue.".into(),
+                            ],
+                            confirm_label: "Tailstock Clear — Resume".into(),
+                        }),
+                    )
+                }
+            } else {
+                (None, None)
+            };
+
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: if is_engage { "tailstock_engage" } else { "tailstock_retract" }.into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_dia / 2.0), 0.0, r2(cur_z)],
+                to: [r2(cur_dia / 2.0), 0.0, r2(cur_z)],
+                from_dia: Some(r2(cur_dia)),
+                to_dia: Some(r2(cur_dia)),
+                collision: false,
+                pause_reason,
+                released_clamps: Vec::new(),
+                checkpoint,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: Some(if is_engage { "engaged" } else { "retracted" }.into()),
+                tailstock_z: Some(if is_engage { event_center_z } else { retracted_z }),
+                mode: Some(mode_str.into()),
+                controller_code: Some(controller_code),
+                is_checkpoint: Some(is_manual),
+            });
+            continue;
         }
 
         let tname = cur_tool.as_deref();
@@ -1266,6 +1435,11 @@ fn simulate_lathe_setup(
             from_tool_axis: None,
             rotary_deg: None,
             work_plane: None,
+            tailstock_state: None,
+            tailstock_z: None,
+            mode: None,
+            controller_code: None,
+            is_checkpoint: None,
         });
 
         if mv.kind == "cycle_thread" {
@@ -1323,8 +1497,11 @@ fn simulate_lathe_setup(
                 z_max_mm: r2(z_max),
                 jaw_face_z_mm: jaw_face_z.map(r2),
                 grip_len_mm: r2(grip_len),
+                stick_out_mm: r2(stick_out),
                 tailstock_active,
+                tailstock_initial_active,
                 tailstock_center_z_mm: tailstock_center_z.map(r2),
+                tailstock_events,
                 bin_size_mm: r2(bin_size),
                 z_bins,
                 initial_od_r,
@@ -1387,6 +1564,147 @@ fn simulate_mill_setup(
     let dy = sy / (ny as f64);
     let cell_diag = (dx * dx + dy * dy).sqrt();
 
+    let jaw_top_z = q_val(exp_setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
+    let parallels_top_z = q_val(exp_setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
+
+    // Compute inherited Op 1 -> Op 2 flipped features once for BOTH CAD Solid and Voxel: High!
+    let (
+        inherited_outer,
+        inherited_z_split,
+        inherited_bottom_pockets,
+        inherited_through_holes,
+        inherited_through_pockets,
+        breakthrough_z,
+        has_breakthrough,
+    ) = if let Some(pg) = prev_geom {
+        let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
+            .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
+            .unwrap_or_else(|| stock_min[2].abs().max(1.0));
+        let inh_outer = pg.outer.as_ref().map(|c| flip_cad_contour(c, flip_mode));
+        let inh_z_split = if inh_outer.is_some() { Some(0.0) } else { None };
+        let mut bottom_pockets = Vec::new();
+        let mut through_holes: Vec<CadInheritedHole> = Vec::new();
+        let mut through_pockets: Vec<CadInheritedPocket> = Vec::new();
+
+        // Track voxel breakthrough cavities (flipped Op 1 regions cut through finished part bottom):
+        // (flipped_contour, flipped_islands, op2_cavity_top_z)
+        let mut voxel_through_cavities: Vec<(CadContour2D, Vec<CadContour2D>, f64)> = Vec::new();
+        let mut voxel_through_holes: Vec<(f64, f64, f64, f64)> = Vec::new(); // (fx, fy, r, op2_cavity_top_z)
+
+        for (bnd, isls, z_top, z_bot) in &pg.pockets {
+            let depth = (z_top - z_bot).max(0.0);
+            let is_through = depth >= part_h - 0.1 || *z_bot <= -part_h + 0.1;
+            if is_through {
+                let z_cav = (-part_h - *z_bot).max(0.0);
+                let flipped_bnd = flip_cad_contour(bnd, flip_mode);
+                let flipped_isls: Vec<CadContour2D> =
+                    isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect();
+                voxel_through_cavities.push((flipped_bnd.clone(), flipped_isls.clone(), z_cav));
+
+                if let CadContour2D::Circle { cx, cy, dia } = bnd {
+                    if isls.is_empty() {
+                        let (fx, fy) = flip_xy(*cx, *cy, flip_mode);
+                        through_holes.push(CadInheritedHole {
+                            x: r2(fx),
+                            y: r2(fy),
+                            dia: r2(*dia),
+                        });
+                        continue;
+                    }
+                }
+                through_pockets.push(CadInheritedPocket {
+                    boundary: flipped_bnd,
+                    islands: flipped_isls,
+                    z_bottom: r2((-part_h - *z_top).clamp(-part_h, 0.0)),
+                    z_top: 0.0,
+                });
+            } else if depth > 0.1 {
+                bottom_pockets.push(CadInheritedPocket {
+                    boundary: flip_cad_contour(bnd, flip_mode),
+                    islands: isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect(),
+                    z_bottom: r2(-part_h),
+                    z_top: r2(-part_h + depth),
+                });
+            }
+        }
+        for &(hx, hy, dia, depth, z_bot) in &pg.holes {
+            if depth >= part_h - 0.1 || z_bot <= -part_h + 0.1 {
+                let (fx, fy) = flip_xy(hx, hy, flip_mode);
+                let z_cav = (-part_h - z_bot).max(0.0);
+                voxel_through_holes.push((fx, fy, dia * 0.5, z_cav));
+                let dup = through_holes
+                    .iter()
+                    .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
+                if !dup {
+                    through_holes.push(CadInheritedHole {
+                        x: r2(fx),
+                        y: r2(fy),
+                        dia: r2(dia),
+                    });
+                }
+            }
+        }
+
+        // Build per-cell breakthrough height threshold for Op 2 Voxel: High carryover
+        let outer_breakthrough = inh_outer.as_ref().and_then(|c| {
+            let oz = pg.outer_z_bottom?;
+            if oz <= -part_h + 0.1 {
+                Some((c, (-part_h - oz).max(0.0)))
+            } else {
+                None
+            }
+        });
+        let mut bt = vec![f64::NEG_INFINITY; nx * ny];
+        let mut any_bt = false;
+        if outer_breakthrough.is_some()
+            || !voxel_through_cavities.is_empty()
+            || !voxel_through_holes.is_empty()
+        {
+            for iy in 0..ny {
+                let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+                let row = iy * nx;
+                for ix in 0..nx {
+                    let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    let mut z_bt = f64::NEG_INFINITY;
+                    if let Some((outer_c, oz_cav)) = outer_breakthrough {
+                        if !point_in_cad_contour(cx, cy, outer_c) {
+                            z_bt = z_bt.max(oz_cav);
+                        }
+                    }
+                    for (bnd, isls, cz_cav) in &voxel_through_cavities {
+                        if point_in_cad_contour(cx, cy, bnd)
+                            && !isls.iter().any(|ic| point_in_cad_contour(cx, cy, ic))
+                        {
+                            z_bt = z_bt.max(*cz_cav);
+                        }
+                    }
+                    for &(hx, hy, hr, hz_cav) in &voxel_through_holes {
+                        let dxh = cx - hx;
+                        let dyh = cy - hy;
+                        if dxh * dxh + dyh * dyh <= hr * hr + 1e-6 {
+                            z_bt = z_bt.max(hz_cav);
+                        }
+                    }
+                    if z_bt.is_finite() {
+                        bt[row + ix] = z_bt;
+                        any_bt = true;
+                    }
+                }
+            }
+        }
+        (
+            inh_outer,
+            inh_z_split,
+            bottom_pockets,
+            through_holes,
+            through_pockets,
+            bt,
+            any_bt,
+        )
+    } else {
+        (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+    };
+
     let mut heights = vec![stock_max[2]; nx * ny];
     // Optional polygonal stock mask: cells outside polygon start at stock_min[2] (empty air)
     if let Some(stock_poly) = extract_stock_polygon(prog) {
@@ -1400,10 +1718,26 @@ fn simulate_mill_setup(
             }
         }
     }
+    // Immediately expose any Op 1 through-cuts that already break through the Op 2 top surface
+    // (e.g., when there is no carrier tab above z=0, or bores drilled all the way through the tab).
+    if has_breakthrough {
+        for i in 0..heights.len() {
+            if breakthrough_z[i].is_finite() && heights[i] <= breakthrough_z[i] + 0.05 {
+                heights[i] = stock_min[2];
+            }
+        }
+    }
     let initial_z_b64 = encode_heights_b64(&heights);
+    let breakthrough_z_b64 = if has_breakthrough {
+        let encoded_vals: Vec<f64> = breakthrough_z
+            .iter()
+            .map(|&v| if v.is_finite() { v } else { (i16::MIN as f64) * HEIGHT_SCALE_MM })
+            .collect();
+        Some(encode_heights_b64(&encoded_vals))
+    } else {
+        None
+    };
 
-    let jaw_top_z = q_val(exp_setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
-    let parallels_top_z = q_val(exp_setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
     let workholding_type = exp_setup
         .workholding
         .get("type")
@@ -1770,6 +2104,11 @@ fn simulate_mill_setup(
                 from_tool_axis: None,
                 rotary_deg: None,
                 work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
             });
             continue;
         }
@@ -2098,6 +2437,22 @@ fn simulate_mill_setup(
                     py = ny_p;
                     pz = nz_p;
                 }
+                if has_breakthrough {
+                    apply_breakthrough_bbox(
+                        &mut heights,
+                        &breakthrough_z,
+                        stock_min,
+                        dx,
+                        dy,
+                        nx,
+                        ny,
+                        acx - hr - tool_r,
+                        acx + hr + tool_r,
+                        acy - hr - tool_r,
+                        acy + hr + tool_r,
+                        z_floor,
+                    );
+                }
             } else {
                 carve_shaped_capsule(
                     &mut heights,
@@ -2114,6 +2469,38 @@ fn simulate_mill_setup(
                     next_z,
                     tool_r,
                     tip_shape,
+                    z_floor,
+                );
+                if has_breakthrough {
+                    apply_breakthrough_bbox(
+                        &mut heights,
+                        &breakthrough_z,
+                        stock_min,
+                        dx,
+                        dy,
+                        nx,
+                        ny,
+                        cur_x.min(next_x) - tool_r,
+                        cur_x.max(next_x) + tool_r,
+                        cur_y.min(next_y) - tool_r,
+                        cur_y.max(next_y) + tool_r,
+                        z_floor,
+                    );
+                }
+            }
+            if has_breakthrough && matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+                apply_breakthrough_bbox(
+                    &mut heights,
+                    &breakthrough_z,
+                    stock_min,
+                    dx,
+                    dy,
+                    nx,
+                    ny,
+                    next_x - tool_r,
+                    next_x + tool_r,
+                    next_y - tool_r,
+                    next_y + tool_r,
                     z_floor,
                 );
             }
@@ -2153,6 +2540,11 @@ fn simulate_mill_setup(
             from_tool_axis: None,
             rotary_deg: None,
             work_plane: None,
+            tailstock_state: None,
+            tailstock_z: None,
+            mode: None,
+            controller_code: None,
+            is_checkpoint: None,
         });
 
         cur_x = next_x;
@@ -2189,56 +2581,6 @@ fn simulate_mill_setup(
     } else {
         ("block".to_string(), None)
     };
-    let (inherited_outer, inherited_z_split, inherited_bottom_pockets, inherited_through_holes) =
-        if let Some(pg) = prev_geom {
-            let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
-                .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
-                .unwrap_or_else(|| stock_min[2].abs().max(1.0));
-            let inh_outer = pg.outer.as_ref().map(|c| flip_cad_contour(c, flip_mode));
-            let inh_z_split = if inh_outer.is_some() { Some(0.0) } else { None };
-            let mut bottom_pockets = Vec::new();
-            let mut through_holes: Vec<CadInheritedHole> = Vec::new();
-            for (bnd, isls, z_top, z_bot) in &pg.pockets {
-                let depth = (z_top - z_bot).max(0.0);
-                if depth >= part_h - 0.1 {
-                    if let CadContour2D::Circle { cx, cy, dia } = bnd {
-                        if isls.is_empty() {
-                            let (fx, fy) = flip_xy(*cx, *cy, flip_mode);
-                            through_holes.push(CadInheritedHole {
-                                x: r2(fx),
-                                y: r2(fy),
-                                dia: r2(*dia),
-                            });
-                        }
-                    }
-                } else if depth > 0.1 {
-                    bottom_pockets.push(CadInheritedPocket {
-                        boundary: flip_cad_contour(bnd, flip_mode),
-                        islands: isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect(),
-                        z_bottom: r2(-part_h),
-                        z_top: r2(-part_h + depth),
-                    });
-                }
-            }
-            for &(hx, hy, dia, depth) in &pg.holes {
-                if depth >= part_h - 0.1 {
-                    let (fx, fy) = flip_xy(hx, hy, flip_mode);
-                    let dup = through_holes
-                        .iter()
-                        .any(|h| (h.x - fx).abs() < 0.2 && (h.y - fy).abs() < 0.2);
-                    if !dup {
-                        through_holes.push(CadInheritedHole {
-                            x: r2(fx),
-                            y: r2(fy),
-                            dia: r2(dia),
-                        });
-                    }
-                }
-            }
-            (inh_outer, inh_z_split, bottom_pockets, through_holes)
-        } else {
-            (None, None, Vec::new(), Vec::new())
-        };
 
     // Summarize finished geometry of this setup for downstream setups
     let fin_geom = summarize_finished_mill_geom(stock_max[2], &cad_events);
@@ -2358,6 +2700,7 @@ fn simulate_mill_setup(
         inherited_z_split,
         inherited_bottom_pockets,
         inherited_through_holes,
+        inherited_through_pockets,
     };
 
     let sim_out = SetupSimulation {
@@ -2377,6 +2720,7 @@ fn simulate_mill_setup(
             height_scale: HEIGHT_SCALE_MM,
             initial_z_b64,
             final_z_b64,
+            breakthrough_z_b64,
             jaw_top_z_mm: jaw_top_z.map(r2),
             parallels_top_z_mm: parallels_top_z.map(r2),
             workholding_type,
@@ -2520,13 +2864,119 @@ fn flip_cad_contour(c: &CadContour2D, flip: &str) -> CadContour2D {
     }
 }
 
+fn point_in_cad_contour(x: f64, y: f64, c: &CadContour2D) -> bool {
+    match c {
+        CadContour2D::Circle { cx, cy, dia } => {
+            let r = dia * 0.5;
+            let dx = x - cx;
+            let dy = y - cy;
+            dx * dx + dy * dy <= r * r + 1e-6
+        }
+        CadContour2D::Rect {
+            cx,
+            cy,
+            w,
+            h,
+            corner_rad,
+        } => {
+            let hx = (w * 0.5).max(0.0);
+            let hy = (h * 0.5).max(0.0);
+            let r = corner_rad.clamp(0.0, hx.min(hy));
+            let ax = (x - cx).abs();
+            let ay = (y - cy).abs();
+            if ax > hx + 1e-6 || ay > hy + 1e-6 {
+                return false;
+            }
+            if r <= 1e-6 {
+                return true;
+            }
+            let ix = (ax - (hx - r)).max(0.0);
+            let iy = (ay - (hy - r)).max(0.0);
+            ix * ix + iy * iy <= r * r + 1e-6
+        }
+        CadContour2D::Polygon { pts } => {
+            let n = pts.len();
+            if n < 3 {
+                return false;
+            }
+            let mut inside = false;
+            let mut j = n - 1;
+            for i in 0..n {
+                let xi = pts[i][0];
+                let yi = pts[i][1];
+                let xj = pts[j][0];
+                let yj = pts[j][1];
+                if ((yi > y) != (yj > y))
+                    && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-18) + xi)
+                {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        }
+    }
+}
+
+fn cad_contour_area(c: &CadContour2D) -> f64 {
+    match c {
+        CadContour2D::Circle { dia, .. } => std::f64::consts::PI * (dia * 0.5).powi(2),
+        CadContour2D::Rect { w, h, .. } => (w * h).abs(),
+        CadContour2D::Polygon { pts } => {
+            if pts.len() < 3 {
+                return 0.0;
+            }
+            let mut sum = 0.0;
+            let n = pts.len();
+            for i in 0..n {
+                let j = (i + 1) % n;
+                sum += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
+            }
+            0.5 * sum.abs()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_breakthrough_bbox(
+    heights: &mut [f64],
+    breakthrough_z: &[f64],
+    stock_min: [f64; 3],
+    dx: f64,
+    dy: f64,
+    nx: usize,
+    ny: usize,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+    z_floor: f64,
+) {
+    let ix0 = (((x_lo - stock_min[0]) / dx).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
+    let ix1 = (((x_hi - stock_min[0]) / dx).ceil() as isize).clamp(0, (nx - 1) as isize) as usize;
+    let iy0 = (((y_lo - stock_min[1]) / dy).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+    let iy1 = (((y_hi - stock_min[1]) / dy).ceil() as isize).clamp(0, (ny - 1) as isize) as usize;
+    for iy in iy0..=iy1 {
+        let row = iy * nx;
+        for ix in ix0..=ix1 {
+            let idx = row + ix;
+            let bt = breakthrough_z[idx];
+            if bt.is_finite() && heights[idx] <= bt + 0.05 {
+                heights[idx] = z_floor;
+            }
+        }
+    }
+}
+
 fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> FinishedMillSetupGeom {
     let mut outer: Option<CadContour2D> = None;
+    let mut outer_area: f64 = -1.0;
+    let mut outer_z_bottom: Option<f64> = None;
     let mut final_top_z = initial_z_top;
     // Preserve pocket insertion order while deduplicating by boundary JSON
     let mut pocket_order: Vec<String> = Vec::new();
     let mut pocket_map: HashMap<String, (CadContour2D, Vec<CadContour2D>, f64, f64)> = HashMap::new();
-    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64)> = HashMap::new();
+    let mut hole_map: HashMap<(i64, i64), (f64, f64, f64, f64, f64)> = HashMap::new();
 
     for ev in events {
         match ev {
@@ -2535,8 +2985,18 @@ fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> 
                     final_top_z = *z_new;
                 }
             }
-            CadMillEvent::OuterProfile { contour, .. } => {
-                outer = Some(contour.clone());
+            CadMillEvent::OuterProfile {
+                contour, z_bottom, ..
+            } => {
+                let area = cad_contour_area(contour);
+                let same_contour = outer.as_ref().is_some_and(|prev| prev == contour);
+                if same_contour {
+                    outer_z_bottom = Some(outer_z_bottom.map_or(*z_bottom, |p| p.min(*z_bottom)));
+                } else if area >= outer_area - 1e-3 {
+                    outer = Some(contour.clone());
+                    outer_area = area;
+                    outer_z_bottom = Some(*z_bottom);
+                }
             }
             CadMillEvent::Pocket {
                 boundary,
@@ -2560,20 +3020,23 @@ fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> 
             CadMillEvent::Hole {
                 x,
                 y,
+                z_top,
                 depth,
                 dia,
                 hole_kind,
                 ..
             } => {
                 if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap") {
+                    let z_bot = *z_top - *depth;
                     let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
                     hole_map
                         .entry(key)
                         .and_modify(|e| {
                             e.2 = e.2.max(*dia);
                             e.3 = e.3.max(*depth);
+                            e.4 = e.4.min(z_bot);
                         })
-                        .or_insert((*x, *y, *dia, *depth));
+                        .or_insert((*x, *y, *dia, *depth, z_bot));
                 }
             }
             _ => {}
@@ -2584,11 +3047,12 @@ fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> 
         .into_iter()
         .filter_map(|k| pocket_map.remove(&k))
         .collect();
-    let mut holes: Vec<(f64, f64, f64, f64)> = hole_map.into_values().collect();
+    let mut holes: Vec<(f64, f64, f64, f64, f64)> = hole_map.into_values().collect();
     holes.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     FinishedMillSetupGeom {
         outer,
+        outer_z_bottom,
         pockets,
         holes,
         removed_top_alw: (initial_z_top - final_top_z).max(0.0),

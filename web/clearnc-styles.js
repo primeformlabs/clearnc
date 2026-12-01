@@ -1728,6 +1728,73 @@ export const STUDIO_CSS = /* css */ `
   font-size: 10px;
   font-weight: 700;
 }
+.viz-hud-tailstock {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+.viz-ts-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.viz-ts-pill .viz-ts-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.viz-ts-pill.is-engaged {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #34d399;
+}
+.studio-root[data-theme="light"] .viz-ts-pill.is-engaged {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.14);
+}
+.viz-ts-pill.is-moving {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #38bdf8;
+}
+.studio-root[data-theme="light"] .viz-ts-pill.is-moving {
+  color: #0369a1;
+}
+.viz-ts-pill.is-manual {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.62);
+  color: #fbbf24;
+}
+.studio-root[data-theme="light"] .viz-ts-pill.is-manual {
+  color: #b45309;
+}
+.viz-ts-pill.is-collision {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: #ef4444;
+  color: #f87171;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.45);
+}
+.studio-root[data-theme="light"] .viz-ts-pill.is-collision {
+  color: #dc2626;
+}
+.viz-ts-meta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
 .viz-hud-bl {
   bottom: 10px;
   left: 10px;
@@ -2033,6 +2100,31 @@ export const STUDIO_CSS = /* css */ `
   background: #818cf8;
   box-shadow: 0 0 6px rgba(129, 140, 248, 0.85);
 }
+.viz-mark.tailstock-engage,
+.viz-mark.tailstock-retract {
+  width: 6px;
+  height: 15px;
+  border-radius: 2px;
+  z-index: 3;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.viz-mark.tailstock-engage {
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.85);
+}
+.viz-mark.tailstock-engage.is-manual {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
+}
+.viz-mark.tailstock-retract {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.85);
+}
+.viz-mark.tailstock-engage:hover,
+.viz-mark.tailstock-retract:hover {
+  transform: translate(-50%, -50%) scaleY(1.22);
+}
 
 .viz-controls {
   padding: 8px 10px;
@@ -2065,7 +2157,7 @@ export const STUDIO_CSS = /* css */ `
   position: absolute;
   inset: 0 7px;
   pointer-events: none;
-  z-index: 1;
+  z-index: 3;
 }
 .viz-mark {
   position: absolute;

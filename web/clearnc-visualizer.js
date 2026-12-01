@@ -11,7 +11,8 @@ import {
   buildCadMillMesh,
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
-} from './clearnc-cad.js?v=0.14.0';
+  buildLathe3DTailstockMesh,
+} from './clearnc-cad.js?v=0.14.1';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -19,6 +20,11 @@ function clamp(v, lo, hi) {
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+function smoothstep(t) {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
 }
 
 /**
@@ -185,22 +191,53 @@ function buildSolidHeightMesh(heights, M) {
   const dy = (yMax - yMin) / ny;
   const zSpan = Math.max(1.0, zMax - zMin);
   const wallThresh = 0.02;
+  const voidThresh = zMin + 0.04;
   const slopeClamp = Math.max(dx, dy) * 2.1; // > ~64 deg treated as vertical cliff, not slope
 
+  const isSolid = (idx) => heights[idx] > voidThresh;
+
   // Pass 1: count quads so we allocate one exact Float32Array with zero GC churn
-  let quadCount = nx * ny + 1; // top faces + bottom base
-  quadCount += 2 * nx + 2 * ny; // outer perimeter skirts
+  // Void cells (z <= zMin + 0.04: through-holes, through-slots, trimmed outer profiles)
+  // are omitted so openings and cut-out silhouettes render cleanly as true open voids!
+  let quadCount = 0;
   for (let iy = 0; iy < ny; iy++) {
     const row = iy * nx;
+    let inBottomRun = false;
     for (let ix = 0; ix < nx; ix++) {
-      const z = heights[row + ix];
-      if (ix + 1 < nx && Math.abs(z - heights[row + ix + 1]) > wallThresh) quadCount++;
-      if (iy + 1 < ny && Math.abs(z - heights[row + nx + ix]) > wallThresh) quadCount++;
+      const idx = row + ix;
+      if (!isSolid(idx)) {
+        if (inBottomRun) {
+          quadCount++;
+          inBottomRun = false;
+        }
+        continue;
+      }
+      const z = heights[idx];
+      quadCount++; // top quad
+      if (!inBottomRun) inBottomRun = true;
+
+      // -X exposed or through-wall
+      if (ix === 0 || !isSolid(idx - 1)) quadCount++;
+      // +X exposed/through-wall or interior step-wall
+      if (ix + 1 === nx || !isSolid(idx + 1)) {
+        quadCount++;
+      } else if (Math.abs(z - heights[idx + 1]) > wallThresh) {
+        quadCount++;
+      }
+      // -Y exposed or through-wall
+      if (iy === 0 || !isSolid(idx - nx)) quadCount++;
+      // +Y exposed/through-wall or interior step-wall
+      if (iy + 1 === ny || !isSolid(idx + nx)) {
+        quadCount++;
+      } else if (Math.abs(z - heights[idx + nx]) > wallThresh) {
+        quadCount++;
+      }
     }
+    if (inBottomRun) quadCount++;
   }
 
   // 6 vertices per quad, 9 floats per vertex
-  const buf = new Float32Array(quadCount * 6 * 9);
+  const buf = new Float32Array(Math.max(1, quadCount) * 6 * 9);
   let ptr = 0;
 
   const pushTri = (ax, ay, az, bx, by, bz, cx, cy, cz, nmx, nmy, nmz, r, g, b) => {
@@ -225,10 +262,6 @@ function buildSolidHeightMesh(heights, M) {
   // Brushed CNC-machined aluminum/steel color palette
   const topColor = (z, nZ) => {
     const normZ = clamp((z - zMin) / zSpan, 0, 1);
-    if (z <= zMin + 0.04) {
-      // Through-hole / base bottom: dark steel shadow
-      return [0.23, 0.30, 0.38];
-    }
     if (nZ < 0.94 && nZ > 0.30) {
       // 45° chamfer / 118° drill cone / sloped bevel: crisp bright specular silver-ice
       return [0.80, 0.89, 0.96];
@@ -255,22 +288,40 @@ function buildSolidHeightMesh(heights, M) {
 
   const skirtR = 0.38, skirtG = 0.44, skirtB = 0.51;
 
-  // Pass 2: emit cell tops + interior vertical walls
+  // Pass 2: emit solid cell tops, exposed/through walls, interior step walls, and greedy-merged bottom runs
   for (let iy = 0; iy < ny; iy++) {
     const row = iy * nx;
     const y0 = yMin + iy * dy;
     const y1 = y0 + dy;
+    let botRunStart = -1;
 
     for (let ix = 0; ix < nx; ix++) {
-      const z = heights[row + ix];
+      const idx = row + ix;
+      if (!isSolid(idx)) {
+        if (botRunStart >= 0) {
+          const rx0 = xMin + botRunStart * dx;
+          const rx1 = xMin + ix * dx;
+          pushQuad(rx0, y1, zMin, rx1, y1, zMin, rx1, y0, zMin, rx0, y0, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
+          botRunStart = -1;
+        }
+        continue;
+      }
+      if (botRunStart < 0) botRunStart = ix;
+
+      const z = heights[idx];
       const x0 = xMin + ix * dx;
       const x1 = x0 + dx;
 
-      // Compute smooth bevel/cone normal while ignoring steep vertical cliff edges
-      const zL = ix > 0 ? heights[row + ix - 1] : z;
-      const zR = ix + 1 < nx ? heights[row + ix + 1] : z;
-      const zD = iy > 0 ? heights[row - nx + ix] : z;
-      const zU = iy + 1 < ny ? heights[row + nx + ix] : z;
+      // Compute smooth bevel/cone normal while ignoring steep vertical cliffs & open voids
+      const solidL = ix > 0 && isSolid(idx - 1);
+      const solidR = ix + 1 < nx && isSolid(idx + 1);
+      const solidD = iy > 0 && isSolid(idx - nx);
+      const solidU = iy + 1 < ny && isSolid(idx + nx);
+
+      const zL = solidL ? heights[idx - 1] : z;
+      const zR = solidR ? heights[idx + 1] : z;
+      const zD = solidD ? heights[idx - nx] : z;
+      const zU = solidU ? heights[idx + nx] : z;
 
       let gx = 0;
       const dL = z - zL;
@@ -295,68 +346,63 @@ function buildSolidHeightMesh(heights, M) {
       // Cell top quad (+Z winding)
       pushQuad(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z, nmx, nmy, nmz, tr, tg, tb);
 
-      // Vertical step wall along +X boundary
-      if (ix + 1 < nx) {
-        const zn = heights[row + ix + 1];
+      // West (-X) outer billet skirt OR through-cut wall
+      if (!solidL) {
+        const [wr, wg, wb] = ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        pushQuad(x0, y1, zMin, x0, y0, zMin, x0, y0, z, x0, y1, z, -1, 0, 0, wr, wg, wb);
+      }
+
+      // East (+X) outer billet skirt, through-cut wall, OR interior step wall
+      if (!solidR) {
+        const [wr, wg, wb] = ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        pushQuad(x1, y0, zMin, x1, y1, zMin, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
+      } else {
+        const zn = heights[idx + 1];
         const dz = z - zn;
         if (Math.abs(dz) > wallThresh) {
           const zLo = dz > 0 ? zn : z;
           const zHi = dz > 0 ? z : zn;
           const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
           if (dz > 0) {
-            // Faces +X
             pushQuad(x1, y0, zLo, x1, y1, zLo, x1, y1, zHi, x1, y0, zHi, 1, 0, 0, wr, wg, wb);
           } else {
-            // Faces -X
             pushQuad(x1, y1, zLo, x1, y0, zLo, x1, y0, zHi, x1, y1, zHi, -1, 0, 0, wr, wg, wb);
           }
         }
       }
 
-      // Vertical step wall along +Y boundary
-      if (iy + 1 < ny) {
-        const zn = heights[row + nx + ix];
+      // South (-Y) outer billet skirt OR through-cut wall
+      if (!solidD) {
+        const [wr, wg, wb] = iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        pushQuad(x0, y0, zMin, x1, y0, zMin, x1, y0, z, x0, y0, z, 0, -1, 0, wr, wg, wb);
+      }
+
+      // North (+Y) outer billet skirt, through-cut wall, OR interior step wall
+      if (!solidU) {
+        const [wr, wg, wb] = iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        pushQuad(x1, y1, zMin, x0, y1, zMin, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
+      } else {
+        const zn = heights[idx + nx];
         const dz = z - zn;
         if (Math.abs(dz) > wallThresh) {
           const zLo = dz > 0 ? zn : z;
           const zHi = dz > 0 ? z : zn;
           const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
           if (dz > 0) {
-            // Faces +Y
             pushQuad(x1, y1, zLo, x0, y1, zLo, x0, y1, zHi, x1, y1, zHi, 0, 1, 0, wr, wg, wb);
           } else {
-            // Faces -Y
             pushQuad(x0, y1, zLo, x1, y1, zLo, x1, y1, zHi, x0, y1, zHi, 0, -1, 0, wr, wg, wb);
           }
         }
       }
     }
-  }
 
-  // Pass 3: solid outer billet perimeter skirts
-  for (let ix = 0; ix < nx; ix++) {
-    const x0 = xMin + ix * dx;
-    const x1 = x0 + dx;
-    // South edge (y = yMin, normal -Y)
-    const zS = heights[ix];
-    pushQuad(x0, yMin, zMin, x1, yMin, zMin, x1, yMin, zS, x0, yMin, zS, 0, -1, 0, skirtR, skirtG, skirtB);
-    // North edge (y = yMax, normal +Y)
-    const zN = heights[(ny - 1) * nx + ix];
-    pushQuad(x1, yMax, zMin, x0, yMax, zMin, x0, yMax, zN, x1, yMax, zN, 0, 1, 0, skirtR, skirtG, skirtB);
+    if (botRunStart >= 0) {
+      const rx0 = xMin + botRunStart * dx;
+      const rx1 = xMax;
+      pushQuad(rx0, y1, zMin, rx1, y1, zMin, rx1, y0, zMin, rx0, y0, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
+    }
   }
-  for (let iy = 0; iy < ny; iy++) {
-    const y0 = yMin + iy * dy;
-    const y1 = y0 + dy;
-    // West edge (x = xMin, normal -X)
-    const zW = heights[iy * nx];
-    pushQuad(xMin, y1, zMin, xMin, y0, zMin, xMin, y0, zW, xMin, y1, zW, -1, 0, 0, skirtR, skirtG, skirtB);
-    // East edge (x = xMax, normal +X)
-    const zE = heights[iy * nx + (nx - 1)];
-    pushQuad(xMax, y0, zMin, xMax, y1, zMin, xMax, y1, zE, xMax, y0, zE, 1, 0, 0, skirtR, skirtG, skirtB);
-  }
-
-  // Bottom base face (z = zMin, normal -Z)
-  pushQuad(x0Safe(xMin), yMax, zMin, xMax, yMax, zMin, xMax, yMin, zMin, xMin, yMin, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
 
   return {
     data: ptr === buf.length ? buf : buf.subarray(0, ptr),
@@ -1414,6 +1460,7 @@ export class ClearNCVisualizer {
     this._rafId = null;
     this._lastTs = 0;
     this._pulsePhase = 0;
+    this._tailstockSpinPhase = 0;
     this._lastNotifiedStepKey = null;
 
     // Display toggles
@@ -1530,6 +1577,7 @@ export class ClearNCVisualizer {
             <div class="viz-hud-sub" data-el="hud-sub">Compile a ClearNC program to preview stock &amp; toolpath</div>
             <div class="viz-hud-coords" data-el="hud-coords"></div>
             <div class="viz-hud-rotary" data-el="hud-rotary" style="display:none;"></div>
+            <div class="viz-hud-tailstock" data-el="hud-tailstock" style="display:none;"></div>
           </div>
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
@@ -1606,6 +1654,7 @@ export class ClearNCVisualizer {
     this.hudSubEl = q('[data-el="hud-sub"]');
     this.hudCoordsEl = q('[data-el="hud-coords"]');
     this.hudRotaryEl = q('[data-el="hud-rotary"]');
+    this.hudTailstockEl = q('[data-el="hud-tailstock"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.gougePillEl = q('[data-el="gouge-pill"]');
@@ -1799,6 +1848,26 @@ export class ClearNCVisualizer {
       }
       this._pendingNextSetupIdx = -1;
       this._dismissedCheckpointSegIdx = -1;
+      this._syncCheckpointPanel();
+      this._notifyCurrentStep();
+      this.render();
+    });
+
+    this.scrubberMarksEl.addEventListener('click', (e) => {
+      const mark = e.target.closest('[data-jump-seg]');
+      if (!mark) return;
+      e.stopPropagation();
+      const targetSeg = Number(mark.dataset.jumpSeg);
+      const setup = this._activeSetup();
+      const total = setup?.segments?.length || 0;
+      if (!Number.isFinite(targetSeg) || total === 0) return;
+      this.pause();
+      // Land cleanly on the target segment so user sees the engage/retract frame & checkpoint callout
+      this.playPos = clamp(targetSeg + 0.01, 0, total);
+      this.scrubberEl.value = String(Math.floor(this.playPos));
+      this._pendingNextSetupIdx = -1;
+      this._dismissedCheckpointSegIdx = -1;
+      this._glFixtureKey = '';
       this._syncCheckpointPanel();
       this._notifyCurrentStep();
       this.render();
@@ -2184,7 +2253,7 @@ export class ClearNCVisualizer {
     const idx = this._activeCheckpointSegIdx >= 0
       ? this._activeCheckpointSegIdx
       : clamp(Math.ceil(this.playPos) - 1, 0, total - 1);
-    if (segs[idx]?.checkpoint) {
+    if (this._getSegmentCheckpoint(setup, idx)) {
       this._confirmedCheckpoints.add(`${this.setupIdx}:${idx}`);
     }
     this._activeCheckpointSegIdx = -1;
@@ -2211,6 +2280,66 @@ export class ClearNCVisualizer {
     this.render();
   }
 
+  _getSegmentCheckpoint(setup, idx) {
+    const segs = setup?.segments || [];
+    if (idx < 0 || idx >= segs.length) return null;
+    const seg = segs[idx];
+    if (!seg) return null;
+    if (seg.checkpoint) return seg.checkpoint;
+
+    // Manual lathe tailstock engage / retract stop (M00 operator checklist)
+    const isTsEngage = seg.kind === 'tailstock_engage';
+    const isTsRetract = seg.kind === 'tailstock_retract';
+    if (isTsEngage || isTsRetract) {
+      const L = setup.lathe;
+      const ev = Array.isArray(L?.tailstock_events)
+        ? L.tailstock_events.find((e) => this._resolveTailstockEventSegIdx(e, segs) === idx)
+        : null;
+      const mode = seg.mode || ev?.mode || (seg.is_checkpoint ? 'manual' : 'auto');
+      const isManual = Boolean(seg.is_checkpoint || mode === 'manual');
+      if (!isManual) return null;
+
+      const cz = Number.isFinite(seg.tailstock_z)
+        ? seg.tailstock_z
+        : (Number.isFinite(ev?.center_z_mm) ? ev.center_z_mm : 0);
+      if (isTsEngage) {
+        return {
+          kind: 'tailstock_manual',
+          title: seg.step_title || 'Manual Tailstock Engage',
+          checklist: [
+            'Verify center-drilled hole is clean and free of chips',
+            `Advance tailstock live center into center hole (Z${cz.toFixed(1)}mm)`,
+            'Verify thrust pressure and lock tailstock quill lever',
+            'Confirm tool & turret clearance before resuming spindle',
+          ],
+          confirm_label: 'Confirm Engaged & Resume',
+        };
+      }
+      return {
+        kind: 'tailstock_manual',
+        title: seg.step_title || 'Manual Tailstock Retract',
+        checklist: [
+          'Unlock tailstock quill lock lever',
+          'Retract tailstock live center & quill cleanly clear of bar (+Z)',
+          'Verify clearance for parting / unload and press Resume',
+        ],
+        confirm_label: 'Confirm Retracted & Resume',
+      };
+    }
+    return null;
+  }
+
+  _resolveTailstockEventSegIdx(ev, segs) {
+    if (!ev) return -1;
+    const n = segs?.length || 0;
+    const raw = ev.segment_index;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return -1;
+    const wantKind = ev.action === 'retract' ? 'tailstock_retract' : 'tailstock_engage';
+    if (raw >= 0 && raw < n && segs[raw]?.kind === wantKind) return raw;
+    if (raw >= 1 && raw - 1 < n && segs[raw - 1]?.kind === wantKind) return raw - 1;
+    return clamp(Math.floor(raw), 0, Math.max(0, n - 1));
+  }
+
   _effectiveFixtureCount(setup, fullCount) {
     const segs = setup?.segments || [];
     const idx = Math.floor(this.playPos);
@@ -2218,7 +2347,7 @@ export class ClearNCVisualizer {
       idx >= 0 &&
       idx < segs.length &&
       fullCount === idx &&
-      segs[idx]?.checkpoint &&
+      this._getSegmentCheckpoint(setup, idx) &&
       !this._confirmedCheckpoints.has(`${this.setupIdx}:${idx}`)
     ) {
       return idx - 1;
@@ -2289,7 +2418,7 @@ export class ClearNCVisualizer {
 
     const idx = clamp(Math.ceil(this.playPos) - 1, 0, segs.length - 1);
     const seg = segs[idx];
-    const cp = seg?.checkpoint || null;
+    const cp = this._getSegmentCheckpoint(setup, idx);
     if (!cp || idx === this._dismissedCheckpointSegIdx) {
       this.cpPanelEl.style.display = 'none';
       this._activeCheckpointSegIdx = -1;
@@ -2365,15 +2494,28 @@ export class ClearNCVisualizer {
     if (!setup || !setup.segments?.length) return;
     this.pause();
     const segs = setup.segments;
-    const stepEnds = [0];
+    const stepEndsSet = new Set([0, segs.length]);
     let curStep = segs[0].step_index;
     for (let i = 0; i < segs.length; i++) {
       if (segs[i].step_index !== curStep) {
-        stepEnds.push(i);
+        stepEndsSet.add(i);
         curStep = segs[i].step_index;
       }
+      if (segs[i].kind === 'tailstock_engage' || segs[i].kind === 'tailstock_retract') {
+        stepEndsSet.add(i);
+        stepEndsSet.add(Math.min(segs.length, i + 1));
+      }
     }
-    stepEnds.push(segs.length);
+    if (Array.isArray(setup.lathe?.tailstock_events)) {
+      for (const ev of setup.lathe.tailstock_events) {
+        const ei = this._resolveTailstockEventSegIdx(ev, segs);
+        if (ei >= 0) {
+          stepEndsSet.add(ei);
+          stepEndsSet.add(Math.min(segs.length, ei + 1));
+        }
+      }
+    }
+    const stepEnds = Array.from(stepEndsSet).sort((a, b) => a - b);
 
     const cur = Math.round(this.playPos);
     if (delta > 0) {
@@ -2382,6 +2524,17 @@ export class ClearNCVisualizer {
     } else {
       const prevs = stepEnds.filter((p) => p < cur);
       this.playPos = prevs.length > 0 ? prevs[prevs.length - 1] : 0;
+    }
+    // If stepping right onto a tailstock event or manual checkpoint segment, nudge +0.01 so activeIdx & panel sync cleanly
+    const landIdx = Math.floor(this.playPos);
+    if (
+      landIdx < segs.length &&
+      this.playPos === landIdx &&
+      (segs[landIdx]?.kind === 'tailstock_engage' ||
+        segs[landIdx]?.kind === 'tailstock_retract' ||
+        this._getSegmentCheckpoint(setup, landIdx))
+    ) {
+      this.playPos = landIdx + 0.01;
     }
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
@@ -2427,15 +2580,28 @@ export class ClearNCVisualizer {
         const total = segs.length;
         if (total > 0) {
           const prevPos = this.playPos;
-          const baseRate = Math.max(6, Math.min(36, total / 8));
-          const nextPos = prevPos + dt * baseRate * this.speed;
+          const prevSegIdx = clamp(Math.floor(prevPos), 0, total - 1);
+          const curKind = segs[prevSegIdx]?.kind;
+          const isTsTransition = curKind === 'tailstock_engage' || curKind === 'tailstock_retract';
+          const baseRate = isTsTransition ? 1.35 : Math.max(6, Math.min(36, total / 8));
+          let nextPos = prevPos + dt * baseRate * this.speed;
+          // Don't skip past a tailstock transition segment in a single fast tick so the quill visibly glides!
+          if (!isTsTransition) {
+            const scanEnd = Math.min(total - 1, Math.floor(nextPos));
+            for (let k = prevSegIdx + 1; k <= scanEnd; k++) {
+              if (segs[k]?.kind === 'tailstock_engage' || segs[k]?.kind === 'tailstock_retract') {
+                nextPos = k + 0.005;
+                break;
+              }
+            }
+          }
 
           let hitCheckpointIdx = -1;
           if (this.autoPause) {
             const startIdx = Math.max(0, Math.floor(prevPos));
             const endIdx = Math.min(total - 1, Math.floor(nextPos));
             for (let i = startIdx; i <= endIdx; i++) {
-              if (segs[i]?.checkpoint && !this._confirmedCheckpoints.has(`${this.setupIdx}:${i}`)) {
+              if (this._getSegmentCheckpoint(setup, i) && !this._confirmedCheckpoints.has(`${this.setupIdx}:${i}`)) {
                 hitCheckpointIdx = i;
                 break;
               }
@@ -2490,6 +2656,15 @@ export class ClearNCVisualizer {
           needsDraw = true;
         } else {
           this.pause();
+        }
+      }
+
+      // Subtle live-center spindle rotation animation when lathe tailstock is engaged
+      if (this.simulation?.flavor === 'lathe' && this.hostEl.offsetParent !== null) {
+        const activeSetup = this._activeSetup();
+        if (activeSetup?.lathe && (this.playing || this._latheTailstockSpinActive)) {
+          this._tailstockSpinPhase = (this._tailstockSpinPhase + dt * (this.playing ? 6.5 : 2.6)) % (Math.PI * 2);
+          if (this._latheTailstockSpinActive) needsDraw = true;
         }
       }
 
@@ -2601,19 +2776,42 @@ export class ClearNCVisualizer {
 
     if (total > 0 && setup) {
       const marks = [];
+      // Build fast map of tailstock event metadata by segment index
+      const tsMarkByIdx = new Map();
+      if (Array.isArray(setup.lathe?.tailstock_events)) {
+        for (const ev of setup.lathe.tailstock_events) {
+          const ei = this._resolveTailstockEventSegIdx(ev, setup.segments);
+          if (ei >= 0) tsMarkByIdx.set(ei, ev);
+        }
+      }
       let prevStep = null;
       for (let i = 0; i < setup.segments.length; i++) {
         const seg = setup.segments[i];
         const pct = ((i + 1) / total) * 100;
+        const tsEv = tsMarkByIdx.get(i);
+        const isTsEngage = seg.kind === 'tailstock_engage' || tsEv?.action === 'engage';
+        const isTsRetract = seg.kind === 'tailstock_retract' || tsEv?.action === 'retract';
         if (seg.collision) {
           marks.push(`<span class="viz-mark crash" style="left:${pct.toFixed(2)}%" title="Collision at move ${i + 1}"></span>`);
+        } else if (isTsEngage || isTsRetract) {
+          const mode = seg.mode || tsEv?.mode || 'auto';
+          const code = seg.controller_code || tsEv?.controller_code || (mode === 'manual' ? 'M00' : '');
+          const cz = Number.isFinite(seg.tailstock_z) ? seg.tailstock_z : (Number.isFinite(tsEv?.center_z_mm) ? tsEv.center_z_mm : 0);
+          const actionLabel = isTsEngage ? 'Engage Tailstock' : 'Retract Tailstock';
+          const codeTag = code ? ` (${code})` : '';
+          const zTag = isTsEngage ? ` · Z${cz.toFixed(1)}mm` : '';
+          const cls = isTsEngage
+            ? `tailstock-engage${mode === 'manual' ? ' is-manual' : ''}`
+            : 'tailstock-retract';
+          const tip = `${actionLabel}${zTag}${codeTag} — Click to jump`.replace(/"/g, '&quot;');
+          marks.push(`<span class="viz-mark ${cls}" data-jump-seg="${i}" style="left:${pct.toFixed(2)}%" title="${tip}"></span>`);
         } else if (seg.checkpoint) {
           const isGuided = seg.checkpoint.kind === 'guided_capture';
           const isSeed = seg.checkpoint.kind === 'operator_seed';
           const cpTitle = String(seg.checkpoint.title || 'Operator Checkpoint').replace(/"/g, '&quot;');
           const prefix = isSeed ? 'SEED' : isGuided ? '#3006' : 'M00';
           const cls = isSeed ? ' seed' : isGuided ? ' guided' : '';
-          marks.push(`<span class="viz-mark checkpoint${cls}" style="left:${pct.toFixed(2)}%" title="${prefix}: ${cpTitle}"></span>`);
+          marks.push(`<span class="viz-mark checkpoint${cls}" data-jump-seg="${i}" style="left:${pct.toFixed(2)}%" title="${prefix}: ${cpTitle}"></span>`);
         } else if (prevStep !== null && seg.step_index !== prevStep) {
           marks.push(`<span class="viz-mark step" style="left:${((i / total) * 100).toFixed(2)}%"></span>`);
         }
@@ -2696,9 +2894,16 @@ export class ClearNCVisualizer {
     }
   }
 
-  _updateHud(setup, seg, pos, total, extra5x = null) {
+  _updateHud(setup, seg, pos, total, extra5x = null, latheTs = null) {
     this.moveCounterEl.textContent = `${Math.floor(this.playPos)} / ${total}`;
     this.scrubberEl.value = String(Math.floor(this.playPos));
+
+    const hideTailstockHud = () => {
+      if (this.hudTailstockEl) {
+        this.hudTailstockEl.style.display = 'none';
+        this.hudTailstockEl.innerHTML = '';
+      }
+    };
 
     if (!setup) {
       this.hudStepEl.textContent = 'No simulation available';
@@ -2708,6 +2913,7 @@ export class ClearNCVisualizer {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
       }
+      hideTailstockHud();
       return;
     }
 
@@ -2721,6 +2927,11 @@ export class ClearNCVisualizer {
       if (this.hudRotaryEl) {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
+      }
+      if (this.simulation.flavor === 'lathe' && latheTs) {
+        this._renderTailstockHudPill(latheTs);
+      } else {
+        hideTailstockHud();
       }
       return;
     }
@@ -2737,7 +2948,13 @@ export class ClearNCVisualizer {
       const dia = Math.abs(pos[0] * 2);
       this.hudCoordsEl.textContent = `Ø ${dia.toFixed(2)} mm   Z ${pos[2].toFixed(2)} mm`;
       if (this.hudRotaryEl) this.hudRotaryEl.style.display = 'none';
+      if (latheTs) {
+        this._renderTailstockHudPill(latheTs);
+      } else {
+        hideTailstockHud();
+      }
     } else if (setup.mill5 || this.simulation.flavor === 'mill_5axis' || this.simulation.flavor === 'mill_turn') {
+      hideTailstockHud();
       const rot = extra5x?.rotary || seg.rotary_deg || [0, 0, 0];
       const kin = setup.mill5?.kinematics || (this.simulation.flavor === 'mill_turn' ? 'integrex_mill_turn_bc' : 'trunnion_ac');
       const isIntegrex = kin === 'integrex_mill_turn_bc';
@@ -2793,7 +3010,50 @@ export class ClearNCVisualizer {
     } else {
       this.hudCoordsEl.textContent = `X ${pos[0].toFixed(2)}   Y ${pos[1].toFixed(2)}   Z ${pos[2].toFixed(2)} mm`;
       if (this.hudRotaryEl) this.hudRotaryEl.style.display = 'none';
+      hideTailstockHud();
     }
+  }
+
+  _renderTailstockHudPill(ts) {
+    if (!this.hudTailstockEl) return;
+    if (!ts) {
+      this.hudTailstockEl.style.display = 'none';
+      this.hudTailstockEl.innerHTML = '';
+      return;
+    }
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const codeTag = ts.controllerCode ? ` (${ts.controllerCode})` : (ts.mode === 'manual' ? ' (M00)' : '');
+    let cls = 'is-retracted';
+    let label = `TAILSTOCK: RETRACTED`;
+    if (ts.isColliding) {
+      cls = 'is-collision';
+      label = `TAILSTOCK: COLLISION · Z${ts.centerZ.toFixed(1)}mm`;
+    } else if (ts.awaitingManualConfirm) {
+      cls = 'is-manual';
+      label = `TAILSTOCK: MANUAL STOP${codeTag || ' (M00)'}`;
+    } else if (ts.state === 'approaching') {
+      cls = 'is-moving';
+      label = `TAILSTOCK: APPROACHING · Z${ts.tipZ.toFixed(1)}mm${codeTag}`;
+    } else if (ts.state === 'retracting') {
+      cls = 'is-moving';
+      label = `TAILSTOCK: RETRACTING · Z${ts.tipZ.toFixed(1)}mm${codeTag}`;
+    } else if (ts.state === 'engaged') {
+      cls = 'is-engaged';
+      label = `TAILSTOCK: ENGAGED · Z${ts.centerZ.toFixed(1)}mm${codeTag}`;
+    } else {
+      cls = 'is-retracted';
+      label = `TAILSTOCK: RETRACTED${codeTag}`;
+    }
+
+    const metaParts = [];
+    metaParts.push(ts.mode === 'manual' ? 'MANUAL · No OEM M-code' : `AUTO${ts.controllerCode ? ` ${ts.controllerCode}` : ''}`);
+    if (ts.state === 'engaged' && ts.supportedSpan && ts.supportedSpan.lengthMm > 1) {
+      metaParts.push(`Span ${ts.supportedSpan.lengthMm.toFixed(1)}mm`);
+    }
+    this.hudTailstockEl.innerHTML =
+      `<span class="viz-ts-pill ${cls}"><span class="viz-ts-dot"></span>${esc(label)}</span>` +
+      `<span class="viz-ts-meta">${esc(metaParts.join(' · '))}</span>`;
+    this.hudTailstockEl.style.display = 'flex';
   }
 
   /* ===== MASTER RENDER ===== */
@@ -2899,7 +3159,7 @@ export class ClearNCVisualizer {
 
     for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
       const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause') continue;
+      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
       const r0 = Math.abs(s.from[0]);
       const z0 = s.from[2];
       const r1 = Math.abs(s.to[0]);
@@ -2936,6 +3196,439 @@ export class ClearNCVisualizer {
     return res;
   }
 
+  /**
+   * Compute dynamic frame-accurate tailstock state from `tailstock_initial_active` + `tailstock_events`
+   * at fractional playback position `playPos`. NEVER relies on the stale end-of-setup `tailstock_active`
+   * boolean whenever timeline fields are present.
+   */
+  _getLatheTailstockState(setup, playPos, od, id) {
+    const L = setup?.lathe;
+    if (!L) return null;
+    const segs = setup.segments || [];
+    const hasTimeline = Array.isArray(L.tailstock_events) || typeof L.tailstock_initial_active === 'boolean';
+    const events = Array.isArray(L.tailstock_events) ? L.tailstock_events : [];
+
+    // Fallback for legacy JSON without tailstock_events
+    if (!hasTimeline) {
+      if (!L.tailstock_active || L.tailstock_center_z_mm == null) return null;
+    } else if (!L.tailstock_initial_active && events.length === 0) {
+      return null;
+    }
+
+    const stockR = Math.max(8, (L.stock_dia_mm || 40) * 0.5);
+    const zBins = L.z_bins || [];
+    const nBins = zBins.length;
+
+    // Locate current machined front face Z & any center-drilled hole depth at the front face
+    let faceZ = 0.0;
+    let faceIdx = -1;
+    if (nBins > 0 && od && id) {
+      for (let i = nBins - 1; i >= 0; i--) {
+        if (od[i] - id[i] > 0.04) {
+          faceZ = zBins[i];
+          faceIdx = i;
+          break;
+        }
+      }
+    }
+    let centerHoleDepth = 0;
+    if (faceIdx >= 0 && id) {
+      let holeStartZ = null;
+      let holeEndZ = null;
+      for (let i = faceIdx; i >= Math.max(0, faceIdx - 120); i--) {
+        if (id[i] > 0.25 && id[i] < stockR * 0.55) {
+          if (holeStartZ === null) holeStartZ = zBins[i];
+          holeEndZ = zBins[i];
+        } else if (holeStartZ !== null) {
+          break;
+        }
+      }
+      if (holeStartZ !== null && holeEndZ !== null && Math.abs(faceZ - holeStartZ) <= 1.2) {
+        centerHoleDepth = Math.max(0, holeStartZ - holeEndZ);
+      }
+    }
+
+    // Sort timeline events by resolved 0-based segment index
+    const resolvedEvents = events
+      .map((ev) => ({
+        ev,
+        segIdx: this._resolveTailstockEventSegIdx(ev, segs),
+      }))
+      .filter((item) => item.segIdx >= 0)
+      .sort((a, b) => a.segIdx - b.segIdx);
+
+    const firstEngage = resolvedEvents.find((e) => e.ev.action === 'engage')?.ev || null;
+    let centerZ = Number.isFinite(firstEngage?.center_z_mm)
+      ? firstEngage.center_z_mm
+      : (Number.isFinite(L.tailstock_center_z_mm) ? L.tailstock_center_z_mm : faceZ);
+    let retractedBaseZ = Number.isFinite(firstEngage?.retracted_z_mm)
+      ? firstEngage.retracted_z_mm
+      : (Math.max(faceZ, L.z_max_mm || 0) + 46);
+    let mode = firstEngage?.mode || 'auto';
+    let controllerCode = firstEngage?.controller_code || (mode === 'manual' ? 'M00' : '');
+
+    const computeSeatGeom = (cz) => {
+      if (cz <= faceZ + 1.0) {
+        const seatIn = centerHoleDepth > 0.4 ? Math.min(2.6, centerHoleDepth * 0.52) : 0;
+        const seatedTipZ = cz - seatIn;
+        const coneLen = clamp(Math.max(10, stockR * 0.55), 10, 18);
+        return { seatedTipZ, coneLen };
+      }
+      // Extended-point live center: 60° point seats into center hole at faceZ while bearing nose starts at cz
+      const seatIn = centerHoleDepth > 0.4 ? Math.min(2.4, centerHoleDepth * 0.5) : 0;
+      const seatedTipZ = faceZ - seatIn;
+      const coneLen = clamp(Math.max(10, cz - seatedTipZ), 10, 22);
+      return { seatedTipZ, coneLen };
+    };
+
+    const fullCount = Math.floor(playPos);
+    const frac = playPos - fullCount;
+    const fxCount = this._effectiveFixtureCount(setup, fullCount);
+
+    let engaged = hasTimeline ? Boolean(L.tailstock_initial_active) : Boolean(L.tailstock_active);
+    let state = engaged ? 'engaged' : 'retracted';
+    let geom = computeSeatGeom(centerZ);
+    let retractedTipZ = Math.max(retractedBaseZ, geom.seatedTipZ + 38);
+    let tipZ = engaged ? geom.seatedTipZ : retractedTipZ;
+    let awaitingManualConfirm = false;
+
+    for (const { ev, segIdx } of resolvedEvents) {
+      const evCenterZ = Number.isFinite(ev.center_z_mm) ? ev.center_z_mm : centerZ;
+      const evRetractZ = Number.isFinite(ev.retracted_z_mm) ? ev.retracted_z_mm : retractedBaseZ;
+      const evMode = ev.mode || mode || 'auto';
+      const evCode = ev.controller_code || (evMode === 'manual' ? 'M00' : '');
+      const evGeom = computeSeatGeom(evCenterZ);
+      const evRetractTip = Math.max(evRetractZ, evGeom.seatedTipZ + 38);
+
+      const isManualUnconfirmed = Boolean(
+        this._getSegmentCheckpoint(setup, segIdx) &&
+        !this._confirmedCheckpoints.has(`${this.setupIdx}:${segIdx}`)
+      );
+
+      if (fullCount === segIdx && playPos > segIdx && playPos < segIdx + 1) {
+        centerZ = evCenterZ;
+        retractedBaseZ = evRetractZ;
+        geom = evGeom;
+        retractedTipZ = evRetractTip;
+        mode = evMode;
+        controllerCode = evCode;
+
+        if (ev.action === 'engage') {
+          if (isManualUnconfirmed && fxCount < segIdx) {
+            engaged = false;
+            state = 'approaching';
+            awaitingManualConfirm = true;
+            tipZ = lerp(retractedTipZ, geom.seatedTipZ, 0.22);
+          } else {
+            const t = smoothstep(clamp(frac, 0, 1));
+            tipZ = lerp(retractedTipZ, geom.seatedTipZ, t);
+            engaged = t >= 0.96;
+            state = engaged ? 'engaged' : 'approaching';
+          }
+        } else if (ev.action === 'retract') {
+          if (isManualUnconfirmed && fxCount < segIdx) {
+            engaged = true;
+            state = 'retracting';
+            awaitingManualConfirm = true;
+            tipZ = geom.seatedTipZ;
+          } else {
+            const t = smoothstep(clamp(frac, 0, 1));
+            tipZ = lerp(geom.seatedTipZ, retractedTipZ, t);
+            engaged = t < 0.04;
+            state = t >= 0.96 ? 'retracted' : 'retracting';
+          }
+        }
+        break;
+      }
+
+      if (playPos >= segIdx + 1 || (fullCount === segIdx && playPos >= segIdx + 1 - 1e-6)) {
+        centerZ = evCenterZ;
+        retractedBaseZ = evRetractZ;
+        geom = evGeom;
+        retractedTipZ = evRetractTip;
+        mode = evMode;
+        controllerCode = evCode;
+        if (ev.action === 'engage') {
+          engaged = true;
+          state = 'engaged';
+          tipZ = geom.seatedTipZ;
+        } else if (ev.action === 'retract') {
+          engaged = false;
+          state = 'retracted';
+          tipZ = retractedTipZ;
+        }
+      } else {
+        break;
+      }
+    }
+
+    const activeIdx = segs.length > 0 ? clamp(fullCount < segs.length ? fullCount : segs.length - 1, 0, segs.length - 1) : -1;
+    const activeSeg = activeIdx >= 0 ? segs[activeIdx] : null;
+    const gripLen = Math.max(0, L.grip_len_mm || 0);
+    const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
+
+    // Check if the current playback frame has a tailstock collision
+    let isColliding = false;
+    if (activeSeg?.collision) {
+      const setupColls = (this.simulation?.collisions || []).filter(
+        (c) => c.setup_index === setup.setup_index
+      );
+      const matchesTsColl = setupColls.some((c) => {
+        const msg = String(c.message || '').toLowerCase();
+        const isTsMsg = msg.includes('tailstock') || msg.includes('live center');
+        if (!isTsMsg) return false;
+        if (typeof c.segment_index === 'number') {
+          return Math.abs(c.segment_index - activeIdx) <= 1;
+        }
+        return true;
+      });
+      if (matchesTsColl || (engaged && activeSeg.to && activeSeg.to[2] >= centerZ - 0.1)) {
+        isColliding = true;
+      }
+    }
+
+    const spindleRunning = Boolean(
+      state === 'engaged' &&
+      !awaitingManualConfirm &&
+      activeSeg &&
+      activeSeg.kind !== 'pause' &&
+      activeSeg.kind !== 'tailstock_engage' &&
+      activeSeg.kind !== 'tailstock_retract'
+    );
+
+    const noseRad = clamp(stockR * 0.68, Math.max(geom.coneLen * Math.tan(Math.PI / 6) + 2.5, 10), 22);
+    const quillRad = clamp(stockR * 0.82, Math.max(noseRad + 1.5, 13), 26);
+    // Anchor the cast body behind the retracted quill so the quill visually telescopes out!
+    const bodyFrontZ = retractedTipZ + geom.coneLen + 5.5 + 15.0 + 3.0 + 12.0;
+    const bodyLen = clamp(Math.max(38, stockR * 1.9), 34, 64);
+
+    return {
+      state,
+      engaged,
+      tipZ,
+      centerZ,
+      seatedTipZ: geom.seatedTipZ,
+      retractedTipZ,
+      coneLen: geom.coneLen,
+      noseRad,
+      quillRad,
+      bodyFrontZ,
+      bodyLen,
+      stockRad: stockR,
+      mode,
+      controllerCode,
+      awaitingManualConfirm,
+      isColliding,
+      spindleRunning,
+      spinAngle: this._tailstockSpinPhase || 0,
+      supportedSpan: engaged
+        ? { zStart: jawZ1, zEnd: Math.min(faceZ, geom.seatedTipZ + 2.5), lengthMm: Math.max(0, faceZ - jawZ1) }
+        : null,
+    };
+  }
+
+  /**
+   * Draw realistic 2D Section Tailstock assembly:
+   * 60° hardened live-center cone + tapered bearing nose + bearing collar + cylindrical quill + cast tailstock body.
+   */
+  _drawLatheTailstock2D(ctx, ts, toX, toY, originY, isDark) {
+    if (!ts) return;
+    const xTip = ts.tipZ;
+    const coneLen = ts.coneLen;
+    const rCone = coneLen * Math.tan(Math.PI / 6); // exact 60° cone
+    const rNose = ts.noseRad;
+    const rQuill = ts.quillRad;
+    const xConeEnd = xTip + coneLen;
+    const xCollarFront = xConeEnd + 5.5;
+    const xCollarBack = xCollarFront + 15.0;
+    const xQuillStart = xCollarBack + 3.0;
+    const xBodyFront = Math.max(xQuillStart + 10.0, ts.bodyFrontZ);
+    const xBodyBack = xBodyFront + ts.bodyLen;
+    const rBoss = rQuill + 4.5;
+    const rBarrel = rQuill + 6.5;
+
+    const isColl = ts.isColliding;
+    const pulse = 0.5 + 0.5 * Math.sin(this._pulsePhase * 2);
+    const outlineCol = isColl
+      ? (pulse > 0.5 ? '#ef4444' : '#fca5a5')
+      : (ts.engaged ? (isDark ? '#e2e8f0' : '#0f172a') : (isDark ? '#94a3b8' : '#475569'));
+    const accentCol = isColl
+      ? '#ef4444'
+      : ts.awaitingManualConfirm
+        ? '#f59e0b'
+        : ts.engaged
+          ? '#10b981'
+          : '#38bdf8';
+
+    ctx.save();
+    if (isColl) {
+      ctx.shadowColor = 'rgba(239, 68, 68, 0.75)';
+      ctx.shadowBlur = 10 + pulse * 8;
+    }
+
+    // Helper for vertical metallic gradient centered on originY
+    const steelGrad = (r, cEdge, cHi, cMid) => {
+      const g = ctx.createLinearGradient(0, toY(r), 0, toY(-r));
+      g.addColorStop(0, cEdge);
+      g.addColorStop(0.28, cHi);
+      g.addColorStop(0.55, cMid);
+      g.addColorStop(1, cEdge);
+      return g;
+    };
+
+    // 1. Cast-iron Tailstock Body Housing (drawn first behind quill)
+    const bodyGrad = steelGrad(
+      rBarrel,
+      isColl ? '#7f1d1d' : (isDark ? '#1e293b' : '#475569'),
+      isColl ? '#b91c1c' : (isDark ? '#475569' : '#64748b'),
+      isColl ? '#991b1b' : (isDark ? '#334155' : '#475569')
+    );
+    ctx.fillStyle = bodyGrad;
+    ctx.strokeStyle = isColl ? outlineCol : (isDark ? '#64748b' : '#334155');
+    ctx.lineWidth = isColl ? 2.2 : 1.4;
+
+    // Front boss collar
+    const bossX0 = toX(xBodyFront);
+    const bossX1 = toX(xBodyFront + 7);
+    ctx.fillRect(bossX0, toY(rBoss), bossX1 - bossX0, toY(-rBoss) - toY(rBoss));
+    ctx.strokeRect(bossX0, toY(rBoss), bossX1 - bossX0, toY(-rBoss) - toY(rBoss));
+
+    // Main barrel body + lower cast saddle down toward bedways
+    const bX0 = bossX1;
+    const bX1 = toX(xBodyBack);
+    const saddleBotR = -(Math.max(ts.stockRad * 1.5, rBarrel + 12));
+    ctx.beginPath();
+    ctx.moveTo(bX0, toY(rBarrel));
+    ctx.lineTo(bX1, toY(rBarrel));
+    ctx.lineTo(bX1, toY(saddleBotR));
+    ctx.lineTo(bX0, toY(saddleBotR));
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Quill lock lever on top of body
+    const lockX = toX(xBodyFront + 15);
+    const lockY = toY(rBarrel);
+    ctx.fillStyle = accentCol;
+    ctx.fillRect(lockX - 3, lockY - 10, 6, 10);
+    ctx.fillRect(lockX - 2, lockY - 12, 14, 4);
+
+    // 2. Cylindrical Tailstock Quill (telescoping ground chrome barrel)
+    const qX0 = toX(xQuillStart);
+    const qX1 = toX(xBodyFront);
+    ctx.fillStyle = steelGrad(
+      rQuill,
+      isColl ? '#991b1b' : (isDark ? '#475569' : '#64748b'),
+      isColl ? '#f87171' : (isDark ? '#e2e8f0' : '#f1f5f9'),
+      isColl ? '#dc2626' : (isDark ? '#94a3b8' : '#cbd5e1')
+    );
+    ctx.strokeStyle = outlineCol;
+    ctx.lineWidth = isColl ? 2.2 : 1.4;
+    ctx.fillRect(qX0, toY(rQuill), Math.max(1, qX1 - qX0), toY(-rQuill) - toY(rQuill));
+    ctx.strokeRect(qX0, toY(rQuill), Math.max(1, qX1 - qX0), toY(-rQuill) - toY(rQuill));
+
+    // 10mm quill graduation marks so sliding motion reads crisply
+    ctx.save();
+    ctx.strokeStyle = isDark ? 'rgba(15, 23, 42, 0.55)' : 'rgba(15, 23, 42, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let gz = xQuillStart + 8; gz < xBodyFront - 3; gz += 10) {
+      const gx = toX(gz);
+      ctx.moveTo(gx, toY(rQuill * 0.72));
+      ctx.lineTo(gx, toY(-rQuill * 0.72));
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // 3. Bearing Collar & Tapered Nose Seal
+    ctx.fillStyle = steelGrad(
+      rNose,
+      isColl ? '#991b1b' : (isDark ? '#334155' : '#475569'),
+      isColl ? '#fca5a5' : (isDark ? '#cbd5e1' : '#e2e8f0'),
+      isColl ? '#ef4444' : (isDark ? '#64748b' : '#94a3b8')
+    );
+    ctx.strokeStyle = outlineCol;
+    ctx.lineWidth = isColl ? 2.3 : 1.5;
+    ctx.beginPath();
+    ctx.moveTo(toX(xConeEnd), toY(rCone));
+    ctx.lineTo(toX(xCollarFront), toY(rNose));
+    ctx.lineTo(toX(xCollarBack), toY(rNose));
+    ctx.lineTo(toX(xQuillStart), toY(rQuill));
+    ctx.lineTo(toX(xQuillStart), toY(-rQuill));
+    ctx.lineTo(toX(xCollarBack), toY(-rNose));
+    ctx.lineTo(toX(xCollarFront), toY(-rNose));
+    ctx.lineTo(toX(xConeEnd), toY(-rCone));
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Accent bearing seal band on collar
+    const bandX0 = toX(xCollarFront + 1.8);
+    const bandX1 = toX(xCollarFront + 4.4);
+    ctx.fillStyle = accentCol;
+    ctx.fillRect(bandX0, toY(rNose), Math.max(2, bandX1 - bandX0), toY(-rNose) - toY(rNose));
+
+    // 4. 60° Hardened Live-Center Cone (tip at xTip seated in center hole!)
+    ctx.fillStyle = steelGrad(
+      Math.max(rCone, 4),
+      isColl ? '#b91c1c' : (isDark ? '#64748b' : '#64748b'),
+      isColl ? '#fecaca' : '#f8fafc',
+      isColl ? '#ef4444' : (isDark ? '#cbd5e1' : '#e2e8f0')
+    );
+    ctx.strokeStyle = isColl ? '#ef4444' : (ts.engaged ? accentCol : outlineCol);
+    ctx.lineWidth = isColl ? 2.5 : 1.6;
+    ctx.beginPath();
+    ctx.moveTo(toX(xTip), originY);
+    ctx.lineTo(toX(xConeEnd), toY(rCone));
+    ctx.lineTo(toX(xConeEnd), toY(-rCone));
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Visual live-center rotation cue when engaged & spindle running (moving phase stripes on cone)
+    if (ts.engaged && ts.spindleRunning) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(toX(xTip), originY);
+      ctx.lineTo(toX(xConeEnd), toY(rCone));
+      ctx.lineTo(toX(xConeEnd), toY(-rCone));
+      ctx.closePath();
+      ctx.clip();
+
+      const phase = ((ts.spinAngle || 0) / (Math.PI * 2)) % 1;
+      ctx.strokeStyle = isColl ? 'rgba(255,255,255,0.75)' : 'rgba(56, 189, 248, 0.75)';
+      ctx.lineWidth = 1.25;
+      for (let k = -1; k <= 2; k++) {
+        const u = ((k + phase) / 2) * 2 - 1; // -1..+1 across cone radius
+        const yOff = Math.sin(u * Math.PI * 0.5) * rCone;
+        ctx.beginPath();
+        ctx.moveTo(toX(xTip + coneLen * 0.25), toY(yOff * 0.28));
+        ctx.lineTo(toX(xConeEnd), toY(yOff));
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 5. Crisp 2D Label above live center / quill
+    ctx.shadowBlur = 0;
+    const tagText = isColl
+      ? 'TAILSTOCK COLLISION'
+      : ts.awaitingManualConfirm
+        ? 'TAILSTOCK · MANUAL M00'
+        : ts.state === 'approaching'
+          ? 'LIVE CENTER · APPROACHING'
+          : ts.state === 'retracting'
+            ? 'LIVE CENTER · RETRACTING'
+            : ts.engaged
+              ? `LIVE CENTER · ENGAGED${ts.controllerCode ? ` (${ts.controllerCode})` : ''}`
+              : 'LIVE CENTER · RETRACTED';
+    ctx.fillStyle = accentCol;
+    ctx.font = '600 10px monospace';
+    ctx.fillText(tagText, toX(xConeEnd) - 4, toY(rBarrel) - 16);
+
+    ctx.restore();
+  }
+
   _renderLathe(ctx, W, H, setup, isDark) {
     const L = setup.lathe;
     const segs = setup.segments || [];
@@ -2957,7 +3650,11 @@ export class ClearNCVisualizer {
       ];
     }
 
-    this._updateHud(setup, activeSeg, toolPos, total);
+    const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
+    const ts = this._getLatheTailstockState(setup, this.playPos, od, id);
+    this._latheTailstockSpinActive = Boolean(ts && ts.state === 'engaged' && ts.spindleRunning);
+
+    this._updateHud(setup, activeSeg, toolPos, total, null, ts);
 
     const gripLen = Math.max(0, L.grip_len_mm || 0);
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
@@ -2966,8 +3663,10 @@ export class ClearNCVisualizer {
     const jawOuterR = stockR + Math.max(16, stockR * 0.65);
 
     const zLeft = Math.min(jawZ0 - 8, L.z_min_mm - 8);
-    const zRight = Math.max(L.z_max_mm + 18, 20);
-    const maxR = Math.max(jawOuterR + 8, 36);
+    const zRight = ts
+      ? Math.max(L.z_max_mm + 24, ts.bodyFrontZ + ts.bodyLen * 0.72)
+      : Math.max(L.z_max_mm + 18, 20);
+    const maxR = Math.max(jawOuterR + 10, ts ? ts.quillRad + 22 : 36, 36);
 
     const spanZ = Math.max(20, zRight - zLeft);
     const spanR = maxR * 2.15;
@@ -3024,7 +3723,6 @@ export class ClearNCVisualizer {
     }
 
     // 3. Crisp machined turned steel cross-section (extends cleanly inside the chuck jaws!)
-    const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
     const zBins = L.z_bins;
     if (zBins && zBins.length > 1) {
       const drawHalf = (sign) => {
@@ -3140,23 +3838,72 @@ export class ClearNCVisualizer {
       ctx.fillStyle = '#fb923c';
       ctx.font = '600 10.5px monospace';
       ctx.fillText('CHUCK JAWS', toX(jawZ0) + 2, toY(jawOuterR) - 5);
+
+      // Clean grip length & chuck stick-out dimension callouts beneath lower jaw
+      const dimY = toY(-jawOuterR) + 16;
+      const stickOutMm = Number.isFinite(L.stick_out_mm)
+        ? L.stick_out_mm
+        : Math.max(0, (L.z_max_mm || 0) - jawZ1);
+      const drawDimSpan = (xA, xB, y, label, col) => {
+        if (xB - xA < 14) return;
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(xA, y - 4); ctx.lineTo(xA, y + 4);
+        ctx.moveTo(xB, y - 4); ctx.lineTo(xB, y + 4);
+        ctx.moveTo(xA, y); ctx.lineTo(xB, y);
+        ctx.stroke();
+        ctx.font = '600 9.5px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, (xA + xB) * 0.5, y + 12);
+      };
+      drawDimSpan(toX(jawZ0), toX(jawZ1), dimY, `Grip ${gripLen.toFixed(1)}mm`, '#fb923c');
+      if (stickOutMm > 1) {
+        drawDimSpan(
+          toX(jawZ1),
+          toX(L.z_max_mm),
+          dimY,
+          `Stick-out ${stickOutMm.toFixed(1)}mm`,
+          isDark ? '#94a3b8' : '#475569'
+        );
+      }
+      ctx.textAlign = 'left';
       ctx.restore();
     }
 
-    if (L.tailstock_active && L.tailstock_center_z_mm != null) {
-      const tz = L.tailstock_center_z_mm;
-      ctx.save();
-      ctx.fillStyle = 'rgba(251, 146, 60, 0.25)';
-      ctx.strokeStyle = '#fb923c';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(toX(tz), originY);
-      ctx.lineTo(toX(tz + 18), toY(10));
-      ctx.lineTo(toX(tz + 18), toY(-10));
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+    // 4b. Subtle Supported-Span Indicator while Tailstock is Engaged
+    if (ts && ts.state === 'engaged' && ts.supportedSpan && ts.supportedSpan.lengthMm > 2) {
+      const spA = toX(ts.supportedSpan.zStart);
+      const spB = toX(ts.supportedSpan.zEnd);
+      const spY = toY(stockR) - 22;
+      if (spB - spA > 24) {
+        ctx.save();
+        const spCol = ts.isColliding ? '#ef4444' : '#10b981';
+        ctx.strokeStyle = spCol;
+        ctx.fillStyle = spCol;
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(spA, spY);
+        ctx.lineTo(spB, spY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(spA, spY - 4); ctx.lineTo(spA, spY + 4);
+        ctx.moveTo(spB, spY - 4); ctx.lineTo(spB, spY + 4);
+        ctx.stroke();
+        ctx.font = '600 9.5px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`Supported Span ${ts.supportedSpan.lengthMm.toFixed(1)}mm`, (spA + spB) * 0.5, spY - 5);
+        ctx.textAlign = 'left';
+        ctx.restore();
+      }
+    }
+
+    // 4c. Dynamic Step-by-Step Animated Tailstock Assembly (60° live center + nose + quill + body)
+    if (ts) {
+      this._drawLatheTailstock2D(ctx, ts, toX, toY, originY, isDark);
     }
 
     // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons)
@@ -3164,7 +3911,7 @@ export class ClearNCVisualizer {
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
-      if (s.kind === 'pause') continue;
+      if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
       if (!s.collision && !this.showToolpaths) continue;
       if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
 
@@ -3199,8 +3946,8 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Lathe Tool Insert + Holder
-    if (activeSeg) {
+    // 6. Animated Lathe Tool Insert + Holder (hidden during tailstock-only engage/retract moves)
+    if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
       const tx = toX(toolPos[2]);
       const ty = toY(Math.abs(toolPos[0]));
       const toolType = setup.tools?.[activeSeg.tool_name]?.tool_type || 'od_turn';
@@ -3279,13 +4026,16 @@ export class ClearNCVisualizer {
     const s = M.height_scale || 0.01;
     const initial = decodeHeightGrid(M.initial_z_b64, s, M.initial_z);
     const final = decodeHeightGrid(M.final_z_b64, s, M.final_z);
+    const breakthrough = (M.breakthrough_z_b64 || M.breakthrough_z)
+      ? decodeHeightGrid(M.breakthrough_z_b64, s, M.breakthrough_z)
+      : null;
     const snapshots = (M.step_snapshots || []).map((sn) => ({
       step_index: sn.step_index,
       step_title: sn.step_title,
       after_segment: sn.after_segment,
       heights: decodeHeightGrid(sn.heights_z_b64, s, sn.heights_z),
     }));
-    cached = { initial, final, snapshots };
+    cached = { initial, final, breakthrough, snapshots };
     this._decodedMillCache.set(M, cached);
     return cached;
   }
@@ -3312,8 +4062,9 @@ export class ClearNCVisualizer {
     }
 
     // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
-    const [xMin, yMin] = M.stock_min;
+    const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
+    const bt = decoded.breakthrough;
     const nx = M.nx;
     const ny = M.ny;
     const dx = (xMax - xMin) / nx;
@@ -3321,7 +4072,7 @@ export class ClearNCVisualizer {
 
     for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
       const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause') continue;
+      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
       const tInfo = setup.tools?.[s.tool_name];
       const dia = tInfo?.dia_mm || 8;
       const tType = tInfo?.tool_type || 'flat_end_mill';
@@ -3363,6 +4114,10 @@ export class ClearNCVisualizer {
             const zAt = baseZ + zOff;
             const idx = rowOff + ix;
             if (zAt < heights[idx]) heights[idx] = zAt;
+            // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
+            if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
+              heights[idx] = zMin;
+            }
           }
         }
       }
@@ -3504,13 +4259,18 @@ export class ClearNCVisualizer {
         lerp(activeSeg.from[2], activeSeg.to[2], t),
       ];
     }
-    this._updateHud(setup, activeSeg, toolPos, total);
+    const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
+    const ts = this._getLatheTailstockState(setup, this.playPos, od, id);
+    this._latheTailstockSpinActive = Boolean(ts && ts.state === 'engaged' && ts.spindleRunning);
+    this._updateHud(setup, activeSeg, toolPos, total, null, ts);
 
     const gripLen = Math.max(0, L.grip_len_mm || 0);
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
     const xMin = Math.min(jawZ0, L.z_min_mm);
-    const xMax = L.z_max_mm;
+    const xMax = ts
+      ? Math.max(L.z_max_mm, ts.bodyFrontZ + ts.bodyLen * 0.55)
+      : L.z_max_mm;
     const stockR = (L.stock_dia_mm || 40) * 0.5;
     const cx = (xMin + xMax) * 0.5;
     const cy = 0;
@@ -3536,7 +4296,6 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
     const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}`;
     if (this._glMeshKey !== meshKey) {
       const built = buildLathe3DCutawayMesh(L, od, id, this.theme);
@@ -3550,11 +4309,43 @@ export class ClearNCVisualizer {
       this._glMeshKey = meshKey;
     }
 
+    // Animated 3D Tailstock Live Center + Bearing Collar + Cylindrical Quill + Cast Body
+    if (ts) {
+      const spinBucket = ts.engaged && ts.spindleRunning ? Math.round((ts.spinAngle || 0) * 18) : 0;
+      const tsKey = [
+        'lathe3d_ts',
+        this.setupIdx,
+        this.theme,
+        ts.tipZ.toFixed(2),
+        ts.coneLen.toFixed(1),
+        ts.bodyFrontZ.toFixed(1),
+        ts.engaged ? '1' : '0',
+        ts.isColliding ? '1' : '0',
+        spinBucket,
+      ].join(':');
+      if (this._glFixtureKey !== tsKey) {
+        const tsBuilt = buildLathe3DTailstockMesh(ts, this.theme);
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, tsBuilt.triData, gl.STATIC_DRAW);
+        this._glFixtureVertexCount = tsBuilt.triCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glFixtureEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, tsBuilt.edgeData, gl.STATIC_DRAW);
+        this._glFixtureEdgeCount = tsBuilt.edgeCount;
+        this._glFixtureKey = tsKey;
+      }
+    } else if (this._glFixtureVertexCount !== 0 || this._glFixtureEdgeCount !== 0) {
+      this._glFixtureVertexCount = 0;
+      this._glFixtureEdgeCount = 0;
+      this._glFixtureKey = '';
+    }
+
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
       this._glVbo, this._glVertexCount,
       this._glEdgeVbo, this._glEdgeCount,
-      null, 0, null, 0
+      ts ? this._glFixtureVbo : null, ts ? this._glFixtureVertexCount : 0,
+      ts ? this._glFixtureEdgeVbo : null, ts ? this._glFixtureEdgeCount : 0
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -3562,7 +4353,7 @@ export class ClearNCVisualizer {
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
-      if (s.kind === 'pause') continue;
+      if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
       if (!s.collision && !this.showToolpaths) continue;
       if (s.kind === 'rapid' && !this.showRapids && !s.collision) continue;
 
@@ -4498,7 +5289,7 @@ export class ClearNCVisualizer {
       const gl = this.gl;
       if (useCadSolid) {
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
-        const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}`;
+        const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}`;
         const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildCadMillMesh(M.cad, M, fullCount, this.theme);
