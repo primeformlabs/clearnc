@@ -1391,6 +1391,310 @@ fn round3(v: f64) -> f64 {
 }
 
 // ============================================================================
+// Cutting-Load, Spindle Power, Surface Finish & Milling Clearance Physics
+// ============================================================================
+
+/// Material-aware recommended cutting-parameter envelope for Tier 2 warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialCuttingEnvelope {
+    pub name: &'static str,
+    pub specific_cutting_force_n_mm2: f64,
+    /// Recommended carbide turning surface speed range `(min, max)` in m/min.
+    pub turn_vc_m_min: (f64, f64),
+    /// Soft warning ceiling for standard turning roughing feed (mm/rev).
+    pub turn_feed_rough_max: f64,
+    /// Soft warning ceiling for standard turning finishing feed (mm/rev).
+    pub turn_feed_finish_max: f64,
+    /// Recommended carbide milling surface speed range `(min, max)` in m/min.
+    pub mill_vc_m_min: (f64, f64),
+    /// Recommended milling chip-load per tooth as a fraction of cutter diameter `(min_ratio, max_ratio)`.
+    pub mill_fz_dia_ratio: (f64, f64),
+    /// True for work-hardening alloys (stainless, titanium) where rubbing/tiny chip load is hazardous.
+    pub work_hardening: bool,
+}
+
+/// Resolve material-aware carbide cutting-parameter bands from a ClearNC `material` string.
+pub fn material_cutting_envelope(material_str: &str) -> MaterialCuttingEnvelope {
+    let mech = material_mechanics(material_str);
+    match mech.name {
+        "Aluminum Alloy" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (80.0, 950.0),
+            turn_feed_rough_max: 0.75,
+            turn_feed_finish_max: 0.40,
+            mill_vc_m_min: (60.0, 1200.0),
+            mill_fz_dia_ratio: (0.001, 0.045),
+            work_hardening: false,
+        },
+        "Titanium Alloy (Ti-6Al-4V)" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (20.0, 120.0),
+            turn_feed_rough_max: 0.40,
+            turn_feed_finish_max: 0.25,
+            mill_vc_m_min: (18.0, 110.0),
+            mill_fz_dia_ratio: (0.0025, 0.020),
+            work_hardening: true,
+        },
+        "Stainless Steel" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (40.0, 260.0),
+            turn_feed_rough_max: 0.50,
+            turn_feed_finish_max: 0.30,
+            mill_vc_m_min: (35.0, 240.0),
+            mill_fz_dia_ratio: (0.0025, 0.025),
+            work_hardening: true,
+        },
+        "Alloy Steel" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (50.0, 340.0),
+            turn_feed_rough_max: 0.60,
+            turn_feed_finish_max: 0.35,
+            mill_vc_m_min: (40.0, 320.0),
+            mill_fz_dia_ratio: (0.0015, 0.030),
+            work_hardening: false,
+        },
+        "Cast Iron" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (60.0, 380.0),
+            turn_feed_rough_max: 0.65,
+            turn_feed_finish_max: 0.35,
+            mill_vc_m_min: (50.0, 360.0),
+            mill_fz_dia_ratio: (0.0015, 0.035),
+            work_hardening: false,
+        },
+        "Brass / Copper Alloy" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (80.0, 750.0),
+            turn_feed_rough_max: 0.70,
+            turn_feed_finish_max: 0.40,
+            mill_vc_m_min: (60.0, 800.0),
+            mill_fz_dia_ratio: (0.001, 0.040),
+            work_hardening: false,
+        },
+        "Engineering Polymer (Acetal/Delrin)" => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (60.0, 700.0),
+            turn_feed_rough_max: 0.85,
+            turn_feed_finish_max: 0.45,
+            mill_vc_m_min: (50.0, 900.0),
+            mill_fz_dia_ratio: (0.001, 0.055),
+            work_hardening: false,
+        },
+        _ => MaterialCuttingEnvelope {
+            name: mech.name,
+            specific_cutting_force_n_mm2: mech.specific_cutting_force_n_mm2,
+            turn_vc_m_min: (60.0, 400.0),
+            turn_feed_rough_max: 0.65,
+            turn_feed_finish_max: 0.35,
+            mill_vc_m_min: (45.0, 380.0),
+            mill_fz_dia_ratio: (0.0015, 0.032),
+            work_hardening: false,
+        },
+    }
+}
+
+/// Estimate required lathe spindle power (kW): $P = (K_c \cdot a_p \cdot f \cdot V_c) / (60{,}000 \cdot \eta)$.
+pub fn estimate_turning_power_kw(
+    kc_n_mm2: f64,
+    doc_mm: f64,
+    feed_mm_rev: f64,
+    vc_m_min: f64,
+    efficiency: f64,
+) -> f64 {
+    let eff = efficiency.clamp(0.4, 1.0);
+    (kc_n_mm2.max(0.0) * doc_mm.max(0.0) * feed_mm_rev.max(0.0) * vc_m_min.max(0.0))
+        / (60_000.0 * eff)
+}
+
+/// Estimate required milling spindle power (kW): $P = (K_c \cdot a_p \cdot a_e \cdot V_f) / (60 \times 10^6 \cdot \eta)$.
+pub fn estimate_milling_power_kw(
+    kc_n_mm2: f64,
+    ap_mm: f64,
+    ae_mm: f64,
+    vf_mm_min: f64,
+    efficiency: f64,
+) -> f64 {
+    let eff = efficiency.clamp(0.4, 1.0);
+    (kc_n_mm2.max(0.0) * ap_mm.max(0.0) * ae_mm.max(0.0) * vf_mm_min.max(0.0))
+        / (60_000_000.0 * eff)
+}
+
+/// Theoretical turned surface roughness $R_a$ in micrometers: $R_a \approx \frac{f^2}{32 r_\varepsilon} \times 1000$.
+pub fn theoretical_turning_ra_um(feed_mm_rev: f64, nose_rad_mm: f64) -> f64 {
+    if nose_rad_mm <= 1e-4 {
+        return 0.0;
+    }
+    ((feed_mm_rev.max(0.0).powi(2)) / (32.0 * nose_rad_mm)) * 1000.0
+}
+
+/// Chamfer mill cone collision evaluation for an edge chamfer at `edge_z` with optional floor/wall obstacles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChamferClearanceResult {
+    /// Axial Z coordinate of the chamfer mill's bottom tip (mm).
+    pub tip_z_mm: f64,
+    /// Required radial distance from the chamfered edge to the tool center (mm).
+    pub tool_center_offset_mm: f64,
+    /// Maximum cone radius of the chamfer mill (mm).
+    pub major_rad_mm: f64,
+    /// Axial penetration into a floor below (mm), if colliding (`> 0`).
+    pub floor_penetration_mm: f64,
+    /// Radial penetration of the upper cone into an adjacent vertical wall (mm), if colliding (`> 0`).
+    pub wall_penetration_mm: f64,
+}
+
+/// Evaluate chamfer mill tip-to-floor and upper-cone-to-wall clearance.
+///
+/// For a chamfer mill with included angle $\theta$ (typically `90°`), flat tip diameter `tip_dia_mm`,
+/// major diameter `major_dia_mm`, chamfer width `chamfer_size_mm`, and extra tip immersion `tip_offset_mm`:
+/// - `tip_z = edge_z - chamfer_size - tip_offset`
+/// - `tool_center_offset = tip_dia/2 + tip_offset * tan(theta/2)` (measured outward from the chamfered edge)
+/// - `major_rad = major_dia / 2`
+/// - If an adjacent vertical wall sits at `wall_clearance_from_edge_mm` away from the edge (e.g., inside a
+///   pocket or adjacent to a boss) and rises higher than `edge_z`, the cone collides if
+///   `tool_center_offset + major_rad_at_wall > wall_clearance_from_edge_mm` (for outer side) or
+///   `major_rad > wall_clearance_from_edge_mm` (for tight slot/hole).
+pub fn evaluate_chamfer_cone_clearance(
+    edge_z_mm: f64,
+    chamfer_size_mm: f64,
+    tip_offset_mm: f64,
+    tip_dia_mm: f64,
+    major_dia_mm: f64,
+    included_angle_deg: f64,
+    floor_z_below_mm: Option<f64>,
+    adjacent_wall_gap_mm: Option<f64>,
+) -> ChamferClearanceResult {
+    let half_rad = (included_angle_deg.clamp(10.0, 170.0) * 0.5).to_radians();
+    let tan_half = half_rad.tan();
+    let c_size = chamfer_size_mm.max(0.0);
+    let t_off = tip_offset_mm.max(0.0);
+    let tip_r = (tip_dia_mm.max(0.0)) * 0.5;
+    let major_r = (major_dia_mm.max(tip_dia_mm.max(0.1))) * 0.5;
+
+    let tip_z_mm = edge_z_mm - c_size - t_off;
+    let tool_center_offset_mm = (tip_r + t_off * tan_half).min(major_r);
+
+    let floor_penetration_mm = match floor_z_below_mm {
+        Some(fz) if tip_z_mm < fz - 1e-4 => fz - tip_z_mm,
+        _ => 0.0,
+    };
+
+    // If an adjacent vertical wall rises above `edge_z` at distance `gap` from the chamfered edge
+    // on the same side as the tool center, the cutter cone reaches `tool_center_offset + major_r`
+    // across the gap (or `2 * major_r` inside a narrow slot/pocket).
+    let wall_penetration_mm = match adjacent_wall_gap_mm {
+        Some(gap) => {
+            let tool_reach_from_edge = tool_center_offset_mm + major_r;
+            if tool_reach_from_edge > gap + 1e-4 {
+                tool_reach_from_edge - gap
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+
+    ChamferClearanceResult {
+        tip_z_mm,
+        tool_center_offset_mm,
+        major_rad_mm: major_r,
+        floor_penetration_mm,
+        wall_penetration_mm,
+    }
+}
+
+/// Stepped tool-holder stage for 3-axis and 5-axis radial clearance verification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteppedHolderStage {
+    /// Outer diameter of this holder/collet/arbor stage (mm).
+    pub dia_mm: f64,
+    /// Axial height of the bottom of this stage measured upward from the tool cutting tip (mm).
+    pub z_from_tip_mm: f64,
+}
+
+/// Check whether any stepped holder stage collides radially with a surrounding wall or nearby obstacle.
+///
+/// `immersion_mm` is the vertical distance from the tool tip up to the top of the surrounding wall/boss/jaw.
+/// `min_radial_clearance_mm` is the minimum horizontal distance from the tool centerline to the obstacle wall.
+/// Returns `Some((stage, radial_penetration_mm))` for the worst colliding stage.
+pub fn check_stepped_holder_radial_clearance(
+    stages: &[SteppedHolderStage],
+    immersion_mm: f64,
+    min_radial_clearance_mm: f64,
+) -> Option<(SteppedHolderStage, f64)> {
+    let mut worst: Option<(SteppedHolderStage, f64)> = None;
+    for &st in stages {
+        if st.z_from_tip_mm < immersion_mm - 1e-4 {
+            let pen = st.dia_mm * 0.5 - min_radial_clearance_mm;
+            if pen > 1e-3 && worst.map_or(true, |(_, wp)| pen > wp) {
+                worst = Some((st, pen));
+            }
+        }
+    }
+    worst
+}
+
+/// Transform a workpiece bounding box `(x_min..x_max, y_min..y_max, z_min..z_max)` by a 5-axis
+/// rotary tilt `(a_deg, b_deg, c_deg)` (using ClearNC's `Rz(C) * Ry(B) * Rx(A)` convention) and
+/// return the resulting machine-frame axis spans `(span_x_mm, span_y_mm, span_z_mm)`.
+pub fn tilted_bbox_machine_span(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    z_min: f64,
+    z_max: f64,
+    a_deg: f64,
+    b_deg: f64,
+    c_deg: f64,
+) -> (f64, f64, f64) {
+    let (sa, ca) = a_deg.to_radians().sin_cos();
+    let (sb, cb) = b_deg.to_radians().sin_cos();
+    let (sc, cc) = c_deg.to_radians().sin_cos();
+
+    let mut mx_min = f64::INFINITY;
+    let mut mx_max = f64::NEG_INFINITY;
+    let mut my_min = f64::INFINITY;
+    let mut my_max = f64::NEG_INFINITY;
+    let mut mz_min = f64::INFINITY;
+    let mut mz_max = f64::NEG_INFINITY;
+
+    for &x in &[x_min, x_max] {
+        for &y in &[y_min, y_max] {
+            for &z in &[z_min, z_max] {
+                // Rx(A)
+                let y1 = ca * y - sa * z;
+                let z1 = sa * y + ca * z;
+                let x1 = x;
+                // Ry(B)
+                let x2 = cb * x1 + sb * z1;
+                let z2 = -sb * x1 + cb * z1;
+                let y2 = y1;
+                // Rz(C)
+                let x3 = cc * x2 - sc * y2;
+                let y3 = sc * x2 + cc * y2;
+                let z3 = z2;
+
+                mx_min = mx_min.min(x3);
+                mx_max = mx_max.max(x3);
+                my_min = my_min.min(y3);
+                my_max = my_max.max(y3);
+                mz_min = mz_min.min(z3);
+                mz_max = mz_max.max(z3);
+            }
+        }
+    }
+
+    ((mx_max - mx_min).max(0.0), (my_max - my_min).max(0.0), (mz_max - mz_min).max(0.0))
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 

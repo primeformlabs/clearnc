@@ -85,10 +85,11 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
     "type", "dia", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
-    "shank_dia", "neck_dia", "holder_dia", "holder_len", "gauge_len", "center_cutting",
+    "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range",
+    "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -184,7 +185,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "moves", "speed", "feed", "coolant",
         ]),
         "edge_break" => Some(&[
-            "tool", "contour", "path", "side", "size", "z_face", "z_top", "speed", "feed", "coolant",
+            "tool", "contour", "path", "side", "size", "z_face", "z_top", "floor_z", "tip_offset", "speed", "feed", "coolant",
         ]),
         "sampled_surface" | "raw_toolpath" => Some(&[
             "tool", "boundary", "moves", "retract_z", "z_top", "z_bottom", "speed", "feed", "coolant",
@@ -274,6 +275,14 @@ pub fn iso_metric_minor_band(spec: &str) -> Option<(f64, f64, f64)> {
 }
 
 pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
+    validate_program_for_machine(prog, None, report);
+}
+
+pub fn validate_program_for_machine(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     if !matches!(prog.flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn") {
         report.add_error(
             "CNC-U00",
@@ -353,14 +362,21 @@ pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
     validate_stock_forms(prog, report);
     validate_blocks_and_tools(prog, report);
 
+    let resolved_machine: Option<crate::machines::MachineProfile> = machine.cloned().or_else(|| {
+        crate::machines::builtin_machines()
+            .into_iter()
+            .find(|m| m.flavor == prog.flavor && m.default)
+    });
+    let m_ref = resolved_machine.as_ref();
+
     if prog.flavor == "lathe" {
-        validate_lathe(prog, report);
+        validate_lathe(prog, m_ref, report);
     } else if prog.flavor == "mill_5axis" {
-        validate_mill5(prog, report);
+        validate_mill5(prog, m_ref, report);
     } else if prog.flavor == "mill_turn" {
-        validate_millturn(prog, report);
+        validate_millturn(prog, m_ref, report);
     } else {
-        validate_mill3(prog, report);
+        validate_mill3(prog, m_ref, report);
     }
 }
 
@@ -867,6 +883,11 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
             ("angle", &[Dimension::Angle][..], SignRule::Positive),
             ("approach", &[Dimension::Angle][..], SignRule::Positive),
             ("max_step_over", &[Dimension::Percent][..], SignRule::Positive),
+            ("max_doc", &[Dimension::Length][..], SignRule::Positive),
+            ("max_fz", &[Dimension::FeedPerTooth, Dimension::Length][..], SignRule::Positive),
+            ("max_feed", &[Dimension::FeedPerRev, Dimension::FeedPerMin, Dimension::FeedPerTooth][..], SignRule::Positive),
+            ("vc_min", &[Dimension::SurfaceSpeed][..], SignRule::Positive),
+            ("vc_max", &[Dimension::SurfaceSpeed][..], SignRule::Positive),
         ] {
             if let Some(v) = tf.get(k) {
                 let checked = check_qty_unit_and_sign(
@@ -958,6 +979,75 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                         "CNC-U01",
                         "unit_mismatch",
                         format!("Tool '{tname}' pitch_range must be a length range (e.g. 1.0mm..3.0mm)."),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        for bk in ["wiper", "high_feed"] {
+            if let Some(bv) = tf.get(bk) {
+                if bv.as_bool().is_none() {
+                    report.add_error(
+                        "CNC-U00",
+                        "invalid_tool_flag",
+                        format!("Tool '{tname}'.{bk} must be a boolean ('true' or 'false')."),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        if let Some(hs) = tf.get("holder_stages") {
+            match hs {
+                EvalVal::List(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        match item {
+                            EvalVal::Tuple(t) if t.len() == 2 => {
+                                check_qty_unit_and_sign(
+                                    &t[0],
+                                    &[Dimension::Length, Dimension::Diameter],
+                                    SignRule::Positive,
+                                    &format!("tool '{tname}'.holder_stages[{idx}].dia"),
+                                    None,
+                                    None,
+                                    None,
+                                    report,
+                                );
+                                check_qty_unit_and_sign(
+                                    &t[1],
+                                    &[Dimension::Length],
+                                    SignRule::Positive,
+                                    &format!("tool '{tname}'.holder_stages[{idx}].z_from_tip"),
+                                    None,
+                                    None,
+                                    None,
+                                    report,
+                                );
+                            }
+                            _ => {
+                                report.add_error(
+                                    "CNC-U01",
+                                    "invalid_holder_stages",
+                                    format!("Tool '{tname}'.holder_stages[{idx}] must be a (dia, z_from_tip) tuple such as (32mm, 25mm)."),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    report.add_error(
+                        "CNC-U01",
+                        "invalid_holder_stages",
+                        format!("Tool '{tname}'.holder_stages must be a list of (dia, z_from_tip) tuples."),
                         None,
                         None,
                         None,
@@ -2224,7 +2314,819 @@ fn validate_slot_cutter_fit(
     }
 }
 
-fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
+fn parse_tool_holder_stages(
+    tool: &HashMap<String, EvalVal>,
+    reach: Option<f64>,
+) -> Vec<turning_geom::SteppedHolderStage> {
+    let mut stages = Vec::new();
+    if let Some(EvalVal::List(items)) = tool.get("holder_stages") {
+        for item in items {
+            if let EvalVal::Tuple(t) = item {
+                if t.len() == 2 {
+                    if let (Some(d), Some(z)) = (
+                        q_val(Some(&t[0]), &[Dimension::Length, Dimension::Diameter]),
+                        q_val(Some(&t[1]), &[Dimension::Length]),
+                    ) {
+                        stages.push(turning_geom::SteppedHolderStage {
+                            dia_mm: d,
+                            z_from_tip_mm: z,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(hd), Some(r)) = (
+        q_val(tool.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]),
+        reach,
+    ) {
+        stages.push(turning_geom::SteppedHolderStage {
+            dia_mm: hd,
+            z_from_tip_mm: (r - 2.0).max(0.0),
+        });
+    }
+    stages
+}
+
+/// 3-Tier Turning Cutting-Load, Insert-Capacity, Roughness & Spindle-Power Validator (`CNC-L16` / `CNC-L17`).
+#[allow(clippy::too_many_arguments)]
+fn validate_turning_cutting_load(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    stock_dia: Option<f64>,
+    machine: Option<&crate::machines::MachineProfile>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if matches!(
+        op.kind.as_str(),
+        "tailstock" | "dwell" | "thread" | "tap" | "ream" | "raw_toolpath" | "corner_break"
+    ) {
+        return;
+    }
+
+    let env = turning_geom::material_cutting_envelope(&prog.material);
+    let machine_kw = machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(11.0);
+    let wiper = tool.get("wiper").and_then(EvalVal::as_bool).unwrap_or(false);
+    let high_feed = tool.get("high_feed").and_then(EvalVal::as_bool).unwrap_or(false);
+    let nose_rad = q_val(tool.get("nose_rad"), &[Dimension::Length]).unwrap_or(0.0);
+    let tool_max_doc = q_val(tool.get("max_doc"), &[Dimension::Length]);
+    let tool_max_feed = tool.get("max_feed").and_then(EvalVal::as_qty);
+    let tool_vc_min = q_val(tool.get("vc_min"), &[Dimension::SurfaceSpeed]);
+    let tool_vc_max = q_val(tool.get("vc_max"), &[Dimension::SurfaceSpeed]);
+
+    let doc = q_val(op.fields.get("doc"), &[Dimension::Length])
+        .or_else(|| q_val(op.fields.get("depth_of_cut"), &[Dimension::Length]));
+    let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
+    let feed = op.fields.get("feed").and_then(EvalVal::as_qty);
+    let ref_dia = stock_dia.unwrap_or(40.0).max(5.0);
+
+    // Resolve surface speed Vc (m/min) and RPM
+    let (vc_m_min, eff_rpm) = match speed {
+        Some(q) if q.dimension == Dimension::SurfaceSpeed && q.value > 0.0 => {
+            let rpm = (1000.0 * q.value) / (std::f64::consts::PI * ref_dia);
+            (Some(q.value), Some(rpm))
+        }
+        Some(q) if q.dimension == Dimension::SpindleSpeed && q.value > 0.0 => {
+            let vc = (std::f64::consts::PI * ref_dia * q.value) / 1000.0;
+            (Some(vc), Some(q.value))
+        }
+        _ => (None, None),
+    };
+
+    // Resolve feed per rev (mm/rev)
+    let feed_mm_rev = match feed {
+        Some(q) if q.dimension == Dimension::FeedPerRev && q.value > 0.0 => Some(q.value),
+        Some(q) if q.dimension == Dimension::FeedPerMin && q.value > 0.0 => {
+            eff_rpm.filter(|&r| r > 1.0).map(|r| q.value / r)
+        }
+        _ => None,
+    };
+
+    // Tier 1: Tool-declared manufacturer box limits (max_doc, max_feed, vc_min/vc_max)
+    if let (Some(d), Some(md)) = (doc, tool_max_doc) {
+        if d > md + 1e-6 {
+            report.add_error(
+                "CNC-L16",
+                "lathe_tool_max_doc_exceeded",
+                format!(
+                    "Operation '{}' depth of cut ({d:.2}mm) exceeds tool '{tool_name}' rated max_doc ({md:.2}mm).",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce `doc` to <= tool `max_doc` or use a heavier insert."),
+            );
+        }
+    }
+    if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
+        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+            report.add_error(
+                "CNC-L16",
+                "lathe_tool_max_feed_exceeded",
+                format!(
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce `feed` to <= tool `max_feed`."),
+            );
+        }
+    }
+    if let Some(vc) = vc_m_min {
+        if let Some(vmin) = tool_vc_min {
+            if vc < vmin - 1e-3 {
+                report.add_error(
+                    "CNC-L16",
+                    "lathe_tool_vc_below_min",
+                    format!(
+                        "Operation '{}' cutting speed ({vc:.0} m/min) is below tool '{tool_name}' rated vc_min ({vmin:.0} m/min).",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+        if let Some(vmax) = tool_vc_max {
+            if vc > vmax + 1e-3 {
+                report.add_error(
+                    "CNC-L16",
+                    "lathe_tool_vc_exceeds_max",
+                    format!(
+                        "Operation '{}' cutting speed ({vc:.0} m/min) exceeds tool '{tool_name}' rated vc_max ({vmax:.0} m/min).",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    }
+
+    // Tier 1: Insert cutting-edge length DOC limit (od_turn / id_bore)
+    let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    if matches!(ttype, "od_turn" | "id_bore") {
+        let insert_spec = tool
+            .get("insert")
+            .and_then(EvalVal::as_str)
+            .and_then(|s| IsoInsertSpec::parse(s).ok())
+            .unwrap_or_else(|| {
+                if ttype == "id_bore" {
+                    IsoInsertSpec::default_id_bore()
+                } else {
+                    IsoInsertSpec::default_od_turn()
+                }
+            });
+        if let Some(d) = doc {
+            let max_edge_doc = 0.85 * insert_spec.edge_len_mm;
+            if d > max_edge_doc + 1e-6 {
+                report.add_error(
+                    "CNC-L16",
+                    "lathe_insert_doc_exceeds_edge",
+                    format!(
+                        "Operation '{}' radial depth of cut ({d:.2}mm) exceeds 85% of insert {} cutting-edge length ({:.2}mm max for {:.1}mm edge) — toolholder clamp will crash into uncut stock.",
+                        op.kind, insert_spec.code, max_edge_doc, insert_spec.edge_len_mm
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Reduce `doc` to fit comfortably within the insert cutting edge, or select a larger insert size."),
+                );
+            }
+        }
+    }
+
+    // Tier 1 & Tier 2: Feed capacity vs insert/blade/drill geometry
+    if let Some(fpr) = feed_mm_rev {
+        match op.kind.as_str() {
+            "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" => {
+                let is_finish = matches!(op.kind.as_str(), "turn_finish" | "bore_finish");
+                // Physical impossibility: feed > 2 * nose_rad cuts screw threads instead of turning,
+                // or feed > 1.5 mm/rev without explicit wiper / high_feed rating.
+                let nose_cap = if nose_rad > 0.05 { 2.0 * nose_rad } else { 1.5 };
+                if !wiper && !high_feed && (fpr > 1.5 + 1e-6 || (nose_rad > 0.05 && fpr > nose_cap + 1e-6)) {
+                    report.add_error(
+                        "CNC-L16",
+                        "lathe_feed_exceeds_insert_geometry",
+                        format!(
+                            "Operation '{}' feed ({fpr:.3} mm/rev) is physically impossible for tool '{tool_name}' (nose_rad={nose_rad:.2}mm, geometric ceiling {:.2} mm/rev) — would carve screw grooves or shatter the insert.",
+                            op.kind,
+                            nose_cap.min(1.5)
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Check for a decimal-point slip (e.g. 0.30 mm/rev vs 3.0 mm/rev), use a larger nose radius, or declare `wiper: true` / `high_feed: true` if using specialty tooling."),
+                    );
+                } else if tool_max_feed.is_none() && !wiper && !high_feed {
+                    let soft_cap = if is_finish {
+                        env.turn_feed_finish_max
+                    } else {
+                        env.turn_feed_rough_max
+                    };
+                    if fpr > soft_cap + 1e-6 {
+                        report.add_warning(
+                            "CNC-L17",
+                            "lathe_aggressive_feed_warning",
+                            format!(
+                                "Operation '{}' feed ({fpr:.3} mm/rev) exceeds typical {} ceiling ({soft_cap:.2} mm/rev) for '{}'.",
+                                op.kind, env.name, tool_name
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Verify insert chipbreaker & rigidity, or declare explicit `max_feed` / `wiper: true` on the tool."),
+                        );
+                    }
+                }
+                // Theoretical surface roughness check on finishing passes
+                if is_finish && !wiper && nose_rad > 0.05 && fpr <= nose_cap + 1e-6 {
+                    let ra_um = turning_geom::theoretical_turning_ra_um(fpr, nose_rad);
+                    if ra_um > 6.3 {
+                        report.add_warning(
+                            "CNC-L17",
+                            "lathe_finish_roughness_warning",
+                            format!(
+                                "Finishing pass '{}' at {fpr:.3} mm/rev on R{nose_rad:.2}mm nose yields theoretical surface roughness Ra ≈ {ra_um:.1} µm (> 6.3 µm).",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Lower finishing feed or increase insert `nose_rad` (or mark `wiper: true` for wiper geometry)."),
+                        );
+                    }
+                }
+            }
+            "part_off" | "groove" => {
+                let bw = q_val(tool.get("width"), &[Dimension::Length]).unwrap_or(3.0);
+                let phys_cap = (0.15 * bw).max(0.25).min(0.45);
+                if tool_max_feed.is_none() && fpr > phys_cap + 1e-6 {
+                    report.add_error(
+                        "CNC-L16",
+                        "lathe_partoff_groove_feed_excessive",
+                        format!(
+                            "Operation '{}' radial plunge feed ({fpr:.3} mm/rev) exceeds safe blade limit ({phys_cap:.2} mm/rev for {bw:.1}mm blade '{tool_name}') — high risk of blade breakage.",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Use 0.05–0.15 mm/rev for grooving/parting, or declare an explicit `max_feed` on the blade."),
+                    );
+                }
+            }
+            "drill" | "center_drill" => {
+                let ddia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+                let drill_cap = (0.06 * ddia).max(0.15);
+                if tool_max_feed.is_none() && fpr > drill_cap + 1e-6 {
+                    report.add_error(
+                        "CNC-L16",
+                        "lathe_drill_feed_excessive",
+                        format!(
+                            "Operation '{}' feed ({fpr:.3} mm/rev) exceeds physical drill limit ({drill_cap:.2} mm/rev for Ø{ddia:.1}mm '{tool_name}') — drill will snap.",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Reduce drill feed to ~1–3% of drill diameter per revolution (e.g. 0.08–0.25 mm/rev)."),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Tier 2: Material surface speed sanity & Spindle power estimate
+    if let Some(vc) = vc_m_min {
+        if tool_vc_min.is_none() && tool_vc_max.is_none()
+            && matches!(op.kind.as_str(), "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish")
+        {
+            if vc > env.turn_vc_m_min.1 * 1.25 {
+                report.add_warning(
+                    "CNC-L17",
+                    "lathe_excessive_surface_speed",
+                    format!(
+                        "Operation '{}' cutting speed ({vc:.0} m/min) is far above typical carbide range for {} ({:.0}–{:.0} m/min).",
+                        op.kind, env.name, env.turn_vc_m_min.0, env.turn_vc_m_min.1
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Confirm ceramic/CBN grade (`vc_max`) or reduce surface speed for carbide tooling."),
+                );
+            }
+        }
+        if let (Some(d), Some(fpr)) = (doc, feed_mm_rev) {
+            let req_kw = turning_geom::estimate_turning_power_kw(
+                env.specific_cutting_force_n_mm2,
+                d,
+                fpr,
+                vc,
+                0.80,
+            );
+            if req_kw > machine_kw * 1.10 {
+                let mlabel = machine.map(|m| m.name.as_str()).unwrap_or("default lathe");
+                report.add_warning(
+                    "CNC-L17",
+                    "lathe_spindle_power_exceeded",
+                    format!(
+                        "Operation '{}' estimated cutting power ({req_kw:.1} kW in {} at doc={d:.2}mm, f={fpr:.3}mm/rev, Vc={vc:.0}m/min) exceeds rated spindle power ({machine_kw:.1} kW on {mlabel}).",
+                        op.kind, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Reduce depth of cut, feed, or surface speed to avoid stalling the spindle."),
+                );
+            }
+        }
+    }
+}
+
+/// 3-Tier Milling Cutting-Load, Chip-Load & Spindle-Power Validator (`CNC-M13` / `CNC-M14`).
+#[allow(clippy::too_many_arguments)]
+fn validate_milling_cutting_load(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    machine: Option<&crate::machines::MachineProfile>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if matches!(
+        op.kind.as_str(),
+        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "raw_toolpath" | "sampled_5axis"
+    ) {
+        return;
+    }
+
+    let env = turning_geom::material_cutting_envelope(&prog.material);
+    let machine_kw = machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(15.0);
+    let high_feed = tool.get("high_feed").and_then(EvalVal::as_bool).unwrap_or(false);
+    let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+    let flutes = tool
+        .get("flutes")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(2.0)
+        .max(1.0);
+    let tool_max_doc = q_val(tool.get("max_doc"), &[Dimension::Length]);
+    let tool_max_fz = q_val(tool.get("max_fz"), &[Dimension::FeedPerTooth, Dimension::Length]);
+    let tool_max_feed = tool.get("max_feed").and_then(EvalVal::as_qty);
+    let tool_vc_min = q_val(tool.get("vc_min"), &[Dimension::SurfaceSpeed]);
+    let tool_vc_max = q_val(tool.get("vc_max"), &[Dimension::SurfaceSpeed]);
+
+    let ap = q_val(op.fields.get("step_down"), &[Dimension::Length]);
+    let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
+    let feed = op.fields.get("feed").and_then(EvalVal::as_qty);
+
+    let (eff_rpm, vc_m_min) = match speed {
+        Some(q) if q.dimension == Dimension::SpindleSpeed && q.value > 0.0 => {
+            let vc = if tdia > 0.1 {
+                Some((std::f64::consts::PI * tdia * q.value) / 1000.0)
+            } else {
+                None
+            };
+            (Some(q.value), vc)
+        }
+        Some(q) if q.dimension == Dimension::SurfaceSpeed && q.value > 0.0 => {
+            let rpm = if tdia > 0.1 {
+                Some((1000.0 * q.value) / (std::f64::consts::PI * tdia))
+            } else {
+                None
+            };
+            (rpm, Some(q.value))
+        }
+        _ => (None, None),
+    };
+
+    let (vf_mm_min, fz_mm_tooth) = match feed {
+        Some(q) if q.dimension == Dimension::FeedPerMin && q.value > 0.0 => {
+            let fz = eff_rpm.filter(|&r| r > 1.0).map(|r| q.value / (r * flutes));
+            (Some(q.value), fz)
+        }
+        Some(q) if q.dimension == Dimension::FeedPerTooth && q.value > 0.0 => {
+            let vf = eff_rpm.map(|r| q.value * r * flutes);
+            (vf, Some(q.value))
+        }
+        Some(q) if q.dimension == Dimension::FeedPerRev && q.value > 0.0 => {
+            let vf = eff_rpm.map(|r| q.value * r);
+            (vf, Some(q.value / flutes))
+        }
+        _ => (None, None),
+    };
+
+    // Tier 1: Tool-declared manufacturer ratings
+    if let (Some(d), Some(md)) = (ap, tool_max_doc) {
+        if d > md + 1e-6 {
+            report.add_error(
+                "CNC-M13",
+                "mill_tool_max_doc_exceeded",
+                format!(
+                    "Operation '{}' step_down ({d:.2}mm) exceeds tool '{tool_name}' rated max_doc ({md:.2}mm).",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce `step_down` to <= tool `max_doc`."),
+            );
+        }
+    }
+    if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
+        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+            report.add_error(
+                "CNC-M13",
+                "mill_tool_max_feed_exceeded",
+                format!(
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce `feed` to <= tool `max_feed`."),
+            );
+        }
+    }
+    if let (Some(fz), Some(mfz)) = (fz_mm_tooth, tool_max_fz) {
+        if fz > mfz + 1e-6 {
+            report.add_error(
+                "CNC-M13",
+                "mill_tool_max_fz_exceeded",
+                format!(
+                    "Operation '{}' chip load ({fz:.4} mm/tooth) exceeds tool '{tool_name}' rated max_fz ({mfz:.4} mm/tooth).",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce feed rate or increase spindle RPM."),
+            );
+        }
+    }
+    if let Some(vc) = vc_m_min {
+        if let Some(vmin) = tool_vc_min {
+            if vc < vmin - 1e-3 {
+                report.add_error(
+                    "CNC-M13",
+                    "mill_tool_vc_below_min",
+                    format!("Operation '{}' surface speed ({vc:.0} m/min) is below tool '{tool_name}' rated vc_min ({vmin:.0} m/min).", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+        if let Some(vmax) = tool_vc_max {
+            if vc > vmax + 1e-3 {
+                report.add_error(
+                    "CNC-M13",
+                    "mill_tool_vc_exceeds_max",
+                    format!("Operation '{}' surface speed ({vc:.0} m/min) exceeds tool '{tool_name}' rated vc_max ({vmax:.0} m/min).", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        }
+    }
+
+    // Tier 1: Physically impossible drill feed-per-rev or milling chip-load
+    if matches!(op.kind.as_str(), "drill" | "spot_drill" | "countersink") {
+        if let (Some(vf), Some(rpm)) = (vf_mm_min, eff_rpm) {
+            if rpm > 1.0 && tdia > 0.5 && tool_max_feed.is_none() {
+                let fpr = vf / rpm;
+                let drill_cap = (0.06 * tdia).max(0.15);
+                if fpr > drill_cap + 1e-6 {
+                    report.add_error(
+                        "CNC-M13",
+                        "mill_drill_feed_impossible",
+                        format!(
+                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev at {vf:.0} mm/min, {rpm:.0} rpm) exceeds physical limit ({drill_cap:.2} mm/rev) for Ø{tdia:.1}mm '{tool_name}' — drill will snap.",
+                            op.kind
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Check for a feed/RPM typo; typical drilling feed is 1–3% of drill diameter per revolution."),
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    if tdia > 0.5 {
+        if let Some(fz) = fz_mm_tooth {
+            let phys_fz_cap = 0.25 * tdia;
+            if !high_feed && fz > phys_fz_cap + 1e-6 {
+                report.add_error(
+                    "CNC-M13",
+                    "mill_chip_load_impossible",
+                    format!(
+                        "Operation '{}' chip load ({fz:.3} mm/tooth) exceeds 25% of cutter diameter ({phys_fz_cap:.2} mm/tooth for Ø{tdia:.1}mm '{tool_name}') — chip cannot fit in flute and cutter will shatter.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Check for a feed or RPM decimal-point slip, or declare `high_feed: true` for specialty high-feed cutters."),
+                );
+            } else if tool_max_fz.is_none() && !high_feed {
+                let soft_max = (env.mill_fz_dia_ratio.1 * tdia).max(0.06);
+                let soft_min = env.mill_fz_dia_ratio.0 * tdia;
+                if fz > soft_max + 1e-6 {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_aggressive_chip_load",
+                        format!(
+                            "Operation '{}' chip load ({fz:.3} mm/tooth) is aggressive for {} with Ø{tdia:.1}mm '{tool_name}' (typical <= {soft_max:.3} mm/tooth).",
+                            op.kind, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Confirm tool rigidity or set explicit `max_fz` / `high_feed: true` on the tool."),
+                    );
+                } else if env.work_hardening && fz < soft_min - 1e-6 {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_rubbing_work_hardening",
+                        format!(
+                            "Operation '{}' chip load ({fz:.4} mm/tooth) is very low for work-hardening {} (recommended >= {soft_min:.4} mm/tooth) — tool may rub and work-harden the surface.",
+                            op.kind, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Increase feed per tooth or reduce RPM so the edge shears cleanly instead of rubbing."),
+                    );
+                }
+            }
+        }
+    }
+
+    // Tier 2: Milling spindle power check
+    if let (Some(ap_v), Some(vf)) = (ap, vf_mm_min) {
+        if tdia > 0.5 && ap_v > 0.0 {
+            let ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+                Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
+                Some(q) if q.dimension == Dimension::Length => q.value,
+                _ => if op.kind == "slot" { tdia } else { tdia * 0.45 },
+            };
+            let req_kw = turning_geom::estimate_milling_power_kw(
+                env.specific_cutting_force_n_mm2,
+                ap_v,
+                ae_v,
+                vf,
+                0.80,
+            );
+            if req_kw > machine_kw * 1.10 {
+                let mlabel = machine.map(|m| m.name.as_str()).unwrap_or("default mill");
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_spindle_power_exceeded",
+                    format!(
+                        "Operation '{}' estimated cutting power ({req_kw:.1} kW in {} at ap={ap_v:.2}mm, ae={ae_v:.1}mm, Vf={vf:.0}mm/min) exceeds rated spindle power ({machine_kw:.1} kW on {mlabel}).",
+                        op.kind, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Reduce `step_down`, `step_over`, or feed rate to stay within spindle power."),
+                );
+            }
+        }
+    }
+}
+
+/// Validate chamfer mill cone bevel capacity, tip-to-floor clearance, and upper-cone wall clearance (`CNC-M15`).
+#[allow(clippy::too_many_arguments)]
+fn validate_chamfer_clearance(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool_name: &str,
+    tool: &HashMap<String, EvalVal>,
+    jaw_top_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    if !matches!(ttype, "chamfer_mill" | "spot_drill") {
+        return;
+    }
+    let Some(size) = q_val(op.fields.get("size"), &[Dimension::Length]) else {
+        return;
+    };
+    let major_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+    let tip_dia = q_val(tool.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+    let angle_deg = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(90.0);
+    let half_tan = (angle_deg.clamp(10.0, 170.0) * 0.5).to_radians().tan();
+    let max_bevel = ((major_dia - tip_dia).max(0.0) * 0.5) / half_tan.max(1e-3);
+
+    if size > max_bevel + 1e-4 {
+        report.add_error(
+            "CNC-M15",
+            "mill_chamfer_exceeds_bevel",
+            format!(
+                "Chamfer size ({size:.2}mm) exceeds cutting bevel capacity ({max_bevel:.2}mm) of '{tool_name}' (Ø{major_dia:.1}mm, tip Ø{tip_dia:.1}mm, {angle_deg:.0}°).",
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Use a larger-diameter chamfer mill or reduce chamfer `size`."),
+        );
+    }
+
+    let edge_z = q_val(op.fields.get("z_face"), &[Dimension::Length])
+        .or_else(|| q_val(op.fields.get("z_top"), &[Dimension::Length]))
+        .unwrap_or(0.0);
+    let tip_offset = q_val(op.fields.get("tip_offset"), &[Dimension::Length]).unwrap_or(0.5);
+    let side = op.fields.get("side").and_then(EvalVal::as_str).unwrap_or("outside");
+    let explicit_floor_z = q_val(op.fields.get("floor_z"), &[Dimension::Length]);
+
+    // Check tip collision against explicit step floor below, vise jaws (outside), or parallels
+    let floor_obstacle: Option<(&str, f64)> = if let Some(fz) = explicit_floor_z {
+        Some(("step floor", fz))
+    } else if side == "outside" {
+        jaw_top_z.map(|jtz| ("vise jaw top", jtz))
+    } else {
+        parallels_top_z.map(|ptz| ("parallels top", ptz))
+    };
+
+    let internal_span: Option<(&str, f64)> = if side == "inside" {
+        let cname = op
+            .fields
+            .get("contour")
+            .or_else(|| op.fields.get("path"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        prog.contours
+            .get(cname)
+            .and_then(contour_min_span_mm)
+            .map(|span| (cname, span))
+    } else {
+        None
+    };
+
+    let res = turning_geom::evaluate_chamfer_cone_clearance(
+        edge_z,
+        size,
+        tip_offset,
+        tip_dia,
+        major_dia,
+        angle_deg,
+        floor_obstacle.map(|(_, z)| z),
+        internal_span.map(|(_, span)| span),
+    );
+
+    if res.floor_penetration_mm > 1e-3 {
+        let (lbl, fz) = floor_obstacle.unwrap();
+        report.add_error(
+            "CNC-M15",
+            "mill_chamfer_tip_floor_collision",
+            format!(
+                "Chamfer mill '{tool_name}' bottom tip reaches Z={:.2}mm (edge Z={edge_z:.2}mm, size={size:.2}mm, tip_offset={tip_offset:.2}mm), colliding {:.2}mm into {lbl} at Z={fz:.2}mm.",
+                res.tip_z_mm, res.floor_penetration_mm
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Reduce `tip_offset`, use a chamfer mill with larger `tip_dia`, or reduce chamfer `size`."),
+        );
+    }
+
+    if res.wall_penetration_mm > 1e-3 {
+        let (cname, span) = internal_span.unwrap();
+        report.add_error(
+            "CNC-M15",
+            "mill_chamfer_wall_collision",
+            format!(
+                "Chamfer mill '{tool_name}' upper cone (Ø{major_dia:.1}mm, center offset {:.2}mm) collides {:.2}mm with opposite wall of internal contour '{cname}' (min width {span:.2}mm).",
+                res.tool_center_offset_mm, res.wall_penetration_mm
+            ),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Use a smaller-diameter chamfer mill so its full upper cone clears inside the cavity/slot."),
+        );
+    }
+}
+
+/// Check that a 5-axis tilted work plane keeps the part + riser envelope inside machine X/Y/Z travels (`CNC-5X06`).
+fn validate_mill5_tilted_travel_envelope(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    wp: &crate::expander::WorkPlaneSpec,
+    machine: Option<&crate::machines::MachineProfile>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let Some(m) = machine else {
+        return;
+    };
+    let riser_h = q_val(setup.workholding.get("riser_height"), &[Dimension::Length])
+        .or_else(|| q_val(prog.stock.get("dovetail_height"), &[Dimension::Length]))
+        .unwrap_or(0.0);
+    let (sx, sy, sz) = {
+        let form = prog.stock.get("form").and_then(EvalVal::as_str).unwrap_or("block");
+        match form {
+            "tube" => {
+                let od = q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
+                let len = q_val(prog.stock.get("length"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("height"), &[Dimension::Length]))
+                    .unwrap_or(60.0);
+                (od, od, len)
+            }
+            "cylinder" => {
+                let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(80.0);
+                let h = q_val(prog.stock.get("height"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                    .unwrap_or(60.0);
+                (dia, dia, h)
+            }
+            _ => {
+                if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+                    if t.len() == 3 {
+                        (
+                            t[0].as_qty().map(|q| q.value).unwrap_or(100.0),
+                            t[1].as_qty().map(|q| q.value).unwrap_or(100.0),
+                            t[2].as_qty().map(|q| q.value).unwrap_or(50.0),
+                        )
+                    } else {
+                        (100.0, 100.0, 50.0)
+                    }
+                } else {
+                    (100.0, 100.0, 50.0)
+                }
+            }
+        }
+    };
+
+    let (mx, my, mz) = turning_geom::tilted_bbox_machine_span(
+        -sx * 0.5,
+        sx * 0.5,
+        -sy * 0.5,
+        sy * 0.5,
+        -(sz + riser_h),
+        0.0,
+        wp.tilt_a_deg,
+        wp.tilt_b_deg,
+        wp.rotate_c_deg,
+    );
+
+    if mx > m.kinematics.x_travel_mm + 1e-3
+        || my > m.kinematics.y_travel_mm + 1e-3
+        || mz > m.kinematics.z_travel_mm + 1e-3
+    {
+        report.add_error(
+            "CNC-5X06",
+            "mill5_tilted_travel_exceeded",
+            format!(
+                "Tilted work plane '{}' (A={:.1}°, B={:.1}°, C={:.1}°) swings part + riser envelope to ({mx:.1} × {my:.1} × {mz:.1}mm), exceeding '{}' travels ({:.0} × {:.0} × {:.0}mm).",
+                wp.name,
+                wp.tilt_a_deg,
+                wp.tilt_b_deg,
+                wp.rotate_c_deg,
+                m.name,
+                m.kinematics.x_travel_mm,
+                m.kinematics.y_travel_mm,
+                m.kinematics.z_travel_mm
+            ),
+            Some(wp.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Reduce fixture `riser_height`, reposition the workpiece closer to trunnion center, or select a larger-travel 5-axis machine."),
+        );
+    }
+}
+
+fn validate_lathe(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]);
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let mut prev_setup_bore: Option<(&ExpandedSetup, LatheBoreProfile)> = None;
@@ -2515,6 +3417,7 @@ fn validate_lathe(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 };
 
                 validate_common_op(op, prog, tool_name, tool, "lathe", s_title, st_title, report);
+                validate_turning_cutting_load(op, prog, tool_name, tool, stock_dia, machine, s_title, st_title, report);
 
                 // Rule L01: CSS requires max_spindle
                 let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
@@ -3585,7 +4488,11 @@ fn compute_op_depth_and_immersion(
     (cut_depth, eff_z_top, eff_z_bot, total_immersion)
 }
 
-fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
+fn validate_mill3(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     let mut published_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
     let mut setup_pockets: HashMap<usize, Vec<SetupPocketBBox>> = HashMap::new();
     let mut setup_outers: HashMap<usize, SetupOuterSummary> = HashMap::new();
@@ -4037,6 +4944,10 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
+                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                if op.kind == "edge_break" {
+                    validate_chamfer_clearance(op, prog, tool_name, tool, jaw_top_z, parallels_top_z, s_title, st_title, report);
+                }
 
                 let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
                 let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
@@ -4298,59 +5209,95 @@ fn validate_mill3(prog: &ExpandedProgram, report: &mut ValidationReport) {
                         );
                     }
                 }
-                if let (Some(hd), Some(r)) = (
-                    q_val(tool.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]),
-                    reach,
-                ) {
-                    if total_immersion > r - 2.0 + 1e-6 {
-                        let feature_span_opt: Option<(&str, f64)> = match op.kind.as_str() {
-                            "pocket" | "rest_pocket" | "profile_inside" => {
-                                let cname = op
-                                    .fields
-                                    .get("boundary")
-                                    .or_else(|| op.fields.get("contour"))
-                                    .and_then(EvalVal::as_str)
-                                    .unwrap_or("");
+                let holder_stages = parse_tool_holder_stages(tool, reach);
+                if !holder_stages.is_empty() {
+                    let feature_span_opt: Option<(&str, f64)> = match op.kind.as_str() {
+                        "pocket" | "rest_pocket" | "profile_inside" => {
+                            let cname = op
+                                .fields
+                                .get("boundary")
+                                .or_else(|| op.fields.get("contour"))
+                                .and_then(EvalVal::as_str)
+                                .unwrap_or("");
+                            prog.contours
+                                .get(cname)
+                                .and_then(contour_min_span_mm)
+                                .map(|span| (cname, span))
+                        }
+                        "slot" => {
+                            if let Some(w) = q_val(op.fields.get("width"), &[Dimension::Length]) {
+                                Some(("slot", w))
+                            } else if let Some(cname) = op
+                                .fields
+                                .get("path")
+                                .or_else(|| op.fields.get("contour"))
+                                .or_else(|| op.fields.get("boundary"))
+                                .and_then(EvalVal::as_str)
+                            {
                                 prog.contours
                                     .get(cname)
                                     .and_then(contour_min_span_mm)
                                     .map(|span| (cname, span))
+                            } else {
+                                tool_dia_opt.map(|td| ("slot", td))
                             }
-                            "slot" => {
-                                if let Some(w) = q_val(op.fields.get("width"), &[Dimension::Length]) {
-                                    Some(("slot", w))
-                                } else if let Some(cname) = op
-                                    .fields
-                                    .get("path")
-                                    .or_else(|| op.fields.get("contour"))
-                                    .or_else(|| op.fields.get("boundary"))
-                                    .and_then(EvalVal::as_str)
-                                {
-                                    prog.contours
-                                        .get(cname)
-                                        .and_then(contour_min_span_mm)
-                                        .map(|span| (cname, span))
-                                } else {
-                                    tool_dia_opt.map(|td| ("slot", td))
+                        }
+                        _ => None,
+                    };
+                    if let Some((feat_name, span)) = feature_span_opt {
+                        if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
+                            &holder_stages,
+                            total_immersion,
+                            span * 0.5,
+                        ) {
+                            report.add_error(
+                                "CNC-M12",
+                                "mill_holder_clearance",
+                                format!(
+                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm; {:.2}mm radial interference).",
+                                    stage.dia_mm, stage.z_from_tip_mm, op.kind, pen
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use a longer-reach tool, a slim-fit shrink/collet holder (`holder_stages` / `holder_dia < feature width`), or reduce pocket/slot depth."),
+                            );
+                        }
+                    }
+                    // Also check stepped holder against active strap clamps when cutting adjacent pockets/profiles
+                    if let Some(tdia) = tool_dia_opt {
+                        let c_rad = tdia * 0.5;
+                        let op_bbox = op
+                            .fields
+                            .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
+                            .and_then(EvalVal::as_str)
+                            .and_then(|cn| prog.contours.get(cn))
+                            .and_then(|c| contour_xy_bbox(c, &op.transform));
+                        if let Some((x0, x1, y0, y1)) = op_bbox {
+                            let (cx, cy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                            for (cl_name, czone) in &active_clamps {
+                                let clamp_clearance_from_tip = czone.z_top() - eff_z_bot;
+                                if clamp_clearance_from_tip > 0.0 && czone.contains_xy(cx, cy) {
+                                    if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
+                                        &holder_stages,
+                                        clamp_clearance_from_tip,
+                                        c_rad,
+                                    ) {
+                                        report.add_error(
+                                            "CNC-M12",
+                                            "mill_holder_clamp_collision",
+                                            format!(
+                                                "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) collides {:.2}mm with active clamp '{cl_name}' (top Z={:.1}mm).",
+                                                stage.dia_mm, stage.z_from_tip_mm, pen, czone.z_top()
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Use a longer-reach holder or relocate the clamp via `clamp_swap`."),
+                                        );
+                                    }
                                 }
-                            }
-                            _ => None,
-                        };
-                        if let Some((feat_name, span)) = feature_span_opt {
-                            if span < hd + 1e-6 {
-                                report.add_error(
-                                    "CNC-M12",
-                                    "mill_holder_clearance",
-                                    format!(
-                                        "Stepped tool holder collision: '{tool_name}' (holder_dia=Ø{hd:.1}mm, reach={r:.1}mm) reaches immersion depth {total_immersion:.2}mm (> reach - 2mm = {:.1}mm) inside tight {} '{feat_name}' (width {span:.1}mm < holder_dia).",
-                                        r - 2.0,
-                                        op.kind
-                                    ),
-                                    Some(op.span),
-                                    Some(s_title),
-                                    Some(st_title),
-                                    Some("Use a longer-reach tool, a slim-fit shrink/collet holder (`holder_dia < feature width`), or reduce pocket/slot depth."),
-                                );
                             }
                         }
                     }
@@ -4874,7 +5821,11 @@ fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
     }
 }
 
-fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
+fn validate_mill5(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     let kin = prog
         .machine
         .get("kinematics")
@@ -5041,6 +5992,7 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                             None,
                         );
                     }
+                    validate_mill5_tilted_travel_envelope(prog, setup, wp, machine, s_title, st_title, report);
                 }
 
                 if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "dwell") {
@@ -5062,6 +6014,10 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
+                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                if op.kind == "edge_break" {
+                    validate_chamfer_clearance(op, prog, tool_name, tool, None, None, s_title, st_title, report);
+                }
 
                 // CNC-5X05: sampled_5axis simultaneous moves require rtcp: true and valid rotary bounds
                 if op.kind == "sampled_5axis" {
@@ -5292,7 +6248,11 @@ fn validate_mill5(prog: &ExpandedProgram, report: &mut ValidationReport) {
 }
 
 
-fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
+fn validate_millturn(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     let kin = prog
         .machine
         .get("kinematics")
@@ -5546,6 +6506,11 @@ fn validate_millturn(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 // Common op checks: unknown keys, strict tool-type match (CNC-MT04), speed/feed units & positivity,
                 // non-negative allowances, unknown contour/island/points, required params, inverted Z
                 validate_common_op(op, prog, tool_name, tool, "mill_turn", s_title, st_title, report);
+                if MILLTURN_TURN_OPS.contains(&op.kind.as_str()) {
+                    validate_turning_cutting_load(op, prog, tool_name, tool, stock_dia, machine, s_title, st_title, report);
+                } else {
+                    validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                }
 
                 // CNC-MT02: Turning CSS requires max_spindle; threading requires fixed RPM (G97)
                 if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {

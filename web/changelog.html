@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.14.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.15.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.14.1</span>
+        <span class="brand-tag">v0.15.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.14.1
+            Release Notes &middot; ClearNC v0.15.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 16 of 16 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 17 of 17 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,47 @@
           </article>
           -->
 
-          <!-- ===== v0.14.1 (LATEST): Animated 2D/3D Lathe Tailstock Playback (#21) & Op 2 Flipped Feature Carryover (#22) ===== -->
-          <article id="v0.14.1" class="release-entry latest" data-categories="sim gcode">
+          <!-- ===== v0.15.0 (LATEST): 3-Tier Cutting-Load, Spindle Power & Milling Clearance Safety ===== -->
+          <article id="v0.15.0" class="release-entry latest" data-categories="gcode 5axis language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">v0.15.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Cutting-Load, Spindle Power &amp; Milling Clearance</span>
+                  <h2>3-Tier Cutting-Load &amp; Spindle-Power Guards, Chamfer Cone Clearance, 3-Axis Stepped Holders &amp; 5-Axis Travel Limits</h2>
+                </div>
+              </div>
+              <div class="release-metrics" aria-label="v0.15.0 highlights">
+                <span class="metric-chip">3-Tier Cutting Physics</span>
+                <span class="metric-chip">Spindle kW Check</span>
+                <span class="metric-chip">Chamfer Cone Guard</span>
+                <span class="metric-chip">5X Tilted Travel Check</span>
+                <span class="metric-chip">268 / 268 Tests</span>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>3-Tier Turning &amp; Milling Cutting-Load Safety:</strong> Blocks physically impossible cuts (e.g. <code>3.0 mm/rev</code> on an R0.8 mm insert, DOC exceeding 85% of ISO insert edge length, excessive drill/part-off plunge feeds, or chip-per-tooth &gt; 25% of end-mill diameter), warns on material-aware overload, stainless/titanium work-hardening rubbing, poor theoretical finish roughness, and machine-specific spindle kW overload — while honoring optional manufacturer tool-crib box ratings (<code>max_doc</code>, <code>max_feed</code>, <code>max_fz</code>, <code>vc_min</code>/<code>vc_max</code>, <code>wiper</code>, <code>high_feed</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Chamfer Mill Tip-to-Floor &amp; Upper-Cone Wall Clearance:</strong> Models the real chamfer cone geometry (<code>dia</code>, <code>tip_dia</code>, <code>angle</code>, <code>tip_offset</code>, <code>floor_z</code>) to catch bevel-capacity overruns, cone tips crashing into step floors/jaws below, and upper cones gouging narrow internal slots.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>3-Axis Multi-Stage Stepped Tool-Holder Clearance:</strong> Supports multi-stage <code>holder_stages</code> (collet nut, arbor, chuck stages) checked radially against tight pockets, slots, and strap clamps.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>5-Axis Tilted Work-Envelope Travel Check:</strong> Transforms workpiece + riser bounding envelopes through each tilted work plane (A/B/C) and verifies the resulting span fits within the selected 5-axis machine's X/Y/Z travel limits.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>268/268 automated tests passing (0 warnings), 9/9 legacy golden hashes untouched, 55/55 verified machines, and 15/15 built-in examples verified in WebAssembly (0 errors, 0 crashes, 0 gouges).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=tailstock_shaft_lathe">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">GitHub Release</a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.14.1: Animated 2D/3D Lathe Tailstock Playback (#21) & Op 2 Flipped Feature Carryover (#22) ===== -->
+          <article id="v0.14.1" class="release-entry" data-categories="sim gcode">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.1" target="_blank" rel="noopener noreferrer">v0.14.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
@@ -138,7 +177,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Issues #21 &amp; #22 Simulation Fidelity</span>
+                  <span class="release-kicker">Release &middot; Issues #21 &amp; #22 Simulation Fidelity</span>
                   <h2>Step-by-Step Animated 2D/3D Lathe Tailstock Playback &amp; Op 2 Flipped CAD/Voxel Feature Carryover</h2>
                 </div>
               </div>
@@ -959,7 +998,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.14.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.15.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -974,6 +1013,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.14.1"></script>
+  <script src="./landing.js?v=0.15.0"></script>
 </body>
 </html>

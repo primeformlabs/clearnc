@@ -107,13 +107,28 @@ pub struct CompileResult {
 
 /// Validate a [`ProgramAst`] directly in memory without reparsing text.
 pub fn validate_ast(ast: &ProgramAst) -> (ValidationReport, ExpandedProgram) {
+    validate_ast_for_controller(ast, None)
+}
+
+pub fn validate_ast_for_controller(
+    ast: &ProgramAst,
+    controller: Option<&str>,
+) -> (ValidationReport, ExpandedProgram) {
     let mut report = ValidationReport::default();
     let expanded = expander::expand_program(ast, &mut report);
-    validator::validate_program(&expanded, &mut report);
+    let machine = controller.and_then(machines::resolve_machine);
+    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
     (report, expanded)
 }
 
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
+    validate_source_for_controller(source, None)
+}
+
+pub fn validate_source_for_controller(
+    source: &str,
+    controller: Option<&str>,
+) -> (ValidationReport, Option<ExpandedProgram>) {
     let mut report = ValidationReport::default();
     let ast = match parse(source) {
         Ok(a) => a,
@@ -123,7 +138,8 @@ pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgra
         }
     };
     let expanded = expander::expand_program(&ast, &mut report);
-    validator::validate_program(&expanded, &mut report);
+    let machine = controller.and_then(machines::resolve_machine);
+    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
     (report, Some(expanded))
 }
 
@@ -309,7 +325,7 @@ pub fn compile_program_with_all_options(
 /// Compile a [`ProgramAst`] directly in memory with full v2 [`CompileOptions`]
 /// (decoupled T/H/D `ToolingMap`, `G52` shifts, `G76` threading, soft-jaw sub-programs, etc.).
 pub fn compile_ast(ast: &ProgramAst, options: &CompileOptions) -> CompileResult {
-    let (report, expanded) = validate_ast(ast);
+    let (report, expanded) = validate_ast_for_controller(ast, options.controller.as_deref());
     compile_expanded(expanded, report, options, None, None)
 }
 
@@ -325,7 +341,7 @@ pub fn compile_program_with_config_and_pickup(
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
 ) -> CompileResult {
-    let (report, expanded_opt) = validate_source(source);
+    let (report, expanded_opt) = validate_source_for_controller(source, options.controller.as_deref());
     let Some(expanded) = expanded_opt else {
         return CompileResult {
             ok: false,

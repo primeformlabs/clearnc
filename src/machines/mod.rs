@@ -338,6 +338,9 @@ pub struct MachineOptions {
     /// Default turning toolholder rake-face orientation (`inverted` for rear slant-bed `M03`, `upright` for front-flat `M03` / rear `M04`).
     #[serde(default)]
     pub default_tool_mounting: ToolMounting,
+    /// Optional continuous/30-min rated spindle power (kW) for cutting-load & spindle-power verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_power_kw: Option<f64>,
 }
 
 impl Default for MachineOptions {
@@ -368,6 +371,7 @@ impl Default for MachineOptions {
             headstock_side: HeadstockSide::Left,
             turret_position: TurretPosition::RearSlant,
             default_tool_mounting: ToolMounting::Inverted,
+            spindle_power_kw: None,
         }
     }
 }
@@ -418,6 +422,33 @@ impl MachineProfile {
             self.dialect.file_extension()
         } else {
             &self.file_extension
+        }
+    }
+
+    /// Rated spindle power (kW) for cutting-load and spindle-power verification.
+    /// Uses explicit `options.spindle_power_kw` when set, otherwise a realistic OEM/class default.
+    pub fn rated_spindle_power_kw(&self) -> f64 {
+        if let Some(kw) = self.options.spindle_power_kw {
+            return kw.max(0.5);
+        }
+        let id = self.id.as_str();
+        if id.contains("brother") || id.contains("speedio") {
+            return 7.5;
+        }
+        if id.contains("jyoti_dx") {
+            return 7.5;
+        }
+        if id.contains("nlx2500") || id.contains("puma2600") || id.contains("lb3000") || id.contains("integrex") || id.contains("multus") {
+            return 22.0;
+        }
+        if id.contains("haas_st") || id.contains("lynx") {
+            return 15.0;
+        }
+        match self.flavor.as_str() {
+            "lathe" => 11.0,
+            "mill_turn" => 22.0,
+            "mill_5axis" => 18.5,
+            _ => 15.0,
         }
     }
 }
