@@ -55,6 +55,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -106,6 +107,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -157,6 +159,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -208,6 +211,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -259,6 +263,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -310,6 +315,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -361,6 +367,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -412,6 +419,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::HaasG53Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -463,6 +471,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -514,6 +523,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -565,6 +575,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -616,6 +627,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -667,6 +679,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -718,6 +731,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -769,6 +783,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -820,6 +835,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -871,6 +887,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -922,6 +939,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -973,6 +991,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::OkumaG30P1,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1024,6 +1043,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1075,6 +1095,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1126,6 +1147,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1177,6 +1199,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1228,6 +1251,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::SiemensSupaZ0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -1279,6 +1303,7 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },

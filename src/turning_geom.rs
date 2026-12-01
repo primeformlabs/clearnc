@@ -1,0 +1,1858 @@
+//! Single Source of Truth for Turning Tool Geometry, ISO 1832 Insert Parsing,
+//! Insert-Wedge & Holder-Shank Collision/Accessibility Math, Spindle Handedness,
+//! Lathe Cantilever Beam Deflection Physics, and Blind-Hole Drill/Tap Clearance.
+//!
+//! ## Coordinate Convention
+//! All 2D turning geometry in this module uses **`(rad_mm, z_mm)`** tuples:
+//! - `rad_mm` (`r >= 0`): radial distance from the spindle centerline (half of diameter `X`).
+//! - `z_mm` (`z`): axial position along the spindle centerline.
+//!   - For [`HeadstockSide::Left`] (standard CNC lathe / main spindle), the chuck is in `-Z`
+//!     and the open front face is toward `+Z`.
+//!   - For [`HeadstockSide::Right`] (mirrored / mill-turn sub-spindle Op 2), the chuck is in `+Z`
+//!     and the open face is toward `-Z`.
+
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::machines::{HeadstockSide, ToolMounting, TurretPosition};
+
+/// Angular tolerance (degrees) applied when checking leading/trailing cutting-edge clearance.
+pub const EDGE_ANGLE_TOL_DEG: f64 = 0.5;
+
+/// Radial penetration tolerance (mm) above which insert-wedge / holder contact counts as a gouge.
+/// Matches `gouge_verify::GOUGE_TOL_MM`.
+pub const WEDGE_GOUGE_TOL_MM: f64 = 0.025;
+
+/// Axial margin (mm) at the open ends of a profile to avoid boundary-touch noise at front/back faces.
+const PROFILE_Z_END_MARGIN_MM: f64 = 0.05;
+
+/// Default holder shank radial/axial projection (mm) behind the insert pocket.
+const DEFAULT_SHANK_LEN_MM: f64 = 30.0;
+
+// ============================================================================
+// Handedness & Spindle Rotation Direction
+// ============================================================================
+
+/// Turning toolholder cutting hand (`right`, `left`, or `neutral`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurningHand {
+    /// Standard right-hand turning tool (feeds toward the chuck; Tip 3 OD / Tip 2 ID on left headstock).
+    #[default]
+    Right,
+    /// Left-hand turning tool (feeds away from the chuck / back-turning; Tip 4 OD / Tip 1 ID on left headstock).
+    Left,
+    /// Neutral / symmetric profiling tool (Tip 8 OD / Tip 6 ID; radial-only nose compensation).
+    Neutral,
+}
+
+impl TurningHand {
+    /// Strictly parse a turning tool `hand` value (`"right"`, `"left"`, or `"neutral"`).
+    /// Rejects typos and unknown strings such as `"rigth"` or `"banana"`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "right" => Ok(Self::Right),
+            "left" => Ok(Self::Left),
+            "neutral" => Ok(Self::Neutral),
+            other => Err(format!(
+                "Invalid turning tool hand '{}'. Expected 'right', 'left', or 'neutral'.",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Neutral => "neutral",
+        }
+    }
+}
+
+/// Compute the physically required spindle rotation direction (`"cw"` -> `M03` or `"ccw"` -> `M04`)
+/// so the rotating workpiece surface presses onto the insert rake face rather than rubbing the flank.
+///
+/// Verified physical truth table:
+/// - `Left` + `RearSlant` + `Inverted` (rake down) -> `"cw"` (`M03`)
+/// - `Left` + `RearSlant` + `Upright` (rake up) -> `"ccw"` (`M04`)
+/// - `Left` + `FrontFlat` + `Upright` (rake up) -> `"cw"` (`M03`)
+/// - `Left` + `FrontFlat` + `Inverted` (rake down) -> `"ccw"` (`M04`)
+/// - `Right` headstock (sub-spindle Op 2) mirrors spindle viewing direction, flipping `"cw"` <-> `"ccw"`.
+///
+/// Note: `_hand` controls the axial feed direction of the cutting edge, while the rake-face
+/// normal (`mounting`), turret side (`turret`), and spindle viewer orientation (`headstock`)
+/// uniquely dictate whether `M03` (`"cw"`) or `M04` (`"ccw"`) cuts on the rake face.
+pub fn required_spindle_dir(
+    headstock: HeadstockSide,
+    turret: TurretPosition,
+    _hand: TurningHand,
+    mounting: ToolMounting,
+) -> &'static str {
+    let flip_headstock = matches!(headstock, HeadstockSide::Right);
+    let flip_turret = matches!(turret, TurretPosition::FrontFlat);
+    let flip_mounting = matches!(mounting, ToolMounting::Upright);
+    if flip_headstock ^ flip_turret ^ flip_mounting {
+        "ccw"
+    } else {
+        "cw"
+    }
+}
+
+// ============================================================================
+// ISO 1832 Turning Insert Specification Parser
+// ============================================================================
+
+/// Parsed ISO 1832 (or ANSI equivalent) indexable turning insert geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IsoInsertSpec {
+    pub code: String,
+    pub shape_char: char,
+    pub included_angle_deg: f64,
+    pub edge_len_mm: f64,
+    pub is_round: bool,
+}
+
+impl IsoInsertSpec {
+    /// Default OD turning insert (`CNMG120408`: 80° rhombic, 12.9 mm edge).
+    pub fn default_od_turn() -> Self {
+        Self {
+            code: "CNMG120408".into(),
+            shape_char: 'C',
+            included_angle_deg: 80.0,
+            edge_len_mm: 12.9,
+            is_round: false,
+        }
+    }
+
+    /// Default ID boring insert (`CCMT09T304`: 80° rhombic, 9.7 mm edge).
+    pub fn default_id_bore() -> Self {
+        Self {
+            code: "CCMT09T304".into(),
+            shape_char: 'C',
+            included_angle_deg: 80.0,
+            edge_len_mm: 9.7,
+            is_round: false,
+        }
+    }
+
+    /// Parse a standard ISO 1832 (or 3-digit ANSI) indexable turning insert designation.
+    ///
+    /// Examples accepted: `CNMG120408`, `DNMG150604`, `VNMG160404`, `CCMT09T304`,
+    /// `DCMT11T304`, `WNMG080408`, `TNMG160404`, `SNMG120408`, `RCMT120400`,
+    /// `CNMG120408-PM`, `CNMG432`.
+    ///
+    /// Bogus strings like `"HELLO"`, `"banana"`, `"12345"`, or `"XZMG120408"` are rejected.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Empty insert designation; expected ISO 1832 code (e.g. 'CNMG120408').".into());
+        }
+
+        // Split off optional manufacturer chipbreaker/grade suffix after '-' or '/' (e.g., CNMG120408-PM).
+        let upper = trimmed.to_ascii_uppercase();
+        let core_raw = upper
+            .split(['-', '/'])
+            .next()
+            .unwrap_or("")
+            .replace(' ', "");
+        let chars: Vec<char> = core_raw.chars().collect();
+        if chars.len() < 7 || !chars.iter().all(|c| c.is_ascii_alphanumeric() || *c == '.') {
+            return Err(format!(
+                "Invalid ISO 1832 turning insert '{}'. Expected 4 shape/grade letters + numeric size code (e.g. 'CNMG120408', 'VNMG160404', 'CCMT09T304').",
+                trimmed
+            ));
+        }
+
+        let shape_char = chars[0];
+        let clearance_char = chars[1];
+        let tol_char = chars[2];
+        let type_char = chars[3];
+
+        let (included_angle_deg, is_round) = match shape_char {
+            'C' => (80.0, false),
+            'D' => (55.0, false),
+            'V' => (35.0, false),
+            'W' => (80.0, false),
+            'T' => (60.0, false),
+            'S' => (90.0, false),
+            'R' => (360.0, true),
+            'K' => (55.0, false),
+            'L' => (90.0, false),
+            'E' => (75.0, false),
+            'M' => (86.0, false),
+            'O' => (135.0, false),
+            'H' => (120.0, false),
+            'P' => (108.0, false),
+            'A' => (85.0, false),
+            'B' => (82.0, false),
+            _ => {
+                return Err(format!(
+                    "Invalid ISO 1832 insert shape '{}' in '{}'. Valid shapes: C, D, V, W, T, S, R, K, L, E, M, O, H, P, A, B.",
+                    shape_char, trimmed
+                ));
+            }
+        };
+
+        if !matches!(
+            clearance_char,
+            'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'N' | 'O' | 'P'
+        ) {
+            return Err(format!(
+                "Invalid ISO 1832 clearance angle code '{}' in '{}'. Valid codes: A..G, N, O, P.",
+                clearance_char, trimmed
+            ));
+        }
+
+        if !matches!(
+            tol_char,
+            'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'U'
+        ) {
+            return Err(format!(
+                "Invalid ISO 1832 tolerance class '{}' in '{}'. Valid codes: A..N, U.",
+                tol_char, trimmed
+            ));
+        }
+
+        if !matches!(
+            type_char,
+            'A' | 'B' | 'C' | 'F' | 'G' | 'H' | 'J' | 'M' | 'N' | 'Q' | 'R' | 'T' | 'U' | 'W' | 'X'
+        ) {
+            return Err(format!(
+                "Invalid ISO 1832 chipbreaker/hole code '{}' in '{}'.",
+                type_char, trimmed
+            ));
+        }
+
+        let num_part = &core_raw[4..];
+        let edge_len_mm = parse_iso_or_ansi_edge_len(shape_char, num_part, trimmed)?;
+
+        Ok(Self {
+            code: upper,
+            shape_char,
+            included_angle_deg,
+            edge_len_mm,
+            is_round,
+        })
+    }
+}
+
+fn parse_iso_or_ansi_edge_len(shape_char: char, num_part: &str, raw: &str) -> Result<f64, String> {
+    let bytes = num_part.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return Err(format!(
+            "Invalid ISO 1832 insert size code '{}' in '{}': expected numeric size digits after 4-letter prefix.",
+            num_part, raw
+        ));
+    }
+
+    // ANSI 3-digit (e.g. CNMG432, VNMG331) or 3-digit with decimal (e.g. CCMT32.51 -> 5 chars)
+    let is_ansi_3digit = num_part.len() == 3 && bytes.iter().all(|b| b.is_ascii_digit());
+    let is_ansi_half_thick = num_part.len() == 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b'.'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit();
+
+    if is_ansi_3digit || is_ansi_half_thick {
+        let ic_eighths = (bytes[0] - b'0') as u32;
+        if ic_eighths == 0 || ic_eighths > 8 {
+            return Err(format!(
+                "Invalid ANSI insert IC size '{}' in '{}'.",
+                num_part, raw
+            ));
+        }
+        let ic_mm = (ic_eighths as f64) * 3.175;
+        return Ok(edge_len_from_ic(shape_char, ic_mm));
+    }
+
+    // Standard ISO metric: 2-digit size code + thickness + nose radius (4..=8 chars total, e.g. 120408, 09T304, 160404, 1204).
+    if num_part.len() < 4 || num_part.len() > 8 || !bytes[1].is_ascii_digit() {
+        return Err(format!(
+            "Invalid ISO 1832 numeric block '{}' in '{}': expected 4..8 size/thickness/radius characters (e.g. '120408', '09T304').",
+            num_part, raw
+        ));
+    }
+
+    // Validate the remaining thickness/radius characters after the 2-digit size code:
+    // Allow digits plus standard ISO markers ('T' in T3/T1, 'M'/'0' in M0, 'X'/'E'/'F'/'S' for wiper/special, '.').
+    let tail = &num_part[2..];
+    let has_digit_in_tail = tail.bytes().any(|b| b.is_ascii_digit());
+    let valid_tail_chars = tail.bytes().all(|b| {
+        b.is_ascii_digit() || matches!(b, b'T' | b'M' | b'X' | b'E' | b'F' | b'S' | b'W' | b'.')
+    });
+    if !has_digit_in_tail || !valid_tail_chars {
+        return Err(format!(
+            "Invalid ISO 1832 thickness/radius code '{}' in '{}'.",
+            tail, raw
+        ));
+    }
+
+    let size_code: u32 = num_part[0..2].parse().map_err(|_| {
+        format!(
+            "Invalid ISO 1832 size digits '{}' in '{}'.",
+            &num_part[0..2],
+            raw
+        )
+    })?;
+    if size_code == 0 || size_code > 50 {
+        return Err(format!(
+            "Out-of-range ISO 1832 insert size code {:02} in '{}'.",
+            size_code, raw
+        ));
+    }
+
+    Ok(iso_metric_edge_len_mm(shape_char, size_code))
+}
+
+fn edge_len_from_ic(shape_char: char, ic_mm: f64) -> f64 {
+    let raw = match shape_char {
+        'C' => ic_mm / 80.0_f64.to_radians().sin(),
+        'D' => ic_mm / 55.0_f64.to_radians().sin(),
+        'V' => ic_mm / 35.0_f64.to_radians().sin(),
+        'W' => ic_mm * 0.68404,
+        'T' => ic_mm * 3.0_f64.sqrt(),
+        'S' | 'R' => ic_mm,
+        _ => ic_mm,
+    };
+    (raw * 10.0).round() / 10.0
+}
+
+fn iso_metric_edge_len_mm(shape_char: char, size_code: u32) -> f64 {
+    match (shape_char, size_code) {
+        // C: 80° rhombic
+        ('C', 6) => 6.5,
+        ('C', 9) => 9.7,
+        ('C', 12) => 12.9,
+        ('C', 16) => 16.1,
+        ('C', 19) => 19.3,
+        ('C', 25) => 25.8,
+        // D: 55° rhombic
+        ('D', 7) => 7.8,
+        ('D', 11) => 11.6,
+        ('D', 15) => 15.5,
+        ('D', 19) => 19.4,
+        // V: 35° rhombic
+        ('V', 11) => 11.1,
+        ('V', 16) => 16.6,
+        ('V', 22) => 22.1,
+        // W: 80° trigon
+        ('W', 4) => 4.3,
+        ('W', 6) => 6.5,
+        ('W', 8) => 8.7,
+        ('W', 10) => 10.9,
+        ('W', 13) => 13.0,
+        // T: 60° triangle
+        ('T', 9) => 9.6,
+        ('T', 11) => 11.0,
+        ('T', 16) => 16.5,
+        ('T', 22) => 22.0,
+        ('T', 27) => 27.5,
+        // S: 90° square
+        ('S', 9) => 9.5,
+        ('S', 12) => 12.7,
+        ('S', 15) => 15.9,
+        ('S', 19) => 19.1,
+        ('S', 25) => 25.4,
+        // R: round (size code == insert diameter in mm)
+        ('R', sz) => sz as f64,
+        // Generic ISO fallback
+        (_, sz) => (sz as f64).max(3.0),
+    }
+}
+
+// ============================================================================
+// Turning Tool Envelope & 2D Wedge + Holder-Shank Kinematics
+// ============================================================================
+
+/// Complete 2D turning insert + toolholder clearance envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurningToolEnvelope {
+    pub insert: IsoInsertSpec,
+    pub hand: TurningHand,
+    /// Leading cutting-edge approach (entering) angle $\kappa_r$ in degrees (`15.0..=165.0`).
+    pub approach_deg: f64,
+    /// Trailing (end) cutting-edge clearance angle $\kappa_r' = 180^\circ - \kappa_r - \varepsilon_r$ (degrees).
+    pub trailing_clearance_deg: f64,
+    /// Active cutting edge length (mm) (for round inserts, the insert diameter).
+    pub edge_len_mm: f64,
+    /// Programmed insert nose radius (mm).
+    pub nose_rad_mm: f64,
+    /// Modeled holder shank projection behind the insert pocket (mm).
+    pub shank_len_mm: f64,
+}
+
+impl TurningToolEnvelope {
+    /// Construct a validated [`TurningToolEnvelope`] from a parsed [`IsoInsertSpec`].
+    ///
+    /// - Validates explicit `approach_deg` within `15.0..=165.0`.
+    /// - Default `approach_deg`:
+    ///   - Round inserts (`R`): `90.0°` (`trailing_clearance_deg` clamped to `45.0..=85.0`, default `85.0°`).
+    ///   - Neutral hand: symmetric `(90.0 - included_angle_deg / 2.0)` (e.g. `72.5°` for `VNMG` 35°, `50.0°` for `CNMG` 80°).
+    ///   - Right/Left hand: `95.0°` for `C`/`D`/`V`/`W`/`T` (standard `PCLNR`/`MVJNR`/`MDJNR` holders),
+    ///     `75.0°` for `S`/`L` (90° square/rect), `45.0°` for `O`/`H`/`P` (>= 108°).
+    pub fn from_parts(
+        insert: IsoInsertSpec,
+        hand: TurningHand,
+        approach_deg: Option<f64>,
+        nose_rad_mm: f64,
+    ) -> Result<Self, String> {
+        let default_approach = if insert.is_round {
+            90.0
+        } else if hand == TurningHand::Neutral {
+            (90.0 - insert.included_angle_deg * 0.5).clamp(15.0, 165.0)
+        } else if insert.included_angle_deg >= 105.0 {
+            45.0
+        } else if insert.included_angle_deg >= 89.0 {
+            75.0
+        } else {
+            95.0
+        };
+
+        let approach = approach_deg.unwrap_or(default_approach);
+        if !approach.is_finite() || !(15.0..=165.0).contains(&approach) {
+            return Err(format!(
+                "Invalid turning approach angle {:.2}deg. Expected range 15deg..=165deg.",
+                approach
+            ));
+        }
+
+        let trailing_clearance_deg = if insert.is_round {
+            (180.0 - approach).clamp(45.0, 85.0)
+        } else {
+            180.0 - approach - insert.included_angle_deg
+        };
+
+        let edge_len_mm = insert.edge_len_mm.max(1.0);
+        let nose_rad = nose_rad_mm.max(0.0);
+
+        Ok(Self {
+            insert,
+            hand,
+            approach_deg: approach,
+            trailing_clearance_deg,
+            edge_len_mm,
+            nose_rad_mm: nose_rad,
+            shank_len_mm: DEFAULT_SHANK_LEN_MM,
+        })
+    }
+
+    /// Convenience constructor directly from optional tool DSL parameters (`insert`, `hand`, `approach`, `nose_rad`).
+    pub fn from_tool_params(
+        insert_code: Option<&str>,
+        hand_str: Option<&str>,
+        approach_deg: Option<f64>,
+        nose_rad_mm: f64,
+        is_id: bool,
+    ) -> Result<Self, String> {
+        let insert = match insert_code {
+            Some(c) if !c.trim().is_empty() => IsoInsertSpec::parse(c)?,
+            _ => {
+                if is_id {
+                    IsoInsertSpec::default_id_bore()
+                } else {
+                    IsoInsertSpec::default_od_turn()
+                }
+            }
+        };
+        let hand = match hand_str {
+            Some(h) if !h.trim().is_empty() => TurningHand::parse(h)?,
+            _ => TurningHand::Right,
+        };
+        Self::from_parts(insert, hand, approach_deg, nose_rad_mm)
+    }
+
+    /// Return the nose-circle center `(c_rad, c_z)` corresponding to the programmed imaginary tip
+    /// `(tip_rad, tip_z)` for the given `side` (`"od"` / `"id"`) and `headstock`.
+    ///
+    /// - `Right` (Tip 3 OD / Tip 2 ID on Left headstock): `c_rad = tip_rad + radial_out * R`, `c_z = tip_z - feed_z * R`.
+    /// - `Left` (Tip 4 OD / Tip 1 ID on Left headstock): `c_rad = tip_rad + radial_out * R`, `c_z = tip_z - feed_z * R`.
+    /// - `Neutral` (Tip 8 OD / Tip 6 ID): `c_rad = tip_rad + radial_out * R`, `c_z = tip_z` (zero Z-shift).
+    pub fn nose_center_at(
+        &self,
+        tip_rad: f64,
+        tip_z: f64,
+        side: &str,
+        headstock: HeadstockSide,
+    ) -> (f64, f64) {
+        let radial_out = radial_out_sign(side);
+        let feed_z = feed_z_sign(self.hand, headstock);
+        let r = self.nose_rad_mm;
+        let c_rad = tip_rad + radial_out * r;
+        let c_z = match self.hand {
+            TurningHand::Neutral => tip_z,
+            TurningHand::Right | TurningHand::Left => tip_z - feed_z * r,
+        };
+        (c_rad, c_z)
+    }
+
+    /// Return the axial clearance setback (mm) required behind a roughing cut of radial depth
+    /// `radial_step_mm` so the trailing cutting edge clears a back wall without gouging.
+    pub fn roughing_trailing_clearance_z(&self, radial_step_mm: f64) -> f64 {
+        let base = 2.0 * self.nose_rad_mm;
+        let radial = radial_step_mm.max(0.0);
+        if radial <= 1e-6 {
+            return base;
+        }
+        let trail_deg = self.trailing_clearance_deg.clamp(1.0, 89.0);
+        let needed = radial / trail_deg.to_radians().tan();
+        base.max(needed)
+    }
+
+    /// Build the 2D insert-wedge + holder-shank polygon in **`(rad_mm, z_mm)`** coordinates
+    /// for a tool whose programmed tip is at `(tip_rad, tip_z)`.
+    pub fn wedge_polygon_at(
+        &self,
+        tip_rad: f64,
+        tip_z: f64,
+        side: &str,
+        headstock: HeadstockSide,
+    ) -> Vec<(f64, f64)> {
+        let geom = self.wedge_geometry_at(tip_rad, tip_z, side, headstock, self.nose_rad_mm);
+        let mut poly = Vec::with_capacity(16);
+        match geom {
+            WedgeGeom::Polygonal {
+                t_lead,
+                p_lead,
+                h_lead,
+                t_trail,
+                p_trail,
+                h_trail,
+                nose_arc,
+            } => {
+                poly.push(h_lead);
+                poly.push(p_lead);
+                poly.push(t_lead);
+                poly.extend(nose_arc);
+                poly.push(t_trail);
+                poly.push(p_trail);
+                poly.push(h_trail);
+            }
+            WedgeGeom::Round {
+                arc_pts,
+                h_lead,
+                h_trail,
+            } => {
+                poly.push(h_lead);
+                poly.extend(arc_pts);
+                poly.push(h_trail);
+            }
+        }
+        poly
+    }
+
+    fn wedge_geometry_at(
+        &self,
+        tip_rad: f64,
+        tip_z: f64,
+        side: &str,
+        headstock: HeadstockSide,
+        effective_nose_r: f64,
+    ) -> WedgeGeom {
+        let radial_out = radial_out_sign(side);
+        let is_id = radial_out < 0.0;
+        let feed_z = feed_z_sign(self.hand, headstock);
+
+        if self.insert.is_round {
+            let ins_r = (self.edge_len_mm * 0.5).max(effective_nose_r).max(0.5);
+            let c_rad = tip_rad + radial_out * ins_r;
+            let c_z = match self.hand {
+                TurningHand::Neutral => tip_z,
+                TurningHand::Right | TurningHand::Left => tip_z - feed_z * ins_r,
+            };
+            // Sample the cutting hemisphere facing `-radial_out` from leading side to trailing side.
+            let steps = 16usize;
+            let mut arc_pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                // phi = 0 -> leading side (+feed_z), phi = PI/2 -> radial tip (-radial_out), phi = PI -> trailing side (-feed_z)
+                let phi = PI * (i as f64) / (steps as f64);
+                let pr = c_rad - radial_out * ins_r * phi.sin();
+                let pz = c_z + feed_z * ins_r * phi.cos();
+                arc_pts.push((pr, pz));
+            }
+            let p_lead = arc_pts[0];
+            let p_trail = *arc_pts.last().unwrap();
+            let (h_lead, h_trail) = if is_id {
+                let shank_r = (c_rad).max(0.0);
+                (
+                    (shank_r, p_lead.1 - feed_z * self.shank_len_mm),
+                    (shank_r, p_trail.1 - feed_z * self.shank_len_mm),
+                )
+            } else {
+                (
+                    (p_lead.0 + self.shank_len_mm, p_lead.1),
+                    (p_trail.0 + self.shank_len_mm, p_trail.1),
+                )
+            };
+            return WedgeGeom::Round {
+                arc_pts,
+                h_lead,
+                h_trail,
+            };
+        }
+
+        let r = effective_nose_r.max(0.0);
+        let c_rad = tip_rad + radial_out * r;
+        let c_z = match self.hand {
+            TurningHand::Neutral => tip_z,
+            TurningHand::Right | TurningHand::Left => tip_z - feed_z * r,
+        };
+
+        let kr = self.approach_deg.to_radians();
+        let trail_angle_from_feed = (self.approach_deg + self.insert.included_angle_deg).to_radians();
+        let kr_prime = PI - trail_angle_from_feed; // == trailing_clearance_deg in radians
+
+        // Unit vectors along the leading and trailing cutting edges moving away from the nose tip:
+        let u_lead = (radial_out * kr.sin(), feed_z * kr.cos());
+        let u_trail = (radial_out * kr_prime.sin(), -feed_z * kr_prime.cos());
+
+        // Outward unit normals pointing toward the workpiece material (tangent points on the nose circle):
+        let n_lead = (-radial_out * kr.cos(), feed_z * kr.sin());
+        let n_trail = (-radial_out * kr_prime.cos(), -feed_z * kr_prime.sin());
+
+        let t_lead = (c_rad + r * n_lead.0, c_z + r * n_lead.1);
+        let t_trail = (c_rad + r * n_trail.0, c_z + r * n_trail.1);
+
+        let p_lead = (
+            t_lead.0 + self.edge_len_mm * u_lead.0,
+            t_lead.1 + self.edge_len_mm * u_lead.1,
+        );
+        let p_trail = (
+            t_trail.0 + self.edge_len_mm * u_trail.0,
+            t_trail.1 + self.edge_len_mm * u_trail.1,
+        );
+
+        // Sample nose arc between n_lead and n_trail (for polygon completeness)
+        let mut nose_arc = Vec::new();
+        if r > 1e-6 {
+            let a0 = n_lead.0.atan2(n_lead.1);
+            let a1 = n_trail.0.atan2(n_trail.1);
+            let mut da = a1 - a0;
+            while da > PI {
+                da -= 2.0 * PI;
+            }
+            while da < -PI {
+                da += 2.0 * PI;
+            }
+            for k in 1..4 {
+                let frac = (k as f64) / 4.0;
+                let a = a0 + da * frac;
+                nose_arc.push((c_rad + r * a.sin(), c_z + r * a.cos()));
+            }
+        }
+
+        // Holder shank behind the insert:
+        // - OD turning holder extends radially outward (+r) from both insert back corners.
+        // - ID boring bar extends axially out the mouth of the bore (-feed_z) staying inside centerline clearance.
+        let (h_lead, h_trail) = if is_id {
+            let lead_r = p_lead.0.max(0.0);
+            let trail_r = p_trail.0.max(0.0);
+            (
+                (lead_r, p_lead.1 - feed_z * self.shank_len_mm),
+                (trail_r, p_trail.1 - feed_z * self.shank_len_mm),
+            )
+        } else {
+            (
+                (p_lead.0 + self.shank_len_mm, p_lead.1),
+                (p_trail.0 + self.shank_len_mm, p_trail.1),
+            )
+        };
+
+        WedgeGeom::Polygonal {
+            t_lead,
+            p_lead,
+            h_lead,
+            t_trail,
+            p_trail,
+            h_trail,
+            nose_arc,
+        }
+    }
+}
+
+enum WedgeGeom {
+    Polygonal {
+        t_lead: (f64, f64),
+        p_lead: (f64, f64),
+        h_lead: (f64, f64),
+        t_trail: (f64, f64),
+        p_trail: (f64, f64),
+        h_trail: (f64, f64),
+        nose_arc: Vec<(f64, f64)>,
+    },
+    Round {
+        arc_pts: Vec<(f64, f64)>,
+        h_lead: (f64, f64),
+        h_trail: (f64, f64),
+    },
+}
+
+#[inline]
+fn radial_out_sign(side: &str) -> f64 {
+    if side.eq_ignore_ascii_case("id") {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn chuck_z_sign(headstock: HeadstockSide) -> f64 {
+    match headstock {
+        HeadstockSide::Left => -1.0,
+        HeadstockSide::Right => 1.0,
+    }
+}
+
+#[inline]
+fn feed_z_sign(hand: TurningHand, headstock: HeadstockSide) -> f64 {
+    let chuck = chuck_z_sign(headstock);
+    match hand {
+        TurningHand::Right | TurningHand::Neutral => chuck,
+        TurningHand::Left => -chuck,
+    }
+}
+
+// ============================================================================
+// Profile Accessibility & 2D Insert-Wedge Gouge Verification
+// ============================================================================
+
+/// A geometric accessibility or insert/holder collision violation on a turning profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessibilityViolation {
+    /// 0-based index of the violating profile segment (`segments[i] -> segments[i + 1]`).
+    pub segment_index: usize,
+    /// Classification: `"trailing_clearance"`, `"leading_clearance"`, or `"wedge_overlap"`.
+    pub kind: &'static str,
+    /// Axial Z coordinate (mm) of the violating wall or collision point.
+    pub z_mm: f64,
+    /// Radial coordinate (mm) at the violating corner/tip.
+    pub rad_mm: f64,
+    /// Profile wall/shoulder angle (degrees) measured from the spindle axis.
+    pub required_angle_deg: f64,
+    /// Available tool cutting-edge clearance angle (degrees).
+    pub tool_clearance_deg: f64,
+    /// Estimated radial penetration / overlap depth into the finished part (mm).
+    pub radial_overlap_mm: f64,
+    /// Human-readable explanation suitable for `CNC-L15` diagnostics.
+    pub message: String,
+    /// Actionable shop-floor fix recommendation.
+    pub hint: String,
+}
+
+/// Check every segment and non-local 2D insert/holder clearance of a turning profile polyline
+/// (`segments` in **`(rad_mm, z_mm)`** space) against `tool` and `headstock`.
+///
+/// - Checks leading-edge approach clearance (`approach_deg`) on rising shoulders.
+/// - Checks trailing-edge end-cutting clearance (`trailing_clearance_deg`) on falling recesses/tapers.
+/// - Checks 2D insert cutting-edge + holder-shank overlap against the full profile polyline.
+pub fn check_turning_profile_accessibility(
+    segments: &[(f64, f64)],
+    side: &str,
+    tool: &TurningToolEnvelope,
+    headstock: HeadstockSide,
+) -> Vec<AccessibilityViolation> {
+    if segments.len() < 2 {
+        return Vec::new();
+    }
+
+    let radial_out = radial_out_sign(side);
+    let side_label = if radial_out < 0.0 { "ID" } else { "OD" };
+    let feed_z = feed_z_sign(tool.hand, headstock);
+
+    // Determine the profile's net axial traversal direction so vertical walls (dz == 0)
+    // are oriented consistently regardless of whether the profile is listed front-to-back or back-to-front.
+    let net_dz = segments.last().unwrap().1 - segments.first().unwrap().1;
+    let prof_z_sign = if net_dz.abs() > 1e-6 {
+        net_dz.signum()
+    } else {
+        chuck_z_sign(headstock)
+    };
+    let reverse_order = (prof_z_sign * feed_z) < 0.0;
+
+    let mut violations: Vec<AccessibilityViolation> = Vec::new();
+    let mut flagged_z: Vec<f64> = Vec::new();
+
+    // Pre-build a sharp-tip clone of the tool for exact uncompensated vertex wedge overlap queries.
+    let sharp_tool = TurningToolEnvelope {
+        nose_rad_mm: 0.0,
+        ..tool.clone()
+    };
+
+    // 1. Negative trailing clearance check (impossible holder + insert combination, e.g. SNMG 90° at 95° approach)
+    if !tool.insert.is_round && tool.trailing_clearance_deg < -EDGE_ANGLE_TOL_DEG {
+        let (r0, z0) = segments[0];
+        violations.push(AccessibilityViolation {
+            segment_index: 0,
+            kind: "trailing_clearance",
+            z_mm: z0,
+            rad_mm: r0,
+            required_angle_deg: 0.0,
+            tool_clearance_deg: tool.trailing_clearance_deg,
+            radial_overlap_mm: tool.edge_len_mm * (-tool.trailing_clearance_deg).to_radians().sin(),
+            message: format!(
+                "Insert {} ({:.0}deg included) at {:.1}deg approach has negative trailing clearance ({:.1}deg) and rubs even a straight cylinder.",
+                tool.insert.code,
+                tool.insert.included_angle_deg,
+                tool.approach_deg,
+                tool.trailing_clearance_deg
+            ),
+            hint: format!(
+                "Reduce approach angle below {:.0}deg or select a narrower insert angle (e.g. DNMG 55deg or VNMG 35deg).",
+                180.0 - tool.insert.included_angle_deg
+            ),
+        });
+        return violations;
+    }
+
+    // 2. Per-segment leading & trailing edge clearance angle check
+    let seg_count = segments.len() - 1;
+    for raw_idx in 0..seg_count {
+        let (p0, p1) = if reverse_order {
+            (segments[raw_idx + 1], segments[raw_idx])
+        } else {
+            (segments[raw_idx], segments[raw_idx + 1])
+        };
+
+        let dr = p1.0 - p0.0;
+        let dz = p1.1 - p0.1;
+        if dr.hypot(dz) < 1e-6 {
+            continue;
+        }
+
+        let dz_f = dz * feed_z; // positive when moving in tool's primary feed direction
+        let dr_o = dr * radial_out; // positive when stepping outward toward air/tool; negative when plunging into part
+
+        if dr_o > 1e-4 {
+            // Rising shoulder / face facing `-feed_z` -> checked against leading approach_deg
+            let seg_angle_deg = dr_o.atan2(dz_f).to_degrees();
+            if seg_angle_deg > tool.approach_deg + EDGE_ANGLE_TOL_DEG {
+                let corner = p0;
+                let overlap = check_insert_wedge_gouge_at_pose(
+                    corner.0, corner.1, side, &sharp_tool, segments, headstock,
+                )
+                .unwrap_or_else(|| {
+                    let excess = (seg_angle_deg - tool.approach_deg).clamp(0.0, 90.0);
+                    (dr_o.abs()).min(tool.edge_len_mm * excess.to_radians().sin())
+                });
+                flagged_z.push(corner.1);
+                violations.push(AccessibilityViolation {
+                    segment_index: raw_idx,
+                    kind: "leading_clearance",
+                    z_mm: corner.1,
+                    rad_mm: corner.0,
+                    required_angle_deg: round1(seg_angle_deg),
+                    tool_clearance_deg: round1(tool.approach_deg),
+                    radial_overlap_mm: round3(overlap),
+                    message: format!(
+                        "Insert {} ({:.0}deg included, {:.1}deg approach, {}-hand) cannot cut the {:.1}deg {} shoulder at Z{:.2}mm (leading approach {:.1}deg < {:.1}deg required; est. {:.2}mm radial overlap).",
+                        tool.insert.code,
+                        tool.insert.included_angle_deg,
+                        tool.approach_deg,
+                        tool.hand.as_str(),
+                        seg_angle_deg,
+                        side_label,
+                        corner.1,
+                        tool.approach_deg,
+                        seg_angle_deg,
+                        overlap
+                    ),
+                    hint: format!(
+                        "Use a holder with approach >= {:.0}deg (e.g. 93deg-95deg PCLNR/MVJNR) or reduce the {} shoulder angle below {:.1}deg.",
+                        seg_angle_deg.ceil().min(95.0),
+                        side_label,
+                        tool.approach_deg
+                    ),
+                });
+            }
+        } else if dr_o < -1e-4 {
+            // Falling wall / back-taper / recess facing `+feed_z` -> checked against trailing_clearance_deg
+            let wall_angle_deg = (-dr_o).atan2(dz_f).to_degrees();
+            if wall_angle_deg > tool.trailing_clearance_deg + EDGE_ANGLE_TOL_DEG {
+                let bottom = p1;
+                // Compute radial overlap at both sharp corner and nose-compensated pose (take realistic value).
+                let sharp_overlap = check_insert_wedge_gouge_at_pose(
+                    bottom.0, bottom.1, side, &sharp_tool, segments, headstock,
+                );
+                let comp_z = bottom.1 + feed_z * tool.nose_rad_mm;
+                let comp_overlap = check_insert_wedge_gouge_at_pose(
+                    bottom.0, comp_z, side, tool, segments, headstock,
+                );
+                let fallback_overlap = {
+                    let drop = dr_o.abs();
+                    let trail_rise = tool.edge_len_mm * tool.trailing_clearance_deg.max(0.0).to_radians().sin();
+                    (drop - trail_rise * 0.1).max(0.0).min(drop)
+                };
+                let overlap = comp_overlap
+                    .or(sharp_overlap)
+                    .unwrap_or(fallback_overlap);
+
+                flagged_z.push(bottom.1);
+                let hint = if wall_angle_deg >= 85.0 {
+                    format!(
+                        "A square {:.0}deg {} recess cannot be turned with a {}-hand {} insert ({:.1}deg trailing clearance). Use a {} grooving tool, or split into right-hand + left-hand turning passes (or add a back-taper <= 50deg for a 35deg VNMG insert).",
+                        wall_angle_deg,
+                        side_label,
+                        tool.hand.as_str(),
+                        tool.insert.code,
+                        tool.trailing_clearance_deg,
+                        side_label
+                    )
+                } else if wall_angle_deg <= 52.0 {
+                    format!(
+                        "Switch to a 35deg VNMG insert (approach 93deg -> 52.0deg trailing clearance) or 55deg DNMG (32deg clearance) to clear this {:.1}deg {} back-taper, or machine with a grooving/left-hand tool.",
+                        wall_angle_deg, side_label
+                    )
+                } else {
+                    format!(
+                        "Back-taper angle {:.1}deg exceeds standard 35deg VNMG clearance (52deg). Use a neutral profiling insert (e.g. VNMG neutral 72.5deg), a round RCMT insert, a {} grooving tool, or opposite-hand back-turning.",
+                        wall_angle_deg, side_label
+                    )
+                };
+
+                violations.push(AccessibilityViolation {
+                    segment_index: raw_idx,
+                    kind: "trailing_clearance",
+                    z_mm: bottom.1,
+                    rad_mm: bottom.0,
+                    required_angle_deg: round1(wall_angle_deg),
+                    tool_clearance_deg: round1(tool.trailing_clearance_deg),
+                    radial_overlap_mm: round3(overlap),
+                    message: format!(
+                        "Insert {} ({:.0}deg included, {:.1}deg approach, {}-hand) has only {:.1}deg trailing clearance and cannot cut the {:.1}deg {} wall at Z{:.2}mm (est. {:.2}mm radial insert overlap into part).",
+                        tool.insert.code,
+                        tool.insert.included_angle_deg,
+                        tool.approach_deg,
+                        tool.hand.as_str(),
+                        tool.trailing_clearance_deg,
+                        wall_angle_deg,
+                        side_label,
+                        bottom.1,
+                        overlap
+                    ),
+                    hint,
+                });
+            }
+        }
+    }
+
+    // 3. Non-local 2D insert-wedge + holder-shank overlap check at every vertex & midpoint
+    // Catches bosses/flanges separated from the current segment that collide with the insert edge or shank.
+    let mut worst_nonlocal: Option<(usize, f64, f64, f64)> = None; // (seg_idx, depth, rad, z)
+    for seg_idx in 0..seg_count {
+        let a = segments[seg_idx];
+        let b = segments[seg_idx + 1];
+        for frac in [0.0, 0.5, 1.0] {
+            let pr = a.0 + (b.0 - a.0) * frac;
+            let pz = a.1 + (b.1 - a.1) * frac;
+            if flagged_z.iter().any(|&fz| (fz - pz).abs() < 1.0) {
+                continue;
+            }
+            if let Some(depth) =
+                check_insert_wedge_gouge_at_pose(pr, pz, side, &sharp_tool, segments, headstock)
+            {
+                if depth > 0.10 {
+                    let is_worse = worst_nonlocal.is_none_or(|(_, d, _, _)| depth > d);
+                    if is_worse {
+                        worst_nonlocal = Some((seg_idx, depth, pr, pz));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((seg_idx, depth, pr, pz)) = worst_nonlocal {
+        violations.push(AccessibilityViolation {
+            segment_index: seg_idx,
+            kind: "wedge_overlap",
+            z_mm: pz,
+            rad_mm: pr,
+            required_angle_deg: 90.0,
+            tool_clearance_deg: round1(tool.trailing_clearance_deg),
+            radial_overlap_mm: round3(depth),
+            message: format!(
+                "Insert {} + holder shank ({}-hand, {:.1}deg approach, {:.1}deg trailing clearance) collides with {} profile by {:.2}mm radially when cutting at Z{:.2}mm Ø{:.2}mm.",
+                tool.insert.code,
+                tool.hand.as_str(),
+                tool.approach_deg,
+                tool.trailing_clearance_deg,
+                side_label,
+                depth,
+                pz,
+                pr * 2.0
+            ),
+            hint: format!(
+                "Use a narrower/profiling insert (e.g. VNMG 35deg), a {} grooving tool, or split the feature across right-hand and left-hand setups.",
+                side_label
+            ),
+        });
+    }
+
+    violations
+}
+
+/// Check whether the physical 2D insert cutting edges (leading + trailing) or holder shank
+/// at programmed tip pose `(tip_rad, tip_z)` penetrate the finished part solid defined by
+/// `profile_pts` (in **`(rad_mm, z_mm)`** space).
+///
+/// Returns `Some(max_radial_penetration_mm)` if penetration exceeds [`WEDGE_GOUGE_TOL_MM`],
+/// or `None` if the insert and holder clear the finished profile.
+pub fn check_insert_wedge_gouge_at_pose(
+    tip_rad: f64,
+    tip_z: f64,
+    side: &str,
+    tool: &TurningToolEnvelope,
+    profile_pts: &[(f64, f64)],
+    headstock: HeadstockSide,
+) -> Option<f64> {
+    if profile_pts.len() < 2 {
+        return None;
+    }
+
+    let is_id = side.eq_ignore_ascii_case("id");
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &(_, z) in profile_pts {
+        if z < z_min {
+            z_min = z;
+        }
+        if z > z_max {
+            z_max = z;
+        }
+    }
+    if z_max - z_min <= 2.0 * PROFILE_Z_END_MARGIN_MM {
+        return None;
+    }
+
+    let z_lo = z_min + PROFILE_Z_END_MARGIN_MM;
+    let z_hi = z_max - PROFILE_Z_END_MARGIN_MM;
+
+    // Collect distinct axial coordinates of profile vertices (for exact step-crossing sampling).
+    let mut step_zs: Vec<f64> = Vec::with_capacity(profile_pts.len());
+    for &(_, z) in profile_pts {
+        if !step_zs.iter().any(|&ez| (ez - z).abs() < 1e-4) {
+            step_zs.push(z);
+        }
+    }
+
+    let mut max_penetration = 0.0_f64;
+
+    let mut test_point = |qr: f64, qz: f64| {
+        if qz <= z_lo || qz >= z_hi {
+            return;
+        }
+        if let Some(part_r) = profile_solid_radius_at_z(profile_pts, qz, is_id) {
+            let pen = if is_id {
+                // Bore solid occupies r >= part_r; tool must stay inside r <= part_r
+                qr - part_r
+            } else {
+                // OD solid occupies 0 <= r <= part_r; tool must stay outside r >= part_r
+                part_r - qr.max(0.0)
+            };
+            if pen > max_penetration {
+                max_penetration = pen;
+            }
+        }
+    };
+
+    let mut test_segment = |a: (f64, f64), b: (f64, f64)| {
+        let len = (b.0 - a.0).hypot(b.1 - a.1);
+        if len < 1e-6 {
+            test_point(a.0, a.1);
+            return;
+        }
+        // Uniform samples (~0.5 mm spacing, min 8, max 48)
+        let n = ((len / 0.5).ceil() as usize).clamp(8, 48);
+        for i in 0..=n {
+            let t = (i as f64) / (n as f64);
+            test_point(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        }
+        // Exact crossings just on either side of every profile step Z
+        let dz = b.1 - a.1;
+        if dz.abs() > 1e-6 {
+            for &vz in &step_zs {
+                for offset in [-0.02, 0.02] {
+                    let target_z = vz + offset;
+                    let t = (target_z - a.1) / dz;
+                    if t > 0.0 && t < 1.0 {
+                        let qr = a.0 + (b.0 - a.0) * t;
+                        test_point(qr, target_z);
+                    }
+                }
+            }
+        }
+    };
+
+    let geom = tool.wedge_geometry_at(tip_rad, tip_z, side, headstock, tool.nose_rad_mm);
+    match geom {
+        WedgeGeom::Polygonal {
+            t_lead,
+            p_lead,
+            h_lead,
+            t_trail,
+            p_trail,
+            h_trail,
+            ..
+        } => {
+            // Check physical leading edge, trailing edge, and holder-shank boundaries
+            test_segment(t_lead, p_lead);
+            test_segment(t_trail, p_trail);
+            test_segment(p_lead, h_lead);
+            test_segment(p_trail, h_trail);
+        }
+        WedgeGeom::Round {
+            arc_pts,
+            h_lead,
+            h_trail,
+        } => {
+            for w in arc_pts.windows(2) {
+                test_segment(w[0], w[1]);
+            }
+            if let (Some(&first), Some(&last)) = (arc_pts.first(), arc_pts.last()) {
+                test_segment(first, h_lead);
+                test_segment(last, h_trail);
+            }
+        }
+    }
+
+    if max_penetration > WEDGE_GOUGE_TOL_MM {
+        Some(max_penetration)
+    } else {
+        None
+    }
+}
+
+/// Evaluate the finished part boundary radius at axial position `qz` from `profile_pts` (`(rad_mm, z_mm)`).
+///
+/// Only non-vertical segments (`|z1 - z0| > 1e-6`) define the boundary over an axial interval;
+/// at an exact vertex tie between two segments, takes the conservative side (`min` for OD, `max` for ID)
+/// so tangent boundary touches never trigger false positives while true step crossings at `vz ± 0.02`
+/// always see the full step radius.
+fn profile_solid_radius_at_z(profile_pts: &[(f64, f64)], qz: f64, is_id: bool) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for w in profile_pts.windows(2) {
+        let (r0, z0) = w[0];
+        let (r1, z1) = w[1];
+        let dz = z1 - z0;
+        if dz.abs() < 1e-6 {
+            continue;
+        }
+        let lo = z0.min(z1);
+        let hi = z0.max(z1);
+        if qz >= lo - 1e-7 && qz <= hi + 1e-7 {
+            let t = ((qz - z0) / dz).clamp(0.0, 1.0);
+            let r = r0 + (r1 - r0) * t;
+            best = Some(match best {
+                None => r,
+                Some(prev) => {
+                    if is_id {
+                        prev.max(r)
+                    } else {
+                        prev.min(r)
+                    }
+                }
+            });
+        }
+    }
+    best
+}
+
+// ============================================================================
+// Beam Deflection & Chatter Physics
+// ============================================================================
+
+/// Engineering mechanics constants for radial cutting-force and beam-deflection estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialMechanics {
+    pub name: &'static str,
+    /// Young's modulus $E$ in GPa (`1 GPa = 1000 N/mm²`).
+    pub youngs_modulus_gpa: f64,
+    /// Specific cutting force $K_c$ in $\text{N/mm}^2$.
+    pub specific_cutting_force_n_mm2: f64,
+}
+
+/// Resolve elastic modulus and specific cutting force from a ClearNC `material` string.
+///
+/// Covers Aluminum (6061/7075), Mild/Carbon Steel (EN8/1018/1045), Alloy Steel (4140/4340),
+/// Stainless Steel (304/316/17-4), Titanium (Ti-6Al-4V), Brass/Copper/Bronze, Cast Iron,
+/// and Engineering Polymers (Acetal/Delrin/Nylon/PEEK).
+pub fn material_mechanics(material_str: &str) -> MaterialMechanics {
+    let m = material_str.to_ascii_lowercase();
+    if m.contains("6061")
+        || m.contains("7075")
+        || m.contains("2024")
+        || m.contains("5052")
+        || m.contains("alum")
+        || m.contains("al6061")
+        || m.contains("al7075")
+    {
+        MaterialMechanics {
+            name: "Aluminum Alloy",
+            youngs_modulus_gpa: 69.0,
+            specific_cutting_force_n_mm2: 750.0,
+        }
+    } else if m.contains("ti-6al-4v")
+        || m.contains("ti6al4v")
+        || m.contains("ti-6")
+        || m.contains("titanium")
+        || m.contains("grade 5")
+    {
+        MaterialMechanics {
+            name: "Titanium Alloy (Ti-6Al-4V)",
+            youngs_modulus_gpa: 114.0,
+            specific_cutting_force_n_mm2: 1700.0,
+        }
+    } else if m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("stainless")
+        || m.contains("ss304")
+        || m.contains("ss316")
+        || m.contains("303")
+        || m.contains("410")
+        || m.contains("420")
+    {
+        MaterialMechanics {
+            name: "Stainless Steel",
+            youngs_modulus_gpa: 193.0,
+            specific_cutting_force_n_mm2: 2400.0,
+        }
+    } else if m.contains("4140")
+        || m.contains("4340")
+        || m.contains("8620")
+        || m.contains("en24")
+        || m.contains("en19")
+        || m.contains("chromoly")
+        || m.contains("alloy steel")
+        || m.contains("tool steel")
+        || m.contains("h13")
+        || m.contains("d2")
+        || m.contains("p20")
+    {
+        MaterialMechanics {
+            name: "Alloy Steel",
+            youngs_modulus_gpa: 205.0,
+            specific_cutting_force_n_mm2: 2200.0,
+        }
+    } else if m.contains("cast iron")
+        || m.contains("ductile iron")
+        || m.contains("grey iron")
+        || m.contains("gray iron")
+        || m.contains("gg25")
+        || m.contains("ggg")
+    {
+        MaterialMechanics {
+            name: "Cast Iron",
+            youngs_modulus_gpa: 120.0,
+            specific_cutting_force_n_mm2: 1250.0,
+        }
+    } else if m.contains("brass")
+        || m.contains("c360")
+        || m.contains("copper")
+        || m.contains("c110")
+        || m.contains("bronze")
+    {
+        MaterialMechanics {
+            name: "Brass / Copper Alloy",
+            youngs_modulus_gpa: 105.0,
+            specific_cutting_force_n_mm2: 900.0,
+        }
+    } else if m.contains("acetal")
+        || m.contains("delrin")
+        || m.contains("pom")
+        || m.contains("nylon")
+        || m.contains("peek")
+        || m.contains("uhmw")
+        || m.contains("ptfe")
+        || m.contains("teflon")
+        || m.contains("acrylic")
+        || m.contains("polycarbonate")
+        || m.contains("plastic")
+    {
+        MaterialMechanics {
+            name: "Engineering Polymer (Acetal/Delrin)",
+            youngs_modulus_gpa: 3.1,
+            specific_cutting_force_n_mm2: 180.0,
+        }
+    } else {
+        // EN8, 1018, 1045, C45, S45C, A36, mild/carbon steel default
+        MaterialMechanics {
+            name: "Carbon / Mild Steel",
+            youngs_modulus_gpa: 205.0,
+            specific_cutting_force_n_mm2: 1900.0,
+        }
+    }
+}
+
+/// Evaluated Euler-Bernoulli radial deflection and slenderness ($L/D$) result for a lathe workpiece.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeamDeflectionResult {
+    pub overhang_mm: f64,
+    pub eff_od_mm: f64,
+    pub bore_mm: f64,
+    pub ld_ratio: f64,
+    pub radial_force_n: f64,
+    pub deflection_mm: f64,
+    pub tailstock_supported: bool,
+}
+
+/// Evaluate radial push-off deflection and overhang $L/D$ ratio for a rotating bar/tube on a lathe:
+/// - $I = \pi (D^4 - d^4) / 64$ ($\text{mm}^4$)
+/// - $F_r = 0.35 \cdot K_c \cdot a_p \cdot f$ ($\text{N}$)
+/// - $\delta_{\text{cantilever}} = F_r L^3 / (3 E I)$ ($\text{mm}$), reduced by $10\times$ when `tailstock_supported`.
+pub fn evaluate_lathe_beam_deflection(
+    overhang_mm: f64,
+    eff_od_mm: f64,
+    bore_mm: f64,
+    doc_mm: f64,
+    feed_mm_rev: f64,
+    material: &MaterialMechanics,
+    tailstock_supported: bool,
+) -> BeamDeflectionResult {
+    let l = overhang_mm.max(0.0);
+    let d_od = eff_od_mm.max(0.5);
+    let d_id = bore_mm.clamp(0.0, d_od * 0.95);
+    let ld_ratio = l / d_od;
+
+    let inertia_mm4 = (PI * (d_od.powi(4) - d_id.powi(4)) / 64.0).max(1e-6);
+    let radial_force_n = 0.35 * material.specific_cutting_force_n_mm2 * doc_mm.max(0.0) * feed_mm_rev.max(0.0);
+    let e_mpa = (material.youngs_modulus_gpa * 1000.0).max(1.0);
+
+    let cantilever_deflection = (radial_force_n * l.powi(3)) / (3.0 * e_mpa * inertia_mm4);
+    let deflection_mm = if tailstock_supported {
+        cantilever_deflection / 10.0
+    } else {
+        cantilever_deflection
+    };
+
+    BeamDeflectionResult {
+        overhang_mm: l,
+        eff_od_mm: d_od,
+        bore_mm: d_id,
+        ld_ratio,
+        radial_force_n,
+        deflection_mm,
+        tailstock_supported,
+    }
+}
+
+// ============================================================================
+// Blind-Hole Tap & Drill Point-Cone Geometry
+// ============================================================================
+
+/// Axial length (mm) of a twist drill's conical tip: $h = D / (2 \tan(\theta / 2))$.
+///
+/// For a standard 118° twist drill, $h \approx 0.3004 \cdot D$.
+/// Returns `0.0` for flat-bottom drills (`tip_angle_deg >= 179.9`).
+pub fn drill_point_cone_mm(dia_mm: f64, tip_angle_deg: f64) -> f64 {
+    let d = dia_mm.max(0.0);
+    if d <= 0.0 || tip_angle_deg >= 179.9 {
+        return 0.0;
+    }
+    let half_rad = (tip_angle_deg.clamp(1.0, 179.9) * 0.5).to_radians();
+    d / (2.0 * half_rad.tan())
+}
+
+/// Check blind-hole cylindrical pilot drill depth against a tap's required thread + lead depth.
+///
+/// - Cylindrical full-diameter drill depth = `drill_depth_mm - drill_point_cone_mm(drill_dia_mm, drill_angle_deg)`.
+/// - Required cylindrical depth = `tap_depth_mm + lead_threads * pitch_mm`.
+/// - Returns `Ok(remaining_clearance_mm)` when `cyl_depth >= required_cyl`,
+///   or `Err(shortfall_mm)` (positive shortfall in mm) when the tap chamfer encroaches past the cylindrical wall.
+pub fn blind_tap_clearance_check(
+    drill_depth_mm: f64,
+    drill_dia_mm: f64,
+    drill_angle_deg: f64,
+    tap_depth_mm: f64,
+    pitch_mm: f64,
+    lead_threads: f64,
+) -> Result<f64, f64> {
+    let cone = drill_point_cone_mm(drill_dia_mm, drill_angle_deg);
+    let cyl_depth = drill_depth_mm - cone;
+    let required_cyl = tap_depth_mm + lead_threads.max(0.0) * pitch_mm.max(0.0);
+    let clearance = cyl_depth - required_cyl;
+    if clearance >= 0.0 {
+        Ok(clearance)
+    } else {
+        Err(-clearance)
+    }
+}
+
+#[inline]
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[inline]
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_hand_strict_parsing() {
+        assert_eq!(TurningHand::parse("right").unwrap(), TurningHand::Right);
+        assert_eq!(TurningHand::parse("RIGHT").unwrap(), TurningHand::Right);
+        assert_eq!(TurningHand::parse("left").unwrap(), TurningHand::Left);
+        assert_eq!(TurningHand::parse("neutral").unwrap(), TurningHand::Neutral);
+        assert!(TurningHand::parse("rigth").is_err());
+        assert!(TurningHand::parse("banana").is_err());
+        assert!(TurningHand::parse("").is_err());
+    }
+
+    #[test]
+    fn required_spindle_dir_truth_table() {
+        // Rear slant-bed, left headstock (standard CNC lathe)
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::RearSlant,
+                TurningHand::Right,
+                ToolMounting::Inverted
+            ),
+            "cw"
+        );
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::RearSlant,
+                TurningHand::Right,
+                ToolMounting::Upright
+            ),
+            "ccw"
+        );
+        // Front flat-bed, left headstock (manual/gang lathe)
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::FrontFlat,
+                TurningHand::Right,
+                ToolMounting::Upright
+            ),
+            "cw"
+        );
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::FrontFlat,
+                TurningHand::Right,
+                ToolMounting::Inverted
+            ),
+            "ccw"
+        );
+        // Sub-spindle Op 2 (Right headstock) mirrors rotation
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Right,
+                TurretPosition::RearSlant,
+                TurningHand::Right,
+                ToolMounting::Inverted
+            ),
+            "ccw"
+        );
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Right,
+                TurretPosition::RearSlant,
+                TurningHand::Right,
+                ToolMounting::Upright
+            ),
+            "cw"
+        );
+    }
+
+    #[test]
+    fn iso_insert_parser_valid_and_invalid_codes() {
+        let cases = [
+            ("CNMG120408", 'C', 80.0, 12.9, false),
+            ("DNMG150604", 'D', 55.0, 15.5, false),
+            ("VNMG160404", 'V', 35.0, 16.6, false),
+            ("CCMT09T304", 'C', 80.0, 9.7, false),
+            ("DCMT11T304", 'D', 55.0, 11.6, false),
+            ("WNMG080408", 'W', 80.0, 8.7, false),
+            ("TNMG160404", 'T', 60.0, 16.5, false),
+            ("SNMG120408", 'S', 90.0, 12.7, false),
+            ("RCMT120400", 'R', 360.0, 12.0, true),
+            ("CNMG120408-PM", 'C', 80.0, 12.9, false),
+            ("CNMG432", 'C', 80.0, 12.9, false),
+        ];
+        for (code, shape, angle, edge, is_round) in cases {
+            let parsed = IsoInsertSpec::parse(code)
+                .unwrap_or_else(|e| panic!("Expected '{}' to parse, got error: {}", code, e));
+            assert_eq!(parsed.shape_char, shape, "shape for {code}");
+            assert!((parsed.included_angle_deg - angle).abs() < 1e-6, "angle for {code}");
+            assert!((parsed.edge_len_mm - edge).abs() < 0.15, "edge for {code}: {}", parsed.edge_len_mm);
+            assert_eq!(parsed.is_round, is_round, "is_round for {code}");
+        }
+
+        for bogus in ["HELLO", "banana", "", "12345678", "XZMG120408", "CNMG12HELLO", "CZMG120408"] {
+            assert!(
+                IsoInsertSpec::parse(bogus).is_err(),
+                "Bogus insert '{}' must be rejected",
+                bogus
+            );
+        }
+    }
+
+    #[test]
+    fn issue20_square_recess_caught_with_exact_geometry() {
+        // Exact Issue #20 reproduction profile:
+        // dia 40 -> square drop to dia 24 at Z=-15 -> dia 24 to Z=-35 -> dia 40 to Z=-55
+        let waist: Vec<(f64, f64)> = vec![
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, -15.0),
+            (12.0, -15.0),
+            (12.0, -35.0),
+            (20.0, -35.0),
+            (20.0, -55.0),
+        ];
+
+        let cnmg = TurningToolEnvelope::from_tool_params(
+            Some("CNMG120408"),
+            Some("right"),
+            Some(95.0),
+            0.8,
+            false,
+        )
+        .unwrap();
+        assert!((cnmg.trailing_clearance_deg - 5.0).abs() < 1e-6);
+
+        let violations =
+            check_turning_profile_accessibility(&waist, "od", &cnmg, HeadstockSide::Left);
+        assert!(
+            !violations.is_empty(),
+            "Issue #20 square recess must be rejected for CNMG 95deg right-hand"
+        );
+        let v = &violations[0];
+        assert_eq!(v.kind, "trailing_clearance");
+        assert!((v.z_mm - (-15.0)).abs() < 1e-6);
+        assert!((v.tool_clearance_deg - 5.0).abs() < 1e-6);
+        assert!((v.required_angle_deg - 90.0).abs() < 1e-6);
+        assert!(
+            v.radial_overlap_mm >= 6.8 && v.radial_overlap_mm <= 8.05,
+            "Expected radial overlap ~6.9..8.0mm, got {:.3}mm",
+            v.radial_overlap_mm
+        );
+
+        // Direct G-code replay pose check at Issue #20 finish move `X24. Z-15.8` (CNMG120404 R0.4)
+        let cnmg_fin = TurningToolEnvelope::from_tool_params(
+            Some("CNMG120404"),
+            Some("right"),
+            Some(95.0),
+            0.4,
+            false,
+        )
+        .unwrap();
+        let gouge = check_insert_wedge_gouge_at_pose(
+            12.0,
+            -15.8,
+            "od",
+            &cnmg_fin,
+            &waist,
+            HeadstockSide::Left,
+        )
+        .expect("Finish pose at X24 Z-15.8 must detect trailing-edge gouge into Z-15 step");
+        assert!(
+            gouge >= 6.8 && gouge <= 8.05,
+            "Expected ~6.9..8.0mm radial gouge at X24 Z-15.8, got {:.3}mm",
+            gouge
+        );
+
+        // Roughing plunge pose at `X24.5 Z-16.75` (CNMG120408 R0.8)
+        let rough_gouge = check_insert_wedge_gouge_at_pose(
+            12.25,
+            -16.75,
+            "od",
+            &cnmg,
+            &waist,
+            HeadstockSide::Left,
+        )
+        .expect("Roughing pose at X24.5 Z-16.75 must detect trailing-edge gouge");
+        assert!(
+            rough_gouge >= 6.5 && rough_gouge <= 7.8,
+            "Expected ~6.8..7.7mm radial roughing gouge, got {:.3}mm",
+            rough_gouge
+        );
+    }
+
+    #[test]
+    fn vnmg_passes_35deg_back_taper_and_rejects_90deg_wall() {
+        let vnmg = TurningToolEnvelope::from_tool_params(
+            Some("VNMG160404"),
+            Some("right"),
+            Some(93.0),
+            0.4,
+            false,
+        )
+        .unwrap();
+        assert!((vnmg.trailing_clearance_deg - 52.0).abs() < 1e-6);
+
+        // 35° back-taper from dia 40 (r=20, z=-15) to dia 24 (r=12, z=-26.425)
+        let dz_35 = 8.0 / 35.0_f64.to_radians().tan();
+        let taper_35 = vec![
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, -15.0),
+            (12.0, -15.0 - dz_35),
+            (12.0, -40.0),
+            (20.0, -40.0),
+            (20.0, -55.0),
+        ];
+
+        // VNMG (52° trailing clearance) MUST PASS 35° back-taper cleanly
+        let vnmg_v =
+            check_turning_profile_accessibility(&taper_35, "od", &vnmg, HeadstockSide::Left);
+        assert!(
+            vnmg_v.is_empty(),
+            "VNMG 35deg (52deg clearance) should clear 35deg back-taper, got: {:?}",
+            vnmg_v
+        );
+
+        // CNMG (5° trailing clearance) MUST FAIL the exact same 35° back-taper
+        let cnmg = TurningToolEnvelope::from_tool_params(
+            Some("CNMG120404"),
+            Some("right"),
+            Some(95.0),
+            0.4,
+            false,
+        )
+        .unwrap();
+        let cnmg_v =
+            check_turning_profile_accessibility(&taper_35, "od", &cnmg, HeadstockSide::Left);
+        assert!(
+            !cnmg_v.is_empty(),
+            "CNMG 80deg (5deg clearance) must reject 35deg back-taper"
+        );
+
+        // VNMG MUST REJECT a 90° square wall
+        let square_wall = vec![
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, -15.0),
+            (12.0, -15.0),
+            (12.0, -35.0),
+            (20.0, -35.0),
+            (20.0, -55.0),
+        ];
+        let vnmg_sq =
+            check_turning_profile_accessibility(&square_wall, "od", &vnmg, HeadstockSide::Left);
+        assert!(
+            !vnmg_sq.is_empty(),
+            "VNMG 35deg (52deg clearance) must reject 90deg square wall"
+        );
+    }
+
+    #[test]
+    fn standard_monotonic_shafts_and_id_bores_pass_cleanly() {
+        // drive_shaft_lathe.cnc OD profile
+        let drive_shaft_od = vec![
+            (0.0, 0.0),
+            (10.5, 0.0),
+            (12.0, -1.5),
+            (12.0, -24.5),
+            (13.5, -26.0),
+            (17.0, -26.0),
+            (17.0, -57.0),
+            (18.0, -58.0),
+            (21.0, -58.0),
+            (21.0, -85.0),
+        ];
+        let cnmg = TurningToolEnvelope::from_tool_params(
+            Some("CNMG120408"),
+            Some("right"),
+            Some(95.0),
+            0.8,
+            false,
+        )
+        .unwrap();
+        let vnmg = TurningToolEnvelope::from_tool_params(
+            Some("VNMG160404"),
+            Some("right"),
+            Some(93.0),
+            0.4,
+            false,
+        )
+        .unwrap();
+        assert!(
+            check_turning_profile_accessibility(&drive_shaft_od, "od", &cnmg, HeadstockSide::Left)
+                .is_empty()
+        );
+        assert!(
+            check_turning_profile_accessibility(&drive_shaft_od, "od", &vnmg, HeadstockSide::Left)
+                .is_empty()
+        );
+        // Zero gouge at valid profile poses on drive_shaft_lathe
+        assert!(check_insert_wedge_gouge_at_pose(
+            12.0,
+            -24.5,
+            "od",
+            &cnmg,
+            &drive_shaft_od,
+            HeadstockSide::Left
+        )
+        .is_none());
+        assert!(check_insert_wedge_gouge_at_pose(
+            13.5,
+            -26.0,
+            "od",
+            &cnmg,
+            &drive_shaft_od,
+            HeadstockSide::Left
+        )
+        .is_none());
+        assert!(check_insert_wedge_gouge_at_pose(
+            17.0,
+            -57.0,
+            "od",
+            &vnmg,
+            &drive_shaft_od,
+            HeadstockSide::Left
+        )
+        .is_none());
+        // Zero gouge at a true 90° square OD shoulder corner
+        let square_shaft = vec![(0.0, 0.0), (12.0, 0.0), (12.0, -26.0), (17.0, -26.0), (17.0, -58.0)];
+        assert!(check_insert_wedge_gouge_at_pose(
+            12.0,
+            -26.0,
+            "od",
+            &cnmg,
+            &square_shaft,
+            HeadstockSide::Left
+        )
+        .is_none());
+
+        // drive_shaft_lathe.cnc ID bearing bore (steps inward from dia 18 -> dia 14 at bottom)
+        let id_bore = vec![(9.0, 0.0), (9.0, -32.0), (7.0, -32.0)];
+        let bore_tool = TurningToolEnvelope::from_tool_params(
+            Some("CCMT09T304"),
+            Some("right"),
+            Some(95.0),
+            0.4,
+            true,
+        )
+        .unwrap();
+        assert!(
+            check_turning_profile_accessibility(&id_bore, "id", &bore_tool, HeadstockSide::Left)
+                .is_empty()
+        );
+        assert!(check_insert_wedge_gouge_at_pose(
+            9.0,
+            -32.0,
+            "id",
+            &bore_tool,
+            &id_bore,
+            HeadstockSide::Left
+        )
+        .is_none());
+
+        // ID internal undercut (dia 14 neck -> dia 22 recess) MUST BE CAUGHT!
+        let id_recess = vec![(7.0, 0.0), (7.0, -10.0), (11.0, -10.0), (11.0, -30.0)];
+        let id_v =
+            check_turning_profile_accessibility(&id_recess, "id", &bore_tool, HeadstockSide::Left);
+        assert!(
+            !id_v.is_empty(),
+            "ID internal square undercut must be flagged for 95deg CCMT boring bar"
+        );
+    }
+
+    #[test]
+    fn approach_angle_validation_and_wedge_polygon() {
+        assert!(TurningToolEnvelope::from_tool_params(
+            Some("CNMG120408"),
+            Some("right"),
+            Some(1.0),
+            0.8,
+            false
+        )
+        .is_err());
+        assert!(TurningToolEnvelope::from_tool_params(
+            Some("CNMG120408"),
+            Some("right"),
+            Some(720.0),
+            0.8,
+            false
+        )
+        .is_err());
+
+        // 75° lead angle holder cannot cut a 90° square OD shoulder
+        let lead_75 = TurningToolEnvelope::from_tool_params(
+            Some("CNMG120408"),
+            Some("right"),
+            Some(75.0),
+            0.8,
+            false,
+        )
+        .unwrap();
+        let shoulder = vec![(12.0, 0.0), (12.0, -26.0), (17.0, -26.0), (17.0, -50.0)];
+        let v = check_turning_profile_accessibility(&shoulder, "od", &lead_75, HeadstockSide::Left);
+        assert!(!v.is_empty() && v[0].kind == "leading_clearance");
+
+        // Wedge polygon has finite coordinates for all hands
+        for hand in ["right", "left", "neutral"] {
+            let env = TurningToolEnvelope::from_tool_params(
+                Some("VNMG160404"),
+                Some(hand),
+                None,
+                0.4,
+                false,
+            )
+            .unwrap();
+            let poly = env.wedge_polygon_at(12.0, -15.0, "od", HeadstockSide::Left);
+            assert!(poly.len() >= 6);
+            assert!(poly.iter().all(|(r, z)| r.is_finite() && z.is_finite()));
+        }
+    }
+
+    #[test]
+    fn beam_deflection_and_material_mechanics_physics() {
+        let steel = material_mechanics("4140 Alloy Steel");
+        assert!((steel.youngs_modulus_gpa - 205.0).abs() < 1e-6);
+        assert!((material_mechanics("6061-T6 Aluminum").youngs_modulus_gpa - 69.0).abs() < 1e-6);
+        assert!((material_mechanics("Ti-6Al-4V").youngs_modulus_gpa - 114.0).abs() < 1e-6);
+        assert!((material_mechanics("304 Stainless").youngs_modulus_gpa - 193.0).abs() < 1e-6);
+        assert!((material_mechanics("Delrin Acetal").youngs_modulus_gpa - 3.1).abs() < 1e-6);
+
+        // Slender unsupported 20mm bar, 140mm overhang (L/D = 7.0), doc 2mm, feed 0.25mm/rev
+        let unsupported = evaluate_lathe_beam_deflection(140.0, 20.0, 0.0, 2.0, 0.25, &steel, false);
+        assert!((unsupported.ld_ratio - 7.0).abs() < 1e-6);
+        assert!(unsupported.deflection_mm > 0.20, "got {}", unsupported.deflection_mm);
+
+        // Same cut with tailstock support reduces deflection by 10x (< 0.05mm)
+        let supported = evaluate_lathe_beam_deflection(140.0, 20.0, 0.0, 2.0, 0.25, &steel, true);
+        assert!((supported.deflection_mm * 10.0 - unsupported.deflection_mm).abs() < 1e-9);
+        assert!(supported.deflection_mm < 0.05);
+
+        // Hollow tube deflects more than solid bar of same OD
+        let tube = evaluate_lathe_beam_deflection(140.0, 20.0, 14.0, 2.0, 0.25, &steel, false);
+        assert!(tube.deflection_mm > unsupported.deflection_mm);
+    }
+
+    #[test]
+    fn drill_point_cone_and_blind_tap_clearance() {
+        // 118° twist drill: h = D / (2 tan 59°) ≈ 0.30043 * D
+        let cone5 = drill_point_cone_mm(5.0, 118.0);
+        assert!((cone5 - 1.50215).abs() < 1e-3, "got {cone5}");
+        assert_eq!(drill_point_cone_mm(10.0, 180.0), 0.0);
+
+        // M8x1.25 tap (depth 15mm, lead 2.5 threads = 3.125mm) in Ø6.8mm 118° hole (cone = 2.043mm):
+        // Needs drill_depth >= 15 + 3.125 + 2.043 = 20.168mm
+        let safe = blind_tap_clearance_check(21.0, 6.8, 118.0, 15.0, 1.25, 2.5);
+        assert!(safe.is_ok());
+        assert!((safe.unwrap() - 0.832).abs() < 0.01);
+
+        // Shallow 18mm drill bottoms out by ~2.168mm!
+        let bottoming = blind_tap_clearance_check(18.0, 6.8, 118.0, 15.0, 1.25, 2.5);
+        assert!(bottoming.is_err());
+        assert!((bottoming.unwrap_err() - 2.168).abs() < 0.01);
+    }
+}

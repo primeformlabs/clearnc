@@ -147,8 +147,8 @@ program "Flanged_Pin_NonMonotonic" {
 }
 stock { form: round_bar, dia: 50mm, stick_out: 141.1mm }
 tools {
-  tool od_r { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
-  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm }
+  tool od_r { type: od_turn, insert: "VNMG160408", hand: right, nose_rad: 0.8mm, approach: 93deg }
+  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
 }
 profile od_pin (side: od) {
   start dia 0mm, z 0mm
@@ -156,7 +156,7 @@ profile od_pin (side: od) {
   line  dia 30mm, z -30mm
   line  dia 44mm, z -30mm
   line  dia 44mm, z -35mm
-  line  dia 40mm, z -35mm
+  line  dia 40mm, z -37mm
   line  dia 40mm, z -115mm
 }
 setup "Op 1 - Flanged Pin" {
@@ -190,7 +190,7 @@ program "Valve_Spool_12_NonMonotonic" {
 }
 stock { form: round_bar, dia: 20mm, stick_out: 113.7mm }
 tools {
-  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm }
+  tool od_f { type: od_turn, insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
   tool cutoff { type: part_off, width: 3mm, max_dia: 40mm }
 }
 profile od_spool (side: od) {
@@ -200,34 +200,36 @@ profile od_spool (side: od) {
   line  dia 8mm, z -6mm
   line  dia 12mm, z -6mm
   line  dia 12mm, z -14mm
-  line  dia 8mm, z -14mm
+  line  dia 8mm, z -16mm
   line  dia 8mm, z -21mm
   line  dia 12mm, z -21mm
   line  dia 12mm, z -27mm
-  line  dia 8mm, z -27mm
+  line  dia 8mm, z -29mm
   line  dia 8mm, z -34mm
   line  dia 12mm, z -34mm
   line  dia 12mm, z -44mm
-  line  dia 8mm, z -44mm
+  line  dia 8mm, z -46mm
   line  dia 8mm, z -51mm
   line  dia 12mm, z -51mm
   line  dia 12mm, z -57mm
-  line  dia 8mm, z -57mm
+  line  dia 8mm, z -59mm
   line  dia 8mm, z -64mm
   line  dia 12mm, z -64mm
   line  dia 12mm, z -72mm
-  line  dia 8mm, z -72mm
+  line  dia 8mm, z -74mm
   line  dia 8mm, z -77.6mm
   line  dia 7.2mm, z -78mm
 }
 setup "Op 1 - Valve Spool" {
-  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -113.7mm }
+  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -113.7mm, tailstock_pre_centered: true }
   datum { z0: finished_front_face }
   safety { safe_index: (dia 40mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3500 rpm }
   step "Turn & Part" {
     face { tool: od_f, from_z: 2mm, to_z: 0mm, doc: 2mm, speed: 220 m/min, feed: 0.15 mm/rev, coolant: flood }
+    tailstock { action: engage }
     turn_rough { tool: od_f, profile: od_spool, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.2mm, speed: 220 m/min, feed: 0.15 mm/rev, coolant: flood }
     turn_finish { tool: od_f, profile: od_spool, speed: 240 m/min, feed: 0.08 mm/rev, coolant: flood }
+    tailstock { action: retract }
     part_off { tool: cutoff, at_z: -78mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.06 mm/rev, coolant: flood }
   }
 }

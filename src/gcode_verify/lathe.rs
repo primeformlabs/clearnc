@@ -262,21 +262,23 @@ fn replay_and_verify_lathe_program(
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
 
-    let engage_m: Option<i32> = opts
-        .tailstock_engage_code
-        .trim()
-        .trim_start_matches(['M', 'm'])
-        .parse()
-        .ok();
-    let retract_m: Option<i32> = opts
-        .tailstock_retract_code
-        .trim()
-        .trim_start_matches(['M', 'm'])
-        .parse()
-        .ok();
+    let machine_opt = crate::machines::resolve_machine(controller);
+    let (engage_m, retract_m): (Option<i32>, Option<i32>) = {
+        let (ec, rc) = if let Some(ref m) = machine_opt {
+            crate::post_lathe::resolve_tailstock_mcodes(m, opts)
+        } else {
+            (
+                opts.tailstock_engage_code.trim(),
+                opts.tailstock_retract_code.trim(),
+            )
+        };
+        (
+            ec.trim().trim_start_matches(['M', 'm']).parse().ok(),
+            rc.trim().trim_start_matches(['M', 'm']).parse().ok(),
+        )
+    };
     let mut pending_g76_first: Option<(usize, f64)> = None;
 
-    let machine_opt = crate::machines::resolve_machine(controller);
     let dialect = machine_opt
         .as_ref()
         .map(|m| m.dialect)
@@ -391,8 +393,10 @@ fn replay_and_verify_lathe_program(
         if pl.program_number.is_some() {
             saw_o = true;
         }
-        if let Some(f) = pl.f {
-            feed = Some(f);
+        if !pl.has_g(4) {
+            if let Some(f) = pl.f {
+                feed = Some(f);
+            }
         }
 
         // Track Siemens keywords (`DIAMON`, `DIAMOF`, `MCALL`, `SUPA`) and `LIMS=`
@@ -766,39 +770,65 @@ fn replay_and_verify_lathe_program(
             }
         }
 
-        // Tailstock engage / retract M-codes (ISO)
-        if !is_siemens && !is_okuma {
-            if let Some(em) = engage_m {
-                if pl.has_m(em) {
-                    events.push(LatheReplayEvent::Tailstock { line: line_no, engage: true });
-                    moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
-                        kind: "tailstock".into(),
-                        setup_title: format!("Setup {cur_setup_idx}"),
-                        step_index: cur_step_index,
-                        step_title: cur_step_title.clone(),
-                        op_kind: "tailstock".into(),
-                        source_line: line_no,
-                        meta: json!({ "action": "engage" }),
-                        ..Default::default()
-                    });
-                    continue;
+        // Tailstock engage / retract M-codes across all 4 lathe dialects (ISO, Haas, Siemens, Okuma)
+        if let Some(em) = engage_m {
+            if pl.has_m(em) {
+                if spindle_on {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_tailstock_spindle_running",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Tailstock engage M{em:02} commanded while spindle is still running (missing M05 spindle stop)!"
+                        ),
+                        Some("Always stop the spindle (M05) and retract to safe_index before advancing the tailstock quill."),
+                    );
                 }
+                events.push(LatheReplayEvent::Tailstock { line: line_no, engage: true });
+                moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                    kind: "tailstock".into(),
+                    setup_title: format!("Setup {cur_setup_idx}"),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "tailstock".into(),
+                    source_line: line_no,
+                    meta: json!({ "action": "engage" }),
+                    ..Default::default()
+                });
+                continue;
             }
-            if let Some(rm) = retract_m {
-                if pl.has_m(rm) {
-                    events.push(LatheReplayEvent::Tailstock { line: line_no, engage: false });
-                    moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
-                        kind: "tailstock".into(),
-                        setup_title: format!("Setup {cur_setup_idx}"),
-                        step_index: cur_step_index,
-                        step_title: cur_step_title.clone(),
-                        op_kind: "tailstock".into(),
-                        source_line: line_no,
-                        meta: json!({ "action": "retract" }),
-                        ..Default::default()
-                    });
-                    continue;
+        }
+        if let Some(rm) = retract_m {
+            if pl.has_m(rm) {
+                if spindle_on {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_tailstock_spindle_running",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Tailstock retract M{rm:02} commanded while spindle is still running (missing M05 spindle stop)!"
+                        ),
+                        Some("Always stop the spindle (M05) and retract to safe_index before retracting the tailstock quill."),
+                    );
                 }
+                events.push(LatheReplayEvent::Tailstock { line: line_no, engage: false });
+                moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                    kind: "tailstock".into(),
+                    setup_title: format!("Setup {cur_setup_idx}"),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "tailstock".into(),
+                    source_line: line_no,
+                    meta: json!({ "action": "retract" }),
+                    ..Default::default()
+                });
+                continue;
             }
         }
 
@@ -853,9 +883,43 @@ fn replay_and_verify_lathe_program(
             continue;
         }
 
-        // Program pause M00 (e.g. Op 1 -> Op 2 chuck flip)
+        // Program pause M00 (Op 1 -> Op 2 chuck flip, operator_stop, or manual tailstock stop)
         if pl.has_m(0) {
-            events.push(LatheReplayEvent::Pause { line: line_no });
+            let comment_upper = pl.comments.join(" ").to_ascii_uppercase();
+            if comment_upper.contains("TAILSTOCK") {
+                let is_engage = comment_upper.contains("ADVANCE") || comment_upper.contains("ENGAGE");
+                if spindle_on {
+                    push_issue(
+                        &mut issues,
+                        "CNC-GC02",
+                        "gcode_tailstock_spindle_running",
+                        program_key,
+                        line_no,
+                        cur_setup_idx,
+                        format!(
+                            "Manual tailstock {} M00 commanded while spindle is still running (missing M05 spindle stop)!",
+                            if is_engage { "engage" } else { "retract" }
+                        ),
+                        Some("Always stop the spindle (M05) before an operator tailstock M00 stop."),
+                    );
+                }
+                events.push(LatheReplayEvent::Tailstock {
+                    line: line_no,
+                    engage: is_engage,
+                });
+                moves_by_setup.entry(cur_setup_idx).or_default().push(Move {
+                    kind: "tailstock".into(),
+                    setup_title: format!("Setup {cur_setup_idx}"),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "tailstock".into(),
+                    source_line: line_no,
+                    meta: json!({ "action": if is_engage { "engage" } else { "retract" } }),
+                    ..Default::default()
+                });
+            } else {
+                events.push(LatheReplayEvent::Pause { line: line_no });
+            }
             continue;
         }
 
@@ -871,9 +935,12 @@ fn replay_and_verify_lathe_program(
             continue;
         }
 
-        // G04 dwell
+        // G04 dwell (ISO/Haas X/P/U seconds/ms, Siemens/Okuma F seconds)
         if pl.has_g(4) {
-            let valid_dwell = pl.x.is_some_and(|v| v >= 0.0) || pl.p.is_some_and(|v| v >= 0.0);
+            let valid_dwell = pl.x.is_some_and(|v| v >= 0.0)
+                || pl.p.is_some_and(|v| v >= 0.0)
+                || pl.u.is_some_and(|v| v >= 0.0)
+                || pl.f.is_some_and(|v| v >= 0.0);
             if !valid_dwell {
                 push_issue(
                     &mut issues,
@@ -882,7 +949,7 @@ fn replay_and_verify_lathe_program(
                     program_key,
                     line_no,
                     cur_setup_idx,
-                    "Lathe G04 dwell block is missing non-negative X or P duration.",
+                    "Lathe G04 dwell block is missing non-negative X, U, P, or F duration.",
                     None,
                 );
             }
@@ -2350,6 +2417,7 @@ fn replay_and_verify_lathe_program(
             expected_setups,
             slot_map,
             dialect,
+            machine_opt.as_ref(),
             opts,
             prog_kind == "lathe_combined",
         );
@@ -2489,6 +2557,7 @@ fn expand_expected_lathe_events(
     setups: &[SetupMotion],
     slot_map: &HashMap<String, ToolSlot>,
     dialect: ControllerDialect,
+    machine_opt: Option<&crate::machines::MachineProfile>,
     opts: &LathePostOptions,
     is_combined: bool,
 ) -> Vec<LatheReplayEvent> {
@@ -2534,13 +2603,21 @@ fn expand_expected_lathe_events(
                         offset: if is_siemens { 1 } else { off },
                     });
                 }
-                "pause" if is_iso => {
+                "pause" | "operator_stop" => {
                     mx = None;
                     mz = None;
                     out.push(LatheReplayEvent::Pause { line: mv.source_line });
                 }
-                "tailstock" if is_iso => {
+                "tailstock" => {
                     let act = mv.meta["action"].as_str().unwrap_or("retract");
+                    let is_manual = match machine_opt {
+                        Some(m) => crate::post_lathe::tailstock_is_manual(mv, m),
+                        None => mv.meta["mode"].as_str() == Some("manual"),
+                    };
+                    if is_manual {
+                        mx = None;
+                        mz = None;
+                    }
                     out.push(LatheReplayEvent::Tailstock {
                         line: mv.source_line,
                         engage: matches!(act, "engage" | "advance" | "in"),

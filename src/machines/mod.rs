@@ -12,6 +12,8 @@ pub mod millturn;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::turning_geom::required_spindle_dir;
+
 /// Known Layer 1 kinematic archetype identifiers enforced by `validate_machine_profile`.
 pub const KNOWN_ARCHETYPES: &[&str] = &[
     "vmc_3axis",
@@ -137,6 +139,116 @@ pub enum SafeHomeStyle {
     HeidenhainM91,
 }
 
+/// Tailstock actuation capability for lathe & mill-turn machine profiles (Layer 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailstockMode {
+    /// Machine has no tailstock (e.g., mills or twin-spindle sub-spindle-only turning centers).
+    #[default]
+    None,
+    /// Manual or foot-pedal tailstock: emits `M00` operator stop with engage/retract checklist.
+    ManualOperator,
+    /// Programmable hydraulic tailstock quill: emits OEM engage/retract M-codes automatically.
+    ProgrammableHydraulic,
+    /// Programmable servo / digital tailstock: emits OEM engage/retract M-codes + pressure dwell.
+    ProgrammableServo,
+}
+
+impl TailstockMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ManualOperator => "manual_operator",
+            Self::ProgrammableHydraulic => "programmable_hydraulic",
+            Self::ProgrammableServo => "programmable_servo",
+        }
+    }
+
+    pub fn is_programmable(&self) -> bool {
+        matches!(self, Self::ProgrammableHydraulic | Self::ProgrammableServo)
+    }
+}
+
+/// Which side the main headstock/chuck sits on (Layer 3 lathe & mill-turn kinematics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadstockSide {
+    /// Standard CNC lathe / main spindle: headstock on the left (`-Z`), open end to the right (`+Z`).
+    #[default]
+    Left,
+    /// Mirrored headstock or mill-turn sub-spindle (Op 2): headstock on the right (`+Z`), open end to the left (`-Z`).
+    Right,
+}
+
+impl HeadstockSide {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Return the mirrored headstock side (used when transferring to a mill-turn sub-spindle for Op 2).
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Turret / toolpost position relative to the spindle centerline (Layer 3 turning kinematics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurretPosition {
+    /// Standard rear slant-bed turret (back/top of workpiece; `+X` away from operator).
+    #[default]
+    RearSlant,
+    /// Front flat-bed / manual-style / front gang toolpost (`-X` toward operator).
+    FrontFlat,
+}
+
+impl TurretPosition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RearSlant => "rear_slant",
+            Self::FrontFlat => "front_flat",
+        }
+    }
+}
+
+/// Turning toolholder insert rake-face mounting orientation (Layer 3 turning kinematics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMounting {
+    /// Insert rake face pointing downward (`-Y`), standard for rear slant-bed `M03` turning.
+    #[default]
+    Inverted,
+    /// Insert rake face pointing upward (`+Y`), standard for front flat-bed `M03` or rear slant-bed `M04`.
+    Upright,
+}
+
+impl ToolMounting {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Inverted => "inverted",
+            Self::Upright => "upright",
+        }
+    }
+
+    /// Strictly parse a turning tool `mounting` value (`"inverted"` or `"upright"`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "inverted" => Ok(Self::Inverted),
+            "upright" => Ok(Self::Upright),
+            other => Err(format!(
+                "Invalid tool mounting '{}'. Expected 'inverted' or 'upright'.",
+                other
+            )),
+        }
+    }
+}
+
 /// Physical kinematics & machine work-envelope metadata (Layer 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineKinematics {
@@ -205,6 +317,27 @@ pub struct MachineOptions {
     pub safe_home_style: SafeHomeStyle,
     #[serde(default)]
     pub use_concurrent_atc: bool,
+    /// Tailstock actuation mode (`none`, `manual_operator`, `programmable_hydraulic`, `programmable_servo`).
+    #[serde(default)]
+    pub tailstock_mode: TailstockMode,
+    /// OEM M-code to advance/engage tailstock quill (e.g., `M21`, `M78`, `M56`, `M25`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_engage_mcode: Option<String>,
+    /// OEM M-code to retract tailstock quill (e.g., `M22`, `M79`, `M55`, `M26`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_retract_mcode: Option<String>,
+    /// Optional hydraulic/servo pressure-confirmation dwell (seconds) after quill M-code (e.g., DMG MORI NLX `G04 U1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailstock_dwell_sec: Option<f64>,
+    /// Main headstock side (`left` standard, `right` mirrored/sub-spindle).
+    #[serde(default)]
+    pub headstock_side: HeadstockSide,
+    /// Turret location relative to the spindle centerline (`rear_slant` standard CNC, `front_flat` engine/gang lathe).
+    #[serde(default)]
+    pub turret_position: TurretPosition,
+    /// Default turning toolholder rake-face orientation (`inverted` for rear slant-bed `M03`, `upright` for front-flat `M03` / rear `M04`).
+    #[serde(default)]
+    pub default_tool_mounting: ToolMounting,
 }
 
 impl Default for MachineOptions {
@@ -228,6 +361,13 @@ impl Default for MachineOptions {
             remap_rotary_to_limits: false,
             safe_home_style: SafeHomeStyle::G91G28Z0,
             use_concurrent_atc: false,
+            tailstock_mode: TailstockMode::None,
+            tailstock_engage_mcode: None,
+            tailstock_retract_mcode: None,
+            tailstock_dwell_sec: None,
+            headstock_side: HeadstockSide::Left,
+            turret_position: TurretPosition::RearSlant,
+            default_tool_mounting: ToolMounting::Inverted,
         }
     }
 }
@@ -385,6 +525,42 @@ pub fn validate_machine_profile(p: &MachineProfile) -> Result<(), Vec<String>> {
             "machine '{}' must pair c_axis_unclamp_mcode and c_axis_clamp_mcode together",
             p.id
         ));
+    }
+    if p.options.tailstock_engage_mcode.is_some() != p.options.tailstock_retract_mcode.is_some() {
+        errs.push(format!(
+            "machine '{}' must pair tailstock_engage_mcode and tailstock_retract_mcode together",
+            p.id
+        ));
+    }
+    if p.options.tailstock_mode.is_programmable() {
+        match (
+            p.options.tailstock_engage_mcode.as_deref(),
+            p.options.tailstock_retract_mcode.as_deref(),
+        ) {
+            (Some(eng), Some(ret)) if !eng.trim().is_empty() && !ret.trim().is_empty() => {
+                if eng.eq_ignore_ascii_case(ret) {
+                    errs.push(format!(
+                        "machine '{}' tailstock_engage_mcode and tailstock_retract_mcode must be distinct (both '{}')",
+                        p.id, eng
+                    ));
+                }
+            }
+            _ => {
+                errs.push(format!(
+                    "machine '{}' declares programmable tailstock_mode '{}' without both tailstock_engage_mcode and tailstock_retract_mcode",
+                    p.id,
+                    p.options.tailstock_mode.as_str()
+                ));
+            }
+        }
+    }
+    if let Some(dw) = p.options.tailstock_dwell_sec {
+        if dw < 0.0 || dw > 30.0 {
+            errs.push(format!(
+                "machine '{}' tailstock_dwell_sec ({dw}) must be within 0..30s",
+                p.id
+            ));
+        }
     }
     if p.dialect == ControllerDialect::HaasNgc && p.flavor == "lathe" && p.options.smoothing_on.is_some() {
         errs.push(format!(
@@ -556,5 +732,48 @@ mod tests {
             hooks: CustomMachineHooks::default(),
         };
         assert!(validate_machine_profile(&bad_okuma_lathe).is_err());
+    }
+
+    #[test]
+    fn machine_handedness_defaults_and_profiles() {
+        for m in builtin_machines() {
+            if matches!(m.flavor.as_str(), "lathe" | "mill_turn") {
+                assert_eq!(m.options.headstock_side, HeadstockSide::Left, "{}", m.id);
+                assert_eq!(m.options.turret_position, TurretPosition::RearSlant, "{}", m.id);
+                assert_eq!(m.options.default_tool_mounting, ToolMounting::Inverted, "{}", m.id);
+            }
+        }
+        assert_eq!(HeadstockSide::Left.opposite(), HeadstockSide::Right);
+        assert_eq!(HeadstockSide::Right.opposite(), HeadstockSide::Left);
+        assert_eq!(ToolMounting::parse("inverted").unwrap(), ToolMounting::Inverted);
+        assert_eq!(ToolMounting::parse("upright").unwrap(), ToolMounting::Upright);
+        assert!(ToolMounting::parse("sideways").is_err());
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::RearSlant,
+                crate::turning_geom::TurningHand::Right,
+                ToolMounting::Inverted
+            ),
+            "cw"
+        );
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::RearSlant,
+                crate::turning_geom::TurningHand::Right,
+                ToolMounting::Upright
+            ),
+            "ccw"
+        );
+        assert_eq!(
+            required_spindle_dir(
+                HeadstockSide::Left,
+                TurretPosition::FrontFlat,
+                crate::turning_geom::TurningHand::Right,
+                ToolMounting::Upright
+            ),
+            "cw"
+        );
     }
 }

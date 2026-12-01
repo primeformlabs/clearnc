@@ -14,7 +14,7 @@
 //! Reports exact 1-based G-code line numbers, worst gouge depth (mm), and 3D `(x, y, z)`
 //! marker coordinates for Studio highlighting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use crate::compiler_mill5::{basis_from_euler_zxz, work_plane_basis};
@@ -27,6 +27,10 @@ use crate::gcode_verify::lexer::{parse_cycle800_args, parse_okuma_oo88_args};
 use crate::gcode_verify::{GcodeVerifyIssue, PartGougeFinding};
 use crate::lathe_path;
 use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::turning_geom::{
+    check_insert_wedge_gouge_at_pose, HeadstockSide, IsoInsertSpec, TurningHand,
+    TurningToolEnvelope,
+};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
@@ -1378,6 +1382,115 @@ fn profile_bounds_z(poly: &[lathe_path::P]) -> Option<(f64, f64)> {
     Some((lo, hi))
 }
 
+fn build_gouge_turning_envelope(
+    tool_fields: Option<&HashMap<String, EvalVal>>,
+    is_id: bool,
+    nose_r_for_pose: f64,
+) -> TurningToolEnvelope {
+    let insert_code = tool_fields.and_then(|t| t.get("insert")).and_then(EvalVal::as_str);
+    let hand_str = tool_fields.and_then(|t| t.get("hand")).and_then(EvalVal::as_str);
+    let approach_deg = tool_fields.and_then(|t| q_val(t.get("approach"), &[Dimension::Angle]));
+    if let Ok(env) = TurningToolEnvelope::from_tool_params(
+        insert_code,
+        hand_str,
+        approach_deg,
+        nose_r_for_pose,
+        is_id,
+    ) {
+        return env;
+    }
+    let insert = insert_code
+        .and_then(|c| IsoInsertSpec::parse(c).ok())
+        .unwrap_or_else(|| {
+            if is_id {
+                IsoInsertSpec::default_id_bore()
+            } else {
+                IsoInsertSpec::default_od_turn()
+            }
+        });
+    let hand = hand_str
+        .and_then(|h| TurningHand::parse(h).ok())
+        .unwrap_or(TurningHand::Right);
+    let safe_approach = approach_deg.filter(|a| a.is_finite() && (15.0..=165.0).contains(a));
+    TurningToolEnvelope::from_parts(insert, hand, safe_approach, nose_r_for_pose).unwrap_or_else(
+        |_| {
+            TurningToolEnvelope::from_parts(
+                if is_id {
+                    IsoInsertSpec::default_id_bore()
+                } else {
+                    IsoInsertSpec::default_od_turn()
+                },
+                TurningHand::Right,
+                None,
+                nose_r_for_pose,
+            )
+            .expect("default turning tool envelope is valid")
+        },
+    )
+}
+
+/// Resolve programmed `(sr, sz)` into `(tip_rad, tip_z, nose_center_rad, nose_center_z)`
+/// for a turning/boring tool with `env` on `side` (`"od"` / `"id"`) and `headstock`.
+fn resolve_turning_tip_and_center(
+    sr: f64,
+    sz: f64,
+    side: &str,
+    env: &TurningToolEnvelope,
+    is_nose_centre: bool,
+    headstock: HeadstockSide,
+) -> (f64, f64, f64, f64) {
+    if is_nose_centre {
+        let radial_out = if side.eq_ignore_ascii_case("id") { -1.0 } else { 1.0 };
+        let chuck = match headstock {
+            HeadstockSide::Left => -1.0,
+            HeadstockSide::Right => 1.0,
+        };
+        let feed_z = match env.hand {
+            TurningHand::Right | TurningHand::Neutral => chuck,
+            TurningHand::Left => -chuck,
+        };
+        let r = env.nose_rad_mm;
+        let tip_r = sr - radial_out * r;
+        let tip_z = match env.hand {
+            TurningHand::Neutral => sz,
+            TurningHand::Right | TurningHand::Left => sz + feed_z * r,
+        };
+        (tip_r, tip_z, sr, sz)
+    } else {
+        let (cr, cz) = env.nose_center_at(sr, sz, side, headstock);
+        (sr, sz, cr, cz)
+    }
+}
+
+/// Sample a lathe profile into fine `(rad_mm, z_mm)` vertices (arcs at <= 0.5° steps) so
+/// purely-radial queries near vertical arc tangents never see polygonal chord sagitta noise.
+fn fine_profile_rz(prof: &crate::expander::EvaluatedProfile) -> Vec<(f64, f64)> {
+    let segs = lathe_path::explicit(prof);
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(segs.len() * 8);
+    pts.push((segs[0].a.r, segs[0].a.z));
+    for s in &segs {
+        if let Some((c, rad, cw)) = s.arc {
+            let a0 = (s.a.r - c.r).atan2(s.a.z - c.z);
+            let a1 = (s.b.r - c.r).atan2(s.b.z - c.z);
+            let sweep = if cw {
+                -(a0 - a1).rem_euclid(TAU)
+            } else {
+                (a1 - a0).rem_euclid(TAU)
+            };
+            let n = (sweep.abs() / 0.5_f64.to_radians()).ceil().clamp(1.0, 360.0) as usize;
+            for k in 1..n {
+                let t = a0 + sweep * (k as f64) / (n as f64);
+                pts.push((c.r + rad * t.sin(), c.z + rad * t.cos()));
+            }
+        }
+        pts.push((s.b.r, s.b.z));
+    }
+    pts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_lathe_setup_gouges(
     prog: &ExpandedProgram,
@@ -1396,12 +1509,15 @@ fn verify_lathe_setup_gouges(
         }
     }
 
-    // Precompute expanded polylines for every declared profile
+    // Precompute expanded polylines for every declared profile (both `(z, r)` and fine `(r, z)` for `turning_geom`)
     let mut prof_polys: HashMap<&str, Vec<lathe_path::P>> = HashMap::new();
+    let mut prof_rz: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
     for (name, prof) in &prog.profiles {
         let poly = lathe_path::polyline(&lathe_path::explicit(prof));
         if poly.len() >= 2 {
+            let rz = fine_profile_rz(prof);
             prof_polys.insert(name.as_str(), poly);
+            prof_rz.insert(name.as_str(), rz);
         }
     }
 
@@ -1474,208 +1590,350 @@ fn verify_lathe_setup_gouges(
                                 }
                             };
 
+                            let poly_rz = prof_rz.get(pname).map(Vec::as_slice);
+                            let headstock = if prog.flavor == "mill_turn"
+                                && mv.meta.get("spindle").and_then(|v| v.as_str()) == Some("sub")
+                            {
+                                HeadstockSide::Right
+                            } else {
+                                HeadstockSide::Left
+                            };
+
                             match mv.op_kind.as_str() {
                                 "bore_rough" => {
+                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let env = build_gouge_turning_envelope(tool_fields, true, 0.0);
                                     for &(sz, sr) in &samples {
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
-                                        }
-                                        if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
-                                            let gouge = sr - max_r;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    "part_gouge_id_bore",
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge: {} bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
-                                                        mv.op_kind,
-                                                        sr * 2.0,
-                                                        pname,
-                                                        max_r * 2.0,
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
+                                                let gouge = sr - max_r;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        "part_gouge_id_bore",
+                                                        gouge,
                                                         sz,
-                                                        gouge
-                                                    ),
-                                                    format!(
-                                                        "Stop boring passes cleanly where ID profile '{}' narrows.",
-                                                        pname
-                                                    ),
-                                                );
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge: {} bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
+                                                            mv.op_kind,
+                                                            sr * 2.0,
+                                                            pname,
+                                                            max_r * 2.0,
+                                                            sz,
+                                                            gouge
+                                                        ),
+                                                        format!(
+                                                            "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                            pname
+                                                        ),
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                }
-                                "bore_finish" => {
-                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let explicit_id_comp = tool_fields.is_some_and(|t| {
-                                        t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
-                                            || t.get("reference_point").and_then(EvalVal::as_str) == Some("nose_centre")
-                                            || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
-                                    });
-                                    let nose_r = if explicit_id_comp {
-                                        tool_fields
-                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-                                            .unwrap_or(0.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    for &(sz, sr) in &samples {
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
-                                        }
-                                        if nose_r > 1e-4 {
-                                            // Tip-2 ID insert circle center sits at (sz + R, sr - R)
-                                            let cz = sz + nose_r;
-                                            let cr = (sr - nose_r).max(0.0);
-                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
-                                                if cr > env_r {
-                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
-                                                    let gouge = nose_r + d;
-                                                    if gouge > GOUGE_TOL_MM {
+                                        if sz >= z_lo - 0.1 && sz <= z_hi + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    sr, sz, "id", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
                                                         record(
                                                             "part_gouge_id_bore",
-                                                            gouge,
+                                                            w_depth,
                                                             sz,
                                                             sr,
                                                             format!(
-                                                                "Part gouge: bore_finish insert crossed {:.3}mm outside ID profile '{}' at Z{:.2} Ø{:.2}mm.",
-                                                                gouge,
+                                                                "Part gouge: bore_rough insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into ID profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                env.insert.code,
+                                                                env.trailing_clearance_deg,
+                                                                w_depth,
                                                                 pname,
                                                                 sz,
                                                                 sr * 2.0
                                                             ),
                                                             format!(
-                                                                "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                                "Use an insert/boring bar with sufficient clearance or groove this ID undercut on '{}'.",
                                                                 pname
                                                             ),
                                                         );
                                                     }
                                                 }
                                             }
-                                        } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
-                                            let gouge = sr - max_r;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    "part_gouge_id_bore",
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge: {} bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
-                                                        mv.op_kind,
-                                                        sr * 2.0,
-                                                        pname,
-                                                        max_r * 2.0,
+                                        }
+                                    }
+                                }
+                                "bore_finish" => {
+                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let hand_non_right = tool_fields
+                                        .and_then(|t| t.get("hand"))
+                                        .and_then(EvalVal::as_str)
+                                        .and_then(|h| TurningHand::parse(h).ok())
+                                        .is_some_and(|h| h != TurningHand::Right);
+                                    let is_nose_centre = tool_fields
+                                        .and_then(|t| t.get("reference_point"))
+                                        .and_then(EvalVal::as_str)
+                                        == Some("nose_centre");
+                                    let id_comp_active = hand_non_right
+                                        || tool_fields.is_some_and(|t| {
+                                            t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
+                                                || is_nose_centre
+                                                || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
+                                        });
+                                    let nose_r = if id_comp_active {
+                                        tool_fields
+                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                            .unwrap_or(0.0)
+                                            .max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r);
+                                    for &(sz, sr) in &samples {
+                                        let (tip_r, tip_z, cr_raw, cz) = resolve_turning_tip_and_center(
+                                            sr, sz, "id", &env, is_nose_centre, headstock,
+                                        );
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if nose_r > 1e-4 {
+                                                let cr = cr_raw.max(0.0);
+                                                if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
+                                                    if cr > env_r {
+                                                        let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                        let gouge = nose_r + d;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_id_bore",
+                                                                gouge,
+                                                                sz,
+                                                                sr,
+                                                                format!(
+                                                                    "Part gouge: bore_finish insert crossed {:.3}mm outside ID profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                    gouge,
+                                                                    pname,
+                                                                    sz,
+                                                                    sr * 2.0
+                                                                ),
+                                                                format!(
+                                                                    "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                                    pname
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
+                                                let gouge = sr - max_r;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        "part_gouge_id_bore",
+                                                        gouge,
                                                         sz,
-                                                        gouge
-                                                    ),
-                                                    format!(
-                                                        "Stop boring passes cleanly where ID profile '{}' narrows.",
-                                                        pname
-                                                    ),
-                                                );
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge: {} bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
+                                                            mv.op_kind,
+                                                            sr * 2.0,
+                                                            pname,
+                                                            max_r * 2.0,
+                                                            sz,
+                                                            gouge
+                                                        ),
+                                                        format!(
+                                                            "Stop boring passes cleanly where ID profile '{}' narrows.",
+                                                            pname
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    tip_r, tip_z, "id", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_id_bore",
+                                                            w_depth,
+                                                            sz,
+                                                            sr,
+                                                            format!(
+                                                                "Part gouge: bore_finish insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into ID profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                env.insert.code,
+                                                                env.trailing_clearance_deg,
+                                                                w_depth,
+                                                                pname,
+                                                                sz,
+                                                                sr * 2.0
+                                                            ),
+                                                            format!(
+                                                                "Use an insert/boring bar with sufficient clearance or groove this ID undercut on '{}'.",
+                                                                pname
+                                                            ),
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 "turn_rough" => {
+                                    let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let is_nose_centre = tool_fields
+                                        .and_then(|t| t.get("reference_point"))
+                                        .and_then(EvalVal::as_str)
+                                        == Some("nose_centre");
+                                    let nose_r = tool_fields
+                                        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                        .unwrap_or(0.0)
+                                        .max(0.0);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r);
                                     for &(sz, sr) in &samples {
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
-                                        }
-                                        if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
-                                            let gouge = min_r - sr;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    "part_gouge_od_turn",
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge: turn_rough cut Ø{:.2}mm inside finished OD profile '{}' (min Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
-                                                        sr * 2.0,
-                                                        pname,
-                                                        min_r * 2.0,
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
+                                                let gouge = min_r - sr;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        "part_gouge_od_turn",
+                                                        gouge,
                                                         sz,
-                                                        gouge
-                                                    ),
-                                                    format!(
-                                                        "Keep rough turning passes outside finished OD profile '{}'.",
-                                                        pname
-                                                    ),
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge: turn_rough cut Ø{:.2}mm inside finished OD profile '{}' (min Ø{:.2}mm) at Z{:.2} ({:.3}mm radial gouge).",
+                                                            sr * 2.0,
+                                                            pname,
+                                                            min_r * 2.0,
+                                                            sz,
+                                                            gouge
+                                                        ),
+                                                        format!(
+                                                            "Keep rough turning passes outside finished OD profile '{}'.",
+                                                            pname
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                let (tip_r, tip_z, _, _) = resolve_turning_tip_and_center(
+                                                    sr, sz, "od", &env, is_nose_centre, headstock,
                                                 );
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    tip_r, tip_z, "od", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
+                                                        record(
+                                                            "part_gouge_od_turn",
+                                                            w_depth,
+                                                            sz,
+                                                            sr,
+                                                            format!(
+                                                                "Part gouge: turn_rough insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into OD profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                env.insert.code,
+                                                                env.trailing_clearance_deg,
+                                                                w_depth,
+                                                                pname,
+                                                                sz,
+                                                                sr * 2.0
+                                                            ),
+                                                            format!(
+                                                                "Use a profiling/grooving insert with sufficient trailing clearance or split into right/left passes on '{}'.",
+                                                                pname
+                                                            ),
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 "turn_finish" => {
-                                    // For Tip-3 right-hand insert with nose radius R, the circular insert
-                                    // center sits at (z + R, r + R); verify the physical insert circle never
-                                    // encroaches past the finished OD profile by more than tolerance.
+                                    // Verify BOTH the circular nose tip (for Tip 3 right, Tip 4 left, and Tip 8 neutral)
+                                    // AND the full 2D insert cutting/trailing wedge + holder clearance envelope.
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let is_right_hand = tool_fields
-                                        .and_then(|t| t.get("hand"))
+                                    let is_nose_centre = tool_fields
+                                        .and_then(|t| t.get("reference_point"))
                                         .and_then(EvalVal::as_str)
-                                        .is_none_or(|h| h.eq_ignore_ascii_case("right"));
-                                    let nose_r = if is_right_hand {
-                                        tool_fields
-                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-                                            .unwrap_or(0.0)
-                                    } else {
-                                        0.0
-                                    };
+                                        == Some("nose_centre");
+                                    let nose_r = tool_fields
+                                        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                        .unwrap_or(0.0)
+                                        .max(0.0);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r);
                                     for &(sz, sr) in &samples {
-                                        // Only check interior axial range clear of front face Z=0 and back exit
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
+                                        let (tip_r, tip_z, cr, cz) = resolve_turning_tip_and_center(
+                                            sr, sz, "od", &env, is_nose_centre, headstock,
+                                        );
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if nose_r > 1e-4 {
+                                                if let Some(env_r) = profile_radius_window(poly, cz, 0.08, false) {
+                                                    if cr < env_r {
+                                                        let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                        let gouge = nose_r + d;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_od_finish",
+                                                                gouge,
+                                                                sz,
+                                                                sr,
+                                                                format!(
+                                                                    "Part gouge: turn_finish insert crossed {:.3}mm inside OD profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                    gouge,
+                                                                    pname,
+                                                                    sz,
+                                                                    sr * 2.0
+                                                                ),
+                                                                format!("Verify finish turning path against OD profile '{}'.", pname),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
+                                                let gouge = min_r - sr;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        "part_gouge_od_finish",
+                                                        gouge,
+                                                        sz,
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge: turn_finish cut Ø{:.2}mm inside OD profile '{}' (min Ø{:.2}mm) at Z{:.2}.",
+                                                            sr * 2.0,
+                                                            pname,
+                                                            min_r * 2.0,
+                                                            sz
+                                                        ),
+                                                        format!("Verify finish turning path against OD profile '{}'.", pname),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        if nose_r > 1e-4 {
-                                            // Check insert circle center (cz, cr) stays >= nose_r from profile
-                                            let cz = sz + nose_r;
-                                            let cr = sr + nose_r;
-                                            // Only flag if insert center actually crosses BELOW the profile envelope
-                                            // (inside the part solid) by more than nose_r - tol
-                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, false) {
-                                                if cr < env_r {
-                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
-                                                    // Center inside solid -> gouge is nose_r + d
-                                                    let gouge = nose_r + d;
-                                                    if gouge > GOUGE_TOL_MM {
+                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    tip_r, tip_z, "od", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
                                                         record(
                                                             "part_gouge_od_finish",
-                                                            gouge,
+                                                            w_depth,
                                                             sz,
                                                             sr,
                                                             format!(
-                                                                "Part gouge: turn_finish insert crossed {:.3}mm inside OD profile '{}' at Z{:.2} Ø{:.2}mm.",
-                                                                gouge,
+                                                                "Part gouge: turn_finish insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into OD profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                env.insert.code,
+                                                                env.trailing_clearance_deg,
+                                                                w_depth,
                                                                 pname,
                                                                 sz,
                                                                 sr * 2.0
                                                             ),
-                                                            format!("Verify finish turning path against OD profile '{}'.", pname),
+                                                            format!(
+                                                                "Use a profiling/grooving insert with sufficient trailing clearance or split into right/left passes on '{}'.",
+                                                                pname
+                                                            ),
                                                         );
                                                     }
                                                 }
-                                            }
-                                        } else if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
-                                            let gouge = min_r - sr;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    "part_gouge_od_finish",
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge: turn_finish cut Ø{:.2}mm inside OD profile '{}' (min Ø{:.2}mm) at Z{:.2}.",
-                                                        sr * 2.0,
-                                                        pname,
-                                                        min_r * 2.0,
-                                                        sz
-                                                    ),
-                                                    format!("Verify finish turning path against OD profile '{}'.", pname),
-                                                );
                                             }
                                         }
                                     }
@@ -1701,6 +1959,7 @@ fn verify_lathe_setup_gouges(
             sm.index,
             tool_lookup,
             &prof_polys,
+            &prof_rz,
             program_key,
             nc_text,
             prog.flavor == "mill_turn",
@@ -2872,6 +3131,7 @@ fn replay_lathe_gcode_gouges(
     setup_idx: usize,
     tool_lookup: &HashMap<usize, String>,
     prof_polys: &HashMap<&str, Vec<lathe_path::P>>,
+    prof_rz: &HashMap<&str, Vec<(f64, f64)>>,
     program_key: &str,
     nc_text: &str,
     is_mill_turn: bool,
@@ -2883,8 +3143,10 @@ fn replay_lathe_gcode_gouges(
     let mut diameter_mode = true;
     let mut mcall_active = false;
     let mut in_turn_mode = true;
+    let mut in_sub_spindle = false;
     let mut cur_r = 50.0f64;
     let mut cur_z = 20.0f64;
+    let mut replay_keys: HashSet<(usize, String, &'static str)> = HashSet::new();
 
     for (line_idx, raw_line) in nc_text.lines().enumerate() {
         let gcode_line = line_idx + 1;
@@ -2962,10 +3224,29 @@ fn replay_lathe_gcode_gouges(
                             motion_mode = g;
                             skip_line = true;
                         }
+                        // Sub-spindle / main-spindle work offset & spindle select on mill-turn
+                        54 if is_mill_turn => {
+                            in_sub_spindle = false;
+                        }
+                        55 if is_mill_turn => {
+                            in_sub_spindle = true;
+                        }
+                        140 => {
+                            if is_mill_turn {
+                                in_sub_spindle = false;
+                            }
+                            skip_line = true;
+                        }
+                        141 => {
+                            if is_mill_turn {
+                                in_sub_spindle = true;
+                            }
+                            skip_line = true;
+                        }
                         // Non-contour/cycle/home/smoothing blocks (includes Haas 1-line G74,
                         // G53 home, G69, G187/G234/G254/G255, Siemens G71 metric / G75 home,
-                        // Okuma G71 threading / G140/G141 spindle select / G169/G170, Fanuc G70..G76/G92)
-                        4 | 5 | 28 | 30 | 50 | 53 | 69 | 70..=76 | 92 | 140 | 141 | 169 | 170
+                        // Okuma G71 threading / G169/G170, Fanuc G70..G76/G92)
+                        4 | 5 | 28 | 30 | 50 | 53 | 69 | 70..=76 | 92 | 169 | 170
                         | 187 | 234 | 254 | 255 => {
                             skip_line = true;
                         }
@@ -2982,6 +3263,9 @@ fn replay_lathe_gcode_gouges(
                         in_turn_mode = true;
                         motion_mode = 0;
                         skip_line = true;
+                    }
+                    303 | 304 => {
+                        in_sub_spindle = true;
                     }
                     _ => {}
                 },
@@ -3046,7 +3330,14 @@ fn replay_lathe_gcode_gouges(
                                         return;
                                     }
                                     let wk = (step_index, op_kind_str.clone(), rule);
-                                    if worst_map.get(&wk).is_none_or(|c| depth > c.depth_mm) {
+                                    let seen_by_replay = replay_keys.contains(&wk);
+                                    let should_replace = match worst_map.get(&wk) {
+                                        None => true,
+                                        Some(c) if !seen_by_replay => depth >= c.depth_mm - 0.05,
+                                        Some(c) => depth > c.depth_mm,
+                                    };
+                                    if should_replace {
+                                        replay_keys.insert(wk.clone());
                                         worst_map.insert(
                                             wk,
                                             WorstGouge {
@@ -3068,118 +3359,191 @@ fn replay_lathe_gcode_gouges(
                                     }
                                 };
 
+                                let poly_rz = prof_rz.get(pname).map(Vec::as_slice);
+                                let headstock = if is_mill_turn && in_sub_spindle {
+                                    HeadstockSide::Right
+                                } else {
+                                    HeadstockSide::Left
+                                };
+
                                 if all_bore {
                                     let has_finish = ops.iter().any(|o| o.kind == "bore_finish");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let explicit_id_comp = has_finish && tool_fields.is_some_and(|t| {
-                                        t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
-                                            || t.get("reference_point").and_then(EvalVal::as_str) == Some("nose_centre")
-                                            || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
-                                    });
-                                    let nose_r = if explicit_id_comp {
+                                    let hand_non_right = tool_fields
+                                        .and_then(|t| t.get("hand"))
+                                        .and_then(EvalVal::as_str)
+                                        .and_then(|h| TurningHand::parse(h).ok())
+                                        .is_some_and(|h| h != TurningHand::Right);
+                                    let is_nose_centre = tool_fields
+                                        .and_then(|t| t.get("reference_point"))
+                                        .and_then(EvalVal::as_str)
+                                        == Some("nose_centre");
+                                    let id_comp_active = has_finish
+                                        && (hand_non_right
+                                            || tool_fields.is_some_and(|t| {
+                                                t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
+                                                    || is_nose_centre
+                                                    || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
+                                            }));
+                                    let nose_r = if id_comp_active {
                                         tool_fields
                                             .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
                                             .unwrap_or(0.0)
+                                            .max(0.0)
                                     } else {
                                         0.0
                                     };
+                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r);
                                     for &(sz, sr) in &samples {
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
+                                        let (tip_r, tip_z, cr_raw, cz) = resolve_turning_tip_and_center(
+                                            sr, sz, "id", &env, is_nose_centre, headstock,
+                                        );
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if nose_r > 1e-4 {
+                                                let cr = cr_raw.max(0.0);
+                                                if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
+                                                    if cr > env_r {
+                                                        let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                        let gouge = nose_r + d;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_id_bore",
+                                                                gouge,
+                                                                sz,
+                                                                sr,
+                                                                format!(
+                                                                    "Part gouge (G-code L{}): bored Ø{:.2}mm outside ID profile '{}' at Z{:.2}.",
+                                                                    gcode_line, sr * 2.0, pname, sz
+                                                                ),
+                                                                format!("Stop boring passes cleanly where ID profile '{}' narrows.", pname),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
+                                                let gouge = sr - max_r;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        "part_gouge_id_bore",
+                                                        gouge,
+                                                        sz,
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge (G-code L{}): bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2}.",
+                                                            gcode_line, sr * 2.0, pname, max_r * 2.0, sz
+                                                        ),
+                                                        format!("Stop boring passes cleanly where ID profile '{}' narrows.", pname),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        if nose_r > 1e-4 {
-                                            let cz = sz + nose_r;
-                                            let cr = (sr - nose_r).max(0.0);
-                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, true) {
-                                                if cr > env_r {
-                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
-                                                    let gouge = nose_r + d;
-                                                    if gouge > GOUGE_TOL_MM {
+                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    tip_r, tip_z, "id", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
                                                         record(
                                                             "part_gouge_id_bore",
-                                                            gouge,
+                                                            w_depth,
                                                             sz,
                                                             sr,
                                                             format!(
-                                                                "Part gouge (G-code L{}): bored Ø{:.2}mm outside ID profile '{}' at Z{:.2}.",
-                                                                gcode_line, sr * 2.0, pname, sz
+                                                                "Part gouge (G-code L{}): boring insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into ID profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                gcode_line, env.insert.code, env.trailing_clearance_deg, w_depth, pname, sz, sr * 2.0
                                                             ),
-                                                            format!("Stop boring passes cleanly where ID profile '{}' narrows.", pname),
+                                                            format!("Use an insert/boring bar with sufficient clearance or groove this ID undercut on '{}'.", pname),
                                                         );
                                                     }
                                                 }
-                                            }
-                                        } else if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
-                                            let gouge = sr - max_r;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    "part_gouge_id_bore",
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge (G-code L{}): bored Ø{:.2}mm into narrower ID profile '{}' (max Ø{:.2}mm) at Z{:.2}.",
-                                                        gcode_line, sr * 2.0, pname, max_r * 2.0, sz
-                                                    ),
-                                                    format!("Stop boring passes cleanly where ID profile '{}' narrows.", pname),
-                                                );
                                             }
                                         }
                                     }
                                 } else if all_turn {
                                     let has_finish = ops.iter().any(|o| o.kind == "turn_finish");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let is_right_hand = tool_fields
-                                        .and_then(|t| t.get("hand"))
+                                    let is_nose_centre = tool_fields
+                                        .and_then(|t| t.get("reference_point"))
                                         .and_then(EvalVal::as_str)
-                                        .is_none_or(|h| h.eq_ignore_ascii_case("right"));
-                                    let nose_r = if has_finish && is_right_hand {
-                                        tool_fields
-                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-                                            .unwrap_or(0.0)
+                                        == Some("nose_centre");
+                                    let raw_nose_r = tool_fields
+                                        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                        .unwrap_or(0.0)
+                                        .max(0.0);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, raw_nose_r);
+                                    let rule_name = if has_finish {
+                                        "part_gouge_od_finish"
                                     } else {
-                                        0.0
+                                        "part_gouge_od_turn"
                                     };
                                     for &(sz, sr) in &samples {
-                                        if sz < z_lo + 0.05 || sz > z_hi - 0.05 {
-                                            continue;
+                                        let (tip_r, tip_z, cr, cz) = resolve_turning_tip_and_center(
+                                            sr, sz, "od", &env, is_nose_centre, headstock,
+                                        );
+                                        if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
+                                            if has_finish && raw_nose_r > 1e-4 {
+                                                if let Some(env_r) = profile_radius_window(poly, cz, 0.08, false) {
+                                                    if cr < env_r {
+                                                        let d = min_dist_to_zr_poly((cz, cr), poly);
+                                                        let gouge = raw_nose_r + d;
+                                                        if gouge > GOUGE_TOL_MM {
+                                                            record(
+                                                                "part_gouge_od_finish",
+                                                                gouge,
+                                                                sz,
+                                                                sr,
+                                                                format!(
+                                                                    "Part gouge (G-code L{}): finish turning insert crossed {:.3}mm inside OD profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                    gcode_line, gouge, pname, sz, sr * 2.0
+                                                                ),
+                                                                format!("Verify finish turning path against OD profile '{}'.", pname),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
+                                                let gouge = min_r - sr;
+                                                if gouge > GOUGE_TOL_MM {
+                                                    record(
+                                                        rule_name,
+                                                        gouge,
+                                                        sz,
+                                                        sr,
+                                                        format!(
+                                                            "Part gouge (G-code L{}): cut Ø{:.2}mm inside finished OD profile '{}' (min Ø{:.2}mm) at Z{:.2}.",
+                                                            gcode_line, sr * 2.0, pname, min_r * 2.0, sz
+                                                        ),
+                                                        format!("Keep turning passes outside finished OD profile '{}'.", pname),
+                                                    );
+                                                }
+                                            }
                                         }
-                                        if has_finish && nose_r > 1e-4 {
-                                            let cz = sz + nose_r;
-                                            let cr = sr + nose_r;
-                                            if let Some(env_r) = profile_radius_window(poly, cz, 0.08, false) {
-                                                if cr < env_r {
-                                                    let d = min_dist_to_zr_poly((cz, cr), poly);
-                                                    let gouge = nose_r + d;
-                                                    if gouge > GOUGE_TOL_MM {
+                                        if sz >= z_lo - 2.0 * raw_nose_r - 0.1 && sz <= z_hi + 2.0 * raw_nose_r + 0.1 {
+                                            if let Some(rz) = poly_rz {
+                                                if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
+                                                    tip_r, tip_z, "od", &env, rz, headstock,
+                                                ) {
+                                                    if w_depth > GOUGE_TOL_MM {
                                                         record(
-                                                            "part_gouge_od_finish",
-                                                            gouge,
+                                                            rule_name,
+                                                            w_depth,
                                                             sz,
                                                             sr,
                                                             format!(
-                                                                "Part gouge (G-code L{}): finish turning insert crossed {:.3}mm inside OD profile '{}' at Z{:.2} Ø{:.2}mm.",
-                                                                gcode_line, gouge, pname, sz, sr * 2.0
+                                                                "Part gouge (G-code L{}): {} insert wedge ({}, {:.1}deg trailing clearance) gouged {:.3}mm radially into OD profile '{}' at Z{:.2} Ø{:.2}mm.",
+                                                                gcode_line,
+                                                                if has_finish { "finish turning" } else { "rough turning" },
+                                                                env.insert.code,
+                                                                env.trailing_clearance_deg,
+                                                                w_depth,
+                                                                pname,
+                                                                sz,
+                                                                sr * 2.0
                                                             ),
-                                                            format!("Verify finish turning path against OD profile '{}'.", pname),
+                                                            format!("Use a profiling/grooving insert with sufficient trailing clearance or split into right/left passes on '{}'.", pname),
                                                         );
                                                     }
                                                 }
-                                            }
-                                        } else if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
-                                            let gouge = min_r - sr;
-                                            if gouge > GOUGE_TOL_MM {
-                                                record(
-                                                    if has_finish { "part_gouge_od_finish" } else { "part_gouge_od_turn" },
-                                                    gouge,
-                                                    sz,
-                                                    sr,
-                                                    format!(
-                                                        "Part gouge (G-code L{}): cut Ø{:.2}mm inside finished OD profile '{}' (min Ø{:.2}mm) at Z{:.2}.",
-                                                        gcode_line, sr * 2.0, pname, min_r * 2.0, sz
-                                                    ),
-                                                    format!("Keep turning passes outside finished OD profile '{}'.", pname),
-                                                );
                                             }
                                         }
                                     }

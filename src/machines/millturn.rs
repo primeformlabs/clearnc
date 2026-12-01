@@ -1,8 +1,8 @@
 //! Built-in Multi-Tasking Mill-Turn (`mill_turn`) Machine Profiles.
 
 use super::{
-    CertificationTier, ControllerDialect, CustomMachineHooks, MachineKinematics, MachineOptions,
-    MachineProfile, RigidTapStyle, SafeHomeStyle,
+    CertificationTier, ControllerDialect, CustomMachineHooks, HeadstockSide, MachineKinematics,
+    MachineOptions, MachineProfile, RigidTapStyle, SafeHomeStyle, ToolMounting, TurretPosition,
 };
 
 pub fn machines() -> Vec<MachineProfile> {
@@ -55,6 +55,10 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                headstock_side: HeadstockSide::Left,
+                turret_position: TurretPosition::RearSlant,
+                default_tool_mounting: ToolMounting::Inverted,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -106,6 +110,10 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::G91G28Z0,
                 use_concurrent_atc: false,
+                headstock_side: HeadstockSide::Left,
+                turret_position: TurretPosition::RearSlant,
+                default_tool_mounting: ToolMounting::Inverted,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },
@@ -157,6 +165,10 @@ pub fn machines() -> Vec<MachineProfile> {
                 remap_rotary_to_limits: false,
                 safe_home_style: SafeHomeStyle::OkumaG30P1,
                 use_concurrent_atc: false,
+                headstock_side: HeadstockSide::Left,
+                turret_position: TurretPosition::RearSlant,
+                default_tool_mounting: ToolMounting::Inverted,
+                ..MachineOptions::default()
             },
             hooks: CustomMachineHooks::default(),
         },

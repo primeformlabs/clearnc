@@ -15,12 +15,19 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::compiler_lathe::{od_rough_z_intervals, profile_finish_min_z, sample_profile_polyline};
+use crate::compiler_lathe::{
+    build_turning_envelope, compensated_od_finish_path, default_tip_direction,
+    od_rough_z_intervals_with_tool, parse_tool_hand, profile_finish_min_z, sample_profile_polyline,
+    tip_vector,
+};
 use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
 use crate::compiler_mill5::work_plane_basis;
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::lathe_path;
 use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::turning_geom::{
+    required_spindle_dir, HeadstockSide, ToolMounting, TurningHand, TurretPosition,
+};
 use crate::units::Dimension;
 use crate::validator::{od_dia_at_z, parse_iso_metric};
 
@@ -457,12 +464,30 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
 
                     // Spindle & coolant
                     if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
+                        let sdir = prog
+                            .tools
+                            .get(&tool_name)
+                            .and_then(|t| {
+                                t.get("mounting")
+                                    .and_then(EvalVal::as_str)
+                                    .and_then(|m| ToolMounting::parse(m).ok())
+                                    .map(|mounting| {
+                                        let hand = parse_tool_hand(t);
+                                        required_spindle_dir(
+                                            HeadstockSide::Left,
+                                            TurretPosition::RearSlant,
+                                            hand,
+                                            mounting,
+                                        )
+                                    })
+                            })
+                            .unwrap_or("cw");
                         if sp.dimension == Dimension::SurfaceSpeed {
                             moves.push(Move {
                                 kind: "spindle".into(),
                                 surface_speed_m_min: Some(sp.value),
                                 max_rpm: Some(max_rpm),
-                                spindle_dir: Some("cw".into()),
+                                spindle_dir: Some(sdir.into()),
                                 tool_name: Some(tool_name.clone()),
                                 meta: json!({ "spindle": active_spindle, "mt_mode": "turn" }),
                                 ..base.clone()
@@ -471,7 +496,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             moves.push(Move {
                                 kind: "spindle".into(),
                                 spindle_rpm: Some(sp.value),
-                                spindle_dir: Some("cw".into()),
+                                spindle_dir: Some(sdir.into()),
                                 tool_name: Some(tool_name.clone()),
                                 meta: json!({ "spindle": active_spindle, "mt_mode": "turn" }),
                                 ..base.clone()
@@ -589,33 +614,23 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                             });
                                             step_levels.dedup_by(|a, b| (*a - *b).abs() < 0.05);
 
-                                            let raw_nose_r = prog
-                                                .tools
-                                                .get(&tool_name)
+                                            let tool_fields = prog.tools.get(&tool_name);
+                                            let raw_nose_r = tool_fields
                                                 .and_then(|t| t.get("nose_rad"))
                                                 .and_then(EvalVal::as_qty)
                                                 .map(|q| q.value)
                                                 .unwrap_or(0.0)
                                                 .max(0.0);
-                                            let left_hand = prog
-                                                .tools
-                                                .get(&tool_name)
-                                                .and_then(|t| t.get("hand"))
-                                                .and_then(EvalVal::as_str)
-                                                == Some("left");
-                                            let ref_pt = prog
-                                                .tools
-                                                .get(&tool_name)
+                                            let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                                            let ref_pt = tool_fields
                                                 .and_then(|t| t.get("reference_point"))
                                                 .and_then(EvalVal::as_str)
                                                 .unwrap_or("");
-                                            let tip_dir = prog
-                                                .tools
-                                                .get(&tool_name)
+                                            let tip_dir = tool_fields
                                                 .and_then(|t| t.get("tip_direction"))
                                                 .and_then(EvalVal::as_qty)
                                                 .map(|q| q.value.round() as i64)
-                                                .unwrap_or(if left_hand { 4 } else { 3 });
+                                                .unwrap_or_else(|| default_tip_direction(hand, false));
                                             let nose_r = if ref_pt == "nose_centre" || tip_dir == 8 {
                                                 0.5 * raw_nose_r
                                             } else if tip_dir == 3 {
@@ -623,6 +638,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                             } else {
                                                 0.0
                                             };
+                                            let tool_env = tool_fields.and_then(|t| build_turning_envelope(t, false));
 
                                             let mut cur_d = stock_dia;
                                             let mut passes = 0;
@@ -638,12 +654,13 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                                     .find(|&lvl| lvl < cur_d - 0.05 && lvl > nominal_next + 0.05)
                                                     .unwrap_or(nominal_next);
                                                 let target_d = next_d - leave_dia;
-                                                let intervals = od_rough_z_intervals(
+                                                let intervals = od_rough_z_intervals_with_tool(
                                                     &sampled,
                                                     target_d,
                                                     leave_z,
                                                     z_back_clear,
                                                     nose_r,
+                                                    tool_env.as_ref(),
                                                 );
                                                 for (idx_iv, &(z_right, z_left)) in intervals.iter().enumerate() {
                                                     if z_right <= z_left + 0.05 {
@@ -697,25 +714,19 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                                 turned_od_profile = Some(prof);
                                 let tool_fields = prog.tools.get(&tool_name);
-                                let is_right_hand = tool_fields
-                                    .and_then(|t| t.get("hand"))
-                                    .and_then(EvalVal::as_str)
-                                    .is_none_or(|h| h.eq_ignore_ascii_case("right"));
-                                let nose_r = if is_right_hand {
-                                    tool_fields
-                                        .and_then(|t| t.get("nose_rad"))
-                                        .and_then(EvalVal::as_qty)
-                                        .map(|q| q.value)
-                                        .unwrap_or(0.0)
-                                } else {
-                                    0.0
-                                };
-                                let segs = lathe_path::explicit(prof);
-                                let path = lathe_path::nose_compensated(&segs, nose_r)
-                                    .or_else(|| lathe_path::nose_compensated(&segs, 0.0));
+                                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                                let nose_r = tool_fields
+                                    .and_then(|t| t.get("nose_rad"))
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value)
+                                    .unwrap_or(0.0);
+                                let path = compensated_od_finish_path(prof, nose_r, hand);
                                 if let Some((start, path_moves)) = path {
                                     let (d0, z0) = (2.0 * start.r, start.z);
-                                    moves.push(make_turn_mv("rapid", Some(d0 + 2.0 * clr_r), Some(z0 + clr_z), None, None, None, json!({})));
+                                    let back_to_front = prof.segments.first().zip(prof.segments.last())
+                                        .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
+                                    let approach_z = if back_to_front { z0 } else { z0 + clr_z };
+                                    moves.push(make_turn_mv("rapid", Some(d0 + 2.0 * clr_r), Some(approach_z), None, None, None, json!({})));
                                     moves.push(make_turn_mv("linear", Some(d0), Some(z0), None, Some(feed), Some(fmode.clone()), json!({})));
                                     for pm in &path_moves {
                                         let (kind, r) = match pm.arc {
@@ -766,8 +777,74 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         "bore_finish" => {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                                 turned_id_profile = Some(prof);
+                                let tool_fields = prog.tools.get(&tool_name);
+                                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                                let nose_r = tool_fields
+                                    .and_then(|t| t.get("nose_rad"))
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value)
+                                    .unwrap_or(0.0);
+                                let apply_id_comp = hand != TurningHand::Right && nose_r > 1e-6;
+                                let (tip_dr, tip_dz) = if apply_id_comp {
+                                    let td = default_tip_direction(hand, true);
+                                    tip_vector(td).map(|(r, z)| (r as f64, z as f64)).unwrap_or((1.0, 0.0))
+                                } else {
+                                    (0.0, 0.0)
+                                };
                                 let segs = lathe_path::explicit(prof);
-                                if let Some(first_seg) = segs.first() {
+                                if apply_id_comp && prof.segments.len() >= 2 {
+                                    // Apply Tip 1 (left) / Tip 6 (neutral) ID nose compensation along outward air normals
+                                    let n = prof.segments.len();
+                                    let net_dz = prof.segments[n - 1].z_mm - prof.segments[0].z_mm;
+                                    let dir_flip = if net_dz > 1e-6 { -1.0 } else { 1.0 };
+                                    let mut seg_n: Vec<(f64, f64)> = Vec::with_capacity(n - 1);
+                                    for w in prof.segments.windows(2) {
+                                        let dr = (w[1].dia_mm - w[0].dia_mm) * 0.5;
+                                        let dz = w[1].z_mm - w[0].z_mm;
+                                        let len = dr.hypot(dz);
+                                        if len < 1e-6 {
+                                            seg_n.push((-1.0, 0.0));
+                                        } else {
+                                            seg_n.push(((dz / len) * dir_flip, (-dr / len) * dir_flip));
+                                        }
+                                    }
+                                    let comp_pt = |idx: usize, dia: f64, z: f64| -> (f64, f64) {
+                                        let (nr, nz) = if idx == 0 {
+                                            seg_n[0]
+                                        } else if idx >= n - 1 {
+                                            *seg_n.last().unwrap()
+                                        } else {
+                                            let a = seg_n[idx - 1];
+                                            let b = seg_n[idx];
+                                            let dot = a.0 * b.0 + a.1 * b.1;
+                                            if (1.0 + dot).abs() > 1e-4 {
+                                                ((a.0 + b.0) / (1.0 + dot), (a.1 + b.1) / (1.0 + dot))
+                                            } else {
+                                                b
+                                            }
+                                        };
+                                        let r = dia * 0.5 + nose_r * (nr + tip_dr);
+                                        let zc = z + nose_r * (nz + tip_dz);
+                                        (r * 2.0, zc)
+                                    };
+                                    let (fd, fz) = comp_pt(0, prof.segments[0].dia_mm, prof.segments[0].z_mm);
+                                    let z_entry = if active_spindle == "sub" { fz - clr_z } else { clr_z };
+                                    let safe_bore_d = (fd - 2.0 * clr_r).max(0.0);
+                                    moves.push(make_turn_mv("rapid", Some(safe_bore_d), Some(z_entry), None, None, None, json!({})));
+                                    for (idx, seg) in prof.segments.iter().enumerate() {
+                                        let kind = if idx > 0 && seg.kind == "arc" && seg.radius_mm.is_some() {
+                                            if seg.direction.as_deref() == Some("ccw") { "arc_ccw" } else { "arc_cw" }
+                                        } else {
+                                            "linear"
+                                        };
+                                        let (cd, cz) = comp_pt(idx, seg.dia_mm, seg.z_mm);
+                                        moves.push(make_turn_mv(kind, Some(cd), Some(cz), if idx > 0 { seg.radius_mm } else { None }, Some(feed), Some(fmode.clone()), json!({})));
+                                    }
+                                    let (ld, lz) = comp_pt(n - 1, prof.segments[n - 1].dia_mm, prof.segments[n - 1].z_mm);
+                                    let ret_d = (ld - 2.0 * clr_r).max(0.0);
+                                    moves.push(make_turn_mv("linear", Some(ret_d), Some(lz), None, Some(feed), Some(fmode.clone()), json!({})));
+                                    moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
+                                } else if let Some(first_seg) = segs.first() {
                                     let z_entry = if active_spindle == "sub" {
                                         first_seg.a.z - clr_z
                                     } else {

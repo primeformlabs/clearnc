@@ -668,10 +668,10 @@ fn bug01_02_03_04_17_18_compiler_and_post_safety() {
 }
 
 // =========================================================================
-// Zero false positives across all 14 canonical built-in examples
+// Zero false positives across all 15 canonical built-in examples
 // =========================================================================
 #[test]
-fn all_14_builtin_examples_pass_strict_validation() {
+fn all_15_builtin_examples_pass_strict_validation() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut count = 0usize;
     for entry in std::fs::read_dir(&dir).expect("read examples dir") {
@@ -689,5 +689,5 @@ fn all_14_builtin_examples_pass_strict_validation() {
         );
         count += 1;
     }
-    assert_eq!(count, 14, "expected 14 built-in examples");
+    assert_eq!(count, 15, "expected 15 built-in examples");
 }

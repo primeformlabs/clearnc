@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.13.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.14.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.13.0</span>
+        <span class="brand-tag">v0.14.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.13.0
+            Release Notes &middot; ClearNC v0.14.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 14 of 14 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 15 of 15 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,61 @@
           </article>
           -->
 
-          <!-- ===== v0.13.0 (LATEST): Community PRs #9–#17, Issue #18 Safety Hardening & Datasheet Redesign ===== -->
-          <article id="v0.13.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.14.0 (LATEST): Machine-Aware Tailstock, Issue #20 Turning Insert/Hand Physics & Shop-Floor Deflection/Tap Safety ===== -->
+          <article id="v0.14.0" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.0" target="_blank" rel="noopener noreferrer">v0.14.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Physics Safety Wave &amp; Issue #20</span>
+                  <h2>Machine-Aware Tailstock Safety, Turning Insert &amp; Tool-Hand Physics (Issue #20), Chatter Deflection &amp; Blind-Hole Tap Protection</h2>
+                </div>
+              </div>
+
+              <div class="release-metrics" aria-label="v0.14.0 highlights">
+                <span class="metric-chip">Tailstock Safety: <strong>All 12 Lathes &middot; OEM M-Codes &amp; M00</strong></span>
+                <span class="metric-chip">Issue #20: <strong>2D Insert-Wedge &amp; Left/Neutral Comp</strong></span>
+                <span class="metric-chip">Built-In Examples: <strong>15 Verified (0 Gouges)</strong></span>
+                <span class="metric-chip">Catalog &amp; Gate: <strong>55 Machines &middot; 9/9 Golden Hashes</strong></span>
+              </div>
+
+              <ul class="change-list">
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Machine-Aware Tailstock &amp; Live-Center Safety (All 12 Lathe Profiles):</strong> Added declarative tailstock modes (<code>ManualOperator</code>, <code>ProgrammableHydraulic</code>, <code>ProgrammableServo</code>) emitting OEM-verified quill M-codes (<code>M21/M22</code>, <code>M78/M79</code>, <code>M25/M26</code> + servo pressure dwell <code>G04 U1.5</code>/<code>F1.5</code>, <code>M56/M55</code>) or guided <code>M00</code> operator stops across all 4 lathe dialects, mandatory spindle-stop (<code>M05</code>) sequencing verified by <code>CNC-GC02</code>, 5 live-center compile-time interlocks (<code>CNC-L11</code> / <code>CNC-L03</code>), and the 15th built-in example (<strong>Slender Driven Shaft &mdash; Center Drill &amp; Tailstock</strong>).</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Turning Insert-Geometry Accessibility, Left/Neutral Nose Comp &amp; 2D Wedge Gouge Replay (Issue #20):</strong> Added strict ISO 1832 insert, <code>hand</code> (<code>right</code>/<code>left</code>/<code>neutral</code>), <code>approach</code> (<code>15deg..165deg</code>), and <code>mounting</code> (<code>inverted</code>/<code>upright</code> &rarr; <code>M03</code>/<code>M04</code>) validation, compile-time insert clearance checking (<code>CNC-L15</code>), accurate corner-rolling nose-radius compensation for <code>hand: left</code> (Tip 4/1) and <code>hand: neutral</code> (Tip 8/6), and 2D insert-wedge + holder envelope verification in direct post-G-code gouge replay (<code>CNC-GC06</code>) across lathe and mill-turn.</span>
+                </li>
+                <li>
+                  <span class="change-badge added">Added</span>
+                  <span><strong>Euler&ndash;Bernoulli Chatter/Deflection, Chuck Grip, Blind-Hole Tap Bottoming &amp; Relieved-Neck Clearance:</strong> Added live overhang L/D and radial push-off checks (<code>CNC-L12</code>) cleared by tailstock or <code>steady_rest</code>, minimum chuck grip validation (<code>CNC-L13</code>), blind-hole tap bottoming checks accounting for the 118&deg; drill point cone (<code>CNC-M11</code> / <code>CNC-L14</code>) and parallels breakthrough (<code>CNC-M04</code>), plus 3-axis relieved-neck (<code>neck_dia</code>) and stepped holder clearance (<code>CNC-M12</code>).</span>
+                </li>
+                <li>
+                  <span class="change-badge verified">Verified</span>
+                  <span><strong>Zero-Regression Proof Across 55 Machines &amp; 15 Examples:</strong> All 9 legacy golden controller regression hashes remain byte-for-byte identical, and the rebuilt release WebAssembly binary passes 55/55 machines and 15/15 built-in examples with 0 errors, 0 crashes, and 0 gouges.</span>
+                </li>
+              </ul>
+
+              <div class="release-actions">
+                <a class="btn btn-primary btn-sm" href="./studio.html">Launch ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./tutorial.html">Open 9-Lesson Tutorial <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.14.0" target="_blank" rel="noopener noreferrer">GitHub Release v0.14.0 <svg class="ext" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M13,14H3c-0.6,0-1-0.4-1-1V3c0-0.6,0.4-1,1-1h5v1H3v10h10V8h1v5C14,13.6,13.6,14,13,14z"/><path d="M10 1 10 2 13.3 2 9 6.3 9.7 7 14 2.7 14 6 15 6 15 1z"/></svg></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.13.0: Community PRs #9–#17, Issue #18 Safety Hardening & Datasheet Redesign ===== -->
+          <article id="v0.13.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.13.0" target="_blank" rel="noopener noreferrer">v0.13.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
@@ -140,7 +193,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Community PRs #9&ndash;#17, Issue #18 Safety Hardening &amp; Datasheet Studio</span>
+                  <span class="release-kicker">Community PRs #9&ndash;#17, Issue #18 Safety Hardening &amp; Datasheet Studio</span>
                   <h2>5-Axis Work-Plane &amp; Siemens Drilling Fixes, Exact CAM Toolpaths, 22-Case Safety Hardening &amp; Datasheet Redesign</h2>
                 </div>
               </div>
@@ -858,7 +911,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.13.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.14.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -873,6 +926,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.13.0"></script>
+  <script src="./landing.js?v=0.14.0"></script>
 </body>
 </html>

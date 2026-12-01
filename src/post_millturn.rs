@@ -271,15 +271,22 @@ pub fn post_millturn(
                     } else if in_mill_mode {
                         let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
                         lines.push(format!("M203 S{rpm} (LIVE TOOL SPINDLE)"));
-                    } else if let Some(vc) = mv.surface_speed_m_min {
-                        if let Some(mx) = mv.max_rpm {
-                            lines.push(format!("G50 S{}", mx.round() as i64));
+                    } else {
+                        let is_ccw = mv.spindle_dir.as_deref() == Some("ccw");
+                        let m_run = match (active_spindle == "sub", is_ccw) {
+                            (true, true) => "M304",
+                            (true, false) => "M303",
+                            (false, true) => "M04",
+                            (false, false) => "M03",
+                        };
+                        if let Some(vc) = mv.surface_speed_m_min {
+                            if let Some(mx) = mv.max_rpm {
+                                lines.push(format!("G50 S{}", mx.round() as i64));
+                            }
+                            lines.push(format!("G96 S{} {m_run}", vc.round() as i64));
+                        } else if let Some(rpm) = mv.spindle_rpm {
+                            lines.push(format!("G97 S{} {m_run}", rpm.round() as i64));
                         }
-                        let m_run = if active_spindle == "sub" { "M303" } else { "M03" };
-                        lines.push(format!("G96 S{} {m_run}", vc.round() as i64));
-                    } else if let Some(rpm) = mv.spindle_rpm {
-                        let m_run = if active_spindle == "sub" { "M303" } else { "M03" };
-                        lines.push(format!("G97 S{} {m_run}", rpm.round() as i64));
                     }
                 }
                 "coolant" => {
@@ -945,13 +952,16 @@ fn post_millturn_okuma_osp(
                     } else if in_mill_mode {
                         let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
                         lines.push(format!("M13 S{rpm} (LIVE TOOL SPINDLE)"));
-                    } else if let Some(vc) = mv.surface_speed_m_min {
-                        if let Some(mx) = mv.max_rpm {
-                            lines.push(format!("G50 S{}", mx.round() as i64));
+                    } else {
+                        let m_run = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
+                        if let Some(vc) = mv.surface_speed_m_min {
+                            if let Some(mx) = mv.max_rpm {
+                                lines.push(format!("G50 S{}", mx.round() as i64));
+                            }
+                            lines.push(format!("G96 S{} {m_run}", vc.round() as i64));
+                        } else if let Some(rpm) = mv.spindle_rpm {
+                            lines.push(format!("G97 S{} {m_run}", rpm.round() as i64));
                         }
-                        lines.push(format!("G96 S{} M03", vc.round() as i64));
-                    } else if let Some(rpm) = mv.spindle_rpm {
-                        lines.push(format!("G97 S{} M03", rpm.round() as i64));
                     }
                 }
                 "coolant" => {

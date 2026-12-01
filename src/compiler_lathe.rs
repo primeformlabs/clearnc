@@ -12,7 +12,12 @@ use serde_json::json;
 
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::lathe_path;
+use crate::machines::MachineProfile;
 use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::turning_geom::{
+    required_spindle_dir, HeadstockSide, ToolMounting, TurningHand, TurningToolEnvelope,
+    TurretPosition,
+};
 use crate::units::Dimension;
 use crate::validator::{od_dia_at_z, parse_iso_metric};
 
@@ -46,6 +51,11 @@ impl NoseComp {
         if nose_rad <= 1e-6 {
             return None;
         }
+        let hand = tool
+            .get("hand")
+            .and_then(EvalVal::as_str)
+            .and_then(|h| TurningHand::parse(h).ok())
+            .unwrap_or(TurningHand::Right);
         let explicit_comp = tool
             .get("nose_comp")
             .and_then(EvalVal::as_bool)
@@ -55,23 +65,17 @@ impl NoseComp {
             .and_then(EvalVal::as_str)
             .unwrap_or("");
         let has_tip_dir = tool.get("tip_direction").and_then(EvalVal::as_qty).is_some();
-        if !explicit_comp && ref_pt != "nose_centre" && !has_tip_dir {
+        // Preserve legacy golden output for right-hand tools without explicit nose_comp/reference_point/tip_direction,
+        // while automatically enabling ID nose compensation for explicit left/neutral hands.
+        let auto_non_right_id = side == "id" && hand != TurningHand::Right;
+        if !explicit_comp && ref_pt != "nose_centre" && !has_tip_dir && !auto_non_right_id {
             return None;
         }
         let tip_dir = tool
             .get("tip_direction")
             .and_then(EvalVal::as_qty)
             .map(|q| q.value.round() as i64)
-            .unwrap_or_else(|| {
-                let left_hand = tool.get("hand").and_then(EvalVal::as_str) == Some("left");
-                if side == "id" {
-                    if left_hand { 1 } else { 2 }
-                } else if left_hand {
-                    4
-                } else {
-                    3
-                }
-            });
+            .unwrap_or_else(|| default_tip_direction(hand, side == "id"));
         let (dr, dz) = tip_vector(tip_dir)?;
         Some(Self {
             nose_rad,
@@ -98,8 +102,136 @@ impl NoseComp {
     }
 }
 
+pub(crate) fn default_tip_direction(hand: TurningHand, is_id: bool) -> i64 {
+    match (is_id, hand) {
+        (false, TurningHand::Right) => 3,
+        (false, TurningHand::Left) => 4,
+        (false, TurningHand::Neutral) => 8,
+        (true, TurningHand::Right) => 2,
+        (true, TurningHand::Left) => 1,
+        (true, TurningHand::Neutral) => 6,
+    }
+}
+
+pub(crate) fn parse_tool_hand(tool: &HashMap<String, EvalVal>) -> TurningHand {
+    tool.get("hand")
+        .and_then(EvalVal::as_str)
+        .and_then(|h| TurningHand::parse(h).ok())
+        .unwrap_or(TurningHand::Right)
+}
+
+pub(crate) fn build_turning_envelope(
+    tool: &HashMap<String, EvalVal>,
+    is_id: bool,
+) -> Option<TurningToolEnvelope> {
+    let insert_code = tool.get("insert").and_then(EvalVal::as_str);
+    let hand_str = tool.get("hand").and_then(EvalVal::as_str);
+    let approach_deg = tool
+        .get("approach")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value);
+    let nose_r = q_or(tool.get("nose_rad"), 0.0).max(0.0);
+    TurningToolEnvelope::from_tool_params(insert_code, hand_str, approach_deg, nose_r, is_id).ok()
+}
+
+/// Compute exact corner-rolled nose-radius compensated OD finish path for `right` (Tip 3),
+/// `left` (Tip 4: mirrored Z offset), and `neutral` (Tip 8: radial-only, zero Z-shift from nose center).
+///
+/// For standard front-to-back `hand: right` profiles, delegates directly to `lathe_path::nose_compensated`
+/// with zero floating-point drift (preserving all legacy golden controller regression hashes byte-for-byte).
+pub(crate) fn compensated_od_finish_path(
+    prof: &EvaluatedProfile,
+    nose_r: f64,
+    hand: TurningHand,
+) -> Option<(lathe_path::P, Vec<lathe_path::Move2>)> {
+    let segs = lathe_path::explicit(prof);
+    if segs.is_empty() {
+        return None;
+    }
+    let reversed = segs.first().unwrap().a.z < segs.last().unwrap().b.z - 1e-6;
+    if hand == TurningHand::Right && !reversed {
+        return lathe_path::nose_compensated(&segs, nose_r)
+            .or_else(|| lathe_path::nose_compensated(&segs, 0.0));
+    }
+
+    let work_segs: Vec<lathe_path::Seg> = if reversed {
+        segs.iter()
+            .rev()
+            .map(|s| lathe_path::Seg {
+                a: s.b,
+                b: s.a,
+                arc: s.arc.map(|(c, rad, cw)| (c, rad, !cw)),
+            })
+            .collect()
+    } else {
+        segs
+    };
+
+    let (mut start, mut path_moves, used_nose_r) =
+        if let Some((s, m)) = lathe_path::nose_compensated(&work_segs, nose_r) {
+            (s, m, nose_r)
+        } else if let Some((s, m)) = lathe_path::nose_compensated(&work_segs, 0.0) {
+            (s, m, 0.0)
+        } else {
+            return None;
+        };
+
+    // `lathe_path::nose_compensated` shifts nose center C by (-R, -R) for Tip 3 (right-hand OD).
+    // Convert Tip 3 -> Tip 4 (left-hand: +2R in Z) or Tip 8 (neutral: +R in Z, radial-only).
+    let z_shift = if used_nose_r > 1e-9 {
+        match hand {
+            TurningHand::Right => 0.0,
+            TurningHand::Left => 2.0 * used_nose_r,
+            TurningHand::Neutral => used_nose_r,
+        }
+    } else {
+        0.0
+    };
+    if z_shift.abs() > 1e-9 {
+        start.z += z_shift;
+        for pm in &mut path_moves {
+            pm.to.z += z_shift;
+        }
+    }
+
+    if reversed && !path_moves.is_empty() {
+        let mut pts = Vec::with_capacity(path_moves.len() + 1);
+        pts.push(start);
+        for pm in &path_moves {
+            pts.push(pm.to);
+        }
+        let rev_start = *pts.last().unwrap();
+        let mut rev_moves = Vec::with_capacity(path_moves.len());
+        for i in (0..path_moves.len()).rev() {
+            rev_moves.push(lathe_path::Move2 {
+                to: pts[i],
+                arc: path_moves[i].arc.map(|(rad, cw)| (rad, !cw)),
+            });
+        }
+        Some((rev_start, rev_moves))
+    } else {
+        Some((start, path_moves))
+    }
+}
+
 pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
+    compile_lathe_with_machine(prog, None)
+}
+
+pub fn compile_lathe_with_machine(
+    prog: &ExpandedProgram,
+    machine: Option<&MachineProfile>,
+) -> MotionPlan {
     let stock_dia = q_or(prog.stock.get("dia"), 40.0);
+    let headstock = machine
+        .map(|m| m.options.headstock_side)
+        .unwrap_or(HeadstockSide::Left);
+    let turret = machine
+        .map(|m| m.options.turret_position)
+        .unwrap_or(TurretPosition::RearSlant);
+    let default_mounting = machine
+        .map(|m| m.options.default_tool_mounting)
+        .unwrap_or(ToolMounting::Inverted);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
 
@@ -151,17 +283,25 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                         .get("center_z")
                         .and_then(EvalVal::as_qty)
                         .map(|q| q.value);
-                    if active_tool.is_some() {
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    let mode = op
+                        .fields
+                        .get("mode")
+                        .and_then(EvalVal::as_str);
+                    // Always stop coolant, index to safe_index, and stop spindle before quill motion
+                    // (mandatory for Okuma Alarm-A 1749, Haas NGC, and DMG MORI servo interlocks).
+                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
+                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    let mut meta = json!({
+                        "action": action,
+                        "center_z_mm": center_z,
+                    });
+                    if let Some(m) = mode {
+                        meta["mode"] = json!(m);
                     }
                     moves.push(Move {
                         kind: "tailstock".into(),
-                        meta: json!({
-                            "action": action,
-                            "center_z_mm": center_z,
-                        }),
+                        meta,
                         ..base
                     });
                     continue;
@@ -205,19 +345,34 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
 
                 // Spindle & coolant
                 if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
+                    let is_centerline_op = matches!(
+                        op.kind.as_str(),
+                        "center_drill" | "drill" | "ream" | "tap"
+                    );
+                    let explicit_mounting = tool
+                        .get("mounting")
+                        .and_then(EvalVal::as_str)
+                        .and_then(|m| ToolMounting::parse(m).ok());
+                    let sdir = if is_centerline_op && explicit_mounting.is_none() {
+                        "cw"
+                    } else {
+                        let hand = parse_tool_hand(tool);
+                        let mounting = explicit_mounting.unwrap_or(default_mounting);
+                        required_spindle_dir(headstock, turret, hand, mounting)
+                    };
                     if sp.dimension == Dimension::SurfaceSpeed {
                         moves.push(Move {
                             kind: "spindle".into(),
                             surface_speed_m_min: Some(sp.value),
                             max_rpm: Some(max_rpm),
-                            spindle_dir: Some("cw".into()),
+                            spindle_dir: Some(sdir.into()),
                             ..base.clone()
                         });
                     } else if sp.dimension == Dimension::SpindleSpeed {
                         moves.push(Move {
                             kind: "spindle".into(),
                             spindle_rpm: Some(sp.value),
-                            spindle_dir: Some("cw".into()),
+                            spindle_dir: Some(sdir.into()),
                             ..base.clone()
                         });
                     }
@@ -292,7 +447,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                     step_levels.dedup_by(|a, b| (*a - *b).abs() < 0.05);
 
                                     let raw_nose_r = q_or(tool.get("nose_rad"), 0.0).max(0.0);
-                                    let left_hand = tool.get("hand").and_then(EvalVal::as_str) == Some("left");
+                                    let hand = parse_tool_hand(tool);
                                     let ref_pt = tool
                                         .get("reference_point")
                                         .and_then(EvalVal::as_str)
@@ -301,7 +456,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                         .get("tip_direction")
                                         .and_then(EvalVal::as_qty)
                                         .map(|q| q.value.round() as i64)
-                                        .unwrap_or(if left_hand { 4 } else { 3 });
+                                        .unwrap_or_else(|| default_tip_direction(hand, false));
                                     let nose_r = if ref_pt == "nose_centre" || tip_dir == 8 {
                                         0.5 * raw_nose_r
                                     } else if tip_dir == 3 {
@@ -309,6 +464,7 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                     } else {
                                         0.0
                                     };
+                                    let tool_env = build_turning_envelope(tool, false);
 
                                     let mut cur_d = stock_dia;
                                     let mut passes = 0;
@@ -324,12 +480,13 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                             .find(|&lvl| lvl < cur_d - 0.05 && lvl > nominal_next + 0.05)
                                             .unwrap_or(nominal_next);
                                         let target_d = next_d - leave_dia;
-                                        let intervals = od_rough_z_intervals(
+                                        let intervals = od_rough_z_intervals_with_tool(
                                             &sampled,
                                             target_d,
                                             leave_z,
                                             z_back_clear,
                                             nose_r,
+                                            tool_env.as_ref(),
                                         );
                                         for (idx_iv, &(z_right, z_left)) in intervals.iter().enumerate() {
                                             if z_right <= z_left + 0.05 {
@@ -457,12 +614,10 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_od_profile = Some(prof);
                             let tool_fields = prog.tools.get(&tool_name);
-                            let is_right_hand = tool_fields
-                                .and_then(|t| t.get("hand"))
-                                .and_then(EvalVal::as_str)
-                                .is_none_or(|h| h.eq_ignore_ascii_case("right"));
+                            let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                            let std_tip = default_tip_direction(hand, false);
                             let comp = NoseComp::from_tool(tool, "od");
-                            let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || !is_right_hand || c.tip_dir != 3);
+                            let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || c.tip_dir != std_tip);
                             if use_custom_comp {
                                 let seg_normals = compute_profile_normals(prof, true);
                                 if let Some(first) = prof.segments.first() {
@@ -511,27 +666,24 @@ pub fn compile_lathe(prog: &ExpandedProgram) -> MotionPlan {
                                     moves.push(Move { kind: "rapid".into(), dia: Some(retract_od), z: Some(lz + clr_z), ..base.clone() });
                                 }
                             } else {
-                                // Standard right-hand OD finishing: exact corner-rolled nose compensation
-                                // with explicit corner chamfers and fillets (crate::lathe_path).
-                                let nose_r = if is_right_hand {
-                                    tool_fields
-                                        .and_then(|t| t.get("nose_rad"))
-                                        .and_then(EvalVal::as_qty)
-                                        .map(|q| q.value)
-                                        .unwrap_or(0.0)
-                                } else {
-                                    0.0
-                                };
-                                let segs = lathe_path::explicit(prof);
-                                let path = lathe_path::nose_compensated(&segs, nose_r)
-                                    .or_else(|| lathe_path::nose_compensated(&segs, 0.0));
+                                // Exact corner-rolled nose compensation for right (Tip 3), left (Tip 4),
+                                // and neutral (Tip 8) hands with explicit corner chamfers and fillets.
+                                let nose_r = tool_fields
+                                    .and_then(|t| t.get("nose_rad"))
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value)
+                                    .unwrap_or(0.0);
+                                let path = compensated_od_finish_path(prof, nose_r, hand);
                                 if let Some((start, path_moves)) = path {
                                     let (d0, z0) = (2.0 * start.r, start.z);
                                     let safe_od = stock_dia.max(d0) + 2.0 * clr_r;
-                                    // Safe axis-separated approach: radial clear to safe_od, axial to front face, radial to start
+                                    let back_to_front = prof.segments.first().zip(prof.segments.last())
+                                        .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
+                                    let approach_z = if back_to_front { z0 } else { z0 + clr_z };
+                                    // Safe axis-separated approach: radial clear to safe_od, axial to entry Z, radial to start
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: None, ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(z0 + clr_z), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some((d0 + 2.0 * clr_r).min(safe_od)), z: Some(z0 + clr_z), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(approach_z), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some((d0 + 2.0 * clr_r).min(safe_od)), z: Some(approach_z), ..base.clone() });
                                     moves.push(Move { kind: "linear".into(), dia: Some(d0), z: Some(z0), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                     for pm in &path_moves {
                                         let (kind, r) = match pm.arc {
@@ -1137,6 +1289,8 @@ fn compute_profile_normals(prof: &EvaluatedProfile, is_od: bool) -> Vec<(f64, f6
     if n == 0 {
         return Vec::new();
     }
+    let net_dz = prof.segments.last().unwrap().z_mm - prof.segments.first().unwrap().z_mm;
+    let dir_flip = if net_dz > 1e-6 { -1.0 } else { 1.0 };
     let mut seg_n: Vec<(f64, f64)> = Vec::with_capacity(n.saturating_sub(1));
     for w in prof.segments.windows(2) {
         let dr = (w[1].dia_mm - w[0].dia_mm) / 2.0;
@@ -1145,8 +1299,8 @@ fn compute_profile_normals(prof: &EvaluatedProfile, is_od: bool) -> Vec<(f64, f6
         if len < 1e-6 {
             seg_n.push(if is_od { (1.0, 0.0) } else { (-1.0, 0.0) });
         } else {
-            let mut nr = -dz / len;
-            let mut nz = dr / len;
+            let mut nr = (-dz / len) * dir_flip;
+            let mut nz = (dr / len) * dir_flip;
             if !is_od {
                 nr = -nr;
                 nz = -nz;
@@ -1193,7 +1347,6 @@ pub(crate) fn profile_finish_min_z(
     profile_name: &str,
     prof: &EvaluatedProfile,
 ) -> Option<f64> {
-    let segs = lathe_path::explicit(prof);
     let mut min_z: Option<f64> = None;
     for st in &setup.steps {
         for op in &st.ops {
@@ -1202,12 +1355,10 @@ pub(crate) fn profile_finish_min_z(
             {
                 let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let tool_fields = prog.tools.get(tname);
-                let is_right_hand = tool_fields
-                    .and_then(|t| t.get("hand"))
-                    .and_then(EvalVal::as_str)
-                    .is_none_or(|h| h.eq_ignore_ascii_case("right"));
+                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                let std_tip = default_tip_direction(hand, false);
                 let comp = tool_fields.and_then(|t| NoseComp::from_tool(t, "od"));
-                let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || !is_right_hand || c.tip_dir != 3);
+                let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || c.tip_dir != std_tip);
                 if use_custom_comp {
                     let seg_normals = compute_profile_normals(prof, true);
                     for (idx, seg) in prof.segments.iter().enumerate() {
@@ -1215,18 +1366,12 @@ pub(crate) fn profile_finish_min_z(
                         min_z = Some(min_z.map_or(cz, |cur| cur.min(cz)));
                     }
                 } else {
-                    let nose_r = if is_right_hand {
-                        tool_fields
-                            .and_then(|t| t.get("nose_rad"))
-                            .and_then(EvalVal::as_qty)
-                            .map(|q| q.value)
-                            .unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    if let Some((start, path_moves)) = lathe_path::nose_compensated(&segs, nose_r)
-                        .or_else(|| lathe_path::nose_compensated(&segs, 0.0))
-                    {
+                    let nose_r = tool_fields
+                        .and_then(|t| t.get("nose_rad"))
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value)
+                        .unwrap_or(0.0);
+                    if let Some((start, path_moves)) = compensated_od_finish_path(prof, nose_r, hand) {
                         min_z = Some(min_z.map_or(start.z, |cur| cur.min(start.z)));
                         for pm in &path_moves {
                             min_z = Some(min_z.map_or(pm.to.z, |cur| cur.min(pm.to.z)));
@@ -1241,14 +1386,28 @@ pub(crate) fn profile_finish_min_z(
 
 /// Compute exact cutting Z intervals `(z_right, z_left)` (with `z_right > z_left`) where the OD
 /// profile lies at or below `target_dia`, supporting non-monotonic / behind-flange valleys,
-/// right-hand OD circular insert-nose trailing-edge clearance (`2 * nose_r`), and terminal
-/// back-chamfer clearance (`z_back_clear`).
+/// circular insert-nose trailing-edge clearance (`2 * nose_r`), and terminal back-chamfer clearance.
+#[allow(dead_code)]
 pub(crate) fn od_rough_z_intervals(
     sampled: &[(f64, f64)],
     target_dia: f64,
     leave_z: f64,
     z_back_clear: f64,
     nose_r: f64,
+) -> Vec<(f64, f64)> {
+    od_rough_z_intervals_with_tool(sampled, target_dia, leave_z, z_back_clear, nose_r, None)
+}
+
+/// Compute exact cutting Z intervals `(z_right, z_left)` respecting physical insert trailing-edge
+/// clearance from `TurningToolEnvelope` (`insert` + `approach` + `nose_rad`) on behind-flange
+/// valleys, while preserving byte-identical behavior on standard open-front monotonic shafts.
+pub(crate) fn od_rough_z_intervals_with_tool(
+    sampled: &[(f64, f64)],
+    target_dia: f64,
+    leave_z: f64,
+    z_back_clear: f64,
+    nose_r: f64,
+    tool_env: Option<&TurningToolEnvelope>,
 ) -> Vec<(f64, f64)> {
     if sampled.len() < 2 {
         return Vec::new();
@@ -1308,7 +1467,42 @@ pub(crate) fn od_rough_z_intervals(
         let zr = if open_front {
             zr_raw
         } else {
-            zr_raw - leave_z - 2.0 * nose_r
+            let mut z_start = zr_raw - leave_z - 2.0 * nose_r;
+            if let Some(env) = tool_env {
+                if env.hand != TurningHand::Left {
+                    let max_z_protrusion = if env.insert.is_round {
+                        let ins_r = (env.edge_len_mm * 0.5).max(env.nose_rad_mm).max(0.5);
+                        if env.hand == TurningHand::Neutral {
+                            ins_r
+                        } else {
+                            2.0 * ins_r
+                        }
+                    } else {
+                        let kr_p = env.trailing_clearance_deg.clamp(1.0, 89.0).to_radians();
+                        let nose_z = if env.hand == TurningHand::Neutral {
+                            env.nose_rad_mm * kr_p.sin()
+                        } else {
+                            env.nose_rad_mm * (1.0 + kr_p.sin())
+                        };
+                        (nose_z + env.edge_len_mm * kr_p.cos()).max(2.0 * env.nose_rad_mm)
+                    };
+                    for &(zk, dk) in sampled {
+                        if zk >= zr_raw - 1e-3 && dk > target_dia + 1e-3 {
+                            let dr_k = (dk - target_dia) * 0.5;
+                            let setback = if env.insert.is_round {
+                                env.roughing_trailing_clearance_z(dr_k)
+                                    .max(max_z_protrusion)
+                                    .min(max_z_protrusion + 0.15)
+                            } else {
+                                env.roughing_trailing_clearance_z(dr_k)
+                                    .min(max_z_protrusion + 0.15)
+                            };
+                            z_start = z_start.min(zk - leave_z - setback);
+                        }
+                    }
+                }
+            }
+            z_start
         };
         let zl = if open_back {
             z_back_clear.min(zl_raw)

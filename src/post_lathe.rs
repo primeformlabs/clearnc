@@ -126,8 +126,8 @@ impl LatheModalState {
 
 #[derive(Clone, Copy)]
 enum HaasSpindleCmd {
-    Css { vc: i64, max_rpm: i64 },
-    Rpm(i64),
+    Css { vc: i64, max_rpm: i64, ccw: bool },
+    Rpm { rpm: i64, ccw: bool },
 }
 
 #[derive(Default)]
@@ -143,12 +143,14 @@ struct HaasLatheState {
 impl HaasLatheState {
     fn emit_spindle_start(&mut self, lines: &mut Vec<String>, cmd: HaasSpindleCmd) {
         match cmd {
-            HaasSpindleCmd::Css { vc, max_rpm } => {
+            HaasSpindleCmd::Css { vc, max_rpm, ccw } => {
+                let m_dir = if ccw { "M04" } else { "M03" };
                 lines.push(format!("G50 S{max_rpm}"));
-                lines.push(format!("G96 S{vc} M03"));
+                lines.push(format!("G96 S{vc} {m_dir}"));
             }
-            HaasSpindleCmd::Rpm(rpm) => {
-                lines.push(format!("G97 S{rpm} M03"));
+            HaasSpindleCmd::Rpm { rpm, ccw } => {
+                let m_dir = if ccw { "M04" } else { "M03" };
+                lines.push(format!("G97 S{rpm} {m_dir}"));
             }
         }
         self.spindle_running = true;
@@ -225,13 +227,13 @@ pub fn post_lathe_with_options(
 
     match machine.dialect {
         ControllerDialect::HaasNgc => {
-            post_lathe_haas(plan, controller, &machine, &slot_map, program_number)
+            post_lathe_haas(plan, controller, &machine, &slot_map, program_number, opts)
         }
         ControllerDialect::Siemens840d => {
-            post_lathe_siemens(plan, controller, &machine, &slot_map)
+            post_lathe_siemens(plan, controller, &machine, &slot_map, opts)
         }
         ControllerDialect::OkumaOsp => {
-            post_lathe_okuma(plan, controller, &machine, &slot_map)
+            post_lathe_okuma(plan, controller, &machine, &slot_map, opts)
         }
         _ => post_lathe_iso(plan, controller, &machine, &slot_map, program_number, opts),
     }
@@ -344,7 +346,7 @@ pub fn post_lathe_setups(
                     tools.push(tn.clone());
                 }
             }
-            emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, machine.dialect, opts);
+            emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, &machine, opts);
         }
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
             entries.push(TraceEntry {
@@ -458,7 +460,7 @@ fn post_lathe_iso(
                     tools.push(tn.clone());
                 }
             }
-            emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine.dialect, opts);
+            emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine, opts);
         }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -493,14 +495,104 @@ fn post_lathe_iso(
     ))
 }
 
+/// Resolve whether a tailstock move should emit a manual `M00` operator stop vs programmable OEM M-code.
+pub(crate) fn tailstock_is_manual(mv: &Move, machine: &MachineProfile) -> bool {
+    match mv.meta["mode"].as_str() {
+        Some("manual") => true,
+        Some("auto") => false,
+        _ => !machine.options.tailstock_mode.is_programmable(),
+    }
+}
+
+/// Resolve programmable tailstock engage/retract M-codes for a machine profile and post options.
+pub(crate) fn resolve_tailstock_mcodes<'a>(
+    machine: &'a MachineProfile,
+    opts: &'a LathePostOptions,
+) -> (&'a str, &'a str) {
+    let eng_opt = opts.tailstock_engage_code.trim();
+    let engage = if !eng_opt.is_empty() && !eng_opt.eq_ignore_ascii_case("M21") {
+        eng_opt
+    } else {
+        machine
+            .options
+            .tailstock_engage_mcode
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("M21")
+    };
+    let ret_opt = opts.tailstock_retract_code.trim();
+    let retract = if !ret_opt.is_empty() && !ret_opt.eq_ignore_ascii_case("M22") {
+        ret_opt
+    } else {
+        machine
+            .options
+            .tailstock_retract_mcode
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("M22")
+    };
+    (engage, retract)
+}
+
+fn emit_tailstock_move(
+    lines: &mut Vec<String>,
+    mv: &Move,
+    machine: &MachineProfile,
+    modal: &mut LatheModalState,
+    opts: &LathePostOptions,
+    per_rev_code: &str,
+    siemens_comments: bool,
+) {
+    let act = mv.meta["action"].as_str().unwrap_or("retract");
+    let is_engage = matches!(act, "engage" | "advance" | "in");
+    if tailstock_is_manual(mv, machine) {
+        modal.restore_per_rev(lines, per_rev_code);
+        let msg = if is_engage {
+            "OPERATOR: ADVANCE TAILSTOCK TO CENTER HOLE, CHECK PRESSURE, CYCLE START"
+        } else {
+            "OPERATOR: RETRACT TAILSTOCK CLEAR OF WORKPIECE, CYCLE START"
+        };
+        if siemens_comments {
+            lines.push(format!("M00 ; {msg}"));
+        } else {
+            lines.push(format!("M00 ({msg})"));
+        }
+        modal.reset();
+        return;
+    }
+
+    let (engage_code, retract_code) = resolve_tailstock_mcodes(machine, opts);
+    let (code, label) = if is_engage {
+        (engage_code, "TAILSTOCK ENGAGE")
+    } else {
+        (retract_code, "TAILSTOCK RETRACT")
+    };
+    if siemens_comments {
+        lines.push(format!("{code} ; {label}"));
+    } else {
+        lines.push(format!("{code} ({label})"));
+    }
+
+    if let Some(sec) = machine.options.tailstock_dwell_sec {
+        if sec > 0.0 {
+            if siemens_comments {
+                lines.push(format!("G04 F{} ; TAILSTOCK PRESSURE DWELL", fmt_num(sec)));
+            } else {
+                lines.push(format!("G04 U{} (TAILSTOCK PRESSURE DWELL)", fmt_num(sec)));
+            }
+        }
+    }
+}
+
 fn emit_lathe_move_iso(
     lines: &mut Vec<String>,
     mv: &Move,
     slot_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
-    dialect: ControllerDialect,
+    machine: &MachineProfile,
     opts: &LathePostOptions,
 ) {
+    let dialect = machine.dialect;
     match mv.kind.as_str() {
         "tool_change" => {
             modal.restore_per_rev(lines, "G99");
@@ -518,13 +610,16 @@ fn emit_lathe_move_iso(
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
                 lines.push("M05".into());
-            } else if let Some(vc) = mv.surface_speed_m_min {
-                if let Some(mx) = mv.max_rpm {
-                    lines.push(format!("G50 S{}", mx.round() as i64));
+            } else {
+                let m_dir = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
+                if let Some(vc) = mv.surface_speed_m_min {
+                    if let Some(mx) = mv.max_rpm {
+                        lines.push(format!("G50 S{}", mx.round() as i64));
+                    }
+                    lines.push(format!("G96 S{} {m_dir}", vc.round() as i64));
+                } else if let Some(rpm) = mv.spindle_rpm {
+                    lines.push(format!("G97 S{} {m_dir}", rpm.round() as i64));
                 }
-                lines.push(format!("G96 S{} M03", vc.round() as i64));
-            } else if let Some(rpm) = mv.spindle_rpm {
-                lines.push(format!("G97 S{} M03", rpm.round() as i64));
             }
         }
         "coolant" => {
@@ -538,19 +633,14 @@ fn emit_lathe_move_iso(
                 lines.push(format!("G04 X{}", fmt_num(secs)));
             }
         }
-        "pause" => {
+        "pause" | "operator_stop" => {
             modal.restore_per_rev(lines, "G99");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
             lines.push(format!("M00 ({})", comment(reason)));
             modal.reset();
         }
         "tailstock" => {
-            let act = mv.meta["action"].as_str().unwrap_or("retract");
-            if matches!(act, "engage" | "advance" | "in") {
-                lines.push(format!("{} (TAILSTOCK ENGAGE)", opts.tailstock_engage_code));
-            } else {
-                lines.push(format!("{} (TAILSTOCK RETRACT)", opts.tailstock_retract_code));
-            }
+            emit_tailstock_move(lines, mv, machine, modal, opts, "G99", false);
         }
         "rapid" => {
             emit_modal_rapid(lines, mv, modal);
@@ -685,6 +775,7 @@ fn post_lathe_haas(
     machine: &MachineProfile,
     station_map: &HashMap<String, ToolSlot>,
     program_number: u32,
+    opts: &LathePostOptions,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
@@ -756,6 +847,7 @@ fn post_lathe_haas(
                 tsc_on,
                 tsc_off,
                 max_machine_rpm,
+                opts,
             );
         }
 
@@ -807,6 +899,7 @@ fn emit_lathe_move_haas(
     tsc_on: &str,
     tsc_off: &str,
     max_machine_rpm: f64,
+    opts: &LathePostOptions,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
@@ -852,6 +945,7 @@ fn emit_lathe_move_haas(
                     haas.skip_next_coolant = true;
                 }
 
+                let ccw = mv.spindle_dir.as_deref() == Some("ccw");
                 if let Some(vc) = mv.surface_speed_m_min {
                     let max_r = mv
                         .max_rpm
@@ -863,11 +957,12 @@ fn emit_lathe_move_haas(
                         HaasSpindleCmd::Css {
                             vc: vc.round() as i64,
                             max_rpm: max_r,
+                            ccw,
                         },
                     );
                 } else if let Some(rpm) = mv.spindle_rpm {
                     let r = rpm.min(max_machine_rpm).round() as i64;
-                    haas.emit_spindle_start(lines, HaasSpindleCmd::Rpm(r));
+                    haas.emit_spindle_start(lines, HaasSpindleCmd::Rpm { rpm: r, ccw });
                 }
             }
         }
@@ -914,6 +1009,19 @@ fn emit_lathe_move_haas(
                 lines.push("M08".into());
                 haas.flood_active = true;
             }
+        }
+        "dwell" => {
+            let secs = mv.meta["seconds"].as_f64().unwrap_or(0.5).max(0.0);
+            lines.push(format!("G04 P{}", fmt_num(secs)));
+        }
+        "pause" | "operator_stop" => {
+            modal.restore_per_rev(lines, "G99");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+            lines.push(format!("M00 ({})", comment(reason)));
+            modal.reset();
+        }
+        "tailstock" => {
+            emit_tailstock_move(lines, mv, machine, modal, opts, "G99", false);
         }
         "rapid" => {
             emit_modal_rapid(lines, mv, modal);
@@ -1009,6 +1117,7 @@ fn post_lathe_siemens(
     controller: &str,
     machine: &MachineProfile,
     station_map: &HashMap<String, ToolSlot>,
+    opts: &LathePostOptions,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
@@ -1075,6 +1184,7 @@ fn post_lathe_siemens(
                 &mut modal,
                 &mut st_state,
                 max_machine_rpm,
+                opts,
             );
         }
 
@@ -1109,6 +1219,7 @@ fn post_lathe_siemens(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_lathe_move_siemens(
     lines: &mut Vec<String>,
     mv: &Move,
@@ -1117,6 +1228,7 @@ fn emit_lathe_move_siemens(
     modal: &mut LatheModalState,
     st_state: &mut SiemensLatheState,
     max_machine_rpm: f64,
+    opts: &LathePostOptions,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
@@ -1133,17 +1245,20 @@ fn emit_lathe_move_siemens(
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
                 lines.push("M05".into());
-            } else if let Some(vc) = mv.surface_speed_m_min {
-                let max_r = mv
-                    .max_rpm
-                    .unwrap_or(max_machine_rpm)
-                    .min(max_machine_rpm)
-                    .round() as i64;
-                lines.push(format!("G96 S{} M3 LIMS={}", vc.round() as i64, max_r));
-            } else if let Some(rpm) = mv.spindle_rpm {
-                let r = rpm.min(max_machine_rpm);
-                st_state.last_rpm = r;
-                lines.push(format!("G97 S{} M3", r.round() as i64));
+            } else {
+                let m_dir = if mv.spindle_dir.as_deref() == Some("ccw") { "M4" } else { "M3" };
+                if let Some(vc) = mv.surface_speed_m_min {
+                    let max_r = mv
+                        .max_rpm
+                        .unwrap_or(max_machine_rpm)
+                        .min(max_machine_rpm)
+                        .round() as i64;
+                    lines.push(format!("G96 S{} {m_dir} LIMS={}", vc.round() as i64, max_r));
+                } else if let Some(rpm) = mv.spindle_rpm {
+                    let r = rpm.min(max_machine_rpm);
+                    st_state.last_rpm = r;
+                    lines.push(format!("G97 S{} {m_dir}", r.round() as i64));
+                }
             }
         }
         "coolant" => {
@@ -1155,6 +1270,19 @@ fn emit_lathe_move_siemens(
             } else {
                 lines.push("M08".into());
             }
+        }
+        "dwell" => {
+            let secs = mv.meta["seconds"].as_f64().unwrap_or(0.5).max(0.0);
+            lines.push(format!("G04 F{}", fmt_num(secs)));
+        }
+        "pause" | "operator_stop" => {
+            modal.restore_per_rev(lines, "G95");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+            lines.push(format!("M00 ; {}", comment(reason)));
+            modal.reset();
+        }
+        "tailstock" => {
+            emit_tailstock_move(lines, mv, machine, modal, opts, "G95", true);
         }
         "rapid" => {
             if let Some(d) = mv.dia {
@@ -1291,6 +1419,7 @@ fn post_lathe_okuma(
     controller: &str,
     machine: &MachineProfile,
     station_map: &HashMap<String, ToolSlot>,
+    opts: &LathePostOptions,
 ) -> Result<(String, SourceMap), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut entries: Vec<TraceEntry> = Vec::new();
@@ -1355,6 +1484,7 @@ fn post_lathe_okuma(
                 station_map,
                 &mut modal,
                 max_machine_rpm,
+                opts,
             );
         }
 
@@ -1395,6 +1525,7 @@ fn emit_lathe_move_okuma(
     station_map: &HashMap<String, ToolSlot>,
     modal: &mut LatheModalState,
     max_machine_rpm: f64,
+    opts: &LathePostOptions,
 ) {
     match mv.kind.as_str() {
         "tool_change" => {
@@ -1413,17 +1544,20 @@ fn emit_lathe_move_okuma(
         "spindle" => {
             if mv.spindle_dir.as_deref() == Some("stop") {
                 lines.push("M05".into());
-            } else if let Some(vc) = mv.surface_speed_m_min {
-                let max_r = mv
-                    .max_rpm
-                    .unwrap_or(max_machine_rpm)
-                    .min(max_machine_rpm)
-                    .round() as i64;
-                lines.push(format!("G50 S{max_r}"));
-                lines.push(format!("G96 S{} M03", vc.round() as i64));
-            } else if let Some(rpm) = mv.spindle_rpm {
-                let r = rpm.min(max_machine_rpm).round() as i64;
-                lines.push(format!("G97 S{r} M03"));
+            } else {
+                let m_dir = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
+                if let Some(vc) = mv.surface_speed_m_min {
+                    let max_r = mv
+                        .max_rpm
+                        .unwrap_or(max_machine_rpm)
+                        .min(max_machine_rpm)
+                        .round() as i64;
+                    lines.push(format!("G50 S{max_r}"));
+                    lines.push(format!("G96 S{} {m_dir}", vc.round() as i64));
+                } else if let Some(rpm) = mv.spindle_rpm {
+                    let r = rpm.min(max_machine_rpm).round() as i64;
+                    lines.push(format!("G97 S{r} {m_dir}"));
+                }
             }
         }
         "coolant" => {
@@ -1433,6 +1567,19 @@ fn emit_lathe_move_okuma(
             } else {
                 "M08".into()
             });
+        }
+        "dwell" => {
+            let secs = mv.meta["seconds"].as_f64().unwrap_or(0.5).max(0.0);
+            lines.push(format!("G04 F{}", fmt_num(secs)));
+        }
+        "pause" | "operator_stop" => {
+            modal.restore_per_rev(lines, "G95");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+            lines.push(format!("M00 ({})", comment(reason)));
+            modal.reset();
+        }
+        "tailstock" => {
+            emit_tailstock_move(lines, mv, machine, modal, opts, "G95", false);
         }
         "rapid" => {
             emit_modal_rapid(lines, mv, modal);

@@ -406,12 +406,16 @@ fn lathe_g76_threading_nose_comp_non_monotonic_profile_and_op1_op2_tailstock() {
     b.hardness_hb(180.0)
         .stock_round_bar(50.0, 110.0, None)
         .tool("od_r", "od_turn", |t| {
-            t.insert("CNMG120408").hand("right").nose_rad(0.8);
+            t.insert("VNMG160408")
+                .hand("right")
+                .nose_rad(0.8)
+                .field("approach", expr::deg(93.0));
         })
         .tool("od_f", "od_turn", |t| {
             t.insert("VNMG160404")
                 .hand("right")
                 .nose_rad(0.4)
+                .field("approach", expr::deg(93.0))
                 .tip_direction(3)
                 .nose_comp(true);
         })
@@ -427,12 +431,12 @@ fn lathe_g76_threading_nose_comp_non_monotonic_profile_and_op1_op2_tailstock() {
         .tool("bb12", "id_bore", |t| {
             t.min_bore(14.0).max_reach(45.0).nose_rad(0.4).tip_direction(2).nose_comp(true);
         })
-        // Non-monotonic OD profile: front flange Ø40 -> neck undercut Ø28 -> rear flange Ø46!
+        // Non-monotonic OD profile: front flange Ø40 -> 45deg back-taper -> neck undercut Ø28 -> rear flange Ø46!
         .profile("od_undercut", "od", |p| {
             p.start(0.0, 0.0)
                 .line(40.0, 0.0)
                 .line(40.0, -15.0)
-                .line(28.0, -18.0)
+                .line(28.0, -21.0)
                 .line(28.0, -38.0)
                 .line(46.0, -42.0)
                 .line(46.0, -75.0);
@@ -864,12 +868,16 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
     b_pin
         .stock_round_bar(50.0, 141.1, None)
         .tool("od_r", "od_turn", |t| {
-            t.insert("CNMG120408").hand("right").nose_rad(0.8);
+            t.insert("VNMG160408")
+                .hand("right")
+                .nose_rad(0.8)
+                .field("approach", expr::deg(93.0));
         })
         .tool("od_f", "od_turn", |t| {
             t.insert("VNMG160404")
                 .hand("right")
                 .nose_rad(0.4)
+                .field("approach", expr::deg(93.0))
                 .tip_direction(3)
                 .nose_comp(true);
         })
@@ -877,17 +885,17 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
             p.start(0.0, 0.0)
                 .line(30.0, 0.0)
                 .line(30.0, -12.5)
-                .line(27.9, -12.5)
-                .line(27.9, -14.0)
-                .line(30.0, -14.0)
+                .line(27.9, -14.5)
+                .line(27.9, -16.5)
+                .line(30.0, -16.5)
                 .line(30.0, -30.0)
                 .line(44.0, -30.0)
                 .line(44.0, -35.0)
-                .line(40.0, -35.0)
+                .line(40.0, -38.0)
                 .line(40.0, -105.0)
-                .line(37.0, -105.0)
-                .line(37.0, -107.0)
-                .line(40.0, -107.0)
+                .line(37.0, -108.0)
+                .line(37.0, -110.0)
+                .line(40.0, -110.0)
                 .line(40.0, -115.0);
         })
         .setup("Op 1 - Flanged Pin", None, |s| {
@@ -961,6 +969,7 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
             t.insert("VNMG160404")
                 .hand("right")
                 .nose_rad(0.4)
+                .field("approach", expr::deg(93.0))
                 .tip_direction(3)
                 .nose_comp(true);
         })
@@ -974,28 +983,29 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
                 .line(8.0, -6.0)
                 .line(12.0, -6.0)
                 .line(12.0, -14.0)
-                .line(8.0, -14.0)
+                .line(8.0, -16.0)
                 .line(8.0, -21.0)
                 .line(12.0, -21.0)
                 .line(12.0, -27.0)
-                .line(8.0, -27.0)
+                .line(8.0, -29.0)
                 .line(8.0, -34.0)
                 .line(12.0, -34.0)
                 .line(12.0, -44.0)
-                .line(8.0, -44.0)
+                .line(8.0, -46.0)
                 .line(8.0, -51.0)
                 .line(12.0, -51.0)
                 .line(12.0, -57.0)
-                .line(8.0, -57.0)
+                .line(8.0, -59.0)
                 .line(8.0, -64.0)
                 .line(12.0, -64.0)
                 .line(12.0, -72.0)
-                .line(8.0, -72.0)
+                .line(8.0, -74.0)
                 .line(8.0, -77.6)
                 .line(7.2, -78.0);
         })
         .setup("Op 1 - Valve Spool", None, |s| {
             s.workholding_chuck("hard_3jaw", 22.0, -113.7, false, None)
+                .workholding_field("tailstock_pre_centered", expr::bool(true))
                 .datum_lathe("finished_front_face")
                 .safety_lathe(40.0, 50.0, 2.0, 2.0, 3500.0)
                 .step("Face", None, |st| {
@@ -1010,6 +1020,9 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
                     });
                 })
                 .step("Rough, Finish & Part-Off Valve Spool", None, |st| {
+                    st.op("tailstock", |op| {
+                        op.field("action", expr::ident("engage"));
+                    });
                     st.op("turn_rough", |op| {
                         op.tool("od_f")
                             .profile("od_spool")
@@ -1026,6 +1039,9 @@ fn lathe_non_monotonic_flanged_shaft_and_valve_spool_rough_finish_pass_sim_and_g
                             .speed_css(230.0)
                             .feed_mm_rev(0.101)
                             .coolant("flood");
+                    });
+                    st.op("tailstock", |op| {
+                        op.field("action", expr::ident("retract"));
                     });
                     st.op("part_off", |op| {
                         op.tool("cutoff")
@@ -1345,16 +1361,16 @@ fn lathe_behind_flange_od_rough_clears_circular_insert_nose_trailing_edge() {
     b_pin
         .stock_round_bar(46.0, 90.0, None)
         .tool("T_ROUGH", "od_turn", |t| {
-            t.insert("CNMG120408").hand("right").nose_rad(0.8).tip_direction(3);
+            t.insert("VNMG160408").hand("right").nose_rad(0.8).field("approach", expr::deg(93.0)).tip_direction(3);
         })
         .tool("T_FIN", "od_turn", |t| {
-            t.insert("VNMG160404").hand("right").nose_rad(0.4).tip_direction(3).nose_comp(true);
+            t.insert("VNMG160404").hand("right").nose_rad(0.4).field("approach", expr::deg(93.0)).tip_direction(3).nose_comp(true);
         })
         .profile("od_pin", "od", |p| {
             p.start(0.0, 0.0)
                 .line(44.0, 0.0)
                 .line(44.0, -35.0)
-                .line(26.0, -35.0)
+                .line(26.0, -44.0)
                 .line(26.0, -56.0)
                 .line(44.0, -56.0)
                 .line(44.0, -62.0);
@@ -1431,13 +1447,13 @@ fn lathe_behind_flange_od_rough_clears_circular_insert_nose_trailing_edge() {
     b_poppet
         .stock_round_bar(34.0, 75.0, None)
         .tool("T_ROUGH", "od_turn", |t| {
-            t.insert("CNMG120408").hand("right").nose_rad(0.8).tip_direction(3);
+            t.insert("VNMG160408").hand("right").nose_rad(0.8).field("approach", expr::deg(93.0)).tip_direction(3);
         })
         .profile("od_poppet", "od", |p| {
             p.start(0.0, 0.0)
                 .line(32.0, 0.0)
                 .line(32.0, -10.0)
-                .line(9.0, -16.6)
+                .line(9.0, -21.5)
                 .line(9.0, -48.0);
         })
         .setup("Op1", None, |s| {
@@ -1463,8 +1479,8 @@ fn lathe_behind_flange_od_rough_clears_circular_insert_nose_trailing_edge() {
     let gcv_p = res_p.gcode_verification.as_ref().expect("gcode_verify present");
     assert!(gcv_p.ok && gcv_p.sim_collisions_total == 0, "Poppet verify issues: {:?}", gcv_p.issues);
     let plan_p = res_p.motion_plan.as_ref().expect("motion_plan present");
-    // For the final pass targeting stem dia = 9.0 + 0.4 = 9.4, profile crosses 9.0 at Z=-16.6,
-    // so plunge Z must be <= -16.6 - 0.4 - 1.6 = -18.6mm!
+    // For the final pass targeting stem dia = 9.0 + 0.4 = 9.4, profile crosses 9.0 at Z=-21.5,
+    // so plunge Z must be <= -21.5 - 0.4 - 1.6 = -23.5mm!
     let stem_moves: Vec<f64> = plan_p.setups[0]
         .moves
         .iter()
@@ -1474,7 +1490,7 @@ fn lathe_behind_flange_od_rough_clears_circular_insert_nose_trailing_edge() {
     assert!(!stem_moves.is_empty(), "Expected Ø9.4 roughing pass on poppet stem");
     let stem_max_z = stem_moves.into_iter().fold(f64::NEG_INFINITY, f64::max);
     assert!(
-        stem_max_z <= -18.6 + 1e-6,
-        "Poppet stem plunge Z ({stem_max_z}) must clear -16.6 - 0.4 - 1.6 = -18.6mm"
+        stem_max_z <= -23.5 + 1e-6,
+        "Poppet stem plunge Z ({stem_max_z}) must clear -21.5 - 0.4 - 1.6 = -23.5mm"
     );
 }

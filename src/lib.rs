@@ -32,6 +32,7 @@ pub mod serve;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
+pub mod turning_geom;
 pub mod units;
 pub mod validator;
 #[cfg(feature = "wasm")]

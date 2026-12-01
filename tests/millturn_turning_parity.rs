@@ -54,14 +54,14 @@ machine {
 }
 stock { form: round_bar, dia: 50mm, stick_out: 90mm }
 tools {
-  tool od_rough  { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
-  tool od_finish { type: od_turn, insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+  tool od_rough  { type: od_turn, insert: "VNMG160408", nose_rad: 0.8mm, hand: right, approach: 93deg }
+  tool od_finish { type: od_turn, insert: "VNMG160404", nose_rad: 0.4mm, hand: right, approach: 93deg }
 }
 profile flanged_od (side: od) {
   start dia 0mm,  z 0mm
   line  dia 46mm, z 0mm
   line  dia 46mm, z -16mm
-  line  dia 28mm, z -16mm
+  line  dia 28mm, z -25mm
   line  dia 28mm, z -48mm
   line  dia 46mm, z -48mm
   line  dia 46mm, z -70mm
