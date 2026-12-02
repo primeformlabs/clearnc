@@ -643,7 +643,7 @@ export function openToolsAndSetupModal(
           <div class="tc-section-head">Option 1 &mdash; External HTTPS WebAssembly Provider URL</div>
           <p class="tc-hint">Point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI (<code>alloc</code>, <code>free</code>, <code>result_ptr</code>, <code>result_len</code>, <code>step_to_nc_eval</code>). Strictly lazy-loaded on first STEP import.</p>
           <div class="tc-inline-row">
-            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || '')}" placeholder="https://example.com/step-to-clearnc-provider.wasm" />
+            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="https://cdn.primeform.in/step-provider/v0.1.0/clearnc-step-provider.wasm" />
             <button type="button" class="btn btn-primary" data-prov-action="save-url">Save URL</button>
             <button type="button" class="btn" data-prov-action="save-verify-url"${verifyingProvider ? ' disabled' : ''}>Save &amp; Verify</button>
           </div>

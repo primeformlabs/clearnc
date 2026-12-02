@@ -590,10 +590,15 @@ export class ClearNCStepProviderClient {
       return;
     }
     if (spec.url && typeof spec.url === 'string') {
+      const cleanUrl = spec.url.trim();
+      let hostLabel = 'External HTTPS WASM Provider';
+      try {
+        hostLabel = `External WASM (${new URL(cleanUrl).hostname})`;
+      } catch (_e) { /* keep default */ }
       this._embedderConfig = {
         mode: 'url',
-        url: spec.url.trim(),
-        label: spec.name || spec.url.trim(),
+        url: cleanUrl,
+        label: spec.name || hostLabel,
       };
       return;
     }
