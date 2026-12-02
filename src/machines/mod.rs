@@ -167,6 +167,21 @@ impl TailstockMode {
     pub fn is_programmable(&self) -> bool {
         matches!(self, Self::ProgrammableHydraulic | Self::ProgrammableServo)
     }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "disabled" => Ok(Self::None),
+            "manual" | "manual_operator" => Ok(Self::ManualOperator),
+            "programmable" | "programmable_hydraulic" | "hydraulic" | "auto" => {
+                Ok(Self::ProgrammableHydraulic)
+            }
+            "programmable_servo" | "servo" => Ok(Self::ProgrammableServo),
+            other => Err(format!(
+                "Invalid tailstock mode '{}'. Expected 'programmable', 'programmable_hydraulic', 'programmable_servo', 'manual', or 'none'.",
+                other
+            )),
+        }
+    }
 }
 
 /// Which side the main headstock/chuck sits on (Layer 3 lathe & mill-turn kinematics).
@@ -195,6 +210,17 @@ impl HeadstockSide {
             Self::Right => Self::Left,
         }
     }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            other => Err(format!(
+                "Invalid headstock side '{}'. Expected 'left' or 'right'.",
+                other
+            )),
+        }
+    }
 }
 
 /// Turret / toolpost position relative to the spindle centerline (Layer 3 turning kinematics).
@@ -213,6 +239,17 @@ impl TurretPosition {
         match self {
             Self::RearSlant => "rear_slant",
             Self::FrontFlat => "front_flat",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rear_slant" | "rear" | "slant" | "slant_bed" => Ok(Self::RearSlant),
+            "front_flat" | "front" | "flat" | "flat_bed" => Ok(Self::FrontFlat),
+            other => Err(format!(
+                "Invalid turret position '{}'. Expected 'rear_slant' or 'front_flat'.",
+                other
+            )),
         }
     }
 }

@@ -197,7 +197,8 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   const type = LATHE_TYPE_SET.has(raw.type || raw.category) ? (raw.type || raw.category) : 'od_turn';
   const toolNum = toIntInRange(raw.tool_number ?? raw.station, 1, 99, fallbackIndex);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 99, toolNum);
-  const hand = raw.hand === 'left' ? 'left' : 'right';
+  const hand = raw.hand === 'left' ? 'left' : raw.hand === 'neutral' ? 'neutral' : 'right';
+  const mounting = raw.mounting === 'upright' ? 'upright' : 'inverted';
   const isCenterline = type === 'center_drill' || type === 'twist_drill' || type === 'tap';
   const isInternal = type === 'id_bore' || type === 'id_groove' || type === 'id_thread';
   const isGrooveOrPart = type === 'od_groove' || type === 'id_groove' || type === 'part_off';
@@ -216,6 +217,7 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
     length_offset_number: lengthOffset,
     nose_rad_mm: isCenterline ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
     hand,
+    mounting,
     tip_direction: tipDirection,
     nose_comp: noseComp,
   };
@@ -300,8 +302,11 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     if (!Number.isInteger(tip) || tip < 1 || tip > 8) {
       errors.push('ISO tip direction must be an integer from 1 to 8.');
     }
-    if (tool.hand !== 'right' && tool.hand !== 'left') {
-      errors.push('Tool hand must be "right" or "left".');
+    if (tool.hand !== 'right' && tool.hand !== 'left' && tool.hand !== 'neutral') {
+      errors.push('Tool hand must be "right", "left", or "neutral".');
+    }
+    if (tool.mounting !== undefined && tool.mounting !== 'inverted' && tool.mounting !== 'upright') {
+      errors.push('Tool mounting must be "inverted" or "upright".');
     }
     if (['od_groove', 'id_groove', 'part_off'].includes(tool.type)) {
       if (!(Number(tool.width_mm) > 0)) errors.push('Blade / insert width (mm) must be > 0.');
@@ -485,6 +490,8 @@ export function createDefaultSetupPresets() {
       },
       lathe: {
         chuck_type: 'hard_jaws', // 'hard_jaws' | 'soft_jaws' | 'collet_chuck'
+        turret_position: 'rear_slant', // 'rear_slant' | 'front_flat'
+        tool_mounting: 'inverted', // 'inverted' (M03) | 'upright' (M04 on rear slant)
         min_grip_mm: 20,
         jaw_face_clearance_mm: 3,
         min_dia_mm: 10,
@@ -547,6 +554,8 @@ export function sanitizeSetupPresets(raw = {}) {
         chuck_type: ['hard_jaws', 'soft_jaws', 'collet_chuck'].includes(whLathe.chuck_type)
           ? whLathe.chuck_type
           : def.workholding.lathe.chuck_type,
+        turret_position: whLathe.turret_position === 'front_flat' ? 'front_flat' : 'rear_slant',
+        tool_mounting: whLathe.tool_mounting === 'upright' ? 'upright' : 'inverted',
         min_grip_mm: toPosNum(whLathe.min_grip_mm, def.workholding.lathe.min_grip_mm),
         jaw_face_clearance_mm: toNonNegNum(whLathe.jaw_face_clearance_mm, def.workholding.lathe.jaw_face_clearance_mm),
         min_dia_mm: toPosNum(whLathe.min_dia_mm, def.workholding.lathe.min_dia_mm),

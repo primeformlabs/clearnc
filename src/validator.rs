@@ -81,6 +81,8 @@ const STOCK_ALLOWED_KEYS: &[&str] = &[
 const MACHINE_ALLOWED_KEYS: &[&str] = &[
     "kinematics", "a_limits", "b_limits", "c_limits", "clearance_sphere_rad",
     "has_sub_spindle", "chuck_dia", "trunnion_dia",
+    "turret", "turret_position", "tool_mounting", "default_tool_mounting",
+    "headstock", "headstock_side", "tailstock", "tailstock_mode", "spindle_power_kw",
 ];
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
@@ -826,9 +828,74 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
         ("clearance_sphere_rad", &[Dimension::Length][..], SignRule::Positive),
         ("chuck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("trunnion_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("spindle_power_kw", &[Dimension::Count][..], SignRule::Positive),
     ] {
         if let Some(v) = prog.machine.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("machine.{k}"), None, None, None, report);
+        }
+    }
+    for key in ["turret", "turret_position"] {
+        if let Some(v) = prog.machine.get(key) {
+            let s = v.as_str().unwrap_or("");
+            if let Err(msg) = turning_geom::TurretPosition::parse(s) {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_machine_turret",
+                    format!("machine.{key}: {msg}"),
+                    None,
+                    None,
+                    None,
+                    Some("Use `turret: rear_slant` (standard slant-bed CNC lathe) or `turret: front_flat`."),
+                );
+            }
+        }
+    }
+    for key in ["tool_mounting", "default_tool_mounting"] {
+        if let Some(v) = prog.machine.get(key) {
+            let s = v.as_str().unwrap_or("");
+            if let Err(msg) = turning_geom::ToolMounting::parse(s) {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_machine_tool_mounting",
+                    format!("machine.{key}: {msg}"),
+                    None,
+                    None,
+                    None,
+                    Some("Use `tool_mounting: inverted` (insert rake face down, M03 on rear slant-bed) or `tool_mounting: upright` (insert rake face up, M04 on rear slant-bed)."),
+                );
+            }
+        }
+    }
+    for key in ["headstock", "headstock_side"] {
+        if let Some(v) = prog.machine.get(key) {
+            let s = v.as_str().unwrap_or("");
+            if let Err(msg) = turning_geom::HeadstockSide::parse(s) {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_machine_headstock",
+                    format!("machine.{key}: {msg}"),
+                    None,
+                    None,
+                    None,
+                    Some("Use `headstock: left` (standard chuck on -Z) or `headstock: right`."),
+                );
+            }
+        }
+    }
+    for key in ["tailstock", "tailstock_mode"] {
+        if let Some(v) = prog.machine.get(key) {
+            let s = v.as_str().unwrap_or("");
+            if let Err(msg) = turning_geom::TailstockMode::parse(s) {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_machine_tailstock",
+                    format!("machine.{key}: {msg}"),
+                    None,
+                    None,
+                    None,
+                    Some("Use `tailstock: programmable`, `tailstock: manual`, or `tailstock: none`."),
+                );
+            }
         }
     }
 
@@ -1975,15 +2042,24 @@ fn check_tap_blind_bottoming(
 fn turning_tool_envelope_from_tool(
     tool: &HashMap<String, EvalVal>,
     is_id: bool,
+    turret: turning_geom::TurretPosition,
+    default_mounting: turning_geom::ToolMounting,
 ) -> Option<TurningToolEnvelope> {
     let insert_code = tool.get("insert").and_then(EvalVal::as_str);
-    let hand_str = tool.get("hand").and_then(EvalVal::as_str);
+    let eff_hand = turning_geom::resolve_effective_tool_hand(tool, turret, default_mounting);
     let approach_deg = q_val(tool.get("approach"), &[Dimension::Angle]);
     let default_nose = if is_id { 0.4 } else { 0.8 };
     let nose_rad = q_val(tool.get("nose_rad"), &[Dimension::Length])
         .or_else(|| q_val(tool.get("tip_rad"), &[Dimension::Length]))
         .unwrap_or(default_nose);
-    TurningToolEnvelope::from_tool_params(insert_code, hand_str, approach_deg, nose_rad, is_id).ok()
+    TurningToolEnvelope::from_tool_params(
+        insert_code,
+        Some(eff_hand.as_str()),
+        approach_deg,
+        nose_rad,
+        is_id,
+    )
+    .ok()
 }
 
 /// Enforce Issue #20 turning insert & approach-angle profile accessibility (`CNC-L15`).
@@ -1996,12 +2072,14 @@ fn validate_turning_profile_accessibility(
     prof: &EvaluatedProfile,
     expected_side: &str,
     headstock: HeadstockSide,
+    turret: turning_geom::TurretPosition,
+    default_mounting: turning_geom::ToolMounting,
     s_title: &str,
     st_title: &str,
     report: &mut ValidationReport,
 ) {
     let is_id = expected_side.eq_ignore_ascii_case("id");
-    let Some(env) = turning_tool_envelope_from_tool(tool, is_id) else {
+    let Some(env) = turning_tool_envelope_from_tool(tool, is_id, turret, default_mounting) else {
         return;
     };
     let segs: Vec<(f64, f64)> = prof
@@ -2408,7 +2486,8 @@ fn validate_turning_cutting_load(
     }
 
     let env = turning_geom::material_cutting_envelope(&prog.material);
-    let machine_kw = machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(11.0);
+    let machine_kw = q_val(prog.machine.get("spindle_power_kw"), &[Dimension::Count])
+        .unwrap_or_else(|| machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(11.0));
     let wiper = tool.get("wiper").and_then(EvalVal::as_bool).unwrap_or(false);
     let high_feed = tool.get("high_feed").and_then(EvalVal::as_bool).unwrap_or(false);
     let nose_rad = q_val(tool.get("nose_rad"), &[Dimension::Length]).unwrap_or(0.0);
@@ -3166,6 +3245,8 @@ fn validate_lathe(
     machine: Option<&crate::machines::MachineProfile>,
     report: &mut ValidationReport,
 ) {
+    let (lathe_headstock, lathe_turret, lathe_default_mounting) =
+        turning_geom::resolve_lathe_machine_layout(&prog.machine, machine);
     let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]);
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let mut prev_setup_bore: Option<(&ExpandedSetup, LatheBoreProfile)> = None;
@@ -3554,7 +3635,9 @@ fn validate_lathe(
                                 pname,
                                 prof,
                                 expected_side,
-                                HeadstockSide::Left,
+                                lathe_headstock,
+                                lathe_turret,
+                                lathe_default_mounting,
                                 s_title,
                                 st_title,
                                 report,
@@ -6757,6 +6840,8 @@ fn validate_millturn(
                             HeadstockSide::Left
                         };
                         if prof.side == expected_side {
+                            let (_, mt_turret, mt_default_mounting) =
+                                turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
                             validate_turning_profile_accessibility(
                                 op,
                                 tool_name,
@@ -6765,6 +6850,8 @@ fn validate_millturn(
                                 prof,
                                 expected_side,
                                 headstock,
+                                mt_turret,
+                                mt_default_mounting,
                                 s_title,
                                 st_title,
                                 report,

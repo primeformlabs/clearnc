@@ -531,3 +531,125 @@ setup "Op 1" {{
         rep_bad.format_human()
     );
 }
+
+#[test]
+fn lathe_turret_mounting_and_tool_hand_physics_with_machine_block_config() {
+    let build_src = |machine_block: &str, tool_hand: &str, tool_extra: &str, extra_steps: &str| -> String {
+        format!(
+            r#"clearnc v1
+program "Lathe_Handedness_Physics" {{
+  flavor: lathe
+  units: metric
+  material: "AL6061-T6"
+}}
+{machine_block}
+stock {{
+  form: round_bar
+  dia: 45mm
+  stick_out: 65mm
+}}
+tools {{
+  tool od_r {{ type: od_turn, insert: "CNMG120408", hand: {tool_hand}, nose_rad: 0.4mm {tool_extra} }}
+  tool cd3  {{ type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 10mm }}
+}}
+profile stepped_od (side: od) {{
+  start dia 0mm, z 0mm
+  line  dia 24mm, z 0mm
+  line  dia 24mm, z -20mm
+  line  dia 36mm, z -20mm
+  line  dia 36mm, z -45mm
+}}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -55mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }}
+  step "Face & Turn" {{
+    face {{ tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 220 m/min, feed: 0.20 mm/rev, coolant: flood }}
+    turn_rough {{ tool: od_r, profile: stepped_od, doc: 2.0mm, leave_dia: 0.5mm, leave_z: 0.2mm, speed: 220 m/min, feed: 0.20 mm/rev, coolant: flood }}
+    turn_finish {{ tool: od_r, profile: stepped_od, speed: 260 m/min, feed: 0.10 mm/rev, coolant: flood }}
+  }}{extra_steps}
+}}
+"#
+        )
+    };
+
+    let extract_gcode = |g: &Option<CompiledGcode>| -> String {
+        match g {
+            Some(CompiledGcode::Single(s)) => s.clone(),
+            _ => String::new(),
+        }
+    };
+
+    // 1. Rear slant-bed + UPRIGHT tool mounting + physical LEFT-hand holder (PCLNL):
+    //    Must spin M04 (CCW) and feed cleanly toward chuck (-Z) with 0 errors, 0 collisions, 0 gouges!
+    let rear_upright_left = build_src(
+        "machine {\n  turret: rear_slant\n  tool_mounting: upright\n  chuck_dia: 210mm\n}",
+        "left",
+        "",
+        "",
+    );
+    let res1 = compile_program_full(&rear_upright_left, Some("syntec_22ta"), None, Some(6301), Some(false), Some("standard"));
+    assert!(res1.ok, "Rear slant-bed upright LEFT-hand tool failed:\n{}", res1.validation.format_human());
+    let g1 = extract_gcode(&res1.gcode);
+    assert!(g1.contains("M04"), "Expected M04 spindle rotation for rear_slant + upright:\n{g1}");
+    assert_eq!(res1.simulation.as_ref().unwrap().collision_count, 0);
+    assert_eq!(res1.gcode_verification.as_ref().unwrap().part_gouges_total, 0);
+
+    // 2. Rear slant-bed + UPRIGHT tool mounting + physical RIGHT-hand holder (PCLNR):
+    //    Physically points away from chuck (+Z, back-turning), so a rising 90deg shoulder at Z=-20 must trigger CNC-L15!
+    let rear_upright_right = build_src(
+        "machine {\n  turret: rear_slant\n  tool_mounting: upright\n}",
+        "right",
+        "",
+        "",
+    );
+    let (rep2, _) = validate_source(&rear_upright_right);
+    assert!(
+        rep2.diagnostics.iter().any(|d| d.code == "CNC-L15"),
+        "Expected CNC-L15 accessibility error when running physical right-hand PCLNR upright on rear slant-bed into a rising -Z shoulder:\n{}",
+        rep2.format_human()
+    );
+
+    // 3. Front flat-bed + UPRIGHT + physical RIGHT-hand holder (PCLNR):
+    //    Must spin M03 (CW) and feed cleanly toward chuck (-Z) with 0 errors, 0 gouges!
+    let front_upright_right = build_src(
+        "machine {\n  turret: front_flat\n  tool_mounting: upright\n}",
+        "right",
+        "",
+        "",
+    );
+    let res3 = compile_program_full(&front_upright_right, Some("syntec_22ta"), None, Some(6302), Some(false), Some("standard"));
+    assert!(res3.ok, "Front flat-bed upright RIGHT-hand tool failed:\n{}", res3.validation.format_human());
+    let g3 = extract_gcode(&res3.gcode);
+    assert!(g3.contains("M03"), "Expected M03 spindle rotation for front_flat + upright:\n{g3}");
+    assert_eq!(res3.gcode_verification.as_ref().unwrap().part_gouges_total, 0);
+
+    // 4. machine { tailstock: manual } overrides Syntec 22TA programmable M21/M22 with M00 operator stop!
+    let manual_ts = build_src(
+        "machine {\n  turret: rear_slant\n  tool_mounting: inverted\n  tailstock: manual\n}",
+        "right",
+        "",
+        r#"
+  step "Center Drill & Tailstock" {
+    center_drill { tool: cd3, depth: 5.0mm, speed: 1400 rpm, feed: 0.08 mm/rev, coolant: flood }
+    tailstock { action: engage, center_z: 8mm }
+    tailstock { action: retract }
+  }"#,
+    );
+    let res4 = compile_program_full(&manual_ts, Some("syntec_22ta"), None, Some(6303), Some(false), Some("standard"));
+    assert!(res4.ok, "Manual tailstock override failed:\n{}", res4.validation.format_human());
+    let g4 = extract_gcode(&res4.gcode);
+    assert!(g4.contains("M00"), "Expected M00 manual pause when machine.tailstock is manual:\n{g4}");
+    assert!(!g4.contains("M21"), "Did not expect programmable M21 when machine.tailstock is manual");
+
+    // 5. Invalid machine block layout values rejected with CNC-U00
+    let bad_machine = build_src(
+        "machine {\n  turret: sideways\n  tool_mounting: upside_down\n}",
+        "right",
+        "",
+        "",
+    );
+    let (rep5, _) = validate_source(&bad_machine);
+    assert!(rep5.diagnostics.iter().any(|d| d.rule == "invalid_machine_turret"));
+    assert!(rep5.diagnostics.iter().any(|d| d.rule == "invalid_machine_tool_mounting"));
+}

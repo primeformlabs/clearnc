@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use crate::compiler_lathe::{
-    build_turning_envelope, compensated_od_finish_path, default_tip_direction,
+    build_turning_envelope_on, compensated_od_finish_path, default_tip_direction,
     od_rough_z_intervals_with_tool, parse_tool_hand, profile_finish_min_z, sample_profile_polyline,
     tip_vector,
 };
@@ -638,7 +638,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                             } else {
                                                 0.0
                                             };
-                                            let tool_env = tool_fields.and_then(|t| build_turning_envelope(t, false));
+                                            let (_, mt_turret, mt_default_mounting) =
+                                                crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
+                                            let tool_env = tool_fields.and_then(|t| {
+                                                build_turning_envelope_on(t, false, mt_turret, mt_default_mounting)
+                                            });
 
                                             let mut cur_d = stock_dia;
                                             let mut passes = 0;
@@ -714,7 +718,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                                 turned_od_profile = Some(prof);
                                 let tool_fields = prog.tools.get(&tool_name);
-                                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                                let (_, mt_turret, mt_default_mounting) =
+                                    crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
+                                let hand = tool_fields
+                                    .map(|t| crate::turning_geom::resolve_effective_tool_hand(t, mt_turret, mt_default_mounting))
+                                    .unwrap_or(TurningHand::Right);
                                 let nose_r = tool_fields
                                     .and_then(|t| t.get("nose_rad"))
                                     .and_then(EvalVal::as_qty)
@@ -778,7 +786,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                                 turned_id_profile = Some(prof);
                                 let tool_fields = prog.tools.get(&tool_name);
-                                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                                let (_, mt_turret, mt_default_mounting) =
+                                    crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
+                                let hand = tool_fields
+                                    .map(|t| crate::turning_geom::resolve_effective_tool_hand(t, mt_turret, mt_default_mounting))
+                                    .unwrap_or(TurningHand::Right);
                                 let nose_r = tool_fields
                                     .and_then(|t| t.get("nose_rad"))
                                     .and_then(EvalVal::as_qty)

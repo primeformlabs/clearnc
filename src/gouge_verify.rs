@@ -1386,13 +1386,18 @@ fn build_gouge_turning_envelope(
     tool_fields: Option<&HashMap<String, EvalVal>>,
     is_id: bool,
     nose_r_for_pose: f64,
+    machine_fields: &HashMap<String, EvalVal>,
 ) -> TurningToolEnvelope {
+    let (_, turret, default_mounting) =
+        crate::turning_geom::resolve_lathe_machine_layout(machine_fields, None);
     let insert_code = tool_fields.and_then(|t| t.get("insert")).and_then(EvalVal::as_str);
-    let hand_str = tool_fields.and_then(|t| t.get("hand")).and_then(EvalVal::as_str);
+    let eff_hand = tool_fields
+        .map(|t| crate::turning_geom::resolve_effective_tool_hand(t, turret, default_mounting))
+        .unwrap_or(TurningHand::Right);
     let approach_deg = tool_fields.and_then(|t| q_val(t.get("approach"), &[Dimension::Angle]));
     if let Ok(env) = TurningToolEnvelope::from_tool_params(
         insert_code,
-        hand_str,
+        Some(eff_hand.as_str()),
         approach_deg,
         nose_r_for_pose,
         is_id,
@@ -1408,11 +1413,8 @@ fn build_gouge_turning_envelope(
                 IsoInsertSpec::default_od_turn()
             }
         });
-    let hand = hand_str
-        .and_then(|h| TurningHand::parse(h).ok())
-        .unwrap_or(TurningHand::Right);
     let safe_approach = approach_deg.filter(|a| a.is_finite() && (15.0..=165.0).contains(a));
-    TurningToolEnvelope::from_parts(insert, hand, safe_approach, nose_r_for_pose).unwrap_or_else(
+    TurningToolEnvelope::from_parts(insert, eff_hand, safe_approach, nose_r_for_pose).unwrap_or_else(
         |_| {
             TurningToolEnvelope::from_parts(
                 if is_id {
@@ -1602,7 +1604,7 @@ fn verify_lathe_setup_gouges(
                             match mv.op_kind.as_str() {
                                 "bore_rough" => {
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let env = build_gouge_turning_envelope(tool_fields, true, 0.0);
+                                    let env = build_gouge_turning_envelope(tool_fields, true, 0.0, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
                                             if let Some(max_r) = profile_radius_window(poly, sz, 0.06, true) {
@@ -1686,7 +1688,7 @@ fn verify_lathe_setup_gouges(
                                     } else {
                                         0.0
                                     };
-                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r);
+                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         let (tip_r, tip_z, cr_raw, cz) = resolve_turning_tip_and_center(
                                             sr, sz, "id", &env, is_nose_centre, headstock,
@@ -1785,7 +1787,7 @@ fn verify_lathe_setup_gouges(
                                         .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
                                         .unwrap_or(0.0)
                                         .max(0.0);
-                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
                                             if let Some(min_r) = profile_radius_window(poly, sz, 0.06, false) {
@@ -1858,7 +1860,7 @@ fn verify_lathe_setup_gouges(
                                         .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
                                         .unwrap_or(0.0)
                                         .max(0.0);
-                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         let (tip_r, tip_z, cr, cz) = resolve_turning_tip_and_center(
                                             sr, sz, "od", &env, is_nose_centre, headstock,
@@ -3393,7 +3395,7 @@ fn replay_lathe_gcode_gouges(
                                     } else {
                                         0.0
                                     };
-                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r);
+                                    let env = build_gouge_turning_envelope(tool_fields, true, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         let (tip_r, tip_z, cr_raw, cz) = resolve_turning_tip_and_center(
                                             sr, sz, "id", &env, is_nose_centre, headstock,
@@ -3470,7 +3472,7 @@ fn replay_lathe_gcode_gouges(
                                         .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
                                         .unwrap_or(0.0)
                                         .max(0.0);
-                                    let env = build_gouge_turning_envelope(tool_fields, false, raw_nose_r);
+                                    let env = build_gouge_turning_envelope(tool_fields, false, raw_nose_r, &prog.machine);
                                     let rule_name = if has_finish {
                                         "part_gouge_od_finish"
                                     } else {

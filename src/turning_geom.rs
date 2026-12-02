@@ -11,11 +11,13 @@
 //!   - For [`HeadstockSide::Right`] (mirrored / mill-turn sub-spindle Op 2), the chuck is in `+Z`
 //!     and the open face is toward `-Z`.
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::machines::{HeadstockSide, ToolMounting, TurretPosition};
+use crate::expander::EvalVal;
+pub use crate::machines::{HeadstockSide, MachineProfile, TailstockMode, ToolMounting, TurretPosition};
 
 /// Angular tolerance (degrees) applied when checking leading/trailing cutting-edge clearance.
 pub const EDGE_ANGLE_TOL_DEG: f64 = 0.5;
@@ -98,6 +100,114 @@ pub fn required_spindle_dir(
     } else {
         "cw"
     }
+}
+
+/// Resolve the **effective axial cutting hand** (whether the leading cutting edge faces toward
+/// the chuck `-Z` like a Tip-3/Tip-2 tool, or away from the chuck `+Z` like a Tip-4/Tip-1 tool)
+/// from the physical ISO 5608 toolholder hand (`right`/`left`/`neutral`), turret position
+/// (`rear_slant`/`front_flat`), and insert rake-face mounting (`inverted`/`upright`).
+///
+/// Verified 3D ISO turning physics (Left headstock, chuck at `-Z`):
+/// - `FrontFlat` + `Upright` (`M03`): `Right` (`PCLNR`) feeds `-Z`, `Left` (`PCLNL`) feeds `+Z`.
+/// - `RearSlant` + `Inverted` (`M03`): `Right` (`PCLNR`) feeds `-Z`, `Left` (`PCLNL`) feeds `+Z`.
+/// - `RearSlant` + `Upright` (`M04`): `Left` (`PCLNL`) feeds `-Z`, `Right` (`PCLNR`) feeds `+Z`.
+/// - `FrontFlat` + `Inverted` (`M04`): `Left` (`PCLNL`) feeds `-Z`, `Right` (`PCLNR`) feeds `+Z`.
+pub fn effective_cutting_hand(
+    physical_hand: TurningHand,
+    turret: TurretPosition,
+    mounting: ToolMounting,
+) -> TurningHand {
+    let flip = matches!(turret, TurretPosition::RearSlant)
+        ^ matches!(mounting, ToolMounting::Inverted);
+    if !flip {
+        return physical_hand;
+    }
+    match physical_hand {
+        TurningHand::Right => TurningHand::Left,
+        TurningHand::Left => TurningHand::Right,
+        TurningHand::Neutral => TurningHand::Neutral,
+    }
+}
+
+/// Resolve lathe physical layout `(headstock, turret, default_tool_mounting)` by layering any
+/// explicit `machine { headstock, turret, tool_mounting }` overrides on top of the selected
+/// machine profile defaults (`Left`, `RearSlant`, `Inverted`).
+pub fn resolve_lathe_machine_layout(
+    machine_fields: &HashMap<String, EvalVal>,
+    profile: Option<&MachineProfile>,
+) -> (HeadstockSide, TurretPosition, ToolMounting) {
+    let default_headstock = profile
+        .map(|m| m.options.headstock_side)
+        .unwrap_or(HeadstockSide::Left);
+    let default_turret = profile
+        .map(|m| m.options.turret_position)
+        .unwrap_or(TurretPosition::RearSlant);
+    let default_mounting = profile
+        .map(|m| m.options.default_tool_mounting)
+        .unwrap_or(ToolMounting::Inverted);
+
+    let headstock = machine_fields
+        .get("headstock")
+        .or_else(|| machine_fields.get("headstock_side"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| HeadstockSide::parse(s).ok())
+        .unwrap_or(default_headstock);
+    let turret = machine_fields
+        .get("turret")
+        .or_else(|| machine_fields.get("turret_position"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| TurretPosition::parse(s).ok())
+        .unwrap_or(default_turret);
+    let mounting = machine_fields
+        .get("tool_mounting")
+        .or_else(|| machine_fields.get("default_tool_mounting"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| ToolMounting::parse(s).ok())
+        .unwrap_or(default_mounting);
+
+    (headstock, turret, mounting)
+}
+
+/// Resolve tailstock actuation mode override from `machine { tailstock | tailstock_mode }` if set.
+pub fn resolve_tailstock_mode(
+    machine_fields: &HashMap<String, EvalVal>,
+    profile: Option<&MachineProfile>,
+) -> TailstockMode {
+    let default_mode = profile
+        .map(|m| m.options.tailstock_mode)
+        .unwrap_or(TailstockMode::ProgrammableHydraulic);
+    machine_fields
+        .get("tailstock")
+        .or_else(|| machine_fields.get("tailstock_mode"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| TailstockMode::parse(s).ok())
+        .unwrap_or(default_mode)
+}
+
+/// Resolve effective tool mounting (`tool.mounting` override or machine default).
+pub fn resolve_tool_mounting(
+    tool: &HashMap<String, EvalVal>,
+    default_mounting: ToolMounting,
+) -> ToolMounting {
+    tool.get("mounting")
+        .and_then(EvalVal::as_str)
+        .and_then(|m| ToolMounting::parse(m).ok())
+        .unwrap_or(default_mounting)
+}
+
+/// Resolve effective cutting hand for a turning tool on a given turret & machine default mounting.
+pub fn resolve_effective_tool_hand(
+    tool: &HashMap<String, EvalVal>,
+    turret: TurretPosition,
+    default_mounting: ToolMounting,
+) -> TurningHand {
+    let physical = tool
+        .get("hand")
+        .and_then(EvalVal::as_str)
+        .and_then(|h| TurningHand::parse(h).ok())
+        .unwrap_or(TurningHand::Right);
+    let mounting = resolve_tool_mounting(tool, default_mounting);
+    effective_cutting_hand(physical, turret, mounting)
 }
 
 // ============================================================================

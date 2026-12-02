@@ -15,7 +15,8 @@ use crate::lathe_path;
 use crate::machines::MachineProfile;
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::turning_geom::{
-    required_spindle_dir, HeadstockSide, ToolMounting, TurningHand, TurningToolEnvelope,
+    required_spindle_dir, resolve_effective_tool_hand, resolve_lathe_machine_layout,
+    resolve_tool_mounting, TailstockMode, ToolMounting, TurningHand, TurningToolEnvelope,
     TurretPosition,
 };
 use crate::units::Dimension;
@@ -46,16 +47,17 @@ struct NoseComp {
 }
 
 impl NoseComp {
-    fn from_tool(tool: &HashMap<String, EvalVal>, side: &str) -> Option<Self> {
+    fn from_tool_on(
+        tool: &HashMap<String, EvalVal>,
+        side: &str,
+        turret: TurretPosition,
+        default_mounting: ToolMounting,
+    ) -> Option<Self> {
         let nose_rad = q_or(tool.get("nose_rad"), 0.0);
         if nose_rad <= 1e-6 {
             return None;
         }
-        let hand = tool
-            .get("hand")
-            .and_then(EvalVal::as_str)
-            .and_then(|h| TurningHand::parse(h).ok())
-            .unwrap_or(TurningHand::Right);
+        let hand = resolve_effective_tool_hand(tool, turret, default_mounting);
         let explicit_comp = tool
             .get("nose_comp")
             .and_then(EvalVal::as_bool)
@@ -65,8 +67,8 @@ impl NoseComp {
             .and_then(EvalVal::as_str)
             .unwrap_or("");
         let has_tip_dir = tool.get("tip_direction").and_then(EvalVal::as_qty).is_some();
-        // Preserve legacy golden output for right-hand tools without explicit nose_comp/reference_point/tip_direction,
-        // while automatically enabling ID nose compensation for explicit left/neutral hands.
+        // Preserve legacy golden output for right-cutting tools without explicit nose_comp/reference_point/tip_direction,
+        // while automatically enabling ID nose compensation for explicit left/neutral effective hands.
         let auto_non_right_id = side == "id" && hand != TurningHand::Right;
         if !explicit_comp && ref_pt != "nose_centre" && !has_tip_dir && !auto_non_right_id {
             return None;
@@ -120,18 +122,27 @@ pub(crate) fn parse_tool_hand(tool: &HashMap<String, EvalVal>) -> TurningHand {
         .unwrap_or(TurningHand::Right)
 }
 
-pub(crate) fn build_turning_envelope(
+pub(crate) fn build_turning_envelope_on(
     tool: &HashMap<String, EvalVal>,
     is_id: bool,
+    turret: TurretPosition,
+    default_mounting: ToolMounting,
 ) -> Option<TurningToolEnvelope> {
     let insert_code = tool.get("insert").and_then(EvalVal::as_str);
-    let hand_str = tool.get("hand").and_then(EvalVal::as_str);
+    let eff_hand = resolve_effective_tool_hand(tool, turret, default_mounting);
     let approach_deg = tool
         .get("approach")
         .and_then(EvalVal::as_qty)
         .map(|q| q.value);
     let nose_r = q_or(tool.get("nose_rad"), 0.0).max(0.0);
-    TurningToolEnvelope::from_tool_params(insert_code, hand_str, approach_deg, nose_r, is_id).ok()
+    TurningToolEnvelope::from_tool_params(
+        insert_code,
+        Some(eff_hand.as_str()),
+        approach_deg,
+        nose_r,
+        is_id,
+    )
+    .ok()
 }
 
 /// Compute exact corner-rolled nose-radius compensated OD finish path for `right` (Tip 3),
@@ -223,15 +234,14 @@ pub fn compile_lathe_with_machine(
     machine: Option<&MachineProfile>,
 ) -> MotionPlan {
     let stock_dia = q_or(prog.stock.get("dia"), 40.0);
-    let headstock = machine
-        .map(|m| m.options.headstock_side)
-        .unwrap_or(HeadstockSide::Left);
-    let turret = machine
-        .map(|m| m.options.turret_position)
-        .unwrap_or(TurretPosition::RearSlant);
-    let default_mounting = machine
-        .map(|m| m.options.default_tool_mounting)
-        .unwrap_or(ToolMounting::Inverted);
+    let (headstock, turret, default_mounting) =
+        resolve_lathe_machine_layout(&prog.machine, machine);
+    let machine_tailstock_override = prog
+        .machine
+        .get("tailstock")
+        .or_else(|| prog.machine.get("tailstock_mode"))
+        .and_then(EvalVal::as_str)
+        .and_then(|s| TailstockMode::parse(s).ok());
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
 
@@ -298,6 +308,12 @@ pub fn compile_lathe_with_machine(
                     });
                     if let Some(m) = mode {
                         meta["mode"] = json!(m);
+                    } else if let Some(tm) = machine_tailstock_override {
+                        if tm == TailstockMode::ManualOperator {
+                            meta["mode"] = json!("manual");
+                        } else if tm.is_programmable() {
+                            meta["mode"] = json!("auto");
+                        }
                     }
                     moves.push(Move {
                         kind: "tailstock".into(),
@@ -330,7 +346,13 @@ pub fn compile_lathe_with_machine(
                         moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
                     }
                     moves.push(Move { kind: "rapid".into(), dia: Some(si_dia), z: Some(si_z), ..base.clone() });
-                    let nose_comp_info = NoseComp::from_tool(tool, "od");
+                    let is_id_tool = matches!(op.kind.as_str(), "bore_rough" | "bore_finish");
+                    let nose_comp_info = NoseComp::from_tool_on(
+                        tool,
+                        if is_id_tool { "id" } else { "od" },
+                        turret,
+                        default_mounting,
+                    );
                     moves.push(Move {
                         kind: "tool_change".into(),
                         tool_name: Some(tool_name.clone()),
@@ -357,7 +379,7 @@ pub fn compile_lathe_with_machine(
                         "cw"
                     } else {
                         let hand = parse_tool_hand(tool);
-                        let mounting = explicit_mounting.unwrap_or(default_mounting);
+                        let mounting = resolve_tool_mounting(tool, default_mounting);
                         required_spindle_dir(headstock, turret, hand, mounting)
                     };
                     if sp.dimension == Dimension::SurfaceSpeed {
@@ -447,7 +469,7 @@ pub fn compile_lathe_with_machine(
                                     step_levels.dedup_by(|a, b| (*a - *b).abs() < 0.05);
 
                                     let raw_nose_r = q_or(tool.get("nose_rad"), 0.0).max(0.0);
-                                    let hand = parse_tool_hand(tool);
+                                    let hand = resolve_effective_tool_hand(tool, turret, default_mounting);
                                     let ref_pt = tool
                                         .get("reference_point")
                                         .and_then(EvalVal::as_str)
@@ -464,7 +486,7 @@ pub fn compile_lathe_with_machine(
                                     } else {
                                         0.0
                                     };
-                                    let tool_env = build_turning_envelope(tool, false);
+                                    let tool_env = build_turning_envelope_on(tool, false, turret, default_mounting);
 
                                     let mut cur_d = stock_dia;
                                     let mut passes = 0;
@@ -614,9 +636,11 @@ pub fn compile_lathe_with_machine(
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_od_profile = Some(prof);
                             let tool_fields = prog.tools.get(&tool_name);
-                            let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                            let hand = tool_fields
+                                .map(|t| resolve_effective_tool_hand(t, turret, default_mounting))
+                                .unwrap_or(TurningHand::Right);
                             let std_tip = default_tip_direction(hand, false);
-                            let comp = NoseComp::from_tool(tool, "od");
+                            let comp = NoseComp::from_tool_on(tool, "od", turret, default_mounting);
                             let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || c.tip_dir != std_tip);
                             if use_custom_comp {
                                 let seg_normals = compute_profile_normals(prof, true);
@@ -754,7 +778,7 @@ pub fn compile_lathe_with_machine(
                     "bore_finish" => {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_id_profile = Some(prof);
-                            let comp = NoseComp::from_tool(tool, "id");
+                            let comp = NoseComp::from_tool_on(tool, "id", turret, default_mounting);
                             let seg_normals = compute_profile_normals(prof, false);
                             if let Some(first) = prof.segments.first() {
                                 let (fd, _) = apply_comp(comp, first.dia_mm, first.z_mm, seg_normals.first().copied());
@@ -1355,9 +1379,12 @@ pub(crate) fn profile_finish_min_z(
             {
                 let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
                 let tool_fields = prog.tools.get(tname);
-                let hand = tool_fields.map(parse_tool_hand).unwrap_or(TurningHand::Right);
+                let (_, turret, default_mounting) = resolve_lathe_machine_layout(&prog.machine, None);
+                let hand = tool_fields
+                    .map(|t| resolve_effective_tool_hand(t, turret, default_mounting))
+                    .unwrap_or(TurningHand::Right);
                 let std_tip = default_tip_direction(hand, false);
-                let comp = tool_fields.and_then(|t| NoseComp::from_tool(t, "od"));
+                let comp = tool_fields.and_then(|t| NoseComp::from_tool_on(t, "od", turret, default_mounting));
                 let use_custom_comp = comp.is_some_and(|c| c.shift_from_centre || c.tip_dir != std_tip);
                 if use_custom_comp {
                     let seg_normals = compute_profile_normals(prof, true);

@@ -65,7 +65,9 @@ function fmtToolGeometry(tool, flavor) {
     if (tool.width_mm) bits.push(`W${tool.width_mm}`);
     if (tool.min_bore_mm) bits.push(`minØ${tool.min_bore_mm}`);
     if (tool.max_depth_mm) bits.push(`depth ${tool.max_depth_mm}`);
-    bits.push(`${tool.hand === 'left' ? 'LH' : 'RH'} · tip ${tool.tip_direction}`);
+    const handTag = tool.hand === 'left' ? 'LH' : tool.hand === 'neutral' ? 'N' : 'RH';
+    const mountTag = tool.mounting === 'upright' ? ' · upright' : '';
+    bits.push(`${handTag}${mountTag} · tip ${tool.tip_direction}`);
     return bits.join(' · ');
   }
   const bits = [`Ø${tool.diameter_mm}mm`, `${tool.flutes}F`, `FL ${tool.flute_length_mm}`, `reach ${tool.reach_mm}`];
@@ -353,6 +355,14 @@ export function openToolsAndSetupModal(
                   <select name="hand">
                     <option value="right"${tool.hand === 'right' ? ' selected' : ''}>Right-Hand (RH)</option>
                     <option value="left"${tool.hand === 'left' ? ' selected' : ''}>Left-Hand (LH)</option>
+                    <option value="neutral"${tool.hand === 'neutral' ? ' selected' : ''}>Neutral (N)</option>
+                  </select>
+                </label>
+                <label class="tc-field">
+                  <span>Insert Mounting</span>
+                  <select name="mounting">
+                    <option value="inverted"${tool.mounting !== 'upright' ? ' selected' : ''}>Inverted (Rake Down · M03 Rear)</option>
+                    <option value="upright"${tool.mounting === 'upright' ? ' selected' : ''}>Upright (Rake Up · M04 Rear)</option>
                   </select>
                 </label>
                 <label class="tc-field">
@@ -580,8 +590,22 @@ export function openToolsAndSetupModal(
           </div>
 
           <div class="tc-section-card">
-            <div class="tc-section-head">Lathe Chuck &amp; Tailstock Preset</div>
+            <div class="tc-section-head">Lathe Machine Layout, Chuck &amp; Tailstock Preset</div>
             <div class="tc-form-grid">
+              <label class="tc-field">
+                <span>Turret Position</span>
+                <select name="wh_lathe_turret">
+                  <option value="rear_slant"${presets.workholding.lathe.turret_position !== 'front_flat' ? ' selected' : ''}>Rear Slant-Bed Turret</option>
+                  <option value="front_flat"${presets.workholding.lathe.turret_position === 'front_flat' ? ' selected' : ''}>Front Flat-Bed Toolpost</option>
+                </select>
+              </label>
+              <label class="tc-field">
+                <span>Default Tool Mounting</span>
+                <select name="wh_lathe_mounting">
+                  <option value="inverted"${presets.workholding.lathe.tool_mounting !== 'upright' ? ' selected' : ''}>Inverted (Rake Down · M03 Rear)</option>
+                  <option value="upright"${presets.workholding.lathe.tool_mounting === 'upright' ? ' selected' : ''}>Upright (Rake Up · M04 Rear)</option>
+                </select>
+              </label>
               <label class="tc-field" style="grid-column:1/-1;">
                 <span>Chuck / Jaw Style</span>
                 <select name="wh_lathe_chuck">
@@ -1050,6 +1074,8 @@ export function openToolsAndSetupModal(
           },
           lathe: {
             chuck_type: fd.get('wh_lathe_chuck') || 'hard_jaws',
+            turret_position: fd.get('wh_lathe_turret') === 'front_flat' ? 'front_flat' : 'rear_slant',
+            tool_mounting: fd.get('wh_lathe_mounting') === 'upright' ? 'upright' : 'inverted',
             min_grip_mm: Number(fd.get('wh_lathe_grip')),
             jaw_face_clearance_mm: Number(fd.get('wh_lathe_clear')),
             min_dia_mm: Number(fd.get('wh_lathe_min_dia')),
