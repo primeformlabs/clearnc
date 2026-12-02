@@ -2074,6 +2074,8 @@ fn validate_turning_profile_accessibility(
     headstock: HeadstockSide,
     turret: turning_geom::TurretPosition,
     default_mounting: turning_geom::ToolMounting,
+    relief_zones: &[turning_geom::ClearedReliefZone],
+    stock_rad: Option<f64>,
     s_title: &str,
     st_title: &str,
     report: &mut ValidationReport,
@@ -2087,11 +2089,13 @@ fn validate_turning_profile_accessibility(
         .iter()
         .map(|s| (s.dia_mm * 0.5, s.z_mm))
         .collect();
-    let violations = turning_geom::check_turning_profile_accessibility(
+    let violations = turning_geom::check_turning_profile_accessibility_with_relief(
         &segs,
         expected_side,
         &env,
         headstock,
+        relief_zones,
+        stock_rad,
     );
     let disp_env = TurningToolEnvelope {
         edge_len_mm: env.edge_len_mm.min(9.5),
@@ -2143,8 +2147,12 @@ fn validate_turning_profile_accessibility(
                     label: format!("{} approach", fmt_deg(v.tool_clearance_deg)),
                 });
             }
-            let p_back = (p_lead.0 + p_trail.0 - v.rad_mm, p_lead.1 + p_trail.1 - v.z_mm);
-            wedge_pts.push(p_back);
+            // Rhombic/square inserts (C, D, V, W, S) close at a 4th back corner;
+            // triangular inserts (T = 60° TNMG/TCMT/TPMT) close cleanly as a 3-sided triangle!
+            if env.insert.shape_char != 'T' {
+                let p_back = (p_lead.0 + p_trail.0 - v.rad_mm, p_lead.1 + p_trail.1 - v.z_mm);
+                wedge_pts.push(p_back);
+            }
         }
         let wedge_poly: Vec<[f64; 2]> = wedge_pts
             .into_iter()
@@ -3556,6 +3564,7 @@ fn validate_lathe(
             }
         }
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
+        let mut prior_relief_zones: Vec<turning_geom::ClearedReliefZone> = Vec::new();
         let mut last_centerline_drill: Option<(f64, f64, f64)> = None;
         let mut part_off_seen = false;
 
@@ -3823,6 +3832,8 @@ fn validate_lathe(
                                 lathe_headstock,
                                 lathe_turret,
                                 lathe_default_mounting,
+                                &prior_relief_zones,
+                                stock_dia.map(|d| d * 0.5),
                                 s_title,
                                 st_title,
                                 report,
@@ -4324,6 +4335,17 @@ fn validate_lathe(
                                     Some(st_title),
                                     None,
                                 );
+                            }
+                        }
+                        if !is_face {
+                            if let (Some(zs), Some(td)) = (z_start, to_dia) {
+                                let w = gw.or(tw).unwrap_or(3.0).max(0.1);
+                                prior_relief_zones.push(turning_geom::ClearedReliefZone {
+                                    z_lo: zs - w,
+                                    z_hi: zs,
+                                    rad_mm: td * 0.5,
+                                    is_id,
+                                });
                             }
                         }
                         if !is_id && !is_face {
@@ -6780,6 +6802,7 @@ fn validate_millturn(
         let mut current_bore_dia = stock_bore;
         let mut bore_profile = LatheBoreProfile::new(stock_bore);
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
+        let mut prior_relief_zones: Vec<turning_geom::ClearedReliefZone> = Vec::new();
         let mut transferred_to_sub = false;
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
         let mut last_centerline_drill: Option<(f64, f64, f64)> = None;
@@ -7168,6 +7191,8 @@ fn validate_millturn(
                                 headstock,
                                 mt_turret,
                                 mt_default_mounting,
+                                &prior_relief_zones,
+                                stock_dia.map(|d| d * 0.5),
                                 s_title,
                                 st_title,
                                 report,
@@ -7267,6 +7292,25 @@ fn validate_millturn(
                     "groove" => {
                         let is_id_groove = op.fields.get("side").and_then(EvalVal::as_str) == Some("id")
                             || ttype == "id_groove";
+                        let is_face_groove = op.fields.get("side").and_then(EvalVal::as_str) == Some("face")
+                            || ttype == "face_groove";
+                        if !is_face_groove {
+                            if let (Some(zs), Some(td)) = (
+                                q_val(op.fields.get("z_start"), &[Dimension::Length]).map(|z| z + op.transform.dz),
+                                q_val(op.fields.get("to_dia"), &[Dimension::Length, Dimension::Diameter]),
+                            ) {
+                                let w = q_val(op.fields.get("width"), &[Dimension::Length])
+                                    .or_else(|| q_val(tool.get("width"), &[Dimension::Length]))
+                                    .unwrap_or(3.0)
+                                    .max(0.1);
+                                prior_relief_zones.push(turning_geom::ClearedReliefZone {
+                                    z_lo: zs - w,
+                                    z_hi: zs,
+                                    rad_mm: td * 0.5,
+                                    is_id: is_id_groove,
+                                });
+                            }
+                        }
                         if is_id_groove {
                             if let Some(mb) = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]) {
                                 if current_bore_dia < mb - 1e-6 {

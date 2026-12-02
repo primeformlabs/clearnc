@@ -911,3 +911,74 @@ setup "Op 1" {
         "Rear section at Z=-175mm was not roughed! final_dia={rear_dia:.2}mm"
     );
 }
+
+#[test]
+fn cnc_l15_respects_prior_relief_groove_and_renders_tnmg_triangle() {
+    let make_src = |groove_block: &str| {
+        format!(
+            r#"clearnc v1
+program "Relief_Groove_L15_Test" {{
+  flavor: lathe
+  units: metric
+  material: "304 Stainless"
+  tool_order: strict
+}}
+stock {{ form: round_bar, dia: 32mm, stick_out: 195mm }}
+tools {{
+  tool od_rough  {{ type: od_turn,   insert: "TNMG160408", hand: right, nose_rad: 0.8mm, approach: 95deg }}
+  tool od_groove {{ type: od_groove, width: 3mm, max_depth: 12mm }}
+}}
+profile od_remaining (side: od) {{
+  start dia 33mm, z 0mm
+  line  dia 33mm, z -165mm
+  line  dia 24mm, z -165mm
+  line  dia 24mm, z -185mm
+}}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -190mm, steady_rest: true }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 160mm, z 2mm), clearance_rad: 4mm, clearance_z: 2mm, max_spindle: 2000 rpm }}
+  {groove_block}
+  step "Rough rear" {{
+    turn_rough {{ tool: od_rough, profile: od_remaining, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // 1. Adequate 10mm relief groove (Z=-166..-156, > 8.6mm needed for TNMG 25° on 4mm step): ZERO CNC-L15!
+    let wide_groove = r#"step "Wide relief groove" {
+    groove { tool: od_groove, side: od, z_start: -155mm, width: 11mm, to_dia: dia 24mm, peck: 1mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }"#;
+    let (rep_ok, _) = validate_source(&make_src(wide_groove));
+    assert!(
+        !rep_ok.diagnostics.iter().any(|d| d.code == "CNC-L15"),
+        "Wide relief groove clearing TNMG 25deg back edge should NOT trigger CNC-L15, got:\n{}",
+        rep_ok.format_human()
+    );
+
+    // 2. Narrow 5mm relief groove (Z=-165..-160, < 8.6mm needed): MUST still flag CNC-L15 with reduced real overlap
+    //    (approx 1.2..2.0mm against the actual remaining flange, NOT ~4mm against air) + triangular TNMG wedge!
+    let narrow_groove = r#"step "Narrow relief groove" {
+    groove { tool: od_groove, side: od, z_start: -160mm, width: 5mm, to_dia: dia 24mm, peck: 1mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }"#;
+    let (rep_narrow, _) = validate_source(&make_src(narrow_groove));
+    let l15_narrow = rep_narrow
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CNC-L15")
+        .unwrap_or_else(|| panic!("Narrow 5mm groove must still flag CNC-L15 for TNMG 25deg"));
+    let loc_narrow = l15_narrow.location.as_ref().expect("CNC-L15 location");
+    let cue_narrow = loc_narrow.angle_cue.as_ref().expect("TNMG angle_cue");
+    assert!(
+        (cue_narrow.clearance_deg - 25.0).abs() < 0.2,
+        "Expected 25deg TNMG back clearance, got {}",
+        cue_narrow.clearance_deg
+    );
+    assert!(
+        cue_narrow.overlap_mm > 0.8 && cue_narrow.overlap_mm < 2.6,
+        "Expected reduced real overlap (~1.3..2.0mm) against remaining flange, got {:.2}mm",
+        cue_narrow.overlap_mm
+    );
+}
