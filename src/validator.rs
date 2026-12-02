@@ -2110,9 +2110,39 @@ fn validate_turning_profile_accessibility(
                 wedge_pts.push(pt);
             }
         }
+        let mut angle_cue: Option<crate::diagnostics::DiagnosticAngleCue> = None;
         if wedge_pts.len() >= 3 && !env.insert.is_round {
             let p_lead = wedge_pts[0];
             let p_trail = *wedge_pts.last().unwrap();
+            let fmt_deg = |d: f64| {
+                if (d - d.round()).abs() < 0.05 {
+                    format!("{:.0}°", d.round())
+                } else {
+                    format!("{:.1}°", d)
+                }
+            };
+            let r2 = |x: f64| (x * 100.0).round() / 100.0;
+            if v.kind == "trailing_clearance" || v.kind == "wedge_gouge" {
+                angle_cue = Some(crate::diagnostics::DiagnosticAngleCue {
+                    origin_rz: [r2(v.rad_mm), r2(v.z_mm)],
+                    edge_end_rz: [r2(p_trail.0), r2(p_trail.1)],
+                    ref_end_rz: [r2(v.rad_mm), r2(p_trail.1)],
+                    clearance_deg: v.tool_clearance_deg,
+                    wall_deg: v.required_angle_deg,
+                    overlap_mm: v.radial_overlap_mm,
+                    label: format!("{} back clearance", fmt_deg(v.tool_clearance_deg)),
+                });
+            } else if v.kind == "leading_approach" {
+                angle_cue = Some(crate::diagnostics::DiagnosticAngleCue {
+                    origin_rz: [r2(v.rad_mm), r2(v.z_mm)],
+                    edge_end_rz: [r2(p_lead.0), r2(p_lead.1)],
+                    ref_end_rz: [r2(v.rad_mm), r2(p_lead.1)],
+                    clearance_deg: v.tool_clearance_deg,
+                    wall_deg: v.required_angle_deg,
+                    overlap_mm: v.radial_overlap_mm,
+                    label: format!("{} approach", fmt_deg(v.tool_clearance_deg)),
+                });
+            }
             let p_back = (p_lead.0 + p_trail.0 - v.rad_mm, p_lead.1 + p_trail.1 - v.z_mm);
             wedge_pts.push(p_back);
         }
@@ -2146,23 +2176,56 @@ fn validate_turning_profile_accessibility(
             prof_local.push([(rz[0] * 100.0).round() / 100.0, (rz[1] * 100.0).round() / 100.0]);
         }
 
+        let fmt_deg_msg = |d: f64| {
+            if (d - d.round()).abs() < 0.05 {
+                format!("{:.0}°", d.round())
+            } else {
+                format!("{:.1}°", d)
+            }
+        };
+        let concise_msg = match v.kind {
+            "trailing_clearance" => format!(
+                "Insert back-edge clash on '{pname}' at Z={:.2}mm (Ø{:.2}mm): '{tool_name}' ({}) has only {} back clearance and cannot cut a {} drop — insert digs {:.1}mm radially into the shoulder.",
+                v.z_mm,
+                v.rad_mm * 2.0,
+                env.insert.code,
+                fmt_deg_msg(v.tool_clearance_deg),
+                fmt_deg_msg(v.required_angle_deg),
+                v.radial_overlap_mm,
+            ),
+            "leading_approach" => format!(
+                "Insert front-edge clash on '{pname}' at Z={:.2}mm (Ø{:.2}mm): '{tool_name}' ({}) has {} approach and cannot cut a {} shoulder — insert digs {:.1}mm into the wall.",
+                v.z_mm,
+                v.rad_mm * 2.0,
+                env.insert.code,
+                fmt_deg_msg(v.tool_clearance_deg),
+                fmt_deg_msg(v.required_angle_deg),
+                v.radial_overlap_mm,
+            ),
+            "insert_rubbing" => format!(
+                "Insert rubbing on '{pname}': '{tool_name}' ({}) at {} approach has negative back clearance ({}) and rubs even a straight cut.",
+                env.insert.code,
+                fmt_deg_msg(env.approach_deg),
+                fmt_deg_msg(env.trailing_clearance_deg),
+            ),
+            _ => format!(
+                "Insert/holder clash on '{pname}' at Z={:.2}mm (Ø{:.2}mm): '{tool_name}' ({}) overlaps the part by {:.1}mm radially.",
+                v.z_mm,
+                v.rad_mm * 2.0,
+                env.insert.code,
+                v.radial_overlap_mm,
+            ),
+        };
+        let badge_label = match v.kind {
+            "trailing_clearance" => format!("CNC-L15 · Back-edge clash ({:.1}mm deep)", v.radial_overlap_mm),
+            "leading_approach" => format!("CNC-L15 · Front-edge clash ({:.1}mm deep)", v.radial_overlap_mm),
+            _ => format!("CNC-L15 · Insert clash ({:.1}mm deep)", v.radial_overlap_mm),
+        };
+
         report.add_error(
             "CNC-L15",
             "lathe_insert_geometry_collision",
-            format!(
-                "Operation '{}' with tool '{tool_name}' (insert {}, hand: {}, approach: {:.1}deg, trailing clearance: {:.1}deg) cannot cut profile '{pname}' at Z={:.2}mm (Ø{:.2}mm): wall angle {:.1}deg exceeds available clearance {:.1}deg (est. radial overlap {:.2}mm). {}",
-                op.kind,
-                env.insert.code,
-                env.hand.as_str(),
-                env.approach_deg,
-                env.trailing_clearance_deg,
-                v.z_mm,
-                v.rad_mm * 2.0,
-                v.required_angle_deg,
-                v.tool_clearance_deg,
-                v.radial_overlap_mm,
-                v.message,
-            ),
+            concise_msg,
             Some(op.span),
             Some(s_title),
             Some(st_title),
@@ -2175,9 +2238,10 @@ fn validate_turning_profile_accessibility(
             z: (v.z_mm * 100.0).round() / 100.0,
             dia: Some((v.rad_mm * 200.0).round() / 100.0),
             overlay_kind: Some("insert_wedge".into()),
-            short_label: Some(format!("CNC-L15 · Insert clash ({:.1}mm)", v.radial_overlap_mm)),
+            short_label: Some(badge_label),
             wedge_rz: Some(wedge_poly),
             profile_rz: if prof_local.len() >= 2 { Some(prof_local) } else { None },
+            angle_cue,
             radius_mm: None,
             z_span: None,
         });
@@ -2260,6 +2324,7 @@ fn validate_lathe_cut_deflection(
                 short_label: Some(format!("CNC-L12 · L/D {:.1} chatter", res.ld_ratio)),
                 wedge_rz: None,
                 profile_rz: None,
+                angle_cue: None,
                 radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
                 z_span: None,
             });
@@ -2291,6 +2356,7 @@ fn validate_lathe_cut_deflection(
             short_label: Some(format!("CNC-L12 · L/D {:.1} deflection", res.ld_ratio)),
             wedge_rz: None,
             profile_rz: None,
+            angle_cue: None,
             radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
             z_span: None,
         });
@@ -2317,6 +2383,7 @@ fn validate_lathe_cut_deflection(
             short_label: Some(format!("CNC-L12 · L/D {:.1} chatter", res.ld_ratio)),
             wedge_rz: None,
             profile_rz: None,
+            angle_cue: None,
             radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
             z_span: None,
         });
@@ -3710,6 +3777,7 @@ fn validate_lathe(
                                 short_label: Some("CNC-L03 · Live center clash".into()),
                                 wedge_rz: None,
                                 profile_rz: None,
+                                angle_cue: None,
                                 radius_mm: Some(6.0),
                                 z_span: None,
                             });
@@ -3790,6 +3858,7 @@ fn validate_lathe(
                                                 short_label: Some("CNC-L09 · Cuts into bore".into()),
                                                 wedge_rz: None,
                                                 profile_rz: None,
+                                                angle_cue: None,
                                                 radius_mm: Some((max_bore * 50.0).round() / 100.0),
                                                 z_span: Some([z_lo, z_hi]),
                                             });
@@ -3854,6 +3923,7 @@ fn validate_lathe(
                                         short_label: Some("CNC-L03 · Chuck jaw clash".into()),
                                         wedge_rz: None,
                                         profile_rz: None,
+                                        angle_cue: None,
                                         radius_mm: Some(r_jaw),
                                         z_span: Some([jfz, jfz + jaw_margin]),
                                     });
@@ -3881,6 +3951,7 @@ fn validate_lathe(
                                     short_label: Some("CNC-L03 · Live center clash".into()),
                                     wedge_rz: None,
                                     profile_rz: None,
+                                    angle_cue: None,
                                     radius_mm: Some(6.0),
                                     z_span: None,
                                 });
@@ -4129,6 +4200,7 @@ fn validate_lathe(
                                         short_label: Some("CNC-L14 · Tap bottoms in cone".into()),
                                         wedge_rz: None,
                                         profile_rz: None,
+                                        angle_cue: None,
                                         radius_mm: Some(ddia * 0.5),
                                         z_span: Some([-ddepth, -ddepth + cone_h]),
                                     });
@@ -5618,6 +5690,7 @@ fn validate_mill3(
                                 short_label: Some(format!("CNC-M12 · Holder clash ({:.1}mm)", pen)),
                                 wedge_rz: None,
                                 profile_rz: None,
+                                angle_cue: None,
                                 radius_mm: Some(stage.dia_mm * 0.5),
                                 z_span: Some([z_stage, z_stage + 10.0]),
                             });
@@ -5666,6 +5739,7 @@ fn validate_mill3(
                                             short_label: Some(format!("CNC-M12 · Holder/clamp ({:.1}mm)", pen)),
                                             wedge_rz: None,
                                             profile_rz: None,
+                                            angle_cue: None,
                                             radius_mm: Some(stage.dia_mm * 0.5),
                                             z_span: Some([z_stage, czone.z_top().max(z_stage + 8.0)]),
                                         });
@@ -5902,6 +5976,7 @@ fn validate_mill3(
                                         short_label: Some("CNC-M03 · Tap depth > hole".into()),
                                         wedge_rz: None,
                                         profile_rz: None,
+                                        angle_cue: None,
                                         radius_mm: Some(pilot_dia * 0.5),
                                         z_span: Some([eff_z_top - req_hole, eff_z_top - pilot_depth]),
                                     });
@@ -5933,6 +6008,7 @@ fn validate_mill3(
                                         short_label: Some("CNC-M11 · Tap bottoms in cone".into()),
                                         wedge_rz: None,
                                         profile_rz: None,
+                                        angle_cue: None,
                                         radius_mm: Some(pilot_dia * 0.5),
                                         z_span: Some([z_hole_bot, z_hole_bot + cone_h]),
                                     });

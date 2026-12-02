@@ -7488,6 +7488,127 @@ export class ClearNCVisualizer {
     });
   }
 
+  _drawLatheAngleCue(ctx, W, H, mapRZ, cue, isDark) {
+    if (!cue || !Array.isArray(cue.origin_rz) || !Array.isArray(cue.edge_end_rz) || !Array.isArray(cue.ref_end_rz)) {
+      return;
+    }
+    const o = mapRZ(cue.origin_rz[0], cue.origin_rz[1]);
+    const e = mapRZ(cue.edge_end_rz[0], cue.edge_end_rz[1]);
+    const r = mapRZ(cue.ref_end_rz[0], cue.ref_end_rz[1]);
+    const edgePx = Math.hypot(e[0] - o[0], e[1] - o[1]);
+    const refPx = Math.hypot(r[0] - o[0], r[1] - o[1]);
+    if (Math.min(edgePx, refPx) < 26) return;
+
+    const aRef = Math.atan2(r[1] - o[1], r[0] - o[0]);
+    const aEdge = Math.atan2(e[1] - o[1], e[0] - o[0]);
+    const delta = Math.atan2(Math.sin(aEdge - aRef), Math.cos(aEdge - aRef));
+    const anticlockwise = delta < 0;
+    const arcR = Math.min(Math.max(edgePx * 0.82, 34), 130);
+
+    // Extended horizontal reference ray so the 0° axis clearly peeks past the insert corner
+    const rExtX = o[0] + (r[0] - o[0]) * 1.15;
+    const rExtY = o[1] + (r[1] - o[1]) * 1.15;
+
+    const accent = isDark ? '#fbbf24' : '#b45309';
+    const halo = isDark ? 'rgba(15, 23, 42, 0.85)' : 'rgba(255, 255, 255, 0.92)';
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // 1. Subtle filled angle sector between the 0° horizontal baseline and the insert back edge
+    ctx.beginPath();
+    ctx.moveTo(o[0], o[1]);
+    ctx.arc(o[0], o[1], arcR, aRef, aRef + delta, anticlockwise);
+    ctx.closePath();
+    ctx.fillStyle = isDark ? 'rgba(251, 191, 36, 0.28)' : 'rgba(245, 158, 11, 0.26)';
+    ctx.fill();
+
+    // 2. Dashed 0° horizontal reference baseline
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(o[0], o[1]);
+    ctx.lineTo(rExtX, rExtY);
+    ctx.stroke();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    ctx.moveTo(o[0], o[1]);
+    ctx.lineTo(rExtX, rExtY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 3. Highlight the exact colliding insert edge (e.g. the 5° back edge)
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(o[0], o[1]);
+    ctx.lineTo(e[0], e[1]);
+    ctx.stroke();
+
+    // 4. Crisp CAD angle arc right between the two rays
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 3.6;
+    ctx.beginPath();
+    ctx.arc(o[0], o[1], arcR, aRef, aRef + delta, anticlockwise);
+    ctx.stroke();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.9;
+    ctx.beginPath();
+    ctx.arc(o[0], o[1], arcR, aRef, aRef + delta, anticlockwise);
+    ctx.stroke();
+
+    // 5. Crisp angle callout pill positioned cleanly outside the insert (opposite side of the angle ray)
+    const label = cue.label || `${Number(cue.clearance_deg || 0).toFixed(0)}\u00B0 clearance`;
+    const midA = aRef + delta * 0.5;
+    const arcMidX = o[0] + Math.cos(midA) * arcR;
+    const arcMidY = o[1] + Math.sin(midA) * arcR;
+    // Place pill neatly below the horizontal reference line (away from the upper red diamond)
+    const dirY = delta <= 0 ? 1 : -1;
+    const pillAnchorX = o[0] + Math.cos(aRef) * (arcR * 0.78);
+    const pillAnchorY = o[1] + Math.sin(aRef) * (arcR * 0.78) + dirY * 26;
+
+    ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const textW = ctx.measureText(label).width;
+    const boxW = textW + 14;
+    const boxH = 20;
+    const bx = clamp(pillAnchorX - boxW * 0.35, 8, W - boxW - 8);
+    const by = clamp(pillAnchorY - boxH * 0.5, 8, H - boxH - 8);
+
+    // Thin leader line from pill to the exact 5° arc midpoint
+    const lx = clamp(arcMidX, bx + 6, bx + boxW - 6);
+    const ly = dirY > 0 ? by : by + boxH;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.lineTo(arcMidX, arcMidY);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(arcMidX, arcMidY, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+
+    ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 251, 235, 0.96)';
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(bx, by, boxW, boxH, 5);
+    else ctx.rect(bx, by, boxW, boxH);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? '#fde68a' : '#92400e';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 7, by + boxH * 0.5 + 0.5);
+    ctx.restore();
+  }
+
   _drawLathe2DDiagnosticOverlays(ctx, W, H, toX, toY, setup, isDark) {
     if (!this.showDiagnostics) return;
     const diags = this._setupDiagnostics(setup);
@@ -7531,6 +7652,9 @@ export class ClearNCVisualizer {
           `rgba(${rgb}, 0.55)`,
           2.0
         );
+        if (loc.angle_cue) {
+          this._drawLatheAngleCue(ctx, W, H, (r, z) => [toX(z), toY(r)], loc.angle_cue, isDark);
+        }
       } else if (kind === 'zone_ring') {
         const r = Math.max(4, Math.abs(loc.radius_mm ?? loc.x ?? 10));
         ctx.save();
@@ -7632,6 +7756,9 @@ export class ClearNCVisualizer {
           `rgba(${rgb}, 0.58)`,
           2.0
         );
+        if (loc.angle_cue) {
+          this._drawLatheAngleCue(ctx, W, H, (r, z) => project(z, 0, r), loc.angle_cue, isDark);
+        }
       } else if (kind === 'zone_ring') {
         const r = Math.max(3, Math.abs(loc.radius_mm ?? loc.x ?? 10));
         const segs = 32;

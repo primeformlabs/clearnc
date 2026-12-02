@@ -21,6 +21,26 @@ impl SourceSpan {
     }
 }
 
+/// Geometric clearance angle callout rendered directly on a lathe insert clash overlay
+/// (e.g. showing the 5° back-edge clearance arc between the horizontal cut line and insert edge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticAngleCue {
+    /// Clash corner / vertex origin as `[rad_mm, z_mm]`.
+    pub origin_rz: [f64; 2],
+    /// Outer endpoint along the colliding insert edge as `[rad_mm, z_mm]`.
+    pub edge_end_rz: [f64; 2],
+    /// Horizontal reference endpoint (0° constant-radius line) as `[rad_mm, z_mm]`.
+    pub ref_end_rz: [f64; 2],
+    /// Available insert clearance angle (degrees, e.g. `5.0`).
+    pub clearance_deg: f64,
+    /// Required wall angle (degrees, e.g. `90.0`).
+    pub wall_deg: f64,
+    /// Estimated radial overlap depth into shoulder (mm).
+    pub overlap_mm: f64,
+    /// Short angle label (e.g. `"5° back clearance"`).
+    pub label: String,
+}
+
 /// Optional 2D/3D spatial anchor + overlay geometry for visualizing a diagnostic
 /// directly on the machined workpiece in ClearNC Studio (both 2D Section and 3D views).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +68,9 @@ pub struct DiagnosticLocation {
     /// Optional commanded profile polyline `[rad_mm, z_mm]` around the clash corner so the user sees the exact requested wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_rz: Option<Vec<[f64; 2]>>,
+    /// Optional clearance angle callout rendered right on the insert edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_cue: Option<DiagnosticAngleCue>,
     /// Optional radius (mm) for milling `holder_ring` / `tap_cone` / `zone_ring` overlays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_mm: Option<f64>,

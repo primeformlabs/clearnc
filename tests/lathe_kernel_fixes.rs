@@ -703,6 +703,12 @@ setup "Op 1" {
         .as_ref()
         .expect("CNC-L15 insert_wedge location must populate commanded profile_rz polyline");
     assert!(prof.len() >= 2, "profile_rz polyline must have >= 2 vertices, got {}", prof.len());
+    let cue = loc15
+        .angle_cue
+        .as_ref()
+        .expect("CNC-L15 insert_wedge location must populate clearance angle_cue");
+    assert!((cue.clearance_deg - 5.0).abs() < 0.2, "Expected ~5deg back clearance, got {}", cue.clearance_deg);
+    assert!(cue.label.contains("5°"), "Expected 5° label, got {:?}", cue.label);
     assert!(
         loc15.short_label.as_deref().unwrap_or("").contains("CNC-L15"),
         "short_label should identify CNC-L15, got {:?}",

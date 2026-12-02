@@ -1002,23 +1002,15 @@ pub fn check_turning_profile_accessibility(
                 flagged_z.push(bottom.1);
                 let hint = if wall_angle_deg >= 85.0 {
                     format!(
-                        "A square {:.0}deg {} recess cannot be turned with a {}-hand {} insert ({:.1}deg trailing clearance). Use a {} grooving tool, or split into right-hand + left-hand turning passes (or add a back-taper <= 50deg for a 35deg VNMG insert).",
-                        wall_angle_deg,
-                        side_label,
-                        tool.hand.as_str(),
-                        tool.insert.code,
-                        tool.trailing_clearance_deg,
+                        "Use a {} grooving tool, start the profile at the bottom of a pre-cut relief groove, or split into opposite-hand passes.",
                         side_label
                     )
                 } else if wall_angle_deg <= 52.0 {
-                    format!(
-                        "Switch to a 35deg VNMG insert (approach 93deg -> 52.0deg trailing clearance) or 55deg DNMG (32deg clearance) to clear this {:.1}deg {} back-taper, or machine with a grooving/left-hand tool.",
-                        wall_angle_deg, side_label
-                    )
+                    "Switch to a narrower insert (35° VNMG gives 52° back clearance; 55° DNMG gives 32°), or use a grooving tool.".to_string()
                 } else {
                     format!(
-                        "Back-taper angle {:.1}deg exceeds standard 35deg VNMG clearance (52deg). Use a neutral profiling insert (e.g. VNMG neutral 72.5deg), a round RCMT insert, a {} grooving tool, or opposite-hand back-turning.",
-                        wall_angle_deg, side_label
+                        "Use a {} grooving tool, neutral profiling insert (VNMG neutral: 72.5° clearance), round RCMT insert, or opposite-hand turning.",
+                        side_label
                     )
                 };
 
