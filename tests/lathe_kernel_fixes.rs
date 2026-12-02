@@ -807,3 +807,101 @@ setup "Op 1" {
     assert!(msetup.profiles.iter().any(|p| p.name == "outer_profile"));
     assert!(msetup.profiles.iter().any(|p| p.name == "center_boss"));
 }
+
+#[test]
+fn lathe_mid_shaft_profile_starts_at_declared_z_without_cutting_front_flange() {
+    let src = r#"clearnc v1
+program "MidShaft_Start_Z_Guard" {
+  flavor: lathe
+  units: metric
+  material: "304 Stainless"
+  tool_order: strict
+}
+stock { form: round_bar, dia: 32mm, stick_out: 201mm }
+tools {
+  tool od_rough  { type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool center_3  { type: center_drill, dia: 3.15mm, max_depth: 12mm }
+  tool od_groove { type: od_groove, width: 3mm, max_depth: 12mm }
+}
+profile od_main (side: od) {
+  start dia 25mm, z 0mm
+  line  dia 25mm, z -145mm
+  line  dia 32mm, z -145mm
+  line  dia 32mm, z -192mm
+}
+profile od_remaining (side: od) {
+  start dia 24mm, z -163mm
+  line  dia 24mm, z -192mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 34mm, jaw_face_z: -200mm, steady_rest: true }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 180mm, z 2mm), clearance_rad: 4.5mm, clearance_z: 2mm, max_spindle: 2000 rpm }
+  step "S2 - Center drill" {
+    center_drill { tool: center_3, depth: 5mm, speed: 1400 rpm, feed: 0.08 mm/rev, coolant: flood }
+  }
+  step "S3 - Engage tailstock" {
+    tailstock { action: engage, center_z: 5mm, mode: manual }
+  }
+  step "S4 - Rough main" {
+    turn_rough { tool: od_rough, profile: od_main, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+  step "S5 - Finish main" {
+    turn_finish { tool: od_finish, profile: od_main, speed: 160 m/min, feed: 0.1 mm/rev, coolant: flood }
+  }
+  step "S6 - Relief groove" {
+    groove { tool: od_groove, side: od, z_start: -162mm, width: 6mm, to_dia: dia 24mm, peck: 1mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }
+  step "S7 - Rough rear from Z-163" {
+    turn_rough { tool: od_rough, profile: od_remaining, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res = clearnc::compile_program_with_options(src, Some("syntec_22ta"), None, None, Some(true));
+    assert!(res.ok, "Expected clean compilation:\n{}", res.validation.format_human());
+    let plan = res.motion_plan.as_ref().expect("motion plan");
+    let s7_moves: Vec<_> = plan.setups[0]
+        .moves
+        .iter()
+        .filter(|m| m.step_title.contains("S7") && m.kind == "linear")
+        .collect();
+    assert!(!s7_moves.is_empty(), "S7 must emit roughing cutting moves");
+    for mv in &s7_moves {
+        if let Some(z) = mv.z {
+            assert!(
+                z <= -162.5,
+                "S7 cutting move entered front zone at Z={z:.2}mm (must stay at or behind Z=-163mm!)"
+            );
+        }
+    }
+    let sim = res.simulation.as_ref().expect("simulation");
+    assert!(sim.ok && sim.collision_count == 0, "Unexpected collisions: {:?}", sim.collisions);
+    let lathe = sim.setups[0].lathe.as_ref().expect("lathe sim");
+    // Verify the Ø32mm flange (Z = -152mm, midpoint of Z=-145..-159) is completely intact!
+    let flange_idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - (-152.0)).abs().partial_cmp(&(b.1 - (-152.0)).abs()).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    let flange_dia = lathe.final_od_r[flange_idx] * 2.0;
+    assert!(
+        flange_dia >= 31.8,
+        "Ø32mm flange at Z=-152mm was wiped out! final_dia={flange_dia:.2}mm"
+    );
+    // Verify the rear section behind Z=-163mm (at Z=-175mm) WAS roughed down to ~Ø24.5mm!
+    let rear_idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - (-175.0)).abs().partial_cmp(&(b.1 - (-175.0)).abs()).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    let rear_dia = lathe.final_od_r[rear_idx] * 2.0;
+    assert!(
+        rear_dia <= 25.0,
+        "Rear section at Z=-175mm was not roughed! final_dia={rear_dia:.2}mm"
+    );
+}

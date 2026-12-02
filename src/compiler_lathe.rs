@@ -514,8 +514,9 @@ pub fn compile_lathe_with_machine(
                                             if z_right <= z_left + 0.05 {
                                                 continue;
                                             }
-                                            let is_front_open =
-                                                idx_iv == 0 && z_right >= sampled[0].0 - leave_z - 0.5;
+                                            let is_front_open = idx_iv == 0
+                                                && z_right >= -leave_z - 0.5
+                                                && z_right >= sampled[0].0 - leave_z - 0.5;
                                             if is_front_open {
                                                 // Axis-separated safe return to front clearance plane:
                                                 // never rapid diagonally across uncut flanges!
@@ -647,9 +648,10 @@ pub fn compile_lathe_with_machine(
                                 if let Some(first) = prof.segments.first() {
                                     let (fd, fz) = apply_comp(comp, first.dia_mm, first.z_mm, seg_normals.first().copied());
                                     let safe_od = stock_dia.max(first.dia_mm) + 2.0 * clr_r;
+                                    let approach_z = if fz < -1e-3 { fz } else { fz + clr_z };
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: None, ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(fz + clr_z), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some((fd + 2.0 * clr_r).min(safe_od)), z: Some(fz + clr_z), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(approach_z), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some((fd + 2.0 * clr_r).min(safe_od)), z: Some(approach_z), ..base.clone() });
                                     moves.push(Move { kind: "linear".into(), dia: Some(fd), z: Some(fz), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                     for (idx, seg) in prof.segments[1..].iter().enumerate() {
                                         let kind = if seg.kind == "arc" && seg.radius_mm.is_some() {
@@ -703,7 +705,8 @@ pub fn compile_lathe_with_machine(
                                     let safe_od = stock_dia.max(d0) + 2.0 * clr_r;
                                     let back_to_front = prof.segments.first().zip(prof.segments.last())
                                         .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
-                                    let approach_z = if back_to_front { z0 } else { z0 + clr_z };
+                                    let mid_shaft_start = z0 < -1e-3;
+                                    let approach_z = if back_to_front || mid_shaft_start { z0 } else { z0 + clr_z };
                                     // Safe axis-separated approach: radial clear to safe_od, axial to entry Z, radial to start
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: None, ..base.clone() });
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_od), z: Some(approach_z), ..base.clone() });
