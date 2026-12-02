@@ -1504,7 +1504,7 @@ export class ClearNCVisualizer {
     this.targetCadMesh = null;
     this.stepDeviation = null;
     this._stepDiffCardOpen = false;
-    this.autoPause = true;
+    this.autoPause = false;
     this.focusedCollision = null;
     this._confirmedCheckpoints = new Set();
     this._activeCheckpointSegIdx = -1;
@@ -1610,7 +1610,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
-            <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
+            <button type="button" class="viz-btn" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
 
@@ -1966,6 +1966,7 @@ export class ClearNCVisualizer {
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
+          this._syncCheckpointPanel();
         }
         this.render();
       });
@@ -2819,6 +2820,7 @@ export class ClearNCVisualizer {
   }
 
   _effectiveFixtureCount(setup, fullCount) {
+    if (!this.autoPause) return fullCount;
     const segs = setup?.segments || [];
     const idx = Math.floor(this.playPos);
     if (
@@ -2835,6 +2837,12 @@ export class ClearNCVisualizer {
 
   _syncCheckpointPanel() {
     if (!this.cpPanelEl) return;
+    if (!this.autoPause) {
+      this.cpPanelEl.style.display = 'none';
+      this._activeCheckpointSegIdx = -1;
+      this._pendingNextSetupIdx = -1;
+      return;
+    }
     const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     // 1. Setup Transition / Cycle Start Panel between consecutive setups
@@ -3782,6 +3790,7 @@ export class ClearNCVisualizer {
       const evRetractTip = Math.max(evRetractZ, evGeom.seatedTipZ + 38);
 
       const isManualUnconfirmed = Boolean(
+        this.autoPause &&
         this._getSegmentCheckpoint(setup, segIdx) &&
         !this._confirmedCheckpoints.has(`${this.setupIdx}:${segIdx}`)
       );
