@@ -1467,6 +1467,7 @@ export class ClearNCVisualizer {
     this.onCollisionClick = options.onCollisionClick || (() => {});
     this.onGougeClick = options.onGougeClick || (() => {});
     this.onDiagnosticClick = options.onDiagnosticClick || (() => {});
+    this.onProfileClick = options.onProfileClick || (() => {});
     this.onResolutionChange = options.onResolutionChange || (() => {});
     this.onStepDeviationChange = options.onStepDeviationChange || (() => {});
 
@@ -1499,6 +1500,9 @@ export class ClearNCVisualizer {
     this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
+    this.showProfiles = true;
+    this.hoveredProfileName = null;
+    this._hitProfilePolys = [];
     this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
     this.showStepDiff = false;   // Default OFF: color-coded Green/Blue/Red STEP deviation heatmap
     this.targetCadMesh = null;
@@ -1531,6 +1535,7 @@ export class ClearNCVisualizer {
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
     this._hitDiagBoxes = [];
+    this._hitProfilePolys = [];
 
     // Decoded height-grid, 5-axis CAD Solid & volumetric voxel caches per simulation
     this._decodedMillCache = new WeakMap();
@@ -1607,6 +1612,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
+            <button type="button" class="viz-btn active" data-toggle="profiles" data-el="profiles-toggle-btn" style="display:none;" title="Toggle declared program profile and contour outlines">Profiles</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
@@ -1655,6 +1661,8 @@ export class ClearNCVisualizer {
               <button type="button" class="viz-cp-confirm-btn" data-el="cp-confirm">&#10003; Confirm &amp; Resume Play</button>
             </div>
           </div>
+
+          <div class="viz-profile-legend" data-el="profile-legend" style="display:none;"></div>
 
           <div class="viz-hud viz-hud-bl">
             <span class="viz-leg"><i style="background:#22c55e"></i>Cut</span>
@@ -1714,6 +1722,8 @@ export class ClearNCVisualizer {
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.gougePillEl = q('[data-el="gouge-pill"]');
     this.diagToggleBtnEl = q('[data-el="diag-toggle-btn"]');
+    this.profilesToggleBtnEl = q('[data-el="profiles-toggle-btn"]');
+    this.profileLegendEl = q('[data-el="profile-legend"]');
     this.diagTooltipEl = q('[data-el="diag-tooltip"]');
     this.handoffCardEl = q('[data-el="handoff-card"]');
     this.handoffHdrEl = q('[data-el="handoff-hdr"]');
@@ -1949,6 +1959,14 @@ export class ClearNCVisualizer {
         } else if (key === 'stock') {
           this.showStockGhost = !this.showStockGhost;
           btn.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'profiles') {
+          this.showProfiles = !this.showProfiles;
+          btn.classList.toggle('active', this.showProfiles);
+          if (!this.showProfiles) {
+            this.hoveredProfileName = null;
+            this._hideDiagTooltip();
+          }
+          this._syncProfilesChrome();
         } else if (key === 'targetcad') {
           this.showTargetCad = !this.showTargetCad;
           if (this.showTargetCad) this.showStepDiff = false;
@@ -2070,6 +2088,9 @@ export class ClearNCVisualizer {
         return;
       }
       this._dragging = true;
+      this._dragStartX = e.clientX;
+      this._dragStartY = e.clientY;
+      this._dragMoved = false;
       this._hideDiagTooltip();
       const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
       this._dragMode = (e.button === 2 || e.shiftKey || is2DLathe) ? 'pan' : 'orbit';
@@ -2084,8 +2105,10 @@ export class ClearNCVisualizer {
       const my = e.clientY - rect.top;
       const diagHit = this._hitTestDiag(mx, my);
       if (diagHit) {
-        const changed = this.hoveredDiagnostic !== diagHit.diag;
+        const changed = this.hoveredDiagnostic !== diagHit.diag || this.hoveredProfileName !== null;
         this.hoveredDiagnostic = diagHit.diag;
+        this.hoveredProfileName = null;
+        this._syncProfileChipHover();
         this.canvas.style.cursor = 'pointer';
         this._showDiagTooltip(diagHit.diag, mx, my);
         if (changed) this.render();
@@ -2094,8 +2117,30 @@ export class ClearNCVisualizer {
       const overCrashOrGouge =
         this._hitCrashBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6) ||
         this._hitGougeBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6);
-      this.canvas.style.cursor = overCrashOrGouge ? 'pointer' : '';
-      if (this.hoveredDiagnostic) {
+      if (overCrashOrGouge) {
+        const changed = this.hoveredDiagnostic !== null || this.hoveredProfileName !== null;
+        this.hoveredProfileName = null;
+        this._syncProfileChipHover();
+        this._hideDiagTooltip();
+        this.canvas.style.cursor = 'pointer';
+        if (changed) this.render();
+        return;
+      }
+      const profHit = this._hitTestProfile(mx, my);
+      if (profHit) {
+        const changed = this.hoveredProfileName !== profHit.profile.name || this.hoveredDiagnostic !== null;
+        this.hoveredDiagnostic = null;
+        this.hoveredProfileName = profHit.profile.name;
+        this._syncProfileChipHover();
+        this.canvas.style.cursor = 'pointer';
+        this._showProfileTooltip(profHit.profile, profHit.color, mx, my);
+        if (changed) this.render();
+        return;
+      }
+      this.canvas.style.cursor = '';
+      if (this.hoveredDiagnostic || this.hoveredProfileName) {
+        this.hoveredProfileName = null;
+        this._syncProfileChipHover();
         this._hideDiagTooltip();
         this.render();
       } else {
@@ -2105,7 +2150,9 @@ export class ClearNCVisualizer {
 
     this.canvas.addEventListener('mouseleave', () => {
       this.canvas.style.cursor = '';
-      if (this.hoveredDiagnostic) {
+      if (this.hoveredDiagnostic || this.hoveredProfileName) {
+        this.hoveredProfileName = null;
+        this._syncProfileChipHover();
         this._hideDiagTooltip();
         this.render();
       } else {
@@ -2119,6 +2166,9 @@ export class ClearNCVisualizer {
       if (!this._dragging) return;
       const dx = e.clientX - this._dragLastX;
       const dy = e.clientY - this._dragLastY;
+      if (Math.hypot(e.clientX - this._dragStartX, e.clientY - this._dragStartY) > 4) {
+        this._dragMoved = true;
+      }
       this._dragLastX = e.clientX;
       this._dragLastY = e.clientY;
 
@@ -2136,18 +2186,48 @@ export class ClearNCVisualizer {
       this.render();
     });
 
-    window.addEventListener('mouseup', () => {
+    window.addEventListener('mouseup', (e) => {
+      const wasClick = this._dragging && !this._dragMoved;
       this._dragging = false;
+      if (wasClick && this.showProfiles && e.target === this.canvas) {
+        const rect = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const profHit = this._hitTestProfile(mx, my);
+        if (profHit && profHit.profile) {
+          this.onProfileClick(profHit.profile);
+        }
+      }
     });
 
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const W = rect.width;
+      const H = rect.height;
       const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+      const isLathe = this.simulation?.flavor === 'lathe';
+      const is2DLathe = isLathe && this.latheView !== '3d';
       if (is2DLathe) {
-        this.latheZoom = clamp(this.latheZoom * factor, 0.35, 8.0);
+        const oldZoom = this.latheZoom;
+        const newZoom = clamp(oldZoom * factor, 0.35, 16.0);
+        const k = newZoom / oldZoom;
+        const baseX = W * 0.52;
+        const baseY = H * 0.52;
+        this.lathePanX = this.lathePanX * k + (mx - baseX) * (1 - k);
+        this.lathePanY = this.lathePanY * k + (my - baseY) * (1 - k);
+        this.latheZoom = newZoom;
       } else {
-        this.millZoom = clamp(this.millZoom * factor, 0.35, 6.0);
+        const oldZoom = this.millZoom;
+        const newZoom = clamp(oldZoom * factor, 0.35, 12.0);
+        const k = newZoom / oldZoom;
+        const baseX = W * 0.5;
+        const baseY = isLathe ? H * 0.53 : H * 0.54;
+        this.millPanX = this.millPanX * k + (mx - baseX) * (1 - k);
+        this.millPanY = this.millPanY * k + (my - baseY) * (1 - k);
+        this.millZoom = newZoom;
       }
       this.render();
     }, { passive: false });
@@ -2158,6 +2238,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._syncProfilesChrome();
     this.render();
   }
 
@@ -2630,6 +2711,7 @@ export class ClearNCVisualizer {
       }
     }
     this.diagTooltipEl.className = `viz-diag-tooltip ${isWarn ? 'is-warning' : 'is-error'}`;
+    this.diagTooltipEl.style.borderLeftColor = '';
     this.diagTooltipEl.innerHTML = `
       <div class="viz-diag-tt-head">
         <span class="viz-diag-tt-code">${esc(sevLabel)} ${esc(diag.code || '')}</span>
@@ -3197,6 +3279,7 @@ export class ClearNCVisualizer {
       });
     }
     this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
+    this._syncProfilesChrome();
     const legProbe = this.hostEl.querySelector('[data-leg="probe"]');
     const legRtcp = this.hostEl.querySelector('[data-leg="rtcp"]');
     if (legProbe) legProbe.style.display = isMill5 ? 'none' : 'inline-flex';
@@ -3559,6 +3642,7 @@ export class ClearNCVisualizer {
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
     this._hitDiagBoxes = [];
+    this._hitProfilePolys = [];
     const setup = this._activeSetup();
     const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
     const isMill5WebGL = Boolean(setup && setup.mill5 && this.gl);
@@ -4507,6 +4591,9 @@ export class ClearNCVisualizer {
       this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
     }
 
+    // 7b2. Declared Program Profile Outlines (OD / ID / Face)
+    this._drawLathe2DProfiles(ctx, W, H, toX, toY, setup, isDark);
+
     // 7c. Level 1 & Level 2 Diagnostic Overlays (insert wedge, clash zones, pulsing pins)
     this._drawLathe2DDiagnosticOverlays(ctx, W, H, toX, toY, setup, isDark);
   }
@@ -4967,11 +5054,15 @@ export class ClearNCVisualizer {
     // 3D Red Mismatch Callout Pins when STEP Diff is active
     this._drawStepMismatchPins(ctx, W, H, project, isDark);
 
+    // Declared Program Profile Outlines projected onto the cutaway plane
+    this._drawLathe3DProfiles(ctx, W, H, project, setup, isDark);
+
     // Level 1 & Level 2 3D Lathe Diagnostic Overlays (projected insert wedge, rings, pins)
     this._drawLathe3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
-    this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
+    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
   }
 
   /* ===== 5-AXIS VOLUMETRIC MILLING: BIT-PACKED 3D VOXEL DECODING & WEBGL RENDERER ===== */
@@ -5507,11 +5598,15 @@ export class ClearNCVisualizer {
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
 
+    // 6b2. Declared Program Profile & Contour Outlines (rotates with workpiece!)
+    this._drawMill3DProfiles(ctx, W, H, projectPart, setup, isDark);
+
     // 6c. Level 1 & Level 2 Diagnostic Overlays (rotates with workpiece!)
     this._drawMill3DDiagnosticOverlays(ctx, W, H, projectPart, setup, isDark);
 
     // 7. Mini XYZ Triad (horizontal Z left-to-right & vertical X up for INTEGREX!)
-    this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP, isIntegrex);
+    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
+    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP, isIntegrex);
   }
 
   /**
@@ -6181,11 +6276,15 @@ export class ClearNCVisualizer {
     // 3D Red Mismatch Callout Pins when STEP Diff is active
     this._drawStepMismatchPins(ctx, W, H, project, isDark);
 
+    // 7b2. Declared 2D Profile & Contour Outlines
+    this._drawMill3DProfiles(ctx, W, H, project, setup, isDark);
+
     // 7c. Level 1 & Level 2 3D Mill Diagnostic Overlays (holder collar, tap cone, pins)
     this._drawMill3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
     // 8. Mini XYZ Triad
-    this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
+    const triadY = (this.showProfiles && setup?.profiles?.length > 0) ? H - 104 : H - 62;
+    this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
   }
 
   _drawDatumPill(ctx, x, y, text, accentColor, isDark) {
@@ -6977,6 +7076,394 @@ export class ClearNCVisualizer {
       r: 12,
       box: [bx, by, boxW, boxH],
       diag,
+    });
+  }
+
+  /* ===== DECLARED PROGRAM PROFILES & 2D CONTOUR OVERLAYS ===== */
+
+  _profileColor(idx, isDark = this.theme === 'dark') {
+    const palette = isDark
+      ? ['#22d3ee', '#a78bfa', '#2dd4bf', '#f472b6', '#60a5fa', '#818cf8']
+      : ['#0284c7', '#7c3aed', '#0d9488', '#db2777', '#2563eb', '#4f46e5'];
+    return palette[idx % palette.length];
+  }
+
+  _syncProfilesChrome() {
+    const setup = this._activeSetup();
+    const profiles = Array.isArray(setup?.profiles) ? setup.profiles : [];
+    const count = profiles.length;
+
+    if (this.profilesToggleBtnEl) {
+      if (count > 0) {
+        this.profilesToggleBtnEl.style.display = 'inline-flex';
+        this.profilesToggleBtnEl.textContent = `Profiles (${count})`;
+        this.profilesToggleBtnEl.classList.toggle('active', this.showProfiles);
+      } else {
+        this.profilesToggleBtnEl.style.display = 'none';
+      }
+    }
+
+    if (!this.profileLegendEl) return;
+    if (count === 0 || !this.showProfiles) {
+      this.profileLegendEl.style.display = 'none';
+      this.profileLegendEl.innerHTML = '';
+      return;
+    }
+
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const isDark = this.theme === 'dark';
+
+    this.profileLegendEl.style.display = 'flex';
+    this.profileLegendEl.innerHTML = profiles
+      .map((p, idx) => {
+        const col = this._profileColor(idx, isDark);
+        const tag = p.kind === 'contour' ? '2D' : String(p.kind || 'od').toUpperCase();
+        const hoveredCls = this.hoveredProfileName === p.name ? ' is-hovered' : '';
+        const tip = p.source_line > 0 ? `Click to jump to Line ${p.source_line}` : p.name;
+        return `<button type="button" class="viz-prof-chip${hoveredCls}" data-prof-name="${esc(p.name)}" style="--prof-color:${col}" title="${esc(tip)}"><i></i><span>${esc(p.name)}</span><small>${esc(tag)}</small></button>`;
+      })
+      .join('');
+
+    this.profileLegendEl.querySelectorAll('[data-prof-name]').forEach((chip) => {
+      const name = chip.dataset.profName;
+      const prof = profiles.find((p) => p.name === name);
+      chip.addEventListener('mouseenter', () => {
+        if (this.hoveredProfileName !== name) {
+          this.hoveredProfileName = name;
+          this._syncProfileChipHover();
+          this.render();
+        }
+      });
+      chip.addEventListener('mouseleave', () => {
+        if (this.hoveredProfileName === name) {
+          this.hoveredProfileName = null;
+          this._syncProfileChipHover();
+          this.render();
+        }
+      });
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (prof) this.onProfileClick(prof);
+      });
+    });
+  }
+
+  _syncProfileChipHover() {
+    if (!this.profileLegendEl) return;
+    this.profileLegendEl.querySelectorAll('[data-prof-name]').forEach((chip) => {
+      chip.classList.toggle('is-hovered', chip.dataset.profName === this.hoveredProfileName);
+    });
+  }
+
+  _pointToSegDist(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  _hitTestProfile(mx, my) {
+    if (!this.showProfiles || !Array.isArray(this._hitProfilePolys) || this._hitProfilePolys.length === 0) {
+      return null;
+    }
+    let best = null;
+    let bestDist = 7.5;
+    for (let i = this._hitProfilePolys.length - 1; i >= 0; i--) {
+      const entry = this._hitProfilePolys[i];
+      const pts = entry.pts;
+      if (!Array.isArray(pts) || pts.length < 2) continue;
+      for (let k = 1; k < pts.length; k++) {
+        const d = this._pointToSegDist(mx, my, pts[k - 1][0], pts[k - 1][1], pts[k][0], pts[k][1]);
+        if (d < bestDist) {
+          bestDist = d;
+          best = entry;
+        }
+      }
+      if (entry.closed && pts.length >= 3) {
+        const d = this._pointToSegDist(
+          mx,
+          my,
+          pts[pts.length - 1][0],
+          pts[pts.length - 1][1],
+          pts[0][0],
+          pts[0][1]
+        );
+        if (d < bestDist) {
+          bestDist = d;
+          best = entry;
+        }
+      }
+    }
+    return best;
+  }
+
+  _showProfileTooltip(profile, color, mx, my) {
+    if (!this.diagTooltipEl || !profile) return;
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const isContour = profile.kind === 'contour';
+    const kindLabel = isContour
+      ? '2D CONTOUR'
+      : `${String(profile.kind || 'od').toUpperCase()} PROFILE`;
+
+    let boundsStr = '';
+    if (!isContour && Array.isArray(profile.points_rz) && profile.points_rz.length >= 2) {
+      let minD = Infinity;
+      let maxD = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const [r, z] of profile.points_rz) {
+        const d = Math.abs(r) * 2;
+        if (d < minD) minD = d;
+        if (d > maxD) maxD = d;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      boundsStr = `\u00D8${minD.toFixed(2)}\u2013${maxD.toFixed(2)}mm \u00B7 Z ${minZ.toFixed(2)} to ${maxZ.toFixed(2)}mm`;
+    } else if (Array.isArray(profile.points_xy) && profile.points_xy.length >= 2) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [x, y] of profile.points_xy) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      const w = (maxX - minX).toFixed(1);
+      const h = (maxY - minY).toFixed(1);
+      const zSpan =
+        profile.z_bottom_mm != null
+          ? ` \u00B7 Z ${(profile.z_mm ?? 0).toFixed(1)} to ${profile.z_bottom_mm.toFixed(1)}mm`
+          : profile.z_mm != null
+            ? ` \u00B7 Z ${profile.z_mm.toFixed(1)}mm`
+            : '';
+      boundsStr = `${w} \u00D7 ${h}mm${zSpan}`;
+    }
+
+    const usedStr =
+      Array.isArray(profile.used_by) && profile.used_by.length > 0
+        ? `Used by: ${profile.used_by.join(', ')}`
+        : 'Declared in program (unused in this setup)';
+
+    this.diagTooltipEl.className = 'viz-diag-tooltip is-profile';
+    this.diagTooltipEl.style.borderLeftColor = color;
+    this.diagTooltipEl.innerHTML = `
+      <div class="viz-diag-tt-head">
+        <span class="viz-diag-tt-code" style="color:${color}">${esc(profile.name)}</span>
+        <span class="viz-diag-tt-coord">${esc(kindLabel)}</span>
+      </div>
+      ${boundsStr ? `<div class="viz-diag-tt-ctx">${esc(boundsStr)}</div>` : ''}
+      <div class="viz-diag-tt-msg">${esc(usedStr)}</div>
+      ${profile.source_line > 0 ? `<div class="viz-diag-tt-hint">Click to jump to <strong>Line ${profile.source_line}</strong></div>` : ''}
+    `;
+    this.diagTooltipEl.style.display = 'block';
+    const stageW = this.stageEl?.clientWidth || 600;
+    const stageH = this.stageEl?.clientHeight || 400;
+    const ttW = this.diagTooltipEl.offsetWidth || 250;
+    const ttH = this.diagTooltipEl.offsetHeight || 96;
+    let left = mx + 16;
+    let top = my + 14;
+    if (left + ttW > stageW - 10) left = Math.max(10, mx - ttW - 16);
+    if (top + ttH > stageH - 10) top = Math.max(10, my - ttH - 14);
+    this.diagTooltipEl.style.left = `${Math.round(left)}px`;
+    this.diagTooltipEl.style.top = `${Math.round(top)}px`;
+  }
+
+  _strokeProfilePolyline(ctx, pts, { color, isDark, isHovered, dimmed, closed = false, drawEndpoints = true, alpha = 1.0, dashed = true }) {
+    if (!Array.isArray(pts) || pts.length < 2) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.globalAlpha = dimmed ? alpha * 0.26 : alpha;
+
+    const tracePath = () => {
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
+        else ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      if (closed) ctx.closePath();
+    };
+
+    // Subtle halo for crisp separation against machined metal and green toolpaths
+    ctx.strokeStyle = isDark ? 'rgba(10, 14, 24, 0.78)' : 'rgba(255, 255, 255, 0.88)';
+    ctx.lineWidth = isHovered ? 5.4 : 3.8;
+    tracePath();
+    ctx.stroke();
+
+    if (isHovered) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 9;
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = isHovered ? 3.0 : 2.0;
+    if (dashed && !isHovered) {
+      ctx.setLineDash([9, 4]);
+    }
+    tracePath();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+
+    if (drawEndpoints && !closed) {
+      const ends = [pts[0], pts[pts.length - 1]];
+      const rad = isHovered ? 4.0 : 2.8;
+      for (const [ex, ey] of ends) {
+        ctx.beginPath();
+        ctx.arc(ex, ey, rad, 0, Math.PI * 2);
+        ctx.fillStyle = isDark ? '#0f172a' : '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawLathe2DProfiles(ctx, W, H, toX, toY, setup, isDark) {
+    if (!this.showProfiles) return;
+    const profiles = Array.isArray(setup?.profiles) ? setup.profiles : [];
+    if (profiles.length === 0) return;
+
+    const anyHovered = Boolean(this.hoveredProfileName);
+    profiles.forEach((p, idx) => {
+      if (!Array.isArray(p.points_rz) || p.points_rz.length < 2) return;
+      const color = this._profileColor(idx, isDark);
+      const isHovered = this.hoveredProfileName === p.name;
+      const dimmed = anyHovered && !isHovered;
+
+      const topPts = p.points_rz.map(([r, z]) => [toX(z), toY(Math.abs(r))]);
+      const botPts = p.points_rz.map(([r, z]) => [toX(z), toY(-Math.abs(r))]);
+
+      // Faint symmetric mirror across centerline
+      this._strokeProfilePolyline(ctx, botPts, {
+        color,
+        isDark,
+        isHovered,
+        dimmed,
+        closed: false,
+        drawEndpoints: false,
+        alpha: isHovered ? 0.45 : 0.22,
+        dashed: true,
+      });
+
+      // Primary upper-half profile outline
+      this._strokeProfilePolyline(ctx, topPts, {
+        color,
+        isDark,
+        isHovered,
+        dimmed,
+        closed: false,
+        drawEndpoints: true,
+        alpha: 0.95,
+        dashed: true,
+      });
+
+      this._hitProfilePolys.push({ pts: topPts, closed: false, profile: p, color });
+    });
+  }
+
+  _drawLathe3DProfiles(ctx, W, H, project, setup, isDark) {
+    if (!this.showProfiles) return;
+    const profiles = Array.isArray(setup?.profiles) ? setup.profiles : [];
+    if (profiles.length === 0) return;
+
+    const anyHovered = Boolean(this.hoveredProfileName);
+    profiles.forEach((p, idx) => {
+      if (!Array.isArray(p.points_rz) || p.points_rz.length < 2) return;
+      const color = this._profileColor(idx, isDark);
+      const isHovered = this.hoveredProfileName === p.name;
+      const dimmed = anyHovered && !isHovered;
+
+      // Project onto the front vertical cutaway plane (x = z, y = 0, z = +r)
+      const pts = p.points_rz.map(([r, z]) => project(z, 0, Math.abs(r)));
+      this._strokeProfilePolyline(ctx, pts, {
+        color,
+        isDark,
+        isHovered,
+        dimmed,
+        closed: false,
+        drawEndpoints: true,
+        alpha: 0.95,
+        dashed: true,
+      });
+
+      this._hitProfilePolys.push({ pts, closed: false, profile: p, color });
+    });
+  }
+
+  _drawMill3DProfiles(ctx, W, H, project, setup, isDark) {
+    if (!this.showProfiles) return;
+    const profiles = Array.isArray(setup?.profiles) ? setup.profiles : [];
+    if (profiles.length === 0) return;
+
+    const anyHovered = Boolean(this.hoveredProfileName);
+    profiles.forEach((p, idx) => {
+      const color = this._profileColor(idx, isDark);
+      const isHovered = this.hoveredProfileName === p.name;
+      const dimmed = anyHovered && !isHovered;
+
+      if (Array.isArray(p.points_xy) && p.points_xy.length >= 2) {
+        const zTop = p.z_mm ?? 0;
+        const zBot = p.z_bottom_mm;
+        const closed = Boolean(p.closed);
+
+        // Optional softer bottom-depth outline when the contour cuts downward
+        if (zBot != null && zBot < zTop - 0.15) {
+          const botPts = p.points_xy.map(([x, y]) => project(x, y, zBot));
+          this._strokeProfilePolyline(ctx, botPts, {
+            color,
+            isDark,
+            isHovered,
+            dimmed,
+            closed,
+            drawEndpoints: false,
+            alpha: isHovered ? 0.55 : 0.30,
+            dashed: true,
+          });
+        }
+
+        const topPts = p.points_xy.map(([x, y]) => project(x, y, zTop));
+        this._strokeProfilePolyline(ctx, topPts, {
+          color,
+          isDark,
+          isHovered,
+          dimmed,
+          closed,
+          drawEndpoints: !closed,
+          alpha: 0.95,
+          dashed: true,
+        });
+
+        this._hitProfilePolys.push({ pts: topPts, closed, profile: p, color });
+      } else if (Array.isArray(p.points_rz) && p.points_rz.length >= 2) {
+        // Mill-turn turning profile on the radial-axial cutaway plane (x = +r, y = 0, z = z)
+        const pts = p.points_rz.map(([r, z]) => project(Math.abs(r), 0, z));
+        this._strokeProfilePolyline(ctx, pts, {
+          color,
+          isDark,
+          isHovered,
+          dimmed,
+          closed: false,
+          drawEndpoints: true,
+          alpha: 0.95,
+          dashed: true,
+        });
+        this._hitProfilePolys.push({ pts, closed: false, profile: p, color });
+      }
     });
   }
 

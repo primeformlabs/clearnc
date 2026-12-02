@@ -2508,6 +2508,7 @@ pub fn simulate_millturn_setup(
         orientation: sm.orientation.clone(),
         tools: tools.clone(),
         segments,
+        profiles: crate::simulate::extract_setup_profiles(prog, exp_setup),
         lathe: None,
         mill: None,
         mill5: Some(Mill5SimData {

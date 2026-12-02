@@ -747,3 +747,63 @@ setup "Op 1" {
     assert_eq!(loc12.overlay_kind.as_deref(), Some("zone_ring"));
     assert!(loc12.radius_mm.unwrap_or(0.0) > 0.0);
 }
+
+#[test]
+fn simulation_exports_declared_lathe_profiles_and_mill_contours() {
+    // 1. Lathe turning profile (OD + ID) exported in SetupSimulation.profiles
+    let lathe_src = r#"clearnc v1
+program "Profile_Export_Lathe" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6 Aluminum"
+}
+stock { form: round_bar, dia: 40mm, stick_out: 70mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+profile od_body (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 24mm, z 0mm, chamfer 1mm
+  line  dia 24mm, z -20mm, fillet 2mm
+  line  dia 36mm, z -20mm
+  line  dia 36mm, z -50mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -55mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 100mm, z 10mm), clearance_rad: 3mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Rough OD" {
+    turn_rough { tool: od_rough, profile: od_body, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 240 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let (_rep, sim_opt, _prog) = clearnc::simulate_source(lathe_src);
+    let sim = sim_opt.expect("Lathe simulation must succeed");
+    let setup = sim.setups.first().expect("Must have setup 1");
+    let od = setup
+        .profiles
+        .iter()
+        .find(|p| p.name == "od_body")
+        .expect("SetupSimulation.profiles must include declared od_body profile");
+    assert_eq!(od.kind, "od");
+    assert!(od.points_rz.len() >= 5, "Expected flattened chamfer/fillet polyline, got {} pts", od.points_rz.len());
+    assert!(od.used_by.iter().any(|u| u == "turn_rough"));
+    assert!(od.source_line > 0);
+
+    // 2. 3-axis Mill contours (outer_profile, main_pocket, center_boss) exported in SetupSimulation.profiles
+    let mill_src = include_str!("../examples/sensor_bracket_mill3.cnc");
+    let (_mrep, msim_opt, _mprog) = clearnc::simulate_source(mill_src);
+    let msim = msim_opt.expect("Mill simulation must succeed");
+    let msetup = msim.setups.first().expect("Must have mill setup 1");
+    let cont = msetup
+        .profiles
+        .iter()
+        .find(|p| p.name == "main_pocket")
+        .expect("SetupSimulation.profiles must include declared main_pocket contour");
+    assert_eq!(cont.kind, "contour");
+    assert!(cont.closed);
+    assert!(cont.points_xy.len() >= 12);
+    assert!(cont.z_bottom_mm.is_some());
+    assert!(msetup.profiles.iter().any(|p| p.name == "outer_profile"));
+    assert!(msetup.profiles.iter().any(|p| p.name == "center_boss"));
+}

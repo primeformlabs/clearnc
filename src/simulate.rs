@@ -516,12 +516,43 @@ pub struct MillSimData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimProfileOverlay {
+    /// Declared profile or contour name (e.g., "od_front", "id_bore", "outer_profile").
+    pub name: String,
+    /// Kind: "od", "id", "face" (lathe turning profiles) or "contour" (2D milling contour).
+    pub kind: String,
+    /// Turning profile polyline as [r_mm, z_mm] pairs (arcs/chamfers/fillets flattened).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points_rz: Vec<[f64; 2]>,
+    /// 2D milling contour polyline as [x_mm, y_mm] pairs in setup WCS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points_xy: Vec<[f64; 2]>,
+    /// True when the 2D milling contour forms a closed loop.
+    #[serde(default)]
+    pub closed: bool,
+    /// Representative top Z plane (mm) for 2D milling contours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_mm: Option<f64>,
+    /// Bottom Z depth (mm) when referenced by pocket/contour/boss operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_bottom_mm: Option<f64>,
+    /// Operation kinds referencing this profile/contour in this setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_by: Vec<String>,
+    /// 1-based source line where this profile/contour is declared.
+    #[serde(default)]
+    pub source_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupSimulation {
     pub setup_index: usize,
     pub title: String,
     pub orientation: String,
     pub tools: BTreeMap<String, SimToolInfo>,
     pub segments: Vec<SimSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<SimProfileOverlay>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lathe: Option<LatheSimData>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -571,6 +602,210 @@ impl SimulationResult {
             );
         }
     }
+}
+
+pub fn extract_setup_profiles(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+) -> Vec<SimProfileOverlay> {
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+
+    let collect_contour_refs = |fields: &HashMap<String, EvalVal>| -> Vec<String> {
+        let mut names = Vec::new();
+        for key in ["contour", "outer", "boundary", "profile"] {
+            if let Some(s) = fields.get(key).and_then(EvalVal::as_str) {
+                names.push(s.to_string());
+            }
+        }
+        if let Some(EvalVal::List(items)) = fields.get("islands") {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    names.push(s.to_string());
+                }
+            }
+        }
+        names
+    };
+
+    let mut all_used_profiles: HashSet<String> = HashSet::new();
+    let mut all_used_contours: HashSet<String> = HashSet::new();
+    for s in &prog.setups {
+        for st in &s.steps {
+            for op in &st.ops {
+                if let Some(p) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                    if prog.profiles.contains_key(p) {
+                        all_used_profiles.insert(p.to_string());
+                    }
+                }
+                for c in collect_contour_refs(&op.fields) {
+                    if prog.contours.contains_key(&c) {
+                        all_used_contours.insert(c);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut setup_prof_ops: HashMap<String, Vec<String>> = HashMap::new();
+    let mut setup_cont_ops: HashMap<
+        String,
+        (Vec<String>, Option<f64>, Option<f64>, crate::expander::Transform2D),
+    > = HashMap::new();
+
+    for st in &setup.steps {
+        for op in &st.ops {
+            if let Some(p) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                if prog.profiles.contains_key(p) {
+                    let entry = setup_prof_ops.entry(p.to_string()).or_default();
+                    if !entry.contains(&op.kind) {
+                        entry.push(op.kind.clone());
+                    }
+                }
+            }
+            let z_top = op
+                .fields
+                .get("z_top")
+                .or_else(|| op.fields.get("top_z"))
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value + op.transform.dz);
+            let z_bot = op
+                .fields
+                .get("z_bottom")
+                .or_else(|| op.fields.get("bottom_z"))
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value + op.transform.dz)
+                .or_else(|| {
+                    op.fields
+                        .get("depth")
+                        .and_then(EvalVal::as_qty)
+                        .map(|d| z_top.unwrap_or(op.transform.dz) - d.value.abs())
+                });
+
+            for c in collect_contour_refs(&op.fields) {
+                if prog.contours.contains_key(&c) {
+                    let entry = setup_cont_ops.entry(c).or_insert_with(|| {
+                        (Vec::new(), z_top, z_bot, op.transform.clone())
+                    });
+                    if !entry.0.contains(&op.kind) {
+                        entry.0.push(op.kind.clone());
+                    }
+                    if entry.1.is_none() && z_top.is_some() {
+                        entry.1 = z_top;
+                    }
+                    if let Some(zb) = z_bot {
+                        entry.2 = Some(match entry.2 {
+                            Some(prev) => prev.min(zb),
+                            None => zb,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut overlays = Vec::new();
+
+    // 1. Turning profiles (OD / ID / Face)
+    let mut prof_list: Vec<&crate::expander::EvaluatedProfile> = prog.profiles.values().collect();
+    prof_list.sort_by(|a, b| a.span.line.cmp(&b.span.line).then_with(|| a.name.cmp(&b.name)));
+    for prof in prof_list {
+        let used_here = setup_prof_ops.contains_key(&prof.name);
+        let unused_anywhere = !all_used_profiles.contains(&prof.name);
+        if !used_here && !(unused_anywhere && setup.index == 0) {
+            continue;
+        }
+        let segs = crate::lathe_path::explicit(prof);
+        let pts_rz: Vec<[f64; 2]> = if !segs.is_empty() {
+            crate::lathe_path::polyline(&segs)
+                .into_iter()
+                .map(|p| [r3(p.r), r3(p.z)])
+                .collect()
+        } else {
+            prof.segments
+                .iter()
+                .map(|s| [r3(s.dia_mm * 0.5), r3(s.z_mm)])
+                .collect()
+        };
+        if pts_rz.len() < 2 {
+            continue;
+        }
+        overlays.push(SimProfileOverlay {
+            name: prof.name.clone(),
+            kind: prof.side.to_ascii_lowercase(),
+            points_rz: pts_rz,
+            points_xy: Vec::new(),
+            closed: false,
+            z_mm: None,
+            z_bottom_mm: None,
+            used_by: setup_prof_ops.remove(&prof.name).unwrap_or_default(),
+            source_line: prof.span.line,
+        });
+    }
+
+    // 2. 2D Milling contours
+    let mut cont_list: Vec<&crate::expander::EvaluatedContour> = prog.contours.values().collect();
+    cont_list.sort_by(|a, b| a.span.line.cmp(&b.span.line).then_with(|| a.name.cmp(&b.name)));
+    for cont in cont_list {
+        let used_here = setup_cont_ops.contains_key(&cont.name);
+        let unused_anywhere = !all_used_contours.contains(&cont.name);
+        if !used_here && !(unused_anywhere && setup.index == 0) {
+            continue;
+        }
+        let (used_by, z_top, z_bot, xf) = setup_cont_ops
+            .remove(&cont.name)
+            .unwrap_or_else(|| (Vec::new(), Some(0.0), None, crate::expander::Transform2D::default()));
+
+        let explicitly_open = cont.items.iter().any(|it| {
+            it.fields
+                .get("closed")
+                .and_then(EvalVal::as_bool)
+                == Some(false)
+        });
+
+        let (raw_pts, closed) = if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+            (poly, !explicitly_open)
+        } else {
+            // Fallback for 2-point open paths (start + line)
+            let mut open_pts = Vec::new();
+            for it in &cont.items {
+                if matches!(it.kind.as_str(), "start" | "line" | "arc") {
+                    if let Some(EvalVal::Tuple(t)) = it.fields.get("point") {
+                        if t.len() >= 2 {
+                            if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
+                                open_pts.push((x.value, y.value));
+                            }
+                        }
+                    }
+                }
+            }
+            (open_pts, false)
+        };
+
+        if raw_pts.len() < 2 {
+            continue;
+        }
+        let pts_xy: Vec<[f64; 2]> = raw_pts
+            .into_iter()
+            .map(|(x, y)| {
+                let (tx, ty) = xf.apply_xy(x, y);
+                [r3(tx), r3(ty)]
+            })
+            .collect();
+
+        overlays.push(SimProfileOverlay {
+            name: cont.name.clone(),
+            kind: "contour".to_string(),
+            points_rz: Vec::new(),
+            points_xy: pts_xy,
+            closed,
+            z_mm: Some(r3(z_top.unwrap_or(0.0))),
+            z_bottom_mm: z_bot.map(r3),
+            used_by,
+            source_line: cont.span.line,
+        });
+    }
+
+    overlays
 }
 
 pub fn simulate_program(prog: &ExpandedProgram, plan: &MotionPlan) -> SimulationResult {
@@ -1571,6 +1806,7 @@ fn simulate_lathe_setup(
             orientation: sm.orientation.clone(),
             tools: tools.clone(),
             segments,
+            profiles: extract_setup_profiles(prog, exp_setup),
             lathe: Some(LatheSimData {
                 resolution: res.as_str().into(),
                 stock_dia_mm: r2(stock_dia),
@@ -2799,6 +3035,7 @@ fn simulate_mill_setup(
         orientation: sm.orientation.clone(),
         tools: tools.clone(),
         segments,
+        profiles: extract_setup_profiles(prog, exp_setup),
         lathe: None,
         mill: Some(MillSimData {
             resolution: res.as_str().into(),

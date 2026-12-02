@@ -1464,6 +1464,14 @@ export class ClearNCStudioElement extends HTMLElement {
           });
         }
       },
+      onProfileClick: (p) => {
+        if (p?.source_line > 0) {
+          this.editor.scrollToLine(p.source_line, {
+            focus: false,
+            col: 1,
+          });
+        }
+      },
     });
   }
 
