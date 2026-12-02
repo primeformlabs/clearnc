@@ -2074,6 +2074,8 @@ fn validate_turning_profile_accessibility(
     headstock: HeadstockSide,
     turret: turning_geom::TurretPosition,
     default_mounting: turning_geom::ToolMounting,
+    prior_od_profile: Option<&EvaluatedProfile>,
+    bar_front_z: f64,
     relief_zones: &[turning_geom::ClearedReliefZone],
     stock_rad: Option<f64>,
     s_title: &str,
@@ -2089,13 +2091,26 @@ fn validate_turning_profile_accessibility(
         .iter()
         .map(|s| (s.dia_mm * 0.5, s.z_mm))
         .collect();
+    let prior_segs: Vec<(f64, f64)> = if !is_id {
+        prior_od_profile
+            .filter(|pp| pp.name != prof.name)
+            .map(|pp| pp.segments.iter().map(|s| (s.dia_mm * 0.5, s.z_mm)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let live_ctx = turning_geom::LiveWorkpieceContext {
+        prior_profile_pts: &prior_segs,
+        bar_front_z,
+        stock_rad,
+        relief_zones,
+    };
     let violations = turning_geom::check_turning_profile_accessibility_with_relief(
         &segs,
         expected_side,
         &env,
         headstock,
-        relief_zones,
-        stock_rad,
+        &live_ctx,
     );
     let disp_env = TurningToolEnvelope {
         edge_len_mm: env.edge_len_mm.min(9.5),
@@ -2126,7 +2141,7 @@ fn validate_turning_profile_accessibility(
                 }
             };
             let r2 = |x: f64| (x * 100.0).round() / 100.0;
-            if v.kind == "trailing_clearance" || v.kind == "wedge_gouge" {
+            if v.kind == "trailing_clearance" || v.kind == "wedge_gouge" || v.kind == "wedge_overlap" {
                 angle_cue = Some(crate::diagnostics::DiagnosticAngleCue {
                     origin_rz: [r2(v.rad_mm), r2(v.z_mm)],
                     edge_end_rz: [r2(p_trail.0), r2(p_trail.1)],
@@ -2216,6 +2231,14 @@ fn validate_turning_profile_accessibility(
                 fmt_deg_msg(env.approach_deg),
                 fmt_deg_msg(env.trailing_clearance_deg),
             ),
+            "wedge_overlap" => format!(
+                "Insert back-edge clash on '{pname}' at Z={:.2}mm (Ø{:.2}mm): '{tool_name}' ({}) has only {} back clearance and digs {:.1}mm radially into the adjacent flange/stock.",
+                v.z_mm,
+                v.rad_mm * 2.0,
+                env.insert.code,
+                fmt_deg_msg(v.tool_clearance_deg),
+                v.radial_overlap_mm,
+            ),
             _ => format!(
                 "Insert/holder clash on '{pname}' at Z={:.2}mm (Ø{:.2}mm): '{tool_name}' ({}) overlaps the part by {:.1}mm radially.",
                 v.z_mm,
@@ -2225,7 +2248,9 @@ fn validate_turning_profile_accessibility(
             ),
         };
         let badge_label = match v.kind {
-            "trailing_clearance" => format!("CNC-L15 · Back-edge clash ({:.1}mm deep)", v.radial_overlap_mm),
+            "trailing_clearance" | "wedge_overlap" => {
+                format!("CNC-L15 · Back-edge clash ({:.1}mm deep)", v.radial_overlap_mm)
+            }
             "leading_approach" => format!("CNC-L15 · Front-edge clash ({:.1}mm deep)", v.radial_overlap_mm),
             _ => format!("CNC-L15 · Insert clash ({:.1}mm deep)", v.radial_overlap_mm),
         };
@@ -3832,6 +3857,8 @@ fn validate_lathe(
                                 lathe_headstock,
                                 lathe_turret,
                                 lathe_default_mounting,
+                                turned_od_profile,
+                                current_front_z,
                                 &prior_relief_zones,
                                 stock_dia.map(|d| d * 0.5),
                                 s_title,
@@ -7191,6 +7218,8 @@ fn validate_millturn(
                                 headstock,
                                 mt_turret,
                                 mt_default_mounting,
+                                turned_od_profile,
+                                0.0,
                                 &prior_relief_zones,
                                 stock_dia.map(|d| d * 0.5),
                                 s_title,

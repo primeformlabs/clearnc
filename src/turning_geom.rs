@@ -862,6 +862,21 @@ pub struct ClearedReliefZone {
     pub is_id: bool,
 }
 
+/// Live workpiece envelope in front of (or overlapping) a sub-profile so mid-shaft turning
+/// profiles (e.g. starting at `Ø24mm, Z=-165mm` behind a `Ø32mm` flange) are still checked
+/// for back-edge collisions against the real remaining bar & prior turned shoulders.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveWorkpieceContext<'a> {
+    /// Prior turned profile `(rad_mm, z_mm)` already machined earlier in the setup (if any).
+    pub prior_profile_pts: &'a [(f64, f64)],
+    /// Front face Z of the bar (mm, e.g. `0.0`).
+    pub bar_front_z: f64,
+    /// Raw bar stock radius (mm) for OD checks.
+    pub stock_rad: Option<f64>,
+    /// Prior cleared relief zones (e.g. from earlier `groove` ops).
+    pub relief_zones: &'a [ClearedReliefZone],
+}
+
 /// Check every segment and non-local 2D insert/holder clearance of a turning profile polyline
 /// (`segments` in **`(rad_mm, z_mm)`** space) against `tool` and `headstock`.
 ///
@@ -874,21 +889,25 @@ pub fn check_turning_profile_accessibility(
     tool: &TurningToolEnvelope,
     headstock: HeadstockSide,
 ) -> Vec<AccessibilityViolation> {
-    check_turning_profile_accessibility_with_relief(segments, side, tool, headstock, &[], None)
+    let empty_ctx = LiveWorkpieceContext {
+        prior_profile_pts: &[],
+        bar_front_z: f64::NEG_INFINITY,
+        stock_rad: None,
+        relief_zones: &[],
+    };
+    check_turning_profile_accessibility_with_relief(segments, side, tool, headstock, &empty_ctx)
 }
 
-/// Relief-zone-aware variant of [`check_turning_profile_accessibility`]: accounts for material
-/// already cleared by earlier grooves/cuts in the same setup (and caps OD solid radius at
-/// `stock_rad` when supplied) so pre-cut relief grooves that genuinely clear the insert's back
-/// edge do not trigger false `CNC-L15` errors, while narrow grooves report the exact remaining
-/// flange overlap.
+/// Live-workpiece-aware variant of [`check_turning_profile_accessibility`]: checks the turning
+/// insert against BOTH the commanded profile AND the real remaining workpiece (prior turned
+/// shoulders + raw stock minus prior relief grooves) so mid-shaft profiles behind a flange
+/// catch true back-edge clashes while wide relief grooves clear cleanly.
 pub fn check_turning_profile_accessibility_with_relief(
     segments: &[(f64, f64)],
     side: &str,
     tool: &TurningToolEnvelope,
     headstock: HeadstockSide,
-    relief_zones: &[ClearedReliefZone],
-    stock_rad: Option<f64>,
+    live: &LiveWorkpieceContext<'_>,
 ) -> Vec<AccessibilityViolation> {
     if segments.len() < 2 {
         return Vec::new();
@@ -1009,17 +1028,17 @@ pub fn check_turning_profile_accessibility_with_relief(
             let wall_angle_deg = (-dr_o).atan2(dz_f).to_degrees();
             if wall_angle_deg > tool.trailing_clearance_deg + EDGE_ANGLE_TOL_DEG {
                 let bottom = p1;
-                // Compute radial overlap at both sharp corner and nose-compensated pose (accounting for prior relief grooves).
+                // Compute radial overlap at both sharp corner and nose-compensated pose (accounting for live stock & prior relief grooves).
                 let sharp_overlap = check_insert_wedge_gouge_at_pose_with_relief(
-                    bottom.0, bottom.1, side, &sharp_tool, segments, headstock, relief_zones, stock_rad,
+                    bottom.0, bottom.1, side, &sharp_tool, segments, headstock, live,
                 );
                 let comp_z = bottom.1 + feed_z * tool.nose_rad_mm;
                 let comp_overlap = check_insert_wedge_gouge_at_pose_with_relief(
-                    bottom.0, comp_z, side, tool, segments, headstock, relief_zones, stock_rad,
+                    bottom.0, comp_z, side, tool, segments, headstock, live,
                 );
                 // If an earlier relief groove already cleared this falling wall down to (or past) `bottom.0`
                 // AND the insert wedge clears all remaining material on the trailing side, there is no physical clash!
-                let wall_cleared_by_relief = relief_zones.iter().any(|rz| {
+                let wall_cleared_by_relief = live.relief_zones.iter().any(|rz| {
                     if rz.is_id != is_id {
                         return false;
                     }
@@ -1104,8 +1123,7 @@ pub fn check_turning_profile_accessibility_with_relief(
                 &sharp_tool,
                 segments,
                 headstock,
-                relief_zones,
-                stock_rad,
+                live,
             ) {
                 if depth > 0.10 {
                     let is_worse = worst_nonlocal.is_none_or(|(_, d, _, _)| depth > d);
@@ -1138,7 +1156,7 @@ pub fn check_turning_profile_accessibility_with_relief(
                 pr * 2.0
             ),
             hint: format!(
-                "Use a narrower/profiling insert (e.g. VNMG 35deg), a {} grooving tool, or split the feature across right-hand and left-hand setups.",
+                "Widen the relief groove to clear the insert's back angle, switch to a narrower profiling insert (e.g. 35° VNMG), or use a {} grooving tool.",
                 side_label
             ),
         });
@@ -1161,6 +1179,12 @@ pub fn check_insert_wedge_gouge_at_pose(
     profile_pts: &[(f64, f64)],
     headstock: HeadstockSide,
 ) -> Option<f64> {
+    let empty_ctx = LiveWorkpieceContext {
+        prior_profile_pts: &[],
+        bar_front_z: f64::NEG_INFINITY,
+        stock_rad: None,
+        relief_zones: &[],
+    };
     check_insert_wedge_gouge_at_pose_with_relief(
         tip_rad,
         tip_z,
@@ -1168,8 +1192,7 @@ pub fn check_insert_wedge_gouge_at_pose(
         tool,
         profile_pts,
         headstock,
-        &[],
-        None,
+        &empty_ctx,
     )
 }
 
@@ -1181,8 +1204,7 @@ pub fn check_insert_wedge_gouge_at_pose_with_relief(
     tool: &TurningToolEnvelope,
     profile_pts: &[(f64, f64)],
     headstock: HeadstockSide,
-    relief_zones: &[ClearedReliefZone],
-    stock_rad: Option<f64>,
+    live: &LiveWorkpieceContext<'_>,
 ) -> Option<f64> {
     if profile_pts.len() < 2 {
         return None;
@@ -1204,17 +1226,34 @@ pub fn check_insert_wedge_gouge_at_pose_with_relief(
     }
 
     let z_lo = z_min + PROFILE_Z_END_MARGIN_MM;
-    let z_hi = z_max - PROFILE_Z_END_MARGIN_MM;
+    // For OD sub-profiles starting mid-shaft behind the front face (z_max < bar_front_z),
+    // extend the collision check window forward to `bar_front_z` so back-edge clashes against
+    // real upstream flanges/stock are caught even when the sub-profile starts at the groove bottom!
+    let has_front_stock = !is_id && live.bar_front_z.is_finite() && live.bar_front_z > z_max + 0.1;
+    let z_hi = if has_front_stock {
+        live.bar_front_z - PROFILE_Z_END_MARGIN_MM
+    } else {
+        z_max - PROFILE_Z_END_MARGIN_MM
+    };
 
-    // Collect distinct axial coordinates of profile vertices and prior relief groove walls
-    // (for exact step-crossing sampling).
-    let mut step_zs: Vec<f64> = Vec::with_capacity(profile_pts.len() + relief_zones.len() * 2);
+    // Collect distinct axial coordinates of profile vertices, upstream prior-profile shoulders,
+    // and prior relief groove walls (for exact step-crossing sampling).
+    let mut step_zs: Vec<f64> = Vec::with_capacity(
+        profile_pts.len() + live.prior_profile_pts.len() + live.relief_zones.len() * 2,
+    );
     for &(_, z) in profile_pts {
         if !step_zs.iter().any(|&ez| (ez - z).abs() < 1e-4) {
             step_zs.push(z);
         }
     }
-    for rz in relief_zones {
+    if has_front_stock {
+        for &(_, z) in live.prior_profile_pts {
+            if z >= z_max - 0.1 && z <= live.bar_front_z + 0.1 && !step_zs.iter().any(|&ez| (ez - z).abs() < 1e-4) {
+                step_zs.push(z);
+            }
+        }
+    }
+    for rz in live.relief_zones {
         if rz.is_id == is_id {
             for z in [rz.z_lo, rz.z_hi] {
                 if !step_zs.iter().any(|&ez| (ez - z).abs() < 1e-4) {
@@ -1230,13 +1269,20 @@ pub fn check_insert_wedge_gouge_at_pose_with_relief(
         if qz <= z_lo || qz >= z_hi {
             return;
         }
-        if let Some(mut part_r) = profile_solid_radius_at_z(profile_pts, qz, is_id) {
+        let base_r = if let Some(r) = profile_solid_radius_at_z(profile_pts, qz, is_id) {
+            Some(r)
+        } else if has_front_stock && qz > z_max - 1e-4 {
+            profile_solid_radius_at_z(live.prior_profile_pts, qz, false).or(live.stock_rad)
+        } else {
+            None
+        };
+        if let Some(mut part_r) = base_r {
             if !is_id {
-                if let Some(sr) = stock_rad {
+                if let Some(sr) = live.stock_rad {
                     part_r = part_r.min(sr);
                 }
             }
-            for rz in relief_zones {
+            for rz in live.relief_zones {
                 if rz.is_id == is_id && qz >= rz.z_lo - 1e-4 && qz <= rz.z_hi + 1e-4 {
                     if is_id {
                         part_r = part_r.max(rz.rad_mm);

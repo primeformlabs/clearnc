@@ -837,7 +837,7 @@ profile od_main (side: od) {
   line  dia 32mm, z -192mm
 }
 profile od_remaining (side: od) {
-  start dia 24mm, z -163mm
+  start dia 24mm, z -166mm
   line  dia 24mm, z -192mm
 }
 setup "Op 1" {
@@ -859,8 +859,8 @@ setup "Op 1" {
   step "S6 - Relief groove" {
     groove { tool: od_groove, side: od, z_start: -162mm, width: 6mm, to_dia: dia 24mm, peck: 1mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
   }
-  step "S7 - Rough rear from Z-163" {
-    turn_rough { tool: od_rough, profile: od_remaining, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+  step "S7 - Rough rear from Z-166" {
+    turn_rough { tool: od_finish, profile: od_remaining, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
   }
 }
 "#;
@@ -980,5 +980,70 @@ setup "Op 1" {{
         cue_narrow.overlap_mm > 0.8 && cue_narrow.overlap_mm < 2.6,
         "Expected reduced real overlap (~1.3..2.0mm) against remaining flange, got {:.2}mm",
         cue_narrow.overlap_mm
+    );
+
+    // 3. Mid-shaft profile starting directly at Ø24mm (NO Ø33->Ø24 vertical drop in profile!)
+    //    behind a Ø32mm flange + narrow 5mm groove MUST STILL catch the real TNMG back-edge clash
+    //    against the Ø32mm flange at Z=-160mm, while a wide 11mm groove passes with 0 CNC-L15!
+    let make_midshaft_src = |groove_block: &str| {
+        format!(
+            r#"clearnc v1
+program "MidShaft_Dia24_Flange_Check" {{
+  flavor: lathe
+  units: metric
+  material: "304 Stainless"
+  tool_order: strict
+}}
+stock {{ form: round_bar, dia: 32mm, stick_out: 195mm }}
+tools {{
+  tool od_rough  {{ type: od_turn,   insert: "TNMG160408", hand: right, nose_rad: 0.8mm, approach: 95deg }}
+  tool od_groove {{ type: od_groove, width: 3mm, max_depth: 12mm }}
+}}
+profile od_main (side: od) {{
+  start dia 25mm, z 0mm
+  line  dia 25mm, z -145mm
+  line  dia 32mm, z -145mm
+  line  dia 32mm, z -185mm
+}}
+profile od_remaining (side: od) {{
+  start dia 24mm, z -165mm
+  line  dia 24mm, z -185mm
+}}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -190mm, steady_rest: true }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 160mm, z 2mm), clearance_rad: 4mm, clearance_z: 2mm, max_spindle: 2000 rpm }}
+  step "Rough main" {{
+    turn_rough {{ tool: od_rough, profile: od_main, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 130 m/min, feed: 0.2 mm/rev, coolant: flood }}
+  }}
+  {groove_block}
+  step "Rough rear" {{
+    turn_rough {{ tool: od_rough, profile: od_remaining, doc: 1mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 130 m/min, feed: 0.2 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+    let (rep_mid_narrow, _) = validate_source(&make_midshaft_src(narrow_groove));
+    let l15_mid = rep_mid_narrow
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CNC-L15")
+        .unwrap_or_else(|| {
+            panic!(
+                "Mid-shaft Ø24 profile behind narrow 5mm groove MUST still flag CNC-L15 against Ø32 flange! Got:\n{}",
+                rep_mid_narrow.format_human()
+            )
+        });
+    assert!(
+        l15_mid.location.as_ref().and_then(|l| l.angle_cue.as_ref()).is_some(),
+        "Mid-shaft flange clash must attach 25° back-clearance angle_cue"
+    );
+
+    let (rep_mid_wide, _) = validate_source(&make_midshaft_src(wide_groove));
+    assert!(
+        !rep_mid_wide.diagnostics.iter().any(|d| d.code == "CNC-L15"),
+        "Mid-shaft Ø24 profile behind wide 11mm groove MUST pass with 0 CNC-L15, got:\n{}",
+        rep_mid_wide.format_human()
     );
 }
