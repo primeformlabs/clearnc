@@ -50,25 +50,31 @@ pub fn optimize_program(
     let mut any_batched = false;
 
     for setup in &mut out.setups {
+        let declared_batched = match setup.safety.get("tool_order").and_then(EvalVal::as_str) {
+            Some("strict") => false,
+            Some("batched") => true,
+            _ => prog_default_batched,
+        };
+        // Explicit `tool_order: strict` in the program or setup safety is ALWAYS respected,
+        // even when Studio/caller defaults to Batch Tools (`Some(true)`).
+        // Explicit `Some(false)` (e.g. clicking Strict Order in Studio) forces strict globally.
         let setup_policy_batched = match override_optimize {
-            Some(flag) => flag,
-            None => match setup.safety.get("tool_order").and_then(EvalVal::as_str) {
-                Some("strict") => false,
-                Some("batched") => true,
-                _ => prog_default_batched,
-            },
+            Some(false) => false,
+            Some(true) | None => declared_batched,
         };
 
         let flat = flatten_setup(setup);
         let before = count_tool_changes(&flat);
         total_before += before;
 
+        if setup_policy_batched {
+            any_batched = true;
+        }
         if !setup_policy_batched || flat.len() <= 1 {
             total_after += before;
             continue;
         }
 
-        any_batched = true;
         let scheduled = optimize_setup_ops(&flat, prog);
         let after = count_tool_changes(&scheduled);
         total_after += after;
@@ -83,17 +89,7 @@ pub fn optimize_program(
     }
 
     let saved = total_before.saturating_sub(total_after);
-    let policy = match override_optimize {
-        Some(true) => "batched",
-        Some(false) => "strict",
-        None => {
-            if any_batched || prog_default_batched {
-                "batched"
-            } else {
-                "strict"
-            }
-        }
-    };
+    let policy = if any_batched { "batched" } else { "strict" };
 
     let summary = OptimizationSummary {
         policy: policy.to_string(),
@@ -393,25 +389,31 @@ fn has_dependency(
                 return true;
             }
         }
-        let a_is_od_turn = matches!(a.op.kind.as_str(), "turn_rough" | "turn_finish");
-        let b_is_od_sec = matches!(b.op.kind.as_str(), "turn_finish" | "groove" | "thread" | "corner_break")
-            && mb.side.as_deref() != Some("id");
-        if a_is_od_turn && b_is_od_sec {
-            return true;
-        }
-        let a_is_axial = matches!(a.op.kind.as_str(), "center_drill" | "drill" | "ream" | "tap");
-        let b_is_axial = matches!(b.op.kind.as_str(), "center_drill" | "drill" | "ream" | "tap");
-        if a_is_axial && b_is_axial {
-            return true;
-        }
-        let b_is_id_op = matches!(b.op.kind.as_str(), "bore_rough" | "bore_finish")
+        // 3b. All external (OD) operations modify the same bar outer geometry and MUST preserve
+        //     program order (e.g., turn_rough -> turn_finish -> relief groove -> rear turn_rough,
+        //     multi-profile OD sequences, threading after grooving).
+        let a_is_od = matches!(a.op.kind.as_str(), "turn_rough" | "turn_finish")
+            || (matches!(a.op.kind.as_str(), "groove" | "thread" | "corner_break")
+                && ma.side.as_deref() != Some("id"));
+        let b_is_od = matches!(b.op.kind.as_str(), "turn_rough" | "turn_finish")
             || (matches!(b.op.kind.as_str(), "groove" | "thread" | "corner_break")
-                && mb.side.as_deref() == Some("id"));
-        if a_is_axial && b_is_id_op {
+                && mb.side.as_deref() != Some("id"));
+        if a_is_od && b_is_od {
             return true;
         }
-        let a_is_id_bore = matches!(a.op.kind.as_str(), "bore_rough" | "bore_finish");
-        if a_is_id_bore && b_is_id_op {
+        // 3c. All internal (ID) & centerline axial operations share bore/centerline geometry
+        //     and MUST preserve program order (center_drill -> drill -> bore_rough -> ID groove -> bore_finish -> tap/thread).
+        let a_is_id_or_axial = matches!(
+            a.op.kind.as_str(),
+            "center_drill" | "drill" | "ream" | "tap" | "bore_rough" | "bore_finish"
+        ) || (matches!(a.op.kind.as_str(), "groove" | "thread" | "corner_break")
+            && ma.side.as_deref() == Some("id"));
+        let b_is_id_or_axial = matches!(
+            b.op.kind.as_str(),
+            "center_drill" | "drill" | "ream" | "tap" | "bore_rough" | "bore_finish"
+        ) || (matches!(b.op.kind.as_str(), "groove" | "thread" | "corner_break")
+            && mb.side.as_deref() == Some("id"));
+        if a_is_id_or_axial && b_is_id_or_axial {
             return true;
         }
     }
@@ -649,5 +651,69 @@ mod tests {
         assert_eq!(opt2.tool_changes_before, 4);
         assert_eq!(opt2.tool_changes_after, 4);
         assert_eq!(opt2.tool_changes_saved, 0);
+
+        // Even when Studio/caller passes `Some(true)` (default Batch Tools UI),
+        // an explicit `tool_order: strict` in the program MUST be respected!
+        let res_with_studio_batch =
+            compile_program_with_options(strict_prog, None, None, None, Some(true));
+        assert!(res_with_studio_batch.ok, "{}", res_with_studio_batch.validation.format_human());
+        let opt3 = res_with_studio_batch.optimization.as_ref().unwrap();
+        assert_eq!(opt3.policy, "strict");
+        assert_eq!(opt3.reordered_ops, 0);
+        assert_eq!(opt3.tool_changes_saved, 0);
+    }
+
+    #[test]
+    fn lathe_batch_tools_never_reorders_od_turn_across_finish_or_relief_groove() {
+        let src = r#"
+            clearnc v1
+            program "Lathe_OD_Order_Guard" {
+              flavor: lathe
+              units: metric
+              material: "304 Stainless"
+            }
+            stock { form: round_bar, dia: 32mm, stick_out: 100mm }
+            tools {
+              tool od_rough  { type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+              tool od_finish { type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+              tool od_groove { type: od_groove, width: 3mm, max_depth: 10mm }
+            }
+            profile od_front (side: od) {
+              start dia 24mm, z 0mm
+              line  dia 24mm, z -40mm
+              line  dia 32mm, z -40mm
+              line  dia 32mm, z -80mm
+            }
+            profile od_rear (side: od) {
+              start dia 26mm, z -50mm
+              line  dia 26mm, z -80mm
+            }
+            setup "Op 1" {
+              workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -85mm }
+              datum { z_zero: finished_front_face }
+              safety { safe_index: (dia 100mm, z 5mm), clearance_rad: 3mm, clearance_z: 2mm, max_spindle: 2000 rpm }
+              step "S1 - Rough front" {
+                turn_rough { tool: od_rough, profile: od_front, doc: 1mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+              }
+              step "S2 - Finish front" {
+                turn_finish { tool: od_finish, profile: od_front, speed: 160 m/min, feed: 0.1 mm/rev, coolant: flood }
+              }
+              step "S3 - Relief groove" {
+                groove { tool: od_groove, side: od, z_start: -50mm, width: 6mm, to_dia: dia 26mm, peck: 1mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }
+              }
+              step "S4 - Rough rear" {
+                turn_rough { tool: od_rough, profile: od_rear, doc: 1mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 150 m/min, feed: 0.2 mm/rev, coolant: flood }
+              }
+            }
+        "#;
+        let res = compile_program_with_options(src, Some("syntec_22ta"), None, None, Some(true));
+        assert!(res.ok, "{}", res.validation.format_human());
+        let opt = res.optimization.as_ref().expect("optimization summary");
+        assert_eq!(
+            opt.reordered_ops, 0,
+            "S4 (rear turn_rough) MUST NOT be hoisted ahead of S2 (turn_finish) or S3 (relief groove)!"
+        );
+        assert_eq!(opt.tool_changes_before, 4);
+        assert_eq!(opt.tool_changes_after, 4);
     }
 }

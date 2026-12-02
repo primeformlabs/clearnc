@@ -1527,7 +1527,9 @@ export class ClearNCStudioElement extends HTMLElement {
     if (opt.policy === 'strict') {
       this.optPillEl.classList.add('is-strict');
       this.optPillEl.textContent = `Tool order: Strict (${after} change${after === 1 ? '' : 's'})`;
-      this.optMetaEl.textContent = 'Original feature-by-feature order';
+      this.optMetaEl.textContent = this._optimizeToolChanges
+        ? 'Locked by program (tool_order: strict)'
+        : 'Original feature-by-feature order';
     } else if (saved > 0) {
       this.optPillEl.classList.add('is-saved');
       this.optPillEl.textContent = `Tool changes: ${before} → ${after} (-${saved}, saved ${formatCycleTime(savedSec)})`;
