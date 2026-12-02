@@ -197,8 +197,8 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   const type = LATHE_TYPE_SET.has(raw.type || raw.category) ? (raw.type || raw.category) : 'od_turn';
   const toolNum = toIntInRange(raw.tool_number ?? raw.station, 1, 99, fallbackIndex);
   const lengthOffset = toIntInRange(raw.length_offset_number, 1, 99, toolNum);
-  const hand = raw.hand === 'left' ? 'left' : raw.hand === 'neutral' ? 'neutral' : 'right';
-  const mounting = raw.mounting === 'upright' ? 'upright' : 'inverted';
+  const hand = raw.hand === 'right' ? 'right' : raw.hand === 'neutral' ? 'neutral' : 'left';
+  const mounting = raw.mounting === 'inverted' ? 'inverted' : 'upright';
   const isCenterline = type === 'center_drill' || type === 'twist_drill' || type === 'tap';
   const isInternal = type === 'id_bore' || type === 'id_groove' || type === 'id_thread';
   const isGrooveOrPart = type === 'od_groove' || type === 'id_groove' || type === 'part_off';
@@ -385,16 +385,16 @@ export function createDefaultToolCribs(now = Date.now()) {
   ].map((t, i) => sanitizeMillTool(t, i + 1));
 
   const latheTools = [
-    { assembly_id: 'OD-CNMG', name: 'CNMG 120408 OD Rougher (80°)', type: 'od_turn', tool_number: 1, length_offset_number: 1, nose_rad_mm: 0.8, hand: 'right', tip_direction: 3, nose_comp: true },
-    { assembly_id: 'OD-DNMG', name: 'DNMG 150604 OD Finisher (55°)', type: 'od_turn', tool_number: 2, length_offset_number: 2, nose_rad_mm: 0.4, hand: 'right', tip_direction: 3, nose_comp: true },
-    { assembly_id: 'CD-3.15', name: 'Ø3.15×8mm 60° ISO Center Drill', type: 'center_drill', tool_number: 3, length_offset_number: 3, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 3.15, body_dia_mm: 8.0, pilot_len_mm: 3.15, angle_deg: 60, max_depth_mm: 10 },
-    { assembly_id: 'DR-12', name: 'Ø12.0mm Carbide Twist Drill', type: 'twist_drill', tool_number: 4, length_offset_number: 4, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 12.0, angle_deg: 118, max_depth_mm: 72 },
-    { assembly_id: 'ID-CCMT', name: 'Ø14mm CCMT 09T304 Boring Bar', type: 'id_bore', tool_number: 5, length_offset_number: 5, nose_rad_mm: 0.4, hand: 'right', tip_direction: 2, nose_comp: true, min_bore_mm: 16, max_reach_mm: 70 },
-    { assembly_id: 'GRV-OD3', name: '3.0mm OD Grooving Blade', type: 'od_groove', tool_number: 6, length_offset_number: 6, nose_rad_mm: 0.2, hand: 'right', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 18 },
-    { assembly_id: 'GRV-ID2', name: '2.0mm ID Grooving Bar', type: 'id_groove', tool_number: 7, length_offset_number: 7, nose_rad_mm: 0.15, hand: 'right', tip_direction: 2, nose_comp: false, min_bore_mm: 18, max_reach_mm: 50, width_mm: 2.0, max_depth_mm: 6 },
-    { assembly_id: 'THD-OD60', name: '60° Metric ISO OD Threading', type: 'od_thread', tool_number: 8, length_offset_number: 8, nose_rad_mm: 0.15, hand: 'right', tip_direction: 3, nose_comp: false },
-    { assembly_id: 'TAP-M10', name: 'M10x1.5 Rigid Axial Tap', type: 'tap', tool_number: 9, length_offset_number: 9, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 10.0, pitch_mm: 1.5, max_depth_mm: 40 },
-    { assembly_id: 'PART-3', name: '3.0mm Part-Off Blade', type: 'part_off', tool_number: 10, length_offset_number: 10, nose_rad_mm: 0.2, hand: 'right', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 38 },
+    { assembly_id: 'OD-CNMG', name: 'PCLNL CNMG 120408 OD Rougher (80°)', type: 'od_turn', tool_number: 1, length_offset_number: 1, nose_rad_mm: 0.8, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: true },
+    { assembly_id: 'OD-DNMG', name: 'PDJNL DNMG 150604 OD Finisher (55°)', type: 'od_turn', tool_number: 2, length_offset_number: 2, nose_rad_mm: 0.4, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: true },
+    { assembly_id: 'CD-3.15', name: 'Ø3.15×8mm 60° ISO Center Drill', type: 'center_drill', tool_number: 3, length_offset_number: 3, nose_rad_mm: 0, hand: 'neutral', mounting: 'upright', tip_direction: 7, nose_comp: false, diameter_mm: 3.15, body_dia_mm: 8.0, pilot_len_mm: 3.15, angle_deg: 60, max_depth_mm: 10 },
+    { assembly_id: 'DR-12', name: 'Ø12.0mm Carbide Twist Drill', type: 'twist_drill', tool_number: 4, length_offset_number: 4, nose_rad_mm: 0, hand: 'neutral', mounting: 'upright', tip_direction: 7, nose_comp: false, diameter_mm: 12.0, angle_deg: 118, max_depth_mm: 72 },
+    { assembly_id: 'ID-CCMT', name: 'Ø14mm SCLCL CCMT 09T304 Boring Bar', type: 'id_bore', tool_number: 5, length_offset_number: 5, nose_rad_mm: 0.4, hand: 'left', mounting: 'upright', tip_direction: 2, nose_comp: true, min_bore_mm: 16, max_reach_mm: 70 },
+    { assembly_id: 'GRV-OD3', name: '3.0mm OD Grooving Blade', type: 'od_groove', tool_number: 6, length_offset_number: 6, nose_rad_mm: 0.2, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 18 },
+    { assembly_id: 'GRV-ID2', name: '2.0mm ID Grooving Bar', type: 'id_groove', tool_number: 7, length_offset_number: 7, nose_rad_mm: 0.15, hand: 'left', mounting: 'upright', tip_direction: 2, nose_comp: false, min_bore_mm: 18, max_reach_mm: 50, width_mm: 2.0, max_depth_mm: 6 },
+    { assembly_id: 'THD-OD60', name: '60° Metric ISO OD Threading', type: 'od_thread', tool_number: 8, length_offset_number: 8, nose_rad_mm: 0.15, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: false },
+    { assembly_id: 'TAP-M10', name: 'M10x1.5 Rigid Axial Tap', type: 'tap', tool_number: 9, length_offset_number: 9, nose_rad_mm: 0, hand: 'neutral', mounting: 'upright', tip_direction: 7, nose_comp: false, diameter_mm: 10.0, pitch_mm: 1.5, max_depth_mm: 40 },
+    { assembly_id: 'PART-3', name: '3.0mm Part-Off Blade', type: 'part_off', tool_number: 10, length_offset_number: 10, nose_rad_mm: 0.2, hand: 'left', mounting: 'upright', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 38 },
   ].map((t, i) => sanitizeLatheTool(t, i + 1));
 
   return [
@@ -491,7 +491,7 @@ export function createDefaultSetupPresets() {
       lathe: {
         chuck_type: 'hard_jaws', // 'hard_jaws' | 'soft_jaws' | 'collet_chuck'
         turret_position: 'rear_slant', // 'rear_slant' | 'front_flat'
-        tool_mounting: 'inverted', // 'inverted' (M03) | 'upright' (M04 on rear slant)
+        tool_mounting: 'upright', // 'upright' (M04 on rear slant, LH tools) | 'inverted' (M03 on rear slant, RH tools)
         min_grip_mm: 20,
         jaw_face_clearance_mm: 3,
         min_dia_mm: 10,
@@ -555,7 +555,7 @@ export function sanitizeSetupPresets(raw = {}) {
           ? whLathe.chuck_type
           : def.workholding.lathe.chuck_type,
         turret_position: whLathe.turret_position === 'front_flat' ? 'front_flat' : 'rear_slant',
-        tool_mounting: whLathe.tool_mounting === 'upright' ? 'upright' : 'inverted',
+        tool_mounting: whLathe.tool_mounting === 'inverted' ? 'inverted' : 'upright',
         min_grip_mm: toPosNum(whLathe.min_grip_mm, def.workholding.lathe.min_grip_mm),
         jaw_face_clearance_mm: toNonNegNum(whLathe.jaw_face_clearance_mm, def.workholding.lathe.jaw_face_clearance_mm),
         min_dia_mm: toPosNum(whLathe.min_dia_mm, def.workholding.lathe.min_dia_mm),

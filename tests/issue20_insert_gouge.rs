@@ -404,7 +404,7 @@ program "Upright_M04_Check" {
 }
 stock { form: round_bar, dia: 40mm, stick_out: 50mm }
 tools {
-  tool od_upright { type: od_turn, insert: "VNMG160404", hand: right, mounting: upright, nose_rad: 0.4mm, approach: 93deg }
+  tool od_upright { type: od_turn, insert: "VNMG160404", hand: left, mounting: upright, nose_rad: 0.4mm, approach: 93deg }
 }
 profile shaft (side: od) {
   start dia 0mm,  z 0mm
