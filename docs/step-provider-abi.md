@@ -166,9 +166,17 @@ pub unsafe extern "C" fn step_to_nc_eval(
   "resolution": "standard",
   "include_simulation": false,
   "include_geom_verify": false,
-  "split_lathe_setups": false
+  "split_lathe_setups": false,
+  "preview_only": false,
+  "include_cad_mesh": true,
+  "mesh_deflection_mm": null
 }
 ```
+
+### Optional `v0.2.0` 3D Preview & Target CAD Overlay Request Fields
+- `preview_only?: boolean` — When `true`, parse the STEP solid, compute `classification_summary` + `process_family`, and return `cad_mesh` (`frame: "raw_step"`, `clearnc_source: ""`) without running CAM planning so Studio can render an interactive 3D preview inside the Import modal immediately on drop.
+- `include_cad_mesh?: boolean` — When `true` on full generation, return `cad_mesh` transformed into the exact ClearNC Op 1 machining datum frame (`frame: "op1_datum"`) so Studio can overlay the translucent target STEP solid onto the 3D machined simulation.
+- `mesh_deflection_mm?: number` — Optional chordal tessellation deflection hint in mm (omit for adaptive lightweight default).
 
 ### Explicit `stock_override` Variants
 
@@ -196,10 +204,30 @@ pub unsafe extern "C" fn step_to_nc_eval(
   },
   "clearnc_source": "clearnc v1\nprogram \"bracket\" { ... }",
   "estimated_cycle_seconds": 142.5,
+  "cad_mesh": {
+    "format": "indexed_f32_le_b64",
+    "positions_f32_b64": "<base64 LE f32[vertex_count * 3] in mm>",
+    "normals_f32_b64": "<base64 LE f32[vertex_count * 3]>",
+    "indices_u32_b64": "<base64 LE u32[triangle_count * 3]>",
+    "edges_f32_b64": "<optional base64 LE f32[edge_segment_count * 6]>",
+    "vertex_count": 24,
+    "triangle_count": 12,
+    "edge_segment_count": 12,
+    "bbox_mm": { "min": [-50, -30, -22], "max": [50, 30, -2] },
+    "dimensions_mm": { "x": 100, "y": 60, "z": 20 },
+    "frame": "op1_datum",
+    "units": "mm",
+    "coordinate_convention": "mill_op1_workpiece"
+  },
   "warnings": [],
   "errors": []
 }
 ```
+
+#### `cad_mesh` Coordinate-Frame Conventions
+- `frame: "raw_step"`, `coordinate_convention: "raw_step_mm"` — Raw STEP coordinates in mm (returned on `preview_only: true`); Studio centers on `bbox_mm` midpoint for pre-generation preview orbit.
+- `frame: "op1_datum"`, `coordinate_convention: "mill_op1_workpiece"` — Exact ClearNC 3-axis Op 1 datum (`X`/`Y` centered on Op 1 stock, `Z = 0` at stock top face, part extending into `-Z`).
+- `frame: "op1_datum"`, `coordinate_convention: "lathe_op1_spindle_z"` — Exact ClearNC lathe Op 1 datum (spindle centerline along `Z`, front face at `Z = 0`, part in `[-L, 0]`); Studio maps `(x, y, z) -> (z, x, y)` automatically to overlay 1:1 on the 3D revolved cutaway bar.
 
 Providers may also optionally return `compiled_gcode`, `setups_nc`, `source_map`, `validation`, `gcode_verification`, or `simulation`. ClearNC Studio always treats `clearnc_source` as the primary editable artifact, saves it to **My Programs**, applies the active Tool Crib's decoupled `T`/`H`/`D` `tool_offsets`, and runs Studio's own local `clearnc.wasm` static safety validator, 3D CAD/voxel crash simulator, `CNC-GC06` finished-part gouge verifier, and native controller G-code post-processor.
 

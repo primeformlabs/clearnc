@@ -18,6 +18,10 @@ import {
   createDefaultSetupPresets,
   isLatheFlavor,
 } from './clearnc-tooling.js?v=0.15.0';
+import {
+  encodeFloat32LEBase64,
+  encodeUint32LEBase64,
+} from './clearnc-step-preview.js?v=0.15.0';
 
 const assetQuery = new URL(import.meta.url).search;
 const textEncoder = new TextEncoder();
@@ -121,6 +125,9 @@ export function buildStepEvalRequest({
   resolution = 'standard',
   evaluationDepth = 'fast',
   splitLatheSetups = false,
+  previewOnly = false,
+  includeCadMesh = false,
+  meshDeflectionMm = null,
   providerOptions = null,
 } = {}) {
   const presets = createDefaultSetupPresets();
@@ -179,6 +186,10 @@ export function buildStepEvalRequest({
     include_geom_verify: fullEval,
     split_lathe_setups: Boolean(splitLatheSetups),
   };
+
+  if (previewOnly) req.preview_only = true;
+  if (includeCadMesh) req.include_cad_mesh = true;
+  if (Number(meshDeflectionMm) > 0) req.mesh_deflection_mm = Number(meshDeflectionMm);
 
   if (providerOptions && typeof providerOptions === 'object' && Object.keys(providerOptions).length > 0) {
     req.provider_options = providerOptions;
@@ -513,9 +524,90 @@ setup "Op 1 - Top Features from STEP" (axis: +Z) {
       }
 
       checkAbort();
-      onProgress?.('done', 'Generated ClearNC program');
+      onProgress?.('done', request?.preview_only ? 'Preview mesh ready' : 'Generated ClearNC program');
 
-      return {
+      const buildMockBoxMesh = (sx, sy, sz, zMin, frame, convention) => {
+        const hx = sx * 0.5, hy = sy * 0.5, zMax = zMin + sz;
+        const pos = new Float32Array([
+          // +Z top
+          -hx,-hy,zMax,  hx,-hy,zMax,  hx,hy,zMax,  -hx,hy,zMax,
+          // -Z bottom
+          -hx,hy,zMin,   hx,hy,zMin,   hx,-hy,zMin, -hx,-hy,zMin,
+          // +Y back
+          -hx,hy,zMin,  -hx,hy,zMax,   hx,hy,zMax,   hx,hy,zMin,
+          // -Y front
+          -hx,-hy,zMax, -hx,-hy,zMin,  hx,-hy,zMin,  hx,-hy,zMax,
+          // +X right
+           hx,-hy,zMin,  hx,hy,zMin,   hx,hy,zMax,   hx,-hy,zMax,
+          // -X left
+          -hx,hy,zMin,  -hx,-hy,zMin, -hx,-hy,zMax, -hx,hy,zMax,
+        ]);
+        const norm = new Float32Array([
+          0,0,1, 0,0,1, 0,0,1, 0,0,1,
+          0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+          0,1,0, 0,1,0, 0,1,0, 0,1,0,
+          0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0,
+          1,0,0, 1,0,0, 1,0,0, 1,0,0,
+          -1,0,0, -1,0,0, -1,0,0, -1,0,0,
+        ]);
+        const idx = new Uint32Array([
+          0,1,2, 0,2,3,  4,5,6, 4,6,7,  8,9,10, 8,10,11,
+          12,13,14, 12,14,15,  16,17,18, 16,18,19,  20,21,22, 20,22,23,
+        ]);
+        const edges = new Float32Array([
+          -hx,-hy,zMin, hx,-hy,zMin,  hx,-hy,zMin, hx,hy,zMin,  hx,hy,zMin, -hx,hy,zMin,  -hx,hy,zMin, -hx,-hy,zMin,
+          -hx,-hy,zMax, hx,-hy,zMax,  hx,-hy,zMax, hx,hy,zMax,  hx,hy,zMax, -hx,hy,zMax,  -hx,hy,zMax, -hx,-hy,zMax,
+          -hx,-hy,zMin,-hx,-hy,zMax,  hx,-hy,zMin, hx,-hy,zMax, hx,hy,zMin, hx,hy,zMax,   -hx,hy,zMin,-hx,hy,zMax,
+        ]);
+        return {
+          format: 'indexed_f32_le_b64',
+          positions_f32_b64: encodeFloat32LEBase64(pos),
+          normals_f32_b64: encodeFloat32LEBase64(norm),
+          indices_u32_b64: encodeUint32LEBase64(idx),
+          edges_f32_b64: encodeFloat32LEBase64(edges),
+          vertex_count: 24,
+          triangle_count: 12,
+          edge_segment_count: 12,
+          bbox_mm: { min: [-hx, -hy, zMin], max: [hx, hy, zMax] },
+          dimensions_mm: { x: sx, y: sy, z: sz },
+          frame,
+          units: 'mm',
+          coordinate_convention: convention,
+        };
+      };
+
+      const wantMesh = Boolean(request?.preview_only || request?.include_cad_mesh);
+      let cadMesh = null;
+      if (wantMesh) {
+        if (family === 'lathe') {
+          const barDia = Math.max(24, Math.min(120, Number(stock?.diameter_mm) || 40));
+          const stickout = Math.max(45, Math.min(120, Number(stock?.stickout_mm) || 75));
+          const zBack = Math.round(stickout * 0.68 * 10) / 10;
+          const od2 = Math.round(barDia * 0.88 * 10) / 10;
+          cadMesh = buildMockBoxMesh(
+            od2,
+            od2,
+            zBack,
+            request?.preview_only ? 0 : -zBack,
+            request?.preview_only ? 'raw_step' : 'op1_datum',
+            request?.preview_only ? 'raw_step_mm' : 'lathe_op1_spindle_z'
+          );
+        } else {
+          const sx = Math.max(80, Math.min(400, Number(stock?.x_mm) || 120));
+          const sy = Math.max(60, Math.min(300, Number(stock?.y_mm) || 80));
+          const sz = Math.max(20, Math.min(100, Number(stock?.z_mm) || 26));
+          cadMesh = buildMockBoxMesh(
+            sx - 4,
+            sy - 4,
+            sz - 4,
+            request?.preview_only ? 0 : -(sz - 2),
+            request?.preview_only ? 'raw_step' : 'op1_datum',
+            request?.preview_only ? 'raw_step_mm' : 'mill_op1_workpiece'
+          );
+        }
+      }
+
+      const resp = {
         ok: true,
         process_family: family,
         part_name: partName,
@@ -527,11 +619,13 @@ setup "Op 1 - Top Features from STEP" (axis: +Z) {
           confidence,
           source: 'mock_provider',
         },
-        clearnc_source: clearncSource,
-        estimated_cycle_seconds: estCycle,
-        warnings,
+        clearnc_source: request?.preview_only ? '' : clearncSource,
+        estimated_cycle_seconds: request?.preview_only ? null : estCycle,
+        warnings: request?.preview_only ? [] : warnings,
         errors: [],
       };
+      if (cadMesh) resp.cad_mesh = cadMesh;
+      return resp;
     },
   };
 }
@@ -847,6 +941,26 @@ export class ClearNCStepProviderClient {
       { onProgress }
     );
     return res;
+  }
+
+  /**
+   * Fast pre-generation 3D preview (`preview_only: true` on v0.2.0+ providers).
+   * Returns classification + `cad_mesh` without running full CAM planning.
+   */
+  async previewStep(stepBytes, { partName = 'part', meshDeflectionMm = null } = {}, { onProgress } = {}) {
+    const cleanPart =
+      String(partName || 'part')
+        .replace(/^.*[\\/]/, '')
+        .replace(/\.(step|stp)$/i, '')
+        .trim() || 'part';
+    const req = {
+      part_name: cleanPart,
+      preview_only: true,
+    };
+    if (Number(meshDeflectionMm) > 0) {
+      req.mesh_deflection_mm = Number(meshDeflectionMm);
+    }
+    return this.evaluateStep(stepBytes, req, { onProgress });
   }
 
   /**

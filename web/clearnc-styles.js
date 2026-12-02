@@ -3436,6 +3436,89 @@ export const STUDIO_CSS = /* css */ `
   width: min(740px, 96vw);
   max-height: 90vh;
 }
+.tc-step-modal.tc-step-modal-wide {
+  width: min(1040px, 96vw);
+}
+.tc-step-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.92fr) minmax(340px, 1.25fr);
+  gap: 12px;
+  align-items: start;
+}
+.tc-step-config-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tc-step-preview-panel {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tc-step-preview-head {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tc-preview-cams {
+  display: inline-flex;
+  gap: 4px;
+}
+.tc-step-preview-stage {
+  position: relative;
+  height: 290px;
+  background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--bg-surface) 92%, var(--accent) 8%), var(--bg-app));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.tc-step-preview-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+.tc-step-preview-canvas:active {
+  cursor: grabbing;
+}
+.tc-preview-overlay {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.tc-preview-hint {
+  position: absolute;
+  right: 8px;
+  bottom: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+  background: color-mix(in srgb, var(--bg-app) 76%, transparent);
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.tc-step-preview-foot {
+  padding: 7px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .tc-modal-body {
   overflow-y: auto;
   max-height: calc(90vh - 106px);
@@ -3882,6 +3965,7 @@ export const STUDIO_CSS = /* css */ `
 
 @media (max-width: 860px) {
   .tc-workspace-split.has-editor,
+  .tc-step-layout,
   .tc-two-col,
   .tc-grid-3,
   .tc-grid-4 {

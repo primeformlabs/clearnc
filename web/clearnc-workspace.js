@@ -27,7 +27,7 @@ export const WORKSPACE_DB_VERSION = 2;
 export const WORKSPACE_BACKUP_SCHEMA = 'clearnc-workspace-v1';
 export const STEP_PROVIDER_STORAGE_KEY = 'clearnc-step-provider-config';
 export const DEFAULT_STEP_PROVIDER_URL =
-  'https://cdn.primeform.in/step-provider/v0.1.0/clearnc-step-provider.wasm';
+  'https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm';
 
 const VALID_FLAVORS = new Set(['mill_3axis', 'mill_5axis', 'lathe', 'mill_turn']);
 const VALID_PICKUP_MODES = new Set(['manual', 'guided_macro', 'probe']);

@@ -20,6 +20,7 @@ import {
 } from './clearnc-tooling.js?v=0.15.0';
 import { downloadTextFile } from './clearnc-workspace.js?v=0.15.0';
 import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.15.0';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.15.0';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -643,7 +644,7 @@ export function openToolsAndSetupModal(
           <div class="tc-section-head">Option 1 &mdash; External HTTPS WebAssembly Provider URL</div>
           <p class="tc-hint">Point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI (<code>alloc</code>, <code>free</code>, <code>result_ptr</code>, <code>result_len</code>, <code>step_to_nc_eval</code>). Strictly lazy-loaded on first STEP import.</p>
           <div class="tc-inline-row">
-            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="https://cdn.primeform.in/step-provider/v0.1.0/clearnc-step-provider.wasm" />
+            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm" />
             <button type="button" class="btn btn-primary" data-prov-action="save-url">Save URL</button>
             <button type="button" class="btn" data-prov-action="save-verify-url"${verifyingProvider ? ' disabled' : ''}>Save &amp; Verify</button>
           </div>
@@ -1173,6 +1174,7 @@ export function openStepImportModal(
     resolution: presets.generation.resolution || 'standard',
     splitLatheSetups: Boolean(presets.generation.splitLatheSetups),
     evaluationDepth: presets.generation.evaluationDepth || 'fast',
+    includeCadMesh: true,
   };
 
   let running = false;
@@ -1180,6 +1182,11 @@ export function openStepImportModal(
   let elapsedMs = 0;
   let elapsedTimer = null;
   let errorMsg = '';
+  let previewCtrl = null;
+  let previewStatus = 'idle'; // 'idle' | 'loading' | 'ready' | 'unavailable' | 'error'
+  let previewMsg = '';
+  let previewData = null; // { cad_mesh, process_family, classification_summary, elapsedMs }
+  let modalClosed = false;
 
   const backdrop = document.createElement('div');
   backdrop.className = 'studio-modal-backdrop cnc-step-backdrop';
@@ -1194,7 +1201,16 @@ export function openStepImportModal(
     }
   };
 
+  const destroyPreview = () => {
+    if (previewCtrl) {
+      previewCtrl.destroy();
+      previewCtrl = null;
+    }
+  };
+
   const close = () => {
+    modalClosed = true;
+    destroyPreview();
     if (running) {
       providerClient.cancel();
       running = false;
@@ -1202,6 +1218,55 @@ export function openStepImportModal(
     stopTimer();
     backdrop.remove();
     document.removeEventListener('keydown', onKeyDown);
+  };
+
+  const loadPreview = async () => {
+    const status = providerClient.getStatusSummary();
+    if (!status.configured) {
+      previewStatus = 'idle';
+      previewData = null;
+      previewMsg = '';
+      render();
+      return;
+    }
+    previewStatus = 'loading';
+    previewMsg = 'Loading 3D STEP preview...';
+    previewData = null;
+    render();
+    const t0 = Date.now();
+    try {
+      const resp = await providerClient.previewStep(
+        file.bytes,
+        { partName: file.name },
+        {
+          onProgress: (_stage, msg) => {
+            if (modalClosed || running) return;
+            previewMsg = msg;
+            const el = backdrop.querySelector('[data-el="step-preview-status"]');
+            if (el) el.textContent = msg;
+          },
+        }
+      );
+      if (modalClosed) return;
+      if (resp && resp.cad_mesh && (resp.cad_mesh.positions_f32_b64 || resp.cad_mesh.pos_f32_b64)) {
+        previewStatus = 'ready';
+        previewData = {
+          cad_mesh: resp.cad_mesh,
+          process_family: resp.process_family || null,
+          classification_summary: resp.classification_summary || null,
+          elapsedMs: Date.now() - t0,
+        };
+      } else {
+        previewStatus = 'unavailable';
+        previewMsg = '3D preview mesh is not returned by this provider version — click Generate to plan directly.';
+      }
+    } catch (err) {
+      if (modalClosed) return;
+      if (running) return; // User clicked Generate while preview was still running
+      previewStatus = 'error';
+      previewMsg = err?.message || '3D STEP preview failed.';
+    }
+    if (!modalClosed) render();
   };
 
   const onKeyDown = (e) => {
@@ -1257,8 +1322,21 @@ export function openStepImportModal(
       ? `${LATHE_CHUCK_TYPES.find((c) => c.id === latestPresets.workholding.lathe.chuck_type)?.label || '3-Jaw Chuck'} · grip ≥ ${latestPresets.workholding.lathe.min_grip_mm}mm${latestPresets.workholding.lathe.tailstock_enabled ? ' · Tailstock ON' : ''}`
       : `${MILL_WORKHOLDING_TYPES.find((w) => w.id === latestPresets.workholding.mill.type)?.label || 'Hard Vise'} · parallels ${latestPresets.workholding.mill.parallels_height_mm}mm`;
 
+    const dims = previewData?.cad_mesh?.dimensions_mm || null;
+    const dimText = dims
+      ? `${Number(dims.x || 0).toFixed(1)} × ${Number(dims.y || 0).toFixed(1)} × ${Number(dims.z || 0).toFixed(1)} mm`
+      : '';
+    const triCount = previewData?.cad_mesh?.triangle_count || 0;
+    const detFamily = previewData?.process_family;
+    const detConf = previewData?.classification_summary?.confidence;
+    const detLabel = detFamily
+      ? `${typeof detConf === 'number' ? `${Math.round(detConf * 100)}% · ` : ''}${detFamily === 'lathe' ? 'CNC Lathe' : '3-Axis Mill'}`
+      : '';
+
+    destroyPreview();
+
     backdrop.innerHTML = `
-      <div class="studio-modal tc-step-modal">
+      <div class="studio-modal tc-step-modal tc-step-modal-wide">
         <div class="studio-modal-head">
           <span>Import STEP CAD &rarr; ClearNC Program</span>
           <button type="button" class="ws-act-btn" data-step-close aria-label="Close"${running ? ' disabled' : ''}>&times;</button>
@@ -1268,7 +1346,7 @@ export function openStepImportModal(
           <div class="tc-step-file-card">
             <div>
               <div class="tc-step-file-name">${escapeHtml(file.name)}</div>
-              <div class="tc-step-file-meta">STEP 3D CAD Model &middot; ${formatBytes(file.size)}</div>
+              <div class="tc-step-file-meta">STEP 3D CAD Model &middot; ${formatBytes(file.size)}${dimText ? ` &middot; ${escapeHtml(dimText)}` : ''}</div>
             </div>
             <div class="tc-step-prov-pill${status.configured ? ' is-ready' : ' is-missing'}">
               <span class="tc-dot${status.configured ? ' is-ok' : ''}"></span>
@@ -1300,136 +1378,185 @@ export function openStepImportModal(
               : ''
           }
 
-          <div class="tc-form-grid tc-grid-2">
-            <label class="tc-field">
-              <span>Machining Process</span>
-              <select data-step-field="processOverride"${running ? ' disabled' : ''}>
-                <option value="auto"${state.processOverride === 'auto' ? ' selected' : ''}>Auto-Detect from STEP Geometry</option>
-                <option value="mill_3axis"${state.processOverride === 'mill_3axis' ? ' selected' : ''}>3-Axis Vertical Milling</option>
-                <option value="lathe"${state.processOverride === 'lathe' ? ' selected' : ''}>CNC Lathe Turning</option>
-              </select>
-            </label>
-
-            <label class="tc-field">
-              <span>Target Machine &amp; Controller</span>
-              <select data-step-field="controller"${running ? ' disabled' : ''}>
-                ${elig
-                  .map(
-                    (m) =>
-                      `<option value="${escapeHtml(m.id)}"${m.id === state.controller ? ' selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.flavor)})</option>`
-                  )
-                  .join('')}
-              </select>
-            </label>
-
-            <label class="tc-field">
-              <span>Material Family</span>
-              <select data-step-field="materialFamily"${running ? ' disabled' : ''}>
-                ${MATERIAL_PRESETS.map(
-                  (m) => `<option value="${m.family}"${m.family === state.materialFamily ? ' selected' : ''}>${escapeHtml(m.label)}</option>`
-                ).join('')}
-              </select>
-            </label>
-
-            <label class="tc-field">
-              <span>Alloy Grade</span>
-              <select data-step-field="materialGrade"${running ? ' disabled' : ''}>
-                ${matFam.grades
-                  .map(
-                    (g) => `<option value="${escapeHtml(g.id)}"${g.id === state.materialGrade ? ' selected' : ''}>${escapeHtml(g.label)}</option>`
-                  )
-                  .join('')}
-              </select>
-            </label>
-
-            <div class="tc-field">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span>Active Tool Crib (${activeCrib?.tools?.length || 0} tools)</span>
-                <button type="button" class="ws-mini-btn" data-step-action="edit-tools"${running ? ' disabled' : ''}>Edit Tools…</button>
+          <div class="tc-step-layout">
+            <div class="tc-step-preview-panel">
+              <div class="tc-step-preview-head">
+                <span class="tc-section-head">3D STEP Preview</span>
+                ${
+                  previewStatus === 'ready'
+                    ? `
+                      <div class="tc-preview-cams">
+                        <button type="button" class="ws-mini-btn" data-prev-cam="iso">Iso</button>
+                        <button type="button" class="ws-mini-btn" data-prev-cam="top">Top</button>
+                        <button type="button" class="ws-mini-btn" data-prev-cam="front">Front</button>
+                        <button type="button" class="ws-mini-btn" data-prev-cam="side">Side</button>
+                      </div>
+                    `
+                    : ''
+                }
               </div>
-              <select data-step-field="cribId"${running ? ' disabled' : ''}>
-                ${cribs
-                  .map(
-                    (c) =>
-                      `<option value="${escapeHtml(c.id)}"${c.id === state.cribId ? ' selected' : ''}>${escapeHtml(c.name)} (${c.tools.length})</option>`
-                  )
-                  .join('')}
-              </select>
-            </div>
-
-            <div class="tc-field">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span>Stock &amp; Workholding Preset</span>
-                <button type="button" class="ws-mini-btn" data-step-action="edit-setup"${running ? ' disabled' : ''}>Edit Presets…</button>
+              <div class="tc-step-preview-stage">
+                <canvas class="tc-step-preview-canvas" data-el="step-preview-canvas"${previewStatus === 'ready' ? '' : ' style="display:none;"'}></canvas>
+                ${
+                  previewStatus === 'loading'
+                    ? `<div class="tc-preview-overlay"><span class="tc-spinner"></span><span data-el="step-preview-status">${escapeHtml(previewMsg || 'Loading 3D STEP preview...')}</span></div>`
+                    : previewStatus === 'ready'
+                      ? `<div class="tc-preview-hint">Drag to orbit &middot; Scroll to zoom</div>`
+                      : previewStatus === 'unavailable' || previewStatus === 'error'
+                        ? `<div class="tc-preview-overlay tc-preview-msg">${escapeHtml(previewMsg)}</div>`
+                        : `<div class="tc-preview-overlay tc-preview-msg">Configure a STEP provider to preview the 3D CAD model.</div>`
+                }
               </div>
-              <div class="tc-inline-summary">${escapeHtml(whSummary)}</div>
+              <div class="tc-step-preview-foot">
+                ${
+                  previewStatus === 'ready'
+                    ? `
+                      ${detLabel ? `<span class="step-summary-pill">${escapeHtml(detLabel)}</span>` : ''}
+                      <span class="tc-geom-cell">${escapeHtml(dimText)}</span>
+                      <span class="tc-geom-cell">${triCount} tris &middot; ${(previewData.elapsedMs / 1000).toFixed(2)}s</span>
+                    `
+                    : `<span class="tc-geom-cell">Raw STEP B-Rep geometry preview</span>`
+                }
+              </div>
             </div>
-          </div>
 
-          <div class="tc-section-card" style="padding:10px 12px;">
-            <div class="tc-radio-row">
-              <label class="tc-check-label">
-                <input type="radio" name="step_stock_mode" value="auto"${state.stockMode !== 'explicit' ? ' checked' : ''}${running ? ' disabled' : ''} />
-                <span>Auto Stock (+${state.autoAllowanceMm}mm allowance)</span>
-              </label>
-              <label class="tc-check-label">
-                <input type="radio" name="step_stock_mode" value="explicit"${state.stockMode === 'explicit' ? ' checked' : ''}${running ? ' disabled' : ''} />
-                <span>Explicit Stock Override</span>
-              </label>
-            </div>
-            ${
-              state.stockMode === 'explicit'
-                ? isLatheFlavor(fl)
-                  ? `
-                    <div class="tc-form-grid tc-grid-3" style="margin-top:8px;">
-                      <label class="tc-field"><span>Bar Ø (mm)</span><input type="number" data-step-stock="bar_dia" min="4" step="1" value="${state.latheBar.dia_mm}"${running ? ' disabled' : ''} /></label>
-                      <label class="tc-field"><span>Length (mm)</span><input type="number" data-step-stock="bar_len" min="10" step="1" value="${state.latheBar.length_mm}"${running ? ' disabled' : ''} /></label>
-                      <label class="tc-field"><span>Stickout (mm)</span><input type="number" data-step-stock="bar_stickout" min="10" step="1" value="${state.latheBar.stickout_mm}"${running ? ' disabled' : ''} /></label>
-                    </div>
-                  `
-                  : `
-                    <div class="tc-form-grid tc-grid-3" style="margin-top:8px;">
-                      <label class="tc-field"><span>Block X (mm)</span><input type="number" data-step-stock="block_x" min="5" step="1" value="${state.millBlock.x_mm}"${running ? ' disabled' : ''} /></label>
-                      <label class="tc-field"><span>Block Y (mm)</span><input type="number" data-step-stock="block_y" min="5" step="1" value="${state.millBlock.y_mm}"${running ? ' disabled' : ''} /></label>
-                      <label class="tc-field"><span>Block Z (mm)</span><input type="number" data-step-stock="block_z" min="2" step="1" value="${state.millBlock.z_mm}"${running ? ' disabled' : ''} /></label>
-                    </div>
-                  `
-                : ''
-            }
-          </div>
+            <div class="tc-step-config-col">
+              <div class="tc-form-grid tc-grid-2">
+                <label class="tc-field">
+                  <span>Machining Process</span>
+                  <select data-step-field="processOverride"${running ? ' disabled' : ''}>
+                    <option value="auto"${state.processOverride === 'auto' ? ' selected' : ''}>Auto-Detect from STEP Geometry</option>
+                    <option value="mill_3axis"${state.processOverride === 'mill_3axis' ? ' selected' : ''}>3-Axis Vertical Milling</option>
+                    <option value="lathe"${state.processOverride === 'lathe' ? ' selected' : ''}>CNC Lathe Turning</option>
+                  </select>
+                </label>
 
-          <div class="tc-section-card" style="padding:10px 12px;">
-            <div class="tc-section-head" style="margin-bottom:6px;">Generation Options</div>
-            <div class="tc-form-grid tc-grid-3">
-              <label class="tc-field">
-                <span>Program Number (<code>Oxxxx</code>)</span>
-                <input type="number" data-step-field="programNumber" min="1" max="99999" value="${state.programNumber}"${running ? ' disabled' : ''} />
-              </label>
-              <label class="tc-field">
-                <span>Simulation Resolution</span>
-                <select data-step-field="resolution"${running ? ' disabled' : ''}>
-                  <option value="draft"${state.resolution === 'draft' ? ' selected' : ''}>Draft (Fast)</option>
-                  <option value="standard"${state.resolution === 'standard' ? ' selected' : ''}>Standard</option>
-                  <option value="high"${state.resolution === 'high' ? ' selected' : ''}>High</option>
-                </select>
-              </label>
-              <label class="tc-field">
-                <span>Provider Eval Depth</span>
-                <select data-step-field="evaluationDepth"${running ? ' disabled' : ''}>
-                  <option value="fast"${state.evaluationDepth === 'fast' ? ' selected' : ''}>Fast (.cnc only &mdash; Studio verifies)</option>
-                  <option value="full"${state.evaluationDepth === 'full' ? ' selected' : ''}>Full (Include provider sim/verify)</option>
-                </select>
-              </label>
-            </div>
-            <div class="tc-radio-row" style="margin-top:8px;">
-              <label class="tc-check-label">
-                <input type="checkbox" data-step-check="optimizeToolChanges"${state.optimizeToolChanges ? ' checked' : ''}${running ? ' disabled' : ''} />
-                <span>Optimize Tool Changes</span>
-              </label>
-              <label class="tc-check-label">
-                <input type="checkbox" data-step-check="splitLatheSetups"${state.splitLatheSetups ? ' checked' : ''}${running ? ' disabled' : ''} />
-                <span>Split Op 1 / Op 2 Lathe Setups</span>
-              </label>
+                <label class="tc-field">
+                  <span>Target Machine &amp; Controller</span>
+                  <select data-step-field="controller"${running ? ' disabled' : ''}>
+                    ${elig
+                      .map(
+                        (m) =>
+                          `<option value="${escapeHtml(m.id)}"${m.id === state.controller ? ' selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.flavor)})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </label>
+
+                <label class="tc-field">
+                  <span>Material Family</span>
+                  <select data-step-field="materialFamily"${running ? ' disabled' : ''}>
+                    ${MATERIAL_PRESETS.map(
+                      (m) => `<option value="${m.family}"${m.family === state.materialFamily ? ' selected' : ''}>${escapeHtml(m.label)}</option>`
+                    ).join('')}
+                  </select>
+                </label>
+
+                <label class="tc-field">
+                  <span>Alloy Grade</span>
+                  <select data-step-field="materialGrade"${running ? ' disabled' : ''}>
+                    ${matFam.grades
+                      .map(
+                        (g) => `<option value="${escapeHtml(g.id)}"${g.id === state.materialGrade ? ' selected' : ''}>${escapeHtml(g.label)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </label>
+
+                <div class="tc-field">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>Active Tool Crib (${activeCrib?.tools?.length || 0} tools)</span>
+                    <button type="button" class="ws-mini-btn" data-step-action="edit-tools"${running ? ' disabled' : ''}>Edit Tools…</button>
+                  </div>
+                  <select data-step-field="cribId"${running ? ' disabled' : ''}>
+                    ${cribs
+                      .map(
+                        (c) =>
+                          `<option value="${escapeHtml(c.id)}"${c.id === state.cribId ? ' selected' : ''}>${escapeHtml(c.name)} (${c.tools.length})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="tc-field">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span>Stock &amp; Workholding Preset</span>
+                    <button type="button" class="ws-mini-btn" data-step-action="edit-setup"${running ? ' disabled' : ''}>Edit Presets…</button>
+                  </div>
+                  <div class="tc-inline-summary">${escapeHtml(whSummary)}</div>
+                </div>
+              </div>
+
+              <div class="tc-section-card" style="padding:10px 12px;">
+                <div class="tc-radio-row">
+                  <label class="tc-check-label">
+                    <input type="radio" name="step_stock_mode" value="auto"${state.stockMode !== 'explicit' ? ' checked' : ''}${running ? ' disabled' : ''} />
+                    <span>Auto Stock (+${state.autoAllowanceMm}mm allowance)</span>
+                  </label>
+                  <label class="tc-check-label">
+                    <input type="radio" name="step_stock_mode" value="explicit"${state.stockMode === 'explicit' ? ' checked' : ''}${running ? ' disabled' : ''} />
+                    <span>Explicit Stock Override</span>
+                  </label>
+                </div>
+                ${
+                  state.stockMode === 'explicit'
+                    ? isLatheFlavor(fl)
+                      ? `
+                        <div class="tc-form-grid tc-grid-3" style="margin-top:8px;">
+                          <label class="tc-field"><span>Bar Ø (mm)</span><input type="number" data-step-stock="bar_dia" min="4" step="1" value="${state.latheBar.dia_mm}"${running ? ' disabled' : ''} /></label>
+                          <label class="tc-field"><span>Length (mm)</span><input type="number" data-step-stock="bar_len" min="10" step="1" value="${state.latheBar.length_mm}"${running ? ' disabled' : ''} /></label>
+                          <label class="tc-field"><span>Stickout (mm)</span><input type="number" data-step-stock="bar_stickout" min="10" step="1" value="${state.latheBar.stickout_mm}"${running ? ' disabled' : ''} /></label>
+                        </div>
+                      `
+                      : `
+                        <div class="tc-form-grid tc-grid-3" style="margin-top:8px;">
+                          <label class="tc-field"><span>Block X (mm)</span><input type="number" data-step-stock="block_x" min="5" step="1" value="${state.millBlock.x_mm}"${running ? ' disabled' : ''} /></label>
+                          <label class="tc-field"><span>Block Y (mm)</span><input type="number" data-step-stock="block_y" min="5" step="1" value="${state.millBlock.y_mm}"${running ? ' disabled' : ''} /></label>
+                          <label class="tc-field"><span>Block Z (mm)</span><input type="number" data-step-stock="block_z" min="2" step="1" value="${state.millBlock.z_mm}"${running ? ' disabled' : ''} /></label>
+                        </div>
+                      `
+                    : ''
+                }
+              </div>
+
+              <div class="tc-section-card" style="padding:10px 12px;">
+                <div class="tc-section-head" style="margin-bottom:6px;">Generation Options</div>
+                <div class="tc-form-grid tc-grid-3">
+                  <label class="tc-field">
+                    <span>Program Number (<code>Oxxxx</code>)</span>
+                    <input type="number" data-step-field="programNumber" min="1" max="99999" value="${state.programNumber}"${running ? ' disabled' : ''} />
+                  </label>
+                  <label class="tc-field">
+                    <span>Simulation Resolution</span>
+                    <select data-step-field="resolution"${running ? ' disabled' : ''}>
+                      <option value="draft"${state.resolution === 'draft' ? ' selected' : ''}>Draft (Fast)</option>
+                      <option value="standard"${state.resolution === 'standard' ? ' selected' : ''}>Standard</option>
+                      <option value="high"${state.resolution === 'high' ? ' selected' : ''}>High</option>
+                    </select>
+                  </label>
+                  <label class="tc-field">
+                    <span>Provider Eval Depth</span>
+                    <select data-step-field="evaluationDepth"${running ? ' disabled' : ''}>
+                      <option value="fast"${state.evaluationDepth === 'fast' ? ' selected' : ''}>Fast (.cnc only &mdash; Studio verifies)</option>
+                      <option value="full"${state.evaluationDepth === 'full' ? ' selected' : ''}>Full (Include provider sim/verify)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="tc-radio-row" style="margin-top:8px;">
+                  <label class="tc-check-label">
+                    <input type="checkbox" data-step-check="optimizeToolChanges"${state.optimizeToolChanges ? ' checked' : ''}${running ? ' disabled' : ''} />
+                    <span>Optimize Tool Changes</span>
+                  </label>
+                  <label class="tc-check-label">
+                    <input type="checkbox" data-step-check="splitLatheSetups"${state.splitLatheSetups ? ' checked' : ''}${running ? ' disabled' : ''} />
+                    <span>Split Op 1 / Op 2 Lathe Setups</span>
+                  </label>
+                  <label class="tc-check-label">
+                    <input type="checkbox" data-step-check="includeCadMesh"${state.includeCadMesh ? ' checked' : ''}${running ? ' disabled' : ''} />
+                    <span>Show Target STEP CAD Overlay in 3D Viewer</span>
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1462,6 +1589,17 @@ export function openStepImportModal(
     `;
 
     bindEvents();
+
+    if (previewStatus === 'ready' && previewData?.cad_mesh) {
+      const canvas = backdrop.querySelector('[data-el="step-preview-canvas"]');
+      if (canvas) {
+        const theme = mountRoot?.getAttribute?.('data-theme') === 'light' ? 'light' : 'dark';
+        previewCtrl = new StepPreviewCanvas(canvas, { theme });
+        previewCtrl.setCadMesh(previewData.cad_mesh);
+        // Re-render on next animation frame after modal layout settles
+        requestAnimationFrame(() => previewCtrl?.render?.());
+      }
+    }
   }
 
   function bindEvents() {
@@ -1515,11 +1653,17 @@ export function openStepImportModal(
       });
     });
 
+    backdrop.querySelectorAll('[data-prev-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        previewCtrl?.setCameraPreset?.(btn.dataset.prevCam);
+      });
+    });
+
     backdrop.querySelectorAll('[data-step-action]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const act = btn.dataset.stepAction;
         if (act === 'open-provider') {
-          onOpenToolsModal?.('provider', effectiveFlavor(), () => render());
+          onOpenToolsModal?.('provider', effectiveFlavor(), () => loadPreview());
         } else if (act === 'edit-tools') {
           onOpenToolsModal?.('crib', effectiveFlavor(), () => render());
         } else if (act === 'edit-setup') {
@@ -1527,7 +1671,7 @@ export function openStepImportModal(
         } else if (act === 'enable-mock-inline') {
           await workspace.saveStepProviderConfig({ mode: 'mock' });
           onToast?.('Enabled Built-in Mock / Test STEP Provider');
-          render();
+          loadPreview();
         } else if (act === 'cancel-run') {
           providerClient.cancel();
         } else if (act === 'generate') {
@@ -1605,6 +1749,7 @@ export function openStepImportModal(
         resolution: state.resolution,
         evaluationDepth: state.evaluationDepth,
         splitLatheSetups: state.splitLatheSetups,
+        includeCadMesh: state.includeCadMesh,
       });
 
       const response = await providerClient.evaluateStep(file.bytes, request, {
@@ -1640,5 +1785,6 @@ export function openStepImportModal(
 
   render();
   mountRoot.appendChild(backdrop);
+  loadPreview();
   return { close };
 }

@@ -124,6 +124,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.workspace = new ClearNCWorkspace();
     this.stepProvider = new ClearNCStepProviderClient({ workspace: this.workspace });
     this._lastStepSummary = null;
+    this._stepCadMeshes = new Map(); // workspaceFileId -> cad_mesh
 
     this._mode = 'edit';
     this._theme = 'dark';
@@ -334,6 +335,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this.workspace.setActiveTab(null).catch(() => {});
     }
     this.exampleSelectEl.value = ex.id;
+    this.visualizer?.setTargetCadMesh?.(null);
     this.setSource(ex.source, { compile: true, keepHistory });
     this._restoreViewState(`ex:${ex.id}`);
     this._renderEditorTabs();
@@ -2886,6 +2888,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._exampleDirty = false;
     this._saveState = 'saved';
     this.exampleSelectEl.value = '';
+    this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(id) || null);
 
     // Restore per-file machine, pickupMode, and tool-batching settings cleanly
     this._controller = file.controller || '';
@@ -3264,6 +3267,13 @@ export class ClearNCStudioElement extends HTMLElement {
     this._optimizeToolChanges = request?.optimize_tool_changes !== false;
     this._syncOptimizeToggle();
 
+    if (response.cad_mesh && (response.cad_mesh.positions_f32_b64 || response.cad_mesh.pos_f32_b64)) {
+      this._stepCadMeshes.set(rec.id, response.cad_mesh);
+    } else {
+      this._stepCadMeshes.delete(rec.id);
+    }
+
+    const dims = response.cad_mesh?.dimensions_mm || null;
     this._lastStepSummary = {
       fileName: fileName || `${partBase}.step`,
       programName: rec.name,
@@ -3272,6 +3282,8 @@ export class ClearNCStudioElement extends HTMLElement {
       material: response.material || request?.material_grade || '',
       estimatedCycleSeconds: response.estimated_cycle_seconds ?? null,
       elapsedMs: elapsedMs || 0,
+      hasCadOverlay: Boolean(response.cad_mesh && (response.cad_mesh.positions_f32_b64 || response.cad_mesh.pos_f32_b64)),
+      dimensions: dims,
       warnings: Array.isArray(response.warnings) ? response.warnings : [],
       errors: Array.isArray(response.errors) ? response.errors : [],
     };
@@ -3303,10 +3315,16 @@ export class ClearNCStudioElement extends HTMLElement {
       s.estimatedCycleSeconds !== null && s.estimatedCycleSeconds !== undefined
         ? `Provider est. ${formatCycleTime(s.estimatedCycleSeconds)}`
         : '';
+    const dimBit =
+      s.dimensions && Number(s.dimensions.x) > 0
+        ? `${Number(s.dimensions.x).toFixed(1)}×${Number(s.dimensions.y).toFixed(1)}×${Number(s.dimensions.z).toFixed(1)} mm`
+        : '';
     const metaBits = [
       `Source: ${s.fileName}`,
+      dimBit ? `Part: ${dimBit}` : '',
       s.material ? `Material: ${s.material}` : '',
       cycStr,
+      s.hasCadOverlay ? 'Target CAD overlay ready' : '',
       s.elapsedMs ? `Planned in ${(s.elapsedMs / 1000).toFixed(2)}s` : '',
     ].filter(Boolean);
 

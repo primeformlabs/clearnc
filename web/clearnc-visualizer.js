@@ -13,6 +13,7 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
 } from './clearnc-cad.js?v=0.15.0';
+import { decodeStepCadMesh } from './clearnc-step-preview.js?v=0.15.0';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -105,6 +106,8 @@ void main() {
 const FRAG_SRC = `
 precision mediump float;
 
+uniform float uAlpha;
+
 varying vec3 vNorm;
 varying vec3 vColor;
 
@@ -127,7 +130,7 @@ void main() {
   float hemi = 0.36 + 0.10 * N.y;
   vec3 lit = vColor * (hemi + diff1 * 0.58 + diff2 * 0.24) + vec3(spec);
 
-  gl_FragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(clamp(lit, 0.0, 1.0), uAlpha);
 }
 `;
 
@@ -1467,6 +1470,8 @@ export class ClearNCVisualizer {
     this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
+    this.showTargetCad = true;
+    this.targetCadMesh = null;
     this.autoPause = true;
     this.focusedCollision = null;
     this._confirmedCheckpoints = new Set();
@@ -1522,6 +1527,11 @@ export class ClearNCVisualizer {
     this._glBaseVertexCount = 0;
     this._glBaseEdgeCount = 0;
     this._glBaseKey = '';
+    this._glOverlayVbo = null;
+    this._glOverlayEdgeVbo = null;
+    this._glOverlayVertexCount = 0;
+    this._glOverlayEdgeCount = 0;
+    this._glOverlayKey = '';
 
     this._buildDom();
     this._initWebGL();
@@ -1564,6 +1574,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
+            <button type="button" class="viz-btn active" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Toggle translucent target STEP CAD overlay (Op 1 datum)">Target CAD</button>
             <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
@@ -1613,6 +1624,7 @@ export class ClearNCVisualizer {
             <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
+            <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>Target STEP</span>
           </div>
 
           <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
@@ -1735,6 +1747,8 @@ export class ClearNCVisualizer {
       this._glFixtureEdgeVbo = gl.createBuffer();
       this._glBaseVbo = gl.createBuffer();
       this._glBaseEdgeVbo = gl.createBuffer();
+      this._glOverlayVbo = gl.createBuffer();
+      this._glOverlayEdgeVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -1746,6 +1760,7 @@ export class ClearNCVisualizer {
         uScaleSpan: gl.getUniformLocation(prog, 'uScaleSpan'),
         uPartRot: gl.getUniformLocation(prog, 'uPartRot'),
         uPartPivot: gl.getUniformLocation(prog, 'uPartPivot'),
+        uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
       };
       if (lineProg) {
         this._glLineLoc = {
@@ -1889,6 +1904,9 @@ export class ClearNCVisualizer {
         } else if (key === 'stock') {
           this.showStockGhost = !this.showStockGhost;
           btn.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'targetcad') {
+          this.showTargetCad = !this.showTargetCad;
+          btn.classList.toggle('active', this.showTargetCad);
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
@@ -2019,6 +2037,70 @@ export class ClearNCVisualizer {
     if (res && ['standard', 'high', 'ultra'].includes(res)) {
       this.resolution = res;
     }
+  }
+
+  setTargetCadMesh(cadMesh) {
+    this.targetCadMesh = cadMesh || null;
+    this._glOverlayKey = '';
+    this._glOverlayVertexCount = 0;
+    this._glOverlayEdgeCount = 0;
+    const btn = this.hostEl?.querySelector('[data-el="target-cad-btn"]');
+    const leg = this.hostEl?.querySelector('[data-leg="targetcad"]');
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    if (btn) {
+      btn.style.display = hasMesh ? '' : 'none';
+      btn.classList.toggle('active', this.showTargetCad);
+    }
+    if (leg) {
+      leg.style.display = hasMesh ? '' : 'none';
+    }
+    this.render();
+  }
+
+  _prepareTargetCadOverlay(isLathe3D = false) {
+    const gl = this.gl;
+    if (!gl || !this._glOverlayVbo || !this.showTargetCad || !this.targetCadMesh) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    // Op 1 datum-aligned overlay applies cleanly on Op 1 (setupIdx === 0)
+    if (this.targetCadMesh.frame === 'op1_datum' && this.setupIdx !== 0) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    const axisMap =
+      isLathe3D && this.targetCadMesh.coordinate_convention === 'lathe_op1_spindle_z'
+        ? 'lathe_z_to_x'
+        : 'identity';
+    const key = [
+      this.theme,
+      axisMap,
+      this.targetCadMesh.triangle_count || 0,
+      this.targetCadMesh.edge_segment_count || 0,
+      this.targetCadMesh.frame || '',
+      (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || '').slice(0, 24),
+    ].join('|');
+
+    if (this._glOverlayKey !== key) {
+      const isDark = this.theme !== 'light';
+      const decoded = decodeStepCadMesh(this.targetCadMesh, {
+        faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
+        edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
+        axisMap,
+      });
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, decoded.triData, gl.STATIC_DRAW);
+      this._glOverlayVertexCount = decoded.triVertexCount;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayEdgeVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, decoded.edgeData, gl.STATIC_DRAW);
+      this._glOverlayEdgeCount = decoded.edgeVertexCount;
+      this._glOverlayKey = key;
+    }
+
+    return {
+      triVbo: this._glOverlayVertexCount > 0 ? this._glOverlayVbo : null,
+      triCount: this._glOverlayVertexCount,
+      edgeVbo: this._glOverlayEdgeCount > 0 ? this._glOverlayEdgeVbo : null,
+      edgeCount: this._glOverlayEdgeCount,
+    };
   }
 
   setSimulation(sim, { preservePosition = false, gouges = null } = {}) {
@@ -4134,7 +4216,8 @@ export class ClearNCVisualizer {
     cam,
     triVbo, triCount, edgeVbo, edgeCount,
     fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount,
-    baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0
+    baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0,
+    overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0
   ) {
     const gl = this.gl;
     if (!gl) return;
@@ -4158,6 +4241,7 @@ export class ClearNCVisualizer {
     gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
     gl.uniformMatrix3fv(this._glLoc.uPartRot, false, partRot);
     gl.uniform3f(this._glLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
+    if (this._glLoc.uAlpha) gl.uniform1f(this._glLoc.uAlpha, 1.0);
 
     const triStride = 9 * 4;
     gl.enableVertexAttribArray(this._glLoc.aPos);
@@ -4234,6 +4318,56 @@ export class ClearNCVisualizer {
         gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
         gl.drawArrays(gl.LINES, 0, baseEdgeCount);
       }
+    }
+
+    // Optional Translucent Target STEP CAD Overlay (Op 1 datum-aligned comparison)
+    if (overlayTriVbo && overlayTriCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+      gl.useProgram(this._glProg);
+      gl.uniform3f(this._glLoc.uCenter, cx, cy, cz);
+      gl.uniform2f(this._glLoc.uYaw, cosY, sinY);
+      gl.uniform2f(this._glLoc.uPitch, cosP, sinP);
+      gl.uniform4f(this._glLoc.uViewport, W, H, centerX, centerY);
+      gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
+      gl.uniformMatrix3fv(this._glLoc.uPartRot, false, partRot);
+      gl.uniform3f(this._glLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
+      if (this._glLoc.uAlpha) gl.uniform1f(this._glLoc.uAlpha, 0.24);
+      gl.enableVertexAttribArray(this._glLoc.aPos);
+      gl.enableVertexAttribArray(this._glLoc.aNorm);
+      gl.enableVertexAttribArray(this._glLoc.aColor);
+      gl.bindBuffer(gl.ARRAY_BUFFER, overlayTriVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, overlayTriCount);
+
+      if (this._glLineProg && this._glLineLoc && overlayEdgeVbo && overlayEdgeCount > 0) {
+        gl.disableVertexAttribArray(this._glLoc.aNorm);
+        gl.useProgram(this._glLineProg);
+        gl.uniform3f(this._glLineLoc.uCenter, cx, cy, cz);
+        gl.uniform2f(this._glLineLoc.uYaw, cosY, sinY);
+        gl.uniform2f(this._glLineLoc.uPitch, cosP, sinP);
+        gl.uniform4f(this._glLineLoc.uViewport, W, H, centerX, centerY);
+        gl.uniform2f(this._glLineLoc.uScaleSpan, scale, span);
+        gl.uniformMatrix3fv(this._glLineLoc.uPartRot, false, partRot);
+        gl.uniform3f(this._glLineLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
+        const lineStride = 6 * 4;
+        gl.enableVertexAttribArray(this._glLineLoc.aPos);
+        gl.enableVertexAttribArray(this._glLineLoc.aColor);
+        gl.bindBuffer(gl.ARRAY_BUFFER, overlayEdgeVbo);
+        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+        gl.drawArrays(gl.LINES, 0, overlayEdgeCount);
+      }
+
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
+      gl.useProgram(this._glProg);
+      if (this._glLoc.uAlpha) gl.uniform1f(this._glLoc.uAlpha, 1.0);
     }
   }
 
@@ -4340,12 +4474,15 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
     }
 
+    const ov = this._prepareTargetCadOverlay(true);
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
       this._glVbo, this._glVertexCount,
       this._glEdgeVbo, this._glEdgeCount,
       ts ? this._glFixtureVbo : null, ts ? this._glFixtureVertexCount : 0,
-      ts ? this._glFixtureEdgeVbo : null, ts ? this._glFixtureEdgeCount : 0
+      ts ? this._glFixtureEdgeVbo : null, ts ? this._glFixtureEdgeCount : 0,
+      null, 0, null, 0,
+      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -5350,12 +5487,15 @@ export class ClearNCVisualizer {
         this._glFixtureKey = fixtureKey;
       }
 
+      const ov = this._prepareTargetCadOverlay(false);
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
         this._glVbo, this._glVertexCount,
         this._glEdgeVbo, this._glEdgeCount,
         this._glFixtureVbo, this._glFixtureVertexCount,
-        this._glFixtureEdgeVbo, this._glFixtureEdgeCount
+        this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
+        null, 0, null, 0,
+        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount
       );
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable

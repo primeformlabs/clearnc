@@ -35,6 +35,7 @@ import {
   evaluateZeroImportWasmStep,
   computeSha256Hex,
 } from '../web/clearnc-step-provider.js';
+import { decodeStepCadMesh } from '../web/clearnc-step-preview.js';
 
 /* ---------- Helper: Build a real zero-import .wasm fixture implementing the exact C-ABI ---------- */
 function encodeU32Leb(val) {
@@ -390,8 +391,39 @@ async function runTests() {
   const latheNc = extractNc(latheCompiled.gcode);
   assert.match(latheNc, /T0717\b/, 'Compiled lathe G-code must emit decoupled T0717 from Tool Crib');
 
+  // 6. v0.2.0 Preview & Target CAD Overlay mesh decoding (both mill & lathe axisMap)
+  const prevResp = await mock.evaluate(
+    new TextEncoder().encode('ISO-10303-21;\nFILE_NAME("sensor_mount.step");\nPLANE();\nEND-ISO-10303-21;\n'),
+    { part_name: 'sensor_mount', preview_only: true }
+  );
+  assert.equal(prevResp.ok, true);
+  assert.equal(prevResp.clearnc_source, '');
+  assert.equal(prevResp.cad_mesh?.format, 'indexed_f32_le_b64');
+  assert.equal(prevResp.cad_mesh?.frame, 'raw_step');
+  const decodedMill = decodeStepCadMesh(prevResp.cad_mesh);
+  assert.equal(decodedMill.triangleCount, 12);
+  assert.equal(decodedMill.edgeVertexCount, 24);
+  assert.ok(decodedMill.dimensions.x > 0 && decodedMill.dimensions.y > 0 && decodedMill.dimensions.z > 0);
+
+  const latheMeshResp = await mock.evaluate(
+    new TextEncoder().encode('ISO-10303-21;\nFILE_NAME("drive_shaft.stp");\nCONICAL_SURFACE();\nEND-ISO-10303-21;\n'),
+    buildStepEvalRequest({
+      partName: 'drive_shaft.stp',
+      processOverride: 'lathe',
+      controller: lynx.id,
+      machine: lynx,
+      tools: customLatheCrib.tools,
+      includeCadMesh: true,
+    })
+  );
+  assert.equal(latheMeshResp.cad_mesh?.frame, 'op1_datum');
+  assert.equal(latheMeshResp.cad_mesh?.coordinate_convention, 'lathe_op1_spindle_z');
+  const decodedLathe = decodeStepCadMesh(latheMeshResp.cad_mesh, { axisMap: 'lathe_z_to_x' });
+  assert.equal(decodedLathe.triangleCount, 12);
+  assert.ok(decodedLathe.bbox.min[0] < 0 && decodedLathe.bbox.max[0] <= 0.01, 'Lathe Z->X axis mapping puts part along -X');
+
   console.log(
-    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
+    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay decoding, and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
   );
 }
 
