@@ -3738,26 +3738,85 @@ export class ClearNCVisualizer {
       const r1 = Math.abs(s.to[0]);
       const z1 = s.to[2];
       const toolInfo = setup.tools?.[s.tool_name];
-      const halfW = (toolInfo?.width_mm || 0.4) * 0.5;
-      const isInternal = s.op_kind.startsWith('bore') || s.op_kind === 'drill' || s.op_kind === 'center_drill' || s.op_kind === 'ream' || s.op_kind === 'tap';
+      const toolType = toolInfo?.tool_type || toolInfo?.type || '';
+      const opKind = s.op_kind || '';
 
-      const zLo = Math.min(z0, z1) - halfW;
-      const zHi = Math.max(z0, z1) + halfW;
+      if (opKind === 'face') {
+        const zCutLim = z1 - binSize * 0.55;
+        for (let b = 0; b < nBins; b++) {
+          if (zBins[b] >= zCutLim) {
+            od[b] = 0;
+            id[b] = 0;
+          }
+        }
+        continue;
+      }
+
+      if (opKind === 'groove' || opKind === 'part_off') {
+        // Match Rust simulate.rs exact front-corner-referenced blade geometry: [z - tool_width, z]
+        const toolWidth = toolInfo?.width_mm || 3.0;
+        const isIdGroove = opKind === 'groove' && toolType === 'id_groove';
+        const zLo = z1 - toolWidth - 0.05;
+        const zHi = z1 + binSize * 0.6;
+        const iLo = clamp(Math.floor((zLo - z0Bin) / binSize), 0, nBins - 1);
+        const iHi = clamp(Math.ceil((zHi - z0Bin) / binSize), 0, nBins - 1);
+        for (let b = iLo; b <= iHi; b++) {
+          const zb = zBins[b];
+          if (zb < zLo || zb > zHi || od[b] <= 0) continue;
+          if (isIdGroove) {
+            id[b] = Math.max(id[b], Math.min(r1, od[b]));
+            if (id[b] >= od[b]) {
+              od[b] = 0;
+              id[b] = 0;
+            }
+          } else {
+            od[b] = Math.min(od[b], r1);
+            if (od[b] <= id[b]) {
+              od[b] = 0;
+              id[b] = 0;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (opKind === 'drill' || opKind === 'center_drill' || opKind === 'ream' || opKind === 'tap') {
+        const drillR = (toolInfo?.dia_mm || 10) * 0.5;
+        const zLo = Math.min(z0, z1) - 0.05;
+        const zHi = Math.max(z0, z1) + 0.05;
+        const iLo = clamp(Math.floor((zLo - z0Bin) / binSize), 0, nBins - 1);
+        const iHi = clamp(Math.ceil((zHi - z0Bin) / binSize), 0, nBins - 1);
+        for (let b = iLo; b <= iHi; b++) {
+          const zb = zBins[b];
+          if (zb >= zLo && zb <= zHi && od[b] > 0 && drillR > id[b]) {
+            id[b] = Math.min(od[b], drillR);
+          }
+        }
+        continue;
+      }
+
+      const za = Math.min(z0, z1);
+      const zbMax = Math.max(z0, z1);
+      const zLo = za - 0.05;
+      const zHi = zbMax + 0.05;
       const iLo = clamp(Math.floor((zLo - z0Bin) / binSize), 0, nBins - 1);
       const iHi = clamp(Math.ceil((zHi - z0Bin) / binSize), 0, nBins - 1);
+      const isInternal = opKind.startsWith('bore');
 
-      for (let b = iLo; b <= iHi; b++) {
-        const zb = zBins[b];
-        const t = Math.abs(z1 - z0) > 1e-6 ? clamp((zb - z0) / (z1 - z0), 0, 1) : 1;
-        const rAt = lerp(r0, r1, t);
-        if (s.op_kind === 'drill' || s.op_kind === 'center_drill' || s.op_kind === 'ream' || s.op_kind === 'tap') {
-          const drillR = (toolInfo?.dia_mm || 10) * 0.5;
-          if (drillR > id[b]) id[b] = Math.min(od[b], drillR);
-        } else if (isInternal) {
+      if (isInternal) {
+        for (let b = iLo; b <= iHi; b++) {
+          const zb = zBins[b];
+          if (zb < zLo || zb > zHi || od[b] <= 0) continue;
+          const t = Math.abs(z1 - z0) > 1e-6 ? clamp((zb - z0) / (z1 - z0), 0, 1) : 1;
+          const rAt = lerp(r0, r1, t);
           if (rAt > id[b]) id[b] = Math.min(od[b], rAt);
-        } else if (s.op_kind === 'face') {
-          if (zb >= Math.min(z0, z1)) od[b] = Math.min(od[b], Math.min(r0, r1));
-        } else {
+        }
+      } else if (zbMax - za > 1e-4) {
+        for (let b = iLo; b <= iHi; b++) {
+          const zb = zBins[b];
+          if (zb < zLo || zb > zHi || od[b] <= 0) continue;
+          const t = clamp((zb - z0) / (z1 - z0), 0, 1);
+          const rAt = lerp(r0, r1, t);
           if (rAt < od[b]) od[b] = Math.max(id[b], rAt);
         }
       }
@@ -4237,8 +4296,10 @@ export class ClearNCVisualizer {
     const jawOuterR = stockR + Math.max(16, stockR * 0.65);
 
     const zLeft = Math.min(jawZ0 - 8, L.z_min_mm - 8);
+    // Keep camera framing anchored to static setup bounds so facing/part-off/tailstock never shift the part!
+    const staticTsBodyFrontZ = (L.z_max_mm || 0) + 46 + clamp(Math.max(10, stockR * 0.55), 10, 18) + 35.5;
     const zRight = ts
-      ? Math.max(L.z_max_mm + 24, ts.bodyFrontZ + ts.bodyLen * 0.72)
+      ? Math.max(L.z_max_mm + 24, staticTsBodyFrontZ + ts.bodyLen * 0.72)
       : Math.max(L.z_max_mm + 18, 20);
     const maxR = Math.max(jawOuterR + 10, ts ? ts.quillRad + 22 : 36, 36);
 
@@ -4921,11 +4982,12 @@ export class ClearNCVisualizer {
     const gripLen = Math.max(0, L.grip_len_mm || 0);
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
-    const xMin = Math.min(jawZ0, L.z_min_mm);
-    const xMax = ts
-      ? Math.max(L.z_max_mm, ts.bodyFrontZ + ts.bodyLen * 0.55)
-      : L.z_max_mm;
     const stockR = (L.stock_dia_mm || 40) * 0.5;
+    const xMin = Math.min(jawZ0, L.z_min_mm);
+    const staticTsBodyFrontZ = (L.z_max_mm || 0) + 46 + clamp(Math.max(10, stockR * 0.55), 10, 18) + 35.5;
+    const xMax = ts
+      ? Math.max(L.z_max_mm, staticTsBodyFrontZ + ts.bodyLen * 0.55)
+      : L.z_max_mm;
     const cx = (xMin + xMax) * 0.5;
     const cy = 0;
     const cz = 0;
