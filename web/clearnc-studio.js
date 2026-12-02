@@ -499,7 +499,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._updateVisualizeBadge(sim, gougeCount);
       this._renderOptimizationBanner(opt);
       if (this.visualizer) {
-        this.visualizer.setSimulation(sim, { gouges });
+        this.visualizer.setSimulation(sim, { gouges, diagnostics: diags });
       }
       this._renderTimeline();
       this._renderGcode();
@@ -544,7 +544,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this._updateVisualizeBadge(null, 0);
         this._renderOptimizationBanner(null);
         if (this.visualizer) {
-          this.visualizer.setSimulation(null, { gouges: [] });
+          this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
         }
         this._renderTimeline();
         this._renderGcode();
@@ -557,7 +557,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this._updateVisualizeBadge(null, 0);
         this._renderOptimizationBanner(null);
         if (this.visualizer) {
-          this.visualizer.setSimulation(null, { gouges: [] });
+          this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
         }
         this._renderTimeline();
         this._renderGcode();
@@ -1454,6 +1454,14 @@ export class ClearNCStudioElement extends HTMLElement {
       onGougeClick: (gouge) => {
         if (gouge?.gcode_line > 0) {
           this._jumpToGcodeIssue(gouge.program_key || 'main', gouge.gcode_line);
+        }
+      },
+      onDiagnosticClick: (d) => {
+        if (d?.span?.line > 0) {
+          this.editor.scrollToLine(d.span.line, {
+            focus: false,
+            col: d.span.column || 1,
+          });
         }
       },
     });
@@ -2739,7 +2747,14 @@ export class ClearNCStudioElement extends HTMLElement {
           const ctx = [d.setup, d.step].filter(Boolean).join(' → ');
           const isSim = typeof d.code === 'string' && d.code.startsWith('CNC-SIM');
           const isGc = typeof d.code === 'string' && d.code.startsWith('CNC-GC');
-          const actionTag = isSim ? ' · View Crash ↗' : isGc ? ' · View G-Code Line ↗' : '';
+          const hasLoc = Boolean(d.location);
+          const actionTag = isSim
+            ? ' · View Crash ↗'
+            : isGc
+              ? ' · View G-Code Line ↗'
+              : hasLoc
+                ? ' · View in 2D/3D ↗'
+                : '';
           return `
             <div class="diag-card severity-${sev}" data-diag-idx="${idx}" data-diag-code="${escapeHtml(d.code || '')}" data-diag-line="${line}" data-diag-col="${col}" data-diag-setup="${escapeHtml(d.setup || '')}">
               <div class="diag-top">
@@ -2789,7 +2804,15 @@ export class ClearNCStudioElement extends HTMLElement {
           if (match) {
             this._switchTab('visualize');
             this.visualizer.jumpToCollision(match);
+            return;
           }
+        }
+        // Clicking any diagnostic with spatial 2D/3D location focuses it in the visualizer!
+        const diagIdx = Number(card.dataset.diagIdx);
+        const diagObj = Number.isInteger(diagIdx) ? diags[diagIdx] : null;
+        if (diagObj?.location && this.visualizer && this.lastSimulation) {
+          this._switchTab('visualize');
+          this.visualizer.focusDiagnostic(diagObj);
         }
       });
     });

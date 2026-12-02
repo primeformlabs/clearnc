@@ -1883,6 +1883,104 @@ export const STUDIO_CSS = /* css */ `
   background: #ef4444;
 }
 
+.viz-diag-tooltip {
+  position: absolute;
+  z-index: 12;
+  pointer-events: none;
+  max-width: 320px;
+  min-width: 210px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: rgba(15, 17, 23, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-left: 3.5px solid #ef4444;
+  color: #f1f5f9;
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 11.5px;
+  line-height: 1.42;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(8px);
+}
+.viz-diag-tooltip.is-warning {
+  border-left-color: #f59e0b;
+}
+.viz-diag-tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.viz-diag-tt-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #fca5a5;
+  letter-spacing: 0.02em;
+}
+.viz-diag-tooltip.is-warning .viz-diag-tt-code {
+  color: #fcd34d;
+}
+.viz-diag-tt-coord {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.viz-diag-tt-ctx {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #93c5fd;
+  margin-bottom: 4px;
+}
+.viz-diag-tt-msg {
+  color: #e2e8f0;
+  word-break: break-word;
+}
+.viz-diag-tt-hint {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  color: #cbd5e1;
+  font-size: 11px;
+}
+.viz-diag-tt-hint strong {
+  color: #38bdf8;
+  font-weight: 600;
+}
+.studio-root[data-theme="light"] .viz-diag-tooltip {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: rgba(15, 23, 42, 0.14);
+  border-left-color: #dc2626;
+  color: #0f172a;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+}
+.studio-root[data-theme="light"] .viz-diag-tooltip.is-warning {
+  border-left-color: #d97706;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-code {
+  color: #b91c1c;
+}
+.studio-root[data-theme="light"] .viz-diag-tooltip.is-warning .viz-diag-tt-code {
+  color: #b45309;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-coord {
+  color: #64748b;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-ctx {
+  color: #0369a1;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-msg {
+  color: #1e293b;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-hint {
+  border-top-color: rgba(15, 23, 42, 0.10);
+  color: #334155;
+}
+.studio-root[data-theme="light"] .viz-diag-tt-hint strong {
+  color: #0284c7;
+}
+
 .viz-gouge-pill {
   position: absolute;
   top: 10px;

@@ -653,3 +653,92 @@ setup "Op 1" {{
     assert!(rep5.diagnostics.iter().any(|d| d.rule == "invalid_machine_turret"));
     assert!(rep5.diagnostics.iter().any(|d| d.rule == "invalid_machine_tool_mounting"));
 }
+
+#[test]
+fn diagnostic_locations_populate_insert_wedge_and_zone_ring_overlays() {
+    // 1. CNC-L15 insert geometry clash behind flange populates overlay_kind == "insert_wedge" + non-empty wedge_rz
+    let wedge_src = r#"clearnc v1
+program "Insert_Wedge_Overlay_Test" {
+  flavor: lathe
+  units: metric
+  material: "304 Stainless"
+}
+stock { form: round_bar, dia: 32mm, stick_out: 120mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+profile od_recess (side: od) {
+  start dia 32mm, z 0mm
+  line  dia 32mm, z -40mm
+  line  dia 20mm, z -40mm
+  line  dia 20mm, z -70mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -100mm, steady_rest: true }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, z 10mm), clearance_rad: 3mm, clearance_z: 2mm, max_spindle: 2000 rpm }
+  step "Rough behind flange" {
+    turn_rough { tool: od_rough, profile: od_recess, doc: 1mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 150 m/min, feed: 0.18 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let (rep_l15, _) = validate_source(wedge_src);
+    let l15 = rep_l15
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CNC-L15")
+        .unwrap_or_else(|| panic!("Expected CNC-L15 diagnostic, got:\n{}", rep_l15.format_human()));
+    let loc15 = l15
+        .location
+        .as_ref()
+        .expect("CNC-L15 diagnostic must attach a spatial DiagnosticLocation");
+    assert_eq!(loc15.overlay_kind.as_deref(), Some("insert_wedge"));
+    let poly = loc15
+        .wedge_rz
+        .as_ref()
+        .expect("CNC-L15 insert_wedge location must populate wedge_rz polygon");
+    assert!(poly.len() >= 3, "wedge_rz polygon must have >= 3 vertices, got {}", poly.len());
+    assert!(
+        loc15.short_label.as_deref().unwrap_or("").contains("CNC-L15"),
+        "short_label should identify CNC-L15, got {:?}",
+        loc15.short_label
+    );
+
+    // 2. CNC-L12 unsupported slender shaft populates overlay_kind == "zone_ring"
+    let slender_src = r#"clearnc v1
+program "Slender_Zone_Ring_Test" {
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}
+stock { form: round_bar, dia: 16mm, stick_out: 140mm }
+tools {
+  tool od_rough { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+profile od_shaft (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 14mm, z 0mm
+  line  dia 14mm, z -100mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -115mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 100mm, z 10mm), clearance_rad: 3mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step "Turn slender shaft" {
+    turn_rough { tool: od_rough, profile: od_shaft, doc: 1mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.2 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let (rep_l12, _) = validate_source(slender_src);
+    let l12 = rep_l12
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CNC-L12")
+        .unwrap_or_else(|| panic!("Expected CNC-L12 diagnostic, got:\n{}", rep_l12.format_human()));
+    let loc12 = l12
+        .location
+        .as_ref()
+        .expect("CNC-L12 diagnostic must attach a spatial DiagnosticLocation");
+    assert_eq!(loc12.overlay_kind.as_deref(), Some("zone_ring"));
+    assert!(loc12.radius_mm.unwrap_or(0.0) > 0.0);
+}

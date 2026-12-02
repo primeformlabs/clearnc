@@ -1466,12 +1466,17 @@ export class ClearNCVisualizer {
     this.onStepActive = options.onStepActive || (() => {});
     this.onCollisionClick = options.onCollisionClick || (() => {});
     this.onGougeClick = options.onGougeClick || (() => {});
+    this.onDiagnosticClick = options.onDiagnosticClick || (() => {});
     this.onResolutionChange = options.onResolutionChange || (() => {});
     this.onStepDeviationChange = options.onStepDeviationChange || (() => {});
 
     this.simulation = null;
     this.gouges = [];
     this.focusedGouge = null;
+    this.diagnostics = [];
+    this.showDiagnostics = true;
+    this.focusedDiagnostic = null;
+    this.hoveredDiagnostic = null;
     this.theme = options.theme || 'dark';
     this.resolution = options.resolution || 'high';
     this.renderMode = 'cad'; // 'cad' | 'voxel_high' | 'voxel_ultra'
@@ -1525,6 +1530,7 @@ export class ClearNCVisualizer {
     this._dragLastY = 0;
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
+    this._hitDiagBoxes = [];
 
     // Decoded height-grid, 5-axis CAD Solid & volumetric voxel caches per simulation
     this._decodedMillCache = new WeakMap();
@@ -1603,6 +1609,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
+            <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
             <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
@@ -1621,6 +1628,7 @@ export class ClearNCVisualizer {
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
           <button type="button" class="viz-gouge-pill" data-el="gouge-pill" style="display:none;"></button>
+          <div class="viz-diag-tooltip" data-el="diag-tooltip" style="display:none;"></div>
 
           <div class="viz-step-match-wrap" data-el="step-match-wrap" style="display:none;">
             <button type="button" class="viz-step-match-pill" data-el="step-match-pill" title="Click to inspect STEP vs. Machined match breakdown"></button>
@@ -1705,6 +1713,8 @@ export class ClearNCVisualizer {
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.gougePillEl = q('[data-el="gouge-pill"]');
+    this.diagToggleBtnEl = q('[data-el="diag-toggle-btn"]');
+    this.diagTooltipEl = q('[data-el="diag-tooltip"]');
     this.handoffCardEl = q('[data-el="handoff-card"]');
     this.handoffHdrEl = q('[data-el="handoff-hdr"]');
     this.handoffTitleEl = q('[data-el="handoff-title"]');
@@ -1949,6 +1959,10 @@ export class ClearNCVisualizer {
           if (this.showStepDiff) this.showTargetCad = false;
           this._glOverlayKey = '';
           this._syncStepOverlayChrome();
+        } else if (key === 'diagnostics') {
+          this.showDiagnostics = !this.showDiagnostics;
+          btn.classList.toggle('active', this.showDiagnostics);
+          if (!this.showDiagnostics) this._hideDiagTooltip();
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
@@ -2048,11 +2062,54 @@ export class ClearNCVisualizer {
           return;
         }
       }
+      const diagHit = this._hitTestDiag(mx, my);
+      if (diagHit) {
+        this.focusDiagnostic(diagHit.diag);
+        this.onDiagnosticClick(diagHit.diag);
+        return;
+      }
       this._dragging = true;
+      this._hideDiagTooltip();
       const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
       this._dragMode = (e.button === 2 || e.shiftKey || is2DLathe) ? 'pan' : 'orbit';
       this._dragLastX = e.clientX;
       this._dragLastY = e.clientY;
+    });
+
+    this.canvas.addEventListener('mousemove', (e) => {
+      if (this._dragging) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const diagHit = this._hitTestDiag(mx, my);
+      if (diagHit) {
+        const changed = this.hoveredDiagnostic !== diagHit.diag;
+        this.hoveredDiagnostic = diagHit.diag;
+        this.canvas.style.cursor = 'pointer';
+        this._showDiagTooltip(diagHit.diag, mx, my);
+        if (changed) this.render();
+        return;
+      }
+      const overCrashOrGouge =
+        this._hitCrashBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6) ||
+        this._hitGougeBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6);
+      this.canvas.style.cursor = overCrashOrGouge ? 'pointer' : '';
+      if (this.hoveredDiagnostic) {
+        this._hideDiagTooltip();
+        this.render();
+      } else {
+        this._hideDiagTooltip();
+      }
+    });
+
+    this.canvas.addEventListener('mouseleave', () => {
+      this.canvas.style.cursor = '';
+      if (this.hoveredDiagnostic) {
+        this._hideDiagTooltip();
+        this.render();
+      } else {
+        this._hideDiagTooltip();
+      }
     });
 
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -2300,7 +2357,7 @@ export class ClearNCVisualizer {
     };
   }
 
-  setSimulation(sim, { preservePosition = false, gouges = null } = {}) {
+  setSimulation(sim, { preservePosition = false, gouges = null, diagnostics = null } = {}) {
     const prevFlavor = this.simulation?.flavor;
     const prevKin = this._activeSetup()?.mill5?.kinematics;
     this.simulation = sim || null;
@@ -2311,7 +2368,16 @@ export class ClearNCVisualizer {
     } else if (!sim) {
       this.gouges = [];
     }
+    if (Array.isArray(diagnostics)) {
+      this.diagnostics = diagnostics;
+    } else if (!sim) {
+      this.diagnostics = [];
+    }
     this.focusedGouge = null;
+    this.focusedDiagnostic = null;
+    this.hoveredDiagnostic = null;
+    this._hideDiagTooltip();
+    this._syncDiagnosticToggle();
     this._carveCacheKey = '';
     this._carveCacheData = null;
     this._glMeshKey = '';
@@ -2459,6 +2525,137 @@ export class ClearNCVisualizer {
     this._updateChrome();
     this.render();
     if (!silent) this._notifyCurrentStep();
+  }
+
+  _syncDiagnosticToggle() {
+    if (!this.diagToggleBtnEl) return;
+    const count = (this.diagnostics || []).filter((d) => d && d.location).length;
+    if (count > 0) {
+      this.diagToggleBtnEl.style.display = 'inline-flex';
+      this.diagToggleBtnEl.textContent = `Issues (${count})`;
+      this.diagToggleBtnEl.classList.toggle('active', this.showDiagnostics);
+    } else {
+      this.diagToggleBtnEl.style.display = 'none';
+    }
+  }
+
+  _setupDiagnostics(setup) {
+    if (!setup || !Array.isArray(this.diagnostics) || this.diagnostics.length === 0) return [];
+    const setups = this.simulation?.setups || [];
+    return this.diagnostics.filter((d) => {
+      if (!d || !d.location) return false;
+      const loc = d.location;
+      if (loc.setup_index !== undefined && loc.setup_index !== null) {
+        return loc.setup_index === setup.setup_index || setups[loc.setup_index] === setup;
+      }
+      if (d.setup && setup.title) {
+        return d.setup === setup.title;
+      }
+      return setups.length <= 1 || this.setupIdx === 0;
+    });
+  }
+
+  focusDiagnostic(diag) {
+    if (!diag) return;
+    const setups = this.simulation?.setups || [];
+    let targetIdx = -1;
+    const loc = diag.location;
+    if (loc && loc.setup_index !== undefined && loc.setup_index !== null) {
+      targetIdx = setups.findIndex((s) => s.setup_index === loc.setup_index);
+      if (targetIdx === -1 && loc.setup_index >= 0 && loc.setup_index < setups.length) {
+        targetIdx = loc.setup_index;
+      }
+    }
+    if (targetIdx === -1 && diag.setup) {
+      targetIdx = setups.findIndex((s) => s.title === diag.setup);
+    }
+    if (targetIdx >= 0 && targetIdx !== this.setupIdx) {
+      this.setupIdx = targetIdx;
+      this._carveCacheKey = '';
+      this._glMeshKey = '';
+      this._glFixtureKey = '';
+      this.playPos = this._activeSetup()?.segments?.length || 0;
+    }
+    this.pause();
+    this._pendingNextSetupIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    this.showDiagnostics = true;
+    this.focusedDiagnostic = diag;
+
+    const setup = this._activeSetup();
+    const segs = setup?.segments || [];
+    const total = segs.length;
+    if (total > 0 && this.playPos <= 0) {
+      this.playPos = total;
+    }
+    this._syncDiagnosticToggle();
+    this._updateChrome();
+    this.render();
+  }
+
+  _hitTestDiag(mx, my) {
+    for (let i = this._hitDiagBoxes.length - 1; i >= 0; i--) {
+      const hit = this._hitDiagBoxes[i];
+      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 12) + 4) {
+        return hit;
+      }
+      if (Array.isArray(hit.box) && hit.box.length === 4) {
+        const [bx, by, bw, bh] = hit.box;
+        if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) {
+          return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  _showDiagTooltip(diag, mx, my) {
+    if (!this.diagTooltipEl || !diag) return;
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const isWarn = diag.severity === 'warning';
+    const sevLabel = isWarn ? 'WARNING' : 'ERROR';
+    const ctxStr = [diag.setup, diag.step].filter(Boolean).join(' \u2192 ');
+    const loc = diag.location;
+    let coordStr = '';
+    if (loc) {
+      if (loc.dia != null && this.simulation?.flavor === 'lathe') {
+        coordStr = `\u00D8${Number(loc.dia).toFixed(2)}mm  Z${Number(loc.z || 0).toFixed(2)}mm`;
+      } else {
+        coordStr = `X${Number(loc.x || 0).toFixed(2)}  Y${Number(loc.y || 0).toFixed(2)}  Z${Number(loc.z || 0).toFixed(2)}`;
+      }
+    }
+    this.diagTooltipEl.className = `viz-diag-tooltip ${isWarn ? 'is-warning' : 'is-error'}`;
+    this.diagTooltipEl.innerHTML = `
+      <div class="viz-diag-tt-head">
+        <span class="viz-diag-tt-code">${esc(sevLabel)} ${esc(diag.code || '')}</span>
+        ${coordStr ? `<span class="viz-diag-tt-coord">${esc(coordStr)}</span>` : ''}
+      </div>
+      ${ctxStr ? `<div class="viz-diag-tt-ctx">${esc(ctxStr)}</div>` : ''}
+      <div class="viz-diag-tt-msg">${esc(diag.message || '')}</div>
+      ${diag.hint ? `<div class="viz-diag-tt-hint"><strong>Hint:</strong> ${esc(diag.hint)}</div>` : ''}
+    `;
+    this.diagTooltipEl.style.display = 'block';
+    const stageW = this.stageEl?.clientWidth || 600;
+    const stageH = this.stageEl?.clientHeight || 400;
+    const ttW = this.diagTooltipEl.offsetWidth || 280;
+    const ttH = this.diagTooltipEl.offsetHeight || 110;
+    let left = mx + 16;
+    let top = my + 14;
+    if (left + ttW > stageW - 10) left = Math.max(10, mx - ttW - 16);
+    if (top + ttH > stageH - 10) top = Math.max(10, my - ttH - 14);
+    this.diagTooltipEl.style.left = `${Math.round(left)}px`;
+    this.diagTooltipEl.style.top = `${Math.round(top)}px`;
+  }
+
+  _hideDiagTooltip() {
+    this.hoveredDiagnostic = null;
+    if (this.diagTooltipEl) {
+      this.diagTooltipEl.style.display = 'none';
+    }
   }
 
   togglePlay() {
@@ -2949,7 +3146,8 @@ export class ClearNCVisualizer {
         }
       }
 
-      if (!needsDraw && ((this.simulation?.collision_count > 0) || (this.gouges && this.gouges.length > 0)) && this.hostEl.offsetParent !== null) {
+      const hasLocDiags = this.showDiagnostics && (this.diagnostics || []).some((d) => d && d.location);
+      if (!needsDraw && ((this.simulation?.collision_count > 0) || (this.gouges && this.gouges.length > 0) || hasLocDiags) && this.hostEl.offsetParent !== null) {
         needsDraw = true;
       }
 
@@ -3110,6 +3308,7 @@ export class ClearNCVisualizer {
     } else {
       this.crashPillEl.style.display = 'none';
     }
+    this._syncDiagnosticToggle();
 
     const gouges = this.gouges || [];
     const legGouge = this.hostEl.querySelector('[data-leg="gouge"]');
@@ -3351,6 +3550,7 @@ export class ClearNCVisualizer {
 
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
+    this._hitDiagBoxes = [];
     const setup = this._activeSetup();
     const isLathe3D = Boolean(setup && this.simulation?.flavor === 'lathe' && this.latheView === '3d' && setup.lathe && this.gl);
     const isMill5WebGL = Boolean(setup && setup.mill5 && this.gl);
@@ -4297,6 +4497,9 @@ export class ClearNCVisualizer {
       const pos = g.position_xyz || [0, 0, 0];
       this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
     }
+
+    // 7c. Level 1 & Level 2 Diagnostic Overlays (insert wedge, clash zones, pulsing pins)
+    this._drawLathe2DDiagnosticOverlays(ctx, W, H, toX, toY, setup, isDark);
   }
 
   /* ===== 3-AXIS MILLING: DECODING & PROGRESSIVE CARVE ===== */
@@ -4754,6 +4957,9 @@ export class ClearNCVisualizer {
 
     // 3D Red Mismatch Callout Pins when STEP Diff is active
     this._drawStepMismatchPins(ctx, W, H, project, isDark);
+
+    // Level 1 & Level 2 3D Lathe Diagnostic Overlays (projected insert wedge, rings, pins)
+    this._drawLathe3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
 
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
@@ -5291,6 +5497,9 @@ export class ClearNCVisualizer {
       const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
+
+    // 6c. Level 1 & Level 2 Diagnostic Overlays (rotates with workpiece!)
+    this._drawMill3DDiagnosticOverlays(ctx, W, H, projectPart, setup, isDark);
 
     // 7. Mini XYZ Triad (horizontal Z left-to-right & vertical X up for INTEGREX!)
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP, isIntegrex);
@@ -5963,6 +6172,9 @@ export class ClearNCVisualizer {
     // 3D Red Mismatch Callout Pins when STEP Diff is active
     this._drawStepMismatchPins(ctx, W, H, project, isDark);
 
+    // 7c. Level 1 & Level 2 3D Mill Diagnostic Overlays (holder collar, tap cone, pins)
+    this._drawMill3DDiagnosticOverlays(ctx, W, H, project, setup, isDark);
+
     // 8. Mini XYZ Triad
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
   }
@@ -6605,5 +6817,484 @@ export class ClearNCVisualizer {
     ctx.font = '10.5px monospace';
     ctx.fillText(sub, bx + 8, by + 27);
     ctx.restore();
+  }
+
+  /* ===== LEVEL 1 & LEVEL 2 DIAGNOSTIC PINS + COLLISION-ZONE OVERLAYS ===== */
+
+  _drawHatchedPolygon(ctx, pts, fillStyle, strokeStyle, hatchStyle, lineWidth = 2.0) {
+    if (!Array.isArray(pts) || pts.length < 3) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) return;
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    const buildPath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      ctx.closePath();
+    };
+
+    ctx.save();
+    buildPath();
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+
+    // Diagonal hatch lines clipped inside polygon
+    ctx.save();
+    buildPath();
+    ctx.clip();
+    ctx.strokeStyle = hatchStyle;
+    ctx.lineWidth = 1.1;
+    const span = (maxX - minX) + (maxY - minY);
+    const step = 6;
+    ctx.beginPath();
+    for (let d = -span; d <= span; d += step) {
+      ctx.moveTo(minX + d, maxY + 4);
+      ctx.lineTo(minX + d + (maxY - minY) + 8, minY - 4);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // Crisp glowing outline
+    buildPath();
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = strokeStyle;
+    ctx.shadowBlur = 6;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawDiagnosticPin(ctx, W, H, x, y, diag, isDark, indexOffset = 0) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const isWarn = diag.severity === 'warning';
+    const isFocused = diag === this.focusedDiagnostic;
+    const isHovered = diag === this.hoveredDiagnostic;
+    const pulse = 0.5 + 0.5 * Math.sin(this._pulsePhase + indexOffset * 0.9);
+
+    const accent = isWarn ? '#f59e0b' : '#ef4444';
+    const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
+    const bg = isWarn
+      ? (isDark ? 'rgba(38, 24, 6, 0.94)' : 'rgba(255, 251, 235, 0.96)')
+      : (isDark ? 'rgba(34, 10, 14, 0.94)' : 'rgba(254, 242, 242, 0.96)');
+    const textCol = isWarn
+      ? (isDark ? '#fde68a' : '#b45309')
+      : (isDark ? '#fca5a5' : '#b91c1c');
+
+    const outerR = (isFocused ? 11 : 8) + pulse * (isFocused ? 11 : 7);
+
+    ctx.save();
+    // Pulsing outer ring
+    ctx.strokeStyle = `rgba(${rgb}, ${(0.88 - pulse * 0.52).toFixed(2)})`;
+    ctx.lineWidth = isFocused ? 2.6 : 2.0;
+    ctx.beginPath();
+    ctx.arc(x, y, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Secondary staggered focus halo
+    if (isFocused) {
+      const p2 = 0.5 + 0.5 * Math.sin(this._pulsePhase + Math.PI);
+      ctx.strokeStyle = `rgba(${rgb}, ${(0.72 - p2 * 0.48).toFixed(2)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(x, y, 13 + p2 * 13, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Solid anchor dot
+    const dotR = isFocused || isHovered ? 6 : 5;
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(x, y, dotR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Concise callout pill label
+    const label = diag.location?.short_label || `${diag.code || 'ISSUE'}${diag.step ? ` · ${diag.step}` : ''}`;
+    ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    const textW = ctx.measureText(label).width;
+    const boxW = textW + 16;
+    const boxH = 22;
+
+    const staggerY = (indexOffset % 3) * 28;
+    let bx = x + 16;
+    let by = y - boxH - 12 - staggerY;
+    if (bx + boxW > W - 10) bx = x - boxW - 16;
+    if (by < 48) by = y + 14 + staggerY;
+    bx = clamp(bx, 10, Math.max(10, W - boxW - 10));
+    by = clamp(by, 48, Math.max(48, H - boxH - 36));
+
+    // Leader line
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = isFocused || isHovered ? 1.8 : 1.25;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(bx + (bx > x ? 0 : boxW), by + boxH * 0.5);
+    ctx.stroke();
+
+    // Pill card
+    ctx.fillStyle = bg;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = isFocused || isHovered ? 2.0 : 1.4;
+    if (isFocused || isHovered) {
+      ctx.shadowColor = `rgba(${rgb}, 0.55)`;
+      ctx.shadowBlur = 8;
+    }
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(bx, by, boxW, boxH, 5);
+    else ctx.rect(bx, by, boxW, boxH);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = textCol;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 8, by + boxH * 0.5 + 0.5);
+    ctx.restore();
+
+    this._hitDiagBoxes.push({
+      x,
+      y,
+      r: 12,
+      box: [bx, by, boxW, boxH],
+      diag,
+    });
+  }
+
+  _drawLathe2DDiagnosticOverlays(ctx, W, H, toX, toY, setup, isDark) {
+    if (!this.showDiagnostics) return;
+    const diags = this._setupDiagnostics(setup);
+    if (diags.length === 0) return;
+
+    // Pass 1: Level 2 geometric overlays beneath pins
+    for (const d of diags) {
+      const loc = d.location;
+      const isWarn = d.severity === 'warning';
+      const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
+      const hex = isWarn ? '#f59e0b' : '#ef4444';
+      const kind = loc.overlay_kind || 'pin';
+
+      if (kind === 'insert_wedge' && Array.isArray(loc.wedge_rz) && loc.wedge_rz.length >= 3) {
+        const pts = loc.wedge_rz.map(([r, z]) => [toX(z), toY(r)]);
+        this._drawHatchedPolygon(
+          ctx,
+          pts,
+          `rgba(${rgb}, 0.38)`,
+          hex,
+          `rgba(${rgb}, 0.55)`,
+          2.0
+        );
+      } else if (kind === 'zone_ring') {
+        const r = Math.max(4, Math.abs(loc.radius_mm ?? loc.x ?? 10));
+        ctx.save();
+        ctx.fillStyle = `rgba(${rgb}, 0.24)`;
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        if (Array.isArray(loc.z_span) && loc.z_span.length === 2) {
+          const x0 = Math.min(toX(loc.z_span[0]), toX(loc.z_span[1]));
+          const x1 = Math.max(toX(loc.z_span[0]), toX(loc.z_span[1]));
+          const yTop = toY(r);
+          const yBot = toY(-r);
+          const bandW = Math.max(6, x1 - x0);
+          ctx.fillRect(x0, yTop, bandW, yBot - yTop);
+          ctx.strokeRect(x0, yTop, bandW, yBot - yTop);
+        } else {
+          const cx = toX(loc.z || 0);
+          const yTop = toY(r);
+          const yBot = toY(-r);
+          ctx.fillRect(cx - 5, yTop, 10, yBot - yTop);
+          ctx.strokeRect(cx - 5, yTop, 10, yBot - yTop);
+        }
+        ctx.restore();
+      } else if (kind === 'tap_cone') {
+        const zLo = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.min(loc.z_span[0], loc.z_span[1])
+          : ((loc.z || 0) - 4);
+        const zHi = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.max(loc.z_span[0], loc.z_span[1])
+          : ((loc.z || 0) + 2);
+        const r = Math.max(2, Math.abs(loc.radius_mm ?? (loc.dia ? loc.dia * 0.5 : 4)));
+        const pts = [
+          [toX(zLo), toY(0)],
+          [toX(zHi), toY(r)],
+          [toX(zHi), toY(-r)],
+        ];
+        this._drawHatchedPolygon(
+          ctx,
+          pts,
+          `rgba(${rgb}, 0.36)`,
+          hex,
+          `rgba(${rgb}, 0.50)`,
+          1.8
+        );
+      }
+    }
+
+    // Pass 2: Level 1 pulsing pins on top
+    for (let i = 0; i < diags.length; i++) {
+      const d = diags[i];
+      const loc = d.location;
+      const px = toX(loc.z || 0);
+      const py = toY(Math.abs(loc.x || 0));
+      this._drawDiagnosticPin(ctx, W, H, px, py, d, isDark, i);
+    }
+  }
+
+  _drawLathe3DDiagnosticOverlays(ctx, W, H, project, setup, isDark) {
+    if (!this.showDiagnostics) return;
+    const diags = this._setupDiagnostics(setup);
+    if (diags.length === 0) return;
+
+    // Pass 1: Level 2 projected 3D overlays
+    for (const d of diags) {
+      const loc = d.location;
+      const isWarn = d.severity === 'warning';
+      const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
+      const hex = isWarn ? '#f59e0b' : '#ef4444';
+      const kind = loc.overlay_kind || 'pin';
+
+      if (kind === 'insert_wedge' && Array.isArray(loc.wedge_rz) && loc.wedge_rz.length >= 3) {
+        // Project directly onto the front vertical cutaway plane (x = z, y = 0, z = +r)
+        const pts = loc.wedge_rz.map(([r, z]) => project(z, 0, r));
+        this._drawHatchedPolygon(
+          ctx,
+          pts,
+          `rgba(${rgb}, 0.44)`,
+          hex,
+          `rgba(${rgb}, 0.58)`,
+          2.0
+        );
+      } else if (kind === 'zone_ring') {
+        const r = Math.max(3, Math.abs(loc.radius_mm ?? loc.x ?? 10));
+        const segs = 32;
+        const buildRing = (zCoord) => {
+          const ring = [];
+          for (let k = 0; k <= segs; k++) {
+            const a = (k / segs) * Math.PI * 2;
+            ring.push(project(zCoord, r * Math.cos(a), r * Math.sin(a)));
+          }
+          return ring;
+        };
+        ctx.save();
+        if (Array.isArray(loc.z_span) && loc.z_span.length === 2 && Math.abs(loc.z_span[1] - loc.z_span[0]) > 0.2) {
+          const r0 = buildRing(loc.z_span[0]);
+          const r1 = buildRing(loc.z_span[1]);
+          ctx.fillStyle = `rgba(${rgb}, 0.20)`;
+          for (let k = 0; k < segs; k++) {
+            ctx.beginPath();
+            ctx.moveTo(r0[k][0], r0[k][1]);
+            ctx.lineTo(r0[k + 1][0], r0[k + 1][1]);
+            ctx.lineTo(r1[k + 1][0], r1[k + 1][1]);
+            ctx.lineTo(r1[k][0], r1[k][1]);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.strokeStyle = hex;
+          ctx.lineWidth = 1.8;
+          for (const ring of [r0, r1]) {
+            ctx.beginPath();
+            ring.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+            ctx.stroke();
+          }
+        } else {
+          const ring = buildRing(loc.z || 0);
+          ctx.fillStyle = `rgba(${rgb}, 0.18)`;
+          ctx.strokeStyle = hex;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ring.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (kind === 'tap_cone') {
+        const zLo = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.min(loc.z_span[0], loc.z_span[1])
+          : ((loc.z || 0) - 4);
+        const zHi = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.max(loc.z_span[0], loc.z_span[1])
+          : ((loc.z || 0) + 2);
+        const r = Math.max(2, Math.abs(loc.radius_mm ?? (loc.dia ? loc.dia * 0.5 : 4)));
+        const apex = project(zLo, 0, 0);
+        const segs = 24;
+        const base = [];
+        for (let k = 0; k <= segs; k++) {
+          const a = (k / segs) * Math.PI * 2;
+          base.push(project(zHi, r * Math.cos(a), r * Math.sin(a)));
+        }
+        ctx.save();
+        ctx.fillStyle = `rgba(${rgb}, 0.28)`;
+        for (let k = 0; k < segs; k++) {
+          ctx.beginPath();
+          ctx.moveTo(apex[0], apex[1]);
+          ctx.lineTo(base[k][0], base[k][1]);
+          ctx.lineTo(base[k + 1][0], base[k + 1][1]);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 1.7;
+        ctx.beginPath();
+        base.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.stroke();
+        for (let k = 0; k < segs; k += 6) {
+          ctx.beginPath();
+          ctx.moveTo(apex[0], apex[1]);
+          ctx.lineTo(base[k][0], base[k][1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Pass 2: Level 1 pulsing pins on top
+    for (let i = 0; i < diags.length; i++) {
+      const d = diags[i];
+      const loc = d.location;
+      const p = project(loc.z || 0, 0, Math.abs(loc.x || 0));
+      this._drawDiagnosticPin(ctx, W, H, p[0], p[1], d, isDark, i);
+    }
+  }
+
+  _drawMill3DDiagnosticOverlays(ctx, W, H, project, setup, isDark) {
+    if (!this.showDiagnostics) return;
+    const diags = this._setupDiagnostics(setup);
+    if (diags.length === 0) return;
+
+    // Pass 1: Level 2 projected 3D overlays (holder collar, tap cone, zone ring)
+    for (const d of diags) {
+      const loc = d.location;
+      const isWarn = d.severity === 'warning';
+      const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
+      const hex = isWarn ? '#f59e0b' : '#ef4444';
+      const kind = loc.overlay_kind || 'pin';
+      const cx = loc.x || 0;
+      const cy = loc.y || 0;
+      const cz = loc.z || 0;
+
+      if (kind === 'holder_ring') {
+        const r = Math.max(4, Math.abs(loc.radius_mm ?? (loc.dia ? loc.dia * 0.5 : 16)));
+        const z0 = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.min(loc.z_span[0], loc.z_span[1])
+          : cz;
+        const z1 = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.max(loc.z_span[0], loc.z_span[1])
+          : (cz + 10);
+        const segs = 28;
+        const bot = [];
+        const top = [];
+        for (let k = 0; k <= segs; k++) {
+          const a = (k / segs) * Math.PI * 2;
+          const ox = Math.cos(a) * r;
+          const oy = Math.sin(a) * r;
+          bot.push(project(cx + ox, cy + oy, z0));
+          top.push(project(cx + ox, cy + oy, z1));
+        }
+        ctx.save();
+        ctx.fillStyle = `rgba(${rgb}, 0.24)`;
+        for (let k = 0; k < segs; k++) {
+          ctx.beginPath();
+          ctx.moveTo(bot[k][0], bot[k][1]);
+          ctx.lineTo(bot[k + 1][0], bot[k + 1][1]);
+          ctx.lineTo(top[k + 1][0], top[k + 1][1]);
+          ctx.lineTo(top[k][0], top[k][1]);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.fillStyle = `rgba(${rgb}, 0.30)`;
+        ctx.beginPath();
+        bot.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 1.8;
+        for (const ring of [bot, top]) {
+          ctx.beginPath();
+          ring.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+          ctx.stroke();
+        }
+        for (let k = 0; k < segs; k += 7) {
+          ctx.beginPath();
+          ctx.moveTo(bot[k][0], bot[k][1]);
+          ctx.lineTo(top[k][0], top[k][1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (kind === 'tap_cone') {
+        const r = Math.max(2, Math.abs(loc.radius_mm ?? (loc.dia ? loc.dia * 0.5 : 4)));
+        const z0 = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.min(loc.z_span[0], loc.z_span[1])
+          : (cz - 3);
+        const z1 = Array.isArray(loc.z_span) && loc.z_span.length === 2
+          ? Math.max(loc.z_span[0], loc.z_span[1])
+          : (cz + 2);
+        const apex = project(cx, cy, z0);
+        const segs = 24;
+        const top = [];
+        for (let k = 0; k <= segs; k++) {
+          const a = (k / segs) * Math.PI * 2;
+          top.push(project(cx + Math.cos(a) * r, cy + Math.sin(a) * r, z1));
+        }
+        ctx.save();
+        ctx.fillStyle = `rgba(${rgb}, 0.32)`;
+        for (let k = 0; k < segs; k++) {
+          ctx.beginPath();
+          ctx.moveTo(apex[0], apex[1]);
+          ctx.lineTo(top[k][0], top[k][1]);
+          ctx.lineTo(top[k + 1][0], top[k + 1][1]);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 1.7;
+        ctx.beginPath();
+        top.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.stroke();
+        for (let k = 0; k < segs; k += 6) {
+          ctx.beginPath();
+          ctx.moveTo(apex[0], apex[1]);
+          ctx.lineTo(top[k][0], top[k][1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (kind === 'zone_ring') {
+        const r = Math.max(4, Math.abs(loc.radius_mm ?? (loc.dia ? loc.dia * 0.5 : 8)));
+        const segs = 28;
+        ctx.save();
+        ctx.fillStyle = `rgba(${rgb}, 0.24)`;
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        for (let k = 0; k <= segs; k++) {
+          const a = (k / segs) * Math.PI * 2;
+          const p = project(cx + Math.cos(a) * r, cy + Math.sin(a) * r, cz);
+          if (k === 0) ctx.moveTo(p[0], p[1]);
+          else ctx.lineTo(p[0], p[1]);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Pass 2: Level 1 pulsing pins on top
+    for (let i = 0; i < diags.length; i++) {
+      const d = diags[i];
+      const loc = d.location;
+      const p = project(loc.x || 0, loc.y || 0, loc.z || 0);
+      this._drawDiagnosticPin(ctx, W, H, p[0], p[1], d, isDark, i);
+    }
   }
 }

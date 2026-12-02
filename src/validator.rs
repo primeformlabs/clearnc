@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::diagnostics::ValidationReport;
+use crate::diagnostics::{DiagnosticLocation, ValidationReport};
 use crate::expander::{EvalVal, EvaluatedContour, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::geom2d::{
     contour_to_polygon, parse_eval_vertices, point_in_polygon, point_to_polygon_signed_dist,
@@ -2093,7 +2093,17 @@ fn validate_turning_profile_accessibility(
         &env,
         headstock,
     );
+    let disp_env = TurningToolEnvelope {
+        edge_len_mm: env.edge_len_mm.min(11.0),
+        shank_len_mm: 5.0,
+        ..env.clone()
+    };
     for v in violations {
+        let wedge_poly: Vec<[f64; 2]> = disp_env
+            .wedge_polygon_at(v.rad_mm, v.z_mm, expected_side, headstock)
+            .into_iter()
+            .map(|(r, z)| [(r * 100.0).round() / 100.0, (z * 100.0).round() / 100.0])
+            .collect();
         report.add_error(
             "CNC-L15",
             "lathe_insert_geometry_collision",
@@ -2116,6 +2126,18 @@ fn validate_turning_profile_accessibility(
             Some(st_title),
             Some(&v.hint),
         );
+        report.attach_last_location(DiagnosticLocation {
+            setup_index: None,
+            x: (v.rad_mm * 100.0).round() / 100.0,
+            y: 0.0,
+            z: (v.z_mm * 100.0).round() / 100.0,
+            dia: Some((v.rad_mm * 200.0).round() / 100.0),
+            overlay_kind: Some("insert_wedge".into()),
+            short_label: Some(format!("CNC-L15 · Insert clash ({:.1}mm)", v.radial_overlap_mm)),
+            wedge_rz: Some(wedge_poly),
+            radius_mm: None,
+            z_span: None,
+        });
     }
 }
 
@@ -2185,6 +2207,18 @@ fn validate_lathe_cut_deflection(
                 Some(st_title),
                 Some("Add a steady rest (`workholding { steady_rest: true }`) or reduce overhang/depth of cut to prevent mid-span whip and chatter."),
             );
+            report.attach_last_location(DiagnosticLocation {
+                setup_index: None,
+                x: (res.eff_od_mm * 50.0).round() / 100.0,
+                y: 0.0,
+                z: (worst_z * 100.0).round() / 100.0,
+                dia: Some((res.eff_od_mm * 100.0).round() / 100.0),
+                overlay_kind: Some("zone_ring".into()),
+                short_label: Some(format!("CNC-L12 · L/D {:.1} chatter", res.ld_ratio)),
+                wedge_rz: None,
+                radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
+                z_span: None,
+            });
         }
         return;
     }
@@ -2203,6 +2237,18 @@ fn validate_lathe_cut_deflection(
             Some(st_title),
             Some("Center-drill and engage a tailstock live center (`tailstock { action: engage }`) or steady rest (`workholding { steady_rest: true }`), or shorten bar stick-out."),
         );
+        report.attach_last_location(DiagnosticLocation {
+            setup_index: None,
+            x: (res.eff_od_mm * 50.0).round() / 100.0,
+            y: 0.0,
+            z: (worst_z * 100.0).round() / 100.0,
+            dia: Some((res.eff_od_mm * 100.0).round() / 100.0),
+            overlay_kind: Some("zone_ring".into()),
+            short_label: Some(format!("CNC-L12 · L/D {:.1} deflection", res.ld_ratio)),
+            wedge_rz: None,
+            radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
+            z_span: None,
+        });
     } else if res.ld_ratio > 3.5 + 1e-6 || res.deflection_mm > 0.05 + 1e-6 {
         report.add_warning(
             "CNC-L12",
@@ -2216,6 +2262,18 @@ fn validate_lathe_cut_deflection(
             Some(st_title),
             Some("Engage a tailstock live center (`center_drill` + `tailstock { action: engage }`), reduce depth of cut/feed, or shorten overhang."),
         );
+        report.attach_last_location(DiagnosticLocation {
+            setup_index: None,
+            x: (res.eff_od_mm * 50.0).round() / 100.0,
+            y: 0.0,
+            z: (worst_z * 100.0).round() / 100.0,
+            dia: Some((res.eff_od_mm * 100.0).round() / 100.0),
+            overlay_kind: Some("zone_ring".into()),
+            short_label: Some(format!("CNC-L12 · L/D {:.1} chatter", res.ld_ratio)),
+            wedge_rz: None,
+            radius_mm: Some((res.eff_od_mm * 50.0).round() / 100.0),
+            z_span: None,
+        });
     }
 }
 
@@ -3596,6 +3654,18 @@ fn validate_lathe(
                                 Some(st_title),
                                 Some("Face and center-drill the bar end before engaging the tailstock, or retract the tailstock first."),
                             );
+                            report.attach_last_location(DiagnosticLocation {
+                                setup_index: None,
+                                x: 0.0,
+                                y: 0.0,
+                                z: tailstock_z.unwrap_or(0.0),
+                                dia: Some(0.0),
+                                overlay_kind: Some("zone_ring".into()),
+                                short_label: Some("CNC-L03 · Live center clash".into()),
+                                wedge_rz: None,
+                                radius_mm: Some(6.0),
+                                z_span: None,
+                            });
                         }
                         if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
                             current_front_z = current_front_z.min(tz);
@@ -3663,6 +3733,18 @@ fn validate_lathe(
                                                 Some(st_title),
                                                 Some("Ensure OD diameters stay strictly larger than any pre-existing internal bore."),
                                             );
+                                            report.attach_last_location(DiagnosticLocation {
+                                                setup_index: None,
+                                                x: (min_seg_od * 50.0).round() / 100.0,
+                                                y: 0.0,
+                                                z: ((0.5 * (z_lo + z_hi)) * 100.0).round() / 100.0,
+                                                dia: Some((min_seg_od * 100.0).round() / 100.0),
+                                                overlay_kind: Some("zone_ring".into()),
+                                                short_label: Some("CNC-L09 · Cuts into bore".into()),
+                                                wedge_rz: None,
+                                                radius_mm: Some((max_bore * 50.0).round() / 100.0),
+                                                z_span: Some([z_lo, z_hi]),
+                                            });
                                             break;
                                         }
                                     }
@@ -3713,6 +3795,19 @@ fn validate_lathe(
                                         Some(st_title),
                                         None,
                                     );
+                                    let r_jaw = stock_dia.unwrap_or(40.0) * 0.5;
+                                    report.attach_last_location(DiagnosticLocation {
+                                        setup_index: None,
+                                        x: r_jaw,
+                                        y: 0.0,
+                                        z: min_z,
+                                        dia: Some(r_jaw * 2.0),
+                                        overlay_kind: Some("zone_ring".into()),
+                                        short_label: Some("CNC-L03 · Chuck jaw clash".into()),
+                                        wedge_rz: None,
+                                        radius_mm: Some(r_jaw),
+                                        z_span: Some([jfz, jfz + jaw_margin]),
+                                    });
                                 }
                             }
                         }
@@ -3727,6 +3822,18 @@ fn validate_lathe(
                                     Some(st_title),
                                     Some("Retract the tailstock before internal boring operations."),
                                 );
+                                report.attach_last_location(DiagnosticLocation {
+                                    setup_index: None,
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: tailstock_z.unwrap_or(0.0),
+                                    dia: Some(0.0),
+                                    overlay_kind: Some("zone_ring".into()),
+                                    short_label: Some("CNC-L03 · Live center clash".into()),
+                                    wedge_rz: None,
+                                    radius_mm: Some(6.0),
+                                    z_span: None,
+                                });
                             }
                             let min_bore = q_val(tool.get("min_bore"), &[Dimension::Length, Dimension::Diameter]);
                             let max_reach = q_val(tool.get("max_reach"), &[Dimension::Length]);
@@ -3946,6 +4053,7 @@ fn validate_lathe(
                                 }
                             }
                             if let Some((ddia, ddepth, dangle)) = last_centerline_drill {
+                                let prev_len = report.diagnostics.len();
                                 check_tap_blind_bottoming(
                                     op,
                                     tool,
@@ -3959,6 +4067,21 @@ fn validate_lathe(
                                     st_title,
                                     report,
                                 );
+                                if report.diagnostics.len() > prev_len {
+                                    let cone_h = drill_point_cone_mm(ddia, dangle);
+                                    report.attach_last_location(DiagnosticLocation {
+                                        setup_index: None,
+                                        x: 0.0,
+                                        y: 0.0,
+                                        z: -ddepth + cone_h * 0.5,
+                                        dia: Some(ddia),
+                                        overlay_kind: Some("tap_cone".into()),
+                                        short_label: Some("CNC-L14 · Tap bottoms in cone".into()),
+                                        wedge_rz: None,
+                                        radius_mm: Some(ddia * 0.5),
+                                        z_span: Some([-ddepth, -ddepth + cone_h]),
+                                    });
+                                }
                             }
                         } else if let Some(td) = tool_dia {
                             bore_profile.add_axial_hole(current_front_z.max(0.0), -eff_depth, td);
@@ -5427,6 +5550,25 @@ fn validate_mill3(
                                 Some(st_title),
                                 Some("Use a longer-reach tool, a slim-fit shrink/collet holder (`holder_stages` / `holder_dia < feature width`), or reduce pocket/slot depth."),
                             );
+                            let feat_xy = prog
+                                .contours
+                                .get(feat_name)
+                                .and_then(|c| contour_xy_bbox(c, &op.transform))
+                                .map(|(x0, x1, y0, y1)| (0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+                                .unwrap_or((0.0, 0.0));
+                            let z_stage = eff_z_bot + stage.z_from_tip_mm;
+                            report.attach_last_location(DiagnosticLocation {
+                                setup_index: None,
+                                x: feat_xy.0,
+                                y: feat_xy.1,
+                                z: z_stage,
+                                dia: Some(stage.dia_mm),
+                                overlay_kind: Some("holder_ring".into()),
+                                short_label: Some(format!("CNC-M12 · Holder clash ({:.1}mm)", pen)),
+                                wedge_rz: None,
+                                radius_mm: Some(stage.dia_mm * 0.5),
+                                z_span: Some([z_stage, z_stage + 10.0]),
+                            });
                         }
                     }
                     // Also check stepped holder against active strap clamps when cutting adjacent pockets/profiles
@@ -5461,6 +5603,19 @@ fn validate_mill3(
                                             Some(st_title),
                                             Some("Use a longer-reach holder or relocate the clamp via `clamp_swap`."),
                                         );
+                                        let z_stage = eff_z_bot + stage.z_from_tip_mm;
+                                        report.attach_last_location(DiagnosticLocation {
+                                            setup_index: None,
+                                            x: cx,
+                                            y: cy,
+                                            z: z_stage,
+                                            dia: Some(stage.dia_mm),
+                                            overlay_kind: Some("holder_ring".into()),
+                                            short_label: Some(format!("CNC-M12 · Holder/clamp ({:.1}mm)", pen)),
+                                            wedge_rz: None,
+                                            radius_mm: Some(stage.dia_mm * 0.5),
+                                            z_span: Some([z_stage, czone.z_top().max(z_stage + 8.0)]),
+                                        });
                                     }
                                 }
                             }
@@ -5683,7 +5838,21 @@ fn validate_mill3(
                                         Some(st_title),
                                         None,
                                     );
+                                    let z_tap_bot = eff_z_top - tap_depth;
+                                    report.attach_last_location(DiagnosticLocation {
+                                        setup_index: None,
+                                        x: px,
+                                        y: py,
+                                        z: z_tap_bot,
+                                        dia: Some(pilot_dia),
+                                        overlay_kind: Some("tap_cone".into()),
+                                        short_label: Some("CNC-M03 · Tap depth > hole".into()),
+                                        wedge_rz: None,
+                                        radius_mm: Some(pilot_dia * 0.5),
+                                        z_span: Some([eff_z_top - req_hole, eff_z_top - pilot_depth]),
+                                    });
                                 }
+                                let prev_diag_len = report.diagnostics.len();
                                 check_tap_blind_bottoming(
                                     op,
                                     tool,
@@ -5697,6 +5866,22 @@ fn validate_mill3(
                                     st_title,
                                     report,
                                 );
+                                if report.diagnostics.len() > prev_diag_len {
+                                    let cone_h = drill_point_cone_mm(pilot_dia, pilot_angle);
+                                    let z_hole_bot = eff_z_top - pilot_depth;
+                                    report.attach_last_location(DiagnosticLocation {
+                                        setup_index: None,
+                                        x: px,
+                                        y: py,
+                                        z: z_hole_bot + cone_h * 0.5,
+                                        dia: Some(pilot_dia),
+                                        overlay_kind: Some("tap_cone".into()),
+                                        short_label: Some("CNC-M11 · Tap bottoms in cone".into()),
+                                        wedge_rz: None,
+                                        radius_mm: Some(pilot_dia * 0.5),
+                                        z_span: Some([z_hole_bot, z_hole_bot + cone_h]),
+                                    });
+                                }
                             }
                         }
                     }

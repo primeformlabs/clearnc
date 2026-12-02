@@ -21,6 +21,38 @@ impl SourceSpan {
     }
 }
 
+/// Optional 2D/3D spatial anchor + overlay geometry for visualizing a diagnostic
+/// directly on the machined workpiece in ClearNC Studio (both 2D Section and 3D views).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticLocation {
+    /// Setup index (0-based) if known; viewer falls back to matching `Diagnostic.setup` title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_index: Option<usize>,
+    /// Workpiece coordinate (mm):
+    /// - Lathe: `x` = radial_mm (half of diameter), `y` = 0.0, `z` = axial z_mm
+    /// - Mill: `x`, `y`, `z` in workpiece datum mm
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia: Option<f64>,
+    /// Visual overlay style: `"pin"` | `"insert_wedge"` | `"holder_ring"` | `"tap_cone"` | `"zone_ring"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_kind: Option<String>,
+    /// Concise pin callout label (e.g. `"CNC-L15 · Insert clash (4.5mm)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_label: Option<String>,
+    /// Optional 2D insert-wedge polygon in `[rad_mm, z_mm]` pairs for lathe `insert_wedge` overlays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wedge_rz: Option<Vec<[f64; 2]>>,
+    /// Optional radius (mm) for milling `holder_ring` / `tap_cone` / `zone_ring` overlays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    /// Optional axial/vertical span `[z_lo, z_hi]` (mm) for clash zones or cones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_span: Option<[f64; 2]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
@@ -31,6 +63,8 @@ pub struct Diagnostic {
     pub setup: Option<String>,
     pub step: Option<String>,
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<DiagnosticLocation>,
 }
 
 impl Diagnostic {
@@ -94,6 +128,7 @@ impl ValidationReport {
             setup: setup.map(str::to_owned),
             step: step.map(str::to_owned),
             hint: hint.map(str::to_owned),
+            location: None,
         });
     }
 
@@ -116,7 +151,15 @@ impl ValidationReport {
             setup: setup.map(str::to_owned),
             step: step.map(str::to_owned),
             hint: hint.map(str::to_owned),
+            location: None,
         });
+    }
+
+    /// Attach a 2D/3D spatial anchor and optional collision-zone overlay to the most recently added diagnostic.
+    pub fn attach_last_location(&mut self, loc: DiagnosticLocation) {
+        if let Some(last) = self.diagnostics.last_mut() {
+            last.location = Some(loc);
+        }
     }
 
     pub fn format_human(&self) -> String {
