@@ -314,7 +314,10 @@ export function renderHighlightedClearNC(source, options = {}) {
     // Inline error/warning underline bar on non-whitespace portion of diagnostic lines
     if (hasError || hasWarn) {
       const diagClass = hasError ? 'diag-underline-error' : 'diag-underline-warn';
-      inner = `<span class="${diagClass}">${inner}</span>`;
+      const leadMatch = inner.match(/^([ \t]+)(.+)$/);
+      inner = leadMatch
+        ? `${leadMatch[1]}<span class="${diagClass}">${leadMatch[2]}</span>`
+        : `<span class="${diagClass}">${inner}</span>`;
     }
 
     htmlLines.push(`<div class="${classes.join(' ')}" data-line="${lineNum}">${inner}</div>`);

@@ -947,6 +947,21 @@ export class ClearNCEditor {
       this._clearHoverTooltip();
     });
 
+    // Hovering a warning/error dot in the line-number gutter also displays the diagnostic explanation
+    this.gutterEl.addEventListener('mousemove', (e) => {
+      const lineEl = e.target.closest('.gutter-line[data-line]');
+      const lineNum = lineEl ? Number(lineEl.dataset.line) : 0;
+      const lineDiags = lineNum ? this.diagnosticsByLine.get(lineNum) || [] : [];
+      if (lineDiags.length === 0) {
+        this._clearHoverTooltip();
+        return;
+      }
+      this._showDiagnosticTooltipForLine(lineNum, lineDiags, 12);
+    });
+    this.gutterEl.addEventListener('mouseleave', () => {
+      this._clearHoverTooltip();
+    });
+
     window.addEventListener('keydown', (e) => {
       if ((e.key === 'Control' || e.key === 'Meta') && this._lastMouseXY && !this.acVisible) {
         this._showHoverAt(this._lastMouseXY.clientX, this._lastMouseXY.clientY, true);
@@ -2351,31 +2366,76 @@ export class ClearNCEditor {
     this.defTooltipEl?.classList.remove('visible');
   }
 
+  _renderDiagnosticsHoverHtml(lineDiags) {
+    if (!Array.isArray(lineDiags) || lineDiags.length === 0) return '';
+    return lineDiags
+      .map((d) => {
+        const isErr = d?.severity === 'error';
+        const sevLabel = isErr ? 'ERROR' : 'WARNING';
+        const code = d?.code ? ` ${d.code}` : '';
+        return `
+          <div class="def-peek-diag ${isErr ? 'is-error' : 'is-warn'}">
+            <div class="def-peek-top">
+              <span class="def-peek-kind ${isErr ? 'is-error' : 'is-warn'}">${escapeHtml(sevLabel + code)}</span>
+              ${d?.rule ? `<span class="def-peek-meta">${escapeHtml(d.rule)}</span>` : ''}
+            </div>
+            <div class="def-peek-detail">${escapeHtml(d?.message || '')}</div>
+            ${d?.hint ? `<div class="def-peek-hint">Hint: ${escapeHtml(d.hint)}</div>` : ''}
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  _positionTooltipAt(topPx, leftPx) {
+    if (!this.defTooltipEl) return;
+    this.defTooltipEl.classList.add('visible');
+    const vpW = this.viewportEl.clientWidth;
+    const vpH = this.viewportEl.clientHeight;
+    const tipW = Math.min(460, this.defTooltipEl.offsetWidth || 320);
+    const tipH = this.defTooltipEl.offsetHeight || 64;
+    let tipTop = topPx - tipH - 6;
+    if (tipTop < 6) tipTop = Math.min(vpH - tipH - 6, topPx + LINE_HEIGHT + 6);
+    const tipLeft = Math.max(8, Math.min(leftPx, vpW - tipW - 8));
+    this.defTooltipEl.style.top = `${Math.round(Math.max(4, tipTop))}px`;
+    this.defTooltipEl.style.left = `${Math.round(tipLeft)}px`;
+  }
+
+  _showDiagnosticTooltipForLine(line, lineDiags, leftPx = 12) {
+    if (!this.defTooltipEl || !lineDiags?.length) return;
+    const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
+    const topPx = PAD_TOP + (line - 1) * LINE_HEIGHT - scroller.scrollTop;
+    this.defUnderlineEl?.classList.remove('visible');
+    this.defTooltipEl.innerHTML = this._renderDiagnosticsHoverHtml(lineDiags);
+    this._positionTooltipAt(topPx, leftPx);
+  }
+
   _showHoverAt(clientX, clientY, ctrlHeld) {
     const offset = this._clientXYToOffset(clientX, clientY);
     if (offset < 0) {
       this._clearHoverTooltip();
       return;
     }
+    const hoveredLoc = this._offsetToLineCol(offset);
+    const lineDiags = this.diagnosticsByLine.get(hoveredLoc.line) || [];
     const defs = this._getDefinitions();
     const info = resolveHoverInfo(this.value, offset, this.schema, defs, this.programCtx?.flavor);
-    if (!info) {
+    if (!info && lineDiags.length === 0) {
       this._clearHoverTooltip();
       return;
     }
 
-    this._activeHoverInfo = info;
-    const isLink = ctrlHeld && Boolean(info.navigable);
+    this._activeHoverInfo = info || null;
+    const isLink = Boolean(ctrlHeld && info?.navigable);
     this._setDefPointer(isLink);
 
-    // Position link underline cleanly over the hovered token when Ctrl/Cmd is held
-    const { line, col } = this._offsetToLineCol(info.tokenStart);
+    const anchorLoc = info ? this._offsetToLineCol(info.tokenStart) : hoveredLoc;
     const scroller = this.mode === 'view' ? this.highlightEl : this.textareaEl;
-    const topPx = PAD_TOP + (line - 1) * LINE_HEIGHT - scroller.scrollTop;
-    const leftPx = PAD_LEFT + (col - 1) * this.charWidth - scroller.scrollLeft;
-    const tokLen = Math.max(1, info.tokenEnd - info.tokenStart);
+    const topPx = PAD_TOP + (anchorLoc.line - 1) * LINE_HEIGHT - scroller.scrollTop;
+    const leftPx = PAD_LEFT + (anchorLoc.col - 1) * this.charWidth - scroller.scrollLeft;
 
-    if (isLink && this.defUnderlineEl) {
+    if (isLink && info && this.defUnderlineEl) {
+      const tokLen = Math.max(1, info.tokenEnd - info.tokenStart);
       this.defUnderlineEl.style.top = `${Math.round(topPx + LINE_HEIGHT - 2)}px`;
       this.defUnderlineEl.style.left = `${Math.round(leftPx)}px`;
       this.defUnderlineEl.style.width = `${Math.round(tokLen * this.charWidth)}px`;
@@ -2385,25 +2445,21 @@ export class ClearNCEditor {
     }
 
     if (this.defTooltipEl) {
-      this.defTooltipEl.innerHTML = `
-        <div class="def-peek-top">
-          <span class="def-peek-kind">${escapeHtml(info.kind)}</span>
-          <span class="def-peek-title">${escapeHtml(info.title)}</span>
-        </div>
-        ${info.detail ? `<div class="def-peek-detail">${escapeHtml(info.detail)}</div>` : ''}
-        ${info.meta ? `<div class="def-peek-meta">${escapeHtml(info.meta)}</div>` : ''}
-      `;
-      this.defTooltipEl.classList.add('visible');
-
-      const vpW = this.viewportEl.clientWidth;
-      const vpH = this.viewportEl.clientHeight;
-      const tipW = Math.min(440, this.defTooltipEl.offsetWidth || 300);
-      const tipH = this.defTooltipEl.offsetHeight || 64;
-      let tipTop = topPx - tipH - 6;
-      if (tipTop < 6) tipTop = Math.min(vpH - tipH - 6, topPx + LINE_HEIGHT + 6);
-      const tipLeft = Math.max(8, Math.min(leftPx, vpW - tipW - 8));
-      this.defTooltipEl.style.top = `${Math.round(Math.max(4, tipTop))}px`;
-      this.defTooltipEl.style.left = `${Math.round(tipLeft)}px`;
+      const diagHtml = this._renderDiagnosticsHoverHtml(lineDiags);
+      const infoHtml = info
+        ? `
+          <div class="def-peek-info${diagHtml ? ' has-diag-above' : ''}">
+            <div class="def-peek-top">
+              <span class="def-peek-kind">${escapeHtml(info.kind)}</span>
+              <span class="def-peek-title">${escapeHtml(info.title)}</span>
+            </div>
+            ${info.detail ? `<div class="def-peek-detail">${escapeHtml(info.detail)}</div>` : ''}
+            ${info.meta ? `<div class="def-peek-meta">${escapeHtml(info.meta)}</div>` : ''}
+          </div>
+        `
+        : '';
+      this.defTooltipEl.innerHTML = `${diagHtml}${infoHtml}`;
+      this._positionTooltipAt(topPx, leftPx);
     }
   }
 

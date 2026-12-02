@@ -676,6 +676,44 @@ export const STUDIO_CSS = /* css */ `
   font-size: 10.5px;
   color: var(--text-muted);
 }
+.def-peek-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--amber);
+  background: var(--amber-bg);
+}
+.def-peek-diag.is-error {
+  border-left-color: var(--red);
+  background: var(--red-bg);
+}
+.def-peek-kind.is-warn {
+  background: var(--amber-bg);
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+}
+.def-peek-kind.is-error {
+  background: var(--red-bg);
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+}
+.def-peek-hint {
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text-primary);
+  opacity: 0.9;
+  line-height: 1.35;
+}
+.def-peek-info.has-diag-above {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
 .cnc-line.has-error {
   background: color-mix(in srgb, var(--red) 9%, transparent);
 }
