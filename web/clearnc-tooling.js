@@ -158,6 +158,14 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
   const holder = toPosNum(raw.holder_diameter_mm, Math.max(shank + 22, 32));
   const toolMaterial = raw.tool_material === 'hss' ? 'hss' : 'carbide';
   const pitch = category === 'tap' ? toPosNum(raw.pitch_mm, 1.25) : toOptPosNum(raw.pitch_mm);
+  const defaultMillAngle =
+    category === 'spot_drill' || category === 'chamfer_mill'
+      ? 90
+      : category === 'drill_bit'
+        ? 118
+        : null;
+  const angleDeg =
+    toOptPosNum(raw.angle_deg) !== null ? toOptPosNum(raw.angle_deg) : defaultMillAngle;
   const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `T${toolNum}`);
   const name = String(raw.name || `${diameter}mm ${category.replace(/_/g, ' ')}`).trim() || assemblyId;
 
@@ -178,6 +186,7 @@ export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
     diameter_offset_number: diaOffset,
   };
   if (pitch !== null) out.pitch_mm = pitch;
+  if (angleDeg !== null) out.angle_deg = angleDeg;
   return out;
 }
 
@@ -230,11 +239,21 @@ export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
   if (isCenterline) {
     out.diameter_mm = toPosNum(raw.diameter_mm, type === 'center_drill' ? 3.15 : 10);
     out.max_depth_mm = toPosNum(raw.max_depth_mm, type === 'center_drill' ? 8 : 60);
+    if (type === 'center_drill') {
+      out.angle_deg = toPosNum(raw.angle_deg, 60);
+      out.body_dia_mm = toPosNum(raw.body_dia_mm, Math.round(Math.max(out.diameter_mm * 2.5, out.diameter_mm + 3) * 100) / 100);
+      out.pilot_len_mm = toPosNum(raw.pilot_len_mm, out.diameter_mm);
+    } else if (type === 'twist_drill') {
+      out.angle_deg = toPosNum(raw.angle_deg, 118);
+    }
     if (type === 'tap') {
       out.pitch_mm = toPosNum(raw.pitch_mm, 1.5);
     }
   } else if (toOptPosNum(raw.diameter_mm) !== null) {
     out.diameter_mm = toOptPosNum(raw.diameter_mm);
+  }
+  if (!isCenterline && toOptPosNum(raw.angle_deg) !== null) {
+    out.angle_deg = toOptPosNum(raw.angle_deg);
   }
   if (type === 'od_thread' || type === 'id_thread') {
     if (toOptPosNum(raw.pitch_mm) !== null) out.pitch_mm = toOptPosNum(raw.pitch_mm);
@@ -294,6 +313,17 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     if (['center_drill', 'twist_drill', 'tap'].includes(tool.type)) {
       if (!(Number(tool.diameter_mm) > 0)) errors.push('Drill / tap diameter (mm) must be > 0.');
     }
+    if (tool.angle_deg !== undefined && tool.angle_deg !== '' && tool.angle_deg !== null) {
+      const ang = Number(tool.angle_deg);
+      if (!Number.isFinite(ang) || ang < 10 || ang > 179) {
+        errors.push('Included angle (°) must be between 10 and 179.');
+      }
+    }
+    if (tool.type === 'center_drill' && tool.body_dia_mm !== undefined && tool.body_dia_mm !== '' && tool.body_dia_mm !== null) {
+      if (!(Number(tool.body_dia_mm) > Number(tool.diameter_mm || 0))) {
+        errors.push('Center drill body diameter (mm) must be larger than pilot diameter.');
+      }
+    }
     if (tool.type === 'tap' && !(Number(tool.pitch_mm) > 0)) {
       errors.push('Tap pitch (mm) must be > 0.');
     }
@@ -318,6 +348,12 @@ export function validateTool(tool, flavor = 'mill_3axis') {
     }
     if (tool.category === 'tap' && !(Number(tool.pitch_mm) > 0)) {
       errors.push('Tap pitch (mm) must be > 0.');
+    }
+    if (tool.angle_deg !== undefined && tool.angle_deg !== '' && tool.angle_deg !== null) {
+      const ang = Number(tool.angle_deg);
+      if (!Number.isFinite(ang) || ang < 10 || ang > 179) {
+        errors.push('Included angle (°) must be between 10 and 179.');
+      }
     }
   }
 
@@ -346,8 +382,8 @@ export function createDefaultToolCribs(now = Date.now()) {
   const latheTools = [
     { assembly_id: 'OD-CNMG', name: 'CNMG 120408 OD Rougher (80°)', type: 'od_turn', tool_number: 1, length_offset_number: 1, nose_rad_mm: 0.8, hand: 'right', tip_direction: 3, nose_comp: true },
     { assembly_id: 'OD-DNMG', name: 'DNMG 150604 OD Finisher (55°)', type: 'od_turn', tool_number: 2, length_offset_number: 2, nose_rad_mm: 0.4, hand: 'right', tip_direction: 3, nose_comp: true },
-    { assembly_id: 'CD-3.15', name: 'Ø3.15mm ISO Center Drill', type: 'center_drill', tool_number: 3, length_offset_number: 3, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 3.15, max_depth_mm: 10 },
-    { assembly_id: 'DR-12', name: 'Ø12.0mm Carbide Twist Drill', type: 'twist_drill', tool_number: 4, length_offset_number: 4, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 12.0, max_depth_mm: 72 },
+    { assembly_id: 'CD-3.15', name: 'Ø3.15×8mm 60° ISO Center Drill', type: 'center_drill', tool_number: 3, length_offset_number: 3, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 3.15, body_dia_mm: 8.0, pilot_len_mm: 3.15, angle_deg: 60, max_depth_mm: 10 },
+    { assembly_id: 'DR-12', name: 'Ø12.0mm Carbide Twist Drill', type: 'twist_drill', tool_number: 4, length_offset_number: 4, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 12.0, angle_deg: 118, max_depth_mm: 72 },
     { assembly_id: 'ID-CCMT', name: 'Ø14mm CCMT 09T304 Boring Bar', type: 'id_bore', tool_number: 5, length_offset_number: 5, nose_rad_mm: 0.4, hand: 'right', tip_direction: 2, nose_comp: true, min_bore_mm: 16, max_reach_mm: 70 },
     { assembly_id: 'GRV-OD3', name: '3.0mm OD Grooving Blade', type: 'od_groove', tool_number: 6, length_offset_number: 6, nose_rad_mm: 0.2, hand: 'right', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 18 },
     { assembly_id: 'GRV-ID2', name: '2.0mm ID Grooving Bar', type: 'id_groove', tool_number: 7, length_offset_number: 7, nose_rad_mm: 0.15, hand: 'right', tip_direction: 2, nose_comp: false, min_bore_mm: 18, max_reach_mm: 50, width_mm: 2.0, max_depth_mm: 6 },

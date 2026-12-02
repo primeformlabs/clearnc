@@ -70,8 +70,8 @@ impl SimResolution {
 #[derive(Debug, Clone, Copy)]
 enum ToolTipShape {
     Flat,
-    Drill118,
-    Cone90 { tip_rad: f64 },
+    Cone { half_tan: f64, tip_rad: f64 },
+    CenterDrill { pilot_r: f64, pilot_len: f64, cs_half_tan: f64 },
     Ball { radius: f64 },
 }
 
@@ -82,12 +82,47 @@ impl ToolTipShape {
             .and_then(EvalVal::as_str)
             .unwrap_or("");
         match ttype {
-            "twist_drill" => Self::Drill118,
+            "twist_drill" => {
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(118.0)
+                    .clamp(10.0, 179.0);
+                Self::Cone {
+                    half_tan: (angle_deg * 0.5).to_radians().tan(),
+                    tip_rad: 0.0,
+                }
+            }
             "spot_drill" | "countersink" | "chamfer_mill" => {
                 let tip_rad = tf
                     .and_then(|m| q_val(m.get("tip_rad"), &[Dimension::Length]))
                     .unwrap_or(0.0);
-                Self::Cone90 { tip_rad }
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(90.0)
+                    .clamp(10.0, 179.0);
+                Self::Cone {
+                    half_tan: (angle_deg * 0.5).to_radians().tan(),
+                    tip_rad,
+                }
+            }
+            "center_drill" => {
+                let pilot_dia = tf
+                    .and_then(|m| q_val(m.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                    .unwrap_or(3.15);
+                let pilot_r = (pilot_dia * 0.5).max(0.25);
+                let pilot_len = tf
+                    .and_then(|m| q_val(m.get("pilot_len"), &[Dimension::Length]))
+                    .unwrap_or(pilot_dia)
+                    .max(pilot_r / 1.664_279_482);
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(60.0)
+                    .clamp(10.0, 179.0);
+                Self::CenterDrill {
+                    pilot_r,
+                    pilot_len,
+                    cs_half_tan: (angle_deg * 0.5).to_radians().tan(),
+                }
             }
             "ball_end_mill" => Self::Ball { radius: tool_r },
             _ => Self::Flat,
@@ -98,11 +133,16 @@ impl ToolTipShape {
     fn z_at_radius(self, tip_z: f64, dist: f64) -> f64 {
         match self {
             Self::Flat => tip_z,
-            Self::Drill118 => {
-                // 118° included angle -> 59° half-angle; tan(59°) ≈ 1.664279482
-                tip_z + dist / 1.664_279_482
+            Self::Cone { half_tan, tip_rad } => {
+                tip_z + (dist - tip_rad).max(0.0) / half_tan.max(1e-4)
             }
-            Self::Cone90 { tip_rad } => tip_z + (dist - tip_rad).max(0.0),
+            Self::CenterDrill { pilot_r, pilot_len, cs_half_tan } => {
+                if dist <= pilot_r {
+                    tip_z + dist / 1.664_279_482
+                } else {
+                    tip_z + pilot_len + (dist - pilot_r) / cs_half_tan.max(1e-4)
+                }
+            }
             Self::Ball { radius } => {
                 let r = radius.max(0.1);
                 let d = dist.min(r);
@@ -1032,6 +1072,16 @@ fn simulate_lathe_setup(
         let tool_dia = tool_fields
             .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
             .unwrap_or(10.0);
+        let tool_type = tool_fields
+            .and_then(|tf| tf.get("type"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        let tool_angle = tool_fields
+            .and_then(|tf| q_val(tf.get("angle"), &[Dimension::Angle]));
+        let tool_body_dia = tool_fields
+            .and_then(|tf| q_val(tf.get("body_dia"), &[Dimension::Length, Dimension::Diameter]));
+        let tool_pilot_len = tool_fields
+            .and_then(|tf| q_val(tf.get("pilot_len"), &[Dimension::Length]));
         let tool_min_bore = tool_fields
             .and_then(|tf| q_val(tf.get("min_bore"), &[Dimension::Length, Dimension::Diameter]));
         let tool_max_reach = tool_fields
@@ -1388,7 +1438,39 @@ fn simulate_lathe_setup(
                 let drill_r = tool_dia / 2.0;
                 for i in 0..n_bins {
                     if z_bins[i] >= -depth - 0.05 && od_r[i] > 0.0 {
-                        id_r[i] = id_r[i].max(drill_r.min(od_r[i]));
+                        let h = (z_bins[i] + depth).max(0.0);
+                        let r_cut = if mv.kind == "cycle_tap"
+                            || matches!(mv.op_kind.as_str(), "ream" | "tap")
+                            || matches!(tool_type, "reamer" | "tap" | "rigid_tap" | "u_drill" | "indexable_drill")
+                        {
+                            drill_r
+                        } else if tool_type == "center_drill"
+                            || (mv.op_kind == "center_drill" && tool_type != "spot_drill")
+                        {
+                            let pilot_r = drill_r.max(0.25);
+                            let body_r = tool_body_dia
+                                .map(|d| d * 0.5)
+                                .unwrap_or_else(|| (pilot_r * 2.5).max(pilot_r + 1.5))
+                                .max(pilot_r);
+                            let tip_h = pilot_r / 1.664_279_482;
+                            let pilot_len = tool_pilot_len.unwrap_or(tool_dia).max(tip_h);
+                            let cs_angle = tool_angle.unwrap_or(60.0).clamp(10.0, 179.0);
+                            let cs_half_tan = (cs_angle * 0.5).to_radians().tan();
+                            if h < tip_h {
+                                h * 1.664_279_482
+                            } else if h <= pilot_len {
+                                pilot_r
+                            } else {
+                                (pilot_r + (h - pilot_len) * cs_half_tan).min(body_r)
+                            }
+                        } else if tool_type == "spot_drill" || mv.op_kind == "spot_drill" {
+                            let spot_angle = tool_angle.unwrap_or(90.0).clamp(10.0, 179.0);
+                            (h * (spot_angle * 0.5).to_radians().tan()).min(drill_r)
+                        } else {
+                            // Twist drills in ClearNC lathe DSL program full-diameter depth down to -depth
+                            drill_r
+                        };
+                        id_r[i] = id_r[i].max(r_cut.min(od_r[i]));
                     }
                 }
             }
@@ -2124,7 +2206,15 @@ fn simulate_mill_setup(
                     .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
             })
             .unwrap_or(10.0);
-        let tool_r = (tool_dia / 2.0).max(0.5);
+        let eff_cut_dia = if tool_fields.and_then(|tf| tf.get("type")).and_then(EvalVal::as_str) == Some("center_drill") {
+            tool_fields
+                .and_then(|tf| q_val(tf.get("body_dia"), &[Dimension::Length, Dimension::Diameter]))
+                .unwrap_or_else(|| (tool_dia * 2.5).max(tool_dia + 3.0))
+                .max(tool_dia)
+        } else {
+            tool_dia
+        };
+        let tool_r = (eff_cut_dia / 2.0).max(0.5);
         let tip_shape = ToolTipShape::from_tool_fields(tool_fields, tool_r);
         let tool_flute = tool_fields.and_then(|tf| q_val(tf.get("flute_len"), &[Dimension::Length]));
         let tool_reach = tool_fields.and_then(|tf| {

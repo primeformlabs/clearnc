@@ -2861,14 +2861,23 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             } else {
                                 ("cycle_drill", feed, None)
                             };
+                            let tool_angle_opt = q_opt(tool.get("angle"));
+                            let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
                             let (hole_kind, tip_angle_deg) = match op.kind.as_str() {
-                                "spot_drill" => ("spot", 90.0),
-                                "countersink" => ("countersink", 90.0),
-                                "drill" => ("drill", 118.0),
+                                "spot_drill" => (
+                                    "spot",
+                                    tool_angle_opt.unwrap_or(if tool_type == "center_drill" { 60.0 } else { 90.0 }),
+                                ),
+                                "center_drill" => (
+                                    "spot",
+                                    tool_angle_opt.unwrap_or(if tool_type == "spot_drill" { 90.0 } else { 60.0 }),
+                                ),
+                                "countersink" => ("countersink", tool_angle_opt.unwrap_or(90.0)),
+                                "drill" => ("drill", tool_angle_opt.unwrap_or(118.0)),
                                 "tap" => ("tap", 180.0),
                                 "bore" => ("bore", 180.0),
                                 "ream" => ("ream", 180.0),
-                                _ => ("drill", 118.0),
+                                _ => ("drill", tool_angle_opt.unwrap_or(118.0)),
                             };
                             let hole_dia = if op.kind == "tap" {
                                 tool.get("spec")

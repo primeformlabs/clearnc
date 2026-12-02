@@ -248,8 +248,8 @@ fn meta_vec3(meta: &serde_json::Value, key: &str) -> Option<[f64; 3]> {
 #[derive(Debug, Clone, Copy)]
 enum TipShape5 {
     Flat,
-    Drill118,
-    Cone90 { tip_rad: f64 },
+    Cone { half_tan: f64, tip_rad: f64 },
+    CenterDrill { pilot_r: f64, pilot_len: f64, cs_half_tan: f64 },
     Ball { radius: f64 },
 }
 
@@ -261,12 +261,47 @@ impl TipShape5 {
             .or_else(|| info.map(|i| i.tool_type.as_str()))
             .unwrap_or("");
         match ttype {
-            "twist_drill" => Self::Drill118,
+            "twist_drill" => {
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(118.0)
+                    .clamp(10.0, 179.0);
+                Self::Cone {
+                    half_tan: (angle_deg * 0.5).to_radians().tan(),
+                    tip_rad: 0.0,
+                }
+            }
             "spot_drill" | "countersink" | "chamfer_mill" => {
                 let tip_rad = tf
                     .and_then(|m| q_val(m.get("tip_rad"), &[Dimension::Length]))
                     .unwrap_or(0.0);
-                Self::Cone90 { tip_rad }
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(90.0)
+                    .clamp(10.0, 179.0);
+                Self::Cone {
+                    half_tan: (angle_deg * 0.5).to_radians().tan(),
+                    tip_rad,
+                }
+            }
+            "center_drill" => {
+                let pilot_dia = tf
+                    .and_then(|m| q_val(m.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                    .unwrap_or(3.15);
+                let pilot_r = (pilot_dia * 0.5).max(0.25);
+                let pilot_len = tf
+                    .and_then(|m| q_val(m.get("pilot_len"), &[Dimension::Length]))
+                    .unwrap_or(pilot_dia)
+                    .max(pilot_r / 1.664_279_482);
+                let angle_deg = tf
+                    .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(60.0)
+                    .clamp(10.0, 179.0);
+                Self::CenterDrill {
+                    pilot_r,
+                    pilot_len,
+                    cs_half_tan: (angle_deg * 0.5).to_radians().tan(),
+                }
             }
             "ball_end_mill" => Self::Ball { radius: tool_r },
             _ => Self::Flat,
@@ -278,8 +313,14 @@ impl TipShape5 {
     fn h_at_radius(self, r: f64) -> f64 {
         match self {
             Self::Flat => 0.0,
-            Self::Drill118 => r / 1.664_279_482, // 118 deg included -> tan(59 deg)
-            Self::Cone90 { tip_rad } => (r - tip_rad).max(0.0),
+            Self::Cone { half_tan, tip_rad } => (r - tip_rad).max(0.0) / half_tan.max(1e-4),
+            Self::CenterDrill { pilot_r, pilot_len, cs_half_tan } => {
+                if r <= pilot_r {
+                    r / 1.664_279_482
+                } else {
+                    pilot_len + (r - pilot_r) / cs_half_tan.max(1e-4)
+                }
+            }
             Self::Ball { radius } => {
                 let rad = radius.max(0.1);
                 let d = r.min(rad);

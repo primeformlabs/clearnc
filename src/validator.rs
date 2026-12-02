@@ -84,7 +84,7 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
-    "type", "dia", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
+    "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
@@ -865,6 +865,8 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
         }
         for (k, allowed, sign) in [
             ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("body_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("pilot_len", &[Dimension::Length][..], SignRule::Positive),
             ("tip_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("shank_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("neck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
@@ -900,6 +902,23 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                     None,
                     report,
                 );
+                if k == "angle" {
+                    if let Some(deg) = checked {
+                        if !(10.0..=179.0).contains(&deg) {
+                            report.add_error(
+                                "CNC-U03",
+                                "invalid_tool_angle",
+                                format!(
+                                    "Tool '{tname}' included angle ({deg:.1}deg) is outside the physically valid range 10deg..=179deg."
+                                ),
+                                None,
+                                None,
+                                None,
+                                Some("Specify a valid included cone/point angle (e.g. 60deg for ISO center drills, 90deg for spot drills/countersinks, 118deg or 135deg for twist drills)."),
+                            );
+                        }
+                    }
+                }
                 if k == "approach" {
                     if let Some(deg) = checked {
                         if !(15.0..=165.0).contains(&deg) {
@@ -916,6 +935,26 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                             );
                         }
                     }
+                }
+            }
+        }
+        if tf.get("type").and_then(EvalVal::as_str) == Some("center_drill") {
+            if let (Some(pilot_d), Some(body_d)) = (
+                q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                q_val(tf.get("body_dia"), &[Dimension::Length, Dimension::Diameter]),
+            ) {
+                if body_d <= pilot_d + 1e-6 {
+                    report.add_error(
+                        "CNC-U03",
+                        "invalid_center_drill_geometry",
+                        format!(
+                            "Center drill '{tname}' body_dia ({body_d:.2}mm) must be larger than pilot dia ({pilot_d:.2}mm)."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Set 'body_dia' to the larger shank/countersink body diameter (e.g. dia: 3.15mm, body_dia: 8mm for an ISO 3.15x8 center drill)."),
+                    );
                 }
             }
         }
@@ -3238,6 +3277,7 @@ fn validate_lathe(
             },
             None => false,
         };
+        let mut center_drill_seat: Option<(String, String, f64, f64, f64)> = None;
 
         let mut bore_profile = match &prev_setup_bore {
             Some((prev_setup, prev_bore)) => {
@@ -3352,6 +3392,34 @@ fn validate_lathe(
                                     Some(st_title),
                                     Some("Add a centerline 'center_drill' step before engaging the tailstock, or set 'pre_centered: true' for pre-centered bar stock."),
                                 );
+                            } else if !op_pre_centered {
+                                if let Some((cd_tool, cd_type, cd_angle, cd_depth, cd_pilot_len)) = &center_drill_seat {
+                                    if (*cd_angle - 60.0).abs() > 2.0 {
+                                        report.add_warning(
+                                            "CNC-L11",
+                                            "lathe_center_drill_angle_mismatch",
+                                            format!(
+                                                "Center-drill tool '{cd_tool}' has {cd_angle:.1}deg angle, but standard lathe tailstock live centers require a 60deg countersink seat."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Use a 60deg ISO/DIN 333 center drill (angle: 60deg) so the live center seats evenly on the conical wall."),
+                                        );
+                                    } else if cd_type == "center_drill" && *cd_depth <= *cd_pilot_len + 0.25 {
+                                        report.add_warning(
+                                            "CNC-L11",
+                                            "lathe_center_drill_too_shallow",
+                                            format!(
+                                                "Prior center_drill depth ({cd_depth:.2}mm) does not clear the {cd_pilot_len:.2}mm pilot length of '{cd_tool}', leaving no 60deg conical bearing seat for the tailstock live center."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Increase center_drill depth past pilot_len (typically 1.5x-2.0x pilot diameter, e.g. 5.0mm for a Ø3.15mm ISO center drill)."),
+                                        );
+                                    }
+                                }
                             }
                             tailstock_active = true;
                             if let Some(cz) = q_val(op.fields.get("center_z"), &[Dimension::Length]) {
@@ -3668,11 +3736,25 @@ fn validate_lathe(
                                 None,
                             );
                         }
-                        if matches!(op.kind.as_str(), "center_drill" | "spot_drill") {
-                            center_drilled = true;
-                        }
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]);
                         let eff_depth = depth.unwrap_or(20.0).max(0.0);
+                        if matches!(op.kind.as_str(), "center_drill" | "spot_drill") {
+                            center_drilled = true;
+                            let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("center_drill");
+                            let cd_angle = q_val(tool.get("angle"), &[Dimension::Angle])
+                                .unwrap_or(if ttype == "spot_drill" { 90.0 } else { 60.0 });
+                            let pilot_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                                .unwrap_or(3.15);
+                            let pilot_len = q_val(tool.get("pilot_len"), &[Dimension::Length])
+                                .unwrap_or(pilot_dia);
+                            center_drill_seat = Some((
+                                tool_name.to_string(),
+                                ttype.to_string(),
+                                cd_angle,
+                                eff_depth,
+                                pilot_len,
+                            ));
+                        }
                         let max_depth = q_val(tool.get("max_depth"), &[Dimension::Length]);
                         if let Some(md) = max_depth {
                             if eff_depth > md + 1e-6 {

@@ -57,7 +57,10 @@ function fmtToolCode(tool, flavor) {
 function fmtToolGeometry(tool, flavor) {
   if (isLatheFlavor(flavor)) {
     const bits = [];
-    if (tool.diameter_mm) bits.push(`Ø${tool.diameter_mm}`);
+    if (tool.diameter_mm) {
+      bits.push(tool.body_dia_mm ? `Ø${tool.diameter_mm}×Ø${tool.body_dia_mm}` : `Ø${tool.diameter_mm}`);
+    }
+    if (tool.angle_deg) bits.push(`${tool.angle_deg}°`);
     if (tool.nose_rad_mm) bits.push(`R${tool.nose_rad_mm}`);
     if (tool.width_mm) bits.push(`W${tool.width_mm}`);
     if (tool.min_bore_mm) bits.push(`minØ${tool.min_bore_mm}`);
@@ -66,6 +69,7 @@ function fmtToolGeometry(tool, flavor) {
     return bits.join(' · ');
   }
   const bits = [`Ø${tool.diameter_mm}mm`, `${tool.flutes}F`, `FL ${tool.flute_length_mm}`, `reach ${tool.reach_mm}`];
+  if (tool.angle_deg) bits.push(`${tool.angle_deg}°`);
   if (tool.pitch_mm) bits.push(`P${tool.pitch_mm}`);
   bits.push(tool.tool_material === 'hss' ? 'HSS' : 'Carbide');
   return bits.join(' · ');
@@ -376,8 +380,20 @@ export function openToolsAndSetupModal(
                   <input type="number" name="max_depth_mm" min="0" step="0.5" value="${tool.max_depth_mm ?? ''}" placeholder="optional" />
                 </label>
                 <label class="tc-field">
-                  <span>Drill / Tap Diameter (mm)</span>
-                  <input type="number" name="diameter_mm" min="0" step="0.1" value="${tool.diameter_mm ?? ''}" placeholder="optional" />
+                  <span>Drill / Pilot Diameter (mm)</span>
+                  <input type="number" name="diameter_mm" min="0" step="0.05" value="${tool.diameter_mm ?? ''}" placeholder="optional" />
+                </label>
+                <label class="tc-field">
+                  <span>Included Angle (°)</span>
+                  <input type="number" name="angle_deg" min="10" max="179" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 (center) / 118 (drill)" />
+                </label>
+                <label class="tc-field">
+                  <span>Center Drill Body Ø (mm)</span>
+                  <input type="number" name="body_dia_mm" min="0" step="0.5" value="${tool.body_dia_mm ?? ''}" placeholder="e.g. 8" />
+                </label>
+                <label class="tc-field">
+                  <span>Pilot Length (mm)</span>
+                  <input type="number" name="pilot_len_mm" min="0" step="0.1" value="${tool.pilot_len_mm ?? ''}" placeholder="e.g. 3.15" />
                 </label>
                 <label class="tc-field">
                   <span>Thread / Tap Pitch (mm)</span>
@@ -432,6 +448,10 @@ export function openToolsAndSetupModal(
                       (m) => `<option value="${m.id}"${tool.tool_material === m.id ? ' selected' : ''}>${escapeHtml(m.label)}</option>`
                     ).join('')}
                   </select>
+                </label>
+                <label class="tc-field">
+                  <span>Included Angle (°)</span>
+                  <input type="number" name="angle_deg" min="10" max="179" step="1" value="${tool.angle_deg ?? ''}" placeholder="60 / 90 / 118" />
                 </label>
                 <label class="tc-field">
                   <span>Tap Pitch (mm, taps only)</span>
@@ -947,6 +967,9 @@ export function openToolsAndSetupModal(
         shank_diameter_mm: raw.shank_diameter_mm !== undefined ? Number(raw.shank_diameter_mm) : undefined,
         holder_diameter_mm: raw.holder_diameter_mm !== undefined ? Number(raw.holder_diameter_mm) : undefined,
         pitch_mm: raw.pitch_mm ? Number(raw.pitch_mm) : undefined,
+        angle_deg: raw.angle_deg !== '' && raw.angle_deg !== undefined ? Number(raw.angle_deg) : undefined,
+        body_dia_mm: raw.body_dia_mm !== '' && raw.body_dia_mm !== undefined ? Number(raw.body_dia_mm) : undefined,
+        pilot_len_mm: raw.pilot_len_mm !== '' && raw.pilot_len_mm !== undefined ? Number(raw.pilot_len_mm) : undefined,
         nose_rad_mm: raw.nose_rad_mm !== '' && raw.nose_rad_mm !== undefined ? Number(raw.nose_rad_mm) : 0,
         tip_direction: raw.tip_direction !== undefined ? Number(raw.tip_direction) : undefined,
         min_bore_mm: raw.min_bore_mm ? Number(raw.min_bore_mm) : undefined,

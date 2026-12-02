@@ -225,6 +225,16 @@ async function runTests() {
     const v = validateTool(t, 'lathe');
     assert.equal(v.valid, true, `Starter lathe tool ${t.assembly_id} invalid: ${v.errors.join('; ')}`);
   }
+  const starterCenterDrill = latheCrib.tools.find((t) => t.type === 'center_drill');
+  assert.ok(starterCenterDrill, 'Lathe starter crib should include a center_drill');
+  assert.equal(starterCenterDrill.angle_deg, 60, 'Starter ISO center drill should default to 60°');
+  assert.equal(starterCenterDrill.body_dia_mm, 8, 'Starter Ø3.15mm ISO center drill should have Ø8mm body');
+  const badCenterDrill = validateTool(
+    { ...starterCenterDrill, angle_deg: 210, body_dia_mm: 2.0 },
+    'lathe'
+  );
+  assert.equal(badCenterDrill.valid, false, 'Invalid center_drill angle and body_dia <= dia must fail validation');
+  assert.ok(badCenterDrill.errors.length >= 2, 'Expected both angle and body_dia validation errors');
 
   // Invalid tool detection
   const badMill = validateTool({ assembly_id: '', name: '', category: 'end_mill', diameter_mm: -5, flute_length_mm: 20, reach_mm: 10, tool_number: 0, length_offset_number: 1, diameter_offset_number: 1 }, 'mill_3axis');

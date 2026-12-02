@@ -31,7 +31,7 @@ stock {
 tools {
   tool od_rough  { type: od_turn,      insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
   tool od_finish { type: od_turn,      insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
-  tool center_3  { type: center_drill, dia: 3.15mm, max_depth: 12mm }
+  tool center_3  { type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 12mm }
   tool od_groove { type: od_groove,    width: 3.0mm, max_depth: 10mm }
   tool od_thread { type: od_thread,    form: "ISO_60", pitch_range: 1.0mm..3.0mm }
   tool cutoff    { type: part_off,     width: 3.0mm, max_dia: 50mm }

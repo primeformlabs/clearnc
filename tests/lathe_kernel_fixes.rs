@@ -396,3 +396,138 @@ setup "S1" (axis: +Z) {
         rep_bad.format_human()
     );
 }
+
+#[test]
+fn center_drill_angle_geometry_validation_and_lathe_stepped_cone_simulation() {
+    let build_lathe = |tool_line: &str, depth_mm: f64| -> String {
+        format!(
+            r#"clearnc v1
+program "Center_Drill_Angle_Test" {{
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}}
+stock {{
+  form: round_bar
+  dia: 40mm
+  stick_out: 110mm
+}}
+tools {{
+  tool od_r {{ type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }}
+  {tool_line}
+}}
+profile shaft (side: od) {{
+  start dia 10mm, z 0mm
+  line  dia 32mm, z 0mm
+  line  dia 32mm, z -75mm
+}}
+setup "Op 1" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -85mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }}
+  step "Face" {{
+    face {{ tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 180 m/min, feed: 0.20 mm/rev, coolant: flood }}
+  }}
+  step "Center Drill" {{
+    center_drill {{ tool: cd3, depth: {depth_mm:.2}mm, speed: 1400 rpm, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+  step "Engage Tailstock" {{
+    tailstock {{ action: engage, center_z: 8mm }}
+  }}
+  step "Turn OD" {{
+    turn_rough {{ tool: od_r, profile: shaft, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.2mm, speed: 180 m/min, feed: 0.22 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // 1. Valid ISO 3.15x8 60deg center drill plunged 5.0mm -> clean pass + exact stepped 60deg cone in lathe simulation!
+    let ok_src = build_lathe(
+        "tool cd3 { type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 12mm }",
+        5.0,
+    );
+    let res = compile_program_full(&ok_src, Some("syntec_22ta"), None, Some(6201), Some(false), Some("standard"));
+    assert!(res.ok, "Valid 60deg center_drill failed:\n{}", res.validation.format_human());
+    assert!(
+        !res.validation.diagnostics.iter().any(|d| d.rule == "lathe_center_drill_angle_mismatch" || d.rule == "lathe_center_drill_too_shallow"),
+        "Unexpected center_drill warnings:\n{}",
+        res.validation.format_human()
+    );
+    let lathe = res.simulation.as_ref().unwrap().setups[0].lathe.as_ref().unwrap();
+    let sample_id = |z_target: f64| -> f64 {
+        let idx = lathe
+            .z_bins
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| ((*a) - z_target).abs().partial_cmp(&((*b) - z_target).abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        lathe.final_id_r[idx]
+    };
+    let front_idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| lathe.final_od_r[*i] > 0.5)
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    let r_mouth = lathe.final_id_r[front_idx]; // 60deg countersink funnel at faced front face
+    let r_pilot = sample_id(-3.0);             // Ø3.15mm pilot cylinder (~1.575mm)
+    let r_tip = sample_id(-4.7);               // 118deg pilot point cone (< 1.0mm)
+    assert!(
+        r_mouth > 2.1 && r_mouth < 3.5,
+        "Expected 60deg countersink flare radius ~2.4-2.6mm at front face (Z={:.2}mm), got {r_mouth:.3}mm",
+        lathe.z_bins[front_idx]
+    );
+    assert!(
+        (r_pilot - 1.575).abs() < 0.15,
+        "Expected pilot radius ~1.575mm at Z=-3.0mm, got {r_pilot:.3}mm"
+    );
+    assert!(
+        r_tip > 0.1 && r_tip < r_pilot - 0.3,
+        "Expected tapered 118deg pilot tip near Z=-4.7mm, got {r_tip:.3}mm"
+    );
+
+    // 2. Non-60deg center drill (90deg) before live center -> CNC-L11 angle mismatch warning!
+    let wrong_angle_src = build_lathe(
+        "tool cd3 { type: center_drill, dia: 3.15mm, angle: 90deg, max_depth: 12mm }",
+        5.0,
+    );
+    let (rep_ang, _) = validate_source(&wrong_angle_src);
+    assert!(
+        rep_ang.diagnostics.iter().any(|d| d.code == "CNC-L11" && d.rule == "lathe_center_drill_angle_mismatch"),
+        "Expected CNC-L11 angle mismatch warning for 90deg center drill before tailstock:\n{}",
+        rep_ang.format_human()
+    );
+
+    // 3. Too-shallow center drill (2.0mm <= 3.15mm pilot_len) before live center -> CNC-L11 too shallow warning!
+    let shallow_src = build_lathe(
+        "tool cd3 { type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 12mm }",
+        2.0,
+    );
+    let (rep_sh, _) = validate_source(&shallow_src);
+    assert!(
+        rep_sh.diagnostics.iter().any(|d| d.code == "CNC-L11" && d.rule == "lathe_center_drill_too_shallow"),
+        "Expected CNC-L11 too-shallow warning when depth does not reach 60deg countersink cone:\n{}",
+        rep_sh.format_human()
+    );
+
+    // 4. Invalid physical angle (200deg) and body_dia <= dia -> CNC-U03 errors!
+    let invalid_geom_src = build_lathe(
+        "tool cd3 { type: center_drill, dia: 3.15mm, body_dia: 2.5mm, angle: 200deg, max_depth: 12mm }",
+        5.0,
+    );
+    let (rep_bad, _) = validate_source(&invalid_geom_src);
+    assert!(
+        rep_bad.diagnostics.iter().any(|d| d.code == "CNC-U03" && d.rule == "invalid_tool_angle"),
+        "Expected CNC-U03 invalid_tool_angle:\n{}",
+        rep_bad.format_human()
+    );
+    assert!(
+        rep_bad.diagnostics.iter().any(|d| d.code == "CNC-U03" && d.rule == "invalid_center_drill_geometry"),
+        "Expected CNC-U03 invalid_center_drill_geometry:\n{}",
+        rep_bad.format_human()
+    );
+}
