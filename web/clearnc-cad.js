@@ -1755,13 +1755,47 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
     }
     if (stations[stations.length - 1] !== rEnd) stations.push(rEnd);
 
+    // Sharpen single-bin vertical shoulders / groove walls into crisp 90° annular risers at zMid
+    // while keeping genuine tapers, chamfers, and fillets smooth.
+    const isSharpBinStep = (arr, i0, i1) => {
+      if (i1 !== i0 + 1) return false;
+      const dz = Math.abs(zBins[i1] - zBins[i0]);
+      if (dz < 1e-6) return false;
+      const dr = Math.abs(arr[i1] - arr[i0]);
+      if (dr <= dz * 2.5) return false;
+      const leftFlat = i0 <= rStart || Math.abs(arr[i0] - arr[i0 - 1]) < dz * 0.45;
+      const rightFlat = i1 >= rEnd || Math.abs(arr[i1 + 1] - arr[i1]) < dz * 0.45;
+      return leftFlat || rightFlat;
+    };
+    const nodes = [];
+    for (let k = 0; k < stations.length; k++) {
+      const idx = stations[k];
+      nodes.push({ z: zBins[idx], od: od[idx], id: id[idx], binIdx: idx });
+      if (k + 1 < stations.length) {
+        const nxt = stations[k + 1];
+        const sharpOd = isSharpBinStep(od, idx, nxt);
+        const sharpId = isSharpBinStep(id, idx, nxt);
+        if (sharpOd || sharpId) {
+          const zMid = 0.5 * (zBins[idx] + zBins[nxt]);
+          const midOd0 = sharpOd ? od[idx] : 0.5 * (od[idx] + od[nxt]);
+          const midOd1 = sharpOd ? od[nxt] : 0.5 * (od[idx] + od[nxt]);
+          const midId0 = sharpId ? id[idx] : 0.5 * (id[idx] + id[nxt]);
+          const midId1 = sharpId ? id[nxt] : 0.5 * (id[idx] + id[nxt]);
+          nodes.push({ z: zMid, od: midOd0, id: midId0, binIdx: idx });
+          nodes.push({ z: zMid, od: midOd1, id: midId1, binIdx: nxt });
+        }
+      }
+    }
+
     // 1. Revolved OD & ID skins + step edge rings
-    for (let k = 0; k < stations.length - 1; k++) {
-      const i0 = stations[k];
-      const i1 = stations[k + 1];
-      const x0 = zBins[i0], x1 = zBins[i1];
-      const r0 = od[i0], r1 = od[i1];
-      const ir0 = id[i0], ir1 = id[i1];
+    for (let k = 0; k < nodes.length - 1; k++) {
+      const n0 = nodes[k];
+      const n1 = nodes[k + 1];
+      const i0 = n0.binIdx;
+      const i1 = n1.binIdx;
+      const x0 = n0.z, x1 = n1.z;
+      const r0 = n0.od, r1 = n1.od;
+      const ir0 = n0.id, ir1 = n1.id;
 
       const odSt = stepDiff ? spanStatus(stepDiff.odStatus, i0, i1) : 0;
       const idSt = stepDiff ? spanStatus(stepDiff.idStatus, i0, i1) : 0;
@@ -1837,37 +1871,39 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       const splitId1 = hasUncutId ? clamp(tId1, ir1, splitOd1) : ir1;
 
       const addCutawayPlane = (ca, sa, cnx, cny, cnz, invertOrder) => {
-        const pushBand = (ra0, rb0, ra1, rb1, col) => {
-          if (rb0 - ra0 <= 1e-4 && rb1 - ra1 <= 1e-4) return;
-          if (invertOrder) {
-            mb.addFlatQuad(
-              x0, ca * rb0, sa * rb0,
-              x1, ca * rb1, sa * rb1,
-              x1, ca * ra1, sa * ra1,
-              x0, ca * ra0, sa * ra0,
-              cnx, cny, cnz,
-              col
-            );
-          } else {
-            mb.addFlatQuad(
-              x0, ca * ra0, sa * ra0,
-              x1, ca * ra1, sa * ra1,
-              x1, ca * rb1, sa * rb1,
-              x0, ca * rb0, sa * rb0,
-              cnx, cny, cnz,
-              col
-            );
-          }
-        };
+        if (Math.abs(x1 - x0) > 1e-6) {
+          const pushBand = (ra0, rb0, ra1, rb1, col) => {
+            if (rb0 - ra0 <= 1e-4 && rb1 - ra1 <= 1e-4) return;
+            if (invertOrder) {
+              mb.addFlatQuad(
+                x0, ca * rb0, sa * rb0,
+                x1, ca * rb1, sa * rb1,
+                x1, ca * ra1, sa * ra1,
+                x0, ca * ra0, sa * ra0,
+                cnx, cny, cnz,
+                col
+              );
+            } else {
+              mb.addFlatQuad(
+                x0, ca * ra0, sa * ra0,
+                x1, ca * ra1, sa * ra1,
+                x1, ca * rb1, sa * rb1,
+                x0, ca * rb0, sa * rb0,
+                cnx, cny, cnz,
+                col
+              );
+            }
+          };
 
-        if (hasUncutId) {
-          pushBand(ir0, splitId0, ir1, splitId1, COL_UNCUT_CUT);
-          mb.addEdge(x0, ca * splitId0, sa * splitId0, x1, ca * splitId1, sa * splitId1);
-        }
-        pushBand(splitId0, splitOd0, splitId1, splitOd1, COL_CUTAWAY);
-        if (hasUncutOd) {
-          pushBand(splitOd0, r0, splitOd1, r1, COL_UNCUT_CUT);
-          mb.addEdge(x0, ca * splitOd0, sa * splitOd0, x1, ca * splitOd1, sa * splitOd1);
+          if (hasUncutId) {
+            pushBand(ir0, splitId0, ir1, splitId1, COL_UNCUT_CUT);
+            mb.addEdge(x0, ca * splitId0, sa * splitId0, x1, ca * splitId1, sa * splitId1);
+          }
+          pushBand(splitId0, splitOd0, splitId1, splitOd1, COL_CUTAWAY);
+          if (hasUncutOd) {
+            pushBand(splitOd0, r0, splitOd1, r1, COL_UNCUT_CUT);
+            mb.addEdge(x0, ca * splitOd0, sa * splitOd0, x1, ca * splitOd1, sa * splitOd1);
+          }
         }
         mb.addEdge(x0, ca * r0, sa * r0, x1, ca * r1, sa * r1);
         if (ir0 > 0.05 || ir1 > 0.05) mb.addEdge(x0, ca * ir0, sa * ir0, x1, ca * ir1, sa * ir1);

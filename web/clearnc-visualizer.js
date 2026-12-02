@@ -4318,15 +4318,36 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.6;
         ctx.lineJoin = 'round';
 
+        const isSharpStep = (arr, i0, i1, runA, runB) => {
+          const dz = Math.abs(zBins[i1] - zBins[i0]);
+          if (dz < 1e-6) return false;
+          const dr = Math.abs(arr[i1] - arr[i0]);
+          if (dr <= dz * 2.5) return false;
+          const leftFlat = i0 <= runA || Math.abs(arr[i0] - arr[i0 - 1]) < dz * 0.45;
+          const rightFlat = i1 >= runB || Math.abs(arr[i1 + 1] - arr[i1]) < dz * 0.45;
+          return leftFlat || rightFlat;
+        };
+
         let runStart = -1;
         const flushRun = (a, b) => {
           if (b < a) return;
           ctx.beginPath();
           ctx.moveTo(toX(zBins[a]), toY(sign * od[a]));
           for (let i = a + 1; i <= b; i++) {
+            if (isSharpStep(od, i - 1, i, a, b)) {
+              const zMid = 0.5 * (zBins[i - 1] + zBins[i]);
+              ctx.lineTo(toX(zMid), toY(sign * od[i - 1]));
+              ctx.lineTo(toX(zMid), toY(sign * od[i]));
+            }
             ctx.lineTo(toX(zBins[i]), toY(sign * od[i]));
           }
-          for (let i = b; i >= a; i--) {
+          ctx.lineTo(toX(zBins[b]), toY(sign * id[b]));
+          for (let i = b - 1; i >= a; i--) {
+            if (isSharpStep(id, i, i + 1, a, b)) {
+              const zMid = 0.5 * (zBins[i] + zBins[i + 1]);
+              ctx.lineTo(toX(zMid), toY(sign * id[i + 1]));
+              ctx.lineTo(toX(zMid), toY(sign * id[i]));
+            }
             ctx.lineTo(toX(zBins[i]), toY(sign * id[i]));
           }
           ctx.closePath();
