@@ -244,6 +244,397 @@ export function decodeStepCadMesh(
   };
 }
 
+function decodeInt16HeightGrid(b64, scale, fallbackArr) {
+  if (b64 && typeof b64 === 'string') {
+    const bytes = decodeBase64ToBytes(b64);
+    const count = bytes.byteLength >> 1;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const out = new Float32Array(count);
+    const s = scale || 0.01;
+    for (let i = 0; i < count; i++) out[i] = view.getInt16(i * 2, true) * s;
+    return out;
+  }
+  if (fallbackArr && fallbackArr.length) return Float32Array.from(fallbackArr);
+  return null;
+}
+
+/**
+ * Compare an Op 1 datum-aligned Target STEP `cad_mesh` against ClearNC's compiled
+ * simulation (3-Axis Milling height grid or CNC Lathe revolved OD/ID profile).
+ *
+ * Returns area-weighted Match %, Overcut %, Uncut Stock %, Op 2 Unreachable %,
+ * maximum overcut & uncut distances in mm, human-readable location findings, and
+ * a pre-colored WebGL1 deviation heatmap mesh (Green=Match, Red=Overcut, Blue=Uncut, Slate=Op 2).
+ */
+export function computeStepDeviationAnalysis(
+  cadMesh,
+  simulation,
+  { toleranceMm = 0.15, setupIdx = 0 } = {}
+) {
+  const empty = {
+    available: false,
+    reason: 'No STEP mesh or Op 1 simulation available',
+    flavor: simulation?.flavor || 'mill_3axis',
+    toleranceMm,
+    matchPct: 0,
+    overcutPct: 0,
+    uncutPct: 0,
+    op2UnreachablePct: 0,
+    maxOvercutMm: 0,
+    maxUncutMm: 0,
+    worstOvercutPos: null,
+    worstUncutPos: null,
+    findings: [],
+    heatmapTriData: new Float32Array(0),
+    heatmapTriVertexCount: 0,
+    heatmapEdgeData: new Float32Array(0),
+    heatmapEdgeVertexCount: 0,
+  };
+
+  if (!cadMesh || !simulation || !Array.isArray(simulation.setups)) return empty;
+  if (setupIdx !== 0) {
+    return { ...empty, reason: 'STEP deviation comparison is aligned to Op 1 datum' };
+  }
+  const setup = simulation.setups[0];
+  if (!setup) return empty;
+
+  const isLathe = simulation.flavor === 'lathe' && Boolean(setup.lathe);
+  const isMill = simulation.flavor === 'mill_3axis' && Boolean(setup.mill);
+  if (!isLathe && !isMill) {
+    return { ...empty, reason: 'STEP comparison currently supports 3-axis milling and CNC lathe Op 1' };
+  }
+
+  // Decode raw STEP vertices & normals in Op 1 datum coordinates (BEFORE any viewer axis swap)
+  let pos = null;
+  let norm = null;
+  let idx = null;
+  let triCount = 0;
+
+  if (cadMesh.positions_f32_b64 && cadMesh.indices_u32_b64) {
+    pos = decodeFloat32LE(cadMesh.positions_f32_b64);
+    norm = cadMesh.normals_f32_b64 ? decodeFloat32LE(cadMesh.normals_f32_b64) : new Float32Array(0);
+    idx = decodeUint32LE(cadMesh.indices_u32_b64);
+    triCount = Math.floor(idx.length / 3);
+  } else if (cadMesh.pos_f32_b64) {
+    pos = decodeFloat32LE(cadMesh.pos_f32_b64);
+    norm = cadMesh.norm_f32_b64 ? decodeFloat32LE(cadMesh.norm_f32_b64) : new Float32Array(0);
+    triCount = Math.floor(pos.length / 9);
+  }
+  if (!pos || triCount === 0) return empty;
+
+  const hasNorms = norm && norm.length >= pos.length && norm.length > 0;
+  const useLatheAxisMap = isLathe && cadMesh.coordinate_convention === 'lathe_op1_spindle_z';
+  const mapView = useLatheAxisMap ? (x, y, z) => [z, x, y] : (x, y, z) => [x, y, z];
+
+  // Prepare evaluator closure per flavor
+  let evalTriangle;
+  let effectiveTol = Number(toleranceMm) || 0.15;
+
+  if (isLathe) {
+    const L = setup.lathe;
+    const zBins = L.z_bins || [];
+    const odR = L.final_od_r || [];
+    const idR = L.final_id_r || [];
+    const nBins = Math.min(zBins.length, odR.length);
+    if (nBins < 2) return empty;
+
+    const z0 = zBins[0];
+    const dz = zBins[1] - zBins[0];
+    const binSize = Math.abs(dz) || L.bin_size_mm || 0.25;
+    effectiveTol = Math.max(effectiveTol, Math.round(binSize * 0.9 * 100) / 100);
+    const zMinPart = cadMesh.bbox_mm?.min?.[2] ?? -Infinity;
+
+    const binIdxForZ = (z) => {
+      const k = Math.round((z - z0) / dz);
+      return Math.max(0, Math.min(nBins - 1, k));
+    };
+    const isSolidAt = (r, k) => {
+      const ro = odR[k] ?? 0;
+      const ri = idR[k] ?? 0;
+      return ro > 1e-4 && r <= ro + effectiveTol && r >= ri - effectiveTol;
+    };
+
+    evalTriangle = (cx, cy, cz, nx, ny, nz, avgR) => {
+      const r = avgR;
+      const nr = Math.hypot(cx, cy) > 1e-4 ? (nx * cx + ny * cy) / Math.hypot(cx, cy) : 0;
+      const k0 = binIdxForZ(cz);
+
+      // 1. External OD cylinder / taper / chamfer
+      if (nr > 0.25) {
+        let bestDelta = Infinity;
+        for (let dk = -1; dk <= 1; dk++) {
+          const k = Math.max(0, Math.min(nBins - 1, k0 + dk));
+          const d = (odR[k] ?? 0) - r;
+          if (Math.abs(d) < Math.abs(bestDelta)) bestDelta = d;
+        }
+        if (bestDelta < -effectiveTol) return { status: 'overcut', delta: bestDelta, zone: `OD near Z=${cz.toFixed(1)}mm` };
+        if (bestDelta > effectiveTol) return { status: 'uncut', delta: bestDelta, zone: `OD near Z=${cz.toFixed(1)}mm` };
+        return { status: 'match', delta: bestDelta, zone: 'OD' };
+      }
+
+      // 2. Internal ID bore / counterbore
+      if (nr < -0.25) {
+        let bestDelta = Infinity;
+        for (let dk = -1; dk <= 1; dk++) {
+          const k = Math.max(0, Math.min(nBins - 1, k0 + dk));
+          const rm = idR[k] ?? 0;
+          const d = rm <= 1e-4 ? r : r - rm;
+          if (Math.abs(d) < Math.abs(bestDelta)) bestDelta = d;
+        }
+        if (bestDelta < -effectiveTol) return { status: 'overcut', delta: bestDelta, zone: `ID bore near Z=${cz.toFixed(1)}mm` };
+        if (bestDelta > effectiveTol) return { status: 'uncut', delta: bestDelta, zone: `ID bore near Z=${cz.toFixed(1)}mm` };
+        return { status: 'match', delta: bestDelta, zone: 'ID bore' };
+      }
+
+      // 3. Planar radial face / shoulder (front +Z or back/shoulder -Z)
+      const stepBins = Math.max(1, Math.ceil((effectiveTol * 1.5) / binSize));
+      const dirSign = dz > 0 ? 1 : -1; // index step along +Z
+      if (nz > 0.5) {
+        // +Z facing shoulder or front face: should have material behind (Z - eps) and air in front (Z + eps)
+        const kBehind = Math.max(0, Math.min(nBins - 1, k0 - stepBins * dirSign));
+        const kFront = Math.max(0, Math.min(nBins - 1, k0 + stepBins * dirSign));
+        const solidBehind = isSolidAt(r, kBehind);
+        const solidFront = isSolidAt(r, kFront);
+        if (solidBehind && !solidFront) return { status: 'match', delta: 0, zone: 'Front/shoulder face' };
+        if (!solidBehind) return { status: 'overcut', delta: -binSize * 2, zone: `Face at Z=${cz.toFixed(1)}mm` };
+        return { status: 'uncut', delta: binSize * 2, zone: `Face at Z=${cz.toFixed(1)}mm` };
+      }
+
+      // -Z facing shoulder or back parting face
+      const isBackFace = Math.abs(cz - zMinPart) <= effectiveTol * 3;
+      const kFront = Math.max(0, Math.min(nBins - 1, k0 + stepBins * dirSign));
+      const kBehind = Math.max(0, Math.min(nBins - 1, k0 - stepBins * dirSign));
+      const solidFront = isSolidAt(r, kFront);
+      const solidBehind = isSolidAt(r, kBehind);
+      if (solidFront && !solidBehind) return { status: 'match', delta: 0, zone: 'Back/groove wall' };
+      if (isBackFace && solidFront && solidBehind) {
+        // Rear face still attached to chuck bar stub (not parted off / Op 2)
+        return { status: 'op2', delta: 0, zone: 'Chuck-side back face' };
+      }
+      if (!solidFront) return { status: 'overcut', delta: -binSize * 2, zone: `Wall at Z=${cz.toFixed(1)}mm` };
+      return { status: 'uncut', delta: binSize * 2, zone: `Wall at Z=${cz.toFixed(1)}mm` };
+    };
+  } else {
+    const M = setup.mill;
+    const heights = decodeInt16HeightGrid(M.final_z_b64, M.height_scale || 0.01, M.final_z);
+    if (!heights || !M.nx || !M.ny || !M.stock_min || !M.stock_max) return empty;
+
+    const [xMin, yMin, zMin] = M.stock_min;
+    const [xMax, yMax] = M.stock_max;
+    const nxG = M.nx;
+    const nyG = M.ny;
+    const dx = (xMax - xMin) / nxG;
+    const dy = (yMax - yMin) / nyG;
+    const cellSpan = Math.max(dx, dy);
+    effectiveTol = Math.max(effectiveTol, Math.round(cellSpan * 0.6 * 100) / 100);
+
+    const sampleCell = (x, y) => {
+      const ix = Math.floor((x - xMin) / dx);
+      const iy = Math.floor((y - yMin) / dy);
+      if (ix < 0 || ix >= nxG || iy < 0 || iy >= nyG) return zMin;
+      return heights[iy * nxG + ix];
+    };
+
+    const sampleBestNear = (x, y, targetZ) => {
+      const ix0 = Math.floor((x - xMin) / dx);
+      const iy0 = Math.floor((y - yMin) / dy);
+      let bestDelta = Infinity;
+      for (let oy = -1; oy <= 1; oy++) {
+        const iy = iy0 + oy;
+        if (iy < 0 || iy >= nyG) continue;
+        for (let ox = -1; ox <= 1; ox++) {
+          const ix = ix0 + ox;
+          if (ix < 0 || ix >= nxG) continue;
+          const d = heights[iy * nxG + ix] - targetZ;
+          if (Math.abs(d) < Math.abs(bestDelta)) bestDelta = d;
+        }
+      }
+      return Number.isFinite(bestDelta) ? bestDelta : zMin - targetZ;
+    };
+
+    evalTriangle = (cx, cy, cz, nx, ny, nz) => {
+      // Bottom / underside faces cannot be reached from +Z in Op 1
+      if (nz < -0.45) {
+        return { status: 'op2', delta: 0, zone: 'Underside (Op 2)' };
+      }
+
+      // Top / sloped upward faces
+      if (nz >= 0.35) {
+        const delta = sampleBestNear(cx, cy, cz);
+        if (delta < -effectiveTol) return { status: 'overcut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
+        if (delta > effectiveTol) return { status: 'uncut', delta, zone: `Top/floor near (${cx.toFixed(1)}, ${cy.toFixed(1)})mm` };
+        return { status: 'match', delta, zone: 'Top/floor' };
+      }
+
+      // Vertical / steep side wall
+      const nxy = Math.hypot(nx, ny) || 1;
+      const ux = nx / nxy;
+      const uy = ny / nxy;
+      const eps = cellSpan * 1.15;
+      const zIn = sampleCell(cx - ux * eps, cy - uy * eps);
+      const zOut = sampleCell(cx + ux * eps, cy + uy * eps);
+
+      if (zIn < cz - effectiveTol) {
+        return { status: 'overcut', delta: zIn - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
+      }
+      if (zOut > cz + effectiveTol) {
+        return { status: 'uncut', delta: zOut - cz, zone: `Wall near (${cx.toFixed(1)}, ${cy.toFixed(1)}, Z=${cz.toFixed(1)})mm` };
+      }
+      return { status: 'match', delta: 0, zone: 'Wall' };
+    };
+  }
+
+  const COLOR_MATCH = [0.16, 0.80, 0.48];
+  const COLOR_OVERCUT = [0.95, 0.24, 0.28];
+  const COLOR_UNCUT = [0.22, 0.56, 0.96];
+  const COLOR_OP2 = [0.46, 0.50, 0.58];
+
+  const heatmapTriData = new Float32Array(triCount * 3 * 9);
+  let areaMatch = 0;
+  let areaOvercut = 0;
+  let areaUncut = 0;
+  let areaOp2 = 0;
+  let maxOvercutMm = 0;
+  let maxUncutMm = 0;
+  let worstOvercutPos = null;
+  let worstOvercutZone = '';
+  let worstUncutPos = null;
+  let worstUncutZone = '';
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = idx ? idx[t * 3] * 3 : t * 9;
+    const i1 = idx ? idx[t * 3 + 1] * 3 : t * 9 + 3;
+    const i2 = idx ? idx[t * 3 + 2] * 3 : t * 9 + 6;
+    if (i0 + 2 >= pos.length || i1 + 2 >= pos.length || i2 + 2 >= pos.length) continue;
+
+    const x0 = pos[i0], y0 = pos[i0 + 1], z0 = pos[i0 + 2];
+    const x1 = pos[i1], y1 = pos[i1 + 1], z1 = pos[i1 + 2];
+    const x2 = pos[i2], y2 = pos[i2 + 1], z2 = pos[i2 + 2];
+
+    const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+    const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+    const crx = ay * bz - az * by;
+    const cry = az * bx - ax * bz;
+    const crz = ax * by - ay * bx;
+    const crLen = Math.hypot(crx, cry, crz);
+    const area = 0.5 * crLen;
+
+    let fnx = crLen > 1e-8 ? crx / crLen : 0;
+    let fny = crLen > 1e-8 ? cry / crLen : 0;
+    let fnz = crLen > 1e-8 ? crz / crLen : 1;
+    if (hasNorms) {
+      const anx = norm[i0] + norm[i1] + norm[i2];
+      const any = norm[i0 + 1] + norm[i1 + 1] + norm[i2 + 1];
+      const anz = norm[i0 + 2] + norm[i1 + 2] + norm[i2 + 2];
+      const al = Math.hypot(anx, any, anz);
+      if (al > 1e-6) {
+        fnx = anx / al;
+        fny = any / al;
+        fnz = anz / al;
+      }
+    }
+
+    const cx = (x0 + x1 + x2) / 3;
+    const cy = (y0 + y1 + y2) / 3;
+    const cz = (z0 + z1 + z2) / 3;
+    const avgR = (Math.hypot(x0, y0) + Math.hypot(x1, y1) + Math.hypot(x2, y2)) / 3;
+    const ev = evalTriangle(cx, cy, cz, fnx, fny, fnz, avgR);
+
+    let col = COLOR_MATCH;
+    if (ev.status === 'overcut') {
+      col = COLOR_OVERCUT;
+      areaOvercut += area;
+      const mag = Math.abs(ev.delta);
+      if (mag > maxOvercutMm) {
+        maxOvercutMm = mag;
+        worstOvercutPos = [cx, cy, cz];
+        worstOvercutZone = ev.zone;
+      }
+    } else if (ev.status === 'uncut') {
+      col = COLOR_UNCUT;
+      areaUncut += area;
+      const mag = Math.abs(ev.delta);
+      if (mag > maxUncutMm) {
+        maxUncutMm = mag;
+        worstUncutPos = [cx, cy, cz];
+        worstUncutZone = ev.zone;
+      }
+    } else if (ev.status === 'op2') {
+      col = COLOR_OP2;
+      areaOp2 += area;
+    } else {
+      col = COLOR_MATCH;
+      areaMatch += area;
+    }
+
+    const rawPts = [[x0, y0, z0, i0], [x1, y1, z1, i1], [x2, y2, z2, i2]];
+    for (let k = 0; k < 3; k++) {
+      const [px, py, pz, vi] = rawPts[k];
+      const mp = mapView(px, py, pz);
+      const mn = hasNorms ? mapView(norm[vi], norm[vi + 1], norm[vi + 2]) : mapView(fnx, fny, fnz);
+      const o = (t * 3 + k) * 9;
+      heatmapTriData[o] = mp[0]; heatmapTriData[o + 1] = mp[1]; heatmapTriData[o + 2] = mp[2];
+      heatmapTriData[o + 3] = mn[0]; heatmapTriData[o + 4] = mn[1]; heatmapTriData[o + 5] = mn[2];
+      heatmapTriData[o + 6] = col[0]; heatmapTriData[o + 7] = col[1]; heatmapTriData[o + 8] = col[2];
+    }
+  }
+
+  const reachableArea = areaMatch + areaOvercut + areaUncut;
+  const totalArea = reachableArea + areaOp2;
+  const matchPct = reachableArea > 1e-6 ? Math.round((areaMatch / reachableArea) * 1000) / 10 : 0;
+  const overcutPct = reachableArea > 1e-6 ? Math.round((areaOvercut / reachableArea) * 1000) / 10 : 0;
+  const uncutPct = reachableArea > 1e-6 ? Math.max(0, Math.round((100 - matchPct - overcutPct) * 10) / 10) : 0;
+  const op2UnreachablePct = totalArea > 1e-6 ? Math.round((areaOp2 / totalArea) * 1000) / 10 : 0;
+
+  const findings = [];
+  if (overcutPct > 0) {
+    findings.push(`Overcut detected on ${overcutPct.toFixed(1)}% of Op 1 surface (max ${maxOvercutMm.toFixed(2)}mm at ${worstOvercutZone})`);
+  } else {
+    findings.push(`No overcuts detected vs. STEP target (±${effectiveTol.toFixed(2)}mm tolerance)`);
+  }
+  if (uncutPct > 0) {
+    findings.push(`Uncut rest stock on ${uncutPct.toFixed(1)}% of Op 1 surface (max ${maxUncutMm.toFixed(2)}mm at ${worstUncutZone})`);
+  }
+  if (op2UnreachablePct > 0.5) {
+    findings.push(`${op2UnreachablePct.toFixed(1)}% of total CAD area is on the Op 2 / workholding side (excluded from Op 1 score)`);
+  }
+
+  let heatmapEdgeData = new Float32Array(0);
+  let heatmapEdgeVertexCount = 0;
+  if (cadMesh.edges_f32_b64) {
+    const edges = decodeFloat32LE(cadMesh.edges_f32_b64);
+    heatmapEdgeVertexCount = Math.floor(edges.length / 6) * 2;
+    heatmapEdgeData = new Float32Array(heatmapEdgeVertexCount * 6);
+    for (let v = 0; v < heatmapEdgeVertexCount; v++) {
+      const eo = v * 3;
+      const mp = mapView(edges[eo], edges[eo + 1], edges[eo + 2]);
+      const o = v * 6;
+      heatmapEdgeData[o] = mp[0]; heatmapEdgeData[o + 1] = mp[1]; heatmapEdgeData[o + 2] = mp[2];
+      heatmapEdgeData[o + 3] = 0.08; heatmapEdgeData[o + 4] = 0.12; heatmapEdgeData[o + 5] = 0.16;
+    }
+  }
+
+  return {
+    available: true,
+    reason: null,
+    flavor: simulation.flavor,
+    toleranceMm: effectiveTol,
+    matchPct,
+    overcutPct,
+    uncutPct,
+    op2UnreachablePct,
+    maxOvercutMm: Math.round(maxOvercutMm * 1000) / 1000,
+    maxUncutMm: Math.round(maxUncutMm * 1000) / 1000,
+    worstOvercutPos,
+    worstUncutPos,
+    findings,
+    heatmapTriData,
+    heatmapTriVertexCount: triCount * 3,
+    heatmapEdgeData,
+    heatmapEdgeVertexCount,
+  };
+}
+
 /* ============================================================================
  * Interactive WebGL1 3D Preview Widget for the Import STEP Modal
  * ========================================================================== */

@@ -3963,6 +3963,129 @@ export const STUDIO_CSS = /* css */ `
   color: var(--text-muted);
 }
 
+/* ===== STEP MATCH % PILL & DEVIATION BREAKDOWN CARD IN VISUALIZER HUD ===== */
+.viz-step-match-wrap {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.viz-step-match-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(4px);
+}
+.viz-step-match-pill.is-ok {
+  border-color: color-mix(in srgb, var(--green) 55%, transparent);
+  background: color-mix(in srgb, var(--green-bg) 82%, var(--bg-surface));
+  color: var(--green);
+}
+.viz-step-match-pill.is-warn {
+  border-color: color-mix(in srgb, var(--amber) 55%, transparent);
+  background: color-mix(in srgb, var(--amber-bg) 82%, var(--bg-surface));
+  color: var(--amber);
+}
+.viz-step-match-pill.is-err {
+  border-color: color-mix(in srgb, var(--red) 60%, transparent);
+  background: color-mix(in srgb, var(--red-bg) 84%, var(--bg-surface));
+  color: var(--red);
+}
+.viz-step-match-card {
+  width: min(310px, 82vw);
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
+  color: var(--text-primary);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(6px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.viz-sm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.viz-sm-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.viz-sm-bar {
+  height: 7px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+.viz-sm-seg {
+  display: block;
+  height: 100%;
+}
+.viz-sm-seg.is-match { background: #29cc7a; }
+.viz-sm-seg.is-uncut { background: #388ff5; }
+.viz-sm-seg.is-over  { background: #f23d47; }
+.viz-sm-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-secondary);
+}
+.viz-sm-stats strong {
+  color: var(--text-primary);
+}
+.viz-sm-stats i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.viz-sm-muted {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+.viz-sm-findings {
+  margin: 0;
+  padding-left: 15px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.viz-sm-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.viz-sm-actions .viz-btn {
+  flex: 1;
+  text-align: center;
+}
+
 @media (max-width: 860px) {
   .tc-workspace-split.has-editor,
   .tc-step-layout,

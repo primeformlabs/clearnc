@@ -1413,6 +1413,12 @@ export class ClearNCStudioElement extends HTMLElement {
         this._resolution = res;
         this.compileNow();
       },
+      onStepDeviationChange: (dev) => {
+        if (this._lastStepSummary) {
+          this._lastStepSummary.deviation = dev?.available ? dev : null;
+          this._renderStepSummaryBanner();
+        }
+      },
       onStepActive: ({ setup_index, step_index, source_line }) => {
         // 3-way sync: playback highlights active ClearNC step & compiled G-code range
         const entries = this.lastCompile?.source_map?.entries || [];
@@ -3319,12 +3325,19 @@ export class ClearNCStudioElement extends HTMLElement {
       s.dimensions && Number(s.dimensions.x) > 0
         ? `${Number(s.dimensions.x).toFixed(1)}×${Number(s.dimensions.y).toFixed(1)}×${Number(s.dimensions.z).toFixed(1)} mm`
         : '';
+    const dev = s.deviation;
+    const matchBit =
+      dev && dev.available
+        ? `STEP Match: ${dev.matchPct.toFixed(1)}%${dev.overcutPct > 0 ? ` (${dev.maxOvercutMm.toFixed(2)}mm overcut)` : dev.uncutPct > 0 ? ` (${dev.maxUncutMm.toFixed(2)}mm max uncut)` : ''}`
+        : s.hasCadOverlay
+          ? 'STEP overlay available in Visualize'
+          : '';
     const metaBits = [
       `Source: ${s.fileName}`,
       dimBit ? `Part: ${dimBit}` : '',
       s.material ? `Material: ${s.material}` : '',
       cycStr,
-      s.hasCadOverlay ? 'Target CAD overlay ready' : '',
+      matchBit,
       s.elapsedMs ? `Planned in ${(s.elapsedMs / 1000).toFixed(2)}s` : '',
     ].filter(Boolean);
 

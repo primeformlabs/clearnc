@@ -35,7 +35,10 @@ import {
   evaluateZeroImportWasmStep,
   computeSha256Hex,
 } from '../web/clearnc-step-provider.js';
-import { decodeStepCadMesh } from '../web/clearnc-step-preview.js';
+import {
+  decodeStepCadMesh,
+  computeStepDeviationAnalysis,
+} from '../web/clearnc-step-preview.js';
 
 /* ---------- Helper: Build a real zero-import .wasm fixture implementing the exact C-ABI ---------- */
 function encodeU32Leb(val) {
@@ -422,8 +425,15 @@ async function runTests() {
   assert.equal(decodedLathe.triangleCount, 12);
   assert.ok(decodedLathe.bbox.min[0] < 0 && decodedLathe.bbox.max[0] <= 0.01, 'Lathe Z->X axis mapping puts part along -X');
 
+  // 7. STEP-vs-Machined Deviation Analysis (Match %, Overcut, Uncut & Heatmap)
+  const latheDev = computeStepDeviationAnalysis(latheMeshResp.cad_mesh, latheCompiled.simulation);
+  assert.equal(latheDev.available, true, 'Lathe STEP deviation analysis should be available');
+  assert.ok(latheDev.matchPct >= 0 && latheDev.matchPct <= 100, 'Match % must be in [0, 100]');
+  assert.equal(latheDev.heatmapTriVertexCount, 36, 'Heatmap mesh must cover all 12 triangles (36 verts)');
+  assert.ok(Array.isArray(latheDev.findings) && latheDev.findings.length > 0, 'Deviation analysis must emit human-readable findings');
+
   console.log(
-    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay decoding, and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
+    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis, and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
   );
 }
 

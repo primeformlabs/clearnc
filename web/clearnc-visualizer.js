@@ -13,7 +13,10 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
 } from './clearnc-cad.js?v=0.15.0';
-import { decodeStepCadMesh } from './clearnc-step-preview.js?v=0.15.0';
+import {
+  decodeStepCadMesh,
+  computeStepDeviationAnalysis,
+} from './clearnc-step-preview.js?v=0.15.0';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -1444,6 +1447,7 @@ export class ClearNCVisualizer {
     this.onCollisionClick = options.onCollisionClick || (() => {});
     this.onGougeClick = options.onGougeClick || (() => {});
     this.onResolutionChange = options.onResolutionChange || (() => {});
+    this.onStepDeviationChange = options.onStepDeviationChange || (() => {});
 
     this.simulation = null;
     this.gouges = [];
@@ -1470,8 +1474,11 @@ export class ClearNCVisualizer {
     this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
-    this.showTargetCad = true;
+    this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
+    this.showStepDiff = false;   // Default OFF: color-coded Green/Blue/Red STEP deviation heatmap
     this.targetCadMesh = null;
+    this.stepDeviation = null;
+    this._stepDiffCardOpen = false;
     this.autoPause = true;
     this.focusedCollision = null;
     this._confirmedCheckpoints = new Set();
@@ -1574,7 +1581,8 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
-            <button type="button" class="viz-btn active" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Toggle translucent target STEP CAD overlay (Op 1 datum)">Target CAD</button>
+            <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
+            <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Show color-coded STEP vs. Machined deviation heatmap (Green=Match, Blue=Uncut, Red=Overcut)">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
@@ -1593,6 +1601,11 @@ export class ClearNCVisualizer {
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
           <button type="button" class="viz-gouge-pill" data-el="gouge-pill" style="display:none;"></button>
+
+          <div class="viz-step-match-wrap" data-el="step-match-wrap" style="display:none;">
+            <button type="button" class="viz-step-match-pill" data-el="step-match-pill" title="Click to inspect STEP vs. Machined match breakdown"></button>
+            <div class="viz-step-match-card" data-el="step-match-card" style="display:none;"></div>
+          </div>
 
           <div class="viz-handoff-card" data-el="handoff-card" style="display:none;">
             <button type="button" class="viz-handoff-hdr" data-el="handoff-hdr">
@@ -1624,7 +1637,10 @@ export class ClearNCVisualizer {
             <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
-            <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>Target STEP</span>
+            <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>STEP Overlay</span>
+            <span class="viz-leg" data-leg="stepdiff-ok" style="display:none;"><i style="background:#29cc7a"></i>Match</span>
+            <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#388ff5"></i>Uncut</span>
+            <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f23d47"></i>Overcut</span>
           </div>
 
           <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
@@ -1906,13 +1922,48 @@ export class ClearNCVisualizer {
           btn.classList.toggle('active', this.showStockGhost);
         } else if (key === 'targetcad') {
           this.showTargetCad = !this.showTargetCad;
-          btn.classList.toggle('active', this.showTargetCad);
+          if (this.showTargetCad) this.showStepDiff = false;
+          this._glOverlayKey = '';
+          this._syncStepOverlayChrome();
+        } else if (key === 'stepdiff') {
+          this.showStepDiff = !this.showStepDiff;
+          if (this.showStepDiff) this.showTargetCad = false;
+          this._glOverlayKey = '';
+          this._syncStepOverlayChrome();
         } else if (key === 'autopause') {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
         }
         this.render();
       });
+    });
+
+    const matchPill = this.hostEl.querySelector('[data-el="step-match-pill"]');
+    const matchCard = this.hostEl.querySelector('[data-el="step-match-card"]');
+    matchPill?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._stepDiffCardOpen = !this._stepDiffCardOpen;
+      this._renderStepMatchHud();
+    });
+    matchCard?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const act = e.target.closest('[data-step-hud-act]')?.dataset.stepHudAct;
+      if (act === 'toggle-overlay') {
+        this.showTargetCad = !this.showTargetCad;
+        if (this.showTargetCad) this.showStepDiff = false;
+        this._glOverlayKey = '';
+        this._syncStepOverlayChrome();
+        this.render();
+      } else if (act === 'toggle-diff') {
+        this.showStepDiff = !this.showStepDiff;
+        if (this.showStepDiff) this.showTargetCad = false;
+        this._glOverlayKey = '';
+        this._syncStepOverlayChrome();
+        this.render();
+      } else if (act === 'close-card') {
+        this._stepDiffCardOpen = false;
+        this._renderStepMatchHud();
+      }
     });
 
     this.cpConfirmBtnEl?.addEventListener('click', () => this._confirmActiveCheckpoint());
@@ -2039,59 +2090,165 @@ export class ClearNCVisualizer {
     }
   }
 
-  setTargetCadMesh(cadMesh) {
+  setTargetCadMesh(cadMesh, { resetToggles = true } = {}) {
     this.targetCadMesh = cadMesh || null;
+    if (resetToggles) {
+      // Always start with pure ClearNC output visible; user explicitly enables STEP Overlay or STEP Diff
+      this.showTargetCad = false;
+      this.showStepDiff = false;
+      this._stepDiffCardOpen = false;
+    }
     this._glOverlayKey = '';
     this._glOverlayVertexCount = 0;
     this._glOverlayEdgeCount = 0;
-    const btn = this.hostEl?.querySelector('[data-el="target-cad-btn"]');
-    const leg = this.hostEl?.querySelector('[data-leg="targetcad"]');
-    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
-    if (btn) {
-      btn.style.display = hasMesh ? '' : 'none';
-      btn.classList.toggle('active', this.showTargetCad);
-    }
-    if (leg) {
-      leg.style.display = hasMesh ? '' : 'none';
-    }
+    this._recomputeStepDeviation();
+    this._syncStepOverlayChrome();
     this.render();
+  }
+
+  _recomputeStepDeviation() {
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    if (!hasMesh || !this.simulation) {
+      this.stepDeviation = null;
+    } else {
+      this.stepDeviation = computeStepDeviationAnalysis(this.targetCadMesh, this.simulation, {
+        setupIdx: 0,
+      });
+    }
+    this._glOverlayKey = '';
+    this._renderStepMatchHud();
+    try {
+      this.onStepDeviationChange(this.stepDeviation);
+    } catch (_e) { /* ignore */ }
+  }
+
+  _syncStepOverlayChrome() {
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    const hasDev = Boolean(this.stepDeviation?.available);
+    const cadBtn = this.hostEl?.querySelector('[data-el="target-cad-btn"]');
+    const diffBtn = this.hostEl?.querySelector('[data-el="step-diff-btn"]');
+    const legCad = this.hostEl?.querySelector('[data-leg="targetcad"]');
+    const legOk = this.hostEl?.querySelector('[data-leg="stepdiff-ok"]');
+    const legUncut = this.hostEl?.querySelector('[data-leg="stepdiff-uncut"]');
+    const legOver = this.hostEl?.querySelector('[data-leg="stepdiff-over"]');
+
+    if (cadBtn) {
+      cadBtn.style.display = hasMesh ? '' : 'none';
+      cadBtn.classList.toggle('active', this.showTargetCad);
+    }
+    if (diffBtn) {
+      diffBtn.style.display = hasDev ? '' : 'none';
+      diffBtn.classList.toggle('active', this.showStepDiff);
+    }
+    if (legCad) legCad.style.display = hasMesh && this.showTargetCad ? '' : 'none';
+    if (legOk) legOk.style.display = hasDev && this.showStepDiff ? '' : 'none';
+    if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? '' : 'none';
+    if (legOver) legOver.style.display = hasDev && this.showStepDiff ? '' : 'none';
+    this._renderStepMatchHud();
+  }
+
+  _renderStepMatchHud() {
+    const wrap = this.hostEl?.querySelector('[data-el="step-match-wrap"]');
+    const pill = this.hostEl?.querySelector('[data-el="step-match-pill"]');
+    const card = this.hostEl?.querySelector('[data-el="step-match-card"]');
+    if (!wrap || !pill || !card) return;
+    const d = this.stepDeviation;
+    if (!d || !d.available) {
+      wrap.style.display = 'none';
+      return;
+    }
+
+    wrap.style.display = '';
+    const tone = d.overcutPct > 0 ? 'is-err' : d.matchPct >= 98 ? 'is-ok' : 'is-warn';
+    pill.className = `viz-step-match-pill ${tone}`;
+    const overTag = d.overcutPct > 0 ? ` · ${d.maxOvercutMm.toFixed(2)}mm overcut` : '';
+    pill.textContent = `STEP Match: ${d.matchPct.toFixed(1)}%${overTag} ${this._stepDiffCardOpen ? '▴' : '▾'}`;
+
+    if (!this._stepDiffCardOpen) {
+      card.style.display = 'none';
+      return;
+    }
+
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    card.style.display = '';
+    card.innerHTML = `
+      <div class="viz-sm-head">
+        <strong>STEP vs. Machined (Op 1)</strong>
+        <button type="button" class="viz-sm-close" data-step-hud-act="close-card" aria-label="Close">&times;</button>
+      </div>
+      <div class="viz-sm-bar" aria-label="Surface match distribution">
+        <span class="viz-sm-seg is-match" style="width:${d.matchPct}%;"></span>
+        <span class="viz-sm-seg is-uncut" style="width:${d.uncutPct}%;"></span>
+        <span class="viz-sm-seg is-over" style="width:${d.overcutPct}%;"></span>
+      </div>
+      <div class="viz-sm-stats">
+        <div><i style="background:#29cc7a"></i>Matched (±${d.toleranceMm.toFixed(2)}mm): <strong>${d.matchPct.toFixed(1)}%</strong></div>
+        <div><i style="background:#388ff5"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${d.maxUncutMm > 0 ? ` (max ${d.maxUncutMm.toFixed(2)}mm)` : ''}</div>
+        <div><i style="background:#f23d47"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${d.maxOvercutMm > 0 ? ` (max ${d.maxOvercutMm.toFixed(2)}mm)` : ''}</div>
+        ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">Op 2 / workholding side: ${d.op2UnreachablePct.toFixed(1)}% (excluded from Op 1 %)</div>` : ''}
+      </div>
+      <ul class="viz-sm-findings">
+        ${(d.findings || []).map((f) => `<li>${esc(f)}</li>`).join('')}
+      </ul>
+      <div class="viz-sm-actions">
+        <button type="button" class="viz-btn${this.showTargetCad ? ' active' : ''}" data-step-hud-act="toggle-overlay">${this.showTargetCad ? 'Hide STEP Overlay' : 'Show STEP Overlay'}</button>
+        <button type="button" class="viz-btn${this.showStepDiff ? ' active' : ''}" data-step-hud-act="toggle-diff">${this.showStepDiff ? 'Hide STEP Diff' : 'Show STEP Diff'}</button>
+      </div>
+    `;
   }
 
   _prepareTargetCadOverlay(isLathe3D = false) {
     const gl = this.gl;
-    if (!gl || !this._glOverlayVbo || !this.showTargetCad || !this.targetCadMesh) {
-      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    if (!gl || !this._glOverlayVbo || (!this.showTargetCad && !this.showStepDiff) || !this.targetCadMesh) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
     // Op 1 datum-aligned overlay applies cleanly on Op 1 (setupIdx === 0)
     if (this.targetCadMesh.frame === 'op1_datum' && this.setupIdx !== 0) {
-      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
+
+    const mode = this.showStepDiff && this.stepDeviation?.available ? 'diff' : 'cad';
     const axisMap =
       isLathe3D && this.targetCadMesh.coordinate_convention === 'lathe_op1_spindle_z'
         ? 'lathe_z_to_x'
         : 'identity';
     const key = [
+      mode,
       this.theme,
       axisMap,
       this.targetCadMesh.triangle_count || 0,
       this.targetCadMesh.edge_segment_count || 0,
-      this.targetCadMesh.frame || '',
+      this.stepDeviation?.matchPct ?? -1,
+      this.stepDeviation?.overcutPct ?? -1,
       (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64 || '').slice(0, 24),
     ].join('|');
 
     if (this._glOverlayKey !== key) {
-      const isDark = this.theme !== 'light';
-      const decoded = decodeStepCadMesh(this.targetCadMesh, {
-        faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
-        edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
-        axisMap,
-      });
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, decoded.triData, gl.STATIC_DRAW);
-      this._glOverlayVertexCount = decoded.triVertexCount;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayEdgeVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, decoded.edgeData, gl.STATIC_DRAW);
-      this._glOverlayEdgeCount = decoded.edgeVertexCount;
+      if (mode === 'diff' && this.stepDeviation?.heatmapTriVertexCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, this.stepDeviation.heatmapTriData, gl.STATIC_DRAW);
+        this._glOverlayVertexCount = this.stepDeviation.heatmapTriVertexCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, this.stepDeviation.heatmapEdgeData, gl.STATIC_DRAW);
+        this._glOverlayEdgeCount = this.stepDeviation.heatmapEdgeVertexCount;
+      } else {
+        const isDark = this.theme !== 'light';
+        const decoded = decodeStepCadMesh(this.targetCadMesh, {
+          faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
+          edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
+          axisMap,
+        });
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, decoded.triData, gl.STATIC_DRAW);
+        this._glOverlayVertexCount = decoded.triVertexCount;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, decoded.edgeData, gl.STATIC_DRAW);
+        this._glOverlayEdgeCount = decoded.edgeVertexCount;
+      }
       this._glOverlayKey = key;
     }
 
@@ -2100,6 +2257,7 @@ export class ClearNCVisualizer {
       triCount: this._glOverlayVertexCount,
       edgeVbo: this._glOverlayEdgeCount > 0 ? this._glOverlayEdgeVbo : null,
       edgeCount: this._glOverlayEdgeCount,
+      alpha: mode === 'diff' ? 0.68 : 0.24,
     };
   }
 
@@ -2161,6 +2319,8 @@ export class ClearNCVisualizer {
       this.playPos = clamp(this.playPos, 0, total);
     }
 
+    this._recomputeStepDeviation();
+    this._syncStepOverlayChrome();
     this._updateChrome();
     this.resize();
   }
@@ -4217,7 +4377,8 @@ export class ClearNCVisualizer {
     triVbo, triCount, edgeVbo, edgeCount,
     fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount,
     baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0,
-    overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0
+    overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0,
+    overlayAlpha = 0.24
   ) {
     const gl = this.gl;
     if (!gl) return;
@@ -4334,7 +4495,7 @@ export class ClearNCVisualizer {
       gl.uniform2f(this._glLoc.uScaleSpan, scale, span);
       gl.uniformMatrix3fv(this._glLoc.uPartRot, false, partRot);
       gl.uniform3f(this._glLoc.uPartPivot, partPivot[0], partPivot[1], partPivot[2]);
-      if (this._glLoc.uAlpha) gl.uniform1f(this._glLoc.uAlpha, 0.24);
+      if (this._glLoc.uAlpha) gl.uniform1f(this._glLoc.uAlpha, overlayAlpha);
       gl.enableVertexAttribArray(this._glLoc.aPos);
       gl.enableVertexAttribArray(this._glLoc.aNorm);
       gl.enableVertexAttribArray(this._glLoc.aColor);
@@ -4482,7 +4643,7 @@ export class ClearNCVisualizer {
       ts ? this._glFixtureVbo : null, ts ? this._glFixtureVertexCount : 0,
       ts ? this._glFixtureEdgeVbo : null, ts ? this._glFixtureEdgeCount : 0,
       null, 0, null, 0,
-      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount
+      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -5495,7 +5656,7 @@ export class ClearNCVisualizer {
         this._glFixtureVbo, this._glFixtureVertexCount,
         this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
         null, 0, null, 0,
-        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount
+        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
       );
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable

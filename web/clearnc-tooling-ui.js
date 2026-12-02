@@ -1553,7 +1553,7 @@ export function openStepImportModal(
                   </label>
                   <label class="tc-check-label">
                     <input type="checkbox" data-step-check="includeCadMesh"${state.includeCadMesh ? ' checked' : ''}${running ? ' disabled' : ''} />
-                    <span>Show Target STEP CAD Overlay in 3D Viewer</span>
+                    <span>Enable STEP Match % &amp; Optional 3D Overlay</span>
                   </label>
                 </div>
               </div>
