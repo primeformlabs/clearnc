@@ -425,15 +425,130 @@ async function runTests() {
   assert.equal(decodedLathe.triangleCount, 12);
   assert.ok(decodedLathe.bbox.min[0] < 0 && decodedLathe.bbox.max[0] <= 0.01, 'Lathe Z->X axis mapping puts part along -X');
 
-  // 7. STEP-vs-Machined Deviation Analysis (Match %, Overcut, Uncut & Red Mismatch-Only Subdivided Mesh)
+  // 7. STEP-vs-Machined Deviation Analysis (Match %, Overcut, Uncut, Direct-on-Solid latheDiff & millCellStatus)
   const latheDev = computeStepDeviationAnalysis(latheMeshResp.cad_mesh, latheCompiled.simulation);
   assert.equal(latheDev.available, true, 'Lathe STEP deviation analysis should be available');
   assert.ok(latheDev.matchPct >= 0 && latheDev.matchPct <= 100, 'Match % must be in [0, 100]');
+  assert.ok(latheDev.reachableAreaMm2 > 0, 'Lathe deviation must compute positive reachable surface area (mm²)');
+  assert.ok(latheDev.matchedAreaMm2 >= 0 && latheDev.uncutAreaMm2 >= 0 && latheDev.overcutAreaMm2 >= 0);
   assert.ok(latheDev.heatmapTriVertexCount >= 0 && latheDev.heatmapTriVertexCount % 3 === 0, 'Mismatch-only heatmap must contain valid triangles');
   assert.ok(Array.isArray(latheDev.findings) && latheDev.findings.length > 0, 'Deviation analysis must emit human-readable findings');
+  assert.ok(latheDev.latheDiff, 'Lathe deviation analysis must produce latheDiff for direct-on-solid coloring');
+  assert.ok(latheDev.latheDiff.targetOd instanceof Float32Array, 'latheDiff.targetOd must be Float32Array');
+  assert.ok(latheDev.latheDiff.odStatus instanceof Uint8Array, 'latheDiff.odStatus must be Uint8Array');
+  assert.equal(latheDev.millCellStatus, null, 'Lathe deviation analysis should not set millCellStatus');
+
+  // Synthetic lathe cone-vs-cylinder test verifying matched + uncut areas, uncut odStatus bins, and cutaway pin
+  const makeMeshB64 = (positions, indices) => {
+    const posArr = new Float32Array(positions);
+    const idxArr = new Uint32Array(indices);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < posArr.length; i += 3) {
+      minX = Math.min(minX, posArr[i]); maxX = Math.max(maxX, posArr[i]);
+      minY = Math.min(minY, posArr[i + 1]); maxY = Math.max(maxY, posArr[i + 1]);
+      minZ = Math.min(minZ, posArr[i + 2]); maxZ = Math.max(maxZ, posArr[i + 2]);
+    }
+    return {
+      format: 'indexed_f32_le_b64',
+      frame: 'op1_datum',
+      positions_f32_b64: Buffer.from(posArr.buffer).toString('base64'),
+      indices_u32_b64: Buffer.from(idxArr.buffer).toString('base64'),
+      bbox_mm: { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+    };
+  };
+
+  // Build revolved 2-step target cylinder: Z in [-40..-20] at R=20 (matched), Z in [-20..0] at R=15 (uncut on R=20 bar)
+  const lathePos = [];
+  const latheIdx = [];
+  const segs = 24;
+  const pushRing = (z, r) => {
+    const base = lathePos.length / 3;
+    for (let s = 0; s < segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      lathePos.push(Math.cos(a) * r, Math.sin(a) * r, z);
+    }
+    return base;
+  };
+  const connectRings = (b0, b1) => {
+    for (let s = 0; s < segs; s++) {
+      const n = (s + 1) % segs;
+      latheIdx.push(b0 + s, b0 + n, b1 + n, b0 + s, b1 + n, b1 + s);
+    }
+  };
+  const rA = pushRing(-40, 20);
+  const rB = pushRing(-20, 20);
+  const rC = pushRing(-20, 15);
+  const rD = pushRing(0, 15);
+  connectRings(rA, rB);
+  connectRings(rC, rD);
+  const synLatheMesh = { ...makeMeshB64(lathePos, latheIdx), coordinate_convention: 'lathe_op1_spindle_z' };
+  const nBinsSyn = 81;
+  const zBinsSyn = Array.from({ length: nBinsSyn }, (_, i) => -40 + i * 0.5);
+  const odSyn = Array.from({ length: nBinsSyn }, () => 20.0);
+  const idSyn = Array.from({ length: nBinsSyn }, () => 0.0);
+  const synLatheDev = computeStepDeviationAnalysis(synLatheMesh, {
+    flavor: 'lathe',
+    setups: [{ lathe: { z_bins: zBinsSyn, final_od_r: odSyn, final_id_r: idSyn, bin_size_mm: 0.5 } }],
+  });
+  assert.equal(synLatheDev.available, true);
+  assert.ok(synLatheDev.matchedAreaMm2 > 0, 'Synthetic lathe diff must report matchedAreaMm2 > 0');
+  assert.ok(synLatheDev.uncutAreaMm2 > 0, 'Synthetic lathe diff must report uncutAreaMm2 > 0');
+  assert.ok(synLatheDev.latheDiff.odStatus.some((v) => v === 1), 'latheDiff.odStatus must flag uncut bins (=1)');
+  assert.ok(synLatheDev.latheDiff.odStatus.some((v) => v === 0), 'latheDiff.odStatus must keep matched bins (=0)');
+  assert.ok(
+    Array.isArray(synLatheDev.worstUncutPos) && Math.abs(synLatheDev.worstUncutPos[1]) < 1e-6 && synLatheDev.worstUncutPos[2] > 15,
+    'Lathe uncut callout pin should sit on the front vertical cutaway plane [z, 0, rMid]'
+  );
+
+  // Synthetic 3-axis mill grid tests: 100% matched -> all-zero millCellStatus; mismatched -> uncut (=1) & overcut (=2)
+  const millQuadMesh = makeMeshB64(
+    [
+      0, 0, 10, 20, 0, 10, 20, 20, 10, 0, 20, 10, // top face at Z=10
+    ],
+    [0, 1, 2, 0, 2, 3]
+  );
+  const nxM = 20, nyM = 20;
+  const makeMillSim = (zFn) => {
+    const grid = new Array(nxM * nyM);
+    for (let iy = 0; iy < nyM; iy++) {
+      for (let ix = 0; ix < nxM; ix++) {
+        grid[iy * nxM + ix] = zFn(ix + 0.5, iy + 0.5);
+      }
+    }
+    return {
+      flavor: 'mill_3axis',
+      setups: [{
+        mill: {
+          nx: nxM,
+          ny: nyM,
+          stock_min: [0, 0, 0],
+          stock_max: [20, 20, 15],
+          final_z: grid,
+        },
+      }],
+    };
+  };
+  const millMatchDev = computeStepDeviationAnalysis(millQuadMesh, makeMillSim(() => 10.0));
+  assert.equal(millMatchDev.available, true);
+  assert.equal(millMatchDev.matchPct, 100, '100% matched mill grid should score 100%');
+  assert.ok(millMatchDev.millCellStatus instanceof Uint8Array, 'Mill diff must produce Uint8Array millCellStatus');
+  assert.equal(millMatchDev.millCellStatus.length, nxM * nyM);
+  assert.ok(millMatchDev.millCellStatus.every((v) => v === 0), '100% matched mill grid must have all-zero millCellStatus');
+
+  const millMismatchDev = computeStepDeviationAnalysis(
+    millQuadMesh,
+    makeMillSim((x) => (x < 6 ? 13.0 : x > 14 ? 7.0 : 10.0))
+  );
+  assert.equal(millMismatchDev.available, true);
+  assert.ok(millMismatchDev.uncutPct > 0 && millMismatchDev.overcutPct > 0, 'Mismatched mill grid must detect both uncut and overcut');
+  assert.ok(millMismatchDev.uncutAreaMm2 > 0 && millMismatchDev.overcutAreaMm2 > 0 && millMismatchDev.matchedAreaMm2 > 0);
+  assert.ok(millMismatchDev.millCellStatus.some((v) => v === 1), 'Mismatched millCellStatus must contain uncut (=1) cells');
+  assert.ok(millMismatchDev.millCellStatus.some((v) => v === 2), 'Mismatched millCellStatus must contain overcut (=2) cells');
+  assert.ok(millMismatchDev.millCellStatus.some((v) => v === 0), 'Mismatched millCellStatus must keep matched (=0) cells');
 
   console.log(
-    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis, and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
+    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), v0.2.0 cad_mesh preview/overlay/deviation analysis (latheDiff + millCellStatus), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
   );
 }
 

@@ -280,11 +280,18 @@ export function computeStepDeviationAnalysis(
     overcutPct: 0,
     uncutPct: 0,
     op2UnreachablePct: 0,
+    matchedAreaMm2: 0,
+    uncutAreaMm2: 0,
+    overcutAreaMm2: 0,
+    op2AreaMm2: 0,
+    reachableAreaMm2: 0,
     maxOvercutMm: 0,
     maxUncutMm: 0,
     worstOvercutPos: null,
     worstUncutPos: null,
     findings: [],
+    latheDiff: null,
+    millCellStatus: null,
     heatmapTriData: new Float32Array(0),
     heatmapTriVertexCount: 0,
     heatmapEdgeData: new Float32Array(0),
@@ -326,8 +333,10 @@ export function computeStepDeviationAnalysis(
   const useLatheAxisMap = isLathe && cadMesh.coordinate_convention === 'lathe_op1_spindle_z';
   const mapView = useLatheAxisMap ? (x, y, z) => [z, x, y] : (x, y, z) => [x, y, z];
 
-  // Prepare evaluator closure per flavor
+  // Prepare evaluator closure + direct-on-solid target rasterizer per flavor
   let evalTriangle;
+  let rasterizeRawTri = () => {};
+  let finalizeDirectDiff = () => ({ latheDiff: null, millCellStatus: null, pinOverrideUncut: null, pinOverrideOvercut: null });
   let effectiveTol = Number(toleranceMm) || 0.15;
 
   if (isLathe) {
@@ -343,6 +352,168 @@ export function computeStepDeviationAnalysis(
     const binSize = Math.abs(dz) || L.bin_size_mm || 0.25;
     effectiveTol = Math.max(effectiveTol, Math.round(binSize * 0.9 * 100) / 100);
     const zMinPart = cadMesh.bbox_mm?.min?.[2] ?? -Infinity;
+    const zMaxPart = cadMesh.bbox_mm?.max?.[2] ?? Infinity;
+
+    const targetOd = new Float32Array(nBins).fill(-1);
+    const targetId = new Float32Array(nBins).fill(-1);
+
+    rasterizeRawTri = (x0, y0, tz0, x1, y1, tz1, x2, y2, tz2, fnx, fny) => {
+      const cx = (x0 + x1 + x2) / 3;
+      const cy = (y0 + y1 + y2) / 3;
+      const cr = Math.hypot(cx, cy);
+      if (cr < 1e-4) return;
+      const nr = (fnx * cx + fny * cy) / cr;
+      if (nr <= 0.25 && nr >= -0.25) return;
+
+      const tZMin = Math.min(tz0, tz1, tz2);
+      const tZMax = Math.max(tz0, tz1, tz2);
+      if (tZMax - tZMin < 1e-4) return;
+
+      const r0 = Math.hypot(x0, y0);
+      const r1 = Math.hypot(x1, y1);
+      const r2 = Math.hypot(x2, y2);
+
+      const ka = Math.floor((tZMin - z0) / dz);
+      const kb = Math.ceil((tZMax - z0) / dz);
+      const kLo = Math.max(0, Math.min(nBins - 1, Math.min(ka, kb)));
+      const kHi = Math.max(0, Math.min(nBins - 1, Math.max(ka, kb)));
+      const isOd = nr > 0.25;
+
+      for (let k = kLo; k <= kHi; k++) {
+        const z = zBins[k];
+        if (z < tZMin - 1e-5 || z > tZMax + 1e-5) continue;
+        let rSum = 0;
+        let rCnt = 0;
+        // Slice triangle edges with plane Z = z for exact analytical cone/cylinder radius
+        if ((tz0 <= z && tz1 >= z) || (tz1 <= z && tz0 >= z)) {
+          const d = tz1 - tz0;
+          rSum += Math.abs(d) > 1e-6 ? r0 + ((z - tz0) / d) * (r1 - r0) : (r0 + r1) * 0.5;
+          rCnt++;
+        }
+        if ((tz1 <= z && tz2 >= z) || (tz2 <= z && tz1 >= z)) {
+          const d = tz2 - tz1;
+          rSum += Math.abs(d) > 1e-6 ? r1 + ((z - tz1) / d) * (r2 - r1) : (r1 + r2) * 0.5;
+          rCnt++;
+        }
+        if ((tz2 <= z && tz0 >= z) || (tz0 <= z && tz2 >= z)) {
+          const d = tz0 - tz2;
+          rSum += Math.abs(d) > 1e-6 ? r2 + ((z - tz2) / d) * (r0 - r2) : (r2 + r0) * 0.5;
+          rCnt++;
+        }
+        if (rCnt === 0) continue;
+        const rVal = rSum / rCnt;
+        if (isOd) {
+          if (targetOd[k] < 0 || rVal > targetOd[k]) targetOd[k] = rVal;
+        } else {
+          if (targetId[k] < 0 || rVal > targetId[k]) targetId[k] = rVal;
+        }
+      }
+    };
+
+    finalizeDirectDiff = () => {
+      const odStatus = new Uint8Array(nBins);
+      const idStatus = new Uint8Array(nBins);
+      const rawTargetOd = targetOd.slice();
+      const rawTargetId = targetId.slice();
+      let pinUncutMag = 0;
+      let pinUncutPos = null;
+      let pinOverMag = 0;
+      let pinOverPos = null;
+
+      for (let k = 0; k < nBins; k++) {
+        const z = zBins[k];
+        const ro = odR[k] ?? 0;
+        const ri = idR[k] ?? 0;
+        const isSolidBin = ro - ri > 0.04;
+
+        // Ignore chuck-side bar stub behind the Op 1 part back face
+        if (z < zMinPart + effectiveTol * 0.5) continue;
+
+        // Un-faced front stock protruding past Z_max of target STEP
+        if (z > zMaxPart + effectiveTol && isSolidBin) {
+          odStatus[k] = 1;
+          targetOd[k] = ri;
+          const mag = z - zMaxPart;
+          if (mag > pinUncutMag) {
+            pinUncutMag = mag;
+            pinUncutPos = [z, 0, (ro + ri) * 0.5];
+          }
+          continue;
+        }
+
+        // OD comparison with 1-bin axial neighborhood tolerance to avoid false stripes on sharp shoulders
+        if (rawTargetOd[k] >= 0 && isSolidBin) {
+          let bestDelta = Infinity;
+          let bestTarget = rawTargetOd[k];
+          for (let dk = -1; dk <= 1; dk++) {
+            const nk = k + dk;
+            if (nk < 0 || nk >= nBins || rawTargetOd[nk] < 0) continue;
+            const d = ro - rawTargetOd[nk];
+            if (Math.abs(d) < Math.abs(bestDelta)) {
+              bestDelta = d;
+              bestTarget = rawTargetOd[nk];
+            }
+          }
+          if (bestDelta > effectiveTol) {
+            odStatus[k] = 1;
+            if (bestDelta > pinUncutMag) {
+              pinUncutMag = bestDelta;
+              // Place pin dead-center on the front vertical cutaway wedge (y=0, z=+rMid)
+              pinUncutPos = [z, 0, (ro + bestTarget) * 0.5];
+            }
+          } else if (bestDelta < -effectiveTol) {
+            odStatus[k] = 2;
+            if (-bestDelta > pinOverMag) {
+              pinOverMag = -bestDelta;
+              pinOverPos = [z, 0, ro];
+            }
+          }
+        }
+
+        // ID bore comparison with 1-bin axial neighborhood tolerance
+        if (rawTargetId[k] > 0.05 && isSolidBin) {
+          let bestDelta = Infinity;
+          let bestTarget = rawTargetId[k];
+          for (let dk = -1; dk <= 1; dk++) {
+            const nk = k + dk;
+            if (nk < 0 || nk >= nBins || rawTargetId[nk] <= 0.05) continue;
+            const d = rawTargetId[nk] - ri;
+            if (Math.abs(d) < Math.abs(bestDelta)) {
+              bestDelta = d;
+              bestTarget = rawTargetId[nk];
+            }
+          }
+          if (bestDelta > effectiveTol) {
+            idStatus[k] = 1;
+            if (bestDelta > pinUncutMag) {
+              pinUncutMag = bestDelta;
+              pinUncutPos = [z, 0, (ri + bestTarget) * 0.5];
+            }
+          } else if (bestDelta < -effectiveTol) {
+            idStatus[k] = 2;
+            if (-bestDelta > pinOverMag) {
+              pinOverMag = -bestDelta;
+              pinOverPos = [z, 0, ri];
+            }
+          }
+        }
+      }
+
+      return {
+        latheDiff: {
+          targetOd,
+          targetId,
+          odStatus,
+          idStatus,
+          toleranceMm: effectiveTol,
+          zMinPart,
+          zMaxPart,
+        },
+        millCellStatus: null,
+        pinOverrideUncut: pinUncutPos,
+        pinOverrideOvercut: pinOverPos,
+      };
+    };
 
     const binIdxForZ = (z) => {
       const k = Math.round((z - z0) / dz);
@@ -427,6 +598,102 @@ export function computeStepDeviationAnalysis(
     const dy = (yMax - yMin) / nyG;
     const cellSpan = Math.max(dx, dy);
     effectiveTol = Math.max(effectiveTol, Math.round(cellSpan * 0.6 * 100) / 100);
+    const partXMin = cadMesh.bbox_mm?.min?.[0] ?? xMin;
+    const partYMin = cadMesh.bbox_mm?.min?.[1] ?? yMin;
+    const partXMax = cadMesh.bbox_mm?.max?.[0] ?? xMax;
+    const partYMax = cadMesh.bbox_mm?.max?.[1] ?? yMax;
+
+    const targetTopZ = new Float32Array(nxG * nyG).fill(-Infinity);
+
+    rasterizeRawTri = (x0, y0, tz0, x1, y1, tz1, x2, y2, tz2, _fnx, _fny, fnz) => {
+      if (fnz <= 0.15) return;
+      const denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+      if (Math.abs(denom) < 1e-10) return;
+      const invDenom = 1 / denom;
+
+      const minX = Math.min(x0, x1, x2);
+      const maxX = Math.max(x0, x1, x2);
+      const minY = Math.min(y0, y1, y2);
+      const maxY = Math.max(y0, y1, y2);
+      const ixLo = Math.max(0, Math.floor((minX - xMin) / dx));
+      const ixHi = Math.min(nxG - 1, Math.floor((maxX - xMin) / dx));
+      const iyLo = Math.max(0, Math.floor((minY - yMin) / dy));
+      const iyHi = Math.min(nyG - 1, Math.floor((maxY - yMin) / dy));
+
+      for (let iy = iyLo; iy <= iyHi; iy++) {
+        const py = yMin + (iy + 0.5) * dy;
+        const row = iy * nxG;
+        for (let ix = ixLo; ix <= ixHi; ix++) {
+          const px = xMin + (ix + 0.5) * dx;
+          const w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * invDenom;
+          const w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * invDenom;
+          const w2 = 1 - w0 - w1;
+          if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
+            const tz = w0 * tz0 + w1 * tz1 + w2 * tz2;
+            const cellIdx = row + ix;
+            if (tz > targetTopZ[cellIdx]) targetTopZ[cellIdx] = tz;
+          }
+        }
+      }
+    };
+
+    finalizeDirectDiff = (_matchPct, uncutPct, overcutPct) => {
+      const millCellStatus = new Uint8Array(nxG * nyG);
+      if (uncutPct === 0 && overcutPct === 0) {
+        return {
+          latheDiff: null,
+          millCellStatus,
+          pinOverrideUncut: null,
+          pinOverrideOvercut: null,
+        };
+      }
+      const voidThresh = zMin + 0.04;
+      for (let iy = 0; iy < nyG; iy++) {
+        const py = yMin + (iy + 0.5) * dy;
+        const row = iy * nxG;
+        for (let ix = 0; ix < nxG; ix++) {
+          const cellIdx = row + ix;
+          const hz = heights[cellIdx];
+          if (hz <= voidThresh) continue;
+
+          let hasTarget = false;
+          let bestDelta = Infinity;
+          for (let oy = -1; oy <= 1; oy++) {
+            const nyi = iy + oy;
+            if (nyi < 0 || nyi >= nyG) continue;
+            const nrow = nyi * nxG;
+            for (let ox = -1; ox <= 1; ox++) {
+              const nxi = ix + ox;
+              if (nxi < 0 || nxi >= nxG) continue;
+              const tz = targetTopZ[nrow + nxi];
+              if (tz === -Infinity) continue;
+              hasTarget = true;
+              const d = hz - tz;
+              if (Math.abs(d) < Math.abs(bestDelta)) bestDelta = d;
+            }
+          }
+
+          if (hasTarget) {
+            if (bestDelta > effectiveTol) {
+              millCellStatus[cellIdx] = 1;
+            } else if (bestDelta < -effectiveTol) {
+              millCellStatus[cellIdx] = 2;
+            }
+          } else if (uncutPct > 0) {
+            const px = xMin + (ix + 0.5) * dx;
+            if (px >= partXMin - dx && px <= partXMax + dx && py >= partYMin - dy && py <= partYMax + dy) {
+              millCellStatus[cellIdx] = 1;
+            }
+          }
+        }
+      }
+      return {
+        latheDiff: null,
+        millCellStatus,
+        pinOverrideUncut: null,
+        pinOverrideOvercut: null,
+      };
+    };
 
     const sampleCell = (x, y) => {
       const ix = Math.floor((x - xMin) / dx);
@@ -661,6 +928,15 @@ export function computeStepDeviationAnalysis(
     const n1x = hasNorms ? norm[i1] : gx, n1y = hasNorms ? norm[i1 + 1] : gy, n1z = hasNorms ? norm[i1 + 2] : gz;
     const n2x = hasNorms ? norm[i2] : gx, n2y = hasNorms ? norm[i2 + 1] : gy, n2z = hasNorms ? norm[i2 + 2] : gz;
 
+    const anx = n0x + n1x + n2x;
+    const any = n0y + n1y + n2y;
+    const anz = n0z + n1z + n2z;
+    const al = Math.hypot(anx, any, anz);
+    const fnx = al > 1e-6 ? anx / al : gx;
+    const fny = al > 1e-6 ? any / al : gy;
+    const fnz = al > 1e-6 ? anz / al : gz;
+
+    rasterizeRawTri(x0, y0, z0, x1, y1, z1, x2, y2, z2, fnx, fny, fnz);
     evalSubTriangle(x0, y0, z0, n0x, n0y, n0z, x1, y1, z1, n1x, n1y, n1z, x2, y2, z2, n2x, n2y, n2z, 0);
   }
 
@@ -673,6 +949,12 @@ export function computeStepDeviationAnalysis(
   const overcutPct = reachableArea > 1e-6 ? Math.round((areaOvercut / reachableArea) * 1000) / 10 : 0;
   const uncutPct = reachableArea > 1e-6 ? Math.max(0, Math.round((100 - matchPct - overcutPct) * 10) / 10) : 0;
   const op2UnreachablePct = totalArea > 1e-6 ? Math.round((areaOp2 / totalArea) * 1000) / 10 : 0;
+
+  const { latheDiff, millCellStatus, pinOverrideUncut, pinOverrideOvercut } = finalizeDirectDiff(
+    matchPct,
+    uncutPct,
+    overcutPct
+  );
 
   const findings = [];
   if (overcutPct > 0) {
@@ -696,13 +978,20 @@ export function computeStepDeviationAnalysis(
     overcutPct,
     uncutPct,
     op2UnreachablePct,
+    matchedAreaMm2: Math.round(areaMatch * 10) / 10,
+    uncutAreaMm2: Math.round(areaUncut * 10) / 10,
+    overcutAreaMm2: Math.round(areaOvercut * 10) / 10,
+    op2AreaMm2: Math.round(areaOp2 * 10) / 10,
+    reachableAreaMm2: Math.round(reachableArea * 10) / 10,
     maxOvercutMm: Math.round(maxOvercutMm * 1000) / 1000,
     maxUncutMm: Math.round(maxUncutMm * 1000) / 1000,
-    worstOvercutPos: worstOvercutPos ? mapView(...worstOvercutPos) : null,
-    worstUncutPos: worstUncutPos ? mapView(...worstUncutPos) : null,
+    worstOvercutPos: pinOverrideOvercut || (worstOvercutPos ? mapView(...worstOvercutPos) : null),
+    worstUncutPos: pinOverrideUncut || (worstUncutPos ? mapView(...worstUncutPos) : null),
     worstOvercutZone,
     worstUncutZone,
     findings,
+    latheDiff,
+    millCellStatus,
     heatmapTriData,
     heatmapTriVertexCount: Math.floor(heatmapTriData.length / 9),
     heatmapEdgeData,

@@ -188,7 +188,7 @@ void main() {
  * from a height field with crisp flat top faces, smooth chamfer/cone normals,
  * vertical step-wall quads wherever |dz| > 0.02mm, and solid outer perimeter skirts.
  */
-function buildSolidHeightMesh(heights, M) {
+function buildSolidHeightMesh(heights, M, cellDiff = null) {
   const nx = M.nx;
   const ny = M.ny;
   const [xMin, yMin, zMin] = M.stock_min;
@@ -293,6 +293,11 @@ function buildSolidHeightMesh(heights, M) {
   };
 
   const skirtR = 0.38, skirtG = 0.44, skirtB = 0.51;
+  const UNCUT_TOP = [0.98, 0.34, 0.22];
+  const UNCUT_WALL = [0.84, 0.26, 0.16];
+  const OVERCUT_TOP = [0.96, 0.14, 0.22];
+  const OVERCUT_WALL = [0.78, 0.10, 0.18];
+  const diffWallColor = (st, fallback) => (st === 1 ? UNCUT_WALL : st === 2 ? OVERCUT_WALL : fallback);
 
   // Pass 2: emit solid cell tops, exposed/through walls, interior step walls, and greedy-merged bottom runs
   for (let iy = 0; iy < ny; iy++) {
@@ -348,19 +353,26 @@ function buildSolidHeightMesh(heights, M) {
       const nmy = -gy * invLen;
       const nmz = invLen;
 
-      const [tr, tg, tb] = topColor(z, nmz);
+      const st = cellDiff ? cellDiff[idx] : 0;
+      const [tr, tg, tb] = st === 1 ? UNCUT_TOP : st === 2 ? OVERCUT_TOP : topColor(z, nmz);
       // Cell top quad (+Z winding)
       pushQuad(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z, nmx, nmy, nmz, tr, tg, tb);
 
       // West (-X) outer billet skirt OR through-cut wall
       if (!solidL) {
-        const [wr, wg, wb] = ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        const [wr, wg, wb] = diffWallColor(
+          st,
+          ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+        );
         pushQuad(x0, y1, zMin, x0, y0, zMin, x0, y0, z, x0, y1, z, -1, 0, 0, wr, wg, wb);
       }
 
       // East (+X) outer billet skirt, through-cut wall, OR interior step wall
       if (!solidR) {
-        const [wr, wg, wb] = ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        const [wr, wg, wb] = diffWallColor(
+          st,
+          ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+        );
         pushQuad(x1, y0, zMin, x1, y1, zMin, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
       } else {
         const zn = heights[idx + 1];
@@ -368,7 +380,8 @@ function buildSolidHeightMesh(heights, M) {
         if (Math.abs(dz) > wallThresh) {
           const zLo = dz > 0 ? zn : z;
           const zHi = dz > 0 ? z : zn;
-          const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
+          const wallSt = cellDiff ? (dz > 0 ? st : cellDiff[idx + 1]) : 0;
+          const [wr, wg, wb] = diffWallColor(wallSt, wallColor((zLo + zHi) * 0.5));
           if (dz > 0) {
             pushQuad(x1, y0, zLo, x1, y1, zLo, x1, y1, zHi, x1, y0, zHi, 1, 0, 0, wr, wg, wb);
           } else {
@@ -379,13 +392,19 @@ function buildSolidHeightMesh(heights, M) {
 
       // South (-Y) outer billet skirt OR through-cut wall
       if (!solidD) {
-        const [wr, wg, wb] = iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        const [wr, wg, wb] = diffWallColor(
+          st,
+          iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+        );
         pushQuad(x0, y0, zMin, x1, y0, zMin, x1, y0, z, x0, y0, z, 0, -1, 0, wr, wg, wb);
       }
 
       // North (+Y) outer billet skirt, through-cut wall, OR interior step wall
       if (!solidU) {
-        const [wr, wg, wb] = iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5);
+        const [wr, wg, wb] = diffWallColor(
+          st,
+          iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+        );
         pushQuad(x1, y1, zMin, x0, y1, zMin, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
       } else {
         const zn = heights[idx + nx];
@@ -393,7 +412,8 @@ function buildSolidHeightMesh(heights, M) {
         if (Math.abs(dz) > wallThresh) {
           const zLo = dz > 0 ? zn : z;
           const zHi = dz > 0 ? z : zn;
-          const [wr, wg, wb] = wallColor((zLo + zHi) * 0.5);
+          const wallSt = cellDiff ? (dz > 0 ? st : cellDiff[idx + nx]) : 0;
+          const [wr, wg, wb] = diffWallColor(wallSt, wallColor((zLo + zHi) * 0.5));
           if (dz > 0) {
             pushQuad(x1, y1, zLo, x0, y1, zLo, x0, y1, zHi, x1, y1, zHi, 0, 1, 0, wr, wg, wb);
           } else {
@@ -2172,6 +2192,18 @@ export class ClearNCVisualizer {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
+    const fmtArea = (a) => (Number.isFinite(a) && a > 0 ? `${Math.round(a).toLocaleString()} mm²` : '');
+    const dimUnit = d.flavor === 'lathe' ? 'mm radial' : 'mm';
+    const matchSub = d.matchedAreaMm2 > 0 ? ` (${fmtArea(d.matchedAreaMm2)})` : '';
+    const uncutDetails = [];
+    if (d.uncutAreaMm2 > 0) uncutDetails.push(fmtArea(d.uncutAreaMm2));
+    if (d.maxUncutMm > 0) uncutDetails.push(`max ${d.maxUncutMm.toFixed(2)}${dimUnit}`);
+    const uncutSub = uncutDetails.length > 0 ? ` (${uncutDetails.join(' · ')})` : '';
+    const overDetails = [];
+    if (d.overcutAreaMm2 > 0) overDetails.push(fmtArea(d.overcutAreaMm2));
+    if (d.maxOvercutMm > 0) overDetails.push(`max ${d.maxOvercutMm.toFixed(2)}${dimUnit}`);
+    const overSub = overDetails.length > 0 ? ` (${overDetails.join(' · ')})` : '';
+
     card.style.display = '';
     card.innerHTML = `
       <div class="viz-sm-head">
@@ -2184,10 +2216,10 @@ export class ClearNCVisualizer {
         <span class="viz-sm-seg is-over" style="width:${d.overcutPct}%;"></span>
       </div>
       <div class="viz-sm-stats">
-        <div><i style="background:#29cc7a"></i>Matched (±${d.toleranceMm.toFixed(2)}mm): <strong>${d.matchPct.toFixed(1)}%</strong></div>
-        <div><i style="background:#fa5738"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${d.maxUncutMm > 0 ? ` (max ${d.maxUncutMm.toFixed(2)}mm)` : ''}</div>
-        <div><i style="background:#f52438"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${d.maxOvercutMm > 0 ? ` (max ${d.maxOvercutMm.toFixed(2)}mm)` : ''}</div>
-        ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">Op 2 / workholding side: ${d.op2UnreachablePct.toFixed(1)}% (excluded from Op 1 %)</div>` : ''}
+        <div><i style="background:#29cc7a"></i>Matched (±${d.toleranceMm.toFixed(2)}mm): <strong>${d.matchPct.toFixed(1)}%</strong>${matchSub}</div>
+        <div><i style="background:#fa5738"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${uncutSub}</div>
+        <div><i style="background:#f52438"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${overSub}</div>
+        ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">Op 2 / workholding side: ${d.op2UnreachablePct.toFixed(1)}%${d.op2AreaMm2 > 0 ? ` (${fmtArea(d.op2AreaMm2)})` : ''} (excluded from Op 1 %)</div>` : ''}
       </div>
       <ul class="viz-sm-findings">
         ${(d.findings || []).map((f) => `<li>${esc(f)}</li>`).join('')}
@@ -2209,7 +2241,16 @@ export class ClearNCVisualizer {
       return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
     }
 
-    const mode = this.showStepDiff && this.stepDeviation?.available ? 'diff' : 'cad';
+    const hasDirectSolidDiff = Boolean(
+      this.showStepDiff &&
+      this.stepDeviation?.available &&
+      ((isLathe3D && this.stepDeviation.latheDiff) || (!isLathe3D && this.stepDeviation.millCellStatus))
+    );
+    if (hasDirectSolidDiff && !this.showTargetCad) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.24 };
+    }
+
+    const mode = this.showStepDiff && this.stepDeviation?.available && !hasDirectSolidDiff ? 'diff' : 'cad';
     const axisMap =
       isLathe3D && this.targetCadMesh.coordinate_convention === 'lathe_op1_spindle_z'
         ? 'lathe_z_to_x'
@@ -4589,9 +4630,13 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}`;
+    const activeStepDiff =
+      this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
+        ? this.stepDeviation.latheDiff
+        : null;
+    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}`;
     if (this._glMeshKey !== meshKey) {
-      const built = buildLathe3DCutawayMesh(L, od, id, this.theme);
+      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff);
       const gl = this.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
       gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
@@ -5580,7 +5625,11 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
-    const useCadSolid = useWebGL && this.renderMode === 'cad' && Boolean(M.cad);
+    const activeMillDiff =
+      this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
+        ? this.stepDeviation.millCellStatus
+        : null;
+    const useCadSolid = useWebGL && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff;
     const heights = useCadSolid ? null : this._getMillHeightsAt(setup, fullCount);
 
     // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
@@ -5601,9 +5650,12 @@ export class ClearNCVisualizer {
           this._glMeshKey = meshKey;
         }
       } else {
-        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+        const diffTag = activeMillDiff
+          ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
+          : 'nodiff';
+        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
-          const built = buildSolidHeightMesh(heights, M);
+          const built = buildSolidHeightMesh(heights, M, activeMillDiff);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
           gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
           this._glVertexCount = built.vertexCount;
@@ -6413,11 +6465,14 @@ export class ClearNCVisualizer {
   _drawStepMismatchPins(ctx, W, H, project, isDark) {
     if (!this.showStepDiff || !this.stepDeviation?.available || this.setupIdx !== 0) return;
     const d = this.stepDeviation;
+    const isLathe = d.flavor === 'lathe';
     const pins = [];
     if (d.overcutPct > 0 && Array.isArray(d.worstOvercutPos)) {
       pins.push({
         pos: d.worstOvercutPos,
-        label: `-${d.maxOvercutMm.toFixed(2)}mm overcut`,
+        label: isLathe
+          ? `-${d.maxOvercutMm.toFixed(2)}mm radial gouge`
+          : `-${d.maxOvercutMm.toFixed(2)}mm gouge`,
         color: '#f52438',
         bg: isDark ? 'rgba(42, 10, 14, 0.92)' : 'rgba(255, 241, 242, 0.95)',
         dy: -30,
@@ -6426,7 +6481,9 @@ export class ClearNCVisualizer {
     if (d.uncutPct > 0 && Array.isArray(d.worstUncutPos)) {
       pins.push({
         pos: d.worstUncutPos,
-        label: `+${d.maxUncutMm.toFixed(2)}mm uncut`,
+        label: isLathe
+          ? `+${d.maxUncutMm.toFixed(2)}mm radial uncut`
+          : `+${d.maxUncutMm.toFixed(2)}mm uncut stock`,
         color: '#fa5738',
         bg: isDark ? 'rgba(44, 16, 10, 0.92)' : 'rgba(255, 244, 240, 0.95)',
         dy: pins.length > 0 ? 28 : -30,
