@@ -45,6 +45,9 @@ pub struct DiagnosticLocation {
     /// Optional 2D insert-wedge polygon in `[rad_mm, z_mm]` pairs for lathe `insert_wedge` overlays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wedge_rz: Option<Vec<[f64; 2]>>,
+    /// Optional commanded profile polyline `[rad_mm, z_mm]` around the clash corner so the user sees the exact requested wall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_rz: Option<Vec<[f64; 2]>>,
     /// Optional radius (mm) for milling `holder_ring` / `tap_cone` / `zone_ring` overlays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_mm: Option<f64>,

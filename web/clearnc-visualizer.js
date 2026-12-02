@@ -6935,8 +6935,9 @@ export class ClearNCVisualizer {
     const boxH = 22;
 
     const staggerY = (indexOffset % 3) * 28;
-    let bx = x + 16;
-    let by = y - boxH - 12 - staggerY;
+    const extraLift = diag.location?.overlay_kind === 'insert_wedge' ? 38 : 0;
+    let bx = x + 18;
+    let by = y - boxH - 14 - extraLift - staggerY;
     if (bx + boxW > W - 10) bx = x - boxW - 16;
     if (by < 48) by = y + 14 + staggerY;
     bx = clamp(bx, 10, Math.max(10, W - boxW - 10));
@@ -6991,6 +6992,26 @@ export class ClearNCVisualizer {
       const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
       const hex = isWarn ? '#f59e0b' : '#ef4444';
       const kind = loc.overlay_kind || 'pin';
+
+      if (Array.isArray(loc.profile_rz) && loc.profile_rz.length >= 2) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        // Subtle contrast halo behind dashed commanded profile wall
+        ctx.strokeStyle = isDark ? 'rgba(15, 23, 42, 0.78)' : 'rgba(255, 255, 255, 0.88)';
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        loc.profile_rz.forEach(([r, z], idx) => (idx === 0 ? ctx.moveTo(toX(z), toY(r)) : ctx.lineTo(toX(z), toY(r))));
+        ctx.stroke();
+
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        loc.profile_rz.forEach(([r, z], idx) => (idx === 0 ? ctx.moveTo(toX(z), toY(r)) : ctx.lineTo(toX(z), toY(r))));
+        ctx.stroke();
+        ctx.restore();
+      }
 
       if (kind === 'insert_wedge' && Array.isArray(loc.wedge_rz) && loc.wedge_rz.length >= 3) {
         const pts = loc.wedge_rz.map(([r, z]) => [toX(z), toY(r)]);
@@ -7071,6 +7092,26 @@ export class ClearNCVisualizer {
       const rgb = isWarn ? '245, 158, 11' : '239, 68, 68';
       const hex = isWarn ? '#f59e0b' : '#ef4444';
       const kind = loc.overlay_kind || 'pin';
+
+      if (Array.isArray(loc.profile_rz) && loc.profile_rz.length >= 2) {
+        const pPts = loc.profile_rz.map(([r, z]) => project(z, 0, r));
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = isDark ? 'rgba(15, 23, 42, 0.78)' : 'rgba(255, 255, 255, 0.88)';
+        ctx.lineWidth = 4.2;
+        ctx.beginPath();
+        pPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.stroke();
+
+        ctx.strokeStyle = hex;
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        pPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1])));
+        ctx.stroke();
+        ctx.restore();
+      }
 
       if (kind === 'insert_wedge' && Array.isArray(loc.wedge_rz) && loc.wedge_rz.length >= 3) {
         // Project directly onto the front vertical cutaway plane (x = z, y = 0, z = +r)

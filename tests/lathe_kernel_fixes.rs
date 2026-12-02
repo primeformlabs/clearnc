@@ -698,6 +698,11 @@ setup "Op 1" {
         .as_ref()
         .expect("CNC-L15 insert_wedge location must populate wedge_rz polygon");
     assert!(poly.len() >= 3, "wedge_rz polygon must have >= 3 vertices, got {}", poly.len());
+    let prof = loc15
+        .profile_rz
+        .as_ref()
+        .expect("CNC-L15 insert_wedge location must populate commanded profile_rz polyline");
+    assert!(prof.len() >= 2, "profile_rz polyline must have >= 2 vertices, got {}", prof.len());
     assert!(
         loc15.short_label.as_deref().unwrap_or("").contains("CNC-L15"),
         "short_label should identify CNC-L15, got {:?}",
