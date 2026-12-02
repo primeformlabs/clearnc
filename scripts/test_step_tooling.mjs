@@ -1,0 +1,401 @@
+#!/usr/bin/env node
+/**
+ * Automated Contract & Integration Tests for ClearNC Studio Issue #23:
+ *  - Tool Crib schemas, validation, curated metric starters, JSON import/export
+ *  - Decoupled T/H/D `tool_offsets` generation & live verification against `web/clearnc.wasm`
+ *  - Local workspace persistence for tool_cribs, setup_presets, stepProviderConfig & blobs
+ *  - Zero-import WebAssembly C-ABI (`alloc`, `free`, `result_ptr`, `result_len`, `step_to_nc_eval`)
+ *    tested with a real hand-assembled minimal valid `.wasm` binary (success + error envelopes)
+ *  - Built-in Mock STEP Provider -> ClearNC `.cnc` -> `clearnc.wasm` compile/verify (0 errors, 0 crashes, 0 gouges)
+ */
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '..');
+const webDir = path.join(repoRoot, 'web');
+
+import {
+  createDefaultToolCribs,
+  createDefaultSetupPresets,
+  validateTool,
+  buildToolOffsetsMap,
+  buildProviderMachineProfile,
+  exportToolCribJson,
+  importToolCribJson,
+} from '../web/clearnc-tooling.js';
+import { ClearNCWorkspace } from '../web/clearnc-workspace.js';
+import {
+  buildStepEvalRequest,
+  createMockStepProvider,
+  evaluateZeroImportWasmStep,
+  computeSha256Hex,
+} from '../web/clearnc-step-provider.js';
+
+/* ---------- Helper: Build a real zero-import .wasm fixture implementing the exact C-ABI ---------- */
+function encodeU32Leb(val) {
+  const out = [];
+  let v = val >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return out;
+}
+
+function encodeI32Leb(val) {
+  const out = [];
+  let v = val | 0;
+  let more = true;
+  while (more) {
+    let b = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+      more = false;
+    } else {
+      b |= 0x80;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
+function encodeSection(id, bytes) {
+  return [id, ...encodeU32Leb(bytes.length), ...bytes];
+}
+
+function encodeStr(str) {
+  const b = Array.from(new TextEncoder().encode(str));
+  return [...encodeU32Leb(b.length), ...b];
+}
+
+/**
+ * Assemble a real, spec-valid WebAssembly module (zero host imports) that exports:
+ *   memory, alloc(len)->ptr, free(ptr,len), result_ptr()->ptr, result_len()->len,
+ *   step_to_nc_eval(step_ptr, step_len, req_ptr, req_len)->status
+ * Embeds `responseJson` in a passive/active data segment at offset 1024 and uses a bump allocator at 4096.
+ */
+function buildFixtureProviderWasm(responseJson, returnStatus = 0) {
+  const payload = Array.from(new TextEncoder().encode(responseJson));
+  const resOffset = 1024;
+  const resLen = payload.length;
+
+  // Type section:
+  // 0: (i32) -> (i32)           alloc
+  // 1: (i32, i32) -> ()         free
+  // 2: () -> (i32)              result_ptr, result_len
+  // 3: (i32, i32, i32, i32)->i32 step_to_nc_eval
+  const typeSection = encodeSection(1, [
+    4,
+    0x60, 1, 0x7f, 1, 0x7f,
+    0x60, 2, 0x7f, 0x7f, 0,
+    0x60, 0, 1, 0x7f,
+    0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+  ]);
+
+  // Function section: 5 functions (alloc=0, free=1, result_ptr=2, result_len=2, step_to_nc_eval=3)
+  const funcSection = encodeSection(3, [5, 0, 1, 2, 2, 3]);
+
+  // Memory section: 1 memory (min 2 pages = 128 KB)
+  const memSection = encodeSection(5, [1, 0x00, 2]);
+
+  // Global section: 1 mutable i32 global (bump pointer = 4096)
+  const globalSection = encodeSection(6, [
+    1,
+    0x7f, 0x01, // mut i32
+    0x41, ...encodeI32Leb(4096), 0x0b,
+  ]);
+
+  // Export section: memory + 5 functions
+  const exportSection = encodeSection(7, [
+    6,
+    ...encodeStr('memory'), 0x02, 0,
+    ...encodeStr('alloc'), 0x00, 0,
+    ...encodeStr('free'), 0x00, 1,
+    ...encodeStr('result_ptr'), 0x00, 2,
+    ...encodeStr('result_len'), 0x00, 3,
+    ...encodeStr('step_to_nc_eval'), 0x00, 4,
+  ]);
+
+  function encodeBody(locals, instrs) {
+    const body = [...locals, ...instrs, 0x0b];
+    return [...encodeU32Leb(body.length), ...body];
+  }
+
+  // alloc(len): local 1 = global.get 0; global.set 0 (local 1 + local 0); return local 1
+  const bodyAlloc = encodeBody([1, 1, 0x7f], [
+    0x23, 0x00, // global.get 0
+    0x22, 0x01, // local.tee 1
+    0x20, 0x00, // local.get 0
+    0x6a,       // i32.add
+    0x24, 0x00, // global.set 0
+    0x20, 0x01, // local.get 1
+  ]);
+  // free(ptr, len): no-op
+  const bodyFree = encodeBody([0], []);
+  // result_ptr(): i32.const resOffset
+  const bodyResPtr = encodeBody([0], [0x41, ...encodeI32Leb(resOffset)]);
+  // result_len(): i32.const resLen
+  const bodyResLen = encodeBody([0], [0x41, ...encodeI32Leb(resLen)]);
+  // step_to_nc_eval(sp, sl, rp, rl): i32.const returnStatus
+  const bodyEval = encodeBody([0], [0x41, ...encodeI32Leb(returnStatus)]);
+
+  const codeSection = encodeSection(10, [
+    5,
+    ...bodyAlloc,
+    ...bodyFree,
+    ...bodyResPtr,
+    ...bodyResLen,
+    ...bodyEval,
+  ]);
+
+  // Data section: 1 active segment at memory 0, offset resOffset
+  const dataSection = encodeSection(11, [
+    1,
+    0x00, 0x41, ...encodeI32Leb(resOffset), 0x0b,
+    ...encodeU32Leb(payload.length),
+    ...payload,
+  ]);
+
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, // \0asm
+    0x01, 0x00, 0x00, 0x00, // version 1
+    ...typeSection,
+    ...funcSection,
+    ...memSection,
+    ...globalSection,
+    ...exportSection,
+    ...codeSection,
+    ...dataSection,
+  ]);
+}
+
+/* ---------- Helper: Load real web/clearnc.wasm for live compile & offset checks ---------- */
+async function loadClearNCWasm() {
+  const wasmBytes = fs.readFileSync(path.join(webDir, 'clearnc.wasm'));
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const e = instance.exports;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder('utf-8');
+
+  function callJson(fnName, payload) {
+    const data = enc.encode(JSON.stringify(payload ?? {}));
+    const ptr = e.clearnc_alloc(data.length);
+    try {
+      new Uint8Array(e.memory.buffer, ptr, data.length).set(data);
+      e[fnName](ptr, data.length);
+      const outPtr = e.clearnc_result_ptr();
+      const outLen = e.clearnc_result_len();
+      return JSON.parse(dec.decode(new Uint8Array(e.memory.buffer, outPtr, outLen)));
+    } finally {
+      e.clearnc_free(ptr, data.length);
+    }
+  }
+
+  e.clearnc_schema();
+  const schema = JSON.parse(
+    dec.decode(new Uint8Array(e.memory.buffer, e.clearnc_result_ptr(), e.clearnc_result_len()))
+  );
+  return { callJson, schema };
+}
+
+async function runTests() {
+  // 1. Starter toolkits & validation
+  const starters = createDefaultToolCribs();
+  const millCrib = starters.find((c) => c.flavor === 'mill_3axis');
+  const latheCrib = starters.find((c) => c.flavor === 'lathe');
+  assert.ok(millCrib && millCrib.tools.length >= 10, 'Mill starter crib should have >= 10 metric tools');
+  assert.ok(latheCrib && latheCrib.tools.length >= 8, 'Lathe starter crib should have >= 8 turret stations');
+
+  for (const t of millCrib.tools) {
+    const v = validateTool(t, 'mill_3axis');
+    assert.equal(v.valid, true, `Starter mill tool ${t.assembly_id} invalid: ${v.errors.join('; ')}`);
+  }
+  for (const t of latheCrib.tools) {
+    const v = validateTool(t, 'lathe');
+    assert.equal(v.valid, true, `Starter lathe tool ${t.assembly_id} invalid: ${v.errors.join('; ')}`);
+  }
+
+  // Invalid tool detection
+  const badMill = validateTool({ assembly_id: '', name: '', category: 'end_mill', diameter_mm: -5, flute_length_mm: 20, reach_mm: 10, tool_number: 0, length_offset_number: 1, diameter_offset_number: 1 }, 'mill_3axis');
+  assert.equal(badMill.valid, false, 'Invalid mill tool must fail validation');
+  const badLathe = validateTool({ assembly_id: 'L1', name: 'Bad', type: 'od_turn', tool_number: 1, length_offset_number: 1, hand: 'center', tip_direction: 9 }, 'lathe');
+  assert.equal(badLathe.valid, false, 'Invalid lathe tip/hand must fail validation');
+
+  // 2. Export / Import Tool Crib JSON round-trip
+  const exportedJson = exportToolCribJson(millCrib);
+  const reimported = importToolCribJson(exportedJson, 'mill_3axis');
+  assert.equal(reimported.tools.length, millCrib.tools.length);
+  assert.equal(reimported.flavor, 'mill_3axis');
+  assert.equal(reimported.tools[2].assembly_id, millCrib.tools[2].assembly_id);
+
+  // 3. Workspace persistence (memory adapter)
+  const ws = new ClearNCWorkspace({ forceBackend: 'memory' });
+  await ws.init();
+  assert.ok(ws.getActiveToolCrib('mill_3axis'), 'Workspace seeds active mill_3axis crib');
+  assert.ok(ws.getActiveToolCrib('lathe'), 'Workspace seeds active lathe crib');
+  const customPresets = await ws.saveSetupPresets({
+    ...createDefaultSetupPresets(),
+    material: { family: 'stainless', grade: 'SS304', customGrade: '' },
+    stock: { mode: 'explicit', autoAllowanceMm: 3, millBlock: { x_mm: 110, y_mm: 75, z_mm: 25 }, latheBar: { dia_mm: 45, length_mm: 100, stickout_mm: 70 } },
+  });
+  assert.equal(customPresets.material.grade, 'SS304');
+  assert.equal(ws.getSetupPresets().stock.mode, 'explicit');
+
+  await ws.saveStepProviderConfig({ mode: 'url', url: 'https://example.com/provider.wasm' });
+  assert.equal(ws.getStepProviderConfig().url, 'https://example.com/provider.wasm');
+
+  const blobBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+  const sha = await computeSha256Hex(blobBytes);
+  await ws.saveProviderWasmBlob('test_blob', { name: 'test.wasm', bytes: blobBytes, sha256: sha });
+  const loadedBlob = await ws.getProviderWasmBlob('test_blob');
+  assert.equal(loadedBlob.sha256, sha);
+
+  // 4. Zero-import WASM C-ABI fixture test (success + error envelopes)
+  const okPayload = JSON.stringify({
+    ok: true,
+    process_family: 'mill_3axis',
+    part_name: 'bracket',
+    clearnc_source: 'clearnc v1\nprogram "bracket" {}',
+    estimated_cycle_seconds: 42.5,
+    warnings: [],
+    errors: [],
+  });
+  const okWasm = buildFixtureProviderWasm(okPayload, 0);
+  const okEval = await evaluateZeroImportWasmStep({
+    wasmBytes: okWasm,
+    stepBytes: new TextEncoder().encode('ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;\n'),
+    request: { part_name: 'bracket', controller: 'mitsubishi_m80' },
+  });
+  assert.equal(okEval.status, 0);
+  assert.equal(okEval.ok, true);
+  assert.equal(okEval.result.part_name, 'bracket');
+  assert.equal(okEval.result.estimated_cycle_seconds, 42.5);
+
+  const errPayload = JSON.stringify({
+    ok: false,
+    error: 'Undercut pocket requires 5-axis indexing',
+  });
+  const errWasm = buildFixtureProviderWasm(errPayload, 1);
+  const errEval = await evaluateZeroImportWasmStep({
+    wasmBytes: errWasm,
+    stepBytes: new Uint8Array([1, 2, 3, 4]),
+    request: { part_name: 'undercut_part' },
+  });
+  assert.equal(errEval.status, 1);
+  assert.equal(errEval.ok, false);
+  assert.match(errEval.result.error, /Undercut pocket/);
+
+  // 5. Mock STEP Provider + Decoupled T/H/D `tool_offsets` -> Live `web/clearnc.wasm` compilation!
+  const { callJson, schema } = await loadClearNCWasm();
+  const mock = createMockStepProvider({ delayMs: 0 });
+  const m80 = schema.machines.find((m) => m.id === 'mitsubishi_m80');
+  const lynx = schema.machines.find((m) => m.flavor === 'lathe');
+  assert.ok(m80 && lynx, 'Expected built-in mill & lathe machines in WASM schema');
+
+  // Customize decoupled T/H/D on EM-10 in mill crib (T14, H24, D34) to prove offsets wire all the way to G-code!
+  const customMillCrib = JSON.parse(JSON.stringify(millCrib));
+  const em10 = customMillCrib.tools.find((t) => t.assembly_id === 'EM-10');
+  em10.tool_number = 14;
+  em10.pocket = 14;
+  em10.length_offset_number = 24;
+  em10.diameter_offset_number = 34;
+
+  const millReq = buildStepEvalRequest({
+    partName: 'sensor_mount.step',
+    processOverride: 'auto',
+    materialFamily: 'aluminum',
+    materialGrade: 'AL6061-T6',
+    controller: m80.id,
+    machine: m80,
+    tools: customMillCrib.tools,
+    stock: { mode: 'auto', autoAllowanceMm: 2 },
+    workholding: createDefaultSetupPresets().workholding,
+  });
+  assert.equal(millReq.machine_profile.controller, m80.id);
+  assert.ok(millReq.machine_profile.travels.x > 0);
+
+  const millStepResp = await mock.evaluate(
+    new TextEncoder().encode('ISO-10303-21;\nFILE_NAME("sensor_mount.step");\nPLANE();\nEND-ISO-10303-21;\n'),
+    millReq
+  );
+  assert.equal(millStepResp.ok, true);
+  assert.equal(millStepResp.process_family, 'mill_3axis');
+
+  const millOffsets = buildToolOffsetsMap(customMillCrib, millStepResp.clearnc_source);
+  assert.equal(millOffsets['EM-10'].tool_number, 14);
+  assert.equal(millOffsets['EM-10'].length_offset_number, 24);
+  assert.equal(millOffsets['EM-10'].diameter_offset_number, 34);
+
+  const millCompiled = callJson('clearnc_compile', {
+    source: millStepResp.clearnc_source,
+    controller: m80.id,
+    tool_offsets: millOffsets,
+    optimize_tool_changes: true,
+    resolution: 'standard',
+  });
+  assert.equal(millCompiled.ok, true, 'Mock 3-axis STEP program must compile cleanly in clearnc.wasm');
+  assert.equal(millCompiled.gcode_verification?.ok, true, 'Mock 3-axis STEP G-code must pass verifier');
+  assert.equal(millCompiled.simulation?.collision_count, 0, 'Mock 3-axis STEP program must have 0 collisions');
+  assert.equal(millCompiled.gcode_verification?.part_gouges_total, 0, 'Mock 3-axis STEP program must have 0 gouges');
+  const extractNc = (g) => (typeof g === 'string' ? g : Object.values(g || {}).join('\n'));
+  const millNc = extractNc(millCompiled.gcode);
+  assert.match(millNc, /T14\b/, 'Compiled mill G-code must emit decoupled T14 from Tool Crib');
+  assert.match(millNc, /H24\b/, 'Compiled mill G-code must emit decoupled H24 from Tool Crib');
+
+  // Lathe STEP round-trip with decoupled T0717 turret station/offset
+  const customLatheCrib = JSON.parse(JSON.stringify(latheCrib));
+  const odCnmg = customLatheCrib.tools.find((t) => t.assembly_id === 'OD-CNMG');
+  odCnmg.tool_number = 7;
+  odCnmg.length_offset_number = 17;
+
+  const latheReq = buildStepEvalRequest({
+    partName: 'drive_shaft.stp',
+    processOverride: 'auto',
+    materialFamily: 'steel',
+    materialGrade: 'EN8',
+    controller: lynx.id,
+    machine: lynx,
+    tools: customLatheCrib.tools,
+    stock: { mode: 'explicit', latheBar: { dia_mm: 42, length_mm: 95, stickout_mm: 65 } },
+    workholding: createDefaultSetupPresets().workholding,
+  });
+  assert.equal(latheReq.stock_override.shape, 'round_bar');
+
+  const latheStepResp = await mock.evaluate(
+    new TextEncoder().encode('ISO-10303-21;\nFILE_NAME("drive_shaft.stp");\nCONICAL_SURFACE();\nEND-ISO-10303-21;\n'),
+    latheReq
+  );
+  assert.equal(latheStepResp.ok, true);
+  assert.equal(latheStepResp.process_family, 'lathe');
+
+  const latheOffsets = buildToolOffsetsMap(customLatheCrib, latheStepResp.clearnc_source);
+  const latheCompiled = callJson('clearnc_compile', {
+    source: latheStepResp.clearnc_source,
+    controller: lynx.id,
+    tool_offsets: latheOffsets,
+    optimize_tool_changes: true,
+    resolution: 'standard',
+  });
+  assert.equal(latheCompiled.ok, true, 'Mock lathe STEP program must compile cleanly in clearnc.wasm');
+  assert.equal(latheCompiled.gcode_verification?.ok, true, 'Mock lathe STEP G-code must pass verifier');
+  assert.equal(latheCompiled.simulation?.collision_count, 0, 'Mock lathe STEP program must have 0 collisions');
+  assert.equal(latheCompiled.gcode_verification?.part_gouges_total, 0, 'Mock lathe STEP program must have 0 gouges');
+  const latheNc = extractNc(latheCompiled.gcode);
+  assert.match(latheNc, /T0717\b/, 'Compiled lathe G-code must emit decoupled T0717 from Tool Crib');
+
+  console.log(
+    'STEP Provider & Tooling Infrastructure tests OK: starters, JSON round-trip, workspace persistence, zero-import WASM C-ABI fixture (ok + err), and live clearnc.wasm decoupled T/H/D (T14/H24 & T0717) verified (0 errors, 0 crashes, 0 gouges).'
+  );
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

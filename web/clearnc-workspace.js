@@ -15,9 +15,17 @@
  * Zero external dependencies. Self-contained ES module.
  */
 
+import {
+  createDefaultToolCribs,
+  createDefaultSetupPresets,
+  sanitizeToolCrib,
+  sanitizeSetupPresets,
+} from './clearnc-tooling.js?v=0.15.0';
+
 export const WORKSPACE_DB_NAME = 'clearnc_studio_v1';
-export const WORKSPACE_DB_VERSION = 1;
+export const WORKSPACE_DB_VERSION = 2;
 export const WORKSPACE_BACKUP_SCHEMA = 'clearnc-workspace-v1';
+export const STEP_PROVIDER_STORAGE_KEY = 'clearnc-step-provider-config';
 
 const VALID_FLAVORS = new Set(['mill_3axis', 'mill_5axis', 'lathe', 'mill_turn']);
 const VALID_PICKUP_MODES = new Set(['manual', 'guided_macro', 'probe']);
@@ -232,6 +240,12 @@ class IndexedDBAdapter {
         if (!db.objectStoreNames.contains('state')) {
           db.createObjectStore('state', { keyPath: 'key' });
         }
+        if (!db.objectStoreNames.contains('tool_cribs')) {
+          db.createObjectStore('tool_cribs', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('provider_blobs')) {
+          db.createObjectStore('provider_blobs', { keyPath: 'key' });
+        }
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
@@ -295,6 +309,70 @@ class IndexedDBAdapter {
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
   }
+
+  async getAllToolCribs() {
+    if (!this.db.objectStoreNames.contains('tool_cribs')) return [];
+    return new Promise((resolve, reject) => {
+      const { store } = this._tx('tool_cribs', 'readonly');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async putToolCrib(record) {
+    if (!this.db.objectStoreNames.contains('tool_cribs')) return;
+    return new Promise((resolve, reject) => {
+      const { tx, store } = this._tx('tool_cribs', 'readwrite');
+      store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  }
+
+  async deleteToolCrib(id) {
+    if (!this.db.objectStoreNames.contains('tool_cribs')) return;
+    return new Promise((resolve, reject) => {
+      const { tx, store } = this._tx('tool_cribs', 'readwrite');
+      store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  }
+
+  async getProviderBlob(key) {
+    if (!this.db.objectStoreNames.contains('provider_blobs')) return null;
+    return new Promise((resolve, reject) => {
+      const { store } = this._tx('provider_blobs', 'readonly');
+      const req = store.get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async putProviderBlob(key, blobRec) {
+    if (!this.db.objectStoreNames.contains('provider_blobs')) return;
+    return new Promise((resolve, reject) => {
+      const { tx, store } = this._tx('provider_blobs', 'readwrite');
+      store.put({ ...blobRec, key });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  }
+
+  async deleteProviderBlob(key) {
+    if (!this.db.objectStoreNames.contains('provider_blobs')) return;
+    return new Promise((resolve, reject) => {
+      const { tx, store } = this._tx('provider_blobs', 'readwrite');
+      store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  }
 }
 
 class LocalStorageAdapter {
@@ -302,6 +380,8 @@ class LocalStorageAdapter {
     this.prefix = prefix;
     this.filesKey = `${prefix}files`;
     this.stateKey = `${prefix}state`;
+    this.toolCribsKey = `${prefix}tool_cribs`;
+    this._memBlobs = new Map();
     this.kind = 'localstorage';
   }
 
@@ -375,12 +455,53 @@ class LocalStorageAdapter {
     map[key] = value;
     localStorage.setItem(this.stateKey, JSON.stringify(map));
   }
+
+  _readToolCribsMap() {
+    try {
+      const raw = localStorage.getItem(this.toolCribsKey);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_e) {
+      return {};
+    }
+  }
+
+  async getAllToolCribs() {
+    return Object.values(this._readToolCribsMap());
+  }
+
+  async putToolCrib(record) {
+    const map = this._readToolCribsMap();
+    map[record.id] = record;
+    localStorage.setItem(this.toolCribsKey, JSON.stringify(map));
+  }
+
+  async deleteToolCrib(id) {
+    const map = this._readToolCribsMap();
+    delete map[id];
+    localStorage.setItem(this.toolCribsKey, JSON.stringify(map));
+  }
+
+  async getProviderBlob(key) {
+    return this._memBlobs.get(key) || null;
+  }
+
+  async putProviderBlob(key, blobRec) {
+    this._memBlobs.set(key, { ...blobRec, key });
+  }
+
+  async deleteProviderBlob(key) {
+    this._memBlobs.delete(key);
+  }
 }
 
 class MemoryAdapter {
   constructor() {
     this.files = new Map();
     this.state = new Map();
+    this.toolCribs = new Map();
+    this.providerBlobs = new Map();
     this.kind = 'memory';
   }
 
@@ -405,6 +526,30 @@ class MemoryAdapter {
   async putState(key, value) {
     this.state.set(key, value);
   }
+
+  async getAllToolCribs() {
+    return Array.from(this.toolCribs.values()).map((c) => JSON.parse(JSON.stringify(c)));
+  }
+
+  async putToolCrib(record) {
+    this.toolCribs.set(record.id, JSON.parse(JSON.stringify(record)));
+  }
+
+  async deleteToolCrib(id) {
+    this.toolCribs.delete(id);
+  }
+
+  async getProviderBlob(key) {
+    return this.providerBlobs.get(key) || null;
+  }
+
+  async putProviderBlob(key, blobRec) {
+    this.providerBlobs.set(key, { ...blobRec, key });
+  }
+
+  async deleteProviderBlob(key) {
+    this.providerBlobs.delete(key);
+  }
 }
 
 /* ============================================================================
@@ -428,6 +573,18 @@ export class ClearNCWorkspace {
     this._files = new Map(); // id -> sanitized record
     this._openTabs = [];     // string[]
     this._activeTabId = null;
+
+    // Tool cribs, setup presets, and external STEP provider settings
+    this._toolCribs = new Map(); // id -> sanitized tool crib
+    this._activeToolCribIds = {}; // flavor -> cribId
+    this._setupPresets = createDefaultSetupPresets();
+    this._stepProviderConfig = {
+      mode: 'none', // 'none' | 'url' | 'local' | 'mock'
+      url: '',
+      localFileName: '',
+      localSha256: '',
+      cacheLocalWasm: true,
+    };
 
     // Pending debounced file persist timers
     this._pendingWrites = new Map(); // id -> { timer, resolvers }
@@ -572,6 +729,7 @@ export class ClearNCWorkspace {
     }
 
     this._initialized = true;
+    await this._loadToolingAndPresets();
     const summary = {
       files: this.listFiles(),
       openTabs: this.getOpenTabs(),
@@ -580,6 +738,61 @@ export class ClearNCWorkspace {
     };
     this._emit({ type: 'init', ...summary });
     return summary;
+  }
+
+  async _loadToolingAndPresets() {
+    // Load persisted tool cribs and ensure curated metric starters exist for every flavor
+    const rawCribs = await this._adapter.getAllToolCribs().catch(() => []);
+    this._toolCribs.clear();
+    for (const raw of rawCribs) {
+      if (!raw || typeof raw !== 'object') continue;
+      const clean = sanitizeToolCrib(raw);
+      this._toolCribs.set(clean.id, clean);
+    }
+
+    const starters = createDefaultToolCribs();
+    for (const starter of starters) {
+      const hasFlavor = Array.from(this._toolCribs.values()).some((c) => c.flavor === starter.flavor);
+      if (!hasFlavor) {
+        this._toolCribs.set(starter.id, starter);
+        await this._adapter.putToolCrib(starter).catch(() => {});
+      }
+    }
+
+    const savedActiveCribs = await this._adapter.getState('activeToolCribIds').catch(() => null);
+    this._activeToolCribIds =
+      savedActiveCribs && typeof savedActiveCribs === 'object' ? { ...savedActiveCribs } : {};
+    for (const flavor of ['mill_3axis', 'lathe', 'mill_5axis', 'mill_turn']) {
+      const cid = this._activeToolCribIds[flavor];
+      if (!cid || !this._toolCribs.has(cid)) {
+        const first = Array.from(this._toolCribs.values()).find((c) => c.flavor === flavor);
+        if (first) this._activeToolCribIds[flavor] = first.id;
+      }
+    }
+
+    const savedPresets = await this._adapter.getState('setupPresets').catch(() => null);
+    this._setupPresets = sanitizeSetupPresets(savedPresets || {});
+
+    const savedProvider = await this._adapter.getState('stepProviderConfig').catch(() => null);
+    let lsProvider = null;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(STEP_PROVIDER_STORAGE_KEY);
+        if (raw) lsProvider = JSON.parse(raw);
+      }
+    } catch (_e) { /* ignore */ }
+    const mergedProvider = {
+      ...this._stepProviderConfig,
+      ...(savedProvider && typeof savedProvider === 'object' ? savedProvider : {}),
+      ...(lsProvider && typeof lsProvider === 'object' ? lsProvider : {}),
+    };
+    this._stepProviderConfig = {
+      mode: ['none', 'url', 'local', 'mock'].includes(mergedProvider.mode) ? mergedProvider.mode : 'none',
+      url: typeof mergedProvider.url === 'string' ? mergedProvider.url.trim() : '',
+      localFileName: typeof mergedProvider.localFileName === 'string' ? mergedProvider.localFileName : '',
+      localSha256: typeof mergedProvider.localSha256 === 'string' ? mergedProvider.localSha256 : '',
+      cacheLocalWasm: mergedProvider.cacheLocalWasm !== false,
+    };
   }
 
   async _ensureInit() {
@@ -1332,6 +1545,149 @@ export class ClearNCWorkspace {
     this._dirHandle = null;
     this._fileHandles.clear();
     this._emit({ type: 'folder', linked: false, folderName: null, files: [] });
+  }
+
+  /* ===== TOOL CRIBS, SETUP PRESETS & EXTERNAL STEP PROVIDER STORAGE ===== */
+
+  listToolCribs(flavor = null) {
+    const all = Array.from(this._toolCribs.values()).map((c) => JSON.parse(JSON.stringify(c)));
+    const filtered = flavor ? all.filter((c) => c.flavor === flavor) : all;
+    return filtered.sort((a, b) => Number(Boolean(b.builtinStarter)) - Number(Boolean(a.builtinStarter)) || a.name.localeCompare(b.name));
+  }
+
+  getToolCrib(id) {
+    const rec = this._toolCribs.get(id);
+    return rec ? JSON.parse(JSON.stringify(rec)) : null;
+  }
+
+  getActiveToolCribId(flavor = 'mill_3axis') {
+    const id = this._activeToolCribIds[flavor];
+    if (id && this._toolCribs.has(id)) return id;
+    const first = Array.from(this._toolCribs.values()).find((c) => c.flavor === flavor);
+    return first ? first.id : null;
+  }
+
+  getActiveToolCrib(flavor = 'mill_3axis') {
+    const id = this.getActiveToolCribId(flavor);
+    return id ? this.getToolCrib(id) : null;
+  }
+
+  async setActiveToolCribId(flavor, id) {
+    await this._ensureInit();
+    if (!this._toolCribs.has(id)) return null;
+    this._activeToolCribIds[flavor] = id;
+    await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    this._emit({ type: 'tool_crib_active', flavor, id });
+    return this.getToolCrib(id);
+  }
+
+  async saveToolCrib(rawCrib) {
+    await this._ensureInit();
+    const clean = sanitizeToolCrib({ ...rawCrib, updatedAt: Date.now() });
+    this._toolCribs.set(clean.id, clean);
+    await this._adapter.putToolCrib(clean);
+    if (!this._activeToolCribIds[clean.flavor] || !this._toolCribs.has(this._activeToolCribIds[clean.flavor])) {
+      this._activeToolCribIds[clean.flavor] = clean.id;
+      await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    }
+    const out = this.getToolCrib(clean.id);
+    this._emit({ type: 'tool_crib_save', crib: out });
+    return out;
+  }
+
+  async deleteToolCrib(id) {
+    await this._ensureInit();
+    const existing = this._toolCribs.get(id);
+    if (!existing) return false;
+    const sameFlavor = Array.from(this._toolCribs.values()).filter((c) => c.flavor === existing.flavor);
+    if (sameFlavor.length <= 1) {
+      return false; // Always keep at least one crib per flavor
+    }
+    this._toolCribs.delete(id);
+    await this._adapter.deleteToolCrib(id);
+    if (this._activeToolCribIds[existing.flavor] === id) {
+      const replacement = Array.from(this._toolCribs.values()).find((c) => c.flavor === existing.flavor);
+      this._activeToolCribIds[existing.flavor] = replacement ? replacement.id : '';
+      await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    }
+    this._emit({ type: 'tool_crib_delete', id, flavor: existing.flavor });
+    return true;
+  }
+
+  async resetStarterToolCrib(flavor = 'mill_3axis') {
+    await this._ensureInit();
+    const starter = createDefaultToolCribs().find((c) => c.flavor === flavor);
+    if (!starter) return null;
+    this._toolCribs.set(starter.id, starter);
+    await this._adapter.putToolCrib(starter);
+    this._activeToolCribIds[flavor] = starter.id;
+    await this._adapter.putState('activeToolCribIds', { ...this._activeToolCribIds });
+    const out = this.getToolCrib(starter.id);
+    this._emit({ type: 'tool_crib_save', crib: out });
+    return out;
+  }
+
+  getSetupPresets() {
+    return JSON.parse(JSON.stringify(this._setupPresets));
+  }
+
+  async saveSetupPresets(rawPresets) {
+    await this._ensureInit();
+    this._setupPresets = sanitizeSetupPresets(rawPresets);
+    await this._adapter.putState('setupPresets', this._setupPresets);
+    const out = this.getSetupPresets();
+    this._emit({ type: 'setup_presets', presets: out });
+    return out;
+  }
+
+  getStepProviderConfig() {
+    return { ...this._stepProviderConfig };
+  }
+
+  async saveStepProviderConfig(patch = {}) {
+    await this._ensureInit();
+    const next = {
+      ...this._stepProviderConfig,
+      ...patch,
+    };
+    this._stepProviderConfig = {
+      mode: ['none', 'url', 'local', 'mock'].includes(next.mode) ? next.mode : 'none',
+      url: typeof next.url === 'string' ? next.url.trim() : '',
+      localFileName: typeof next.localFileName === 'string' ? next.localFileName : '',
+      localSha256: typeof next.localSha256 === 'string' ? next.localSha256 : '',
+      cacheLocalWasm: next.cacheLocalWasm !== false,
+    };
+    await this._adapter.putState('stepProviderConfig', this._stepProviderConfig);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STEP_PROVIDER_STORAGE_KEY, JSON.stringify(this._stepProviderConfig));
+      }
+    } catch (_e) { /* ignore */ }
+    const out = this.getStepProviderConfig();
+    this._emit({ type: 'step_provider_config', config: out });
+    return out;
+  }
+
+  async saveProviderWasmBlob(key, { name, bytes, sha256 }) {
+    await this._ensureInit();
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    await this._adapter.putProviderBlob(key, {
+      name: String(name || 'provider.wasm'),
+      bytes: u8,
+      sha256: String(sha256 || ''),
+      size: u8.byteLength,
+      updatedAt: Date.now(),
+    });
+  }
+
+  async getProviderWasmBlob(key) {
+    await this._ensureInit();
+    return this._adapter.getProviderBlob(key);
+  }
+
+  async deleteProviderWasmBlob(key) {
+    await this._ensureInit();
+    await this._adapter.deleteProviderBlob(key);
   }
 }
 

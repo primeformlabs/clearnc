@@ -1,0 +1,711 @@
+/**
+ * ClearNC Studio Tooling, Material, Stock & Workholding Data Layer
+ *
+ * Canonical schemas, validators, curated metric starter toolkits, workholding presets,
+ * machine-profile adapters, and ClearNC `tool_offsets` map generation.
+ *
+ * Zero external dependencies. Self-contained ES module.
+ */
+
+export const TOOL_CRIB_SCHEMA = 'clearnc-tool-crib-v1';
+
+export const MILL_TOOL_CATEGORIES = [
+  { id: 'face_mill', label: 'Face Mill' },
+  { id: 'end_mill', label: 'Flat End Mill' },
+  { id: 'ball_end_mill', label: 'Ball End Mill' },
+  { id: 'chamfer_mill', label: 'Chamfer Mill' },
+  { id: 'spot_drill', label: 'Spot Drill' },
+  { id: 'drill_bit', label: 'Twist Drill' },
+  { id: 'tap', label: 'Rigid Tap' },
+  { id: 'touch_probe', label: '3D Touch Probe' },
+];
+
+export const LATHE_TOOL_TYPES = [
+  { id: 'od_turn', label: 'OD Turning' },
+  { id: 'id_bore', label: 'ID Boring Bar' },
+  { id: 'od_groove', label: 'OD Grooving' },
+  { id: 'id_groove', label: 'ID Grooving' },
+  { id: 'part_off', label: 'Part-Off Blade' },
+  { id: 'od_thread', label: 'OD Threading' },
+  { id: 'id_thread', label: 'ID Threading' },
+  { id: 'center_drill', label: 'Center Drill' },
+  { id: 'twist_drill', label: 'Twist Drill' },
+  { id: 'tap', label: 'Tap' },
+];
+
+export const TOOL_MATERIALS = [
+  { id: 'carbide', label: 'Solid Carbide' },
+  { id: 'hss', label: 'HSS / Cobalt' },
+];
+
+export const MATERIAL_PRESETS = [
+  {
+    family: 'aluminum',
+    label: 'Aluminum',
+    grades: [
+      { id: 'AL6061-T6', label: '6061-T6 (General Purpose)' },
+      { id: 'AL7075-T6', label: '7075-T6 (Aerospace High-Strength)' },
+      { id: 'AL5083', label: '5083 (Plate / Marine)' },
+    ],
+  },
+  {
+    family: 'steel',
+    label: 'Carbon / Alloy Steel',
+    grades: [
+      { id: 'EN8', label: 'EN8 / 080M40 (Medium Carbon)' },
+      { id: '1018', label: 'AISI 1018 (Mild Steel)' },
+      { id: '4140', label: 'AISI 4140 (Pre-Hard Chromoly)' },
+    ],
+  },
+  {
+    family: 'stainless',
+    label: 'Stainless Steel',
+    grades: [
+      { id: 'SS304', label: '304 Austenitic Stainless' },
+      { id: 'SS316L', label: '316L Marine / Medical Stainless' },
+      { id: '17-4PH', label: '17-4 PH Precipitation Hardened' },
+    ],
+  },
+  {
+    family: 'brass',
+    label: 'Brass / Copper',
+    grades: [
+      { id: 'C36000', label: 'C36000 Free-Machining Brass' },
+      { id: 'C11000', label: 'C11000 Electrolytic Copper' },
+    ],
+  },
+  {
+    family: 'titanium',
+    label: 'Titanium',
+    grades: [
+      { id: 'Ti-6Al-4V', label: 'Ti-6Al-4V (Grade 5)' },
+    ],
+  },
+  {
+    family: 'plastic',
+    label: 'Engineering Plastic',
+    grades: [
+      { id: 'POM-C', label: 'Delrin / Acetal (POM-C)' },
+      { id: 'PEEK', label: 'PEEK (High-Temp Polymer)' },
+    ],
+  },
+];
+
+export const MILL_WORKHOLDING_TYPES = [
+  { id: 'hard_vise', label: 'Hard Vise + Parallels' },
+  { id: 'soft_jaws', label: 'Machined Soft Jaws' },
+  { id: 'toe_clamps', label: 'Toe / Strap Clamps' },
+];
+
+export const LATHE_CHUCK_TYPES = [
+  { id: 'hard_jaws', label: '3-Jaw Chuck (Hard Jaws)' },
+  { id: 'soft_jaws', label: '3-Jaw Chuck (Bored Soft Jaws)' },
+  { id: 'collet_chuck', label: 'Collet Chuck (5C / ER / 16C)' },
+];
+
+const MILL_CATEGORY_SET = new Set(MILL_TOOL_CATEGORIES.map((c) => c.id));
+const LATHE_TYPE_SET = new Set(LATHE_TOOL_TYPES.map((t) => t.id));
+const VALID_FLAVORS = new Set(['mill_3axis', 'mill_5axis', 'lathe', 'mill_turn']);
+
+function toPosNum(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 10000) / 10000 : fallback;
+}
+
+function toNonNegNum(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 10000) / 10000 : fallback;
+}
+
+function toOptPosNum(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 10000) / 10000 : null;
+}
+
+function toIntInRange(val, min, max, fallback) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+export function isLatheFlavor(flavor) {
+  return flavor === 'lathe';
+}
+
+export function sanitizeAssemblyId(raw, fallback = 'T1') {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_\-.]/g, '_')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+/**
+ * Sanitize a 3-axis / 5-axis milling magazine tool entry into the canonical schema.
+ */
+export function sanitizeMillTool(raw = {}, fallbackIndex = 1) {
+  const category = MILL_CATEGORY_SET.has(raw.category) ? raw.category : 'end_mill';
+  const toolNum = toIntInRange(raw.tool_number ?? raw.pocket, 1, 999, fallbackIndex);
+  const pocket = toIntInRange(raw.pocket ?? toolNum, 1, 999, toolNum);
+  const lengthOffset = toIntInRange(raw.length_offset_number, 1, 999, toolNum);
+  const diaOffset = toIntInRange(raw.diameter_offset_number, 1, 999, toolNum);
+  const diameter = toPosNum(raw.diameter_mm, category === 'face_mill' ? 50 : 10);
+  const flutes = toIntInRange(raw.flutes, 1, 24, category === 'drill_bit' || category === 'spot_drill' ? 2 : 3);
+  const fluteLen = toPosNum(raw.flute_length_mm, Math.max(diameter * 2.5, 16));
+  const reach = toPosNum(raw.reach_mm, Math.max(fluteLen + 12, 40));
+  const shank = toPosNum(raw.shank_diameter_mm, diameter);
+  const holder = toPosNum(raw.holder_diameter_mm, Math.max(shank + 22, 32));
+  const toolMaterial = raw.tool_material === 'hss' ? 'hss' : 'carbide';
+  const pitch = category === 'tap' ? toPosNum(raw.pitch_mm, 1.25) : toOptPosNum(raw.pitch_mm);
+  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `T${toolNum}`);
+  const name = String(raw.name || `${diameter}mm ${category.replace(/_/g, ' ')}`).trim() || assemblyId;
+
+  const out = {
+    assembly_id: assemblyId,
+    name,
+    category,
+    diameter_mm: diameter,
+    flutes,
+    flute_length_mm: fluteLen,
+    reach_mm: reach,
+    shank_diameter_mm: shank,
+    holder_diameter_mm: holder,
+    tool_material: toolMaterial,
+    pocket,
+    tool_number: toolNum,
+    length_offset_number: lengthOffset,
+    diameter_offset_number: diaOffset,
+  };
+  if (pitch !== null) out.pitch_mm = pitch;
+  return out;
+}
+
+/**
+ * Sanitize a CNC lathe turret tool entry into the canonical schema.
+ */
+export function sanitizeLatheTool(raw = {}, fallbackIndex = 1) {
+  const type = LATHE_TYPE_SET.has(raw.type || raw.category) ? (raw.type || raw.category) : 'od_turn';
+  const toolNum = toIntInRange(raw.tool_number ?? raw.station, 1, 99, fallbackIndex);
+  const lengthOffset = toIntInRange(raw.length_offset_number, 1, 99, toolNum);
+  const hand = raw.hand === 'left' ? 'left' : 'right';
+  const isCenterline = type === 'center_drill' || type === 'twist_drill' || type === 'tap';
+  const isInternal = type === 'id_bore' || type === 'id_groove' || type === 'id_thread';
+  const isGrooveOrPart = type === 'od_groove' || type === 'id_groove' || type === 'part_off';
+
+  const defaultTip = isCenterline ? 7 : isInternal ? 2 : 3;
+  const tipDirection = toIntInRange(raw.tip_direction, 1, 8, defaultTip);
+  const noseComp = raw.nose_comp === undefined ? !isCenterline : Boolean(raw.nose_comp);
+  const assemblyId = sanitizeAssemblyId(raw.assembly_id || raw.id, `L${toolNum}`);
+  const name = String(raw.name || `T${String(toolNum).padStart(2, '0')} ${type.replace(/_/g, ' ')}`).trim() || assemblyId;
+
+  const out = {
+    assembly_id: assemblyId,
+    name,
+    type,
+    tool_number: toolNum,
+    length_offset_number: lengthOffset,
+    nose_rad_mm: isCenterline ? toNonNegNum(raw.nose_rad_mm, 0) : toPosNum(raw.nose_rad_mm, 0.4),
+    hand,
+    tip_direction: tipDirection,
+    nose_comp: noseComp,
+  };
+
+  if (isInternal) {
+    out.min_bore_mm = toPosNum(raw.min_bore_mm, 16);
+    out.max_reach_mm = toPosNum(raw.max_reach_mm, 65);
+  } else if (toOptPosNum(raw.min_bore_mm) !== null) {
+    out.min_bore_mm = toOptPosNum(raw.min_bore_mm);
+  }
+  if (toOptPosNum(raw.max_reach_mm) !== null && !out.max_reach_mm) {
+    out.max_reach_mm = toOptPosNum(raw.max_reach_mm);
+  }
+  if (isGrooveOrPart) {
+    out.width_mm = toPosNum(raw.width_mm, 3.0);
+    out.max_depth_mm = toPosNum(raw.max_depth_mm, type === 'part_off' ? 35 : 14);
+  } else {
+    if (toOptPosNum(raw.width_mm) !== null) out.width_mm = toOptPosNum(raw.width_mm);
+    if (toOptPosNum(raw.max_depth_mm) !== null) out.max_depth_mm = toOptPosNum(raw.max_depth_mm);
+  }
+  if (isCenterline) {
+    out.diameter_mm = toPosNum(raw.diameter_mm, type === 'center_drill' ? 3.15 : 10);
+    out.max_depth_mm = toPosNum(raw.max_depth_mm, type === 'center_drill' ? 8 : 60);
+    if (type === 'tap') {
+      out.pitch_mm = toPosNum(raw.pitch_mm, 1.5);
+    }
+  } else if (toOptPosNum(raw.diameter_mm) !== null) {
+    out.diameter_mm = toOptPosNum(raw.diameter_mm);
+  }
+  if (type === 'od_thread' || type === 'id_thread') {
+    if (toOptPosNum(raw.pitch_mm) !== null) out.pitch_mm = toOptPosNum(raw.pitch_mm);
+  }
+
+  return out;
+}
+
+export function sanitizeTool(raw, flavor = 'mill_3axis', fallbackIndex = 1) {
+  return isLatheFlavor(flavor)
+    ? sanitizeLatheTool(raw, fallbackIndex)
+    : sanitizeMillTool(raw, fallbackIndex);
+}
+
+/**
+ * Validate a tool entry before saving in the Tool Crib UI.
+ * @returns {{ valid: boolean, errors: string[] }}
+ */
+export function validateTool(tool, flavor = 'mill_3axis') {
+  const errors = [];
+  if (!tool || typeof tool !== 'object') {
+    return { valid: false, errors: ['Tool entry must be an object.'] };
+  }
+  if (!String(tool.assembly_id || '').trim()) {
+    errors.push('Assembly ID / logical name is required.');
+  }
+  if (!String(tool.name || '').trim()) {
+    errors.push('Display name is required.');
+  }
+  const tNum = Number(tool.tool_number);
+  if (!Number.isInteger(tNum) || tNum < 1 || tNum > 999) {
+    errors.push('Tool number must be an integer between 1 and 999.');
+  }
+  const hNum = Number(tool.length_offset_number);
+  if (!Number.isInteger(hNum) || hNum < 1 || hNum > 999) {
+    errors.push('Length offset (H / YY) must be an integer between 1 and 999.');
+  }
+
+  if (isLatheFlavor(flavor)) {
+    if (!LATHE_TYPE_SET.has(tool.type)) {
+      errors.push(`Unsupported lathe tool type "${tool.type}".`);
+    }
+    const tip = Number(tool.tip_direction);
+    if (!Number.isInteger(tip) || tip < 1 || tip > 8) {
+      errors.push('ISO tip direction must be an integer from 1 to 8.');
+    }
+    if (tool.hand !== 'right' && tool.hand !== 'left') {
+      errors.push('Tool hand must be "right" or "left".');
+    }
+    if (['od_groove', 'id_groove', 'part_off'].includes(tool.type)) {
+      if (!(Number(tool.width_mm) > 0)) errors.push('Blade / insert width (mm) must be > 0.');
+      if (!(Number(tool.max_depth_mm) > 0)) errors.push('Max radial depth (mm) must be > 0.');
+    }
+    if (['id_bore', 'id_groove', 'id_thread'].includes(tool.type)) {
+      if (!(Number(tool.min_bore_mm) > 0)) errors.push('Minimum bore diameter (mm) must be > 0.');
+    }
+    if (['center_drill', 'twist_drill', 'tap'].includes(tool.type)) {
+      if (!(Number(tool.diameter_mm) > 0)) errors.push('Drill / tap diameter (mm) must be > 0.');
+    }
+    if (tool.type === 'tap' && !(Number(tool.pitch_mm) > 0)) {
+      errors.push('Tap pitch (mm) must be > 0.');
+    }
+  } else {
+    if (!MILL_CATEGORY_SET.has(tool.category)) {
+      errors.push(`Unsupported milling tool category "${tool.category}".`);
+    }
+    if (!(Number(tool.diameter_mm) > 0)) {
+      errors.push('Cutter diameter (mm) must be > 0.');
+    }
+    if (!(Number(tool.flute_length_mm) > 0)) {
+      errors.push('Flute length (mm) must be > 0.');
+    }
+    if (!(Number(tool.reach_mm) > 0)) {
+      errors.push('Usable reach (mm) must be > 0.');
+    } else if (Number(tool.reach_mm) < Number(tool.flute_length_mm)) {
+      errors.push('Usable reach (mm) must be >= flute length (mm).');
+    }
+    const dNum = Number(tool.diameter_offset_number);
+    if (!Number.isInteger(dNum) || dNum < 1 || dNum > 999) {
+      errors.push('Diameter offset (D) must be an integer between 1 and 999.');
+    }
+    if (tool.category === 'tap' && !(Number(tool.pitch_mm) > 0)) {
+      errors.push('Tap pitch (mm) must be > 0.');
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+/**
+ * Create curated metric starter toolkits aligned with ClearNC's built-in machine profiles.
+ */
+export function createDefaultToolCribs(now = Date.now()) {
+  const mill3Tools = [
+    { assembly_id: 'FM-50', name: '50mm Indexable Face Mill', category: 'face_mill', diameter_mm: 50, flutes: 5, flute_length_mm: 12, reach_mm: 45, shank_diameter_mm: 22, holder_diameter_mm: 60, tool_material: 'carbide', pocket: 1, tool_number: 1, length_offset_number: 1, diameter_offset_number: 1 },
+    { assembly_id: 'EM-16', name: '16mm 4F Roughing End Mill', category: 'end_mill', diameter_mm: 16, flutes: 4, flute_length_mm: 36, reach_mm: 60, shank_diameter_mm: 16, holder_diameter_mm: 42, tool_material: 'carbide', pocket: 2, tool_number: 2, length_offset_number: 2, diameter_offset_number: 2 },
+    { assembly_id: 'EM-10', name: '10mm 3F Flat End Mill', category: 'end_mill', diameter_mm: 10, flutes: 3, flute_length_mm: 28, reach_mm: 50, shank_diameter_mm: 10, holder_diameter_mm: 36, tool_material: 'carbide', pocket: 3, tool_number: 3, length_offset_number: 3, diameter_offset_number: 3 },
+    { assembly_id: 'EM-6', name: '6mm 3F Flat End Mill', category: 'end_mill', diameter_mm: 6, flutes: 3, flute_length_mm: 20, reach_mm: 40, shank_diameter_mm: 6, holder_diameter_mm: 32, tool_material: 'carbide', pocket: 4, tool_number: 4, length_offset_number: 4, diameter_offset_number: 4 },
+    { assembly_id: 'EM-3', name: '3mm 3F Flat End Mill', category: 'end_mill', diameter_mm: 3, flutes: 3, flute_length_mm: 12, reach_mm: 26, shank_diameter_mm: 6, holder_diameter_mm: 28, tool_material: 'carbide', pocket: 5, tool_number: 5, length_offset_number: 5, diameter_offset_number: 5 },
+    { assembly_id: 'BM-6', name: '6mm 2F Ball End Mill', category: 'ball_end_mill', diameter_mm: 6, flutes: 2, flute_length_mm: 18, reach_mm: 40, shank_diameter_mm: 6, holder_diameter_mm: 32, tool_material: 'carbide', pocket: 6, tool_number: 6, length_offset_number: 6, diameter_offset_number: 6 },
+    { assembly_id: 'CM-10', name: '10mm 90° Chamfer Mill', category: 'chamfer_mill', diameter_mm: 10, flutes: 4, flute_length_mm: 10, reach_mm: 38, shank_diameter_mm: 10, holder_diameter_mm: 34, tool_material: 'carbide', pocket: 7, tool_number: 7, length_offset_number: 7, diameter_offset_number: 7 },
+    { assembly_id: 'SD-8', name: '8mm 90° Carbide Spot Drill', category: 'spot_drill', diameter_mm: 8, flutes: 2, flute_length_mm: 18, reach_mm: 42, shank_diameter_mm: 8, holder_diameter_mm: 32, tool_material: 'carbide', pocket: 8, tool_number: 8, length_offset_number: 8, diameter_offset_number: 8 },
+    { assembly_id: 'DR-5.0', name: '5.0mm Carbide Twist Drill', category: 'drill_bit', diameter_mm: 5.0, flutes: 2, flute_length_mm: 34, reach_mm: 52, shank_diameter_mm: 6, holder_diameter_mm: 32, tool_material: 'carbide', pocket: 9, tool_number: 9, length_offset_number: 9, diameter_offset_number: 9 },
+    { assembly_id: 'DR-6.8', name: '6.8mm Carbide Drill (M8 Tap)', category: 'drill_bit', diameter_mm: 6.8, flutes: 2, flute_length_mm: 42, reach_mm: 60, shank_diameter_mm: 8, holder_diameter_mm: 34, tool_material: 'carbide', pocket: 10, tool_number: 10, length_offset_number: 10, diameter_offset_number: 10 },
+    { assembly_id: 'TAP-M8', name: 'M8x1.25 Spiral-Flute Rigid Tap', category: 'tap', diameter_mm: 8.0, flutes: 3, flute_length_mm: 24, reach_mm: 55, pitch_mm: 1.25, shank_diameter_mm: 8, holder_diameter_mm: 36, tool_material: 'hss', pocket: 11, tool_number: 11, length_offset_number: 11, diameter_offset_number: 11 },
+    { assembly_id: 'PROBE-1', name: '3D Spindle Touch Probe (Ø6 Ruby)', category: 'touch_probe', diameter_mm: 6.0, flutes: 1, flute_length_mm: 40, reach_mm: 85, shank_diameter_mm: 16, holder_diameter_mm: 52, tool_material: 'carbide', pocket: 12, tool_number: 12, length_offset_number: 12, diameter_offset_number: 12 },
+  ].map((t, i) => sanitizeMillTool(t, i + 1));
+
+  const latheTools = [
+    { assembly_id: 'OD-CNMG', name: 'CNMG 120408 OD Rougher (80°)', type: 'od_turn', tool_number: 1, length_offset_number: 1, nose_rad_mm: 0.8, hand: 'right', tip_direction: 3, nose_comp: true },
+    { assembly_id: 'OD-DNMG', name: 'DNMG 150604 OD Finisher (55°)', type: 'od_turn', tool_number: 2, length_offset_number: 2, nose_rad_mm: 0.4, hand: 'right', tip_direction: 3, nose_comp: true },
+    { assembly_id: 'CD-3.15', name: 'Ø3.15mm ISO Center Drill', type: 'center_drill', tool_number: 3, length_offset_number: 3, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 3.15, max_depth_mm: 10 },
+    { assembly_id: 'DR-12', name: 'Ø12.0mm Carbide Twist Drill', type: 'twist_drill', tool_number: 4, length_offset_number: 4, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 12.0, max_depth_mm: 72 },
+    { assembly_id: 'ID-CCMT', name: 'Ø14mm CCMT 09T304 Boring Bar', type: 'id_bore', tool_number: 5, length_offset_number: 5, nose_rad_mm: 0.4, hand: 'right', tip_direction: 2, nose_comp: true, min_bore_mm: 16, max_reach_mm: 70 },
+    { assembly_id: 'GRV-OD3', name: '3.0mm OD Grooving Blade', type: 'od_groove', tool_number: 6, length_offset_number: 6, nose_rad_mm: 0.2, hand: 'right', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 18 },
+    { assembly_id: 'GRV-ID2', name: '2.0mm ID Grooving Bar', type: 'id_groove', tool_number: 7, length_offset_number: 7, nose_rad_mm: 0.15, hand: 'right', tip_direction: 2, nose_comp: false, min_bore_mm: 18, max_reach_mm: 50, width_mm: 2.0, max_depth_mm: 6 },
+    { assembly_id: 'THD-OD60', name: '60° Metric ISO OD Threading', type: 'od_thread', tool_number: 8, length_offset_number: 8, nose_rad_mm: 0.15, hand: 'right', tip_direction: 3, nose_comp: false },
+    { assembly_id: 'TAP-M10', name: 'M10x1.5 Rigid Axial Tap', type: 'tap', tool_number: 9, length_offset_number: 9, nose_rad_mm: 0, hand: 'right', tip_direction: 7, nose_comp: false, diameter_mm: 10.0, pitch_mm: 1.5, max_depth_mm: 40 },
+    { assembly_id: 'PART-3', name: '3.0mm Part-Off Blade', type: 'part_off', tool_number: 10, length_offset_number: 10, nose_rad_mm: 0.2, hand: 'right', tip_direction: 3, nose_comp: false, width_mm: 3.0, max_depth_mm: 38 },
+  ].map((t, i) => sanitizeLatheTool(t, i + 1));
+
+  return [
+    {
+      id: 'crib_starter_mill_3axis',
+      name: 'Metric VMC Starter Magazine',
+      flavor: 'mill_3axis',
+      machineId: '',
+      builtinStarter: true,
+      applyOffsetsToCompile: true,
+      tools: mill3Tools,
+      updatedAt: now,
+    },
+    {
+      id: 'crib_starter_lathe',
+      name: 'Metric CNC Lathe Starter Turret',
+      flavor: 'lathe',
+      machineId: '',
+      builtinStarter: true,
+      applyOffsetsToCompile: true,
+      tools: latheTools,
+      updatedAt: now,
+    },
+    {
+      id: 'crib_starter_mill_5axis',
+      name: 'Metric 5-Axis Starter Magazine',
+      flavor: 'mill_5axis',
+      machineId: '',
+      builtinStarter: true,
+      applyOffsetsToCompile: true,
+      tools: mill3Tools.map((t) => ({ ...t })),
+      updatedAt: now,
+    },
+    {
+      id: 'crib_starter_mill_turn',
+      name: 'Metric Mill-Turn Starter Magazine',
+      flavor: 'mill_turn',
+      machineId: '',
+      builtinStarter: true,
+      applyOffsetsToCompile: true,
+      tools: mill3Tools.slice(0, 8).map((t) => ({ ...t })),
+      updatedAt: now,
+    },
+  ];
+}
+
+export function sanitizeToolCrib(raw = {}, now = Date.now()) {
+  const flavor = VALID_FLAVORS.has(raw.flavor) ? raw.flavor : 'mill_3axis';
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim()
+      : `crib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const name = String(raw.name || `Shop ${flavor} Tool Crib`).trim() || 'Shop Tool Crib';
+  const tools = Array.isArray(raw.tools)
+    ? raw.tools.map((t, idx) => sanitizeTool(t, flavor, idx + 1))
+    : [];
+
+  return {
+    id,
+    name,
+    flavor,
+    machineId: typeof raw.machineId === 'string' ? raw.machineId : '',
+    builtinStarter: Boolean(raw.builtinStarter),
+    applyOffsetsToCompile: raw.applyOffsetsToCompile !== false,
+    tools,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : now,
+  };
+}
+
+/**
+ * Create default Material, Stock & Workholding setup presets.
+ */
+export function createDefaultSetupPresets() {
+  return {
+    material: {
+      family: 'aluminum',
+      grade: 'AL6061-T6',
+      customGrade: '',
+    },
+    stock: {
+      mode: 'auto', // 'auto' | 'explicit'
+      autoAllowanceMm: 2.0,
+      millBlock: { x_mm: 120, y_mm: 80, z_mm: 30 },
+      latheBar: { dia_mm: 50, length_mm: 110, stickout_mm: 80 },
+    },
+    workholding: {
+      mill: {
+        type: 'hard_vise', // 'hard_vise' | 'soft_jaws' | 'toe_clamps'
+        parallels_height_mm: 32,
+        jaw_grip_height_mm: 6,
+        jaw_width_mm: 150,
+        clamp_clearance_z_mm: 18,
+      },
+      lathe: {
+        chuck_type: 'hard_jaws', // 'hard_jaws' | 'soft_jaws' | 'collet_chuck'
+        min_grip_mm: 20,
+        jaw_face_clearance_mm: 3,
+        min_dia_mm: 10,
+        max_dia_mm: 200,
+        tailstock_enabled: false,
+        tailstock_min_ld_ratio: 3.0,
+      },
+    },
+    generation: {
+      processOverride: 'auto', // 'auto' | 'mill_3axis' | 'lathe'
+      programNumber: 1001,
+      optimizeToolChanges: true,
+      resolution: 'standard', // 'draft' | 'standard' | 'high'
+      splitLatheSetups: false,
+      evaluationDepth: 'fast', // 'fast' | 'full'
+    },
+  };
+}
+
+export function sanitizeSetupPresets(raw = {}) {
+  const def = createDefaultSetupPresets();
+  const mat = raw.material || {};
+  const stock = raw.stock || {};
+  const wh = raw.workholding || {};
+  const whMill = wh.mill || {};
+  const whLathe = wh.lathe || {};
+  const gen = raw.generation || {};
+
+  return {
+    material: {
+      family: typeof mat.family === 'string' && mat.family.trim() ? mat.family.trim() : def.material.family,
+      grade: typeof mat.grade === 'string' && mat.grade.trim() ? mat.grade.trim() : def.material.grade,
+      customGrade: typeof mat.customGrade === 'string' ? mat.customGrade.trim() : '',
+    },
+    stock: {
+      mode: stock.mode === 'explicit' ? 'explicit' : 'auto',
+      autoAllowanceMm: toNonNegNum(stock.autoAllowanceMm, def.stock.autoAllowanceMm),
+      millBlock: {
+        x_mm: toPosNum(stock.millBlock?.x_mm, def.stock.millBlock.x_mm),
+        y_mm: toPosNum(stock.millBlock?.y_mm, def.stock.millBlock.y_mm),
+        z_mm: toPosNum(stock.millBlock?.z_mm, def.stock.millBlock.z_mm),
+      },
+      latheBar: {
+        dia_mm: toPosNum(stock.latheBar?.dia_mm, def.stock.latheBar.dia_mm),
+        length_mm: toPosNum(stock.latheBar?.length_mm, def.stock.latheBar.length_mm),
+        stickout_mm: toPosNum(stock.latheBar?.stickout_mm, def.stock.latheBar.stickout_mm),
+      },
+    },
+    workholding: {
+      mill: {
+        type: ['hard_vise', 'soft_jaws', 'toe_clamps'].includes(whMill.type)
+          ? whMill.type
+          : def.workholding.mill.type,
+        parallels_height_mm: toNonNegNum(whMill.parallels_height_mm, def.workholding.mill.parallels_height_mm),
+        jaw_grip_height_mm: toPosNum(whMill.jaw_grip_height_mm, def.workholding.mill.jaw_grip_height_mm),
+        jaw_width_mm: toPosNum(whMill.jaw_width_mm, def.workholding.mill.jaw_width_mm),
+        clamp_clearance_z_mm: toNonNegNum(whMill.clamp_clearance_z_mm, def.workholding.mill.clamp_clearance_z_mm),
+      },
+      lathe: {
+        chuck_type: ['hard_jaws', 'soft_jaws', 'collet_chuck'].includes(whLathe.chuck_type)
+          ? whLathe.chuck_type
+          : def.workholding.lathe.chuck_type,
+        min_grip_mm: toPosNum(whLathe.min_grip_mm, def.workholding.lathe.min_grip_mm),
+        jaw_face_clearance_mm: toNonNegNum(whLathe.jaw_face_clearance_mm, def.workholding.lathe.jaw_face_clearance_mm),
+        min_dia_mm: toPosNum(whLathe.min_dia_mm, def.workholding.lathe.min_dia_mm),
+        max_dia_mm: toPosNum(whLathe.max_dia_mm, def.workholding.lathe.max_dia_mm),
+        tailstock_enabled: Boolean(whLathe.tailstock_enabled),
+        tailstock_min_ld_ratio: toPosNum(whLathe.tailstock_min_ld_ratio, def.workholding.lathe.tailstock_min_ld_ratio),
+      },
+    },
+    generation: {
+      processOverride: ['auto', 'mill_3axis', 'lathe'].includes(gen.processOverride)
+        ? gen.processOverride
+        : def.generation.processOverride,
+      programNumber: toIntInRange(gen.programNumber, 1, 99999, def.generation.programNumber),
+      optimizeToolChanges: gen.optimizeToolChanges !== false,
+      resolution: ['draft', 'standard', 'high'].includes(gen.resolution)
+        ? gen.resolution
+        : def.generation.resolution,
+      splitLatheSetups: Boolean(gen.splitLatheSetups),
+      evaluationDepth: gen.evaluationDepth === 'full' ? 'full' : 'fast',
+    },
+  };
+}
+
+/**
+ * Extract all declared `tool <ident> {` or `tool "<name>" {` logical tool names from ClearNC source text.
+ */
+export function extractDeclaredToolNames(source) {
+  const names = [];
+  const seen = new Set();
+  const text = String(source || '');
+  const re = /\btool\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*\{/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const name = (m[1] || m[2] || '').trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/**
+ * Build ClearNC compiler `tool_offsets` map (`ToolingMap` in Rust `src/motion.rs`)
+ * from an active Tool Crib.
+ *
+ * Returns `null` if the crib has offset mapping disabled or contains no tools.
+ * Maps each tool's `assembly_id` (and case-insensitive / slug-matched names found in
+ * `source` when provided) to `{ tool_number, length_offset_number, diameter_offset_number }`.
+ *
+ * @param {object|null} crib
+ * @param {string} [source='']
+ * @returns {Record<string, { tool_number: number, length_offset_number: number, diameter_offset_number?: number }> | null}
+ */
+export function buildToolOffsetsMap(crib, source = '') {
+  if (!crib || crib.applyOffsetsToCompile === false || !Array.isArray(crib.tools) || crib.tools.length === 0) {
+    return null;
+  }
+
+  const isLathe = isLatheFlavor(crib.flavor);
+  const byExact = new Map();
+  const byNorm = new Map();
+  const offsets = {};
+
+  const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  for (const raw of crib.tools) {
+    const id = String(raw.assembly_id || '').trim();
+    if (!id) continue;
+    const tNum = Math.max(1, Math.round(Number(raw.tool_number ?? raw.pocket ?? 1)));
+    const hNum = Math.max(1, Math.round(Number(raw.length_offset_number ?? tNum)));
+    const slot = {
+      tool_number: tNum,
+      length_offset_number: hNum,
+    };
+    if (!isLathe) {
+      slot.diameter_offset_number = Math.max(1, Math.round(Number(raw.diameter_offset_number ?? tNum)));
+    }
+    offsets[id] = slot;
+    byExact.set(id, slot);
+    const nk = normKey(id);
+    if (nk && !byNorm.has(nk)) byNorm.set(nk, slot);
+  }
+
+  // Also bind exact/normalized matches for `tool "..."` declarations in the active source
+  if (source) {
+    for (const toolName of extractDeclaredToolNames(source)) {
+      if (byExact.has(toolName)) continue;
+      const nk = normKey(toolName);
+      if (nk && byNorm.has(nk)) {
+        offsets[toolName] = { ...byNorm.get(nk) };
+      }
+    }
+  }
+
+  return Object.keys(offsets).length > 0 ? offsets : null;
+}
+
+/**
+ * Map a ClearNC built-in `MachineProfile` (from `schema.machines`) into the canonical
+ * `machine_profile` payload expected by external STEP-to-ClearNC providers.
+ */
+export function buildProviderMachineProfile(machine, fallbackController = 'mitsubishi_m80') {
+  if (!machine || typeof machine !== 'object') {
+    return {
+      name: '3-Axis VMC',
+      controller: fallbackController || 'mitsubishi_m80',
+      maximum_spindle_speed_rpm: 12000,
+      travels: { x: 800, y: 500, z: 500 },
+    };
+  }
+  const kin = machine.kinematics || {};
+  const opts = machine.options || {};
+  const profile = {
+    id: machine.id || fallbackController,
+    name: machine.name || machine.model || 'CNC Machine',
+    oem: machine.oem || undefined,
+    flavor: machine.flavor || 'mill_3axis',
+    controller: machine.id || fallbackController,
+    dialect: machine.dialect || undefined,
+    maximum_spindle_speed_rpm: Number(kin.max_spindle_rpm) || 12000,
+    travels: {
+      x: Number(kin.x_travel_mm) || 800,
+      y: Number(kin.y_travel_mm) || 500,
+      z: Number(kin.z_travel_mm) || 500,
+    },
+  };
+  if (kin.taper) profile.taper = kin.taper;
+  if (Number(kin.tool_capacity) > 0) profile.tool_capacity = Number(kin.tool_capacity);
+  if (Number(kin.chuck_size_mm) > 0) profile.chuck_size_mm = Number(kin.chuck_size_mm);
+  if (Number(opts.spindle_power_kw) > 0) profile.spindle_power_kw = Number(opts.spindle_power_kw);
+  if (opts.tailstock_mode) profile.tailstock_mode = opts.tailstock_mode;
+  return profile;
+}
+
+/**
+ * Export a single Tool Crib as a clean, shareable JSON string.
+ */
+export function exportToolCribJson(crib) {
+  const clean = sanitizeToolCrib(crib);
+  return JSON.stringify(
+    {
+      schema: TOOL_CRIB_SCHEMA,
+      exportedAt: new Date().toISOString(),
+      crib: {
+        name: clean.name,
+        flavor: clean.flavor,
+        machineId: clean.machineId || '',
+        applyOffsetsToCompile: clean.applyOffsetsToCompile,
+        tools: clean.tools,
+      },
+    },
+    null,
+    2
+  );
+}
+
+/**
+ * Import and validate a Tool Crib JSON file (supports canonical wrapper or raw `{ tools: [...] }` / tool array).
+ */
+export function importToolCribJson(jsonText, fallbackFlavor = 'mill_3axis') {
+  let parsed;
+  if (typeof jsonText === 'string') {
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch (err) {
+      throw new Error(`Invalid Tool Crib JSON: ${err.message}`);
+    }
+  } else if (jsonText && typeof jsonText === 'object') {
+    parsed = jsonText;
+  } else {
+    throw new Error('Tool Crib import must be a JSON string or object.');
+  }
+
+  let rawCrib;
+  if (Array.isArray(parsed)) {
+    rawCrib = { name: 'Imported Tool Crib', flavor: fallbackFlavor, tools: parsed };
+  } else if (parsed.crib && typeof parsed.crib === 'object') {
+    rawCrib = parsed.crib;
+  } else if (Array.isArray(parsed.tools)) {
+    rawCrib = parsed;
+  } else {
+    throw new Error('Invalid Tool Crib format: expected a "crib" object or "tools" array.');
+  }
+
+  const sanitized = sanitizeToolCrib({
+    ...rawCrib,
+    id: `crib_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    builtinStarter: false,
+    flavor: VALID_FLAVORS.has(rawCrib.flavor) ? rawCrib.flavor : fallbackFlavor,
+  });
+
+  if (sanitized.tools.length === 0) {
+    throw new Error('Imported Tool Crib contains no valid tools.');
+  }
+
+  return sanitized;
+}

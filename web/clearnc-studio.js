@@ -26,6 +26,12 @@ import {
   downloadTextFile,
 } from './clearnc-workspace.js?v=0.15.0';
 import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.15.0';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.15.0';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.15.0';
+import {
+  openToolsAndSetupModal,
+  openStepImportModal,
+} from './clearnc-tooling-ui.js?v=0.15.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -95,7 +101,16 @@ const DIALECT_LABELS = {
 
 export class ClearNCStudioElement extends HTMLElement {
   static get observedAttributes() {
-    return ['mode', 'theme', 'api-base', 'controller', 'optimize-tools', 'has-probe', 'pickup-mode'];
+    return [
+      'mode',
+      'theme',
+      'api-base',
+      'controller',
+      'optimize-tools',
+      'has-probe',
+      'pickup-mode',
+      'step-provider-url',
+    ];
   }
 
   constructor() {
@@ -107,6 +122,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.online = false;
     this._backend = null; // 'http' | 'wasm' | null
     this.workspace = new ClearNCWorkspace();
+    this.stepProvider = new ClearNCStepProviderClient({ workspace: this.workspace });
+    this._lastStepSummary = null;
 
     this._mode = 'edit';
     this._theme = 'dark';
@@ -158,6 +175,12 @@ export class ClearNCStudioElement extends HTMLElement {
       this._pickupMode = ['manual', 'guided_macro', 'probe'].includes(pm) ? pm : 'manual';
     } else if (this.hasAttribute('has-probe')) {
       this._pickupMode = this.getAttribute('has-probe') === 'true' ? 'probe' : 'manual';
+    }
+    if (this.hasAttribute('step-provider-url')) {
+      const spUrl = (this.getAttribute('step-provider-url') || '').trim();
+      if (spUrl) {
+        this.stepProvider.setEmbedderProvider({ url: spUrl });
+      }
     }
 
     const savedSidebar = this._readSavedSidebar();
@@ -220,10 +243,26 @@ export class ClearNCStudioElement extends HTMLElement {
         this._syncProbeToggle();
         this.compileNow();
       }
+    } else if (name === 'step-provider-url') {
+      const spUrl = (newVal || '').trim();
+      this.stepProvider.setEmbedderProvider(spUrl ? { url: spUrl } : null);
+      this._syncStepProviderBadge();
     }
   }
 
   /* ===== PUBLIC EMBEDDER JS API ===== */
+  /**
+   * Configure an external STEP-to-ClearNC provider programmatically.
+   * Accepts `{ url }`, `{ bytes, name? }`, `{ adapter }`, `{ mock: true }`, a URL string, or `null` to clear.
+   */
+  setStepProvider(spec) {
+    this.stepProvider.setEmbedderProvider(spec);
+    this._syncStepProviderBadge();
+  }
+
+  getStepProviderStatus() {
+    return this.stepProvider.getStatusSummary();
+  }
   get pickupMode() {
     return this._pickupMode;
   }
@@ -315,11 +354,14 @@ export class ClearNCStudioElement extends HTMLElement {
       let sim = null;
       let opt = null;
 
+      const toolOffsets = this._getActiveToolOffsets(source);
+
       if (this._backend === 'wasm') {
         valJson = await ClearNCWasm.validate({ source });
         compJson = await ClearNCWasm.compile({
           source,
           controller: controller || null,
+          tool_offsets: toolOffsets,
           optimize_tool_changes: this._optimizeToolChanges,
           resolution: this._resolution,
           pickup_mode: this._pickupMode,
@@ -354,6 +396,7 @@ export class ClearNCStudioElement extends HTMLElement {
             body: JSON.stringify({
               source,
               controller: controller || null,
+              tool_offsets: toolOffsets,
               optimize_tool_changes: this._optimizeToolChanges,
               resolution: this._resolution,
               pickup_mode: this._pickupMode,
@@ -546,6 +589,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
             <button type="button" class="btn btn-ide" data-action="ide-format" title="Auto-Format ClearNC document (Shift+Alt+F)">Format</button>
+            <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
           </div>
 
           <div class="toolbar-group">
@@ -614,9 +658,14 @@ export class ClearNCStudioElement extends HTMLElement {
                       <button type="button" role="menuitem" data-new-flavor="mill_turn"><span class="ws-flavor-dot" data-flavor="mill_turn"></span>Mill-Turn (.cnc)</button>
                     </div>
                   </div>
-                  <button type="button" class="ws-icon-btn" data-action="ws-import-cnc" title="Import .cnc file(s) from disk">Import</button>
+                  <button type="button" class="ws-icon-btn" data-action="ws-import-cnc" title="Import .cnc or .step/.stp file(s) from disk">Import</button>
                 </div>
               </div>
+
+              <button type="button" class="ws-step-btn" data-action="ws-import-step" data-el="ws-step-btn" title="Drop or select a .step / .stp 3D CAD file to generate a ClearNC program via an external WASM provider">
+                <span>&#9651; Import STEP</span>
+                <span class="ws-step-pill" data-el="ws-step-pill">Configure</span>
+              </button>
 
               <div class="ws-folder-bar" data-el="ws-folder-bar" style="display:none;"></div>
               <div class="ws-file-list" data-el="ws-my-list"></div>
@@ -652,6 +701,7 @@ export class ClearNCStudioElement extends HTMLElement {
                 <span>Editing built-in example &mdash; Save a copy to My Programs so your edits are kept locally.</span>
                 <button type="button" class="btn btn-primary" style="height:22px;font-size:11px;padding:0 8px;" data-action="fork-current-example">Save Copy to My Programs</button>
               </div>
+              <div class="step-summary-banner" data-el="step-summary-banner" role="status"></div>
               <div class="viewer-banner" data-el="viewer-banner">
                 <div>
                   <div class="viewer-title" data-el="viewer-title">Program</div>
@@ -725,13 +775,14 @@ export class ClearNCStudioElement extends HTMLElement {
           </div>
         </div>
 
-        <input type="file" accept=".cnc,text/plain" multiple data-el="import-cnc-input" style="display:none;" />
+        <input type="file" accept=".cnc,.step,.stp,text/plain" multiple data-el="import-cnc-input" style="display:none;" />
+        <input type="file" accept=".step,.stp" data-el="import-step-input" style="display:none;" />
         <input type="file" accept=".json,application/json" data-el="restore-json-input" style="display:none;" />
 
         <div class="ws-drop-overlay" data-el="ws-drop-overlay">
           <div class="ws-drop-card">
-            <div class="ws-drop-title">Drop .cnc Program to Import Locally</div>
-            <div class="ws-drop-sub">Saved strictly in your browser&rsquo;s My Programs &mdash; never uploaded</div>
+            <div class="ws-drop-title">Drop .cnc or .step / .stp File to Import Locally</div>
+            <div class="ws-drop-sub">Processed strictly in your browser &mdash; saved in My Programs &mdash; never uploaded</div>
           </div>
         </div>
 
@@ -755,8 +806,12 @@ export class ClearNCStudioElement extends HTMLElement {
     this.wsOpenFolderBtnEl = q('[data-el="ws-open-folder-btn"]');
     this.editorTabsBarEl = q('[data-el="editor-tabs-bar"]');
     this.exampleEditBarEl = q('[data-el="example-edit-bar"]');
+    this.stepSummaryBannerEl = q('[data-el="step-summary-banner"]');
+    this.wsStepBtnEl = q('[data-el="ws-step-btn"]');
+    this.wsStepPillEl = q('[data-el="ws-step-pill"]');
     this.workspacePanesEl = q('[data-el="workspace-panes"]');
     this.importCncInputEl = q('[data-el="import-cnc-input"]');
+    this.importStepInputEl = q('[data-el="import-step-input"]');
     this.restoreJsonInputEl = q('[data-el="restore-json-input"]');
     this.toastEl = q('[data-el="studio-toast"]');
 
@@ -818,6 +873,17 @@ export class ClearNCStudioElement extends HTMLElement {
       this.editor?.formatDocument?.();
       this._showToast('Formatted ClearNC document');
     });
+    sr.querySelector('[data-action="open-tools-setup"]').addEventListener('click', () => {
+      this._openToolsAndSetupModal('crib');
+    });
+    sr.querySelector('[data-action="ws-import-step"]').addEventListener('click', () => {
+      this.importStepInputEl.value = '';
+      this.importStepInputEl.click();
+    });
+    this.importStepInputEl.addEventListener('change', async () => {
+      const file = this.importStepInputEl.files?.[0];
+      if (file) await this._openStepFileObject(file);
+    });
 
     // Opt-in Submit for Review buttons (toolbar + sidebar footer)
     sr.querySelectorAll('[data-action="open-review"]').forEach((btn) => {
@@ -857,7 +923,10 @@ export class ClearNCStudioElement extends HTMLElement {
     });
     this.importCncInputEl.addEventListener('change', async () => {
       const files = Array.from(this.importCncInputEl.files || []);
-      if (files.length > 0) await this._importCncFileObjects(files);
+      const stepFile = files.find((f) => /\.(step|stp)$/i.test(f.name));
+      const cncFiles = files.filter((f) => !/\.(step|stp)$/i.test(f.name));
+      if (cncFiles.length > 0) await this._importCncFileObjects(cncFiles);
+      if (stepFile) await this._openStepFileObject(stepFile);
     });
 
     sr.querySelector('[data-action="ws-backup"]').addEventListener('click', () => {
@@ -1061,11 +1130,32 @@ export class ClearNCStudioElement extends HTMLElement {
       const files = Array.from(e.dataTransfer?.files || []);
       if (files.length === 0) return;
       e.preventDefault();
+      const stepFile = files.find((f) => /\.(step|stp)$/i.test(f.name));
+      const wasmFile = files.find((f) => /\.wasm$/i.test(f.name));
       const jsonFile = files.find((f) => /\.json$/i.test(f.name));
-      const cncFiles = files.filter((f) => !/\.json$/i.test(f.name));
+      const cncFiles = files.filter((f) => !/\.(json|step|stp|wasm)$/i.test(f.name));
       if (cncFiles.length > 0) {
         await this._importCncFileObjects(cncFiles);
-      } else if (jsonFile) {
+      }
+      if (stepFile) {
+        await this._openStepFileObject(stepFile);
+        return;
+      }
+      if (wasmFile) {
+        try {
+          const buf = await wasmFile.arrayBuffer();
+          const info = await this.stepProvider.setLocalWasmFile(wasmFile.name, new Uint8Array(buf), {
+            cacheLocally: true,
+          });
+          this._syncStepProviderBadge();
+          this._showToast(`Loaded local STEP WASM provider "${info.name}"`);
+          this._openToolsAndSetupModal('provider');
+        } catch (err) {
+          this._showToast(`WASM load failed: ${err?.message || 'Invalid .wasm file'}`);
+        }
+        return;
+      }
+      if (cncFiles.length === 0 && jsonFile) {
         try {
           const text = await jsonFile.text();
           const res = await this.workspace.importWorkspaceJson(text);
@@ -1532,6 +1622,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._populateExamplesDropdown();
     this._renderWorkspaceSidebar();
     this._renderEditorTabs();
+    this._syncStepProviderBadge();
 
     // Load initial source if embedder hasn't already set one
     if (!this.source.trim()) {
@@ -3077,6 +3168,170 @@ export class ClearNCStudioElement extends HTMLElement {
     } else {
       pill.textContent = '';
     }
+  }
+
+  _getActiveToolOffsets(source = '') {
+    if (!this.workspace?.isInitialized) return null;
+    const flavor = this.programCtx?.flavor || 'mill_3axis';
+    const crib = this.workspace.getActiveToolCrib(flavor);
+    return buildToolOffsetsMap(crib, source);
+  }
+
+  _syncStepProviderBadge() {
+    if (!this.wsStepPillEl) return;
+    const status = this.stepProvider.getStatusSummary();
+    if (status.configured) {
+      this.wsStepPillEl.classList.add('is-ready');
+      this.wsStepPillEl.textContent =
+        status.mode === 'mock' ? 'Mock' : status.mode === 'local' ? 'Local WASM' : 'Ready';
+    } else {
+      this.wsStepPillEl.classList.remove('is-ready');
+      this.wsStepPillEl.textContent = 'Configure';
+    }
+  }
+
+  _openToolsAndSetupModal(initialTab = 'crib', initialFlavor = null, onClosedOrChanged = null) {
+    const fl = initialFlavor || this.programCtx?.flavor || 'mill_3axis';
+    openToolsAndSetupModal(this.shadowRoot, {
+      workspace: this.workspace,
+      providerClient: this.stepProvider,
+      initialTab,
+      initialFlavor: fl,
+      onToast: (msg) => this._showToast(msg),
+      onChanged: (reason) => {
+        this._syncStepProviderBadge();
+        if (reason === 'tool_crib' || reason === 'tool_offsets') {
+          this.compileNow();
+        }
+        onClosedOrChanged?.(reason);
+      },
+    });
+  }
+
+  async _openStepFileObject(fileObj) {
+    if (!fileObj) return;
+    let bytes;
+    try {
+      const buf = await fileObj.arrayBuffer();
+      bytes = new Uint8Array(buf);
+    } catch (err) {
+      this._showToast(`Could not read STEP file: ${err?.message || 'Read error'}`);
+      return;
+    }
+
+    openStepImportModal(this.shadowRoot, {
+      file: {
+        name: fileObj.name || 'part.step',
+        size: bytes.byteLength,
+        bytes,
+      },
+      workspace: this.workspace,
+      providerClient: this.stepProvider,
+      machines: Array.isArray(this.schema?.machines) ? this.schema.machines : [],
+      activeController: this._getEffectiveController(),
+      onToast: (msg) => this._showToast(msg),
+      onOpenToolsModal: (tab, flavor, onBack) => {
+        this._openToolsAndSetupModal(tab, flavor, () => onBack?.());
+      },
+      onCompleted: async (payload) => {
+        await this._handleStepImportCompleted(payload);
+      },
+    });
+  }
+
+  async _handleStepImportCompleted({ fileName, request, response, elapsedMs }) {
+    const partBase = (response.part_name || fileName || 'step_part')
+      .replace(/\.(step|stp|cnc)$/i, '')
+      .trim();
+    const flavor =
+      response.process_family === 'lathe' || response.process_family === 'mill_3axis'
+        ? response.process_family
+        : undefined;
+    const chosenController = response.controller || request?.controller || '';
+    const rec = await this.workspace.createFile({
+      name: `${partBase || 'step_part'}.cnc`,
+      source: response.clearnc_source,
+      flavor,
+      controller: chosenController,
+      pickupMode: this._pickupMode,
+      optimize: request?.optimize_tool_changes !== false,
+      activate: true,
+    });
+
+    if (chosenController) {
+      this._controller = chosenController;
+    }
+    this._optimizeToolChanges = request?.optimize_tool_changes !== false;
+    this._syncOptimizeToggle();
+
+    this._lastStepSummary = {
+      fileName: fileName || `${partBase}.step`,
+      programName: rec.name,
+      processFamily: response.process_family || rec.flavor,
+      confidence: response.classification_summary?.confidence ?? null,
+      material: response.material || request?.material_grade || '',
+      estimatedCycleSeconds: response.estimated_cycle_seconds ?? null,
+      elapsedMs: elapsedMs || 0,
+      warnings: Array.isArray(response.warnings) ? response.warnings : [],
+      errors: Array.isArray(response.errors) ? response.errors : [],
+    };
+    this._renderStepSummaryBanner();
+    await this._activateWorkspaceFile(rec.id);
+    this._showToast(`Generated ${rec.name} from ${fileName} — running ClearNC verification`);
+  }
+
+  _renderStepSummaryBanner() {
+    if (!this.stepSummaryBannerEl) return;
+    const s = this._lastStepSummary;
+    if (!s) {
+      this.stepSummaryBannerEl.classList.remove('visible');
+      this.stepSummaryBannerEl.innerHTML = '';
+      return;
+    }
+
+    const familyLabel =
+      s.processFamily === 'lathe'
+        ? 'CNC Lathe'
+        : s.processFamily === 'mill_3axis'
+          ? '3-Axis Mill'
+          : s.processFamily || 'CNC';
+    const confStr =
+      typeof s.confidence === 'number' && Number.isFinite(s.confidence)
+        ? `${Math.round(s.confidence * 100)}% · `
+        : '';
+    const cycStr =
+      s.estimatedCycleSeconds !== null && s.estimatedCycleSeconds !== undefined
+        ? `Provider est. ${formatCycleTime(s.estimatedCycleSeconds)}`
+        : '';
+    const metaBits = [
+      `Source: ${s.fileName}`,
+      s.material ? `Material: ${s.material}` : '',
+      cycStr,
+      s.elapsedMs ? `Planned in ${(s.elapsedMs / 1000).toFixed(2)}s` : '',
+    ].filter(Boolean);
+
+    const warnItems = [...(s.errors || []), ...(s.warnings || [])];
+    this.stepSummaryBannerEl.classList.add('visible');
+    this.stepSummaryBannerEl.innerHTML = `
+      <div class="step-summary-main">
+        <div class="step-summary-row">
+          <span class="step-summary-pill">STEP &rarr; ${escapeHtml(confStr + familyLabel)}</span>
+          <span class="step-summary-meta">${escapeHtml(metaBits.join(' · '))}</span>
+        </div>
+        ${
+          warnItems.length > 0
+            ? `<ul class="step-summary-warns">${warnItems.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`
+            : ''
+        }
+      </div>
+      <button type="button" class="ws-act-btn" data-action="dismiss-step-banner" aria-label="Dismiss STEP summary">&times;</button>
+    `;
+    this.stepSummaryBannerEl
+      .querySelector('[data-action="dismiss-step-banner"]')
+      ?.addEventListener('click', () => {
+        this._lastStepSummary = null;
+        this._renderStepSummaryBanner();
+      });
   }
 
   _openReviewModal() {
