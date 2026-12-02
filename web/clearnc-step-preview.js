@@ -484,12 +484,13 @@ export function computeStepDeviationAnalysis(
     };
   }
 
-  const COLOR_MATCH = [0.16, 0.80, 0.48];
-  const COLOR_OVERCUT = [0.95, 0.24, 0.28];
-  const COLOR_UNCUT = [0.22, 0.56, 0.96];
-  const COLOR_OP2 = [0.46, 0.50, 0.58];
+  const COLOR_OVERCUT = [0.96, 0.14, 0.22]; // Deep crimson red: overcut / gouge
+  const COLOR_UNCUT = [0.98, 0.34, 0.22];   // Vivid coral-red: uncut rest stock / missing cut
+  const EDGE_OVERCUT = [1.0, 0.28, 0.34];
+  const EDGE_UNCUT = [1.0, 0.48, 0.34];
 
-  const heatmapTriData = new Float32Array(triCount * 3 * 9);
+  const mismatchTriVerts = [];
+  const mismatchEdgeVerts = [];
   let areaMatch = 0;
   let areaOvercut = 0;
   let areaUncut = 0;
@@ -500,6 +501,143 @@ export function computeStepDeviationAnalysis(
   let worstOvercutZone = '';
   let worstUncutPos = null;
   let worstUncutZone = '';
+
+  // Adaptive longest-edge subdivision keeps mismatch boundaries sharp (~2.5mm patches)
+  // instead of lighting up an entire coarse CAD cylinder or wall triangle.
+  const MAX_EDGE_MM = isLathe ? 2.5 : 3.0;
+  const MAX_SUBDIV_DEPTH = 4;
+  const MAX_TOTAL_PATCHES = 24000;
+  let patchBudget = MAX_TOTAL_PATCHES;
+
+  const evalSubTriangle = (
+    p0x, p0y, p0z, n0x, n0y, n0z,
+    p1x, p1y, p1z, n1x, n1y, n1z,
+    p2x, p2y, p2z, n2x, n2y, n2z,
+    depth
+  ) => {
+    const e01 = Math.hypot(p1x - p0x, p1y - p0y, p1z - p0z);
+    const e12 = Math.hypot(p2x - p1x, p2y - p1y, p2z - p1z);
+    const e20 = Math.hypot(p0x - p2x, p0y - p2y, p0z - p2z);
+    const maxEdge = Math.max(e01, e12, e20);
+
+    if (depth < MAX_SUBDIV_DEPTH && maxEdge > MAX_EDGE_MM && patchBudget > 2) {
+      patchBudget -= 1;
+      const normMid = (ax, ay, az, bx, by, bz) => {
+        const mx = ax + bx, my = ay + by, mz = az + bz;
+        const ml = Math.hypot(mx, my, mz) || 1;
+        return [mx / ml, my / ml, mz / ml];
+      };
+      const interpMid = (ax, ay, az, bx, by, bz) => {
+        let mx = (ax + bx) * 0.5;
+        let my = (ay + by) * 0.5;
+        const mz = (az + bz) * 0.5;
+        // On revolved lathe surfaces, preserve exact cylindrical radius on circumferential chords (zero sagitta!)
+        if (isLathe) {
+          const rA = Math.hypot(ax, ay);
+          const rB = Math.hypot(bx, by);
+          const rCur = Math.hypot(mx, my);
+          const rTarget = (rA + rB) * 0.5;
+          if (rCur > 1e-4 && rTarget > 1e-4) {
+            const sc = rTarget / rCur;
+            mx *= sc;
+            my *= sc;
+          }
+        }
+        return [mx, my, mz];
+      };
+      if (e01 >= e12 && e01 >= e20) {
+        const [mx, my, mz] = interpMid(p0x, p0y, p0z, p1x, p1y, p1z);
+        const [mnx, mny, mnz] = normMid(n0x, n0y, n0z, n1x, n1y, n1z);
+        evalSubTriangle(p0x, p0y, p0z, n0x, n0y, n0z, mx, my, mz, mnx, mny, mnz, p2x, p2y, p2z, n2x, n2y, n2z, depth + 1);
+        evalSubTriangle(mx, my, mz, mnx, mny, mnz, p1x, p1y, p1z, n1x, n1y, n1z, p2x, p2y, p2z, n2x, n2y, n2z, depth + 1);
+        return;
+      }
+      if (e12 >= e20) {
+        const [mx, my, mz] = interpMid(p1x, p1y, p1z, p2x, p2y, p2z);
+        const [mnx, mny, mnz] = normMid(n1x, n1y, n1z, n2x, n2y, n2z);
+        evalSubTriangle(p0x, p0y, p0z, n0x, n0y, n0z, p1x, p1y, p1z, n1x, n1y, n1z, mx, my, mz, mnx, mny, mnz, depth + 1);
+        evalSubTriangle(p0x, p0y, p0z, n0x, n0y, n0z, mx, my, mz, mnx, mny, mnz, p2x, p2y, p2z, n2x, n2y, n2z, depth + 1);
+        return;
+      }
+      const [mx, my, mz] = interpMid(p2x, p2y, p2z, p0x, p0y, p0z);
+      const [mnx, mny, mnz] = normMid(n2x, n2y, n2z, n0x, n0y, n0z);
+      evalSubTriangle(p0x, p0y, p0z, n0x, n0y, n0z, p1x, p1y, p1z, n1x, n1y, n1z, mx, my, mz, mnx, mny, mnz, depth + 1);
+      evalSubTriangle(mx, my, mz, mnx, mny, mnz, p1x, p1y, p1z, n1x, n1y, n1z, p2x, p2y, p2z, n2x, n2y, n2z, depth + 1);
+      return;
+    }
+
+    const ax = p1x - p0x, ay = p1y - p0y, az = p1z - p0z;
+    const bx = p2x - p0x, by = p2y - p0y, bz = p2z - p0z;
+    const crx = ay * bz - az * by;
+    const cry = az * bx - ax * bz;
+    const crz = ax * by - ay * bx;
+    const crLen = Math.hypot(crx, cry, crz);
+    const area = 0.5 * crLen;
+    if (area < 1e-8) return;
+
+    const anx = n0x + n1x + n2x;
+    const any = n0y + n1y + n2y;
+    const anz = n0z + n1z + n2z;
+    const al = Math.hypot(anx, any, anz);
+    const fnx = al > 1e-6 ? anx / al : crx / crLen;
+    const fny = al > 1e-6 ? any / al : cry / crLen;
+    const fnz = al > 1e-6 ? anz / al : crz / crLen;
+
+    const cx = (p0x + p1x + p2x) / 3;
+    const cy = (p0y + p1y + p2y) / 3;
+    const cz = (p0z + p1z + p2z) / 3;
+    const avgR = (Math.hypot(p0x, p0y) + Math.hypot(p1x, p1y) + Math.hypot(p2x, p2y)) / 3;
+    const ev = evalTriangle(cx, cy, cz, fnx, fny, fnz, avgR);
+
+    if (ev.status === 'overcut' || ev.status === 'uncut') {
+      const isOver = ev.status === 'overcut';
+      const col = isOver ? COLOR_OVERCUT : COLOR_UNCUT;
+      const eCol = isOver ? EDGE_OVERCUT : EDGE_UNCUT;
+      const mag = Math.abs(ev.delta);
+      if (isOver) {
+        areaOvercut += area;
+        if (mag > maxOvercutMm) {
+          maxOvercutMm = mag;
+          worstOvercutPos = [cx, cy, cz];
+          worstOvercutZone = ev.zone;
+        }
+      } else {
+        areaUncut += area;
+        if (mag > maxUncutMm) {
+          maxUncutMm = mag;
+          worstUncutPos = [cx, cy, cz];
+          worstUncutZone = ev.zone;
+        }
+      }
+
+      // Emit ONLY mismatched patches in bold red so matched surfaces show ClearNC's clean machined metal!
+      const v0 = mapView(p0x, p0y, p0z);
+      const v1 = mapView(p1x, p1y, p1z);
+      const v2 = mapView(p2x, p2y, p2z);
+      const mn0 = mapView(n0x, n0y, n0z);
+      const mn1 = mapView(n1x, n1y, n1z);
+      const mn2 = mapView(n2x, n2y, n2z);
+
+      // Slight outward normal bias (0.14mm) prevents any z-fighting on top of the machined solid
+      const bias = 0.14;
+      mismatchTriVerts.push(
+        v0[0] + mn0[0] * bias, v0[1] + mn0[1] * bias, v0[2] + mn0[2] * bias, mn0[0], mn0[1], mn0[2], col[0], col[1], col[2],
+        v1[0] + mn1[0] * bias, v1[1] + mn1[1] * bias, v1[2] + mn1[2] * bias, mn1[0], mn1[1], mn1[2], col[0], col[1], col[2],
+        v2[0] + mn2[0] * bias, v2[1] + mn2[1] * bias, v2[2] + mn2[2] * bias, mn2[0], mn2[1], mn2[2], col[0], col[1], col[2]
+      );
+      if (depth === 0) {
+        mismatchEdgeVerts.push(
+          v0[0], v0[1], v0[2], eCol[0], eCol[1], eCol[2], v1[0], v1[1], v1[2], eCol[0], eCol[1], eCol[2],
+          v1[0], v1[1], v1[2], eCol[0], eCol[1], eCol[2], v2[0], v2[1], v2[2], eCol[0], eCol[1], eCol[2],
+          v2[0], v2[1], v2[2], eCol[0], eCol[1], eCol[2], v0[0], v0[1], v0[2], eCol[0], eCol[1], eCol[2]
+        );
+      }
+    } else if (ev.status === 'op2') {
+      areaOp2 += area;
+    } else {
+      areaMatch += area;
+    }
+  };
 
   for (let t = 0; t < triCount; t++) {
     const i0 = idx ? idx[t * 3] * 3 : t * 9;
@@ -516,68 +654,18 @@ export function computeStepDeviationAnalysis(
     const crx = ay * bz - az * by;
     const cry = az * bx - ax * bz;
     const crz = ax * by - ay * bx;
-    const crLen = Math.hypot(crx, cry, crz);
-    const area = 0.5 * crLen;
+    const crLen = Math.hypot(crx, cry, crz) || 1;
+    const gx = crx / crLen, gy = cry / crLen, gz = crz / crLen;
 
-    let fnx = crLen > 1e-8 ? crx / crLen : 0;
-    let fny = crLen > 1e-8 ? cry / crLen : 0;
-    let fnz = crLen > 1e-8 ? crz / crLen : 1;
-    if (hasNorms) {
-      const anx = norm[i0] + norm[i1] + norm[i2];
-      const any = norm[i0 + 1] + norm[i1 + 1] + norm[i2 + 1];
-      const anz = norm[i0 + 2] + norm[i1 + 2] + norm[i2 + 2];
-      const al = Math.hypot(anx, any, anz);
-      if (al > 1e-6) {
-        fnx = anx / al;
-        fny = any / al;
-        fnz = anz / al;
-      }
-    }
+    const n0x = hasNorms ? norm[i0] : gx, n0y = hasNorms ? norm[i0 + 1] : gy, n0z = hasNorms ? norm[i0 + 2] : gz;
+    const n1x = hasNorms ? norm[i1] : gx, n1y = hasNorms ? norm[i1 + 1] : gy, n1z = hasNorms ? norm[i1 + 2] : gz;
+    const n2x = hasNorms ? norm[i2] : gx, n2y = hasNorms ? norm[i2 + 1] : gy, n2z = hasNorms ? norm[i2 + 2] : gz;
 
-    const cx = (x0 + x1 + x2) / 3;
-    const cy = (y0 + y1 + y2) / 3;
-    const cz = (z0 + z1 + z2) / 3;
-    const avgR = (Math.hypot(x0, y0) + Math.hypot(x1, y1) + Math.hypot(x2, y2)) / 3;
-    const ev = evalTriangle(cx, cy, cz, fnx, fny, fnz, avgR);
-
-    let col = COLOR_MATCH;
-    if (ev.status === 'overcut') {
-      col = COLOR_OVERCUT;
-      areaOvercut += area;
-      const mag = Math.abs(ev.delta);
-      if (mag > maxOvercutMm) {
-        maxOvercutMm = mag;
-        worstOvercutPos = [cx, cy, cz];
-        worstOvercutZone = ev.zone;
-      }
-    } else if (ev.status === 'uncut') {
-      col = COLOR_UNCUT;
-      areaUncut += area;
-      const mag = Math.abs(ev.delta);
-      if (mag > maxUncutMm) {
-        maxUncutMm = mag;
-        worstUncutPos = [cx, cy, cz];
-        worstUncutZone = ev.zone;
-      }
-    } else if (ev.status === 'op2') {
-      col = COLOR_OP2;
-      areaOp2 += area;
-    } else {
-      col = COLOR_MATCH;
-      areaMatch += area;
-    }
-
-    const rawPts = [[x0, y0, z0, i0], [x1, y1, z1, i1], [x2, y2, z2, i2]];
-    for (let k = 0; k < 3; k++) {
-      const [px, py, pz, vi] = rawPts[k];
-      const mp = mapView(px, py, pz);
-      const mn = hasNorms ? mapView(norm[vi], norm[vi + 1], norm[vi + 2]) : mapView(fnx, fny, fnz);
-      const o = (t * 3 + k) * 9;
-      heatmapTriData[o] = mp[0]; heatmapTriData[o + 1] = mp[1]; heatmapTriData[o + 2] = mp[2];
-      heatmapTriData[o + 3] = mn[0]; heatmapTriData[o + 4] = mn[1]; heatmapTriData[o + 5] = mn[2];
-      heatmapTriData[o + 6] = col[0]; heatmapTriData[o + 7] = col[1]; heatmapTriData[o + 8] = col[2];
-    }
+    evalSubTriangle(x0, y0, z0, n0x, n0y, n0z, x1, y1, z1, n1x, n1y, n1z, x2, y2, z2, n2x, n2y, n2z, 0);
   }
+
+  const heatmapTriData = new Float32Array(mismatchTriVerts);
+  const heatmapEdgeData = new Float32Array(mismatchEdgeVerts);
 
   const reachableArea = areaMatch + areaOvercut + areaUncut;
   const totalArea = reachableArea + areaOp2;
@@ -599,21 +687,6 @@ export function computeStepDeviationAnalysis(
     findings.push(`${op2UnreachablePct.toFixed(1)}% of total CAD area is on the Op 2 / workholding side (excluded from Op 1 score)`);
   }
 
-  let heatmapEdgeData = new Float32Array(0);
-  let heatmapEdgeVertexCount = 0;
-  if (cadMesh.edges_f32_b64) {
-    const edges = decodeFloat32LE(cadMesh.edges_f32_b64);
-    heatmapEdgeVertexCount = Math.floor(edges.length / 6) * 2;
-    heatmapEdgeData = new Float32Array(heatmapEdgeVertexCount * 6);
-    for (let v = 0; v < heatmapEdgeVertexCount; v++) {
-      const eo = v * 3;
-      const mp = mapView(edges[eo], edges[eo + 1], edges[eo + 2]);
-      const o = v * 6;
-      heatmapEdgeData[o] = mp[0]; heatmapEdgeData[o + 1] = mp[1]; heatmapEdgeData[o + 2] = mp[2];
-      heatmapEdgeData[o + 3] = 0.08; heatmapEdgeData[o + 4] = 0.12; heatmapEdgeData[o + 5] = 0.16;
-    }
-  }
-
   return {
     available: true,
     reason: null,
@@ -625,13 +698,15 @@ export function computeStepDeviationAnalysis(
     op2UnreachablePct,
     maxOvercutMm: Math.round(maxOvercutMm * 1000) / 1000,
     maxUncutMm: Math.round(maxUncutMm * 1000) / 1000,
-    worstOvercutPos,
-    worstUncutPos,
+    worstOvercutPos: worstOvercutPos ? mapView(...worstOvercutPos) : null,
+    worstUncutPos: worstUncutPos ? mapView(...worstUncutPos) : null,
+    worstOvercutZone,
+    worstUncutZone,
     findings,
     heatmapTriData,
-    heatmapTriVertexCount: triCount * 3,
+    heatmapTriVertexCount: Math.floor(heatmapTriData.length / 9),
     heatmapEdgeData,
-    heatmapEdgeVertexCount,
+    heatmapEdgeVertexCount: Math.floor(heatmapEdgeData.length / 6),
   };
 }
 

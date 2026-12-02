@@ -4083,8 +4083,8 @@ export const STUDIO_CSS = /* css */ `
   height: 100%;
 }
 .viz-sm-seg.is-match { background: #29cc7a; }
-.viz-sm-seg.is-uncut { background: #388ff5; }
-.viz-sm-seg.is-over  { background: #f23d47; }
+.viz-sm-seg.is-uncut { background: #fa5738; }
+.viz-sm-seg.is-over  { background: #f52438; }
 .viz-sm-stats {
   display: flex;
   flex-direction: column;

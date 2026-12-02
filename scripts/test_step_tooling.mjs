@@ -425,11 +425,11 @@ async function runTests() {
   assert.equal(decodedLathe.triangleCount, 12);
   assert.ok(decodedLathe.bbox.min[0] < 0 && decodedLathe.bbox.max[0] <= 0.01, 'Lathe Z->X axis mapping puts part along -X');
 
-  // 7. STEP-vs-Machined Deviation Analysis (Match %, Overcut, Uncut & Heatmap)
+  // 7. STEP-vs-Machined Deviation Analysis (Match %, Overcut, Uncut & Red Mismatch-Only Subdivided Mesh)
   const latheDev = computeStepDeviationAnalysis(latheMeshResp.cad_mesh, latheCompiled.simulation);
   assert.equal(latheDev.available, true, 'Lathe STEP deviation analysis should be available');
   assert.ok(latheDev.matchPct >= 0 && latheDev.matchPct <= 100, 'Match % must be in [0, 100]');
-  assert.equal(latheDev.heatmapTriVertexCount, 36, 'Heatmap mesh must cover all 12 triangles (36 verts)');
+  assert.ok(latheDev.heatmapTriVertexCount >= 0 && latheDev.heatmapTriVertexCount % 3 === 0, 'Mismatch-only heatmap must contain valid triangles');
   assert.ok(Array.isArray(latheDev.findings) && latheDev.findings.length > 0, 'Deviation analysis must emit human-readable findings');
 
   console.log(

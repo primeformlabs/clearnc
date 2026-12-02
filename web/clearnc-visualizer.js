@@ -1582,7 +1582,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
-            <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Show color-coded STEP vs. Machined deviation heatmap (Green=Match, Blue=Uncut, Red=Overcut)">STEP Diff</button>
+            <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
             <button type="button" class="viz-btn active" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
         </div>
@@ -1638,9 +1638,8 @@ export class ClearNCVisualizer {
             <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
             <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>STEP Overlay</span>
-            <span class="viz-leg" data-leg="stepdiff-ok" style="display:none;"><i style="background:#29cc7a"></i>Match</span>
-            <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#388ff5"></i>Uncut</span>
-            <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f23d47"></i>Overcut</span>
+            <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#fa5738"></i>Uncut Stock</span>
+            <span class="viz-leg" data-leg="stepdiff-over" style="display:none;"><i style="background:#f52438"></i>Overcut</span>
           </div>
 
           <div class="viz-hud viz-hud-br" data-el="hud-hint">Drag to orbit &middot; Scroll to zoom</div>
@@ -2141,7 +2140,6 @@ export class ClearNCVisualizer {
       diffBtn.classList.toggle('active', this.showStepDiff);
     }
     if (legCad) legCad.style.display = hasMesh && this.showTargetCad ? '' : 'none';
-    if (legOk) legOk.style.display = hasDev && this.showStepDiff ? '' : 'none';
     if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? '' : 'none';
     if (legOver) legOver.style.display = hasDev && this.showStepDiff ? '' : 'none';
     this._renderStepMatchHud();
@@ -2187,8 +2185,8 @@ export class ClearNCVisualizer {
       </div>
       <div class="viz-sm-stats">
         <div><i style="background:#29cc7a"></i>Matched (±${d.toleranceMm.toFixed(2)}mm): <strong>${d.matchPct.toFixed(1)}%</strong></div>
-        <div><i style="background:#388ff5"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${d.maxUncutMm > 0 ? ` (max ${d.maxUncutMm.toFixed(2)}mm)` : ''}</div>
-        <div><i style="background:#f23d47"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${d.maxOvercutMm > 0 ? ` (max ${d.maxOvercutMm.toFixed(2)}mm)` : ''}</div>
+        <div><i style="background:#fa5738"></i>Uncut stock: <strong>${d.uncutPct.toFixed(1)}%</strong>${d.maxUncutMm > 0 ? ` (max ${d.maxUncutMm.toFixed(2)}mm)` : ''}</div>
+        <div><i style="background:#f52438"></i>Overcut / gouge: <strong>${d.overcutPct.toFixed(1)}%</strong>${d.maxOvercutMm > 0 ? ` (max ${d.maxOvercutMm.toFixed(2)}mm)` : ''}</div>
         ${d.op2UnreachablePct > 0.5 ? `<div class="viz-sm-muted">Op 2 / workholding side: ${d.op2UnreachablePct.toFixed(1)}% (excluded from Op 1 %)</div>` : ''}
       </div>
       <ul class="viz-sm-findings">
@@ -2257,7 +2255,7 @@ export class ClearNCVisualizer {
       triCount: this._glOverlayVertexCount,
       edgeVbo: this._glOverlayEdgeCount > 0 ? this._glOverlayEdgeVbo : null,
       edgeCount: this._glOverlayEdgeCount,
-      alpha: mode === 'diff' ? 0.68 : 0.24,
+      alpha: mode === 'diff' ? 0.78 : 0.24,
     };
   }
 
@@ -4709,6 +4707,9 @@ export class ClearNCVisualizer {
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
 
+    // 3D Red Mismatch Callout Pins when STEP Diff is active
+    this._drawStepMismatchPins(ctx, W, H, project, isDark);
+
     // Mini XYZ triad (showing spindle Z axis along horizontal X)
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
   }
@@ -5907,6 +5908,9 @@ export class ClearNCVisualizer {
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
     }
 
+    // 3D Red Mismatch Callout Pins when STEP Diff is active
+    this._drawStepMismatchPins(ctx, W, H, project, isDark);
+
     // 8. Mini XYZ Triad
     this._drawAxesTriad(ctx, 42, H - 62, cosY, sinY, cosP, sinP);
   }
@@ -6403,6 +6407,75 @@ export class ClearNCVisualizer {
     ctx.fillStyle = isDark ? '#e2e8f0' : '#450a0a';
     ctx.font = '10.5px monospace';
     ctx.fillText(sub, bx + 8, by + 27);
+    ctx.restore();
+  }
+
+  _drawStepMismatchPins(ctx, W, H, project, isDark) {
+    if (!this.showStepDiff || !this.stepDeviation?.available || this.setupIdx !== 0) return;
+    const d = this.stepDeviation;
+    const pins = [];
+    if (d.overcutPct > 0 && Array.isArray(d.worstOvercutPos)) {
+      pins.push({
+        pos: d.worstOvercutPos,
+        label: `-${d.maxOvercutMm.toFixed(2)}mm overcut`,
+        color: '#f52438',
+        bg: isDark ? 'rgba(42, 10, 14, 0.92)' : 'rgba(255, 241, 242, 0.95)',
+        dy: -30,
+      });
+    }
+    if (d.uncutPct > 0 && Array.isArray(d.worstUncutPos)) {
+      pins.push({
+        pos: d.worstUncutPos,
+        label: `+${d.maxUncutMm.toFixed(2)}mm uncut`,
+        color: '#fa5738',
+        bg: isDark ? 'rgba(44, 16, 10, 0.92)' : 'rgba(255, 244, 240, 0.95)',
+        dy: pins.length > 0 ? 28 : -30,
+      });
+    }
+    if (pins.length === 0) return;
+
+    ctx.save();
+    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    for (const pin of pins) {
+      const p = project(pin.pos[0], pin.pos[1], pin.pos[2]);
+      if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+      const px = p[0], py = p[1];
+      const textW = ctx.measureText(pin.label).width;
+      const boxW = textW + 14;
+      const boxH = 21;
+      const bx = clamp(px + 14, 8, Math.max(8, W - boxW - 8));
+      const by = clamp(py + pin.dy - boxH * 0.5, 8, Math.max(8, H - boxH - 8));
+
+      // Leader line
+      ctx.beginPath();
+      ctx.strokeStyle = pin.color;
+      ctx.lineWidth = 1.5;
+      ctx.moveTo(px, py);
+      ctx.lineTo(bx, by + boxH * 0.5);
+      ctx.stroke();
+
+      // Anchor dot
+      ctx.beginPath();
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = pin.color;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // Pill label
+      ctx.fillStyle = pin.bg;
+      ctx.strokeStyle = pin.color;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, boxW, boxH, 4) : ctx.rect(bx, by, boxW, boxH);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isDark ? '#ffffff' : '#991b1b';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pin.label, bx + 7, by + boxH * 0.5 + 0.5);
+    }
     ctx.restore();
   }
 
