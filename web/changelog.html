@@ -125,13 +125,14 @@
           </article>
           -->
 
-          <!-- ===== v0.15.0 (LATEST): 3-Tier Cutting-Load, Spindle Power & Milling Clearance Safety ===== -->
-          <article id="v0.15.0" class="release-entry latest" data-categories="gcode 5axis language">
+          <!-- ===== v0.15.0 (LATEST): Cutting-Load & Milling Clearance Safety + STEP Import, Tool Crib & Live STEP Match % (#23) ===== -->
+          <article id="v0.15.0" class="release-entry latest" data-categories="gcode sim 5axis language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">v0.15.0</a>
-              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 01, 2026</span>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 02, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
                 <span class="release-tag tag-5axis">5-Axis</span>
                 <span class="release-tag tag-language">Language &amp; Editor</span>
               </div>
@@ -139,26 +140,28 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Cutting-Load, Spindle Power &amp; Milling Clearance</span>
-                  <h2>3-Tier Cutting-Load &amp; Spindle-Power Guards, Chamfer Cone Clearance, 3-Axis Stepped Holders &amp; 5-Axis Travel Limits</h2>
+                  <span class="release-kicker">Latest Release &middot; Cutting-Load Safety, Tool Crib &amp; Pluggable STEP Import (#23)</span>
+                  <h2>3-Tier Cutting-Load &amp; Spindle-Power Guards, Milling Clearance, Local Tool Crib &amp; Pluggable STEP-to-ClearNC with Live Match %</h2>
                 </div>
               </div>
               <div class="release-metrics" aria-label="v0.15.0 highlights">
                 <span class="metric-chip">3-Tier Cutting Physics</span>
-                <span class="metric-chip">Spindle kW Check</span>
-                <span class="metric-chip">Chamfer Cone Guard</span>
-                <span class="metric-chip">5X Tilted Travel Check</span>
+                <span class="metric-chip">Spindle kW &amp; 5X Travel</span>
+                <span class="metric-chip">Tool Crib + T/H/D Offsets</span>
+                <span class="metric-chip">Pluggable STEP WASM</span>
+                <span class="metric-chip">Live STEP Match %</span>
                 <span class="metric-chip">268 / 268 Tests</span>
               </div>
               <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Pluggable External STEP-to-ClearNC WASM Infrastructure (#23):</strong> Drop or select <code>.step</code> / <code>.stp</code> 3D CAD models in Studio to invoke a lazy-loaded, zero-import external WebAssembly STEP provider inside an isolated Web Worker (supports HTTPS URLs, local <code>.wasm</code> drop-in with browser-local caching, embedder API, and built-in offline Mock provider — zero STEP engine bloat in ClearNC).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Interactive 3D STEP Preview, Default-Off STEP Overlay &amp; Live STEP Match % Heatmap:</strong> Preview uploaded 3D STEP solids before generation with dimensions and auto-detected process; after handoff, Studio displays pure ClearNC machined output by default with a live <strong>STEP Match %</strong> verification card (Matched %, Uncut Stock %, Overcut/Gouge %, exact mismatch locations) plus opt-in <strong>STEP Overlay</strong> and color-coded Green/Blue/Red <strong>STEP Diff</strong> toggles.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Local-First Tool Crib &amp; Workholding Setup Manager (#23):</strong> Manage Mill Magazine and CNC Lathe Turret tool cribs (curated metric starters, add/edit/duplicate/delete, search/filter, JSON export/import), Material/Stock/Workholding presets, and live decoupled <code>T</code>/<code>H</code>/<code>D</code> (<code>tool_offsets</code>) compiler integration persisted locally in IndexedDB.</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>3-Tier Turning &amp; Milling Cutting-Load Safety:</strong> Blocks physically impossible cuts (e.g. <code>3.0 mm/rev</code> on an R0.8 mm insert, DOC exceeding 85% of ISO insert edge length, excessive drill/part-off plunge feeds, or chip-per-tooth &gt; 25% of end-mill diameter), warns on material-aware overload, stainless/titanium work-hardening rubbing, poor theoretical finish roughness, and machine-specific spindle kW overload — while honoring optional manufacturer tool-crib box ratings (<code>max_doc</code>, <code>max_feed</code>, <code>max_fz</code>, <code>vc_min</code>/<code>vc_max</code>, <code>wiper</code>, <code>high_feed</code>).</span></li>
-                <li><span class="change-badge added">Added</span><span><strong>Chamfer Mill Tip-to-Floor &amp; Upper-Cone Wall Clearance:</strong> Models the real chamfer cone geometry (<code>dia</code>, <code>tip_dia</code>, <code>angle</code>, <code>tip_offset</code>, <code>floor_z</code>) to catch bevel-capacity overruns, cone tips crashing into step floors/jaws below, and upper cones gouging narrow internal slots.</span></li>
-                <li><span class="change-badge improved">Improved</span><span><strong>3-Axis Multi-Stage Stepped Tool-Holder Clearance:</strong> Supports multi-stage <code>holder_stages</code> (collet nut, arbor, chuck stages) checked radially against tight pockets, slots, and strap clamps.</span></li>
-                <li><span class="change-badge added">Added</span><span><strong>5-Axis Tilted Work-Envelope Travel Check:</strong> Transforms workpiece + riser bounding envelopes through each tilted work plane (A/B/C) and verifies the resulting span fits within the selected 5-axis machine's X/Y/Z travel limits.</span></li>
-                <li><span class="change-badge verified">Verified</span><span>268/268 automated tests passing (0 warnings), 9/9 legacy golden hashes untouched, 55/55 verified machines, and 15/15 built-in examples verified in WebAssembly (0 errors, 0 crashes, 0 gouges).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Chamfer Cone Clearance, 3-Axis Stepped Holders &amp; 5-Axis Tilted Travel Limits:</strong> Models chamfer cone tip-to-floor &amp; upper-cone wall clearance, checks multi-stage <code>holder_stages</code> radially against pockets/slots/clamps, and validates 5-axis tilted workpiece + riser envelopes against machine X/Y/Z travel limits.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>268/268 Rust tests passing (0 warnings), 9/9 legacy golden hashes untouched, 55/55 verified machines, 15/15 built-in examples verified in WebAssembly, and automated Tool Crib + zero-import STEP WASM ABI + deviation analysis tests passing (0 errors, 0 crashes, 0 gouges).</span></li>
               </ul>
               <div class="release-actions">
-                <a class="btn btn-secondary btn-sm" href="./studio.html?example=tailstock_shaft_lathe">Try in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
                 <a class="btn btn-ghost btn-sm" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">GitHub Release</a>
               </div>
             </div>
