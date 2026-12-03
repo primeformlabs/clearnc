@@ -420,6 +420,16 @@ impl Parser {
                                 }
                                 fields.push(("rad".into(), self.parse_expr()?));
                             }
+                            "fillet" => {
+                                self.advance();
+                                self.match_kind(TokenKind::Colon);
+                                fields.push(("fillet".into(), self.parse_expr()?));
+                            }
+                            "chamfer" => {
+                                self.advance();
+                                self.match_kind(TokenKind::Colon);
+                                fields.push(("chamfer".into(), self.parse_expr()?));
+                            }
                             "bulge" => {
                                 self.advance();
                                 self.match_kind(TokenKind::Colon);

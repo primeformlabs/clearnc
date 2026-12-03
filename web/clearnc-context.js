@@ -1940,14 +1940,19 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
           { name: 'dia', defaultVal: '28mm', desc: 'Circumscribed circle diameter for regular n-gon' },
           { name: 'rad', defaultVal: '14mm', desc: 'Circumscribed circle radius for regular n-gon' },
           { name: 'angle', defaultVal: '0deg', desc: 'Rotation angle of regular n-gon' },
+          { name: 'corner_rad', defaultVal: '4mm', desc: 'Uniform corner fillet radius on all straight vertices' },
+          { name: 'corner_chamfer', defaultVal: '2mm', desc: 'Uniform corner chamfer size on all straight vertices' },
+        ],
+        start: [
+          { name: 'fillet', defaultVal: '5mm', desc: 'Auto-blend the closing corner with a tangent fillet radius' },
+          { name: 'chamfer', defaultVal: '2mm', desc: 'Auto-blend the closing corner with an equal-leg chamfer' },
         ],
         line: [
-          { name: 'to', defaultVal: '(50mm, 0mm)', desc: 'Line endpoint XY' },
+          { name: 'fillet', defaultVal: '5mm', desc: 'Auto-blend this corner with a tangent fillet radius' },
+          { name: 'chamfer', defaultVal: '2mm', desc: 'Auto-blend this corner with an equal-leg chamfer' },
         ],
         arc: [
-          { name: 'to', defaultVal: '(50mm, 50mm)', desc: 'Arc endpoint XY' },
           { name: 'rad', defaultVal: '10mm', desc: 'Arc radius' },
-          { name: 'dir', defaultVal: 'ccw', desc: 'Arc direction (ccw or cw)', triggerValues: true },
         ],
       };
       items = makeFieldItems(map[activeKey] || [], new Set());
@@ -1964,11 +1969,11 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
         { kind: 'snippet', name: 'circle (3-pt circumcircle)', badge: 'circle', insertText: 'circle p1: (-15mm, 0mm), p2: (15mm, 0mm), p3: (0mm, 15mm)', description: 'Exact circumcircle through 3 non-collinear points' },
         { kind: 'snippet', name: 'slot (from → to)', badge: 'slot', insertText: 'slot from: (-15mm, 0mm), to: (15mm, 0mm), width: 10mm', description: 'Obround slot from 2 endpoints + width' },
         { kind: 'snippet', name: 'slot (center + length)', badge: 'slot', insertText: 'slot center: (0mm, 0mm), length: 30mm, width: 10mm, angle: 0deg', description: 'Obround slot from center, length, width & angle' },
-        { kind: 'snippet', name: 'polygon (regular hex)', badge: 'polygon', insertText: 'polygon center: (0mm, 0mm), sides: 6, across_flats: 24mm', description: 'Regular n-gon by sides + across_flats (or dia/rad)' },
-        { kind: 'snippet', name: 'polygon (points)', badge: 'polygon', insertText: 'polygon points: [(0mm, 0mm), (60mm, 0mm), (60mm, 40mm), (0mm, 40mm)]', description: 'Closed polygon from explicit XY vertex list' },
-        { kind: 'snippet', name: 'start', badge: 'path', insertText: 'start (0mm, 0mm)', description: 'Start point for custom line/arc contour' },
-        { kind: 'snippet', name: 'line', badge: 'path', insertText: 'line to: (50mm, 0mm)', description: 'Straight line segment to XY' },
-        { kind: 'snippet', name: 'arc', badge: 'path', insertText: 'arc to: (50mm, 50mm), rad: 10mm, dir: ccw', description: 'Circular arc segment to XY' },
+        { kind: 'snippet', name: 'polygon (regular hex)', badge: 'polygon', insertText: 'polygon center: (0mm, 0mm), sides: 6, across_flats: 24mm, corner_rad: 3mm', description: 'Regular n-gon by sides + across_flats with optional corner_rad' },
+        { kind: 'snippet', name: 'polygon (points)', badge: 'polygon', insertText: 'polygon points: [(0mm, 0mm), (60mm, 0mm), (60mm, 40mm), (0mm, 40mm)], corner_rad: 4mm', description: 'Closed polygon from explicit XY vertices with optional corner_rad' },
+        { kind: 'snippet', name: 'start', badge: 'path', insertText: 'start (0mm, 0mm)', description: 'Start point for custom line/arc contour (optional fillet/chamfer)' },
+        { kind: 'snippet', name: 'line', badge: 'path', insertText: 'line to (50mm, 0mm), fillet 5mm', description: 'Straight line segment to XY with optional inline fillet or chamfer' },
+        { kind: 'snippet', name: 'arc', badge: 'path', insertText: 'arc to (50mm, 50mm), rad 10mm ccw', description: 'Circular arc segment to XY' },
       ];
     }
   }

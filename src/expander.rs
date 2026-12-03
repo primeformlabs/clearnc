@@ -277,6 +277,7 @@ impl Expander {
                 let f = self.eval_fields(&it.fields, &self.global_env, None, None, report);
                 items.push(normalize_contour_item(&c.name, &it.kind, f, it.span, report));
             }
+            let items = blend_path_contour_if_needed(&c.name, items, c.span, report);
             contours.insert(
                 c.name.clone(),
                 EvaluatedContour {
@@ -1292,6 +1293,350 @@ fn pt_eval(x: f64, y: f64) -> EvalVal {
     ])
 }
 
+fn pt_bulge_eval(x: f64, y: f64, bulge: f64) -> EvalVal {
+    let rx = (x * 10000.0).round() / 10000.0;
+    let ry = (y * 10000.0).round() / 10000.0;
+    if bulge.abs() > 1e-9 {
+        let rb = (bulge * 1_000_000.0).round() / 1_000_000.0;
+        EvalVal::Tuple(vec![
+            EvalVal::Qty(Quantity::mm(rx)),
+            EvalVal::Qty(Quantity::mm(ry)),
+            EvalVal::Qty(Quantity::count(rb)),
+        ])
+    } else {
+        EvalVal::Tuple(vec![
+            EvalVal::Qty(Quantity::mm(rx)),
+            EvalVal::Qty(Quantity::mm(ry)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ContourCornerBlend {
+    None,
+    Fillet(f64),
+    Chamfer(f64),
+}
+
+/// Convert an explicit 2D arc from `p0` to `p1` with `radius` and `cw` flag into exact DXF bulge.
+fn arc_rad_to_bulge(p0: (f64, f64), p1: (f64, f64), radius: f64, cw: bool) -> Option<f64> {
+    let chord = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    let r = radius.abs();
+    if chord < 1e-9 || r < chord * 0.5 - 1e-4 {
+        return None;
+    }
+    let half_minor = (chord / (2.0 * r.max(chord * 0.5))).clamp(-1.0, 1.0).asin();
+    let sweep_mag = if radius < 0.0 {
+        2.0 * std::f64::consts::PI - 2.0 * half_minor
+    } else {
+        2.0 * half_minor
+    };
+    let signed_sweep = if cw { -sweep_mag } else { sweep_mag };
+    Some((signed_sweep * 0.25).tan())
+}
+
+/// Apply tangent corner fillets and/or equal-leg chamfers to a closed loop of 2D vertices
+/// `(x, y, outgoing_bulge, corner_blend)`. Returns exact bulged vertices `(x, y, bulge)` so
+/// downstream milling emits true G02/G03 arcs, CAD solids, voxels, and profile overlays.
+fn blend_closed_loop_vertices(
+    contour_name: &str,
+    raw_verts: &[(f64, f64, f64, ContourCornerBlend)],
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) -> Option<Vec<(f64, f64, f64)>> {
+    // Dedup consecutive coincident points; if closing point equals start, merge its blend onto vertex 0.
+    let mut verts: Vec<(f64, f64, f64, ContourCornerBlend)> = Vec::with_capacity(raw_verts.len());
+    for &(x, y, b, bl) in raw_verts {
+        if let Some(last) = verts.last_mut() {
+            if (x - last.0).hypot(y - last.1) <= 1e-5 {
+                if last.3 == ContourCornerBlend::None && bl != ContourCornerBlend::None {
+                    last.3 = bl;
+                }
+                if b.abs() > 1e-9 {
+                    last.2 = b;
+                }
+                continue;
+            }
+        }
+        verts.push((x, y, b, bl));
+    }
+    while verts.len() > 1 {
+        let first = verts[0];
+        let last = *verts.last().unwrap();
+        if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-5 {
+            let popped = verts.pop().unwrap();
+            if verts[0].3 == ContourCornerBlend::None && popped.3 != ContourCornerBlend::None {
+                verts[0].3 = popped.3;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let n = verts.len();
+    if n < 3 {
+        report.add_error(
+            "CNC-G01",
+            "degenerate_contour_blend",
+            format!("Contour '{contour_name}' requires at least 3 distinct corners for fillet/chamfer blending (got {n})."),
+            Some(span),
+            None,
+            None,
+            None,
+        );
+        return None;
+    }
+
+    let mut edge_len = vec![0.0_f64; n];
+    let mut edge_dir = vec![(0.0_f64, 0.0_f64); n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let dx = verts[j].0 - verts[i].0;
+        let dy = verts[j].1 - verts[i].1;
+        let l = dx.hypot(dy);
+        edge_len[i] = l;
+        if l > 1e-9 {
+            edge_dir[i] = (dx / l, dy / l);
+        }
+    }
+
+    // Per-corner computed trim distance `d` along incoming & outgoing straight edges, and arc bulge.
+    let mut trim_d = vec![0.0_f64; n];
+    let mut arc_bulge = vec![0.0_f64; n];
+
+    for i in 0..n {
+        let blend = verts[i].3;
+        if blend == ContourCornerBlend::None {
+            continue;
+        }
+        let prev = (i + n - 1) % n;
+        let incoming_straight = verts[prev].2.abs() <= 1e-9;
+        let outgoing_straight = verts[i].2.abs() <= 1e-9;
+        if !incoming_straight || !outgoing_straight {
+            report.add_error(
+                "CNC-G01",
+                "contour_blend_on_arc",
+                format!("Contour '{contour_name}' corner {} cannot apply inline fillet/chamfer where an adjacent segment is already an arc.", i + 1),
+                Some(span),
+                None,
+                None,
+                Some("Use fillet/chamfer on straight line corners, or specify explicit arc tangent endpoints."),
+            );
+            return None;
+        }
+        let u_in = edge_dir[prev];
+        let u_out = edge_dir[i];
+        let cross = u_in.0 * u_out.1 - u_in.1 * u_out.0;
+        let dot = (u_in.0 * u_out.0 + u_in.1 * u_out.1).clamp(-1.0, 1.0);
+        let theta = cross.atan2(dot); // signed turn angle in (-PI, PI)
+        if theta.abs() < 1e-4 || (std::f64::consts::PI - theta.abs()).abs() < 1e-4 {
+            // Collinear or 180-deg reversal: no corner to blend.
+            continue;
+        }
+        match blend {
+            ContourCornerBlend::Fillet(r) => {
+                if r <= 0.0 {
+                    continue;
+                }
+                trim_d[i] = r * (theta.abs() * 0.5).tan();
+                arc_bulge[i] = (theta * 0.25).tan();
+            }
+            ContourCornerBlend::Chamfer(c) => {
+                if c <= 0.0 {
+                    continue;
+                }
+                trim_d[i] = c;
+                arc_bulge[i] = 0.0;
+            }
+            ContourCornerBlend::None => {}
+        }
+    }
+
+    // Validate that adjacent corner trims fit cleanly on every edge without overlapping.
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let need = trim_d[i] + trim_d[j];
+        if need > edge_len[i] + 1e-4 {
+            report.add_error(
+                "CNC-G01",
+                "contour_fillet_too_large",
+                format!(
+                    "Contour '{contour_name}' fillet/chamfer trim ({need:.3}mm total) exceeds edge {} length ({:.3}mm).",
+                    i + 1,
+                    edge_len[i]
+                ),
+                Some(span),
+                None,
+                None,
+                Some("Reduce the fillet radius or chamfer size so adjacent corner blends fit along the edge."),
+            );
+            return None;
+        }
+    }
+
+    // Emit trimmed tangent vertices + bulges, collapsing zero-length spans where two blends meet.
+    let mut raw_out: Vec<(f64, f64, f64)> = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let (px, py, orig_b, _) = verts[i];
+        let d = trim_d[i];
+        if d > 1e-6 {
+            let prev = (i + n - 1) % n;
+            let u_in = edge_dir[prev];
+            let u_out = edge_dir[i];
+            let t1 = (px - d * u_in.0, py - d * u_in.1);
+            let t2 = (px + d * u_out.0, py + d * u_out.1);
+            raw_out.push((t1.0, t1.1, arc_bulge[i]));
+            raw_out.push((t2.0, t2.1, 0.0));
+        } else {
+            raw_out.push((px, py, orig_b));
+        }
+    }
+
+    // Merge consecutive coincident vertices (keeping the second vertex's outgoing bulge).
+    let mut out: Vec<(f64, f64, f64)> = Vec::with_capacity(raw_out.len());
+    for v in raw_out {
+        if let Some(last) = out.last_mut() {
+            if (v.0 - last.0).hypot(v.1 - last.1) <= 1e-5 {
+                last.2 = v.2;
+                continue;
+            }
+        }
+        out.push(v);
+    }
+    while out.len() > 2 {
+        let first = out[0];
+        let last = *out.last().unwrap();
+        if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-5 {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+
+    (out.len() >= 2).then_some(out)
+}
+
+/// If a `start` / `line` / `arc` contour carries any inline `fillet` or `chamfer` modifiers,
+/// blend its corners into an exact bulged `polygon` contour item.
+fn blend_path_contour_if_needed(
+    contour_name: &str,
+    items: Vec<EvaluatedContourItem>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) -> Vec<EvaluatedContourItem> {
+    if items.is_empty()
+        || !items
+            .iter()
+            .all(|it| matches!(it.kind.as_str(), "start" | "line" | "arc"))
+    {
+        return items;
+    }
+    let has_blend = items
+        .iter()
+        .any(|it| it.fields.contains_key("fillet") || it.fields.contains_key("chamfer"));
+    if !has_blend {
+        return items;
+    }
+
+    let mut verts: Vec<(f64, f64, f64, ContourCornerBlend)> = Vec::with_capacity(items.len());
+    for it in &items {
+        let Some((x, y)) = eval_xy_opt(it.fields.get("point")) else {
+            continue;
+        };
+        let fillet = eval_num_opt(it.fields.get("fillet"));
+        let chamfer = eval_num_opt(it.fields.get("chamfer"));
+        if fillet.is_some() && chamfer.is_some() {
+            report.add_error(
+                "CNC-G01",
+                "contour_conflicting_blend",
+                format!("Contour '{contour_name}' cannot specify both 'fillet' and 'chamfer' on the same corner."),
+                Some(span),
+                None,
+                None,
+                Some("Choose either 'fillet' or 'chamfer' for each corner."),
+            );
+            return items;
+        }
+        if let Some(f) = fillet {
+            if f <= 0.0 {
+                report.add_error(
+                    "CNC-G01",
+                    "invalid_contour_fillet",
+                    format!("Contour '{contour_name}' fillet radius must be positive (got {f}mm)."),
+                    Some(span),
+                    None,
+                    None,
+                    None,
+                );
+                return items;
+            }
+        }
+        if let Some(c) = chamfer {
+            if c <= 0.0 {
+                report.add_error(
+                    "CNC-G01",
+                    "invalid_contour_chamfer",
+                    format!("Contour '{contour_name}' chamfer size must be positive (got {c}mm)."),
+                    Some(span),
+                    None,
+                    None,
+                    None,
+                );
+                return items;
+            }
+        }
+        let blend = if let Some(f) = fillet {
+            ContourCornerBlend::Fillet(f)
+        } else if let Some(c) = chamfer {
+            ContourCornerBlend::Chamfer(c)
+        } else {
+            ContourCornerBlend::None
+        };
+
+        // If this segment is an explicit `arc`, assign its exact DXF bulge to the PREVIOUS vertex.
+        if it.kind == "arc" {
+            if let Some(prev) = verts.last_mut() {
+                let b = if let Some(bulge_v) = eval_num_opt(it.fields.get("bulge")) {
+                    Some(bulge_v)
+                } else if let Some(r) = eval_num_opt(it.fields.get("rad")) {
+                    let cw = it
+                        .fields
+                        .get("direction")
+                        .and_then(EvalVal::as_str)
+                        .is_none_or(|d| d != "ccw");
+                    arc_rad_to_bulge((prev.0, prev.1), (x, y), r, cw)
+                } else {
+                    None
+                };
+                if let Some(bv) = b {
+                    prev.2 = bv;
+                }
+            }
+        }
+
+        verts.push((x, y, 0.0, blend));
+    }
+
+    if let Some(blended) = blend_closed_loop_vertices(contour_name, &verts, span, report) {
+        let mut out_fields = HashMap::new();
+        out_fields.insert(
+            "points".into(),
+            EvalVal::List(
+                blended
+                    .into_iter()
+                    .map(|(x, y, b)| pt_bulge_eval(x, y, b))
+                    .collect(),
+            ),
+        );
+        vec![EvaluatedContourItem {
+            kind: "polygon".into(),
+            fields: out_fields,
+        }]
+    } else {
+        items
+    }
+}
+
 fn rotated_rect_points(cx: f64, cy: f64, w: f64, h: f64, corner_rad: f64, angle_rad: f64) -> Vec<(f64, f64)> {
     let hx = w / 2.0;
     let hy = h / 2.0;
@@ -1718,6 +2063,83 @@ fn normalize_contour_item(
                             })
                             .collect();
                         fields.insert("points".into(), EvalVal::List(pts));
+                    }
+                }
+            }
+            // Apply optional uniform `corner_rad` or `corner_chamfer` across all straight polygon corners.
+            let corner_rad = eval_num_opt(fields.get("corner_rad"));
+            let corner_chamfer = eval_num_opt(fields.get("corner_chamfer"));
+            if corner_rad.is_some() && corner_chamfer.is_some() {
+                report.add_error(
+                    "CNC-G01",
+                    "contour_conflicting_blend",
+                    format!("Contour '{contour_name}' polygon cannot specify both 'corner_rad' and 'corner_chamfer'."),
+                    Some(span),
+                    None,
+                    None,
+                    Some("Use either 'corner_rad' or 'corner_chamfer' on a polygon."),
+                );
+            } else if let Some(blend) = match (corner_rad, corner_chamfer) {
+                (Some(r), None) if r > 1e-6 => Some(ContourCornerBlend::Fillet(r)),
+                (Some(r), None) if r < 0.0 => {
+                    report.add_error(
+                        "CNC-G01",
+                        "invalid_contour_fillet",
+                        format!("Contour '{contour_name}' polygon corner_rad must be non-negative (got {r}mm)."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                    None
+                }
+                (None, Some(c)) if c > 1e-6 => Some(ContourCornerBlend::Chamfer(c)),
+                (None, Some(c)) if c < 0.0 => {
+                    report.add_error(
+                        "CNC-G01",
+                        "invalid_contour_chamfer",
+                        format!("Contour '{contour_name}' polygon corner_chamfer must be non-negative (got {c}mm)."),
+                        Some(span),
+                        None,
+                        None,
+                        None,
+                    );
+                    None
+                }
+                _ => None,
+            } {
+                if let Some(EvalVal::List(pts)) = fields.get("points") {
+                    let mut raw_verts: Vec<(f64, f64, f64, ContourCornerBlend)> = Vec::with_capacity(pts.len());
+                    for p in pts {
+                        if let EvalVal::Tuple(t) = p {
+                            if t.len() >= 2 {
+                                if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
+                                    let b = t.get(2).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
+                                    raw_verts.push((x.value, y.value, b, blend));
+                                }
+                            }
+                        }
+                    }
+                    // Only blend corners whose adjacent edges are straight lines.
+                    let m = raw_verts.len();
+                    for i in 0..m {
+                        let prev = (i + m - 1) % m;
+                        if raw_verts[prev].2.abs() > 1e-9 || raw_verts[i].2.abs() > 1e-9 {
+                            raw_verts[i].3 = ContourCornerBlend::None;
+                        }
+                    }
+                    if let Some(blended) = blend_closed_loop_vertices(contour_name, &raw_verts, span, report) {
+                        fields.insert(
+                            "points".into(),
+                            EvalVal::List(
+                                blended
+                                    .into_iter()
+                                    .map(|(x, y, b)| pt_bulge_eval(x, y, b))
+                                    .collect(),
+                            ),
+                        );
+                        fields.remove("corner_rad");
+                        fields.remove("corner_chamfer");
                     }
                 }
             }
