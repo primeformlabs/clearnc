@@ -18,7 +18,12 @@ import {
   exportToolCribJson,
   importToolCribJson,
 } from './clearnc-tooling.js?v=0.17.0';
-import { downloadTextFile } from './clearnc-workspace.js?v=0.17.0';
+import {
+  downloadTextFile,
+  DEFAULT_STEP_PROVIDER_URL,
+  DESIGN2CNC_REPO_URL,
+  DESIGN2CNC_SITE_URL,
+} from './clearnc-workspace.js?v=0.17.0';
 import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.17.0';
 import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.17.0';
 
@@ -686,18 +691,19 @@ export function openToolsAndSetupModal(
         }
 
         <div class="tc-section-card">
-          <div class="tc-section-head">Option 1 &mdash; External HTTPS WebAssembly Provider URL</div>
-          <p class="tc-hint">Point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI (<code>alloc</code>, <code>free</code>, <code>result_ptr</code>, <code>result_len</code>, <code>step_to_nc_eval</code>). Strictly lazy-loaded on first STEP import.</p>
+          <div class="tc-section-head">Option 1 &mdash; Design2CNC (Official Open-Source STEP &rarr; ClearNC Engine) or Custom HTTPS URL</div>
+          <p class="tc-hint">Powered by <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer"><strong>Design2CNC</strong></a> (MIT open-source by <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer">Design2Order</a>), or point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI (<code>alloc</code>, <code>free</code>, <code>result_ptr</code>, <code>result_len</code>, <code>step_to_nc_eval</code>). Strictly lazy-loaded on first STEP import.</p>
           <div class="tc-inline-row">
-            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm" />
+            <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="${DEFAULT_STEP_PROVIDER_URL}" />
             <button type="button" class="btn btn-primary" data-prov-action="save-url">Save URL</button>
             <button type="button" class="btn" data-prov-action="save-verify-url"${verifyingProvider ? ' disabled' : ''}>Save &amp; Verify</button>
+            <button type="button" class="btn" data-prov-action="use-design2cnc">Use Design2CNC Default</button>
           </div>
         </div>
 
         <div class="tc-section-card">
-          <div class="tc-section-head">Option 2 &mdash; Load Local <code>.wasm</code> Binary from Disk (100% Local)</div>
-          <p class="tc-hint">Select a local STEP-to-ClearNC <code>.wasm</code> module directly from your machine. It executes strictly inside an isolated browser Web Worker and is never uploaded to any server.</p>
+          <div class="tc-section-head">Option 2 &mdash; Load Local <code>design2cnc.wasm</code> Binary from Disk (100% Local)</div>
+          <p class="tc-hint">Select a local <code>design2cnc.wasm</code> (or custom STEP-to-ClearNC <code>.wasm</code>) module directly from your machine. It executes strictly inside an isolated browser Web Worker and is never uploaded to any server.</p>
           <div class="tc-inline-row" style="justify-content:space-between;flex-wrap:wrap;">
             <label class="tc-check-label">
               <input type="checkbox" data-el="prov-cache-local"${cfg.cacheLocalWasm !== false ? ' checked' : ''} />
@@ -1158,6 +1164,12 @@ export function openToolsAndSetupModal(
             providerVerifyMsg = { kind: 'ok', text: `Saved provider URL (lazy-loaded on first STEP import).` };
             render();
           }
+        } else if (act === 'use-design2cnc') {
+          if (urlInput) urlInput.value = DEFAULT_STEP_PROVIDER_URL;
+          await workspace.saveStepProviderConfig({ mode: 'url', url: DEFAULT_STEP_PROVIDER_URL });
+          notifyChange('step_provider');
+          providerVerifyMsg = { kind: 'ok', text: 'Configured official Design2CNC WebAssembly provider (lazy-loaded on first STEP import).' };
+          render();
         } else if (act === 'verify') {
           await runVerify();
         } else if (act === 'pick-wasm') {

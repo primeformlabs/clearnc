@@ -1724,31 +1724,74 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Load initial source if embedder hasn't already set one
     if (!this.source.trim()) {
-      let requestedId = null;
+      // Support client-side CLI launch via `#cnc=<base64url>&title=<name>` (e.g. `design2cnc compile --studio`).
+      // Hash fragments never leave the browser and are cleared immediately after loading.
+      let hashProgram = null;
       try {
-        requestedId = new URLSearchParams(window.location.search).get('example');
-      } catch (_e) { /* ignore malformed URL */ }
+        const rawHash = (window.location.hash || '').replace(/^#/, '');
+        if (rawHash && rawHash.includes('cnc=')) {
+          const hp = new URLSearchParams(rawHash);
+          const b64 = hp.get('cnc');
+          if (b64) {
+            const norm = b64.replace(/-/g, '+').replace(/_/g, '/');
+            const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+            const bin = atob(norm + pad);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const decoded = new TextDecoder('utf-8').decode(bytes);
+            if (decoded && decoded.trim()) {
+              hashProgram = {
+                title: (hp.get('title') || 'design2cnc_part').trim(),
+                source: decoded,
+              };
+            }
+          }
+        }
+      } catch (_e) { /* ignore malformed hash */ }
 
-      let explicitExample = null;
-      if (requestedId) {
-        const cleanReq = requestedId.trim().replace(/\.cnc$/i, '');
-        explicitExample =
-          this.examples.find((e) => e.id === requestedId || e.id === cleanReq || e.id.replace(/\.cnc$/i, '') === cleanReq) ||
-          this.examples.find((e) => e.id.includes(cleanReq)) ||
-          null;
-      }
-
-      if (explicitExample) {
-        this.loadExample(explicitExample.id);
-      } else if (this.workspace.getActiveTabId()) {
-        await this._activateWorkspaceFile(this.workspace.getActiveTabId());
+      if (hashProgram) {
+        try {
+          const fileName = hashProgram.title.endsWith('.cnc')
+            ? hashProgram.title
+            : `${hashProgram.title}.cnc`;
+          const created = await this.workspace.createFile({
+            name: fileName,
+            source: hashProgram.source,
+          });
+          await this._activateWorkspaceFile(created.id);
+        } catch (_e) {
+          this.setSource(hashProgram.source, { compile: true });
+        }
+        try {
+          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        } catch (_e) { /* ignore history restrictions */ }
       } else {
-        const preferred =
-          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
-        if (preferred) {
-          this.loadExample(preferred.id);
+        let requestedId = null;
+        try {
+          requestedId = new URLSearchParams(window.location.search).get('example');
+        } catch (_e) { /* ignore malformed URL */ }
+
+        let explicitExample = null;
+        if (requestedId) {
+          const cleanReq = requestedId.trim().replace(/\.cnc$/i, '');
+          explicitExample =
+            this.examples.find((e) => e.id === requestedId || e.id === cleanReq || e.id.replace(/\.cnc$/i, '') === cleanReq) ||
+            this.examples.find((e) => e.id.includes(cleanReq)) ||
+            null;
+        }
+
+        if (explicitExample) {
+          this.loadExample(explicitExample.id);
+        } else if (this.workspace.getActiveTabId()) {
+          await this._activateWorkspaceFile(this.workspace.getActiveTabId());
         } else {
-          this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+          const preferred =
+            this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+          if (preferred) {
+            this.loadExample(preferred.id);
+          } else {
+            this.setSource(NEW_TEMPLATES.mill_3axis, { compile: true });
+          }
         }
       }
     } else {

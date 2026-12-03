@@ -1,6 +1,15 @@
 # ClearNC Studio — External STEP-to-ClearNC WASM Provider ABI & Contract
 
-ClearNC Studio supports importing `.step` / `.stp` 3D CAD models through a **pluggable, lazy-loaded external WebAssembly provider**. No STEP-to-CAM kernel is bundled inside `primeformlabs/clearnc`; any open-source, commercial, or self-hosted WebAssembly module implementing the zero-import C-ABI and JSON contract below plugs directly into ClearNC Studio.
+ClearNC Studio supports importing `.step` / `.stp` 3D CAD models through a **pluggable, lazy-loaded external WebAssembly provider**. The official open-source provider is **[Design2CNC](https://github.com/primeformlabs/design2cnc)** (MIT-licensed, by [Design2Order](https://design2order.in)), which compiles pure-Rust SolidCore B-Rep recognition, 3-axis milling CAM, and 2-axis lathe CAM into a zero-import `design2cnc.wasm` binary. No STEP-to-CAM kernel is bundled inside `primeformlabs/clearnc`; any open-source, commercial, or self-hosted WebAssembly module implementing the zero-import C-ABI and JSON contract below plugs directly into ClearNC Studio.
+
+### Direct CLI → Studio Launch (`#cnc=...`)
+CLI tools such as `design2cnc compile part.step --studio` can open a generated `.cnc` program directly inside ClearNC Studio using a strictly client-side URL hash fragment (never sent to any server):
+
+```text
+https://primeformlabs.github.io/clearnc/studio.html#cnc=<base64url-utf8-clearnc>&title=<part_name>
+```
+
+ClearNC Studio decodes the program into the local browser workspace, compiles and simulates it in 3D immediately, and clears the hash via `history.replaceState`.
 
 ---
 
