@@ -12,11 +12,11 @@ import {
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
-} from './clearnc-cad.js?v=0.16.0';
+} from './clearnc-cad.js?v=0.17.0';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.16.0';
+} from './clearnc-step-preview.js?v=0.17.0';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));

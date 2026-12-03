@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.16.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.17.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.16.0</span>
+        <span class="brand-tag">v0.17.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.16.0
+            Release Notes &middot; ClearNC v0.17.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 18 of 18 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 19 of 19 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.16.0 (LATEST): Process Health & Parameter Tuner, Visual Diagnostics, Profile Overlays, Drag-and-Drop & Two-Sided Voxel Carryover ===== -->
-          <article id="v0.16.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.17.0 (LATEST): Lathe Hex Bar Stock, Interactive Visual Part Orienter, Plain-English 6-Sided Flips, Layout Toggle & Deflection-Aware Auto-Tune ===== -->
+          <article id="v0.17.0" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Hex Bar Turning, Visual Part Orienter &amp; Deflection-Aware Tuning</span>
+                  <h2>Lathe Hex Bar Stock, Interactive 3D Part Orienter, Plain-English 6-Sided Flips, Code / Both / Visual Toggle &amp; Deflection-Aware Auto-Tune</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Hexagonal Bar Stock (<code>hex_bar</code>) for Lathe &amp; Mill-Turn:</strong> Declare raw hex stock via <code>across_flats</code> (or <code>across_corners</code>) with 3-jaw chuck &amp; <code>collet_hex</code> gripping on the flats, automatic across-corners clearance safety, exact hex beam stiffness, and true 6-sided 3D cutaway visualization transitioning smoothly into turned cylindrical journals.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Interactive Visual Part Orienter &amp; Plain-English 6-Sided Flips:</strong> Standardized all 10 human-readable setup flip moves (<code>flip_front_to_back</code>, <code>flip_left_to_right</code>, <code>stand_right_up</code>, <code>stand_left_up</code>, <code>stand_front_up</code>, <code>stand_back_up</code>, <code>turn_90_cw</code>, <code>turn_90_ccw</code>, <code>turn_180</code>, <code>none</code>) with full legacy alias compatibility, plus a live 3D vise orienter in Studio that lets you tumble your machined part and write the matching <code>axis</code> &amp; <code>flip</code> directly into your setup.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong><code>Code | Both | Visual</code> Workspace Layout Toggle:</strong> Switch effortlessly between full-width editor, side-by-side split, or full-width 3D/2D visualization &amp; health panels with automatic canvas resizing and saved preference.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Facing Deflection Physics &amp; Deflection-Aware Auto-Tune:</strong> Initial lathe facing now evaluates shaft stiffness against the actual unmachined raw bar diameter and axial-dominant facing load; Safe / Balanced / Fast presets and Auto-Tune actively clamp Depth of Cut / Stepdown first and Feed second to bring both lathe and milling deflection into the green zone.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full Rust test suite (all unit + integration tests including dedicated hex-bar, 6-sided flip, and deflection Auto-Tune suites) and Web CI passed across all 55 machines and 15 built-in examples with 0 errors, 0 crashes, and 0 gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try Visual Orienter <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=tailstock_shaft_lathe">Try Lathe in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.16.0: Process Health & Parameter Tuner, Visual Diagnostics, Profile Overlays, Drag-and-Drop & Two-Sided Voxel Carryover ===== -->
+          <article id="v0.16.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
@@ -139,7 +171,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Process Health, Visual Diagnostics &amp; Two-Sided Voxels</span>
+                  <span class="release-kicker">Process Health, Visual Diagnostics &amp; Two-Sided Voxels</span>
                   <h2>Process Health &amp; Parameter Tuner, 2D/3D Visual Clash Overlays, Profile Outlines, Drag-and-Drop &amp; Two-Sided 3-Axis Voxel Carryover</h2>
                 </div>
               </div>
@@ -1034,7 +1066,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.16.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.17.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1049,6 +1081,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.16.0"></script>
+  <script src="./landing.js?v=0.17.0"></script>
 </body>
 </html>
