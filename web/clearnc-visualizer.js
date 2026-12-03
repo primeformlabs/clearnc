@@ -4410,8 +4410,10 @@ export class ClearNCVisualizer {
     const zBinsPre = L.z_bins || [];
     const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
     const initIdArr = Array.isArray(L.initial_id_r) ? L.initial_id_r : null;
+    const wpSource = L.workpiece_source || null;
     const hasCarriedBlank =
       this.setupIdx > 0 &&
+      wpSource !== 'stock' &&
       Boolean(initOdArr) &&
       initOdArr.some((r) => r < stockR - 0.1) &&
       initOdArr.some((r) => r > 0.05);
@@ -4516,7 +4518,8 @@ export class ClearNCVisualizer {
         ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
         ctx.font = '10.5px monospace';
         const sy = toY(Math.max(maxCarriedOd, jawSeatR));
-        ctx.fillText(`Op ${setup.setup_index} Blank Ø${(maxCarriedOd * 2).toFixed(1)}mm`, toX(jawZ1) + 6, sy - 6);
+        const carriedKind = wpSource === 'remaining_stock' ? 'Remaining Stock' : 'Parted Blank';
+        ctx.fillText(`Op ${setup.setup_index} ${carriedKind} Ø${(maxCarriedOd * 2).toFixed(1)}mm`, toX(jawZ1) + 6, sy - 6);
       } else {
         const sx = toX(L.z_min_mm);
         const sw = toX(L.z_max_mm) - sx;
@@ -4528,9 +4531,14 @@ export class ClearNCVisualizer {
         ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
         ctx.font = '10.5px monospace';
         // Position cleanly to the right of the jaw face so it never overlaps CHUCK JAWS
-        const rawLabel = isHex
+        const baseRawLabel = isHex
           ? `HEX ${L.stock_across_flats_mm.toFixed(1)}mm AF (Ø${L.stock_dia_mm.toFixed(1)} AC)`
           : `Raw Ø${L.stock_dia_mm.toFixed(1)}mm`;
+        const rawLabel = wpSource === 'remaining_stock'
+          ? `Op ${setup.setup_index} Remaining Stock Ø${L.stock_dia_mm.toFixed(1)}mm`
+          : wpSource === 'stock'
+            ? `Op ${setup.setup_index} ${baseRawLabel}`
+            : baseRawLabel;
         ctx.fillText(rawLabel, toX(jawZ1) + 6, sy - 6);
       }
       ctx.restore();
@@ -4708,7 +4716,7 @@ export class ClearNCVisualizer {
 
       // Clean grip length & chuck stick-out dimension callouts beneath lower jaw
       const dimY = toY(-jawOuterR) + 16;
-      const stickOutMm = (this.setupIdx > 0 || !Number.isFinite(L.stick_out_mm))
+      const stickOutMm = (this.setupIdx > 0 && wpSource !== 'stock') || !Number.isFinite(L.stick_out_mm)
         ? Math.max(0, (L.z_max_mm || 0) - jawZ1)
         : L.stick_out_mm;
       const drawDimSpan = (xA, xB, y, label, col) => {

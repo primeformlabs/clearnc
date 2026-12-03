@@ -100,7 +100,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
-    "riser_height", "from_setup", "flip", "flipped", "pins", "keep_out",
+    "riser_height", "from_setup", "workpiece", "flip", "flipped", "pins", "keep_out",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
     "clamp_on_dia", "part_length", "size", "vise_stop_x", "soft_jaw_contour",
@@ -385,13 +385,87 @@ pub fn validate_program_for_machine(
     }
 }
 
+/// Which physical piece of material a subsequent lathe setup continues on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheWorkpieceMode {
+    /// Carry over the parted-off (or machined) workpiece from `from_setup` (default on Setup 2+).
+    Parted,
+    /// Start from fresh raw bar stock defined in `stock { ... }` (e.g. bar pull / next component).
+    Stock,
+    /// Continue on the remaining bar stub still clamped in the chuck behind the parting kerf.
+    RemainingStock,
+}
+
+impl LatheWorkpieceMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Parted => "parted",
+            Self::Stock => "stock",
+            Self::RemainingStock => "remaining_stock",
+        }
+    }
+}
+
+/// Parse an explicit `workholding.workpiece` value on a lathe setup.
+/// Returns `Ok(None)` when omitted, `Ok(Some(mode))` when valid, or `Err(raw)` when invalid.
+pub(crate) fn parse_lathe_workpiece_mode(
+    setup: &ExpandedSetup,
+) -> Result<Option<LatheWorkpieceMode>, String> {
+    let Some(val) = setup.workholding.get("workpiece") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "parted" | "parted_part" | "parted_material" | "part" => {
+            Ok(Some(LatheWorkpieceMode::Parted))
+        }
+        "stock" | "raw_stock" | "fresh_stock" | "bar_stock" => {
+            Ok(Some(LatheWorkpieceMode::Stock))
+        }
+        "remaining_stock" | "remaining_bar" | "bar_remnant" | "remnant" => {
+            Ok(Some(LatheWorkpieceMode::RemainingStock))
+        }
+        _ => Err(raw.to_string()),
+    }
+}
+
+/// Resolve the effective lathe workpiece mode for a setup (defaults to `Stock` on Setup 1,
+/// and `Parted` on Setup 2+).
+pub(crate) fn resolve_lathe_workpiece_mode(setup: &ExpandedSetup) -> LatheWorkpieceMode {
+    match parse_lathe_workpiece_mode(setup) {
+        Ok(Some(m)) => m,
+        _ => {
+            if setup.index <= 1 {
+                LatheWorkpieceMode::Stock
+            } else {
+                LatheWorkpieceMode::Parted
+            }
+        }
+    }
+}
+
 /// Whether a lathe setup flips the workpiece end-for-end (180°) relative to the prior setup.
 pub(crate) fn lathe_setup_flipped(setup: &ExpandedSetup) -> bool {
-    setup
-        .workholding
-        .get("flipped")
-        .and_then(EvalVal::as_bool)
-        .unwrap_or(setup.index > 1)
+    if matches!(
+        parse_lathe_workpiece_mode(setup),
+        Ok(Some(LatheWorkpieceMode::Stock | LatheWorkpieceMode::RemainingStock))
+    ) {
+        return false;
+    }
+    if let Some(b) = setup.workholding.get("flipped").and_then(EvalVal::as_bool) {
+        return b;
+    }
+    if let Some(fl) = setup.workholding.get("flip").and_then(EvalVal::as_str) {
+        let norm = fl.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "none" | "same" | "keep" | "false" | "") {
+            return false;
+        }
+        return true;
+    }
+    setup.index > 1
 }
 
 /// Infer the finished axial flip length `L_fin` (mm) between `prev_setup` and `cur_setup`
@@ -621,6 +695,31 @@ impl LatheBoreProfile {
                 z_hi: -flip_len - seg.z_lo,
                 dia_at_lo: seg.dia_at_hi,
                 dia_at_hi: seg.dia_at_lo,
+            })
+            .collect();
+        Self {
+            base_dia: self.base_dia,
+            cuts,
+        }
+    }
+
+    /// Retain only bore segments that extended deeper than `remnant_face_z` (behind the parting kerf)
+    /// and re-zero them so `remnant_face_z` becomes `Z = 0` in the next setup.
+    fn shift_for_remaining_bar(&self, remnant_face_z: f64) -> Self {
+        let cuts = self
+            .cuts
+            .iter()
+            .filter_map(|seg| {
+                if seg.z_lo >= remnant_face_z - 1e-6 {
+                    return None;
+                }
+                let clipped_hi = seg.z_hi.min(remnant_face_z);
+                Some(BoreSegment {
+                    z_lo: seg.z_lo - remnant_face_z,
+                    z_hi: clipped_hi - remnant_face_z,
+                    dia_at_lo: seg.dia_at_lo,
+                    dia_at_hi: seg.dia_at_hi,
+                })
             })
             .collect();
         Self {
@@ -3567,25 +3666,131 @@ fn validate_lathe(
             .and_then(EvalVal::as_qty)
             .map(|q| q.value.round() as usize)
             .or_else(|| if setup.index > 1 { Some(setup.index - 1) } else { None });
-        let prev_setup_bore = from_setup_idx.and_then(|k| finished_lathe_bores.get(&k));
+        let wp_mode = match parse_lathe_workpiece_mode(setup) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                if setup.index <= 1 {
+                    LatheWorkpieceMode::Stock
+                } else {
+                    LatheWorkpieceMode::Parted
+                }
+            }
+            Err(bad) => {
+                report.add_error(
+                    "CNC-L22",
+                    "invalid_workholding_workpiece",
+                    format!(
+                        "Unsupported workholding.workpiece '{bad}'. Use 'parted', 'stock', or 'remaining_stock'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set workpiece: parted (parted-off piece), stock (fresh bar stock), or remaining_stock (bar stub left in chuck)."),
+                );
+                if setup.index <= 1 {
+                    LatheWorkpieceMode::Stock
+                } else {
+                    LatheWorkpieceMode::Parted
+                }
+            }
+        };
+        if matches!(wp_mode, LatheWorkpieceMode::Stock | LatheWorkpieceMode::RemainingStock) {
+            let explicit_flip = setup
+                .workholding
+                .get("flipped")
+                .and_then(EvalVal::as_bool)
+                .unwrap_or(false)
+                || setup
+                    .workholding
+                    .get("flip")
+                    .and_then(EvalVal::as_str)
+                    .is_some_and(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "none" | "same" | "keep" | "false"));
+            if explicit_flip {
+                report.add_warning(
+                    "CNC-L23",
+                    "lathe_workpiece_ignores_flip",
+                    format!(
+                        "workholding.workpiece '{}' continues on bar stock, so flip/flipped is ignored.",
+                        wp_mode.as_str()
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Use workpiece: parted to flip and re-chuck the parted-off piece, or remove flip/flipped when continuing on stock."),
+                );
+            }
+        }
+        let raw_prev_setup_bore = from_setup_idx.and_then(|k| finished_lathe_bores.get(&k));
+        let prev_part_off_info: Option<(f64, f64)> = raw_prev_setup_bore.and_then(|(ps, _)| {
+            for st in &ps.steps {
+                for op in &st.ops {
+                    if op.kind == "part_off" {
+                        if let Some(pz) = q_val(op.fields.get("at_z"), &[Dimension::Length])
+                            .or_else(|| q_val(op.fields.get("z"), &[Dimension::Length]))
+                        {
+                            let t_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                            let bw = prog
+                                .tools
+                                .get(t_name)
+                                .and_then(|tf| q_val(tf.get("width"), &[Dimension::Length]))
+                                .unwrap_or(3.0);
+                            return Some((pz, bw));
+                        }
+                    }
+                }
+            }
+            None
+        });
+        let prev_had_part_off = prev_part_off_info.is_some()
+            || raw_prev_setup_bore.is_some_and(|(ps, _)| {
+                ps.steps.iter().any(|st| st.ops.iter().any(|op| op.kind == "part_off"))
+            });
+        if wp_mode == LatheWorkpieceMode::RemainingStock && setup.index > 1 && !prev_had_part_off {
+            report.add_warning(
+                "CNC-L24",
+                "lathe_remaining_stock_without_part_off",
+                "workholding.workpiece 'remaining_stock' requested, but the referenced setup has no part_off operation; continuing on bar stock.",
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some("Add a part_off step in the prior setup, or switch workpiece to 'stock' or 'parted'."),
+            );
+        }
+        let prev_setup_bore = match wp_mode {
+            LatheWorkpieceMode::Stock => None,
+            LatheWorkpieceMode::Parted | LatheWorkpieceMode::RemainingStock => raw_prev_setup_bore,
+        };
 
         let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
         let jaw_margin = q_val(setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
         let grip_len = q_val(setup.workholding.get("grip_len"), &[Dimension::Length]);
-        let prev_had_part_off = prev_setup_bore.is_some_and(|(ps, _)| {
-            ps.steps.iter().any(|st| st.ops.iter().any(|op| op.kind == "part_off"))
-        });
-        let carried_stick_out = prev_setup_bore.and_then(|(ps, _)| {
-            if jaw_face_z.is_some() {
-                jaw_face_z.map(f64::abs)
-            } else if prev_had_part_off || lathe_setup_flipped(setup) {
-                infer_lathe_flip_length(prog, ps, setup)
-                    .map(|l| (l - grip_len.unwrap_or(0.0)).max(0.0))
-            } else {
-                None
+        let carried_stick_out = match wp_mode {
+            LatheWorkpieceMode::Stock => None,
+            LatheWorkpieceMode::RemainingStock => {
+                if jaw_face_z.is_some() {
+                    jaw_face_z.map(f64::abs)
+                } else if let Some((po_z, kerf)) = prev_part_off_info {
+                    let prev_so = raw_prev_setup_bore
+                        .and_then(|(ps, _)| q_val(ps.workholding.get("jaw_face_z"), &[Dimension::Length]).map(f64::abs))
+                        .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
+                        .unwrap_or(80.0);
+                    Some((prev_so - (po_z.abs() + kerf)).max(5.0))
+                } else {
+                    None
+                }
             }
-        });
+            LatheWorkpieceMode::Parted => prev_setup_bore.and_then(|(ps, _)| {
+                if jaw_face_z.is_some() {
+                    jaw_face_z.map(f64::abs)
+                } else if prev_had_part_off || lathe_setup_flipped(setup) {
+                    infer_lathe_flip_length(prog, ps, setup)
+                        .map(|l| (l - grip_len.unwrap_or(0.0)).max(0.0))
+                } else {
+                    None
+                }
+            }),
+        };
         let stock_stick_out = carried_stick_out
             .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
@@ -3677,8 +3882,16 @@ fn validate_lathe(
         };
         let mut center_drill_seat: Option<(String, String, f64, f64, f64)> = None;
 
-        let mut bore_profile = match prev_setup_bore {
-            Some((prev_setup, prev_bore)) => {
+        let mut bore_profile = match (wp_mode, prev_setup_bore) {
+            (LatheWorkpieceMode::Stock, _) => LatheBoreProfile::new(stock_bore),
+            (LatheWorkpieceMode::RemainingStock, Some((_, prev_bore))) => {
+                if let Some((po_z, kerf)) = prev_part_off_info {
+                    prev_bore.shift_for_remaining_bar(po_z - kerf)
+                } else {
+                    prev_bore.clone()
+                }
+            }
+            (_, Some((prev_setup, prev_bore))) => {
                 if lathe_setup_flipped(setup) {
                     if let Some(flip_len) = infer_lathe_flip_length(prog, prev_setup, setup) {
                         prev_bore.flip(flip_len)
@@ -3689,7 +3902,7 @@ fn validate_lathe(
                     prev_bore.clone()
                 }
             }
-            None => LatheBoreProfile::new(stock_bore),
+            (_, None) => LatheBoreProfile::new(stock_bore),
         };
         let mut current_front_z = 0.0f64;
         for st in &setup.steps {

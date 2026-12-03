@@ -112,6 +112,7 @@ export const FALLBACK_SCHEMA = {
       p('jaw_top_z', 'mm', false, '-12mm', '-12mm', 'Milling vise jaw top Z for collision checking'),
       p('parallels_top_z', 'mm', false, '-22mm', '-22mm', 'Optional parallels top Z level for through-hole clearance checking'),
       p('from_setup', 'count', false, '1', '1', 'Prior setup index to inherit finished CAD geometry from'),
+      p('workpiece', 'enum', false, 'parted', 'parted', 'Lathe post-parting material source: parted (parted-off piece), stock (fresh bar stock), or remaining_stock (bar stub left in chuck)', ['parted', 'stock', 'remaining_stock']),
       p('flip', 'string', false, '"flip_front_to_back"', '"flip_front_to_back"', 'Plain-English 6-sided workpiece orientation move relative to from_setup', [
         '"flip_front_to_back"',
         '"flip_left_to_right"',

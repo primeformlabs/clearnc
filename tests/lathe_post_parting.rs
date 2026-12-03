@@ -471,3 +471,197 @@ setup "Op 1 - Turn, Part Off, Groove Stub" {
         "Post-part groove at Z=-45.5mm must carve to R=18mm (Ø36), got {fin_groove}"
     );
 }
+
+#[test]
+fn setup_after_parting_can_choose_fresh_stock_instead_of_parted_piece() {
+    let src = r#"
+clearnc v1
+program "POST-PART-CHOICE-STOCK" {
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: 50mm, stick_out: 80mm }
+tools {
+  tool od_r { type: od_turn,  nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }
+  tool d14  { type: twist_drill, dia: 14mm, max_depth: 65mm }
+  tool part { type: part_off, width: 3.0mm, max_dia: 55mm }
+}
+profile od_op1 (side: od) {
+  start dia 28mm, z 0mm
+  line to dia 28mm, z -22mm
+  line to dia 38mm, z -22mm
+  line to dia 38mm, z -38mm
+}
+profile od_op2 (side: od) {
+  start dia 44mm, z 0mm
+  line to dia 44mm, z -30mm
+  line to dia 50mm, z -30mm
+}
+setup "Op 1 - Turn and Part First Piece" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -80mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2800 rpm }
+  step "Face" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood } }
+  step "Drill" { drill { tool: d14, depth: 30mm, peck: 8mm, speed: 1400 rpm, feed: 0.16 mm/rev, coolant: flood } }
+  step "Turn OD" { turn_rough { tool: od_r, profile: od_op1, doc: 2.5mm, speed: 240 m/min, feed: 0.22 mm/rev, coolant: flood } }
+  step "Part Off" { part_off { tool: part, at_z: -38mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2 - Continue on Fresh Stock (Bar Pulled)" {
+  workholding { chuck: hard_3jaw, workpiece: stock, grip_len: 25mm, jaw_face_z: -80mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2800 rpm }
+  step "Face New Stock" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood } }
+  step "Turn OD on Fresh Stock" { turn_rough { tool: od_r, profile: od_op2, doc: 2.0mm, speed: 240 m/min, feed: 0.22 mm/rev, coolant: flood } }
+}
+"#;
+    let out = compile_program_full(src, Some("syntec_22ta"), None, None, None, None);
+    assert!(
+        out.ok,
+        "Expected valid program, got diagnostics: {:?}",
+        out.validation.diagnostics
+    );
+    let sim = out.simulation.as_ref().expect("simulation must exist");
+    assert_eq!(sim.collision_count, 0, "Unexpected collisions: {:?}", sim.collisions);
+
+    let op2 = sim.setups[1].lathe.as_ref().expect("op2 lathe data");
+    assert_eq!(op2.workpiece_source.as_deref(), Some("stock"));
+    assert!(
+        (op2.stick_out_mm - 80.0).abs() <= 0.2,
+        "Fresh stock Op 2 should preserve full 80mm stick_out, got {}",
+        op2.stick_out_mm
+    );
+    // Initial blank must be untouched Ø50mm raw stock with NO Op 1 bore or Ø28/Ø38 step!
+    let (init_od_10, init_id_10) = sample_at_z(op2, -10.0);
+    let (init_od_50, init_id_50) = sample_at_z(op2, -50.0);
+    assert!(
+        (init_od_10 - 25.0).abs() <= 0.1 && init_id_10 <= 0.05,
+        "Op 2 with workpiece: stock must start as solid Ø50mm bar at Z=-10, got OD_r={init_od_10}, ID_r={init_id_10}"
+    );
+    assert!(
+        (init_od_50 - 25.0).abs() <= 0.1 && init_id_50 <= 0.05,
+        "Op 2 with workpiece: stock must extend past Op 1 part_off at Z=-50, got OD_r={init_od_50}, ID_r={init_id_50}"
+    );
+    // And Op 2's own Ø44mm turning cut should carve cleanly!
+    let (fin_od_15, _) = sample_final_at_z(op2, -15.0);
+    assert!(
+        (fin_od_15 - 22.0).abs() <= 0.4,
+        "Op 2 should turn Ø44mm (R=22mm) cleanly on fresh stock, got {fin_od_15}"
+    );
+}
+
+#[test]
+fn setup_after_parting_can_continue_on_remaining_bar_stock_stub() {
+    let src = r#"
+clearnc v1
+program "POST-PART-REMAINING-STOCK" {
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: 50mm, stick_out: 90mm }
+tools {
+  tool od_r { type: od_turn,  nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }
+  tool d12  { type: twist_drill, dia: 12mm, max_depth: 65mm }
+  tool part { type: part_off, width: 3.0mm, max_dia: 55mm }
+}
+profile od_op1 (side: od) {
+  start dia 32mm, z 0mm
+  line to dia 32mm, z -30mm
+  line to dia 50mm, z -30mm
+}
+profile od_op2 (side: od) {
+  start dia 42mm, z 0mm
+  line to dia 42mm, z -20mm
+  line to dia 50mm, z -20mm
+}
+setup "Op 1 - Turn, Deep-Drill Past Part Plane, and Part Off" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -90mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2800 rpm }
+  step "Face" { face { tool: od_r, from_z: 1.0mm, to_z: 0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood } }
+  step "Deep Drill Past Parting" { drill { tool: d12, depth: 50mm, peck: 10mm, speed: 1500 rpm, feed: 0.15 mm/rev, coolant: flood } }
+  step "Turn Op 1" { turn_rough { tool: od_r, profile: od_op1, doc: 2.5mm, speed: 240 m/min, feed: 0.22 mm/rev, coolant: flood } }
+  step "Part Off" { part_off { tool: part, at_z: -30mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2 - Continue on Remaining Bar Stub" {
+  workholding { chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock, grip_len: 25mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 150mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, jaw_margin: 3mm, max_spindle: 2800 rpm }
+  step "Face Remnant" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+  step "Turn Next Feature on Remnant" { turn_rough { tool: od_r, profile: od_op2, doc: 2.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood } }
+}
+"#;
+    let out = compile_program_full(src, Some("syntec_22ta"), None, None, None, None);
+    assert!(
+        out.ok,
+        "Expected valid remaining_stock program, got diagnostics: {:?}",
+        out.validation.diagnostics
+    );
+    let sim = out.simulation.as_ref().expect("simulation must exist");
+    assert_eq!(sim.collision_count, 0, "Unexpected collisions: {:?}", sim.collisions);
+
+    let op2 = sim.setups[1].lathe.as_ref().expect("op2 lathe data");
+    assert_eq!(op2.workpiece_source.as_deref(), Some("remaining_stock"));
+    // Op 1 stick_out = 90mm, parted at -30mm with 3mm kerf => remaining stick_out = 90 - 33 = 57mm!
+    assert!(
+        (op2.stick_out_mm - 57.0).abs() <= 0.5,
+        "Remaining bar stick_out should be ~57mm (90 - 30 - 3), got {}",
+        op2.stick_out_mm
+    );
+    // Remaining bar OD is untouched raw Ø50mm (R=25mm), AND Op 1's 50mm-deep Ø12mm drill penetrated
+    // 17mm past the -33mm kerf boundary (so Z=-8mm on the remnant has ID_r = 6mm, while Z=-30mm is solid)!
+    let (od_front, id_front) = sample_at_z(op2, -8.0);
+    let (od_back, id_back) = sample_at_z(op2, -30.0);
+    assert!(
+        (od_front - 25.0).abs() <= 0.2 && (id_front - 6.0).abs() <= 0.3,
+        "Remnant front at Z=-8mm should carry OD_r=25mm and deep-drilled bore ID_r=6mm, got OD_r={od_front}, ID_r={id_front}"
+    );
+    assert!(
+        (od_back - 25.0).abs() <= 0.2 && id_back <= 0.1,
+        "Remnant deeper at Z=-30mm should be solid Ø50mm bar, got OD_r={od_back}, ID_r={id_back}"
+    );
+}
+
+#[test]
+fn invalid_workpiece_and_contradictory_flip_emit_clear_diagnostics() {
+    let src_bad = r#"
+clearnc v1
+program "BAD-WORKPIECE-MODE" {
+  flavor:   lathe
+  units:    metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: 40mm, stick_out: 60mm }
+tools {
+  tool od_r { type: od_turn, nose_rad: 0.8mm, approach: 95deg, tip_direction: 3 }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -60mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step "Face" { face { tool: od_r, from_z: 1mm, to_z: 0mm, speed: 200 m/min, feed: 0.15 mm/rev, coolant: flood } }
+}
+setup "Op 2" {
+  workholding { chuck: hard_3jaw, workpiece: mystery_blank, grip_len: 20mm, jaw_face_z: -60mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step "Face 2" { face { tool: od_r, from_z: 1mm, to_z: 0mm, speed: 200 m/min, feed: 0.15 mm/rev, coolant: flood } }
+}
+"#;
+    let out_bad = compile_program_full(src_bad, Some("syntec_22ta"), None, None, None, None);
+    assert!(
+        out_bad.validation.diagnostics.iter().any(|d| d.code == "CNC-L22"),
+        "Expected CNC-L22 error for invalid workpiece value, got {:?}",
+        out_bad.validation.diagnostics
+    );
+
+    let src_warn = src_bad.replace("workpiece: mystery_blank", "workpiece: stock, flipped: true");
+    let out_warn = compile_program_full(&src_warn, Some("syntec_22ta"), None, None, None, None);
+    assert!(out_warn.ok, "Warning should not fail compilation: {:?}", out_warn.validation.diagnostics);
+    assert!(
+        out_warn.validation.diagnostics.iter().any(|d| d.code == "CNC-L23"),
+        "Expected CNC-L23 warning when workpiece: stock is combined with flipped: true, got {:?}",
+        out_warn.validation.diagnostics
+    );
+}

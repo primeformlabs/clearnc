@@ -663,6 +663,11 @@ step "Drill &amp; tap inner grid" {
 }</code></pre>
               </div>
 
+              <div class="callout tip">
+                <span class="callout-title">Continuing After Parting (<code>workpiece: parted | stock | remaining_stock</code>)</span>
+                <p>After a <code>part_off</code> cut, the next lathe setup can explicitly choose which physical piece to machine inside <code>workholding { ... }</code>: <code>workpiece: parted</code> (default) carries forward the machined, parted-off blank for back-working; <code>workpiece: stock</code> resets to fresh raw bar stock (e.g., after a bar pull or next component); and <code>workpiece: remaining_stock</code> continues directly on the remaining bar stub still clamped behind the parting kerf.</p>
+              </div>
+
               <div class="callout warn">
                 <span class="callout-title">Built-In Lathe Safety Rules (CNC-L01..L09)</span>
                 <p>ClearNC automatically checks that <code>max_spindle</code> is present with CSS, boring bars fit inside pre-drilled pilot diameters (<code>min_bore</code>), groove roots stay within the blade's <code>max_depth</code> against the local turned OD, and every toolpath clears <code>jaw_face_z</code>.</p>
