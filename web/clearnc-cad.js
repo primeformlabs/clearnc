@@ -2068,8 +2068,9 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
     let jawBlankR = 0;
     const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
     if (initOdArr && initOdArr.length === nBins) {
+      const inset = jawZ1 - jawZ0 > 1.2 ? 0.35 : 0;
       for (let i = 0; i < nBins; i++) {
-        if (zBins[i] >= jawZ0 - 0.2 && zBins[i] <= jawZ1 + 0.2 && initOdArr[i] > jawBlankR) {
+        if (zBins[i] >= jawZ0 + inset && zBins[i] <= jawZ1 - inset && initOdArr[i] > jawBlankR) {
           jawBlankR = initOdArr[i];
         }
       }

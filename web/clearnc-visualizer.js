@@ -4417,8 +4417,9 @@ export class ClearNCVisualizer {
       initOdArr.some((r) => r > 0.05);
     let jawBlankR = 0;
     if (initOdArr && zBinsPre.length === initOdArr.length) {
+      const inset = jawZ1 - jawZ0 > 1.2 ? 0.35 : 0;
       for (let i = 0; i < zBinsPre.length; i++) {
-        if (zBinsPre[i] >= jawZ0 - 0.2 && zBinsPre[i] <= jawZ1 + 0.2 && initOdArr[i] > jawBlankR) {
+        if (zBinsPre[i] >= jawZ0 + inset && zBinsPre[i] <= jawZ1 - inset && initOdArr[i] > jawBlankR) {
           jawBlankR = initOdArr[i];
         }
       }
@@ -4707,9 +4708,9 @@ export class ClearNCVisualizer {
 
       // Clean grip length & chuck stick-out dimension callouts beneath lower jaw
       const dimY = toY(-jawOuterR) + 16;
-      const stickOutMm = Number.isFinite(L.stick_out_mm)
-        ? L.stick_out_mm
-        : Math.max(0, (L.z_max_mm || 0) - jawZ1);
+      const stickOutMm = (this.setupIdx > 0 || !Number.isFinite(L.stick_out_mm))
+        ? Math.max(0, (L.z_max_mm || 0) - jawZ1)
+        : L.stick_out_mm;
       const drawDimSpan = (xA, xB, y, label, col) => {
         if (xB - xA < 14) return;
         ctx.strokeStyle = col;
