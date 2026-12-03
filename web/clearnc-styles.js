@@ -424,6 +424,24 @@ export const STUDIO_CSS = /* css */ `
   background: var(--bg-app);
 }
 
+/* Workspace layout toggle: Code only / Both / Visual only */
+.studio-root[data-layout="code"] .pane-right,
+.studio-root[data-layout="code"] .splitter {
+  display: none;
+}
+.studio-root[data-layout="code"] .pane-left {
+  flex: 1 1 100% !important;
+  min-width: 0;
+}
+.studio-root[data-layout="visual"] .pane-left,
+.studio-root[data-layout="visual"] .splitter {
+  display: none;
+}
+.studio-root[data-layout="visual"] .pane-right {
+  flex: 1 1 100% !important;
+  min-width: 0;
+}
+
 /* ===== VIEWER SUMMARY HEADER ===== */
 .viewer-banner {
   display: none;

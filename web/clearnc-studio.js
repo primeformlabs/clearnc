@@ -109,6 +109,7 @@ export class ClearNCStudioElement extends HTMLElement {
   static get observedAttributes() {
     return [
       'mode',
+      'layout',
       'theme',
       'api-base',
       'controller',
@@ -133,6 +134,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._stepCadMeshes = new Map(); // workspaceFileId -> cad_mesh
 
     this._mode = 'edit';
+    this._layout = 'both'; // 'code' | 'both' | 'visual'
     this._theme = 'dark';
     this._apiBase = '';
     this._controller = '';
@@ -170,6 +172,10 @@ export class ClearNCStudioElement extends HTMLElement {
 
   connectedCallback() {
     this._mode = this.getAttribute('mode') === 'view' ? 'view' : 'edit';
+    const attrLayout = this.getAttribute('layout');
+    const savedLayout = !attrLayout ? this._readSavedLayout() : null;
+    const initLayout = attrLayout || savedLayout || 'both';
+    this._layout = ['code', 'both', 'visual'].includes(initLayout) ? initLayout : 'both';
     const savedTheme = !this.hasAttribute('theme') ? this._readSavedTheme() : null;
     this._theme = this.getAttribute('theme') || savedTheme || 'dark';
     this._apiBase = (this.getAttribute('api-base') || '').replace(/\/+$/, '');
@@ -199,6 +205,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncSidebarVisibility();
 
     this._applyModeAndTheme();
+    this._applyLayout({ save: false });
     this._syncOptimizeToggle();
     this._syncProbeToggle();
     this._initEditor();
@@ -228,6 +235,10 @@ export class ClearNCStudioElement extends HTMLElement {
     if (name === 'mode') {
       this._mode = newVal === 'view' ? 'view' : 'edit';
       this._applyModeAndTheme();
+    } else if (name === 'layout') {
+      const next = ['code', 'both', 'visual'].includes(newVal) ? newVal : 'both';
+      this._layout = next;
+      this._applyLayout({ save: false });
     } else if (name === 'theme') {
       this._theme = newVal === 'light' ? 'light' : 'dark';
       this._applyModeAndTheme();
@@ -273,6 +284,15 @@ export class ClearNCStudioElement extends HTMLElement {
 
   getStepProviderStatus() {
     return this.stepProvider.getStatusSummary();
+  }
+  get layout() {
+    return this._layout;
+  }
+  set layout(val) {
+    const next = ['code', 'both', 'visual'].includes(val) ? val : 'both';
+    if (next === this._layout) return;
+    this._layout = next;
+    this._applyLayout({ save: true, userAction: true });
   }
   get pickupMode() {
     return this._pickupMode;
@@ -584,7 +604,7 @@ export class ClearNCStudioElement extends HTMLElement {
   _renderShell() {
     this.shadowRoot.innerHTML = `
       <style>${STUDIO_CSS}</style>
-      <div class="studio-root" data-theme="dark" data-mode="edit">
+      <div class="studio-root" data-theme="dark" data-mode="edit" data-layout="both">
         <header class="toolbar">
           <div class="toolbar-group">
             <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
@@ -644,6 +664,12 @@ export class ClearNCStudioElement extends HTMLElement {
               <button type="button" data-probe-btn="manual" class="active" title="Emit M00 manual operator datum pickup checklist">Manual</button>
               <button type="button" data-probe-btn="guided_macro" title="Emit Mitsubishi M80 / Fanuc #3006 guided jog &amp; #5021-#5023 -&gt; G10 L2 capture macros">Guided Macro</button>
               <button type="button" data-probe-btn="probe" title="Emit automated 3D touch-probe macro cycles (G65 P9814/P9811)">With Probe</button>
+            </div>
+
+            <div class="segmented" role="group" aria-label="Workspace Layout" title="Switch between Code, Both, or Visualization layout">
+              <button type="button" data-layout-btn="code" aria-pressed="false" title="Show Code Editor only">Code</button>
+              <button type="button" data-layout-btn="both" class="active" aria-pressed="true" title="Show Code and Visualization side by side">Both</button>
+              <button type="button" data-layout-btn="visual" aria-pressed="false" title="Show Visualization &amp; Panels full width">Visual</button>
             </div>
 
             <div class="segmented" role="group" aria-label="Studio Mode">
@@ -1237,6 +1263,13 @@ export class ClearNCStudioElement extends HTMLElement {
       });
     });
 
+    // Workspace Layout toggle (Code / Both / Visual)
+    sr.querySelectorAll('[data-layout-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.layout = btn.dataset.layoutBtn;
+      });
+    });
+
     // Edit / Viewer mode toggle
     sr.querySelectorAll('[data-mode-btn]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1285,6 +1318,10 @@ export class ClearNCStudioElement extends HTMLElement {
     this.statusPillEl.style.cursor = 'pointer';
     this.statusPillEl.title = 'Click to view safety diagnostics';
     this.statusPillEl.addEventListener('click', () => {
+      if (this._layout === 'code') {
+        this._layout = 'both';
+        this._applyLayout({ save: true });
+      }
       this._switchTab('diagnostics');
     });
 
@@ -1511,6 +1548,10 @@ export class ClearNCStudioElement extends HTMLElement {
       },
       onJumpToLine: (lineNum) => {
         if (lineNum > 0 && this.editor) {
+          if (this._layout === 'visual') {
+            this._layout = 'both';
+            this._applyLayout({ save: true });
+          }
           this.editor.scrollToLine(lineNum, { focus: this._mode === 'edit', col: 1 });
           this.editor.setHighlightRange({ start: lineNum, end: lineNum });
         }
@@ -1725,6 +1766,27 @@ export class ClearNCStudioElement extends HTMLElement {
     // Make Visualize the primary right-pane tab in Read-Only Viewer (HMI) mode
     if (this._mode === 'view') {
       this._switchTab('visualize');
+    }
+  }
+
+  _applyLayout({ save = false, userAction = false } = {}) {
+    if (!this.rootEl) return;
+    this.rootEl.dataset.layout = this._layout;
+    this.shadowRoot.querySelectorAll('[data-layout-btn]').forEach((btn) => {
+      const isActive = btn.dataset.layoutBtn === this._layout;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    });
+    if (save) {
+      this._saveLayout(this._layout);
+    }
+    if (userAction && this._layout === 'visual' && this._activeTab === 'timeline') {
+      this._switchTab('visualize');
+    }
+    if (this._layout !== 'code' && this.visualizer) {
+      requestAnimationFrame(() => {
+        this.visualizer?.resize?.();
+      });
     }
   }
 
@@ -3573,6 +3635,21 @@ export class ClearNCStudioElement extends HTMLElement {
   _saveSidebar(open) {
     try {
       localStorage.setItem('clearnc-studio-sidebar', open ? '1' : '0');
+    } catch (_e) { /* storage disabled */ }
+  }
+
+  _readSavedLayout() {
+    try {
+      const v = localStorage.getItem('clearnc-studio-layout');
+      return ['code', 'both', 'visual'].includes(v) ? v : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  _saveLayout(layout) {
+    try {
+      localStorage.setItem('clearnc-studio-layout', layout);
     } catch (_e) { /* storage disabled */ }
   }
 
