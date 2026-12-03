@@ -257,6 +257,20 @@ function evalGaugeStatusClient(val, optMin, optMax, op, kind) {
   return 'high';
 }
 
+function deflectionThresholds(op) {
+  if (op && (op.op_kind === 'face' || op.op_kind === 'back_face')) {
+    return { warn: 40, risk: 80 };
+  }
+  return { warn: 25, risk: 50 };
+}
+
+function deflectionClassFor(op, deflUm) {
+  const { warn, risk } = deflectionThresholds(op);
+  if (deflUm > risk) return 'is-risk';
+  if (deflUm > warn) return 'is-caution';
+  return 'is-optimal';
+}
+
 function computeLivePreview(op, draft) {
   const curSpd = Math.max(op.speed.prog_value || 1, 1e-6);
   const curFeed = Math.max(op.feed.prog_value || 1, 1e-6);
@@ -320,13 +334,14 @@ function computeLivePreview(op, draft) {
   const predRpm = op.speed.actual_rpm ? op.speed.actual_rpm * spdRatio : null;
   const predFz = op.feed.actual_fz_mm_tooth ? op.feed.actual_fz_mm_tooth * (feedRatio / spdRatio) : null;
 
+  const { warn: deflWarn, risk: deflRisk } = deflectionThresholds(op);
   let overall = 'optimal';
   if (
     spdStatus === 'risk' ||
     feedStatus === 'risk' ||
     docStatus === 'risk' ||
     predLoadPct > 90 ||
-    predDeflUm > 50
+    predDeflUm > deflRisk
   ) {
     overall = 'risk';
   } else if (
@@ -334,7 +349,7 @@ function computeLivePreview(op, draft) {
     feedStatus !== 'optimal' ||
     docStatus !== 'optimal' ||
     predLoadPct > 70 ||
-    predDeflUm > 25
+    predDeflUm > deflWarn
   ) {
     overall = 'caution';
   }
@@ -419,7 +434,7 @@ function renderMiniBulletGauge(title, gauge) {
   `;
 }
 
-function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, warnThresh, riskThresh, yCeilingMin, chartKey }) {
+function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, getStatus, warnThresh, riskThresh, yCeilingMin, chartKey }) {
   if (!ops.length) return '';
   const values = ops.map(getValue);
   const maxVal = Math.max(yCeilingMin, ...values.map((v) => v * 1.15));
@@ -449,8 +464,9 @@ function renderThresholdBarChart({ title, unit, ops, selectedIdx, getValue, warn
       const x = padL + i * slotW + (slotW - barW) / 2;
       const y = yPos(v);
       const h = Math.max(2, yZero - y);
+      const st = getStatus ? getStatus(op, v) : (v > riskThresh ? 'risk' : v > warnThresh ? 'caution' : 'optimal');
       const color =
-        v > riskThresh ? 'var(--red)' : v > warnThresh ? 'var(--amber)' : 'var(--green)';
+        st === 'risk' ? 'var(--red)' : st === 'caution' ? 'var(--amber)' : 'var(--green)';
       const isSel = i === selectedIdx;
       const lbl = `S${op.step_index}`;
       return `
@@ -708,7 +724,7 @@ export class ClearNCHealthPanel {
     const docExtra = op.doc?.secondary_text || '';
 
     const loadCls = prev.predLoadPct > 90 ? 'is-risk' : prev.predLoadPct > 70 ? 'is-caution' : 'is-optimal';
-    const deflCls = prev.predDeflUm > 50 ? 'is-risk' : prev.predDeflUm > 25 ? 'is-caution' : 'is-optimal';
+    const deflCls = deflectionClassFor(op, prev.predDeflUm);
 
     return `
       <div class="ph-tuner" data-tuner-op-idx="${idx}">
@@ -805,7 +821,12 @@ export class ClearNCHealthPanel {
     }
 
     const loadCls = r.peak_load_pct > 90 ? 'is-risk' : r.peak_load_pct > 70 ? 'is-caution' : 'is-optimal';
-    const deflCls = r.peak_deflection_um > 50 ? 'is-risk' : r.peak_deflection_um > 25 ? 'is-caution' : 'is-optimal';
+    const worstDeflStatus = r.ops.some((o) => o.deflection_status === 'risk')
+      ? 'is-risk'
+      : r.ops.some((o) => o.deflection_status === 'caution')
+        ? 'is-caution'
+        : 'is-optimal';
+    const deflCls = worstDeflStatus;
     const outOfBandCount = r.caution_count + r.risk_count;
     const profileLabel = this.autoTuneProfile.charAt(0).toUpperCase() + this.autoTuneProfile.slice(1);
 
@@ -814,7 +835,7 @@ export class ClearNCHealthPanel {
         const isSel = idx === this.selectedOpIdx;
         const stCls = `is-${op.overall_status}`;
         const loadChipCls = op.spindle_load_pct > 90 ? 'is-risk' : op.spindle_load_pct > 70 ? 'is-caution' : 'is-optimal';
-        const deflChipCls = op.deflection_um > 50 ? 'is-risk' : op.deflection_um > 25 ? 'is-caution' : 'is-optimal';
+        const deflChipCls = op.deflection_status ? `is-${op.deflection_status}` : deflectionClassFor(op, op.deflection_um);
 
         return `
           <div class="ph-op-card ${stCls} ${isSel ? 'is-expanded' : ''}" data-op-idx="${idx}">
@@ -919,6 +940,7 @@ export class ClearNCHealthPanel {
             ops: r.ops,
             selectedIdx: this.selectedOpIdx,
             getValue: (o) => o.deflection_um || 0,
+            getStatus: (o, v) => o.deflection_status || (deflectionClassFor(o, v).replace('is-', '')),
             warnThresh: 25,
             riskThresh: 50,
             yCeilingMin: 60,
@@ -1000,7 +1022,7 @@ export class ClearNCHealthPanel {
     }
     const deflEl = tunerEl.querySelector('[data-prev="defl"]');
     if (deflEl) {
-      const cls = prev.predDeflUm > 50 ? 'is-risk' : prev.predDeflUm > 25 ? 'is-caution' : 'is-optimal';
+      const cls = deflectionClassFor(op, prev.predDeflUm);
       deflEl.className = `ph-prev-val ${cls}`;
       deflEl.textContent = `${prev.predDeflUm.toFixed(1)} µm`;
     }

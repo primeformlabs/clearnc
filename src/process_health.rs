@@ -696,6 +696,16 @@ pub fn evaluate_process_health(
                     seen_keys.insert(dedup_key, idx);
                     ops.push(health_op);
                 }
+
+                // Track turned OD profiles after evaluating so earlier ops (e.g. initial facing)
+                // evaluate stiffness against the actual unmachined bar stock diameter.
+                if matches!(op.kind.as_str(), "turn_rough" | "turn_finish") {
+                    if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                        if !lathe_ctx.turned_od_profiles.iter().any(|p| p == pname) {
+                            lathe_ctx.turned_od_profiles.push(pname.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -754,6 +764,7 @@ struct LatheSetupContext {
     steady_rest: bool,
     last_od_leave_rad: Option<f64>,
     last_id_leave_rad: Option<f64>,
+    turned_od_profiles: Vec<String>,
 }
 
 impl LatheSetupContext {
@@ -785,6 +796,7 @@ impl LatheSetupContext {
             steady_rest,
             last_od_leave_rad: None,
             last_id_leave_rad: None,
+            turned_od_profiles: Vec::new(),
         }
     }
 }
@@ -830,12 +842,13 @@ fn evaluate_lathe_op(
             .unwrap_or(ctx.stock_dia),
         "part_off" => {
             let at_z = q_val(op.fields.get("at_z"), &[Dimension::Length]).unwrap_or(ctx.jaw_face_z + 10.0);
-            infer_local_od_at_z(prog, at_z).unwrap_or(ctx.stock_dia)
+            infer_live_od_at_z(prog, ctx, at_z)
         }
         "groove" => {
             let z_s = q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-20.0);
-            infer_local_od_at_z(prog, z_s).unwrap_or(ctx.stock_dia)
+            infer_live_od_at_z(prog, ctx, z_s)
         }
+        "face" | "back_face" => infer_live_od_at_z(prog, ctx, 0.0),
         "bore_rough" | "bore_finish" => infer_profile_avg_dia(prog, op).unwrap_or((ctx.stock_dia * 0.5).max(12.0)),
         _ => infer_profile_avg_dia(prog, op).unwrap_or(ctx.stock_dia),
     };
@@ -1117,7 +1130,7 @@ fn evaluate_lathe_op(
     } else {
         evaluate_lathe_op_deflection_um(prog, ctx, op, eff_doc_mm, fpr, mech)
     };
-    let deflection_status = deflection_band(deflection_um);
+    let deflection_status = deflection_band(deflection_um, kind);
 
     let est_cycle_s = plan_cycle_s.unwrap_or_else(|| {
         let len = estimate_lathe_cut_len_mm(prog, op, ctx);
@@ -1148,6 +1161,7 @@ fn evaluate_lathe_op(
         doc_gauge.as_ref(),
         spindle_load_pct,
         deflection_um,
+        kind,
     );
 
     Some(ProcessHealthOp {
@@ -1187,7 +1201,8 @@ fn evaluate_lathe_op(
     })
 }
 
-/// Same fixed-pinned tailstock / cantilever Euler-Bernoulli beam model used in `validator.rs`.
+/// Same fixed-pinned tailstock / cantilever Euler-Bernoulli beam model used in `validator.rs`,
+/// tracking live turned OD by sequence order and accounting for facing's axial-dominant cut load.
 fn evaluate_lathe_op_deflection_um(
     prog: &ExpandedProgram,
     ctx: &LatheSetupContext,
@@ -1198,12 +1213,18 @@ fn evaluate_lathe_op_deflection_um(
 ) -> f64 {
     let mut candidates: Vec<(f64, f64, f64)> = Vec::new(); // (z_mm, live_od, bore_mm)
     let kind = op.kind.as_str();
+    let is_facing = matches!(kind, "face" | "back_face");
 
     if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
         if let Some(prof) = prog.profiles.get(pname) {
             for seg in &prof.segments {
+                // Skip centerline start points (e.g. `start dia 0mm, z 0mm`) so cantilevered
+                // turning doesn't evaluate stiffness against a phantom thin needle.
+                if seg.dia_mm < 1.0 {
+                    continue;
+                }
                 let od = if prof.side == "id" {
-                    ctx.stock_dia
+                    infer_live_od_at_z(prog, ctx, seg.z_mm)
                 } else {
                     seg.dia_mm.max(4.0)
                 };
@@ -1224,7 +1245,7 @@ fn evaluate_lathe_op_deflection_um(
             "thread" => q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-5.0),
             _ => 0.0,
         };
-        let od = infer_local_od_at_z(prog, z).unwrap_or(ctx.stock_dia);
+        let od = infer_live_od_at_z(prog, ctx, z);
         candidates.push((z, od, 0.0));
     }
 
@@ -1233,6 +1254,11 @@ fn evaluate_lathe_op_deflection_um(
         .map(|&(z, _, _)| (z - ctx.jaw_face_z).max(0.0))
         .fold(0.0_f64, f64::max)
         .max((0.0 - ctx.jaw_face_z).max(0.0));
+
+    // Facing feeds radially inward across the face: primary thrust reaction goes axially into
+    // the chuck/spindle bearing (pure compression), while only a smaller lateral component
+    // excites cantilever chatter rather than 2x OD diameter taper.
+    let lateral_force_scale = if is_facing { 0.55 } else { 1.0 };
 
     let mut worst_mm = 0.0_f64;
     for &(z_mm, live_od, bore_mm) in &candidates {
@@ -1266,6 +1292,7 @@ fn evaluate_lathe_op_deflection_um(
             )
             .deflection_mm
         };
+        defl_mm *= lateral_force_scale;
         if ctx.steady_rest {
             defl_mm *= 0.2;
         }
@@ -1670,7 +1697,7 @@ fn evaluate_milling_op(
         let defl_mm = (radial_force_n * l_eff.powi(3)) / (3.0 * e_mpa * inertia_mm4);
         defl_mm * 1000.0
     };
-    let deflection_status = deflection_band(deflection_um);
+    let deflection_status = deflection_band(deflection_um, kind);
 
     let est_cycle_s = plan_cycle_s.unwrap_or_else(|| {
         let approx_dist = 180.0;
@@ -1701,6 +1728,7 @@ fn evaluate_milling_op(
         doc_gauge.as_ref(),
         spindle_load_pct,
         deflection_um,
+        kind,
     );
 
     Some(ProcessHealthOp {
@@ -2015,10 +2043,20 @@ fn evaluate_band(val: f64, opt_min: f64, opt_max: f64, label: &str, mat_name: &s
     ("high".into(), Some(note))
 }
 
-fn deflection_band(deflection_um: f64) -> &'static str {
-    if deflection_um > 50.0 {
+fn deflection_thresholds(op_kind: &str) -> (f64, f64) {
+    if matches!(op_kind, "face" | "back_face") {
+        // Facing deflection does not double into OD diameter taper; wider chatter bounds apply.
+        (40.0, 80.0)
+    } else {
+        (25.0, 50.0)
+    }
+}
+
+fn deflection_band(deflection_um: f64, op_kind: &str) -> &'static str {
+    let (warn_um, risk_um) = deflection_thresholds(op_kind);
+    if deflection_um > risk_um {
         "risk"
-    } else if deflection_um > 25.0 {
+    } else if deflection_um > warn_um {
         "caution"
     } else {
         "optimal"
@@ -2031,6 +2069,7 @@ fn synthesize_op_summary(
     doc: Option<&ParamGauge>,
     load_pct: f64,
     deflection_um: f64,
+    op_kind: &str,
 ) -> (String, String) {
     let mut is_risk = false;
     let mut is_caution = false;
@@ -2062,12 +2101,26 @@ fn synthesize_op_summary(
         top_issue.get_or_insert_with(|| format!("Elevated spindle load ({load_pct:.0}%) — watch thermal/torque headroom"));
     }
 
-    if deflection_um > 50.0 {
+    let (warn_um, risk_um) = deflection_thresholds(op_kind);
+    let is_facing = matches!(op_kind, "face" | "back_face");
+    if deflection_um > risk_um {
         is_risk = true;
-        top_issue.get_or_insert_with(|| format!("Predicted deflection {deflection_um:.0} µm (> 50 µm) — chatter & taper risk"));
-    } else if deflection_um > 25.0 {
+        top_issue.get_or_insert_with(|| {
+            if is_facing {
+                format!("Unsupported face deflection {deflection_um:.0} µm (> {risk_um:.0} µm) — face chatter risk")
+            } else {
+                format!("Predicted deflection {deflection_um:.0} µm (> {risk_um:.0} µm) — chatter & taper risk")
+            }
+        });
+    } else if deflection_um > warn_um {
         is_caution = true;
-        top_issue.get_or_insert_with(|| format!("Moderate deflection ({deflection_um:.0} µm) — consider lighter pass or support"));
+        top_issue.get_or_insert_with(|| {
+            if is_facing {
+                format!("Moderate face deflection ({deflection_um:.0} µm) — consider lighter facing pass")
+            } else {
+                format!("Moderate deflection ({deflection_um:.0} µm) — consider lighter pass or support")
+            }
+        });
     }
 
     let status = if is_risk {
@@ -2167,9 +2220,18 @@ fn infer_profile_avg_dia(prog: &ExpandedProgram, op: &ExpandedOp) -> Option<f64>
     Some(dias.iter().sum::<f64>() / dias.len() as f64)
 }
 
-fn infer_local_od_at_z(prog: &ExpandedProgram, z_mm: f64) -> Option<f64> {
-    let mut best: Option<(f64, f64)> = None; // (dist, dia)
-    for prof in prog.profiles.values() {
+/// Live workpiece OD at axial station `z_mm` given which OD profiles have actually been turned so far.
+/// Before any OD turning runs (e.g. initial `face`), returns full unmachined `ctx.stock_dia`.
+fn infer_live_od_at_z(prog: &ExpandedProgram, ctx: &LatheSetupContext, z_mm: f64) -> f64 {
+    if ctx.turned_od_profiles.is_empty() {
+        return ctx.stock_dia;
+    }
+    let mut exact_min: Option<f64> = None;
+    let mut nearest: Option<(f64, f64)> = None; // (dist, dia)
+    for pname in &ctx.turned_od_profiles {
+        let Some(prof) = prog.profiles.get(pname) else {
+            continue;
+        };
         if prof.side != "od" {
             continue;
         }
@@ -2177,20 +2239,22 @@ fn infer_local_od_at_z(prog: &ExpandedProgram, z_mm: f64) -> Option<f64> {
             let (z0, z1) = (w[0].z_mm, w[1].z_mm);
             let lo = z0.min(z1);
             let hi = z0.max(z1);
-            if z_mm >= lo - 0.5 && z_mm <= hi + 0.5 {
-                let d = w[0].dia_mm.max(w[1].dia_mm);
-                if d > 1.0 {
-                    return Some(d);
-                }
-            }
-            let dist = if z_mm < lo { lo - z_mm } else { z_mm - hi };
             let d = w[0].dia_mm.max(w[1].dia_mm);
-            if d > 1.0 && best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, d));
+            if d <= 1.0 {
+                continue;
+            }
+            if z_mm >= lo - 0.5 && z_mm <= hi + 0.5 {
+                let d_clamped = d.min(ctx.stock_dia);
+                exact_min = Some(exact_min.map_or(d_clamped, |cur| cur.min(d_clamped)));
+            } else {
+                let dist = if z_mm < lo { lo - z_mm } else { z_mm - hi };
+                if dist <= 5.0 && nearest.is_none_or(|(bd, _)| dist < bd) {
+                    nearest = Some((dist, d.min(ctx.stock_dia)));
+                }
             }
         }
     }
-    best.map(|(_, d)| d)
+    exact_min.or_else(|| nearest.map(|(_, d)| d)).unwrap_or(ctx.stock_dia)
 }
 
 fn estimate_lathe_cut_len_mm(prog: &ExpandedProgram, op: &ExpandedOp, ctx: &LatheSetupContext) -> f64 {

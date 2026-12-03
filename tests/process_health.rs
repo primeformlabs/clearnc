@@ -275,3 +275,239 @@ fn all_four_flavors_produce_finite_process_health_reports() {
         }
     }
 }
+
+#[test]
+fn initial_face_uses_raw_stock_diameter_and_facing_mechanics() {
+    // Ø40mm raw 6061-T6 bar sticking out 225mm, turned down to Ø19mm at Z=0 AFTER facing & tailstock engage.
+    // Initial S1 - Face must evaluate stiffness against full Ø40mm raw stock (not finished Ø19mm tip)
+    // and facing's axial-dominant cut load, landing cleanly in the green zone.
+    let src = r#"
+clearnc v1
+
+program "Stepped_Shaft_Face_Test" {
+  flavor:   lathe
+  units:    metric
+  material: "AL6061-T6"
+}
+
+stock {
+  form:      round_bar
+  dia:       40mm
+  stick_out: 225mm
+}
+
+tools {
+  tool t01 { type: od_turn, insert: "CNMG120404", hand: right, nose_rad: 0.4mm, approach: 95deg }
+  tool t02 { type: center_drill, dia: 3.15mm, max_depth: 10mm }
+}
+
+profile od_main (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 19mm, z 0mm
+  line  dia 19mm, z -50mm
+  line  dia 32mm, z -50mm
+  line  dia 32mm, z -189mm
+}
+
+setup "Op 1" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   22mm
+    jaw_face_z: -225mm
+  }
+  datum { origin: "Z0 front face" }
+  safety {
+    max_spindle: 3500rpm
+    safe_index:  (dia 160mm, z 80mm)
+  }
+
+  step "S1 - Face" {
+    face {
+      tool:  t01
+      to_z:  0mm
+      doc:   1mm
+      feed:  0.2mm/rev
+      speed: 387m/min
+    }
+  }
+
+  step "S2 - Center drill" {
+    center_drill {
+      tool:  t02
+      depth: 4mm
+      feed:  0.08mm/rev
+      speed: 1400rpm
+    }
+  }
+
+  step "S3 - Engage tailstock" {
+    tailstock { action: engage }
+  }
+
+  step "S4 - Rough OD" {
+    turn_rough {
+      tool:      t01
+      profile:   od_main
+      doc:       1.5mm
+      leave_dia: 0.4mm
+      feed:      0.22mm/rev
+      speed:     350m/min
+    }
+  }
+
+  step "S5 - Retract tailstock" {
+    tailstock { action: retract }
+  }
+}
+"#;
+
+    let res = compile_program(src, Some("syntec_22ta"), None, Some(1001));
+    assert!(res.ok, "program failed: {:?}", res.validation.diagnostics);
+    let health = res.process_health.expect("process_health");
+    let face_op = health.ops.iter().find(|o| o.op_kind == "face").expect("face op");
+
+    assert!(
+        face_op.deflection_um < 25.0,
+        "Initial face on raw Ø40mm bar should have realistic ~12-15 µm deflection, not finished-tip ~450 µm; got {} µm",
+        face_op.deflection_um
+    );
+    assert_eq!(face_op.deflection_status, "optimal");
+    assert_eq!(
+        face_op.overall_status, "optimal",
+        "Healthy initial facing pass should be optimal/green, got {} ({})",
+        face_op.overall_status, face_op.summary_note
+    );
+}
+
+#[test]
+fn extreme_slender_unsupported_face_still_flags_face_chatter_not_taper() {
+    let src = r#"
+clearnc v1
+
+program "Slender_Face_Chatter" {
+  flavor:   lathe
+  units:    metric
+  material: "AL6061-T6"
+}
+
+stock {
+  form:      round_bar
+  dia:       16mm
+  stick_out: 180mm
+}
+
+tools {
+  tool t01 { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+
+setup "Op 1" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   20mm
+    jaw_face_z: -180mm
+  }
+  datum { origin: "Z0 front face" }
+  safety {
+    max_spindle: 3500rpm
+    safe_index:  (dia 160mm, z 80mm)
+  }
+
+  step "S1 - Heavy Face" {
+    face {
+      tool:  t01
+      to_z:  0mm
+      doc:   2.5mm
+      feed:  0.3mm/rev
+      speed: 350m/min
+    }
+  }
+}
+"#;
+
+    let res = compile_program(src, Some("syntec_22ta"), None, Some(1001));
+    assert!(res.ok, "program failed: {:?}", res.validation.diagnostics);
+    let health = res.process_health.expect("process_health");
+    let face_op = health.ops.iter().find(|o| o.op_kind == "face").expect("face op");
+
+    assert!(
+        face_op.deflection_um > 80.0,
+        "Extreme L/D=11.25 unsupported facing should still exceed 80 µm chatter threshold, got {} µm",
+        face_op.deflection_um
+    );
+    assert_eq!(face_op.deflection_status, "risk");
+    assert!(
+        face_op.summary_note.contains("face chatter"),
+        "Facing warning should report face chatter (not OD taper), got: {}",
+        face_op.summary_note
+    );
+    assert!(
+        !face_op.summary_note.contains("taper"),
+        "Facing warning must not say taper, got: {}",
+        face_op.summary_note
+    );
+}
+
+#[test]
+fn cantilevered_od_turn_skips_zero_diameter_centerline_start() {
+    let src = r#"
+clearnc v1
+
+program "Short_Cantilever_Shaft" {
+  flavor:   lathe
+  units:    metric
+  material: "AL6061-T6"
+}
+
+stock {
+  form:      round_bar
+  dia:       40mm
+  stick_out: 60mm
+}
+
+tools {
+  tool t01 { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+}
+
+profile od_main (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 32mm, z 0mm
+  line  dia 32mm, z -45mm
+}
+
+setup "Op 1" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -60mm
+  }
+  datum { origin: "Z0 front face" }
+  safety {
+    max_spindle: 3500rpm
+    safe_index:  (dia 160mm, z 80mm)
+  }
+
+  step "S1 - Turn OD" {
+    turn_rough {
+      tool:      t01
+      profile:   od_main
+      doc:       1.5mm
+      leave_dia: 0.4mm
+      feed:      0.22mm/rev
+      speed:     350m/min
+    }
+  }
+}
+"#;
+
+    let res = compile_program(src, Some("syntec_22ta"), None, Some(1001));
+    assert!(res.ok, "program failed: {:?}", res.validation.diagnostics);
+    let health = res.process_health.expect("process_health");
+    let turn_op = health.ops.iter().find(|o| o.op_kind == "turn_rough").expect("turn_rough op");
+
+    assert!(
+        turn_op.deflection_um < 5.0,
+        "Short stiff Ø32mm×60mm shaft must not evaluate centerline start dia=0mm as a 4mm needle; got {} µm",
+        turn_op.deflection_um
+    );
+    assert_eq!(turn_op.deflection_status, "optimal");
+}
