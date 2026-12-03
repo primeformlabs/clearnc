@@ -674,7 +674,7 @@ mod tests {
             }
             stock { form: round_bar, dia: 32mm, stick_out: 100mm }
             tools {
-              tool od_rough  { type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+              tool od_rough  { type: od_turn,   insert: "VNMG160408", hand: right, nose_rad: 0.8mm, approach: 93deg }
               tool od_finish { type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
               tool od_groove { type: od_groove, width: 3mm, max_depth: 10mm }
             }
@@ -685,7 +685,7 @@ mod tests {
               line  dia 32mm, z -80mm
             }
             profile od_rear (side: od) {
-              start dia 26mm, z -50mm
+              start dia 26mm, z -55mm
               line  dia 26mm, z -80mm
             }
             setup "Op 1" {
