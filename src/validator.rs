@@ -5079,9 +5079,15 @@ fn validate_mill3(
     let mut setup_pockets: HashMap<usize, Vec<SetupPocketBBox>> = HashMap::new();
     let mut setup_outers: HashMap<usize, SetupOuterSummary> = HashMap::new();
     let stock_dims = stock_xyz_opt(&prog.stock);
+    let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
+    let setup_axes: HashMap<usize, &'static str> = setup_orientations
+        .iter()
+        .map(|o| (o.setup_index, o.declared_axis))
+        .collect();
 
-    for setup in &prog.setups {
+    for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let s_title = setup.title.as_str();
+        let resolved_ori = setup_orientations.get(setup_pos);
         if setup.datum.is_empty() {
             report.add_error(
                 "CNC-M11",
@@ -5112,18 +5118,22 @@ fn validate_mill3(
             }
         }
 
-        let from_setup_idx = setup
-            .workholding
-            .get("from_setup")
-            .and_then(EvalVal::as_qty)
-            .map(|q| q.value.round() as usize)
-            .or_else(|| {
-                if setup.orientation == "-Z" && setup.index > 1 {
-                    Some(setup.index - 1)
-                } else {
-                    None
-                }
-            });
+        let from_setup_idx = resolved_ori.and_then(|o| o.from_setup);
+        if let Some(bad_from) = resolved_ori.and_then(|o| o.invalid_from_setup) {
+            report.add_error(
+                "CNC-M11",
+                "invalid_from_setup",
+                format!(
+                    "workholding.from_setup: {bad_from} is invalid for Setup {} (must reference an earlier setup 1..={}).",
+                    setup.index,
+                    setup.index.saturating_sub(1)
+                ),
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some("Set from_setup to an earlier 1-based setup index (or omit it to default to Op 1)."),
+            );
+        }
         let raw_flip_opt = setup.workholding.get("flip").and_then(EvalVal::as_str);
         if let Some(raw_flip) = raw_flip_opt {
             if crate::motion::normalize_flip_mode(raw_flip).is_none() {
@@ -5141,7 +5151,34 @@ fn validate_mill3(
                 );
             }
         }
-        let flip_mode = crate::motion::normalize_flip_mode_or_default(raw_flip_opt);
+        if let Some(mm) = resolved_ori.and_then(|o| o.flip_axis_mismatch.as_ref()) {
+            let suggestion = if let Some((alt_idx, alt_axis)) = mm.suggested_from_setup {
+                format!(
+                    "Did you mean `from_setup: {alt_idx}` (flipping from Op {alt_idx} {alt_axis}) or `flip: \"{}\"` from Op {}?",
+                    mm.suggested_flip_from_base, mm.from_setup
+                )
+            } else {
+                format!(
+                    "Use `flip: \"{}\"` relative to Op {} ({}), or update `axis: {}` on the setup header.",
+                    mm.suggested_flip_from_base, mm.from_setup, mm.from_axis, mm.computed_axis
+                )
+            };
+            report.add_warning(
+                "CNC-M14",
+                "setup_flip_axis_mismatch",
+                format!(
+                    "Setup '{s_title}' declares `axis: {}`, but `flip: \"{}\"` relative to Op {} ({}) yields `{}`. {suggestion}",
+                    mm.declared_axis, mm.flip, mm.from_setup, mm.from_axis, mm.computed_axis
+                ),
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some(&suggestion),
+            );
+        }
+        let flip_mode = resolved_ori
+            .map(|o| o.flip_mode)
+            .unwrap_or_else(|| crate::motion::normalize_flip_mode_or_default(raw_flip_opt));
         let wh_type = setup
             .workholding
             .get("type")
@@ -5154,7 +5191,16 @@ fn validate_mill3(
                     .map(f64::abs)
             });
 
-        let prev_outer = from_setup_idx.and_then(|i| setup_outers.get(&i));
+        let is_opp_from_setup = from_setup_idx.is_some_and(|src_idx| {
+            setup_axes.get(&src_idx).is_some_and(|&src_ax| {
+                crate::motion::is_opposite_axis(src_ax, &setup.orientation)
+            })
+        });
+        let prev_outer = if is_opp_from_setup {
+            from_setup_idx.and_then(|i| setup_outers.get(&i))
+        } else {
+            None
+        };
         let remaining_billet_h = match (stock_dims, prev_outer) {
             (Some((_, _, sz)), Some(po)) => Some((sz - po.removed_top_alw).max(0.0)),
             (Some((_, _, sz)), None) => Some(sz),
@@ -5683,7 +5729,7 @@ fn validate_mill3(
                                 y_max,
                                 depth_mm: cut_depth,
                             };
-                            if let (Some(src_idx), Some(pt_h)) = (from_setup_idx, part_thickness) {
+                            if let (Some(src_idx), Some(pt_h)) = (from_setup_idx.filter(|_| is_opp_from_setup), part_thickness) {
                                 // Only check accidental breakthrough between two blind pockets
                                 // (intentional through-bores have depth >= part_thickness).
                                 if cut_depth < pt_h - 0.05 {

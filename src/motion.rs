@@ -443,3 +443,316 @@ pub fn inverse_transform_xy_for_flip(x: f64, y: f64, raw_flip: &str) -> (f64, f6
         _ => (x, y),
     }
 }
+
+/// 3×3 signed-permutation integer rotation matrix (`det = +1`) mapping a setup-local vector `s`
+/// into canonical Op 1 part coordinates `p = R * s` (and inverse `s = R^T * p`).
+pub type Mat3i = [[i8; 3]; 3];
+
+pub const MAT3I_IDENTITY: Mat3i = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+/// Normalize an axis label (`+Z`, `Z`, `-X`, etc.) into one of `"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`.
+pub fn normalize_axis_label(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "+X" | "X" => "+X",
+        "-X" => "-X",
+        "+Y" | "Y" => "+Y",
+        "-Y" => "-Y",
+        "-Z" => "-Z",
+        _ => "+Z",
+    }
+}
+
+/// Map a canonical axis string (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) to its unit vector.
+pub fn axis_to_vec(axis: &str) -> [i8; 3] {
+    match normalize_axis_label(axis) {
+        "+X" => [1, 0, 0],
+        "-X" => [-1, 0, 0],
+        "+Y" => [0, 1, 0],
+        "-Y" => [0, -1, 0],
+        "-Z" => [0, 0, -1],
+        _ => [0, 0, 1],
+    }
+}
+
+/// Map a unit axis vector to its canonical label.
+pub fn vec_to_axis_label(v: [i8; 3]) -> &'static str {
+    match v {
+        [1, 0, 0] => "+X",
+        [-1, 0, 0] => "-X",
+        [0, 1, 0] => "+Y",
+        [0, -1, 0] => "-Y",
+        [0, 0, -1] => "-Z",
+        _ => "+Z",
+    }
+}
+
+/// True when two setup axes are exact 180° opposites (`+Z <-> -Z`, `+X <-> -X`, `+Y <-> -Y`).
+pub fn is_opposite_axis(a: &str, b: &str) -> bool {
+    let va = axis_to_vec(a);
+    let vb = axis_to_vec(b);
+    va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] == -1
+}
+
+/// True when two setup axes point along the exact same face (`+Z == +Z`, `-X == -X`, etc.).
+pub fn is_same_axis(a: &str, b: &str) -> bool {
+    let va = axis_to_vec(a);
+    let vb = axis_to_vec(b);
+    va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] == 1
+}
+
+/// Exact right-handed 3×3 rotation matrix (`det = +1`) for all 10 canonical `flip` moves.
+/// Maps **new setup local `(sx, sy, sz)`** into **prior setup local `(px, py, pz)`** via `p = R * s`.
+pub fn flip_rotation_matrix(raw_flip: &str) -> Mat3i {
+    match normalize_flip_mode(raw_flip).unwrap_or("none") {
+        // Identity: (sx, sy, sz) -> (sx, sy, sz)
+        "none" => [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        // 180° about local X: (sx, sy, sz) -> (sx, -sy, -sz)
+        "flip_front_to_back" => [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
+        // 180° about local Y: (sx, sy, sz) -> (-sx, sy, -sz)
+        "flip_left_to_right" => [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+        // -90° about local Y: old +X -> new +Z, old +Z -> new -X, +Y stays +Y: (sz, sy, -sx)
+        "stand_right_up" => [[0, 0, 1], [0, 1, 0], [-1, 0, 0]],
+        // +90° about local Y: old -X -> new +Z, old +Z -> new +X, +Y stays +Y: (-sz, sy, sx)
+        "stand_left_up" => [[0, 0, -1], [0, 1, 0], [1, 0, 0]],
+        // +90° about local X: old -Y -> new +Z, old +Z -> new +Y, +X stays +X: (sx, -sz, sy)
+        "stand_front_up" => [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+        // -90° about local X: old +Y -> new +Z, old +Z -> new -Y, +X stays +X: (sx, sz, -sy)
+        "stand_back_up" => [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+        // -90° about local Z (part spun 90° CW): s = (py, -px, pz) => p = (-sy, sx, sz)
+        "turn_90_cw" => [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+        // +90° about local Z (part spun 90° CCW): s = (-py, px, pz) => p = (sy, -sx, sz)
+        "turn_90_ccw" => [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+        // 180° about local Z: (-sx, -sy, sz)
+        "turn_180" => [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+        _ => MAT3I_IDENTITY,
+    }
+}
+
+#[inline]
+pub fn mat3i_mul(a: Mat3i, b: Mat3i) -> Mat3i {
+    let mut out = [[0i8; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn mat3i_transpose(m: Mat3i) -> Mat3i {
+    [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ]
+}
+
+#[inline]
+pub fn mat3i_apply_f64(m: Mat3i, v: [f64; 3]) -> [f64; 3] {
+    [
+        (m[0][0] as f64) * v[0] + (m[0][1] as f64) * v[1] + (m[0][2] as f64) * v[2],
+        (m[1][0] as f64) * v[0] + (m[1][1] as f64) * v[1] + (m[1][2] as f64) * v[2],
+        (m[2][0] as f64) * v[0] + (m[2][1] as f64) * v[1] + (m[2][2] as f64) * v[2],
+    ]
+}
+
+#[inline]
+pub fn mat3i_apply_i8(m: Mat3i, v: [i8; 3]) -> [i8; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Return the canonical Op 1 face (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) pointing UP along
+/// the setup's local `+Z` spindle axis (`R * [0, 0, 1]`).
+pub fn mat3i_up_axis_label(r: Mat3i) -> &'static str {
+    vec_to_axis_label([r[0][2], r[1][2], r[2][2]])
+}
+
+/// Default canonical `flip` name relative to Op 1 (`+Z`) for a given setup axis.
+pub fn default_flip_for_axis(axis: &str) -> &'static str {
+    match normalize_axis_label(axis) {
+        "-Z" => "flip_front_to_back",
+        "+X" => "stand_right_up",
+        "-X" => "stand_left_up",
+        "-Y" => "stand_front_up",
+        "+Y" => "stand_back_up",
+        _ => "none",
+    }
+}
+
+/// Default Op 1-relative 3×3 rotation matrix for a declared setup axis.
+pub fn default_rotation_for_axis(axis: &str) -> Mat3i {
+    flip_rotation_matrix(default_flip_for_axis(axis))
+}
+
+/// Find a canonical `flip` move that rotates from `r_from` to bring `target_axis` up to `+Z`.
+pub fn find_flip_between(r_from: Mat3i, target_axis: &str) -> &'static str {
+    let target = normalize_axis_label(target_axis);
+    let from_axis = mat3i_up_axis_label(r_from);
+    if from_axis == target {
+        return "none";
+    }
+    if is_opposite_axis(from_axis, target) {
+        return "flip_front_to_back";
+    }
+    for &f in CANONICAL_FLIP_MODES {
+        let cand = mat3i_mul(r_from, flip_rotation_matrix(f));
+        if mat3i_up_axis_label(cand) == target {
+            return f;
+        }
+    }
+    default_flip_for_axis(target)
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupFlipAxisMismatch {
+    pub declared_axis: &'static str,
+    pub computed_axis: &'static str,
+    pub from_setup: usize,
+    pub from_axis: &'static str,
+    pub flip: &'static str,
+    pub suggested_from_setup: Option<(usize, &'static str)>,
+    pub suggested_flip_from_base: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSetupOrientation {
+    pub setup_index: usize,
+    /// Resolved 1-based reference setup index for `flip` (`None` for Setup 1; defaults to `Some(1)` for Setup >= 2 when omitted).
+    pub from_setup: Option<usize>,
+    /// True when the user explicitly wrote `from_setup: K` in `workholding`.
+    pub explicit_from_setup: bool,
+    /// True when the user explicitly wrote an out-of-range `from_setup` (e.g. `0` or `>= setup_index`).
+    pub invalid_from_setup: Option<usize>,
+    /// Canonical `flip` mode (`"none"`, `"stand_left_up"`, `"flip_front_to_back"`, etc.).
+    pub flip_mode: &'static str,
+    /// Declared axis normalized to `+X`/`-X`/`+Y`/`-Y`/`+Z`/`-Z`.
+    pub declared_axis: &'static str,
+    /// Effective 3×3 orientation matrix `R_S` mapping Setup `S` local `(sx, sy, sz)` -> canonical Op 1 part `(px, py, pz)`.
+    pub rot: Mat3i,
+    /// Set when the user's explicit `flip` relative to `from_setup` yields a different up-axis than the declared `(axis: ...)`.
+    pub flip_axis_mismatch: Option<SetupFlipAxisMismatch>,
+}
+
+/// Resolve exact 6-sided orientations and `from_setup` references for all setups in a program.
+///
+/// Rules:
+/// - Setup 1 has `from_setup: None` and `rot = default_rotation_for_axis(declared_axis)`.
+/// - Setup `S >= 2`:
+///   - If `workholding { from_setup: K }` is specified (valid `1 <= K < S`), `flip` is composed onto Setup `K`'s orientation `R_K`.
+///   - If `from_setup` is omitted, it defaults to **Setup 1** (`Some(1)`), NOT `S - 1`.
+///   - If an explicit `flip` composed onto `R_from` yields an up-axis that disagrees with the setup's declared `(axis: ...)`,
+///     `flip_axis_mismatch` is populated for diagnostics AND `rot` falls back to `default_rotation_for_axis(declared_axis)`
+///     so simulation never silently corrupts the part orientation.
+pub fn resolve_setup_orientations(
+    setups: &[crate::expander::ExpandedSetup],
+) -> Vec<ResolvedSetupOrientation> {
+    let mut resolved: Vec<ResolvedSetupOrientation> = Vec::with_capacity(setups.len());
+    let mut by_index: HashMap<usize, (Mat3i, &'static str)> = HashMap::new();
+
+    for setup in setups {
+        let declared_axis = normalize_axis_label(&setup.orientation);
+        let raw_flip_opt = setup
+            .workholding
+            .get("flip")
+            .and_then(crate::expander::EvalVal::as_str);
+        let norm_flip_opt = raw_flip_opt.and_then(normalize_flip_mode);
+
+        if setup.index <= 1 {
+            let rot = default_rotation_for_axis(declared_axis);
+            let flip_mode = norm_flip_opt.unwrap_or("none");
+            by_index.insert(setup.index, (rot, declared_axis));
+            resolved.push(ResolvedSetupOrientation {
+                setup_index: setup.index,
+                from_setup: None,
+                explicit_from_setup: false,
+                invalid_from_setup: None,
+                flip_mode,
+                declared_axis,
+                rot,
+                flip_axis_mismatch: None,
+            });
+            continue;
+        }
+
+        let explicit_raw = setup
+            .workholding
+            .get("from_setup")
+            .and_then(crate::expander::EvalVal::as_qty)
+            .map(|q| q.value.round() as isize);
+
+        let (from_idx, explicit_from_setup, invalid_from_setup) = match explicit_raw {
+            Some(k) if k >= 1 && (k as usize) < setup.index && by_index.contains_key(&(k as usize)) => {
+                (k as usize, true, None)
+            }
+            Some(k) => (1usize, true, Some(k.max(0) as usize)),
+            None => (1usize, false, None),
+        };
+
+        let (r_from, from_axis) = by_index
+            .get(&from_idx)
+            .copied()
+            .unwrap_or((MAT3I_IDENTITY, "+Z"));
+
+        let (rot, flip_mode, mismatch) = if let Some(nf) = norm_flip_opt {
+            let r_cand = mat3i_mul(r_from, flip_rotation_matrix(nf));
+            let cand_axis = mat3i_up_axis_label(r_cand);
+            if cand_axis == declared_axis {
+                (r_cand, nf, None)
+            } else {
+                // Check whether another earlier setup J != from_idx yields declared_axis under `nf`
+                let mut suggested_from: Option<(usize, &'static str)> = None;
+                for prev in &resolved {
+                    if prev.setup_index == from_idx {
+                        continue;
+                    }
+                    let alt_cand = mat3i_mul(prev.rot, flip_rotation_matrix(nf));
+                    if mat3i_up_axis_label(alt_cand) == declared_axis {
+                        suggested_from = Some((prev.setup_index, mat3i_up_axis_label(prev.rot)));
+                    }
+                }
+                let suggested_flip = find_flip_between(r_from, declared_axis);
+                (
+                    default_rotation_for_axis(declared_axis),
+                    nf,
+                    Some(SetupFlipAxisMismatch {
+                        declared_axis,
+                        computed_axis: cand_axis,
+                        from_setup: from_idx,
+                        from_axis,
+                        flip: nf,
+                        suggested_from_setup: suggested_from,
+                        suggested_flip_from_base: suggested_flip,
+                    }),
+                )
+            }
+        } else {
+            let inferred_flip = find_flip_between(r_from, declared_axis);
+            let r_cand = mat3i_mul(r_from, flip_rotation_matrix(inferred_flip));
+            let rot = if mat3i_up_axis_label(r_cand) == declared_axis {
+                r_cand
+            } else {
+                default_rotation_for_axis(declared_axis)
+            };
+            (rot, inferred_flip, None)
+        };
+
+        by_index.insert(setup.index, (rot, declared_axis));
+        resolved.push(ResolvedSetupOrientation {
+            setup_index: setup.index,
+            from_setup: Some(from_idx),
+            explicit_from_setup,
+            invalid_from_setup,
+            flip_mode,
+            declared_axis,
+            rot,
+            flip_axis_mismatch: mismatch,
+        });
+    }
+
+    resolved
+}

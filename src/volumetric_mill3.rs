@@ -1,0 +1,845 @@
+//! Cumulative 6-Sided 3D Volumetric Material-Removal Engine for Multi-Axis 3-Axis Milling.
+//!
+//! When a `mill_3axis` program machines multiple faces of a block (`+Z`, `-X`, `+X`, `-Y`, `+Y`, `-Z`),
+//! 2.5D heightfields alone cannot preserve features cut on perpendicular walls (e.g. Op 1 `+Z` holes &
+//! slots visible on the `+X` / `-X` vertical walls in Op 2 & Op 3).
+//!
+//! This module maintains a single canonical Op-1-frame bit-packed 3D occupancy grid (`VolumetricBlock3D`)
+//! across all setups:
+//! - Proportional isotropic cells (Standard: max 96, High: max 120, Ultra: max 150)
+//! - Exact signed-permutation axis mapping (`R_S`) so inner carving loops run directly on grid indices
+//! - Per-removed-voxel 2-bit surface tags (`0=stock`, `1=machined`, `2=drilled bore`, `3=chamfer`)
+//! - Fast greedy-merged watertight triangle mesh + staircase-filtered sharp 90° crease edges encoded
+//!   in the exact compact binary `Mill5CadMesh` format already accelerated by WebGL in ClearNC Studio.
+
+use serde::{Deserialize, Serialize};
+
+use crate::cad_csg3d::{Mill5CadMesh, Mill5CadStepMesh, TAG_CHAMFER, TAG_HOLE, TAG_MACHINED, TAG_STOCK};
+use crate::motion::{mat3i_transpose, Mat3i};
+use crate::simulate::{SimResolution, ToolTipShape};
+use crate::simulate_mill5::encode_voxels_bitpacked_b64;
+
+/// Local-coordinate frame mapping a setup `(sx, sy, sz)` to canonical centered Op 1 part space `(px, py, pz)`:
+/// `p = R_S * (s - [0, 0, sz_center])`
+/// `s = R_S^T * p + [0, 0, sz_center]`
+#[derive(Debug, Clone, Copy)]
+pub struct SetupFrame3D {
+    pub rot: Mat3i,
+    pub rot_inv: Mat3i,
+    /// For each setup-local axis `k ∈ {0:X, 1:Y, 2:Z}`, which canonical axis `0..3` it maps to.
+    pub canon_axis: [usize; 3],
+    /// For each setup-local axis `k ∈ {0:X, 1:Y, 2:Z}`, the sign (`+1` or `-1`) along `canon_axis[k]`.
+    pub canon_sign: [i8; 3],
+    /// Setup-local Z coordinate of the raw stock block center along setup-local Z (`raw_top_z - raw_sz / 2`).
+    pub sz_center: f64,
+    /// Raw stock extents `[sx, sy, sz]` along setup-local axes.
+    pub local_raw_dims: [f64; 3],
+}
+
+impl SetupFrame3D {
+    pub fn new(raw_dims: [f64; 3], rot: Mat3i, raw_top_z: f64) -> Self {
+        let mut canon_axis = [0usize; 3];
+        let mut canon_sign = [1i8; 3];
+        for k in 0..3 {
+            for r in 0..3 {
+                if rot[r][k] != 0 {
+                    canon_axis[k] = r;
+                    canon_sign[k] = rot[r][k];
+                    break;
+                }
+            }
+        }
+        let local_raw_dims = [
+            raw_dims[canon_axis[0]],
+            raw_dims[canon_axis[1]],
+            raw_dims[canon_axis[2]],
+        ];
+        let sz_center = raw_top_z - local_raw_dims[2] * 0.5;
+        Self {
+            rot,
+            rot_inv: mat3i_transpose(rot),
+            canon_axis,
+            canon_sign,
+            sz_center,
+            local_raw_dims,
+        }
+    }
+
+    /// Map a canonical centered point `p` into setup-local coordinates `s`.
+    #[inline]
+    pub fn canon_to_local(&self, p: [f64; 3]) -> [f64; 3] {
+        [
+            (self.canon_sign[0] as f64) * p[self.canon_axis[0]],
+            (self.canon_sign[1] as f64) * p[self.canon_axis[1]],
+            (self.canon_sign[2] as f64) * p[self.canon_axis[2]] + self.sz_center,
+        ]
+    }
+
+    /// Map a setup-local point `s` into canonical centered coordinates `p`.
+    #[inline]
+    pub fn local_to_canon(&self, s: [f64; 3]) -> [f64; 3] {
+        let d = [s[0], s[1], s[2] - self.sz_center];
+        let mut p = [0.0; 3];
+        p[self.canon_axis[0]] = (self.canon_sign[0] as f64) * d[0];
+        p[self.canon_axis[1]] = (self.canon_sign[1] as f64) * d[1];
+        p[self.canon_axis[2]] = (self.canon_sign[2] as f64) * d[2];
+        p
+    }
+
+    /// Map a canonical direction vector `n` into setup-local direction `R_S^T * n`.
+    #[inline]
+    pub fn canon_dir_to_local(&self, n: [f64; 3]) -> [f64; 3] {
+        [
+            (self.canon_sign[0] as f64) * n[self.canon_axis[0]],
+            (self.canon_sign[1] as f64) * n[self.canon_axis[1]],
+            (self.canon_sign[2] as f64) * n[self.canon_axis[2]],
+        ]
+    }
+}
+
+/// Non-serialized exact 3D voxel snapshot kept in memory for direct Rust verification queries
+/// without adding any payload bytes to JSON/WASM output.
+#[derive(Debug, Clone)]
+pub struct VolumetricGridQuery {
+    pub raw_dims: [f64; 3],
+    pub dims: [usize; 3],
+    pub occ: Vec<u8>,
+    pub frame: SetupFrame3D,
+}
+
+impl VolumetricGridQuery {
+    /// True if the canonical voxel at setup-local coordinate `(sx, sy, sz)` still contains solid metal.
+    pub fn is_solid_at(&self, sx: f64, sy: f64, sz: f64) -> bool {
+        let p = self.frame.local_to_canon([sx, sy, sz]);
+        let mut idx = [0usize; 3];
+        for a in 0..3 {
+            let half = self.raw_dims[a] * 0.5;
+            if p[a] < -half || p[a] > half {
+                return false;
+            }
+            let dv = self.raw_dims[a] / (self.dims[a] as f64);
+            let i = ((p[a] + half) / dv).floor() as isize;
+            if i < 0 || i >= self.dims[a] as isize {
+                return false;
+            }
+            idx[a] = i as usize;
+        }
+        let flat = idx[2] * (self.dims[0] * self.dims[1]) + idx[1] * self.dims[0] + idx[0];
+        ((self.occ[flat >> 3] >> (flat & 7)) & 1) != 0
+    }
+}
+
+/// Cumulative 6-sided 3D volumetric solid meshes attached to `MillSimData` for multi-axis 3-axis programs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MillVolumetricMesh {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub stock_min: [f64; 3],
+    pub stock_max: [f64; 3],
+    pub initial_mesh: Mill5CadMesh,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_meshes: Vec<Mill5CadStepMesh>,
+    pub final_mesh: Mill5CadMesh,
+    #[serde(skip)]
+    pub initial_grid: Option<VolumetricGridQuery>,
+    #[serde(skip)]
+    pub final_grid: Option<VolumetricGridQuery>,
+}
+
+impl MillVolumetricMesh {
+    /// Query whether setup-local point `(sx, sy, sz)` is solid metal at the END of this setup.
+    pub fn is_solid_at(&self, sx: f64, sy: f64, sz: f64) -> bool {
+        self.final_grid
+            .as_ref()
+            .is_some_and(|g| g.is_solid_at(sx, sy, sz))
+    }
+
+    /// Query whether setup-local point `(sx, sy, sz)` was solid metal at the START of this setup
+    /// (carrying over all cuts from earlier setups).
+    pub fn is_initial_solid_at(&self, sx: f64, sy: f64, sz: f64) -> bool {
+        self.initial_grid
+            .as_ref()
+            .is_some_and(|g| g.is_solid_at(sx, sy, sz))
+    }
+}
+
+/// Bit-packed 3D volumetric block in canonical centered Op 1 coordinates:
+/// `px ∈ [-raw_w/2, +raw_w/2]`, `py ∈ [-raw_y/2, +raw_y/2]`, `pz ∈ [-raw_h/2, +raw_h/2]`.
+#[derive(Debug, Clone)]
+pub struct VolumetricBlock3D {
+    pub raw_dims: [f64; 3],
+    pub dims: [usize; 3],
+    pub cell_size: [f64; 3],
+    occ: Vec<u8>,
+    /// 2-bit-packed tag per voxel (`0..=3`), storing which cut type removed that voxel.
+    void_tags: Vec<u8>,
+}
+
+impl VolumetricBlock3D {
+    pub fn new(raw_w: f64, raw_y: f64, raw_h: f64, res: SimResolution) -> Self {
+        let raw_dims = [raw_w.max(1.0), raw_y.max(1.0), raw_h.max(1.0)];
+        let max_axis: usize = match res {
+            SimResolution::Standard => 96,
+            SimResolution::High => 120,
+            SimResolution::Ultra => 150,
+        };
+        let longest = raw_dims[0].max(raw_dims[1]).max(raw_dims[2]);
+        let target_step = longest / (max_axis as f64);
+        let nx = ((raw_dims[0] / target_step).round() as usize).clamp(16, max_axis);
+        let ny = ((raw_dims[1] / target_step).round() as usize).clamp(16, max_axis);
+        let nz = ((raw_dims[2] / target_step).round() as usize).clamp(16, max_axis);
+        let dims = [nx, ny, nz];
+        let cell_size = [
+            raw_dims[0] / (nx as f64),
+            raw_dims[1] / (ny as f64),
+            raw_dims[2] / (nz as f64),
+        ];
+        let total = nx * ny * nz;
+        let mut occ = vec![0xFFu8; total.div_ceil(8)];
+        // Clear any trailing unused bits in the final byte
+        let rem = total & 7;
+        if rem != 0 {
+            if let Some(last) = occ.last_mut() {
+                *last = (1u8 << rem) - 1;
+            }
+        }
+        let void_tags = vec![0u8; total.div_ceil(4)];
+        Self {
+            raw_dims,
+            dims,
+            cell_size,
+            occ,
+            void_tags,
+        }
+    }
+
+    #[inline]
+    fn flat_idx(&self, ix: usize, iy: usize, iz: usize) -> usize {
+        iz * (self.dims[0] * self.dims[1]) + iy * self.dims[0] + ix
+    }
+
+    #[inline]
+    pub fn get_occ(&self, ix: usize, iy: usize, iz: usize) -> bool {
+        let flat = self.flat_idx(ix, iy, iz);
+        ((self.occ[flat >> 3] >> (flat & 7)) & 1) != 0
+    }
+
+    #[inline]
+    fn get_occ_checked(&self, ix: isize, iy: isize, iz: isize) -> bool {
+        if ix < 0
+            || iy < 0
+            || iz < 0
+            || ix >= self.dims[0] as isize
+            || iy >= self.dims[1] as isize
+            || iz >= self.dims[2] as isize
+        {
+            return false;
+        }
+        self.get_occ(ix as usize, iy as usize, iz as usize)
+    }
+
+    #[inline]
+    fn get_void_tag(&self, ix: usize, iy: usize, iz: usize) -> u8 {
+        let flat = self.flat_idx(ix, iy, iz);
+        (self.void_tags[flat >> 2] >> ((flat & 3) * 2)) & 0x03
+    }
+
+    #[inline]
+    fn clear_voxel(&mut self, ix: usize, iy: usize, iz: usize, tag: u8) {
+        let flat = self.flat_idx(ix, iy, iz);
+        let byte_idx = flat >> 3;
+        let mask = 1u8 << (flat & 7);
+        if (self.occ[byte_idx] & mask) != 0 {
+            self.occ[byte_idx] &= !mask;
+            let t_byte = flat >> 2;
+            let shift = (flat & 3) * 2;
+            self.void_tags[t_byte] =
+                (self.void_tags[t_byte] & !(0x03 << shift)) | ((tag & 0x03) << shift);
+        }
+    }
+
+    /// Snapshot the current grid state for a setup frame (used for Rust verification queries).
+    pub fn snapshot_query(&self, frame: SetupFrame3D) -> VolumetricGridQuery {
+        VolumetricGridQuery {
+            raw_dims: self.raw_dims,
+            dims: self.dims,
+            occ: self.occ.clone(),
+            frame,
+        }
+    }
+
+    /// Convert a setup-local coordinate interval `[lo, hi]` along setup axis `k` into
+    /// canonical grid index range `Some((i0, i1))` along `frame.canon_axis[k]`.
+    #[inline]
+    fn local_range_to_canon_indices(
+        &self,
+        frame: &SetupFrame3D,
+        k: usize,
+        lo: f64,
+        hi: f64,
+    ) -> Option<(usize, usize)> {
+        let ax = frame.canon_axis[k];
+        let sign = frame.canon_sign[k];
+        let s_off = if k == 2 { frame.sz_center } else { 0.0 };
+        let (p_lo, p_hi) = if sign > 0 {
+            (lo - s_off, hi - s_off)
+        } else {
+            (-(hi - s_off), -(lo - s_off))
+        };
+        let half = self.raw_dims[ax] * 0.5;
+        if p_hi < -half || p_lo > half {
+            return None;
+        }
+        let dv = self.cell_size[ax];
+        let n = self.dims[ax] as isize;
+        let i0 = ((p_lo + half) / dv).floor() as isize;
+        let i1 = ((p_hi + half) / dv).floor() as isize;
+        let c0 = i0.clamp(0, n - 1);
+        let c1 = i1.clamp(0, n - 1);
+        if c1 < c0 {
+            None
+        } else {
+            Some((c0 as usize, c1 as usize))
+        }
+    }
+
+    /// Compute the setup-local coordinate of voxel center `idx` along setup axis `k`.
+    #[inline]
+    fn canon_idx_to_local_center(&self, frame: &SetupFrame3D, k: usize, idx: usize) -> f64 {
+        let ax = frame.canon_axis[k];
+        let half = self.raw_dims[ax] * 0.5;
+        let p_c = -half + (idx as f64 + 0.5) * self.cell_size[ax];
+        let s_off = if k == 2 { frame.sz_center } else { 0.0 };
+        (frame.canon_sign[k] as f64) * p_c + s_off
+    }
+
+    /// Carve a single vertical drilling / boring cycle at setup-local `(cx, cy)` from `z_top` down to `z_bot`.
+    pub(crate) fn carve_disk(
+        &mut self,
+        frame: &SetupFrame3D,
+        cx: f64,
+        cy: f64,
+        tool_r: f64,
+        tip_shape: ToolTipShape,
+        z_bot: f64,
+        z_top: f64,
+        cut_tag: u8,
+    ) {
+        let Some((iu0, iu1)) =
+            self.local_range_to_canon_indices(frame, 0, cx - tool_r, cx + tool_r)
+        else {
+            return;
+        };
+        let Some((iv0, iv1)) =
+            self.local_range_to_canon_indices(frame, 1, cy - tool_r, cy + tool_r)
+        else {
+            return;
+        };
+        let ax_u = frame.canon_axis[0];
+        let ax_v = frame.canon_axis[1];
+        let ax_w = frame.canon_axis[2];
+        let r2 = (tool_r + 1e-6) * (tool_r + 1e-6);
+
+        let mut c = [0usize; 3];
+        for iu in iu0..=iu1 {
+            let sx = self.canon_idx_to_local_center(frame, 0, iu);
+            let dx = sx - cx;
+            let dx2 = dx * dx;
+            if dx2 > r2 {
+                continue;
+            }
+            c[ax_u] = iu;
+            for iv in iv0..=iv1 {
+                let sy = self.canon_idx_to_local_center(frame, 1, iv);
+                let dy = sy - cy;
+                let d2 = dx2 + dy * dy;
+                if d2 > r2 {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let z_lo = tip_shape.z_at_radius(z_bot, dist);
+                let z_hi = z_top.max(z_lo);
+                let Some((iw0, iw1)) = self.local_range_to_canon_indices(frame, 2, z_lo, z_hi)
+                else {
+                    continue;
+                };
+                c[ax_v] = iv;
+                for iw in iw0..=iw1 {
+                    c[ax_w] = iw;
+                    self.clear_voxel(c[0], c[1], c[2], cut_tag);
+                }
+            }
+        }
+    }
+
+    /// Carve a swept linear cutting segment `(x0, y0, z0) -> (x1, y1, z1)` in setup-local coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn carve_capsule(
+        &mut self,
+        frame: &SetupFrame3D,
+        x0: f64,
+        y0: f64,
+        z0: f64,
+        x1: f64,
+        y1: f64,
+        z1: f64,
+        tool_r: f64,
+        tip_shape: ToolTipShape,
+        cut_height: f64,
+        cut_tag: u8,
+    ) {
+        let sx_lo = x0.min(x1) - tool_r;
+        let sx_hi = x0.max(x1) + tool_r;
+        let sy_lo = y0.min(y1) - tool_r;
+        let sy_hi = y0.max(y1) + tool_r;
+        let Some((iu0, iu1)) = self.local_range_to_canon_indices(frame, 0, sx_lo, sx_hi) else {
+            return;
+        };
+        let Some((iv0, iv1)) = self.local_range_to_canon_indices(frame, 1, sy_lo, sy_hi) else {
+            return;
+        };
+        let seg_dx = x1 - x0;
+        let seg_dy = y1 - y0;
+        let seg_dz = z1 - z0;
+        let seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy;
+        let seg_len = seg_len2.sqrt();
+        let r_lim = tool_r + 1e-6;
+        let r2 = r_lim * r_lim;
+        let is_ramping = seg_dz.abs() > 1e-5 && seg_len > 1e-6;
+        let z_top_ceil = z0.max(z1) + cut_height;
+
+        let ax_u = frame.canon_axis[0];
+        let ax_v = frame.canon_axis[1];
+        let ax_w = frame.canon_axis[2];
+
+        let mut c = [0usize; 3];
+        for iu in iu0..=iu1 {
+            let sx = self.canon_idx_to_local_center(frame, 0, iu);
+            c[ax_u] = iu;
+            for iv in iv0..=iv1 {
+                let sy = self.canon_idx_to_local_center(frame, 1, iv);
+                let (t_c, dist2) = if seg_len2 > 1e-12 {
+                    let t = (((sx - x0) * seg_dx + (sy - y0) * seg_dy) / seg_len2).clamp(0.0, 1.0);
+                    let px = x0 + t * seg_dx;
+                    let py = y0 + t * seg_dy;
+                    let ddx = sx - px;
+                    let ddy = sy - py;
+                    (t, ddx * ddx + ddy * ddy)
+                } else {
+                    let ddx = sx - x1;
+                    let ddy = sy - y1;
+                    (1.0, ddx * ddx + ddy * ddy)
+                };
+                if dist2 > r2 {
+                    continue;
+                }
+                let dist = dist2.sqrt();
+                let z_lo = if !is_ramping {
+                    tip_shape.z_at_radius(z0.min(z1), dist)
+                } else {
+                    let z_at_tc = z0 + t_c * seg_dz;
+                    let mut best = tip_shape.z_at_radius(z_at_tc, dist);
+                    let half_chord = (tool_r * tool_r - dist2).max(0.0).sqrt();
+                    let dt = half_chord / seg_len;
+                    let t_low = if seg_dz < 0.0 {
+                        (t_c + dt).min(1.0)
+                    } else {
+                        (t_c - dt).max(0.0)
+                    };
+                    let px_l = x0 + t_low * seg_dx;
+                    let py_l = y0 + t_low * seg_dy;
+                    let dist_l = ((sx - px_l).powi(2) + (sy - py_l).powi(2)).sqrt();
+                    let z_l = z0 + t_low * seg_dz;
+                    best = best.min(tip_shape.z_at_radius(z_l, dist_l));
+                    best
+                };
+                let Some((iw0, iw1)) =
+                    self.local_range_to_canon_indices(frame, 2, z_lo, z_top_ceil)
+                else {
+                    continue;
+                };
+                c[ax_v] = iv;
+                for iw in iw0..=iw1 {
+                    c[ax_w] = iw;
+                    self.clear_voxel(c[0], c[1], c[2], cut_tag);
+                }
+            }
+        }
+    }
+
+    /// Project the current 3D occupancy grid onto a setup's 2.5D `(heights, bottom_z)` heightfield
+    /// so existing 3-axis collision checks (`CNC-SIM01`, `CNC-SIM03`) see the exact cumulative material envelope.
+    pub fn project_to_heightfield(
+        &self,
+        frame: &SetupFrame3D,
+        stock_min: [f64; 3],
+        stock_max: [f64; 3],
+        nx: usize,
+        ny: usize,
+        heights: &mut [f64],
+        bottom_z: &mut [f64],
+    ) {
+        let sx = (stock_max[0] - stock_min[0]).max(1e-6);
+        let sy = (stock_max[1] - stock_min[1]).max(1e-6);
+        let dx = sx / (nx as f64);
+        let dy = sy / (ny as f64);
+
+        let ax_u = frame.canon_axis[0];
+        let ax_v = frame.canon_axis[1];
+        let ax_w = frame.canon_axis[2];
+        let nw = self.dims[ax_w];
+        let sign_w = frame.canon_sign[2];
+        let half_w = self.raw_dims[ax_w] * 0.5;
+        let dv_w = self.cell_size[ax_w];
+
+        for iy in 0..ny {
+            let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
+            let iv_opt = self.local_range_to_canon_indices(frame, 1, cy, cy).map(|(a, _)| a);
+            let row = iy * nx;
+            for ix in 0..nx {
+                let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
+                let idx = row + ix;
+                let (Some(iu), Some(iv)) = (
+                    self.local_range_to_canon_indices(frame, 0, cx, cx).map(|(a, _)| a),
+                    iv_opt,
+                ) else {
+                    heights[idx] = stock_min[2];
+                    bottom_z[idx] = stock_min[2];
+                    continue;
+                };
+                let mut c = [0usize; 3];
+                c[ax_u] = iu;
+                c[ax_v] = iv;
+                let mut z_hi = f64::NEG_INFINITY;
+                let mut z_lo = f64::INFINITY;
+                for iw in 0..nw {
+                    c[ax_w] = iw;
+                    if self.get_occ(c[0], c[1], c[2]) {
+                        let p0 = -half_w + (iw as f64) * dv_w;
+                        let p1 = p0 + dv_w;
+                        let (sz0, sz1) = if sign_w > 0 {
+                            (p0 + frame.sz_center, p1 + frame.sz_center)
+                        } else {
+                            (-p1 + frame.sz_center, -p0 + frame.sz_center)
+                        };
+                        if sz1 > z_hi {
+                            z_hi = sz1;
+                        }
+                        if sz0 < z_lo {
+                            z_lo = sz0;
+                        }
+                    }
+                }
+                if z_hi.is_finite() && z_lo.is_finite() && z_hi > z_lo + 0.02 {
+                    heights[idx] = z_hi.clamp(stock_min[2], stock_max[2]);
+                    bottom_z[idx] = z_lo.clamp(stock_min[2], stock_max[2]);
+                } else {
+                    heights[idx] = stock_min[2];
+                    bottom_z[idx] = stock_min[2];
+                }
+            }
+        }
+    }
+
+    /// Extract a crisp, greedy-merged watertight triangle mesh + staircase-filtered sharp 90° crease
+    /// edges transformed directly into Setup `S`'s local coordinates (`Mill5CadMesh` binary format).
+    pub fn extract_greedy_mesh(&self, frame: &SetupFrame3D) -> Mill5CadMesh {
+        let mut pos_bytes: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut norm_bytes: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut tag_bytes: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut tri_count: usize = 0;
+
+        let half = [
+            self.raw_dims[0] * 0.5,
+            self.raw_dims[1] * 0.5,
+            self.raw_dims[2] * 0.5,
+        ];
+
+        // 6 canonical face directions: (normal_axis, dir, u_axis, v_axis)
+        let faces: [(usize, isize, usize, usize); 6] = [
+            (0, 1, 1, 2),  // +X
+            (0, -1, 1, 2), // -X
+            (1, 1, 0, 2),  // +Y
+            (1, -1, 0, 2), // -Y
+            (2, 1, 0, 1),  // +Z
+            (2, -1, 0, 1), // -Z
+        ];
+
+        let mut push_tri = |a: [f64; 3], b: [f64; 3], c: [f64; 3], n: [f64; 3], tag: u8| {
+            let nf = [n[0] as f32, n[1] as f32, n[2] as f32];
+            for v in [a, b, c] {
+                pos_bytes.extend_from_slice(&(v[0] as f32).to_le_bytes());
+                pos_bytes.extend_from_slice(&(v[1] as f32).to_le_bytes());
+                pos_bytes.extend_from_slice(&(v[2] as f32).to_le_bytes());
+                norm_bytes.extend_from_slice(&nf[0].to_le_bytes());
+                norm_bytes.extend_from_slice(&nf[1].to_le_bytes());
+                norm_bytes.extend_from_slice(&nf[2].to_le_bytes());
+            }
+            tag_bytes.push(tag);
+            tri_count += 1;
+        };
+
+        for &(ax_d, dir, ax_u, ax_v) in &faces {
+            let nd = self.dims[ax_d];
+            let nu = self.dims[ax_u];
+            let nv = self.dims[ax_v];
+            let mut n_canon = [0.0f64; 3];
+            n_canon[ax_d] = dir as f64;
+            let n_local = frame.canon_dir_to_local(n_canon);
+
+            let mut mask = vec![0u8; nu * nv];
+
+            for d in 0..nd {
+                // Fill exposed face mask for slice `d`: 0 = hidden, 1..=4 = (tag + 1)
+                let nb_d = d as isize + dir;
+                let out_of_bounds = nb_d < 0 || nb_d >= nd as isize;
+                let mut any_exposed = false;
+                let mut c = [0usize; 3];
+                c[ax_d] = d;
+                for iv in 0..nv {
+                    c[ax_v] = iv;
+                    let row = iv * nu;
+                    for iu in 0..nu {
+                        c[ax_u] = iu;
+                        if !self.get_occ(c[0], c[1], c[2]) {
+                            mask[row + iu] = 0;
+                            continue;
+                        }
+                        if out_of_bounds {
+                            mask[row + iu] = TAG_STOCK + 1;
+                            any_exposed = true;
+                        } else {
+                            let mut nb = c;
+                            nb[ax_d] = nb_d as usize;
+                            if !self.get_occ(nb[0], nb[1], nb[2]) {
+                                let t = self.get_void_tag(nb[0], nb[1], nb[2]);
+                                mask[row + iu] = (if t == 0 { TAG_MACHINED } else { t }) + 1;
+                                any_exposed = true;
+                            } else {
+                                mask[row + iu] = 0;
+                            }
+                        }
+                    }
+                }
+                if !any_exposed {
+                    continue;
+                }
+
+                let plane_p =
+                    -half[ax_d] + ((if dir > 0 { d + 1 } else { d }) as f64) * self.cell_size[ax_d];
+
+                // 2D greedy rectangle merging on `mask`
+                for iv in 0..nv {
+                    let mut iu = 0;
+                    while iu < nu {
+                        let val = mask[iv * nu + iu];
+                        if val == 0 {
+                            iu += 1;
+                            continue;
+                        }
+                        let mut w = 1usize;
+                        while iu + w < nu && mask[iv * nu + iu + w] == val {
+                            w += 1;
+                        }
+                        let mut h = 1usize;
+                        'grow_h: while iv + h < nv {
+                            let r_off = (iv + h) * nu + iu;
+                            for k in 0..w {
+                                if mask[r_off + k] != val {
+                                    break 'grow_h;
+                                }
+                            }
+                            h += 1;
+                        }
+                        for dv_i in 0..h {
+                            let r_off = (iv + dv_i) * nu + iu;
+                            for k in 0..w {
+                                mask[r_off + k] = 0;
+                            }
+                        }
+
+                        let u0 = -half[ax_u] + (iu as f64) * self.cell_size[ax_u];
+                        let u1 = -half[ax_u] + ((iu + w) as f64) * self.cell_size[ax_u];
+                        let v0 = -half[ax_v] + (iv as f64) * self.cell_size[ax_v];
+                        let v1 = -half[ax_v] + ((iv + h) as f64) * self.cell_size[ax_v];
+
+                        let make_pt = |u: f64, v: f64| -> [f64; 3] {
+                            let mut p = [0.0; 3];
+                            p[ax_d] = plane_p;
+                            p[ax_u] = u;
+                            p[ax_v] = v;
+                            frame.canon_to_local(p)
+                        };
+
+                        let p00 = make_pt(u0, v0);
+                        let p10 = make_pt(u1, v0);
+                        let p11 = make_pt(u1, v1);
+                        let p01 = make_pt(u0, v1);
+
+                        // Verified CCW outward winding for each canonical face (preserved by det=+1 R_S^T):
+                        // +X, -Y, +Z => (p00, p10, p11, p01)
+                        // -X, +Y, -Z => (p00, p01, p11, p10)
+                        let flip_winding = matches!((ax_d, dir), (0, -1) | (1, 1) | (2, -1));
+                        let tag = val - 1;
+                        if flip_winding {
+                            push_tri(p00, p01, p11, n_local, tag);
+                            push_tri(p00, p11, p10, n_local, tag);
+                        } else {
+                            push_tri(p00, p10, p11, n_local, tag);
+                            push_tri(p00, p11, p01, n_local, tag);
+                        }
+
+                        iu += w;
+                    }
+                }
+            }
+        }
+
+        // Extract staircase-filtered sharp 90° crease edges along all 3 canonical axes
+        let (edge_bytes, edge_count) = self.extract_crease_edges(frame);
+
+        Mill5CadMesh {
+            tri_count,
+            edge_count,
+            pos_f32_b64: encode_voxels_bitpacked_b64(&pos_bytes),
+            norm_f32_b64: encode_voxels_bitpacked_b64(&norm_bytes),
+            tag_u8_b64: encode_voxels_bitpacked_b64(&tag_bytes),
+            edges_f32_b64: encode_voxels_bitpacked_b64(&edge_bytes),
+        }
+    }
+
+    fn extract_crease_edges(&self, frame: &SetupFrame3D) -> (Vec<u8>, usize) {
+        let mut edge_bytes: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut edge_count: usize = 0;
+        let half = [
+            self.raw_dims[0] * 0.5,
+            self.raw_dims[1] * 0.5,
+            self.raw_dims[2] * 0.5,
+        ];
+
+        // Edge class around grid line (ip, iq) at slice k:
+        // 0 = none/flat, 1 = convex (1 of 4 solid), 2 = concave (3 of 4 solid), 3 = diagonal (2 opp)
+        let edge_class = |ax_e: usize, ax_p: usize, ax_q: usize, k: usize, ip: isize, iq: isize| -> u8 {
+            let sample = |dp: isize, dq: isize| -> u8 {
+                let mut c = [0isize; 3];
+                c[ax_e] = k as isize;
+                c[ax_p] = ip + dp;
+                c[ax_q] = iq + dq;
+                if self.get_occ_checked(c[0], c[1], c[2]) {
+                    1
+                } else {
+                    0
+                }
+            };
+            let v00 = sample(-1, -1);
+            let v10 = sample(0, -1);
+            let v01 = sample(-1, 0);
+            let v11 = sample(0, 0);
+            let sum = v00 + v10 + v01 + v11;
+            match sum {
+                1 => 1,
+                3 => 2,
+                2 if v00 == v11 => 3,
+                _ => 0,
+            }
+        };
+
+        let axes: [(usize, usize, usize); 3] = [(0, 1, 2), (1, 0, 2), (2, 0, 1)];
+        for &(ax_e, ax_p, ax_q) in &axes {
+            let ne = self.dims[ax_e];
+            let np = self.dims[ax_p] + 1;
+            let nq = self.dims[ax_q] + 1;
+            // Precompute edge_class per slice k for fast staircase-neighbor check
+            let mut slice_cls = vec![0u8; np * nq];
+            let mut active = vec![false; np * nq];
+            let mut run_start = vec![0usize; np * nq];
+
+            let mut flush_seg = |ip: usize, iq: usize, k0: usize, k1: usize| {
+                if k1 <= k0 {
+                    return;
+                }
+                let mut p0 = [0.0; 3];
+                p0[ax_p] = -half[ax_p] + (ip as f64) * self.cell_size[ax_p];
+                p0[ax_q] = -half[ax_q] + (iq as f64) * self.cell_size[ax_q];
+                let mut p1 = p0;
+                p0[ax_e] = -half[ax_e] + (k0 as f64) * self.cell_size[ax_e];
+                p1[ax_e] = -half[ax_e] + (k1 as f64) * self.cell_size[ax_e];
+                let l0 = frame.canon_to_local(p0);
+                let l1 = frame.canon_to_local(p1);
+                for v in [l0, l1] {
+                    edge_bytes.extend_from_slice(&(v[0] as f32).to_le_bytes());
+                    edge_bytes.extend_from_slice(&(v[1] as f32).to_le_bytes());
+                    edge_bytes.extend_from_slice(&(v[2] as f32).to_le_bytes());
+                }
+                edge_count += 1;
+            };
+
+            for k in 0..ne {
+                for iq in 0..nq {
+                    let row = iq * np;
+                    for ip in 0..np {
+                        slice_cls[row + ip] =
+                            edge_class(ax_e, ax_p, ax_q, k, ip as isize, iq as isize);
+                    }
+                }
+                for iq in 0..nq {
+                    let row = iq * np;
+                    for ip in 0..np {
+                        let idx = row + ip;
+                        let cls = slice_cls[idx];
+                        let mut keep = cls != 0;
+                        if keep && (cls == 1 || cls == 2) {
+                            // Filter 1-voxel staircase rungs on curved holes & diagonal slopes:
+                            // if an immediate perpendicular neighbor has the opposite crease polarity, skip.
+                            let opp = if cls == 1 { 2 } else { 1 };
+                            let adj_opp = (ip > 0 && slice_cls[idx - 1] == opp)
+                                || (ip + 1 < np && slice_cls[idx + 1] == opp)
+                                || (iq > 0 && slice_cls[idx - np] == opp)
+                                || (iq + 1 < nq && slice_cls[idx + np] == opp);
+                            if adj_opp {
+                                keep = false;
+                            }
+                        }
+                        if keep {
+                            if !active[idx] {
+                                active[idx] = true;
+                                run_start[idx] = k;
+                            }
+                        } else if active[idx] {
+                            flush_seg(ip, iq, run_start[idx], k);
+                            active[idx] = false;
+                        }
+                    }
+                }
+            }
+            for iq in 0..nq {
+                let row = iq * np;
+                for ip in 0..np {
+                    let idx = row + ip;
+                    if active[idx] {
+                        flush_seg(ip, iq, run_start[idx], ne);
+                    }
+                }
+            }
+        }
+
+        (edge_bytes, edge_count)
+    }
+}
+
+/// Determine the 2-bit surface material tag (`TAG_MACHINED`, `TAG_HOLE`, `TAG_CHAMFER`) for a cutting move.
+pub fn move_cut_tag(move_kind: &str, op_kind: &str, tool_type: &str) -> u8 {
+    if matches!(tool_type, "chamfer_mill" | "countersink") || op_kind == "chamfer" {
+        TAG_CHAMFER
+    } else if matches!(move_kind, "cycle_drill" | "cycle_peck" | "cycle_tap")
+        || matches!(
+            tool_type,
+            "twist_drill" | "spot_drill" | "center_drill" | "tap" | "reamer" | "boring_bar"
+        )
+    {
+        TAG_HOLE
+    } else {
+        TAG_MACHINED
+    }
+}
