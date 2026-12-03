@@ -1047,3 +1047,63 @@ setup "Op 1" {{
         rep_mid_wide.format_human()
     );
 }
+
+#[test]
+fn tailstock_supported_stepped_shaft_avoids_false_l12_and_l13_warnings() {
+    // Stepped 225.1mm shaft with Ø19mm nose pinned directly on tailstock live center,
+    // Ø25-32mm stiff mid-span, and 22mm chuck grip (plenty for torque drive with tailstock).
+    let src = r#"clearnc v1
+program "Stepped_Tailstock_Shaft" {
+  flavor: lathe
+  units: metric
+  material: "304 Stainless"
+}
+stock { form: round_bar, dia: 32mm, stick_out: 225.1mm }
+tools {
+  tool od_rough  { type: od_turn, insert: "TNMG160408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn, insert: "TNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool center_3  { type: center_drill, dia: 3.15mm, max_depth: 12mm }
+}
+profile od_main (side: od) {
+  start dia 12mm, z 0mm
+  line  dia 19mm, z 0mm
+  line  dia 19mm, z -50mm
+  line  dia 25mm, z -50mm
+  line  dia 25mm, z -145mm
+  line  dia 32mm, z -145mm
+  line  dia 32mm, z -192mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 22mm, jaw_face_z: -225.1mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 180mm, z 2mm), clearance_rad: 4mm, clearance_z: 2mm, max_spindle: 2000 rpm }
+  step "Center drill" {
+    center_drill { tool: center_3, depth: 5mm, speed: 1000 rpm, feed: 0.045 mm/rev, coolant: flood }
+  }
+  step "Engage tailstock" {
+    tailstock { action: engage, center_z: 5mm, mode: manual }
+  }
+  step "Rough" {
+    turn_rough { tool: od_rough, profile: od_main, doc: 1mm, leave_dia: 0.8mm, leave_z: 0.4mm, speed: 129 m/min, feed: 0.15 mm/rev, coolant: flood }
+  }
+  step "Finish" {
+    turn_finish { tool: od_finish, profile: od_main, speed: 140 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+  step "Retract tailstock" {
+    tailstock { action: retract, mode: manual }
+  }
+}
+"#;
+    let (rep, _) = validate_source(src);
+    assert!(rep.ok(), "Expected clean validation:\n{}", rep.format_human());
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "CNC-L12"),
+        "Stepped shaft with stiff Ø25-32mm mid-span and tailstock should not warn CNC-L12:\n{}",
+        rep.format_human()
+    );
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "CNC-L13"),
+        "22mm chuck grip with tailstock active should not warn CNC-L13:\n{}",
+        rep.format_human()
+    );
+}

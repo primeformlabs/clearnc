@@ -2299,6 +2299,11 @@ fn validate_lathe_cut_deflection(
     if steady_rest || candidates.is_empty() {
         return;
     }
+    let total_span = candidates
+        .iter()
+        .map(|&(z, _, _)| (z - jaw_z).max(0.0))
+        .fold(0.0_f64, f64::max);
+
     let mut worst: Option<(f64, turning_geom::BeamDeflectionResult)> = None;
     for &(z_mm, live_od, bore_mm) in candidates {
         if live_od < 1.0 {
@@ -2308,15 +2313,46 @@ fn validate_lathe_cut_deflection(
         if overhang <= 1e-3 {
             continue;
         }
-        let res = turning_geom::evaluate_lathe_beam_deflection(
-            overhang,
-            live_od,
-            bore_mm,
-            doc_mm,
-            feed_mm_rev,
-            material,
-            tailstock_active,
-        );
+        let mut res = if tailstock_active && total_span > 1e-3 {
+            // Fixed-pinned beam (fixed at chuck jaws, pinned at tailstock live center):
+            // points right on the live center (u -> 1) are directly supported (zero deflection);
+            // peak compliance occurs near mid-span (u ≈ 0.586, S_max ≈ 0.0493).
+            let u = (overhang / total_span).clamp(0.0, 1.0);
+            let s_u = (u.powi(3) * (1.0 - u).powi(2) * (3.0 + u)) / 4.0;
+            let pos_scale = (s_u / 0.0493).clamp(0.0, 1.0);
+            // Use the full between-centers span for L/D at unsupported mid-span stations,
+            // scaled by local compliance so a short thin nose pinned on the live center doesn't
+            // masquerade as a uniform thin wire along the entire bar.
+            let mut r = turning_geom::evaluate_lathe_beam_deflection(
+                total_span,
+                live_od,
+                bore_mm,
+                doc_mm,
+                feed_mm_rev,
+                material,
+                true,
+            );
+            r.deflection_mm *= pos_scale;
+            if pos_scale < 0.25 {
+                // Directly supported at the chuck face or live center tip — not mid-span whip.
+                r.ld_ratio = overhang / live_od.max(0.5);
+                r.ld_ratio *= pos_scale * 4.0;
+            }
+            r
+        } else {
+            turning_geom::evaluate_lathe_beam_deflection(
+                overhang,
+                live_od,
+                bore_mm,
+                doc_mm,
+                feed_mm_rev,
+                material,
+                false,
+            )
+        };
+        if tailstock_active && total_span > 1e-3 {
+            res.overhang_mm = total_span;
+        }
         let replace = match worst {
             None => true,
             Some((_, prev)) => {
@@ -2334,18 +2370,20 @@ fn validate_lathe_cut_deflection(
     };
 
     if tailstock_active {
-        if res.ld_ratio > 10.0 + 1e-6 {
+        // With tailstock live center active, only warn when mid-span L/D > 10 AND cutting load
+        // causes meaningful radial push-off (> 0.035mm), or extreme whip (L/D > 16).
+        if (res.ld_ratio > 10.0 + 1e-6 && res.deflection_mm > 0.035) || res.ld_ratio > 16.0 + 1e-6 {
             report.add_warning(
                 "CNC-L12",
                 "lathe_chatter_deflection_risk",
                 format!(
-                    "Slender shaft '{}' at Z={worst_z:.1}mm has L/D={:.2} (L={:.1}mm from jaws, live Ø{:.1}mm, est. radial push-off {:.3}mm) > 10.0 even with tailstock live center active.",
+                    "Slender shaft '{}' at Z={worst_z:.1}mm has mid-span L/D={:.2} (L={:.1}mm between jaws & live center, Ø{:.1}mm, est. radial push-off {:.3}mm) — chatter risk even with tailstock active.",
                     op.kind, res.ld_ratio, res.overhang_mm, res.eff_od_mm, res.deflection_mm
                 ),
                 Some(op.span),
                 Some(s_title),
                 Some(st_title),
-                Some("Add a steady rest (`workholding { steady_rest: true }`) or reduce overhang/depth of cut to prevent mid-span whip and chatter."),
+                Some("Reduce depth of cut/feed, shorten stick-out, or add a steady rest (`workholding { steady_rest: true }`) to prevent mid-span whip and chatter."),
             );
             report.attach_last_location(DiagnosticLocation {
                 setup_index: None,
@@ -3513,6 +3551,21 @@ fn validate_lathe(
             .get("steady_rest")
             .and_then(EvalVal::as_bool)
             .unwrap_or(false);
+        let setup_uses_tailstock = steady_rest
+            || setup
+                .workholding
+                .get("tailstock_active")
+                .and_then(EvalVal::as_bool)
+                .unwrap_or(false)
+            || setup.steps.iter().any(|st| {
+                st.ops.iter().any(|op| {
+                    op.kind == "tailstock"
+                        && matches!(
+                            op.fields.get("action").and_then(EvalVal::as_str),
+                            Some("engage" | "advance" | "in")
+                        )
+                })
+            });
         if let Some(gl) = grip_len {
             let so = stock_stick_out.unwrap_or(0.0);
             if gl < 5.0 - 1e-6 && so > 40.0 + 1e-6 {
@@ -3527,6 +3580,20 @@ fn validate_lathe(
                     None,
                     Some("Increase chuck grip_len to at least 15mm (or >= 15% of stick_out) and engage a tailstock live center."),
                 );
+            } else if setup_uses_tailstock {
+                if gl < 15.0 - 1e-6 {
+                    report.add_warning(
+                        "CNC-L13",
+                        "lathe_insufficient_chuck_grip",
+                        format!(
+                            "Chuck grip_len ({gl:.1}mm) is below recommended minimum (15.0mm) for secure torque drive even with tailstock/steady-rest support."
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Increase chuck jaw grip_len to at least 15mm so the jaws transmit turning torque without slipping."),
+                    );
+                }
             } else if gl < 10.0 - 1e-6 || (so > 1e-3 && gl < 0.15 * so - 1e-6) {
                 let min_rec = (0.15 * so).max(10.0);
                 report.add_warning(
@@ -3914,10 +3981,14 @@ fn validate_lathe(
                                 for pair in prof.segments.windows(2) {
                                     let (a, b) = (&pair[0], &pair[1]);
                                     if (a.z_mm - b.z_mm).abs() > 1e-6 {
-                                        for pt in [a, b] {
-                                            if pt.dia_mm > 1.0 {
-                                                let bore_d = bore_profile.max_dia_on_range(eff_jaw_z, pt.z_mm);
-                                                cands.push((pt.z_mm, pt.dia_mm, bore_d));
+                                        for (pz, pd) in [
+                                            (a.z_mm, a.dia_mm),
+                                            (0.5 * (a.z_mm + b.z_mm), 0.5 * (a.dia_mm + b.dia_mm)),
+                                            (b.z_mm, b.dia_mm),
+                                        ] {
+                                            if pd > 1.0 {
+                                                let bore_d = bore_profile.max_dia_on_range(eff_jaw_z, pz);
+                                                cands.push((pz, pd, bore_d));
                                             }
                                         }
                                     }
