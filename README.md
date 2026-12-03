@@ -26,6 +26,7 @@ Zero heavy runtime dependencies (`serde` and `serde_json` only) — compiles bot
   - Covers all 5 shop-floor workholding plans out of the box: Deck-and-Reseat in a hard vise (`examples/bearing_plate_two_sided_mill3.cnc`), Flush-Wall via end toe clamps (`examples/manifold_flush_wall_mill3.cnc`), Oversized Strap-Clamped plate with `G68` (`examples/large_plate_strap_g68_mill3.cnc`), Organic Curved Link on a dowel-pin subplate (`examples/curved_link_dowel_pins_mill3.cnc`), and Stepped Soft Jaws (`examples/sensor_bracket_mill3.cnc`).
 - **ClearNC Studio (`web/`)**:
   - Browser IDE with schema-driven syntax highlighting, autocomplete, Tab-stop parameter autofill, exact progressive 3D CAD solid + Lathe 3D cutaway WebGL visualization, 3D multi-setup fixtures, and interactive `Auto-Pause` operator checkpoints (`Confirm & Resume Play`). Runs either against `clearnc serve` or 100% statically via `web/clearnc.wasm`.
+  - **STEP-to-ClearNC Import via [Design2CNC](https://github.com/primeformlabs/design2cnc):** Drop `.step` / `.stp` 3D CAD models directly into Studio to run automated 3-axis milling or 2-axis lathe CAM completely client-side via Design2CNC's lazy-loaded WebAssembly module, or launch Studio straight from the CLI (`design2cnc compile part.step --studio`).
 
 ## Quickstart
 
