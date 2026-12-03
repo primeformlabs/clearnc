@@ -38,6 +38,10 @@ import {
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.16.0';
 import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.16.0';
+import {
+  openVisualOrienterModal,
+  patchSetupOrientationInSource,
+} from './clearnc-orienter.js?v=0.16.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -1458,6 +1462,42 @@ export class ClearNCStudioElement extends HTMLElement {
             col: 1,
           });
         }
+      },
+      onOrientPart: (setup) => {
+        this._openVisualOrienter(setup);
+      },
+    });
+  }
+
+  _openVisualOrienter(setup) {
+    if (!setup) return;
+    const setupIndex = Number(setup.setup_index || 2);
+    const currentSource = this.editor?.getValue() || this.source || '';
+    openVisualOrienterModal(this.shadowRoot, {
+      setupIndex,
+      setupTitle: setup.title || `Op ${setupIndex}`,
+      currentAxis: setup.orientation || '-Z',
+      currentFlip: setup.mill?.flip || null,
+      fromSetupIndex: setup.mill?.from_setup || 1,
+      simulation: this.lastSimulation,
+      source: currentSource,
+      theme: this._theme,
+      readOnly: this._mode !== 'edit',
+      onApply: ({ setupIndex: targetIdx, axis, flip, move }) => {
+        if (this._mode !== 'edit') {
+          this._showToast('Switch to Edit mode to update setup orientation');
+          return;
+        }
+        const liveSrc = this.editor?.getValue() || '';
+        const res = patchSetupOrientationInSource(liveSrc, targetIdx, { axis, flip });
+        if (!res.changed) {
+          this._showToast(`Op ${targetIdx} already set to ${move.label} (${axis})`);
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(res.source, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(`Updated Op ${targetIdx} → ${move.label} (axis: ${axis}, flip: "${flip}")`);
       },
     });
   }

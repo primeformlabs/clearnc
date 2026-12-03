@@ -1562,6 +1562,7 @@ export class ClearNCVisualizer {
     this.onProfileClick = options.onProfileClick || (() => {});
     this.onResolutionChange = options.onResolutionChange || (() => {});
     this.onStepDeviationChange = options.onStepDeviationChange || (() => {});
+    this.onOrientPart = options.onOrientPart || null;
 
     this.simulation = null;
     this.gouges = [];
@@ -1687,6 +1688,7 @@ export class ClearNCVisualizer {
               <option value="voxel_high">Voxel: High</option>
               <option value="voxel_ultra">Voxel: Ultra</option>
             </select>
+            <button type="button" class="viz-btn viz-orient-btn" data-el="orient-part-btn" style="display:none;" title="Visually orient workpiece in vise and update setup axis &amp; flip">&#x21bb; Orient Part</button>
             <select class="viz-select" data-el="mill5-mode" aria-label="5-Axis Render Mode" title="5-Axis 3D Boolean CAD Solid or Volumetric Voxel Cross-Check" style="display:none;">
               <option value="cad" selected>CAD Solid</option>
               <option value="voxel_standard">Volumetric: Standard</option>
@@ -1798,6 +1800,7 @@ export class ClearNCVisualizer {
     this.setupsEl = q('[data-el="viz-setups"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
     this.renderModeEl = q('[data-el="render-mode"]');
+    this.orientPartBtnEl = q('[data-el="orient-part-btn"]');
     this.mill5ModeEl = q('[data-el="mill5-mode"]');
     this.mill5ViewEl = q('[data-el="mill5-view"]');
     this.latheViewEl = q('[data-el="lathe-view"]');
@@ -1949,6 +1952,13 @@ export class ClearNCVisualizer {
       } else {
         this._updateChrome();
         this.render();
+      }
+    });
+
+    this.orientPartBtnEl?.addEventListener('click', () => {
+      const setup = this._activeSetup();
+      if (setup && this.onOrientPart) {
+        this.onOrientPart(setup);
       }
     });
 
@@ -3356,6 +3366,15 @@ export class ClearNCVisualizer {
     const sideBtn = this.camerasEl.querySelector('[data-cam="side"]');
     if (sideBtn) sideBtn.style.display = is3D ? '' : 'none';
     this.renderModeEl.style.display = (!isLathe && !isMill5) ? '' : 'none';
+    if (this.orientPartBtnEl) {
+      const showOrient =
+        !isLathe &&
+        !isMill5 &&
+        Boolean(this.onOrientPart) &&
+        Boolean(setup?.mill) &&
+        (setup.setup_index >= 2 || Boolean(setup.mill?.from_setup));
+      this.orientPartBtnEl.style.display = showOrient ? 'inline-flex' : 'none';
+    }
     if (this.mill5ModeEl) {
       this.mill5ModeEl.style.display = isMill5 ? '' : 'none';
       if (isMill5) {

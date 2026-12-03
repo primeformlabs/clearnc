@@ -202,7 +202,8 @@ const WORKHOLDING_FIELDS_MILL = [
   { name: 'jaw_top_z', defaultVal: '-12mm', required: false, desc: 'Z height of vise jaw top surface (collision boundary)' },
   { name: 'parallels_height', defaultVal: '20mm', required: false, desc: 'Height of ground steel parallels supporting workpiece' },
   { name: 'vise_stop_x', defaultVal: '-50mm', required: false, desc: 'X position of reusable vise work stop' },
-  { name: 'flip', defaultVal: '"flip_180_x"', required: false, desc: 'Part flip/orientation from previous setup', triggerValues: true },
+  { name: 'from_setup', defaultVal: '1', required: false, desc: 'Prior setup index (1-based) to carry finished part geometry from' },
+  { name: 'flip', defaultVal: '"flip_front_to_back"', required: false, desc: 'Plain-English 6-sided workpiece move from previous setup (e.g. flip_front_to_back, flip_left_to_right, stand_right_up, turn_90_cw)', triggerValues: true },
   { name: 'pocket_shape', defaultVal: 'outer_profile', required: false, desc: 'Op 1 contour milled into custom soft jaws', triggerValues: true },
   { name: 'pocket_depth', defaultVal: '5mm', required: false, desc: 'Stepped pocket grip depth in soft jaws' },
   { name: 'keep_out', defaultVal: '[clamp(name: "left_strap", at: (-50mm, 0mm), size: (24mm, 18mm), height: 14mm)]', required: false, desc: 'List of strap clamps / fixture keep-out zones' },
@@ -1352,8 +1353,24 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       }));
     }
     if (key === 'flip') {
-      return ['flip_180_x', 'flip_180_y', 'rotate_90_z', 'none'].map((v) => ({
-        kind: 'choice', name: wrapStr(v), rawValue: v, badge: 'flip', description: `Setup flip orientation: ${v}`,
+      const FLIP_CHOICES = [
+        { v: 'flip_front_to_back', badge: '-Z up', desc: 'Roll top → bottom front-over-back (BOTTOM up; X stays, Front goes to Fixed Jaw)' },
+        { v: 'flip_left_to_right', badge: '-Z up', desc: 'Flip top → bottom left-over-right like a book page (BOTTOM up; Back stays on Fixed Jaw, X flips)' },
+        { v: 'stand_right_up', badge: '+X up', desc: 'Tilt block so Right side (+X) points up to spindle (Back stays on Fixed Jaw, Op 1 Top faces Left)' },
+        { v: 'stand_left_up', badge: '-X up', desc: 'Tilt block so Left side (-X) points up to spindle (Back stays on Fixed Jaw, Op 1 Top faces Right)' },
+        { v: 'stand_front_up', badge: '-Y up', desc: 'Tilt block so Front side (-Y) points up to spindle (Op 1 Top sits against Fixed Jaw, X stays)' },
+        { v: 'stand_back_up', badge: '+Y up', desc: 'Tilt block so Back side (+Y) points up to spindle (Op 1 Bottom sits against Fixed Jaw, X stays)' },
+        { v: 'none', badge: '+Z up', desc: 'Keep same orientation (+Z stays up, no rotation — e.g. reclamp or clamp swap)' },
+        { v: 'turn_90_cw', badge: '+Z up', desc: 'Spin flat 90° clockwise on table (+Z stays up; Op 1 Left moves to Fixed Jaw)' },
+        { v: 'turn_90_ccw', badge: '+Z up', desc: 'Spin flat 90° counter-clockwise on table (+Z stays up; Op 1 Right moves to Fixed Jaw)' },
+        { v: 'turn_180', badge: '+Z up', desc: 'Spin flat 180° end-for-end in vise (+Z stays up; Op 1 Front moves to Fixed Jaw)' },
+      ];
+      return FLIP_CHOICES.map((c) => ({
+        kind: 'choice',
+        name: wrapStr(c.v),
+        rawValue: c.v,
+        badge: c.badge,
+        description: c.desc,
       }));
     }
     if (key === 'pocket_shape') return liveSymbolItems('contour', ctx, inQuotes);

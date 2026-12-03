@@ -64,8 +64,10 @@ pub use machines::{
     SafeHomeStyle,
 };
 pub use motion::{
-    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, MotionPlan, Move,
-    SetupMotion, SoftJawSpec, SourceMap, ThreadCycleMode, ToolSlot, ToolingMap, TraceEntry,
+    inverse_transform_xy_for_flip, is_flip_about_y, normalize_flip_mode,
+    normalize_flip_mode_or_default, tooling_map_from_pockets, transform_xy_for_flip,
+    CompileOptions, LathePostOptions, Mill3PostOptions, MotionPlan, Move, SetupMotion, SoftJawSpec,
+    SourceMap, ThreadCycleMode, ToolSlot, ToolingMap, TraceEntry, CANONICAL_FLIP_MODES,
 };
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};

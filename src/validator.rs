@@ -5013,12 +5013,17 @@ fn contour_xy_bbox(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -
 }
 
 fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
-    if flip == "180deg_about_y" {
-        (-b.x_max, -b.x_min, b.y_min, b.y_max)
-    } else {
-        // Default: 180deg_about_x (y -> -y)
-        (b.x_min, b.x_max, -b.y_max, -b.y_min)
-    }
+    let corners = [
+        crate::motion::transform_xy_for_flip(b.x_min, b.y_min, flip),
+        crate::motion::transform_xy_for_flip(b.x_max, b.y_min, flip),
+        crate::motion::transform_xy_for_flip(b.x_min, b.y_max, flip),
+        crate::motion::transform_xy_for_flip(b.x_max, b.y_max, flip),
+    ];
+    let x0 = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let x1 = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let y0 = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let y1 = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    (x0, x1, y0, y1)
 }
 
 /// Compute `(local_cut_depth, effective_z_top, effective_z_bottom, total_immersion)` for a
@@ -5119,11 +5124,24 @@ fn validate_mill3(
                     None
                 }
             });
-        let flip_mode = setup
-            .workholding
-            .get("flip")
-            .and_then(EvalVal::as_str)
-            .unwrap_or("180deg_about_x");
+        let raw_flip_opt = setup.workholding.get("flip").and_then(EvalVal::as_str);
+        if let Some(raw_flip) = raw_flip_opt {
+            if crate::motion::normalize_flip_mode(raw_flip).is_none() {
+                report.add_error(
+                    "CNC-M11",
+                    "invalid_workholding_flip",
+                    format!(
+                        "Unknown workholding flip orientation '{raw_flip}'. Valid plain-English values: {}.",
+                        crate::motion::CANONICAL_FLIP_MODES.join(", ")
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Use a plain-English flip such as \"flip_front_to_back\", \"flip_left_to_right\", \"stand_right_up\", \"stand_left_up\", \"stand_front_up\", \"stand_back_up\", \"turn_90_cw\", \"turn_90_ccw\", \"turn_180\", or \"none\"."),
+                );
+            }
+        }
+        let flip_mode = crate::motion::normalize_flip_mode_or_default(raw_flip_opt);
         let wh_type = setup
             .workholding
             .get("type")
