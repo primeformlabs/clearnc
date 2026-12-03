@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.15.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.16.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.15.0</span>
+        <span class="brand-tag">v0.16.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.15.0
+            Release Notes &middot; ClearNC v0.16.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 17 of 17 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 18 of 18 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,41 @@
           </article>
           -->
 
-          <!-- ===== v0.15.0 (LATEST): Cutting-Load & Milling Clearance Safety + STEP Import, Tool Crib & Live STEP Match % (#23) ===== -->
-          <article id="v0.15.0" class="release-entry latest" data-categories="gcode sim 5axis language">
+          <!-- ===== v0.16.0 (LATEST): Process Health & Parameter Tuner, Visual Diagnostics, Profile Overlays, Drag-and-Drop & Two-Sided Voxel Carryover ===== -->
+          <article id="v0.16.0" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Process Health, Visual Diagnostics &amp; Two-Sided Voxels</span>
+                  <h2>Process Health &amp; Parameter Tuner, 2D/3D Visual Clash Overlays, Profile Outlines, Drag-and-Drop &amp; Two-Sided 3-Axis Voxel Carryover</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Process Health &amp; Parameter Tuner (<code>Load &amp; Health</code> tab):</strong> Live per-step Spindle Load (%), Part/Tool Deflection (&mu;m), and Cycle Time charts with Green/Amber/Red bands, material-aware Speed/Feed/DOC operating windows across 8 material families, live tuning sliders, and Safe/Balanced/Fast one-click presets for both lathe and milling.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>2D &amp; 3D Visual Diagnostics &amp; Clearance Angle Cues:</strong> Pulsing error/warning pins on the workpiece, hover tooltips in both editor and canvas, true rhombic/60&deg; TNMG insert clash silhouettes, dashed commanded profile walls, and live back-clearance angle arcs (e.g. <code>5&deg;</code> / <code>25&deg; back clearance</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Declared Profiles &amp; 2D Contours Overlay + Studio Drag-and-Drop:</strong> Color-coded OD/ID profiles and 2D contours rendered in 2D/3D with interactive legend chips and click-to-jump; drop <code>.cnc</code> files anywhere to add to My Programs or drop <code>.step</code>/<code>.stp</code> files to launch Import STEP directly.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Two-Sided 3-Axis Mill Voxel Carryover &amp; Direct-on-Solid STEP Diff:</strong> Op 2 flipped 3-axis voxel views now retain full Op 1 carved pockets, bosses, blind holes, and trimmed perimeters on the underside with true breakthrough voids; STEP Diff paints mismatches directly onto machined lathe &amp; mill 3D solids.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Lathe Turning Physics, Handedness &amp; CLI JSON:</strong> Physical turret &times; mounting &times; hand (<code>M03</code>/<code>M04</code>) resolution, relief-groove-aware &amp; live-flange-aware <code>CNC-L15</code> checks, stepped-shaft tailstock deflection (<code>CNC-L12</code>) &amp; tailstock-aware chuck grip (<code>CNC-L13</code>), 60&deg; center-drill cone seat validation (<code>CNC-L11</code>), mid-shaft profile Z entry, OD/ID Batch Tools order protection, cursor-anchored zoom, crisp 90&deg; lathe shoulders, continuous playback (Auto-Pause off by default), and CLI <code>compile --json</code> (PR #24).</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full Rust test suite (all unit + integration test binaries) and Web CI passed across all 55 controller-verified machines and 15 built-in examples with 0 errors, 0 crashes, and 0 gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=tailstock_shaft_lathe">Try Lathe in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=sensor_bracket_mill3">Try 2-Sided Mill <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.15.0: Cutting-Load & Milling Clearance Safety + STEP Import, Tool Crib & Live STEP Match % (#23) ===== -->
+          <article id="v0.15.0" class="release-entry" data-categories="gcode sim 5axis language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">v0.15.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 02, 2026</span>
@@ -140,7 +173,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Cutting-Load Safety, Tool Crib &amp; Pluggable STEP Import (#23)</span>
+                  <span class="release-kicker">Cutting-Load Safety, Tool Crib &amp; Pluggable STEP Import (#23)</span>
                   <h2>3-Tier Cutting-Load &amp; Spindle-Power Guards, Milling Clearance, Local Tool Crib &amp; Pluggable STEP-to-ClearNC with Live Match %</h2>
                 </div>
               </div>
@@ -1001,7 +1034,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.15.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.16.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1016,6 +1049,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.15.0"></script>
+  <script src="./landing.js?v=0.16.0"></script>
 </body>
 </html>

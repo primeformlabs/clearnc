@@ -17,10 +17,10 @@ import {
   validateTool,
   exportToolCribJson,
   importToolCribJson,
-} from './clearnc-tooling.js?v=0.15.0';
-import { downloadTextFile } from './clearnc-workspace.js?v=0.15.0';
-import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.15.0';
-import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.15.0';
+} from './clearnc-tooling.js?v=0.16.0';
+import { downloadTextFile } from './clearnc-workspace.js?v=0.16.0';
+import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.16.0';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.16.0';
 
 function escapeHtml(str) {
   return String(str ?? '')
