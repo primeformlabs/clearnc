@@ -16,8 +16,8 @@ use crate::machines::MachineProfile;
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::turning_geom::{
     required_spindle_dir, resolve_effective_tool_hand, resolve_lathe_machine_layout,
-    resolve_tool_mounting, TailstockMode, ToolMounting, TurningHand, TurningToolEnvelope,
-    TurretPosition,
+    resolve_tool_mounting, resolve_turning_stock, TailstockMode, ToolMounting, TurningHand,
+    TurningToolEnvelope, TurretPosition,
 };
 use crate::units::Dimension;
 use crate::validator::{od_dia_at_z, parse_iso_metric};
@@ -233,7 +233,8 @@ pub fn compile_lathe_with_machine(
     prog: &ExpandedProgram,
     machine: Option<&MachineProfile>,
 ) -> MotionPlan {
-    let stock_dia = q_or(prog.stock.get("dia"), 40.0);
+    let stock_spec = resolve_turning_stock(&prog.stock, 40.0);
+    let stock_dia = stock_spec.envelope_dia_mm;
     let (headstock, turret, default_mounting) =
         resolve_lathe_machine_layout(&prog.machine, machine);
     let machine_tailstock_override = prog

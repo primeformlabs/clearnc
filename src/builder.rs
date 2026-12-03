@@ -334,6 +334,13 @@ impl ProgramBuilder {
         self
     }
 
+    pub fn stock_hex_bar(&mut self, across_flats: f64, stick_out: f64) -> &mut Self {
+        self.ast.stock.push(("form".into(), expr::ident("hex_bar")));
+        self.ast.stock.push(("across_flats".into(), expr::mm(across_flats)));
+        self.ast.stock.push(("stick_out".into(), expr::mm(stick_out)));
+        self
+    }
+
     pub fn tool<F>(&mut self, name: impl Into<String>, tool_type: impl Into<String>, f: F) -> &mut Self
     where
         F: FnOnce(&mut ToolBuilder),

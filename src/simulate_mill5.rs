@@ -62,7 +62,9 @@ pub struct Mill5StepSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mill5SimData {
     pub resolution: String,
-    pub stock_form: String, // "block" | "cylinder" | "tube" | "dovetail_block" | "near_net_shape"
+    pub stock_form: String, // "block" | "cylinder" | "tube" | "dovetail_block" | "near_net_shape" | "mill_turn_hex_bar"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_across_flats_mm: Option<f64>,
     pub stock_min: [f64; 3],
     pub stock_max: [f64; 3],
     pub nx: usize,
@@ -2023,6 +2025,7 @@ pub fn simulate_mill5_setup(
         mill5: Some(Mill5SimData {
             resolution: res.as_str().to_string(),
             stock_form: spec.form,
+            stock_across_flats_mm: None,
             stock_min: [r2(spec.stock_min[0]), r2(spec.stock_min[1]), r2(spec.stock_min[2])],
             stock_max: [r2(spec.stock_max[0]), r2(spec.stock_max[1]), r2(spec.stock_max[2])],
             nx: grid.nx,

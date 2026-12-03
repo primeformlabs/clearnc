@@ -426,7 +426,7 @@ impl MtVoxelGrid {
         self.bits[idx >> 3] &= !(1u8 << (idx & 7));
     }
 
-    fn fill_horizontal_bar(&mut self, r_out: f64, r_in: f64) {
+    fn fill_horizontal_bar(&mut self, r_out: f64, r_in: f64, hex_flat_r: Option<f64>) {
         let ro2 = r_out * r_out + 1e-6;
         let ri2 = if r_in > 0.05 {
             (r_in * r_in - 1e-6).max(0.0)
@@ -441,7 +441,14 @@ impl MtVoxelGrid {
                 for ix in 0..self.nx {
                     let cx = self.stock_min[0] + (ix as f64 + 0.5) * self.dx;
                     let r2 = cx * cx + cy * cy;
-                    if r2 <= ro2 && (r_in <= 0.05 || r2 >= ri2) {
+                    let inside_outer = if let Some(rf) = hex_flat_r {
+                        let r = r2.sqrt();
+                        let rh = crate::turning_geom::hex_radius_at_angle(cy.atan2(cx), rf);
+                        r <= r_out.min(rh) + 1e-4
+                    } else {
+                        r2 <= ro2
+                    };
+                    if inside_outer && (r_in <= 0.05 || r2 >= ri2) {
                         self.set_idx(yz_off + ix);
                     }
                 }
@@ -902,6 +909,21 @@ pub fn revolve_profile_solid(
     bin_size: f64,
     segs: usize,
 ) -> CsgSolid {
+    revolve_profile_solid_with_hex(z_bins, od_r, id_r, od_machined, id_machined, bin_size, segs, None)
+}
+
+/// Revolve the current turning profile `(od_r, id_r)` into a watertight 3D `CsgSolid`,
+/// optionally clamping outer vertices by a regular-hexagon bar boundary `hex_flat_r = AF / 2`.
+pub fn revolve_profile_solid_with_hex(
+    z_bins: &[f64],
+    od_r: &[f64],
+    id_r: &[f64],
+    od_machined: &[bool],
+    id_machined: &[bool],
+    bin_size: f64,
+    segs: usize,
+    hex_flat_r: Option<f64>,
+) -> CsgSolid {
     let n = z_bins.len();
     let Some(i0) = (0..n).find(|&i| od_r[i] > id_r[i] + 0.05) else {
         return CsgSolid::from_polys(Vec::new());
@@ -913,13 +935,22 @@ pub fn revolve_profile_solid(
         return CsgSolid::from_polys(Vec::new());
     }
 
-    let segs = segs.max(16);
+    let segs = if hex_flat_r.is_some() {
+        // Multiple of 6 so all 6 hex corners land on exact angular vertices
+        segs.max(36).div_ceil(6) * 6
+    } else {
+        segs.max(16)
+    };
     let mut cos_tab = Vec::with_capacity(segs);
     let mut sin_tab = Vec::with_capacity(segs);
+    let mut hex_r_tab = Vec::with_capacity(segs);
     for k in 0..segs {
         let ang = TAU * (k as f64) / (segs as f64);
         cos_tab.push(ang.cos());
         sin_tab.push(ang.sin());
+        hex_r_tab.push(hex_flat_r.map_or(f64::INFINITY, |rf| {
+            crate::turning_geom::hex_radius_at_angle(ang, rf)
+        }));
     }
 
     let od_pts = simplify_radial_profile(z_bins, od_r, od_machined, bin_size, i0, i1, TAG_MACHINED);
@@ -946,10 +977,14 @@ pub fn revolve_profile_solid(
         };
         for k in 0..segs {
             let kn = (k + 1) % segs;
-            let pa0 = [ra * cos_tab[k], ra * sin_tab[k], za];
-            let pa1 = [ra * cos_tab[kn], ra * sin_tab[kn], za];
-            let pb0 = [rb * cos_tab[k], rb * sin_tab[k], zb];
-            let pb1 = [rb * cos_tab[kn], rb * sin_tab[kn], zb];
+            let ra0 = ra.min(hex_r_tab[k]);
+            let ra1 = ra.min(hex_r_tab[kn]);
+            let rb0 = rb.min(hex_r_tab[k]);
+            let rb1 = rb.min(hex_r_tab[kn]);
+            let pa0 = [ra0 * cos_tab[k], ra0 * sin_tab[k], za];
+            let pa1 = [ra1 * cos_tab[kn], ra1 * sin_tab[kn], za];
+            let pb0 = [rb0 * cos_tab[k], rb0 * sin_tab[k], zb];
+            let pb1 = [rb1 * cos_tab[kn], rb1 * sin_tab[kn], zb];
             let verts = if ra < 1e-4 {
                 vec![[0.0, 0.0, za], pb1, pb0]
             } else if rb < 1e-4 {
@@ -1007,7 +1042,10 @@ pub fn revolve_profile_solid(
     };
     if r_in_r <= 0.05 {
         let verts: Vec<[f64; 3]> = (0..segs)
-            .map(|k| [r_out_r * cos_tab[k], r_out_r * sin_tab[k], z_right])
+            .map(|k| {
+                let rk = r_out_r.min(hex_r_tab[k]);
+                [rk * cos_tab[k], rk * sin_tab[k], z_right]
+            })
             .collect();
         if let Some(p) = CsgPoly::new(verts, front_tag) {
             polys.push(p);
@@ -1015,10 +1053,12 @@ pub fn revolve_profile_solid(
     } else {
         for k in 0..segs {
             let kn = (k + 1) % segs;
+            let r0 = r_out_r.min(hex_r_tab[k]);
+            let r1 = r_out_r.min(hex_r_tab[kn]);
             let verts = vec![
                 [r_in_r * cos_tab[k], r_in_r * sin_tab[k], z_right],
-                [r_out_r * cos_tab[k], r_out_r * sin_tab[k], z_right],
-                [r_out_r * cos_tab[kn], r_out_r * sin_tab[kn], z_right],
+                [r0 * cos_tab[k], r0 * sin_tab[k], z_right],
+                [r1 * cos_tab[kn], r1 * sin_tab[kn], z_right],
                 [r_in_r * cos_tab[kn], r_in_r * sin_tab[kn], z_right],
             ];
             if let Some(p) = CsgPoly::new(verts, front_tag) {
@@ -1034,7 +1074,10 @@ pub fn revolve_profile_solid(
     if r_in_l <= 0.05 {
         let verts: Vec<[f64; 3]> = (0..segs)
             .rev()
-            .map(|k| [r_out_l * cos_tab[k], r_out_l * sin_tab[k], z_left])
+            .map(|k| {
+                let rk = r_out_l.min(hex_r_tab[k]);
+                [rk * cos_tab[k], rk * sin_tab[k], z_left]
+            })
             .collect();
         if let Some(p) = CsgPoly::new(verts, back_tag) {
             polys.push(p);
@@ -1042,11 +1085,13 @@ pub fn revolve_profile_solid(
     } else {
         for k in 0..segs {
             let kn = (k + 1) % segs;
+            let r0 = r_out_l.min(hex_r_tab[k]);
+            let r1 = r_out_l.min(hex_r_tab[kn]);
             let verts = vec![
-                [r_out_l * cos_tab[k], r_out_l * sin_tab[k], z_left],
+                [r0 * cos_tab[k], r0 * sin_tab[k], z_left],
                 [r_in_l * cos_tab[k], r_in_l * sin_tab[k], z_left],
                 [r_in_l * cos_tab[kn], r_in_l * sin_tab[kn], z_left],
-                [r_out_l * cos_tab[kn], r_out_l * sin_tab[kn], z_left],
+                [r1 * cos_tab[kn], r1 * sin_tab[kn], z_left],
             ];
             if let Some(p) = CsgPoly::new(verts, back_tag) {
                 polys.push(p);
@@ -1268,15 +1313,18 @@ pub fn simulate_millturn_setup(
     res: SimResolution,
     all_collisions: &mut Vec<SimCollision>,
 ) -> SetupSimulation {
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
-        .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]))
-        .unwrap_or(60.0)
-        .max(4.0);
+    let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 60.0);
+    let stock_dia = stock_spec.envelope_dia_mm.max(4.0);
     let stock_r = stock_dia * 0.5;
+    let hex_flat_r = if stock_spec.is_hex_bar {
+        Some(stock_spec.across_flats_mm * 0.5)
+    } else {
+        None
+    };
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter])
         .or_else(|| q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]))
         .unwrap_or(0.0)
-        .clamp(0.0, (stock_dia - 2.0).max(0.0));
+        .clamp(0.0, (stock_spec.across_flats_mm - 2.0).max(0.0));
     let pre_bore_r = pre_bore * 0.5;
 
     let raw_form = prog
@@ -1284,7 +1332,9 @@ pub fn simulate_millturn_setup(
         .get("form")
         .and_then(EvalVal::as_str)
         .unwrap_or("bar");
-    let stock_form = if raw_form == "tube" || pre_bore > 0.1 {
+    let stock_form = if stock_spec.is_hex_bar {
+        "mill_turn_hex_bar".to_string()
+    } else if raw_form == "tube" || pre_bore > 0.1 {
         "mill_turn_tube".to_string()
     } else {
         "mill_turn_bar".to_string()
@@ -1388,18 +1438,19 @@ pub fn simulate_millturn_setup(
 
     // 2. Initialize unified 3D horizontal-Z voxel grid
     let mut grid = MtVoxelGrid::new(stock_min, stock_max, res);
-    grid.fill_horizontal_bar(stock_r, pre_bore_r);
+    grid.fill_horizontal_bar(stock_r, pre_bore_r, hex_flat_r);
     let initial_voxels_b64 = grid.encode_b64();
 
-    // 3. Initialize 3D Boolean CAD Solid (revolved bar/tube)
-    let mut cad_solid = revolve_profile_solid(
+    // 3. Initialize 3D Boolean CAD Solid (revolved bar/tube/hex_bar)
+    let mut cad_solid = revolve_profile_solid_with_hex(
         &z_bins,
         &od_r,
         &id_r,
         &od_machined,
         &id_machined,
         bin_size,
-        32,
+        if hex_flat_r.is_some() { 36 } else { 32 },
+        hex_flat_r,
     );
     let initial_cad_mesh = cad_solid.to_cad_mesh();
     let mut last_cad_mesh = initial_cad_mesh.clone();
@@ -1455,14 +1506,15 @@ pub fn simulate_millturn_setup(
                            id_machined: &[bool],
                            applied_mill_events: &[Cad5Event]| {
         if *turn_dirty {
-            let mut rebuilt = revolve_profile_solid(
+            let mut rebuilt = revolve_profile_solid_with_hex(
                 z_bins,
                 od_r,
                 id_r,
                 od_machined,
                 id_machined,
                 bin_size,
-                32,
+                if hex_flat_r.is_some() { 36 } else { 32 },
+                hex_flat_r,
             );
             for ev in applied_mill_events {
                 rebuilt = apply_cad5_event(&rebuilt, ev);
@@ -2514,6 +2566,11 @@ pub fn simulate_millturn_setup(
         mill5: Some(Mill5SimData {
             resolution: res.as_str().to_string(),
             stock_form,
+            stock_across_flats_mm: if stock_spec.is_hex_bar {
+                Some(r2(stock_spec.across_flats_mm))
+            } else {
+                None
+            },
             stock_min: [r2(stock_min[0]), r2(stock_min[1]), r2(stock_min[2])],
             stock_max: [r2(stock_max[0]), r2(stock_max[1]), r2(stock_max[2])],
             nx: grid.nx,

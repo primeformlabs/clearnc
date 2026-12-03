@@ -8,7 +8,6 @@ use crate::diagnostics::Severity;
 use crate::expander::{EvalVal, ExpandedProgram};
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::simulate::{simulate_program_with_resolution, SimResolution};
-use crate::units::Dimension;
 use crate::CompiledGcode;
 
 use super::lexer::{
@@ -16,7 +15,7 @@ use super::lexer::{
     parse_word_map_5x, DialectSyntax,
 };
 use super::{
-    build_pocket_map, eval_machine_range, fmt_modal, parse_setup_key, q_val, validate_mill_arc,
+    build_pocket_map, eval_machine_range, fmt_modal, parse_setup_key, validate_mill_arc,
     GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue, ARC_RAD_TOL_MM, POS_TOL_MM,
 };
 
@@ -41,8 +40,7 @@ pub fn verify_millturn_gcode(
     let pocket_to_tool: HashMap<usize, String> = pocket_map.iter().map(|(k, &v)| (v, k.clone())).collect();
     let b_lim = eval_machine_range(prog, "b_limits", (-30.0, 210.0));
     let c_lim = eval_machine_range(prog, "c_limits", (-360.0, 360.0));
-    let stock_dia = q_val(prog.stock.get("dia").or_else(|| prog.stock.get("od")), &[Dimension::Length, Dimension::Diameter])
-        .unwrap_or(50.0);
+    let stock_dia = crate::turning_geom::resolve_turning_stock(&prog.stock, 50.0).envelope_dia_mm;
 
     let nc_map: BTreeMap<String, String> = match gcode {
         CompiledGcode::Setups(m) => m.clone(),

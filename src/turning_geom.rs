@@ -1942,6 +1942,133 @@ pub fn tilted_bbox_machine_span(
 }
 
 // ============================================================================
+// Turning Stock Geometry (Round Bar, Tube & Hexagonal Bar Stock)
+// ============================================================================
+
+/// Resolved turning/mill-turn bar stock geometry shared across compiler, validator,
+/// simulator, G-code verifier, and process health.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurningStockSpec {
+    /// True when `stock { form: hex_bar, ... }` is declared.
+    pub is_hex_bar: bool,
+    /// Flat-to-flat width (`AF`) in mm for `hex_bar`; equals `envelope_dia_mm` for round stock.
+    pub across_flats_mm: f64,
+    /// Circumscribed rotating outer envelope diameter (`AC`) in mm:
+    /// `(2 / sqrt(3)) * AF` for `hex_bar`, or `dia`/`od` for round bar / tube.
+    pub envelope_dia_mm: f64,
+    /// Bending-stiffness equivalent round diameter (`D_eq`) in mm having the same area moment
+    /// of inertia as a regular hexagon: `D_eq = AF * (20 * sqrt(3) / (9 * pi))^(1/4) ≈ 1.0521 * AF`.
+    /// Equals `envelope_dia_mm` for round stock.
+    pub stiffness_eq_dia_mm: f64,
+    /// True if an explicit positive size (`across_flats`, `across_corners`, `dia`, or `od`) was declared.
+    pub has_explicit_size: bool,
+}
+
+/// Exact circumscribed across-corners diameter (`AC`) from across-flats (`AF`) for a regular hexagon.
+#[inline]
+pub fn hex_across_corners_from_af(across_flats_mm: f64) -> f64 {
+    (2.0 / 3.0_f64.sqrt()) * across_flats_mm
+}
+
+/// Exact across-flats width (`AF`) from across-corners (`AC`) for a regular hexagon.
+#[inline]
+pub fn hex_across_flats_from_ac(across_corners_mm: f64) -> f64 {
+    across_corners_mm * (3.0_f64.sqrt() * 0.5)
+}
+
+/// Exact bending-stiffness equivalent round diameter (`D_eq`) from across-flats (`AF`)
+/// for a regular hexagon: `I_hex = (5*sqrt(3)/144) * AF^4 = (pi/64) * D_eq^4`.
+#[inline]
+pub fn hex_stiffness_eq_dia_from_af(across_flats_mm: f64) -> f64 {
+    let factor = ((20.0 * 3.0_f64.sqrt()) / (9.0 * PI)).powf(0.25);
+    across_flats_mm * factor
+}
+
+/// Exact radial boundary `r_hex(theta)` of a regular hexagon with flat radius `flat_r = AF / 2`.
+/// Flats occur at `theta = k * pi/3 + pi/6` (`r = flat_r`), corners at `theta = k * pi/3` (`r = AC/2`).
+#[inline]
+pub fn hex_radius_at_angle(theta: f64, flat_r: f64) -> f64 {
+    let sector = PI / 3.0;
+    let delta = theta.rem_euclid(sector) - (PI / 6.0);
+    flat_r / delta.cos().max(1e-6)
+}
+
+#[inline]
+fn stock_len_or_dia(v: Option<&EvalVal>) -> Option<f64> {
+    let q = v?.as_qty()?;
+    if matches!(
+        q.dimension,
+        crate::units::Dimension::Length | crate::units::Dimension::Diameter
+    ) {
+        Some(q.value)
+    } else {
+        None
+    }
+}
+
+/// Resolve raw turning/mill-turn stock geometry (supporting `round_bar`, `tube`, and `hex_bar`)
+/// into a single source of truth for clearances, roughing start, beam stiffness, and simulation.
+pub fn resolve_turning_stock(
+    stock: &HashMap<String, EvalVal>,
+    default_dia: f64,
+) -> TurningStockSpec {
+    let form = stock.get("form").and_then(EvalVal::as_str).unwrap_or("");
+    let is_hex_bar = form == "hex_bar";
+    let af = stock_len_or_dia(stock.get("across_flats")).filter(|&v| v > 0.0);
+    let ac = stock_len_or_dia(stock.get("across_corners")).filter(|&v| v > 0.0);
+    let dia = stock_len_or_dia(stock.get("dia"))
+        .or_else(|| stock_len_or_dia(stock.get("od")))
+        .filter(|&v| v > 0.0);
+
+    if is_hex_bar {
+        if let Some(af_mm) = af {
+            let env = hex_across_corners_from_af(af_mm);
+            TurningStockSpec {
+                is_hex_bar: true,
+                across_flats_mm: af_mm,
+                envelope_dia_mm: env,
+                stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                has_explicit_size: true,
+            }
+        } else if let Some(ac_mm) = ac.or(dia) {
+            let af_mm = hex_across_flats_from_ac(ac_mm);
+            TurningStockSpec {
+                is_hex_bar: true,
+                across_flats_mm: af_mm,
+                envelope_dia_mm: ac_mm,
+                stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                has_explicit_size: true,
+            }
+        } else {
+            let af_mm = hex_across_flats_from_ac(default_dia);
+            TurningStockSpec {
+                is_hex_bar: true,
+                across_flats_mm: af_mm,
+                envelope_dia_mm: default_dia,
+                stiffness_eq_dia_mm: hex_stiffness_eq_dia_from_af(af_mm),
+                has_explicit_size: false,
+            }
+        }
+    } else if let Some(d) = dia {
+        TurningStockSpec {
+            is_hex_bar: false,
+            across_flats_mm: d,
+            envelope_dia_mm: d,
+            stiffness_eq_dia_mm: d,
+            has_explicit_size: true,
+        }
+    } else {
+        TurningStockSpec {
+            is_hex_bar: false,
+            across_flats_mm: default_dia,
+            envelope_dia_mm: default_dia,
+            stiffness_eq_dia_mm: default_dia,
+            has_explicit_size: false,
+        }
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 

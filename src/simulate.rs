@@ -271,6 +271,10 @@ pub struct LatheStepSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatheSimData {
     pub resolution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_across_flats_mm: Option<f64>,
     pub stock_dia_mm: f64,
     pub pre_bore_mm: f64,
     pub z_min_mm: f64,
@@ -1064,7 +1068,8 @@ fn simulate_lathe_setup(
     lathe_post: Option<&crate::motion::LathePostOptions>,
     all_collisions: &mut Vec<SimCollision>,
 ) -> (SetupSimulation, FinishedLatheSetupState) {
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
+    let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 40.0);
+    let stock_dia = stock_spec.envelope_dia_mm;
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length]).unwrap_or(80.0);
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
@@ -1818,6 +1823,16 @@ fn simulate_lathe_setup(
             profiles: extract_setup_profiles(prog, exp_setup),
             lathe: Some(LatheSimData {
                 resolution: res.as_str().into(),
+                stock_form: if stock_spec.is_hex_bar {
+                    Some("hex_bar".to_string())
+                } else {
+                    None
+                },
+                stock_across_flats_mm: if stock_spec.is_hex_bar {
+                    Some(r2(stock_spec.across_flats_mm))
+                } else {
+                    None
+                },
                 stock_dia_mm: r2(stock_dia),
                 pre_bore_mm: r2(pre_bore),
                 z_min_mm: r2(z_min),

@@ -1715,14 +1715,44 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
   // Actually in our default Iso camera (yaw=-38°, pitch=+33°, camera looks from -Y/+Z toward origin):
   // The front-upper quadrant facing the camera is y < 0, z > 0, i.e. angle in [90°..180°] (PI/2 .. PI)!
   // So sweeping the SOLID from a0 = PI (180°) around to a1 = 2.5*PI (450° = 90°) leaves [90°..180°] open right toward the camera!!
+  const isHex = L.stock_form === 'hex_bar' && Number.isFinite(L.stock_across_flats_mm) && L.stock_across_flats_mm > 0;
+  const hexFlatR = isHex ? L.stock_across_flats_mm * 0.5 : Infinity;
+  const hexRadiusAt = (theta) => {
+    if (!isHex) return Infinity;
+    const sector = Math.PI / 3;
+    const mod = ((theta % sector) + sector) % sector;
+    const delta = mod - Math.PI / 6;
+    return hexFlatR / Math.max(Math.cos(delta), 1e-6);
+  };
+
   const aStart = Math.PI;
   const aSpan = Math.PI * 1.5; // 270 degrees
-  const slices = 48;
+  // For hex_bar: 54 slices = 5° per slice -> exact vertices at every 60° corner (s%12===0) and 30° flat midpoint (s%12===6)!
+  const slices = isHex ? 54 : 48;
   const angles = [];
+  const hexR = [];
   for (let s = 0; s <= slices; s++) {
     const a = aStart + (s / slices) * aSpan;
     angles.push([a, Math.cos(a), Math.sin(a)]);
+    hexR.push(hexRadiusAt(a));
   }
+  const clampOd = (r, s) => (isHex ? Math.min(r, hexR[s]) : r);
+  const addFlatTri = (ax, ay, az, bx, by, bz, cx, cy, cz, col) => {
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+    const fnx = uy * vz - uz * vy;
+    const fny = uz * vx - ux * vz;
+    const fnz = ux * vy - uy * vx;
+    const flen = Math.hypot(fnx, fny, fnz);
+    if (flen < 1e-9) return;
+    const inv = 1 / flen;
+    mb.addTri(
+      ax, ay, az, fnx * inv, fny * inv, fnz * inv,
+      bx, by, bz, fnx * inv, fny * inv, fnz * inv,
+      cx, cy, cz, fnx * inv, fny * inv, fnz * inv,
+      col
+    );
+  };
 
   for (const [rStart, rEnd] of runs) {
     // Keep only key Z stations where radius changes or every ~2mm for clean fast mesh
@@ -1809,22 +1839,44 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       const nx = -dr / len;
       const nr = dx / len;
 
+      const useHexOd = isHex && (r0 > hexFlatR + 1e-4 || r1 > hexFlatR + 1e-4);
+
       for (let s = 0; s < slices; s++) {
         const [, c0, s0] = angles[s];
         const [, c1, s1] = angles[s + 1];
-        // Outward CCW around +X: (+T) x (+X) = +R
-        mb.addTri(
-          x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
-          x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
-          x1, c0 * r1, s0 * r1, nx, c0 * nr, s0 * nr,
-          odSkinCol
-        );
-        mb.addTri(
-          x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
-          x0, c1 * r0, s1 * r0, nx, c1 * nr, s1 * nr,
-          x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
-          odSkinCol
-        );
+        if (useHexOd) {
+          const r00 = clampOd(r0, s);
+          const r01 = clampOd(r0, s + 1);
+          const r10 = clampOd(r1, s);
+          const r11 = clampOd(r1, s + 1);
+          // Flat-shaded exact geometric normals so hex flats & partially turned corners shade crisply!
+          addFlatTri(
+            x0, c0 * r00, s0 * r00,
+            x1, c1 * r11, s1 * r11,
+            x1, c0 * r10, s0 * r10,
+            odSkinCol
+          );
+          addFlatTri(
+            x0, c0 * r00, s0 * r00,
+            x0, c1 * r01, s1 * r01,
+            x1, c1 * r11, s1 * r11,
+            odSkinCol
+          );
+        } else {
+          // Outward CCW around +X: (+T) x (+X) = +R
+          mb.addTri(
+            x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
+            x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
+            x1, c0 * r1, s0 * r1, nx, c0 * nr, s0 * nr,
+            odSkinCol
+          );
+          mb.addTri(
+            x0, c0 * r0, s0 * r0, nx, c0 * nr, s0 * nr,
+            x0, c1 * r0, s1 * r0, nx, c1 * nr, s1 * nr,
+            x1, c1 * r1, s1 * r1, nx, c1 * nr, s1 * nr,
+            odSkinCol
+          );
+        }
 
         // ID bore skin (inward facing: (+X) x (+T) = -R)
         if (ir0 > 0.05 || ir1 > 0.05) {
@@ -1847,13 +1899,27 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
         }
       }
 
-      // Crisp CAD circular arc edges whenever OD or ID steps noticeably
+      // Crisp longitudinal hex corner ridges on unturned hex sections (corners at s % 12 === 0)
+      if (isHex && Math.abs(dx) > 1e-4 && (r0 > hexFlatR + 0.05 || r1 > hexFlatR + 0.05)) {
+        for (let s = 0; s <= slices; s += 12) {
+          if (r0 >= hexR[s] - 0.05 && r1 >= hexR[s] - 0.05) {
+            const [, cs, ss] = angles[s];
+            const rs0 = clampOd(r0, s);
+            const rs1 = clampOd(r1, s);
+            mb.addEdge(x0, cs * rs0, ss * rs0, x1, cs * rs1, ss * rs1);
+          }
+        }
+      }
+
+      // Crisp CAD circular/hexagonal arc edges whenever OD or ID steps noticeably
       if (Math.abs(dr) > 0.25) {
         for (let s = 0; s < slices; s++) {
           const [, c0, s0] = angles[s];
           const [, c1, s1] = angles[s + 1];
-          mb.addEdge(x0, c0 * r0, s0 * r0, x0, c1 * r0, s1 * r0);
-          mb.addEdge(x1, c0 * r1, s0 * r1, x1, c1 * r1, s1 * r1);
+          const r00 = clampOd(r0, s), r01 = clampOd(r0, s + 1);
+          const r10 = clampOd(r1, s), r11 = clampOd(r1, s + 1);
+          mb.addEdge(x0, c0 * r00, s0 * r00, x0, c1 * r01, s1 * r01);
+          mb.addEdge(x1, c0 * r10, s0 * r10, x1, c1 * r11, s1 * r11);
         }
       }
 
@@ -1865,12 +1931,14 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       const hasUncutOd = Boolean(stepDiff && odSt === 1 && tOd0 >= 0 && tOd1 >= 0);
       const hasUncutId = Boolean(stepDiff && idSt === 1 && tId0 > 0.05 && tId1 > 0.05);
 
-      const splitOd0 = hasUncutOd ? clamp(tOd0, ir0, r0) : r0;
-      const splitOd1 = hasUncutOd ? clamp(tOd1, ir1, r1) : r1;
-      const splitId0 = hasUncutId ? clamp(tId0, ir0, splitOd0) : ir0;
-      const splitId1 = hasUncutId ? clamp(tId1, ir1, splitOd1) : ir1;
-
-      const addCutawayPlane = (ca, sa, cnx, cny, cnz, invertOrder) => {
+      const addCutawayPlane = (sliceIdx, cnx, cny, cnz, invertOrder) => {
+        const [, ca, sa] = angles[sliceIdx];
+        const cr0 = clampOd(r0, sliceIdx);
+        const cr1 = clampOd(r1, sliceIdx);
+        const splitOd0 = hasUncutOd ? clamp(tOd0, ir0, cr0) : cr0;
+        const splitOd1 = hasUncutOd ? clamp(tOd1, ir1, cr1) : cr1;
+        const splitId0 = hasUncutId ? clamp(tId0, ir0, splitOd0) : ir0;
+        const splitId1 = hasUncutId ? clamp(tId1, ir1, splitOd1) : ir1;
         if (Math.abs(x1 - x0) > 1e-6) {
           const pushBand = (ra0, rb0, ra1, rb1, col) => {
             if (rb0 - ra0 <= 1e-4 && rb1 - ra1 <= 1e-4) return;
@@ -1901,19 +1969,16 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
           }
           pushBand(splitId0, splitOd0, splitId1, splitOd1, COL_CUTAWAY);
           if (hasUncutOd) {
-            pushBand(splitOd0, r0, splitOd1, r1, COL_UNCUT_CUT);
+            pushBand(splitOd0, cr0, splitOd1, cr1, COL_UNCUT_CUT);
             mb.addEdge(x0, ca * splitOd0, sa * splitOd0, x1, ca * splitOd1, sa * splitOd1);
           }
         }
-        mb.addEdge(x0, ca * r0, sa * r0, x1, ca * r1, sa * r1);
+        mb.addEdge(x0, ca * cr0, sa * cr0, x1, ca * cr1, sa * cr1);
         if (ir0 > 0.05 || ir1 > 0.05) mb.addEdge(x0, ca * ir0, sa * ir0, x1, ca * ir1, sa * ir1);
       };
 
-      const [, ca0, sa0] = angles[0]; // (-1, 0) -> plane z = 0, y <= 0, outward normal (0, 0, +1): (+X) x (+Y) = +Z
-      addCutawayPlane(ca0, sa0, 0, 0, 1, true);
-
-      const [, ca1, sa1] = angles[slices]; // (0, +1) -> plane y = 0, z >= 0, outward normal (0, -1, 0): (+X) x (+Z) = -Y
-      addCutawayPlane(ca1, sa1, 0, -1, 0, false);
+      addCutawayPlane(0, 0, 0, 1, true); // (-1, 0) -> plane z = 0, y <= 0, outward normal (0, 0, +1)
+      addCutawayPlane(slices, 0, -1, 0, false); // (0, +1) -> plane y = 0, z >= 0, outward normal (0, -1, 0)
     }
 
     // 2. Annular end caps at rStart (normal -X) and rEnd (normal +X)
@@ -1930,26 +1995,28 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
           : rightSt === 1
             ? rIn
             : rOut;
-      const addAnnularRing = (ra, rb, col) => {
-        if (rb - ra <= 1e-4) return;
+      const addAnnularRing = (raFn, rbFn, col) => {
         for (let s = 0; s < slices; s++) {
           const [, c0, s0] = angles[s];
           const [, c1, s1] = angles[s + 1];
+          const ra0 = raFn(s), ra1 = raFn(s + 1);
+          const rb0 = rbFn(s), rb1 = rbFn(s + 1);
+          if (rb0 - ra0 <= 1e-4 && rb1 - ra1 <= 1e-4) continue;
           if (isRight) {
             mb.addFlatQuad(
-              x, c0 * ra, s0 * ra,
-              x, c0 * rb, s0 * rb,
-              x, c1 * rb, s1 * rb,
-              x, c1 * ra, s1 * ra,
+              x, c0 * ra0, s0 * ra0,
+              x, c0 * rb0, s0 * rb0,
+              x, c1 * rb1, s1 * rb1,
+              x, c1 * ra1, s1 * ra1,
               nx, 0, 0,
               col
             );
           } else {
             mb.addFlatQuad(
-              x, c0 * rb, s0 * rb,
-              x, c0 * ra, s0 * ra,
-              x, c1 * ra, s1 * ra,
-              x, c1 * rb, s1 * rb,
+              x, c0 * rb0, s0 * rb0,
+              x, c0 * ra0, s0 * ra0,
+              x, c1 * ra1, s1 * ra1,
+              x, c1 * rb1, s1 * rb1,
               nx, 0, 0,
               col
             );
@@ -1958,58 +2025,67 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       };
 
       if (rightSt === 1) {
-        addAnnularRing(rIn, splitRight, COL_END);
-        addAnnularRing(splitRight, rOut, COL_UNCUT);
+        addAnnularRing(() => rIn, (s) => clampOd(splitRight, s), COL_END);
+        addAnnularRing((s) => clampOd(splitRight, s), (s) => clampOd(rOut, s), COL_UNCUT);
         if (splitRight - rIn > 0.05 && rOut - splitRight > 0.05) {
           for (let s = 0; s < slices; s++) {
             const [, c0, s0] = angles[s];
             const [, c1, s1] = angles[s + 1];
-            mb.addEdge(x, c0 * splitRight, s0 * splitRight, x, c1 * splitRight, s1 * splitRight);
+            const sp0 = clampOd(splitRight, s);
+            const sp1 = clampOd(splitRight, s + 1);
+            mb.addEdge(x, c0 * sp0, s0 * sp0, x, c1 * sp1, s1 * sp1);
           }
         }
       } else {
-        addAnnularRing(rIn, rOut, rightSt === 2 ? COL_OVERCUT : COL_END);
+        addAnnularRing(() => rIn, (s) => clampOd(rOut, s), rightSt === 2 ? COL_OVERCUT : COL_END);
       }
 
       for (let s = 0; s < slices; s++) {
         const [, c0, s0] = angles[s];
         const [, c1, s1] = angles[s + 1];
-        mb.addEdge(x, c0 * rOut, s0 * rOut, x, c1 * rOut, s1 * rOut);
+        const ro0 = clampOd(rOut, s);
+        const ro1 = clampOd(rOut, s + 1);
+        mb.addEdge(x, c0 * ro0, s0 * ro0, x, c1 * ro1, s1 * ro1);
         if (rIn > 0.05) mb.addEdge(x, c0 * rIn, s0 * rIn, x, c1 * rIn, s1 * rIn);
       }
       // Cutaway end-cap radial borders
       const [, ca0, sa0] = angles[0];
       const [, ca1, sa1] = angles[slices];
-      mb.addEdge(x, ca0 * rIn, sa0 * rIn, x, ca0 * rOut, sa0 * rOut);
-      mb.addEdge(x, ca1 * rIn, sa1 * rIn, x, ca1 * rOut, sa1 * rOut);
+      const roStart = clampOd(rOut, 0);
+      const roEnd = clampOd(rOut, slices);
+      mb.addEdge(x, ca0 * rIn, sa0 * rIn, x, ca0 * roStart, sa0 * roStart);
+      mb.addEdge(x, ca1 * rIn, sa1 * rIn, x, ca1 * roEnd, sa1 * roEnd);
     };
     addEndCap(rStart, false);
     addEndCap(rEnd, true);
   }
 
-  // 3. Three solid shaded 3D chuck jaws spaced 120° apart gripping the raw bar OD!
+  // 3. Three solid shaded 3D chuck jaws gripping the raw bar OD (seated cleanly on hex flats at AF/2 for hex_bar!)
   const gripLen = Math.max(0, L.grip_len_mm || 0);
   if (gripLen > 0) {
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
-    const stockR = (L.stock_dia_mm || 40) * 0.5 + 0.08;
-    const jawOuterR = stockR + Math.max(15, stockR * 0.65);
-    const halfThick = Math.max(6, stockR * 0.34);
+    const jawSeatR = (isHex ? hexFlatR : (L.stock_dia_mm || 40) * 0.5) + 0.08;
+    const jawOuterR = jawSeatR + Math.max(15, jawSeatR * 0.65);
+    const halfThick = isHex
+      ? Math.min(Math.max(5, jawSeatR * 0.34), jawSeatR * 0.52)
+      : Math.max(6, jawSeatR * 0.34);
 
-    // Three jaws at 20°, 220°, 310° (or clean 120° triad at 30°, 210°, 330° -> 90° cutaway stays unobstructed!)
-    for (const deg of [15, 225, 315]) {
+    // For hex_bar, align all 3 jaws flush with hex flats (30°, 210°, 330°) while keeping the 90°..180° cutaway open!
+    const jawAngles = isHex ? [30, 210, 330] : [15, 225, 315];
+    for (const deg of jawAngles) {
       const a = (deg * Math.PI) / 180;
       const ca = Math.cos(a), sa = Math.sin(a);
       const ty = -sa, tz = ca; // tangent perpendicular to radial direction
 
       // 8 corners of oriented 3D jaw block along radial (ca, sa) and tangential (ty, tz)
       const pt = (x, r, t) => [x, ca * r + ty * t, sa * r + tz * t];
-      const v0 = pt(jawZ0, stockR, -halfThick);
-      const v1 = pt(jawZ1, stockR, -halfThick);
+      const v0 = pt(jawZ0, jawSeatR, -halfThick);
+      const v1 = pt(jawZ1, jawSeatR, -halfThick);
       const v2 = pt(jawZ1, jawOuterR, -halfThick);
       const v3 = pt(jawZ0, jawOuterR, -halfThick);
-      const v4 = pt(jawZ0, stockR, halfThick);
-      const v5 = pt(jawZ1, stockR, halfThick);
+      const v4 = pt(jawZ0, jawSeatR, halfThick);
+      const v5 = pt(jawZ1, jawSeatR, halfThick);
       const v6 = pt(jawZ1, jawOuterR, halfThick);
       const v7 = pt(jawZ0, jawOuterR, halfThick);
 

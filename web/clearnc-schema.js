@@ -50,10 +50,12 @@ export const FALLBACK_SCHEMA = {
       p('trunnion_dia', 'mm', false, '200mm', '200mm', 'Rotary trunnion / chuck diameter'),
     ]},
     { name: 'params', flavor: 'core', category: 'structure', summary: 'Named dimensional parameters evaluated at compile time', params: [] },
-    { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (block, round_bar, cylinder, tube, dovetail_block, near_net_shape)', params: [
-      p('form', 'enum', true, 'block', 'block', 'Raw stock shape', ['block', 'round_bar', 'cylinder', 'tube', 'dovetail_block', 'near_net_shape']),
+    { name: 'stock', flavor: 'core', category: 'structure', summary: 'Raw stock geometry (block, round_bar, hex_bar, cylinder, tube, dovetail_block, near_net_shape)', params: [
+      p('form', 'enum', true, 'block', 'block', 'Raw stock shape', ['block', 'round_bar', 'hex_bar', 'cylinder', 'tube', 'dovetail_block', 'near_net_shape']),
       p('size', 'point3d', false, '(120mm, 80mm, 25mm)', '(Xmm, Ymm, Zmm)', 'Block / dovetail_block dimensions (X, Y, Z)'),
       p('dia', 'mm', false, '45mm', '45mm', 'Round bar or cylinder outer diameter'),
+      p('across_flats', 'mm', false, '32mm', '32mm', 'Flat-to-flat width (AF) for hexagonal bar stock (hex_bar)'),
+      p('across_corners', 'mm', false, '36.95mm', '36.95mm', 'Optional circumscribed corner-to-corner diameter (AC) for hex_bar stock'),
       p('od', 'mm', false, '80mm', '80mm', 'Hollow tube outer diameter'),
       p('id', 'mm', false, '44mm', '44mm', 'Hollow tube inner bore diameter'),
       p('height', 'mm', false, '50mm', '50mm', 'Cylinder or tube axial height'),

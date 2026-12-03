@@ -1378,9 +1378,11 @@ function buildMill5FixtureMesh(M5, theme) {
   // Mazak INTEGREX i-200ST: Rotating 3-Jaw Main Chuck in lathe (x,y,z) coords (rotates with workpiece in C!)
   if (kin === 'integrex_mill_turn_bc' || fType === 'mill_turn_chucks') {
     const jawFaceZ = fx.base_z_mm != null ? fx.base_z_mm : zMin;
+    const isHexBar = M5.stock_form === 'mill_turn_hex_bar' && Number.isFinite(M5.stock_across_flats_mm) && M5.stock_across_flats_mm > 0;
     const stockDia = fx.size_xy?.[0] || Math.max(stockW, stockD, 45);
     const gripLen = fx.size_xy?.[1] || 25;
     const stockR = stockDia * 0.5;
+    const jawSeatR = isHexBar ? M5.stock_across_flats_mm * 0.5 : stockR;
     const chuckR = Math.max((fx.trunnion_dia_mm || Math.max(stockDia * 2.3, 150)) * 0.5, stockR * 1.75);
     const chuckBodyTopZ = jawFaceZ - gripLen;
     const chuckBodyBotZ = chuckBodyTopZ - 28;
@@ -1393,14 +1395,17 @@ function buildMill5FixtureMesh(M5, theme) {
       0.24, 0.29, 0.36,
       rimR, rimG, rimB
     );
-    // 3 hard stepped bronze-amber jaws gripping the bar OD (120° apart around Z)
-    const jawHalfW = Math.max(8, stockR * 0.36);
+    // 3 hard stepped bronze-amber jaws gripping the bar OD (or 3 alternating hex flats at AF/2!)
+    const jawHalfW = isHexBar
+      ? Math.min(Math.max(6, jawSeatR * 0.36), jawSeatR * 0.52)
+      : Math.max(8, stockR * 0.36);
+    const jawAngOffset = isHexBar ? Math.PI / 6 : 0;
     for (let k = 0; k < 3; k++) {
-      const ang = (k * 2 * Math.PI) / 3;
+      const ang = (k * 2 * Math.PI) / 3 + jawAngOffset;
       appendRotatedJaw3D(
         triVerts, edgeVerts,
         ang,
-        stockR + 0.15, chuckR * 0.92, jawHalfW,
+        jawSeatR + 0.15, chuckR * 0.92, jawHalfW,
         chuckBodyTopZ - 0.5, jawFaceZ,
         0.82, 0.48, 0.18, er, eg, eb, false
       );
@@ -4380,6 +4385,9 @@ export class ClearNCVisualizer {
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
     const stockR = L.stock_dia_mm * 0.5;
+    const isHex = L.stock_form === 'hex_bar' && Number.isFinite(L.stock_across_flats_mm) && L.stock_across_flats_mm > 0;
+    const hexFlatR = isHex ? L.stock_across_flats_mm * 0.5 : stockR;
+    const jawSeatR = isHex ? hexFlatR : stockR;
     const jawOuterR = stockR + Math.max(16, stockR * 0.65);
 
     const zLeft = Math.min(jawZ0 - 8, L.z_min_mm - 8);
@@ -4440,7 +4448,10 @@ export class ClearNCVisualizer {
       ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
       ctx.font = '10.5px monospace';
       // Position cleanly to the right of the jaw face so it never overlaps CHUCK JAWS
-      ctx.fillText(`Raw Ø${L.stock_dia_mm.toFixed(1)}mm`, toX(jawZ1) + 6, sy - 6);
+      const rawLabel = isHex
+        ? `HEX ${L.stock_across_flats_mm.toFixed(1)}mm AF (Ø${L.stock_dia_mm.toFixed(1)} AC)`
+        : `Raw Ø${L.stock_dia_mm.toFixed(1)}mm`;
+      ctx.fillText(rawLabel, toX(jawZ1) + 6, sy - 6);
       ctx.restore();
     }
 
@@ -4516,14 +4527,46 @@ export class ClearNCVisualizer {
       };
       drawHalf(1);
       drawHalf(-1);
+
+      // Subtle dashed Across-Flats (AF/2) reference line across untouched hex bar regions
+      if (isHex) {
+        ctx.save();
+        ctx.strokeStyle = isDark ? 'rgba(251, 191, 36, 0.72)' : 'rgba(180, 83, 9, 0.72)';
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 1.25;
+        let hexRunStart = -1;
+        const drawHexFlatRun = (a, b) => {
+          if (b <= a) return;
+          const x0 = toX(zBins[a]);
+          const x1 = toX(zBins[b]);
+          for (const sign of [1, -1]) {
+            const yAf = toY(sign * hexFlatR);
+            ctx.beginPath();
+            ctx.moveTo(x0, yAf);
+            ctx.lineTo(x1, yAf);
+            ctx.stroke();
+          }
+        };
+        for (let i = 0; i < zBins.length; i++) {
+          const isHexZone = od[i] > hexFlatR + 0.05 && od[i] - id[i] > 0.04;
+          if (isHexZone && hexRunStart === -1) hexRunStart = i;
+          if (!isHexZone && hexRunStart !== -1) {
+            drawHexFlatRun(hexRunStart, i - 1);
+            hexRunStart = -1;
+          }
+        }
+        if (hexRunStart !== -1) drawHexFlatRun(hexRunStart, zBins.length - 1);
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
     }
 
-    // 4. Chuck jaws gripping the solid bar OD (drawn over bar edge with clamping teeth & step lines)
+    // 4. Chuck jaws gripping the solid bar OD (seated at AF/2 hex flats for hex_bar)
     if (gripLen > 0) {
       const drawJaw = (sign) => {
         const x1 = toX(jawZ0);
         const x2 = toX(jawZ1);
-        const yInner = toY(sign * stockR);
+        const yInner = toY(sign * jawSeatR);
         const yOuter = toY(sign * jawOuterR);
         const topY = Math.min(yInner, yOuter);
         const h = Math.abs(yOuter - yInner);
@@ -5111,7 +5154,7 @@ export class ClearNCVisualizer {
       this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.latheDiff
         : null;
-    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}`;
+    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}`;
     if (this._glMeshKey !== meshKey) {
       const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff);
       const gl = this.gl;
@@ -5638,7 +5681,7 @@ export class ClearNCVisualizer {
     // 2. Raw Stock Wireframe Ghost (rotates with workpiece!)
     if (this.showStockGhost) {
       const ghostStroke = isDark ? 'rgba(148, 163, 184, 0.30)' : 'rgba(71, 85, 105, 0.32)';
-      if (M5.stock_form === 'cylinder' || M5.stock_form === 'tube' || M5.stock_form === 'mill_turn_bar' || M5.stock_form === 'mill_turn_tube') {
+      if (M5.stock_form === 'cylinder' || M5.stock_form === 'tube' || M5.stock_form === 'mill_turn_bar' || M5.stock_form === 'mill_turn_tube' || M5.stock_form === 'mill_turn_hex_bar') {
         const rOut = Math.max(xMax - xMin, yMax - yMin) * 0.5;
         const scx = (xMin + xMax) * 0.5;
         const scy = (yMin + yMax) * 0.5;

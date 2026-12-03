@@ -101,8 +101,10 @@ const MACHINE_FIELDS = [
 ];
 
 const STOCK_FIELDS_LATHE = [
-  { name: 'form', defaultVal: 'bar', required: true, desc: 'Raw bar or tube stock form', triggerValues: true },
-  { name: 'dia', defaultVal: 'dia 50mm', required: true, desc: 'Raw bar outside diameter' },
+  { name: 'form', defaultVal: 'round_bar', required: true, desc: 'Raw bar stock form (round_bar, hex_bar, tube)', triggerValues: true },
+  { name: 'dia', defaultVal: 'dia 50mm', required: false, desc: 'Raw round bar outside diameter' },
+  { name: 'across_flats', defaultVal: '32mm', required: false, desc: 'Hexagonal bar flat-to-flat width (AF) for form: hex_bar' },
+  { name: 'across_corners', defaultVal: '36.95mm', required: false, desc: 'Optional hexagonal bar circumscribed diameter (AC) for form: hex_bar' },
   { name: 'length', defaultVal: '100mm', required: false, desc: 'Total stock length' },
   { name: 'stick_out', defaultVal: '85mm', required: true, desc: 'Length extending from chuck jaw face' },
   { name: 'pre_bore', defaultVal: 'dia 0mm', required: false, desc: 'Pre-existing tube inner bore diameter' },
@@ -1291,8 +1293,8 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
   // Stock block
   if (scopeKind === 'stock') {
     if (key === 'form') {
-      const vals = flavor === 'lathe'
-        ? ['round_bar', 'bar', 'tube']
+      const vals = flavor === 'lathe' || flavor === 'mill_turn'
+        ? ['round_bar', 'hex_bar', 'bar', 'tube']
         : flavor === 'mill_5axis'
           ? ['block', 'dovetail_block', 'cylinder', 'tube', 'near_net_shape']
           : ['block', 'cylinder', 'tube', 'dovetail_block', 'near_net_shape'];
@@ -1344,8 +1346,8 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { kind: 'choice', name: 'vise_v_block', badge: 'fixture', description: 'Vise with V-block for round stock' },
       ];
     }
-    if (key === 'chuck') {
-      return ['three_jaw_hard', 'three_jaw_soft', 'collet_er32', 'collet_5c', 'four_jaw'].map((v) => ({
+    if (key === 'chuck' || key === 'main_chuck') {
+      return ['hard_3jaw', 'soft_3jaw', 'three_jaw_hard', 'three_jaw_soft', 'collet_hex', 'collet_er32', 'collet_5c', 'four_jaw'].map((v) => ({
         kind: 'choice', name: v, badge: 'chuck', description: `Lathe chuck type: ${v}`,
       }));
     }

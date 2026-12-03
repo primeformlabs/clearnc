@@ -23,7 +23,8 @@ export const KEYWORDS = new Set([
   // 5-axis machining, kinematics, stock forms & workholding
   'machine', 'work_plane', 'tool_axis', 'rtcp',
   'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
-  'tube', 'cylinder', 'dovetail_block', 'near_net_shape',
+  'tube', 'cylinder', 'dovetail_block', 'near_net_shape', 'hex_bar', 'collet_hex',
+  'across_flats', 'across_corners',
   'trunnion_ac', 'trunnion_bc', 'head_table_bc', 'hmc_4axis_b', 'mill_turn_bc',
   'inverse_time', 'mm_min', 'rapid',
   // mill-turn (Mazak INTEGREX i-200ST) & TSC coolant

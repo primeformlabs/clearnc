@@ -60,19 +60,22 @@ const KNOWN_TOOL_TYPES: &[&str] = &[
 ];
 
 const KNOWN_CHUCK_TYPES: &[&str] = &[
-    "hard_3jaw", "soft_3jaw", "soft_jaws", "collet", "collet_chuck",
-    "4jaw", "hard_4jaw", "chuck_3jaw", "chuck_4jaw", "faceplate", "between_centers",
+    "hard_3jaw", "soft_3jaw", "soft_jaws", "three_jaw_hard", "three_jaw_soft",
+    "collet", "collet_chuck", "collet_5c", "collet_er32", "collet_hex",
+    "4jaw", "four_jaw", "hard_4jaw", "chuck_3jaw", "chuck_4jaw", "faceplate", "between_centers",
 ];
 
 const KNOWN_WORKHOLDING_TYPES: &[&str] = &[
     "vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block",
     "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck",
-    "chuck_3jaw", "hard_3jaw", "soft_3jaw", "collet", "fixture_plate", "tombstone",
+    "chuck_3jaw", "hard_3jaw", "soft_3jaw", "three_jaw_hard", "three_jaw_soft",
+    "collet", "collet_hex", "fixture_plate", "tombstone",
     "pallet", "vacuum_chuck",
 ];
 
 const STOCK_ALLOWED_KEYS: &[&str] = &[
-    "form", "size", "dia", "od", "id", "length", "height", "thickness", "axis",
+    "form", "size", "dia", "od", "id", "across_flats", "across_corners",
+    "length", "height", "thickness", "axis",
     "dovetail_height", "dovetail_angle", "allowance", "allowance_face", "allowance_top",
     "stick_out", "pre_bore", "bore", "from_program", "orientation", "part_length",
     "top_z", "points", "vertices", "bulges",
@@ -802,6 +805,8 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
     for (k, allowed, sign) in [
         ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("od", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("across_flats", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("across_corners", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("id", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("pre_bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
@@ -3489,12 +3494,23 @@ fn validate_lathe(
 ) {
     let (lathe_headstock, lathe_turret, lathe_default_mounting) =
         turning_geom::resolve_lathe_machine_layout(&prog.machine, machine);
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+    let stock_spec = turning_geom::resolve_turning_stock(&prog.stock, 40.0);
+    let stock_dia = if stock_spec.has_explicit_size {
+        Some(stock_spec.envelope_dia_mm)
+    } else {
+        None
+    };
+    let stock_stiffness_dia = if stock_spec.has_explicit_size {
+        Some(stock_spec.stiffness_eq_dia_mm)
+    } else {
+        None
+    };
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let mut prev_setup_bore: Option<(&ExpandedSetup, LatheBoreProfile)> = None;
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
+        validate_hex_bar_workholding(&stock_spec, setup, s_title, report);
         // Rule L02: Mandatory safe_index
         match setup.safety.get("safe_index") {
             Some(EvalVal::Tuple(items)) if items.len() == 2 => {
@@ -3512,10 +3528,18 @@ fn validate_lathe(
                     );
                 } else if let (Some(sd), Some(sid)) = (stock_dia, si_dia) {
                     if sid <= sd {
+                        let msg = if stock_spec.is_hex_bar {
+                            format!(
+                                "safe_index diameter ({sid:.2}mm) must exceed raw hex bar across-corners envelope (Ø{sd:.2}mm, AF {:.2}mm).",
+                                stock_spec.across_flats_mm
+                            )
+                        } else {
+                            format!("safe_index diameter ({sid}mm) must exceed raw bar diameter ({sd}mm).")
+                        };
                         report.add_error(
                             "CNC-L02",
                             "lathe_safe_index",
-                            format!("safe_index diameter ({sid}mm) must exceed raw bar diameter ({sd}mm)."),
+                            msg,
                             Some(setup.span),
                             Some(s_title),
                             None,
@@ -3987,8 +4011,13 @@ fn validate_lathe(
                                             (b.z_mm, b.dia_mm),
                                         ] {
                                             if pd > 1.0 {
+                                                let eff_pd = if stock_spec.is_hex_bar {
+                                                    pd.min(stock_spec.stiffness_eq_dia_mm)
+                                                } else {
+                                                    pd
+                                                };
                                                 let bore_d = bore_profile.max_dia_on_range(eff_jaw_z, pz);
-                                                cands.push((pz, pd, bore_d));
+                                                cands.push((pz, eff_pd, bore_d));
                                             }
                                         }
                                     }
@@ -4212,13 +4241,23 @@ fn validate_lathe(
                         });
                         // Bug #11: centerline hole tool must be smaller than stock bar & turned OD
                         if let Some(td) = tool_dia {
-                            if let Some(sd) = stock_dia {
+                            let max_drill_bar = if stock_spec.has_explicit_size {
+                                Some(stock_spec.across_flats_mm)
+                            } else {
+                                None
+                            };
+                            if let Some(sd) = max_drill_bar {
                                 if td >= sd - 1e-6 {
+                                    let bar_desc = if stock_spec.is_hex_bar {
+                                        format!("hex bar across-flats ({sd:.2}mm)")
+                                    } else {
+                                        format!("bar stock diameter (Ø{sd:.2}mm)")
+                                    };
                                     report.add_error(
                                         "CNC-L08",
                                         "lathe_drill_exceeds_stock",
                                         format!(
-                                            "Centerline '{}' tool '{tool_name}' diameter (Ø{td:.2}mm) must be smaller than bar stock diameter (Ø{sd:.2}mm).",
+                                            "Centerline '{}' tool '{tool_name}' diameter (Ø{td:.2}mm) must be smaller than {bar_desc}.",
                                             op.kind
                                         ),
                                         Some(op.span),
@@ -4448,7 +4487,11 @@ fn validate_lathe(
                         }
                         if !is_id && !is_face {
                             if let Some(zs) = z_start {
-                                let local_od = od_dia_at_z(turned_od_profile, Some(zs), stock_dia.unwrap_or(0.0));
+                                let local_od = od_dia_at_z(
+                                    turned_od_profile,
+                                    Some(zs),
+                                    stock_stiffness_dia.unwrap_or(0.0),
+                                );
                                 let live_d = to_dia.map_or(local_od, |td| td.min(local_od)).max(1.0);
                                 let bore_d = bore_profile.max_dia_on_range(eff_jaw_z, zs);
                                 let doc_mm = gw.or(tw).unwrap_or(3.0);
@@ -4562,9 +4605,12 @@ fn validate_lathe(
                                         }
                                         let first_pass = q_val(op.fields.get("first_pass"), &[Dimension::Length]).unwrap_or(0.25);
                                         let bore_d = bore_profile.max_dia_on_range(eff_jaw_z, z_hi);
+                                        let defl_od = od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_stiffness_dia)
+                                            .map(|(lo, _)| lo)
+                                            .unwrap_or(min_od);
                                         validate_lathe_cut_deflection(
                                             op,
-                                            &[(z_hi, min_od.max(1.0), bore_d)],
+                                            &[(z_hi, defl_od.max(1.0), bore_d)],
                                             eff_jaw_z,
                                             first_pass,
                                             pitch,
@@ -6418,7 +6464,90 @@ fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 );
             }
         }
+        "hex_bar" => {
+            let af = q_val(prog.stock.get("across_flats"), &[Dimension::Length, Dimension::Diameter]);
+            let ac = q_val(prog.stock.get("across_corners"), &[Dimension::Length, Dimension::Diameter]);
+            let dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]));
+            let has_pos = af.is_some_and(|v| v > 0.0)
+                || ac.is_some_and(|v| v > 0.0)
+                || dia.is_some_and(|v| v > 0.0);
+            if !has_pos {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_hex_bar_stock",
+                    "Hex bar stock (`form: hex_bar`) requires a positive `across_flats` (or `across_corners` / `dia`).",
+                    None,
+                    None,
+                    None,
+                    Some("Specify `across_flats: 32mm` (primary machinist spec) or `across_corners: 36.95mm`."),
+                );
+            }
+            if let (Some(af_mm), Some(ac_mm)) = (af.filter(|&v| v > 0.0), ac.filter(|&v| v > 0.0)) {
+                let expected_ac = turning_geom::hex_across_corners_from_af(af_mm);
+                let diff = (ac_mm - expected_ac).abs();
+                if diff > 0.2 {
+                    report.add_error(
+                        "CNC-U00",
+                        "hex_bar_dimension_mismatch",
+                        format!(
+                            "Hex bar stock dimensions are geometrically inconsistent: across_flats={af_mm:.2}mm implies across_corners={expected_ac:.2}mm, but across_corners={ac_mm:.2}mm (mismatch {diff:.2}mm > 0.20mm)."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Omit `across_corners` so ClearNC computes exact AC = (2/sqrt(3)) * AF, or match exact hex geometry."),
+                    );
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn validate_hex_bar_workholding(
+    stock_spec: &turning_geom::TurningStockSpec,
+    setup: &ExpandedSetup,
+    s_title: &str,
+    report: &mut ValidationReport,
+) {
+    if !stock_spec.is_hex_bar {
+        return;
+    }
+    for ck_key in ["chuck", "main_chuck"] {
+        if let Some(ck) = setup.workholding.get(ck_key).and_then(EvalVal::as_str) {
+            match ck {
+                "collet" | "collet_chuck" | "collet_5c" | "collet_er32" => {
+                    report.add_warning(
+                        "CNC-L13",
+                        "hex_bar_round_collet",
+                        format!(
+                            "Hex bar stock (AF {:.1}mm) is held in standard round collet '{ck}'. A round collet cannot properly grip 6 hex flats — use `collet_hex` or a 3-jaw chuck (`hard_3jaw` / `soft_3jaw`).",
+                            stock_spec.across_flats_mm
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Use `collet_hex` or a 3-jaw chuck (`hard_3jaw`, `soft_3jaw`, `three_jaw_hard`, `three_jaw_soft`)."),
+                    );
+                }
+                "4jaw" | "four_jaw" | "hard_4jaw" | "chuck_4jaw" => {
+                    report.add_warning(
+                        "CNC-L13",
+                        "hex_bar_four_jaw_chuck",
+                        format!(
+                            "Hex bar stock (AF {:.1}mm) is held in 4-jaw chuck '{ck}'. A 4-jaw self-centering chuck cannot center a 6-sided hex bar — use a 3-jaw chuck (`hard_3jaw` / `soft_3jaw`) or `collet_hex`.",
+                            stock_spec.across_flats_mm
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Use a 3-jaw chuck (`hard_3jaw` / `soft_3jaw`) gripping 3 alternating hex flats, or `collet_hex`."),
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -6879,14 +7008,47 @@ fn validate_millturn(
         .and_then(EvalVal::as_bool)
         .unwrap_or(false);
 
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter])
-        .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Length, Dimension::Diameter]));
+    let stock_spec = turning_geom::resolve_turning_stock(&prog.stock, 50.0);
+    let stock_dia = if stock_spec.has_explicit_size {
+        Some(stock_spec.envelope_dia_mm)
+    } else {
+        None
+    };
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter])
         .or_else(|| q_val(prog.stock.get("id"), &[Dimension::Length, Dimension::Diameter]))
         .unwrap_or(0.0);
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
+        validate_hex_bar_workholding(&stock_spec, setup, s_title, report);
+        if let Some(EvalVal::Tuple(items)) = setup.safety.get("safe_index") {
+            if items.len() == 2 {
+                if let (Some(sd), Some(sid)) = (
+                    stock_dia,
+                    q_val(Some(&items[0]), &[Dimension::Diameter, Dimension::Length]),
+                ) {
+                    if sid <= sd {
+                        let msg = if stock_spec.is_hex_bar {
+                            format!(
+                                "safe_index diameter ({sid:.2}mm) must exceed raw hex bar across-corners envelope (Ø{sd:.2}mm, AF {:.2}mm).",
+                                stock_spec.across_flats_mm
+                            )
+                        } else {
+                            format!("safe_index diameter ({sid}mm) must exceed raw bar diameter ({sd}mm).")
+                        };
+                        report.add_error(
+                            "CNC-L02",
+                            "lathe_safe_index",
+                            msg,
+                            Some(setup.span),
+                            Some(s_title),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
         let sub_jaw_face_z = q_val(setup.workholding.get("sub_jaw_face_z"), &[Dimension::Length]);
@@ -7527,13 +7689,23 @@ fn validate_millturn(
                         let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(10.0);
                         if op.work_plane.is_none() && op.fields.get("at").is_none() {
-                            if let Some(sd) = stock_dia {
+                            let max_drill_bar = if stock_spec.has_explicit_size {
+                                Some(stock_spec.across_flats_mm)
+                            } else {
+                                None
+                            };
+                            if let Some(sd) = max_drill_bar {
                                 if tdia >= sd - 1e-6 {
+                                    let bar_desc = if stock_spec.is_hex_bar {
+                                        format!("hex bar across-flats ({sd:.2}mm)")
+                                    } else {
+                                        format!("bar stock diameter (Ø{sd:.2}mm)")
+                                    };
                                     report.add_error(
                                         "CNC-L08",
                                         "lathe_drill_exceeds_stock",
                                         format!(
-                                            "Centerline drill '{tool_name}' diameter (Ø{tdia:.2}mm) must be smaller than bar stock diameter (Ø{sd:.2}mm)."
+                                            "Centerline drill '{tool_name}' diameter (Ø{tdia:.2}mm) must be smaller than {bar_desc}."
                                         ),
                                         Some(op.span),
                                         Some(s_title),

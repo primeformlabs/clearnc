@@ -292,7 +292,7 @@ fn replay_and_verify_lathe_program(
     let is_siemens = dialect == ControllerDialect::Siemens840d;
     let is_okuma = dialect == ControllerDialect::OkumaOsp;
 
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
+    let stock_dia = crate::turning_geom::resolve_turning_stock(&prog.stock, 40.0).envelope_dia_mm;
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
 
     let default_safe_index = |setup_idx: usize| -> (f64, f64) {
@@ -2564,7 +2564,7 @@ fn expand_expected_lathe_events(
     let is_siemens = dialect == ControllerDialect::Siemens840d;
     let is_okuma = dialect == ControllerDialect::OkumaOsp;
     let is_iso = matches!(dialect, ControllerDialect::SyntecTurn | ControllerDialect::FanucIso);
-    let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(40.0);
+    let stock_dia = crate::turning_geom::resolve_turning_stock(&prog.stock, 40.0).envelope_dia_mm;
     let mut out = Vec::new();
 
     for (s_pos, setup) in setups.iter().enumerate() {

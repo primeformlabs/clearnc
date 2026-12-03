@@ -141,7 +141,8 @@ fn wp_same(a: &Option<WorkPlaneSpec>, b: &Option<WorkPlaneSpec>) -> bool {
 }
 
 pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
-    let stock_dia = q_or(prog.stock.get("dia").or_else(|| prog.stock.get("od")), 50.0);
+    let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 50.0);
+    let stock_dia = stock_spec.envelope_dia_mm;
     let mut tools_used: Vec<String> = Vec::new();
     let mut setups: Vec<SetupMotion> = Vec::new();
 

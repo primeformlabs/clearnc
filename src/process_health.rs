@@ -758,7 +758,9 @@ pub fn evaluate_process_health(
 // ============================================================================
 
 struct LatheSetupContext {
+    is_hex_bar: bool,
     stock_dia: f64,
+    stock_stiffness_dia: f64,
     jaw_face_z: f64,
     tailstock_active: bool,
     steady_rest: bool,
@@ -769,10 +771,9 @@ struct LatheSetupContext {
 
 impl LatheSetupContext {
     fn from_setup(prog: &ExpandedProgram, setup: &ExpandedSetup) -> Self {
-        let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Diameter, Dimension::Length])
-            .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Diameter, Dimension::Length]))
-            .unwrap_or(40.0)
-            .max(5.0);
+        let stock_spec = turning_geom::resolve_turning_stock(&prog.stock, 40.0);
+        let stock_dia = stock_spec.envelope_dia_mm.max(5.0);
+        let stock_stiffness_dia = stock_spec.stiffness_eq_dia_mm.max(5.0);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length])
             .unwrap_or_else(|| {
                 -q_val(prog.stock.get("stick_out"), &[Dimension::Length])
@@ -790,7 +791,9 @@ impl LatheSetupContext {
             .and_then(EvalVal::as_bool)
             .unwrap_or(false);
         Self {
+            is_hex_bar: stock_spec.is_hex_bar,
             stock_dia,
+            stock_stiffness_dia,
             jaw_face_z,
             tailstock_active,
             steady_rest,
@@ -1228,7 +1231,9 @@ fn evaluate_lathe_op_deflection_um(
                     continue;
                 }
                 let od = if prof.side == "id" {
-                    infer_live_od_at_z(prog, ctx, seg.z_mm)
+                    infer_live_stiffness_od_at_z(prog, ctx, seg.z_mm)
+                } else if ctx.is_hex_bar {
+                    seg.dia_mm.min(ctx.stock_stiffness_dia).max(4.0)
                 } else {
                     seg.dia_mm.max(4.0)
                 };
@@ -1249,7 +1254,7 @@ fn evaluate_lathe_op_deflection_um(
             "thread" => q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-5.0),
             _ => 0.0,
         };
-        let od = infer_live_od_at_z(prog, ctx, z);
+        let od = infer_live_stiffness_od_at_z(prog, ctx, z);
         candidates.push((z, od, 0.0));
     }
 
@@ -2338,10 +2343,27 @@ fn infer_profile_avg_dia(prog: &ExpandedProgram, op: &ExpandedOp) -> Option<f64>
 }
 
 /// Live workpiece OD at axial station `z_mm` given which OD profiles have actually been turned so far.
-/// Before any OD turning runs (e.g. initial `face`), returns full unmachined `ctx.stock_dia`.
+/// Before any OD turning runs (e.g. initial `face`), returns full unmachined `ctx.stock_dia`
+/// (which is `across_corners` for `hex_bar`, matching cutting-speed / RPM reference at corners).
 fn infer_live_od_at_z(prog: &ExpandedProgram, ctx: &LatheSetupContext, z_mm: f64) -> f64 {
+    infer_live_od_with_raw_cap(prog, ctx, z_mm, ctx.stock_dia)
+}
+
+/// Live bending-stiffness equivalent OD at axial station `z_mm`.
+/// On untouched `hex_bar` sections (e.g. initial facing or unturned hex head), returns
+/// `ctx.stock_stiffness_dia` (`D_eq ≈ 1.0521 * AF`) rather than the corner circle `across_corners`.
+fn infer_live_stiffness_od_at_z(prog: &ExpandedProgram, ctx: &LatheSetupContext, z_mm: f64) -> f64 {
+    infer_live_od_with_raw_cap(prog, ctx, z_mm, ctx.stock_stiffness_dia)
+}
+
+fn infer_live_od_with_raw_cap(
+    prog: &ExpandedProgram,
+    ctx: &LatheSetupContext,
+    z_mm: f64,
+    raw_cap_dia: f64,
+) -> f64 {
     if ctx.turned_od_profiles.is_empty() {
-        return ctx.stock_dia;
+        return raw_cap_dia;
     }
     let mut exact_min: Option<f64> = None;
     let mut nearest: Option<(f64, f64)> = None; // (dist, dia)
@@ -2361,17 +2383,17 @@ fn infer_live_od_at_z(prog: &ExpandedProgram, ctx: &LatheSetupContext, z_mm: f64
                 continue;
             }
             if z_mm >= lo - 0.5 && z_mm <= hi + 0.5 {
-                let d_clamped = d.min(ctx.stock_dia);
+                let d_clamped = d.min(raw_cap_dia);
                 exact_min = Some(exact_min.map_or(d_clamped, |cur| cur.min(d_clamped)));
             } else {
                 let dist = if z_mm < lo { lo - z_mm } else { z_mm - hi };
                 if dist <= 5.0 && nearest.is_none_or(|(bd, _)| dist < bd) {
-                    nearest = Some((dist, d.min(ctx.stock_dia)));
+                    nearest = Some((dist, d.min(raw_cap_dia)));
                 }
             }
         }
     }
-    exact_min.or_else(|| nearest.map(|(_, d)| d)).unwrap_or(ctx.stock_dia)
+    exact_min.or_else(|| nearest.map(|(_, d)| d)).unwrap_or(raw_cap_dia)
 }
 
 fn estimate_lathe_cut_len_mm(prog: &ExpandedProgram, op: &ExpandedOp, ctx: &LatheSetupContext) -> f64 {

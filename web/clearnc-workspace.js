@@ -66,7 +66,7 @@ export function inferCncMetadata(source) {
       flavor = 'mill_turn';
     } else if (/\b(work_plane|trunnion_ac|trunnion_bc|head_table_bc|sampled_5axis|rtcp)\b/.test(stripped)) {
       flavor = 'mill_5axis';
-    } else if (/\b(turn_rough|turn_finish|bore_rough|part_off|round_bar)\b/.test(stripped)) {
+    } else if (/\b(turn_rough|turn_finish|bore_rough|part_off|round_bar|hex_bar)\b/.test(stripped)) {
       flavor = 'lathe';
     } else {
       flavor = 'mill_3axis';
