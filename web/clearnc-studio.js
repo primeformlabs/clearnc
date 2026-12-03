@@ -37,6 +37,7 @@ import {
   patchClearncSourceOps,
   updateHealthTabBadge,
 } from './clearnc-health.js?v=0.15.0';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.15.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -152,7 +153,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._renamingFileId = null;
     this._toastTimer = null;
     this._activeModalEl = null;
-    this._dragDepth = 0;
+    this._dropzone = null;
 
     this.lastValidate = null;
     this.lastCompile = null;
@@ -204,6 +205,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._initVisualizer();
     this._initHealthPanel();
     this._initSplitter();
+    this._initDropzone();
     this._bootstrapFromServer();
 
     this._onBeforeUnload = () => {
@@ -216,6 +218,8 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this._onBeforeUnload) {
       window.removeEventListener('beforeunload', this._onBeforeUnload);
     }
+    this._dropzone?.destroy?.();
+    this._dropzone = null;
     this.workspace?.flush?.();
   }
 
@@ -797,13 +801,6 @@ export class ClearNCStudioElement extends HTMLElement {
         <input type="file" accept=".step,.stp" data-el="import-step-input" style="display:none;" />
         <input type="file" accept=".json,application/json" data-el="restore-json-input" style="display:none;" />
 
-        <div class="ws-drop-overlay" data-el="ws-drop-overlay">
-          <div class="ws-drop-card">
-            <div class="ws-drop-title">Drop .cnc or .step / .stp File to Import Locally</div>
-            <div class="ws-drop-sub">Processed strictly in your browser &mdash; saved in My Programs &mdash; never uploaded</div>
-          </div>
-        </div>
-
         <div class="studio-toast" data-el="studio-toast" role="status" aria-live="polite"></div>
       </div>
     `;
@@ -1121,70 +1118,6 @@ export class ClearNCStudioElement extends HTMLElement {
       const exTab = e.target.closest('[data-tab-example-id]');
       if (exTab) {
         this.loadExample(exTab.dataset.tabExampleId);
-      }
-    });
-
-    // Drag-and-drop .cnc files anywhere onto Studio
-    this.rootEl.addEventListener('dragenter', (e) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return;
-      e.preventDefault();
-      this._dragDepth++;
-      this.rootEl.classList.add('is-dragover');
-    });
-    this.rootEl.addEventListener('dragover', (e) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-    });
-    this.rootEl.addEventListener('dragleave', (e) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return;
-      this._dragDepth = Math.max(0, this._dragDepth - 1);
-      if (this._dragDepth === 0) {
-        this.rootEl.classList.remove('is-dragover');
-      }
-    });
-    this.rootEl.addEventListener('drop', async (e) => {
-      this._dragDepth = 0;
-      this.rootEl.classList.remove('is-dragover');
-      const files = Array.from(e.dataTransfer?.files || []);
-      if (files.length === 0) return;
-      e.preventDefault();
-      const stepFile = files.find((f) => /\.(step|stp)$/i.test(f.name));
-      const wasmFile = files.find((f) => /\.wasm$/i.test(f.name));
-      const jsonFile = files.find((f) => /\.json$/i.test(f.name));
-      const cncFiles = files.filter((f) => !/\.(json|step|stp|wasm)$/i.test(f.name));
-      if (cncFiles.length > 0) {
-        await this._importCncFileObjects(cncFiles);
-      }
-      if (stepFile) {
-        await this._openStepFileObject(stepFile);
-        return;
-      }
-      if (wasmFile) {
-        try {
-          const buf = await wasmFile.arrayBuffer();
-          const info = await this.stepProvider.setLocalWasmFile(wasmFile.name, new Uint8Array(buf), {
-            cacheLocally: true,
-          });
-          this._syncStepProviderBadge();
-          this._showToast(`Loaded local STEP WASM provider "${info.name}"`);
-          this._openToolsAndSetupModal('provider');
-        } catch (err) {
-          this._showToast(`WASM load failed: ${err?.message || 'Invalid .wasm file'}`);
-        }
-        return;
-      }
-      if (cncFiles.length === 0 && jsonFile) {
-        try {
-          const text = await jsonFile.text();
-          const res = await this.workspace.importWorkspaceJson(text);
-          this._renderWorkspaceSidebar();
-          this._renderEditorTabs();
-          if (res.imported.length > 0) await this._activateWorkspaceFile(res.imported[0].id);
-          this._showToast(`Restored ${res.imported.length} program${res.imported.length === 1 ? '' : 's'} from backup`);
-        } catch (err) {
-          this._showToast(`Restore failed: ${err?.message || 'Invalid JSON'}`);
-        }
       }
     });
 
@@ -3054,7 +2987,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._showToast(`Saved copy "${rec.name}" to My Programs`);
   }
 
-  async _importCncFileObjects(files) {
+  async _importCncFileObjects(files, { silent = false } = {}) {
     const created = [];
     for (const file of files) {
       try {
@@ -3074,12 +3007,15 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     if (created.length > 0) {
       await this._activateWorkspaceFile(created[0].id);
-      this._showToast(
-        created.length === 1
-          ? `Imported ${created[0].name} locally`
-          : `Imported ${created.length} .cnc files locally`
-      );
+      if (!silent) {
+        this._showToast(
+          created.length === 1
+            ? `Imported "${created[0].name}" into My Programs`
+            : `Imported ${created.length} .cnc files into My Programs`
+        );
+      }
     }
+    return created;
   }
 
   async _commitInlineRename(id, rawName) {
@@ -3594,14 +3530,27 @@ export class ClearNCStudioElement extends HTMLElement {
     this._activeModalEl = null;
   }
 
-  _showToast(msg) {
+  _initDropzone() {
+    this._dropzone?.destroy?.();
+    this._dropzone = new ClearNCDropzone({
+      rootEl: this.rootEl,
+      isEnabled: () => this._mode !== 'view',
+      onDropCnc: (files, opts) => this._importCncFileObjects(files, opts),
+      onDropStep: (file) => this._openStepFileObject(file),
+      onNotice: (msg, opts) => this._showToast(msg, opts),
+    });
+  }
+
+  _showToast(msg, { kind = 'info', durationMs } = {}) {
     if (!this.toastEl) return;
     clearTimeout(this._toastTimer);
     this.toastEl.textContent = msg;
+    this.toastEl.classList.toggle('is-warn', kind === 'warn');
     this.toastEl.classList.add('visible');
+    const ms = durationMs ?? (kind === 'warn' ? 4200 : 2800);
     this._toastTimer = setTimeout(() => {
       this.toastEl?.classList.remove('visible');
-    }, 2600);
+    }, ms);
   }
 
   /* ===== UTILITIES ===== */
