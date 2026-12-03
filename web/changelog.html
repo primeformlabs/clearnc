@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.17.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.17.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.17.1</span>
+        <span class="brand-tag">v0.17.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.17.1
+            Release Notes &middot; ClearNC v0.17.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 20 of 20 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 21 of 21 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.17.1 (LATEST): Inline 2D Milling Contour Fillets/Chamfers, Polygon corner_rad & Tutorial Updates ===== -->
-          <article id="v0.17.1" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.17.2 (LATEST): 6-Sided 3-Axis Mill Volumetric Carryover, from_setup Honoring & Lathe Post-Parting Material Selection ===== -->
+          <article id="v0.17.2" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.2" target="_blank" rel="noopener noreferrer">v0.17.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Setup Carryover &amp; Post-Parting Workpiece Control</span>
+                  <h2>True 6-Sided 3-Axis Volumetric Carryover, Strict <code>from_setup</code> Honoring &amp; Lathe Post-Parting Material Selection</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Cumulative 6-Sided 3D Volumetric Carryover:</strong> Multi-setup 3-axis milling programs that flip onto side faces (<code>+X</code>, <code>-X</code>, <code>+Y</code>, <code>-Y</code>) now carry forward drilled holes, slots, and side cavities across all 6 faces in both CAD Solid and Voxel views instead of losing prior side-wall features after a 90&deg; or 180&deg; flip.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Strict <code>from_setup</code> Honoring &amp; Orientation Checks:</strong> Setup flips now compose directly onto the declared <code>from_setup</code> orientation (defaulting to Setup 1 when omitted) across compilation, datum handoff, collision checking, simulation, and the Visual Part Orienter, with clear <code>CNC-M14</code> mismatch warnings when a flip disagrees with the declared machining axis.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Lathe Post-Parting Carryover &amp; <code>workpiece</code> Selector:</strong> Subsequent lathe setups after <code>part_off</code> now preserve the machined, parted-off blank geometry, seat chuck jaws onto the gripped diameter, and let each setup explicitly choose <code>workpiece: parted</code> (default), <code>workpiece: stock</code> (fresh bar stock), or <code>workpiece: remaining_stock</code> (in-chuck bar stub behind the parting kerf).</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>End-to-End Verification &amp; Linux-Only Release CI:</strong> Verified across 55/55 machines, 15/15 built-in examples, dedicated 6-sided mill and post-parting lathe suites, and streamlined Linux-only cross-platform release builds.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="./tutorial.html#lesson-5">Post-Parting Docs <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.17.1: Inline 2D Milling Contour Fillets/Chamfers, Polygon corner_rad & Tutorial Updates ===== -->
+          <article id="v0.17.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.1" target="_blank" rel="noopener noreferrer">v0.17.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; 2D Milling Contour Fillets, Polygon Radii &amp; Updated Tutorials</span>
+                  <span class="release-kicker">2D Milling Contour Fillets, Polygon Radii &amp; Updated Tutorials</span>
                   <h2>Inline <code>fillet</code> &amp; <code>chamfer</code> Auto-Blending on 2D Milling Contours, <code>polygon</code> Corner Radii &amp; Updated Tutorial Docs</h2>
                 </div>
               </div>

@@ -3706,7 +3706,7 @@ export const STUDIO_CSS = /* css */ `
   transform: translateX(-50%) translateY(0);
 }
 
-/* ===== TOOL CRIB, WORKHOLDING, STEP IMPORT & PROVIDER MODALS (v0.17.1 / Issue #23) ===== */
+/* ===== TOOL CRIB, WORKHOLDING, STEP IMPORT & PROVIDER MODALS (v0.17.2 / Issue #23) ===== */
 .ws-step-btn {
   width: 100%;
   margin: 0 0 8px;
