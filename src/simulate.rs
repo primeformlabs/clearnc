@@ -489,6 +489,8 @@ pub struct MillSimData {
     pub initial_z_b64: String,
     pub final_z_b64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_z_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakthrough_z_b64: Option<String>,
     pub jaw_top_z_mm: Option<f64>,
     pub parallels_top_z_mm: Option<f64>,
@@ -851,6 +853,13 @@ struct FinishedMillSetupGeom {
     pockets: Vec<(CadContour2D, Vec<CadContour2D>, f64, f64)>, // (boundary, islands, z_top, z_bottom)
     holes: Vec<(f64, f64, f64, f64, f64)>,                     // (x, y, dia, depth, z_bottom)
     removed_top_alw: f64,
+    orientation: String,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    nx: usize,
+    ny: usize,
+    top_z: Vec<f64>,
+    bottom_z: Vec<f64>,
 }
 
 pub fn simulate_program_with_resolution(
@@ -1854,7 +1863,7 @@ fn simulate_mill_setup(
         .and_then(EvalVal::as_qty)
         .map(|q| q.value.round() as usize)
         .or_else(|| {
-            if exp_setup.orientation == "-Z" && sm.index > 1 {
+            if sm.index > 1 {
                 Some(sm.index - 1)
             } else {
                 None
@@ -1866,6 +1875,13 @@ fn simulate_mill_setup(
         .get("flip")
         .and_then(EvalVal::as_str)
         .unwrap_or("180deg_about_x");
+
+    let is_z_flip = prev_geom.is_some_and(|pg| {
+        (pg.orientation == "+Z" && exp_setup.orientation == "-Z")
+            || (pg.orientation == "-Z" && exp_setup.orientation == "+Z")
+    });
+    let is_same_side = prev_geom.is_some_and(|pg| pg.orientation == exp_setup.orientation);
+    let is_side_rot = prev_geom.is_some() && !is_z_flip && !is_same_side;
 
     let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm, prev_geom);
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
@@ -1894,7 +1910,8 @@ fn simulate_mill_setup(
         inherited_through_pockets,
         breakthrough_z,
         has_breakthrough,
-    ) = if let Some(pg) = prev_geom {
+        outer_breakthrough_z,
+    ) = if let Some(pg) = prev_geom.filter(|_| is_z_flip) {
         let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
             .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
             .unwrap_or_else(|| stock_min[2].abs().max(1.0));
@@ -1972,6 +1989,7 @@ fn simulate_mill_setup(
                 None
             }
         });
+        let outer_bt_z = outer_breakthrough.map(|(_, oz_cav)| oz_cav);
         let mut bt = vec![f64::NEG_INFINITY; nx * ny];
         let mut any_bt = false;
         if outer_breakthrough.is_some()
@@ -2018,14 +2036,188 @@ fn simulate_mill_setup(
             through_pockets,
             bt,
             any_bt,
+            outer_bt_z,
         )
     } else {
-        (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+        (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false, None)
     };
 
     let mut heights = vec![stock_max[2]; nx * ny];
-    // Optional polygonal stock mask: cells outside polygon start at stock_min[2] (empty air)
-    if let Some(stock_poly) = extract_stock_polygon(prog) {
+    let mut bottom_z = vec![stock_min[2]; nx * ny];
+
+    if let Some(pg) = prev_geom.filter(|p| !p.top_z.is_empty() && p.top_z.len() == p.nx * p.ny) {
+        let prev_sx = (pg.stock_max[0] - pg.stock_min[0]).max(1e-6);
+        let prev_sy = (pg.stock_max[1] - pg.stock_min[1]).max(1e-6);
+        let prev_dx = prev_sx / (pg.nx as f64);
+        let prev_dy = prev_sy / (pg.ny as f64);
+        let sample_prev = |x1: f64, y1: f64| -> Option<(f64, f64)> {
+            if x1 < pg.stock_min[0] - 1e-6
+                || x1 > pg.stock_max[0] + 1e-6
+                || y1 < pg.stock_min[1] - 1e-6
+                || y1 > pg.stock_max[1] + 1e-6
+            {
+                return None;
+            }
+            let px = (((x1 - pg.stock_min[0]) / prev_dx).floor() as isize)
+                .clamp(0, (pg.nx - 1) as isize) as usize;
+            let py = (((y1 - pg.stock_min[1]) / prev_dy).floor() as isize)
+                .clamp(0, (pg.ny - 1) as isize) as usize;
+            let pidx = py * pg.nx + px;
+            Some((pg.top_z[pidx], pg.bottom_z[pidx]))
+        };
+
+        if is_z_flip {
+            // Exact 180-degree Z-flip voxel carryover:
+            // Op 1 finished top face (op1_finished_top_z) rests on Op 2 bottom (stock_min[2]),
+            // so z2 = z_sum - z1 maps Op 1's carved top -> Op 2's underside (bottom_z)
+            // and Op 1's bottom -> Op 2's starting top (heights).
+            let op1_finished_top_z = pg.stock_max[2] - pg.removed_top_alw;
+            let z_sum = stock_min[2] + op1_finished_top_z;
+            for iy in 0..ny {
+                let cy2 = stock_min[1] + (iy as f64 + 0.5) * dy;
+                let row = iy * nx;
+                for ix in 0..nx {
+                    let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    let (cx1, cy1) = if flip_mode == "180deg_about_y" {
+                        (-cx2, cy2)
+                    } else {
+                        (cx2, -cy2)
+                    };
+                    let idx = row + ix;
+                    if let Some((z_top1, z_bot1)) = sample_prev(cx1, cy1) {
+                        if z_top1 <= z_bot1 + 0.04 {
+                            // Op 1 cut all the way through -> true void in Op 2 from segment 0
+                            heights[idx] = stock_min[2];
+                            bottom_z[idx] = stock_min[2];
+                        } else {
+                            let mut z_bot2 = (z_sum - z_top1).clamp(stock_min[2], stock_max[2]);
+                            let z_top2 = (z_sum - z_bot1).clamp(stock_min[2], stock_max[2]);
+                            // Eliminate detached billet corner scrap outside parted outer_profile
+                            if let (Some(outer_c), Some(oz_cav)) = (inherited_outer.as_ref(), outer_breakthrough_z) {
+                                if !point_in_cad_contour(cx2, cy2, outer_c) {
+                                    z_bot2 = z_bot2.max(oz_cav.clamp(stock_min[2], stock_max[2]));
+                                }
+                            }
+                            if z_top2 <= z_bot2 + 0.04 {
+                                heights[idx] = stock_min[2];
+                                bottom_z[idx] = stock_min[2];
+                            } else {
+                                heights[idx] = z_top2;
+                                bottom_z[idx] = z_bot2;
+                            }
+                        }
+                    } else {
+                        heights[idx] = stock_min[2];
+                        bottom_z[idx] = stock_min[2];
+                    }
+                }
+            }
+        } else if is_same_side {
+            // Same-side reclamp (+Z -> +Z or -Z -> -Z): carry both top and bottom directly
+            let z_offset = stock_min[2] - pg.stock_min[2];
+            for iy in 0..ny {
+                let cy2 = stock_min[1] + (iy as f64 + 0.5) * dy;
+                let row = iy * nx;
+                for ix in 0..nx {
+                    let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    let idx = row + ix;
+                    if let Some((z_top1, z_bot1)) = sample_prev(cx2, cy2) {
+                        if z_top1 <= z_bot1 + 0.04 {
+                            heights[idx] = stock_min[2];
+                            bottom_z[idx] = stock_min[2];
+                        } else {
+                            let z_bot2 = (z_bot1 + z_offset).clamp(stock_min[2], stock_max[2]);
+                            let z_top2 = (z_top1 + z_offset).clamp(stock_min[2], stock_max[2]);
+                            if z_top2 <= z_bot2 + 0.04 {
+                                heights[idx] = stock_min[2];
+                                bottom_z[idx] = stock_min[2];
+                            } else {
+                                heights[idx] = z_top2;
+                                bottom_z[idx] = z_bot2;
+                            }
+                        }
+                    } else {
+                        heights[idx] = stock_min[2];
+                        bottom_z[idx] = stock_min[2];
+                    }
+                }
+            }
+        } else if is_side_rot {
+            // 90-degree side rotation (+X/-X/+Y/-Y): project Op 1 dual-heightfield bars into Op 2 envelope
+            heights.fill(f64::NEG_INFINITY);
+            bottom_z.fill(f64::INFINITY);
+            let c1 = [
+                0.5 * (pg.stock_min[0] + pg.stock_max[0]),
+                0.5 * (pg.stock_min[1] + pg.stock_max[1]),
+                0.5 * (pg.stock_min[2] + pg.stock_max[2]),
+            ];
+            let c2 = [
+                0.5 * (stock_min[0] + stock_max[0]),
+                0.5 * (stock_min[1] + stock_max[1]),
+                0.5 * (stock_min[2] + stock_max[2]),
+            ];
+            let rot90 = |lx: f64, ly: f64, lz: f64| -> (f64, f64, f64) {
+                match exp_setup.orientation.as_str() {
+                    "+X" => (-lz, ly, lx),
+                    "-X" => (lz, ly, -lx),
+                    "+Y" => (lx, -lz, ly),
+                    "-Y" => (lx, lz, -ly),
+                    _ => (lx, ly, lz),
+                }
+            };
+            for py in 0..pg.ny {
+                let y1_lo = pg.stock_min[1] + (py as f64) * prev_dy - c1[1];
+                let y1_hi = y1_lo + prev_dy;
+                let prow = py * pg.nx;
+                for px in 0..pg.nx {
+                    let pidx = prow + px;
+                    let z_top1 = pg.top_z[pidx];
+                    let z_bot1 = pg.bottom_z[pidx];
+                    if z_top1 <= z_bot1 + 0.04 {
+                        continue;
+                    }
+                    let x1_lo = pg.stock_min[0] + (px as f64) * prev_dx - c1[0];
+                    let x1_hi = x1_lo + prev_dx;
+                    let z1_lo = z_bot1 - c1[2];
+                    let z1_hi = z_top1 - c1[2];
+                    let (a_x, a_y, a_z) = rot90(x1_lo, y1_lo, z1_lo);
+                    let (b_x, b_y, b_z) = rot90(x1_hi, y1_hi, z1_hi);
+                    let x2_lo = a_x.min(b_x) + c2[0];
+                    let x2_hi = a_x.max(b_x) + c2[0];
+                    let y2_lo = a_y.min(b_y) + c2[1];
+                    let y2_hi = a_y.max(b_y) + c2[1];
+                    let z2_lo = (a_z.min(b_z) + c2[2]).clamp(stock_min[2], stock_max[2]);
+                    let z2_hi = (a_z.max(b_z) + c2[2]).clamp(stock_min[2], stock_max[2]);
+                    let ix0 = (((x2_lo - stock_min[0]) / dx).floor() as isize).max(0) as usize;
+                    let ix1 = (((x2_hi - stock_min[0]) / dx).ceil() as isize).min((nx - 1) as isize);
+                    let iy0 = (((y2_lo - stock_min[1]) / dy).floor() as isize).max(0) as usize;
+                    let iy1 = (((y2_hi - stock_min[1]) / dy).ceil() as isize).min((ny - 1) as isize);
+                    if ix1 < ix0 as isize || iy1 < iy0 as isize {
+                        continue;
+                    }
+                    for iy in iy0..=(iy1 as usize) {
+                        let row = iy * nx;
+                        for ix in ix0..=(ix1 as usize) {
+                            let idx = row + ix;
+                            if z2_hi > heights[idx] {
+                                heights[idx] = z2_hi;
+                            }
+                            if z2_lo < bottom_z[idx] {
+                                bottom_z[idx] = z2_lo;
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..heights.len() {
+                if !heights[i].is_finite() || !bottom_z[i].is_finite() || heights[i] <= bottom_z[i] + 0.04 {
+                    heights[i] = stock_min[2];
+                    bottom_z[i] = stock_min[2];
+                }
+            }
+        }
+    } else if let Some(stock_poly) = extract_stock_polygon(prog) {
+        // Optional polygonal stock mask: cells outside polygon start at stock_min[2] (empty air)
         for iy in 0..ny {
             let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
             for ix in 0..nx {
@@ -2042,10 +2234,18 @@ fn simulate_mill_setup(
         for i in 0..heights.len() {
             if breakthrough_z[i].is_finite() && heights[i] <= breakthrough_z[i] + 0.05 {
                 heights[i] = stock_min[2];
+                bottom_z[i] = stock_min[2];
             }
         }
     }
     let initial_z_b64 = encode_heights_b64(&heights);
+    let has_sculpted_bottom = prev_geom.is_some()
+        && bottom_z.iter().any(|&zb| zb > stock_min[2] + 0.005);
+    let bottom_z_b64 = if has_sculpted_bottom {
+        Some(encode_heights_b64(&bottom_z))
+    } else {
+        None
+    };
     let breakthrough_z_b64 = if has_breakthrough {
         let encoded_vals: Vec<f64> = breakthrough_z
             .iter()
@@ -2563,7 +2763,7 @@ fn simulate_mill_setup(
                     let sxp = cur_x + (next_x - cur_x) * t;
                     let syp = cur_y + (next_y - cur_y) * t;
                     let szp = cur_z + (next_z - cur_z) * t;
-                    if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, sxp, syp, check_r) {
+                    if let Some(max_h) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, sxp, syp, check_r) {
                         if szp < max_h - 0.35 {
                             push_collision(
                                 "CNC-SIM01",
@@ -2588,7 +2788,7 @@ fn simulate_mill_setup(
         } else if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
             let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(cur_z);
             let check_r = (tool_r - cell_diag.max(0.75)).max(0.0);
-            if let Some(max_h) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, next_x, next_y, check_r) {
+            if let Some(max_h) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, next_x, next_y, check_r) {
                 if r_plane < max_h - 0.35 {
                     push_collision(
                         "CNC-SIM01",
@@ -2626,7 +2826,7 @@ fn simulate_mill_setup(
             };
 
             for &(cx, cy, cz) in &check_points[..n_check] {
-                if let Some(local_top) = max_height_under_disk(&heights, stock_min, dx, dy, nx, ny, cx, cy, tool_r + cell_diag) {
+                if let Some(local_top) = max_height_under_disk(&heights, &bottom_z, stock_min, dx, dy, nx, ny, cx, cy, tool_r + cell_diag) {
                     let immersion = local_top - cz;
                     if is_wall_mill {
                         if let Some(fl) = tool_flute {
@@ -2675,6 +2875,7 @@ fn simulate_mill_setup(
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
                 carve_shaped_disk(
                     &mut heights,
+                    &bottom_z,
                     stock_min,
                     dx,
                     dy,
@@ -2744,6 +2945,7 @@ fn simulate_mill_setup(
                     };
                     carve_shaped_capsule(
                         &mut heights,
+                        &bottom_z,
                         stock_min,
                         dx,
                         dy,
@@ -2782,6 +2984,7 @@ fn simulate_mill_setup(
             } else {
                 carve_shaped_capsule(
                     &mut heights,
+                    &bottom_z,
                     stock_min,
                     dx,
                     dy,
@@ -2909,7 +3112,17 @@ fn simulate_mill_setup(
     };
 
     // Summarize finished geometry of this setup for downstream setups
-    let fin_geom = summarize_finished_mill_geom(stock_max[2], &cad_events);
+    let fin_geom = summarize_finished_mill_geom(
+        stock_max[2],
+        &cad_events,
+        exp_setup.orientation.clone(),
+        stock_min,
+        stock_max,
+        nx,
+        ny,
+        heights,
+        bottom_z,
+    );
 
     // Derive 3D fixture geometry (Plan 1 vise stop, Plan 2 toe clamps, Plan 4 subplate + pins, Plan 5 soft jaws)
     let vise_stop_x_mm = if let Some(vsx) = q_val(exp_setup.workholding.get("vise_stop_x"), &[Dimension::Length]) {
@@ -3047,6 +3260,7 @@ fn simulate_mill_setup(
             height_scale: HEIGHT_SCALE_MM,
             initial_z_b64,
             final_z_b64,
+            bottom_z_b64,
             breakthrough_z_b64,
             jaw_top_z_mm: jaw_top_z.map(r2),
             parallels_top_z_mm: parallels_top_z.map(r2),
@@ -3295,7 +3509,18 @@ fn apply_breakthrough_bbox(
     }
 }
 
-fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> FinishedMillSetupGeom {
+#[allow(clippy::too_many_arguments)]
+fn summarize_finished_mill_geom(
+    initial_z_top: f64,
+    events: &[CadMillEvent],
+    orientation: String,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    nx: usize,
+    ny: usize,
+    top_z: Vec<f64>,
+    bottom_z: Vec<f64>,
+) -> FinishedMillSetupGeom {
     let mut outer: Option<CadContour2D> = None;
     let mut outer_area: f64 = -1.0;
     let mut outer_z_bottom: Option<f64> = None;
@@ -3383,6 +3608,13 @@ fn summarize_finished_mill_geom(initial_z_top: f64, events: &[CadMillEvent]) -> 
         pockets,
         holes,
         removed_top_alw: (initial_z_top - final_top_z).max(0.0),
+        orientation,
+        stock_min,
+        stock_max,
+        nx,
+        ny,
+        top_z,
+        bottom_z,
     }
 }
 
@@ -3415,13 +3647,18 @@ fn infer_mill_stock_box(
 
     if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
         if t.len() == 3 {
-            let sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
+            let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
+            let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
+            let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
+            let (sx, sy, sz) = match exp_setup.orientation.as_str() {
+                "+X" | "-X" => (raw_sz, raw_sy, raw_sx),
+                "+Y" | "-Y" => (raw_sx, raw_sz, raw_sy),
+                _ => (raw_sx, raw_sy, raw_sz),
+            };
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
             let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
                 -pt_h
-            } else if let Some(pg) = prev_geom {
+            } else if let Some(pg) = prev_geom.filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z")) {
                 z_top - (sz - pg.removed_top_alw).max(1.0)
             } else {
                 z_top - sz
@@ -3595,6 +3832,7 @@ fn disk_hits_box(x: f64, y: f64, r: f64, c: &SimClampBox) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn max_height_under_disk(
     heights: &[f64],
+    bottom_z: &[f64],
     stock_min: [f64; 3],
     dx: f64,
     dy: f64,
@@ -3616,16 +3854,22 @@ fn max_height_under_disk(
     for iy in iy_min..=(iy_max as usize) {
         let cy = stock_min[1] + (iy as f64 + 0.5) * dy;
         let ddy = cy - y;
+        let row_off = iy * nx;
         for ix in ix_min..=(ix_max as usize) {
             let cx = stock_min[0] + (ix as f64 + 0.5) * dx;
             let ddx = cx - x;
-            if r <= 1e-6 {
-                if ddx.abs() <= dx * 0.55 && ddy.abs() <= dy * 0.55 {
-                    let h = heights[iy * nx + ix];
-                    best = Some(best.map_or(h, |b| b.max(h)));
+            let hit = if r <= 1e-6 {
+                ddx.abs() <= dx * 0.55 && ddy.abs() <= dy * 0.55
+            } else {
+                ddx * ddx + ddy * ddy <= r2_lim
+            };
+            if hit {
+                let idx = row_off + ix;
+                let h = heights[idx];
+                // Skip true void cells (where Op 1 or prior cutting already broke through)
+                if h <= bottom_z[idx] + 0.04 {
+                    continue;
                 }
-            } else if ddx * ddx + ddy * ddy <= r2_lim {
-                let h = heights[iy * nx + ix];
                 best = Some(best.map_or(h, |b| b.max(h)));
             }
         }
@@ -3636,6 +3880,7 @@ fn max_height_under_disk(
 #[allow(clippy::too_many_arguments)]
 fn carve_shaped_disk(
     heights: &mut [f64],
+    bottom_z: &[f64],
     stock_min: [f64; 3],
     dx: f64,
     dy: f64,
@@ -3669,7 +3914,11 @@ fn carve_shaped_disk(
                 let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
                 let idx = row_off + ix;
                 if z_cut < heights[idx] {
-                    heights[idx] = z_cut;
+                    heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
+                        z_floor
+                    } else {
+                        z_cut
+                    };
                 }
             }
         }
@@ -3681,6 +3930,7 @@ fn carve_shaped_disk(
 #[allow(clippy::too_many_arguments)]
 fn carve_shaped_capsule(
     heights: &mut [f64],
+    bottom_z: &[f64],
     stock_min: [f64; 3],
     dx: f64,
     dy: f64,
@@ -3700,7 +3950,7 @@ fn carve_shaped_capsule(
     let vy = y1 - y0;
     let seg_len2 = vx * vx + vy * vy;
     if seg_len2 < 1e-8 {
-        carve_shaped_disk(heights, stock_min, dx, dy, nx, ny, x1, y1, r, shape, z0.min(z1), z_floor);
+        carve_shaped_disk(heights, bottom_z, stock_min, dx, dy, nx, ny, x1, y1, r, shape, z0.min(z1), z_floor);
         return;
     }
 
@@ -3740,7 +3990,11 @@ fn carve_shaped_capsule(
                 let z_cut = shape.z_at_radius(tip_z, d2.sqrt().min(r)).max(z_floor);
                 let idx = row_off + ix;
                 if z_cut < heights[idx] {
-                    heights[idx] = z_cut;
+                    heights[idx] = if z_cut <= bottom_z[idx] + 0.04 {
+                        z_floor
+                    } else {
+                        z_cut
+                    };
                 }
             }
         }

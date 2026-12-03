@@ -185,10 +185,11 @@ void main() {
 
 /**
  * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] solid triangle mesh
- * from a height field with crisp flat top faces, smooth chamfer/cone normals,
- * vertical step-wall quads wherever |dz| > 0.02mm, and solid outer perimeter skirts.
+ * from a dual-surface height field (`heights` top + optional `bottomZ` underside)
+ * with crisp flat faces, smooth chamfer/cone normals on both top and underside,
+ * vertical step-wall quads wherever |dz| > 0.02mm, and watertight perimeter walls.
  */
-function buildSolidHeightMesh(heights, M, cellDiff = null) {
+function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
   const nx = M.nx;
   const ny = M.ny;
   const [xMin, yMin, zMin] = M.stock_min;
@@ -197,13 +198,16 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
   const dy = (yMax - yMin) / ny;
   const zSpan = Math.max(1.0, zMax - zMin);
   const wallThresh = 0.02;
-  const voidThresh = zMin + 0.04;
   const slopeClamp = Math.max(dx, dy) * 2.1; // > ~64 deg treated as vertical cliff, not slope
 
-  const isSolid = (idx) => heights[idx] > voidThresh;
+  const hasBottom = Boolean(bottomZ && bottomZ.length === nx * ny);
+  const botAt = hasBottom ? (idx) => bottomZ[idx] : () => zMin;
+  const isSolid = hasBottom
+    ? (idx) => heights[idx] > bottomZ[idx] + 0.04
+    : (idx) => heights[idx] > zMin + 0.04;
 
   // Pass 1: count quads so we allocate one exact Float32Array with zero GC churn
-  // Void cells (z <= zMin + 0.04: through-holes, through-slots, trimmed outer profiles)
+  // Void cells (heights[idx] <= bottomZ[idx] + 0.04: through-holes, through-slots, trimmed outer profiles)
   // are omitted so openings and cut-out silhouettes render cleanly as true open voids!
   let quadCount = 0;
   for (let iy = 0; iy < ny; iy++) {
@@ -212,34 +216,49 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
     for (let ix = 0; ix < nx; ix++) {
       const idx = row + ix;
       if (!isSolid(idx)) {
-        if (inBottomRun) {
+        if (!hasBottom && inBottomRun) {
           quadCount++;
           inBottomRun = false;
         }
         continue;
       }
       const z = heights[idx];
+      const zb = botAt(idx);
       quadCount++; // top quad
-      if (!inBottomRun) inBottomRun = true;
+      if (hasBottom) {
+        quadCount++; // sculpted underside quad
+      } else if (!inBottomRun) {
+        inBottomRun = true;
+      }
 
       // -X exposed or through-wall
       if (ix === 0 || !isSolid(idx - 1)) quadCount++;
-      // +X exposed/through-wall or interior step-wall
+      // +X exposed/through-wall or interior top/bottom step-walls
       if (ix + 1 === nx || !isSolid(idx + 1)) {
         quadCount++;
-      } else if (Math.abs(z - heights[idx + 1]) > wallThresh) {
-        quadCount++;
+      } else {
+        const zN = heights[idx + 1];
+        const zbN = botAt(idx + 1);
+        if (z - Math.max(zb, zN) > wallThresh) quadCount++;
+        if (Math.min(z, zbN) - zb > wallThresh) quadCount++;
+        if (zN - Math.max(zbN, z) > wallThresh) quadCount++;
+        if (Math.min(zN, zb) - zbN > wallThresh) quadCount++;
       }
       // -Y exposed or through-wall
       if (iy === 0 || !isSolid(idx - nx)) quadCount++;
-      // +Y exposed/through-wall or interior step-wall
+      // +Y exposed/through-wall or interior top/bottom step-walls
       if (iy + 1 === ny || !isSolid(idx + nx)) {
         quadCount++;
-      } else if (Math.abs(z - heights[idx + nx]) > wallThresh) {
-        quadCount++;
+      } else {
+        const zN = heights[idx + nx];
+        const zbN = botAt(idx + nx);
+        if (z - Math.max(zb, zN) > wallThresh) quadCount++;
+        if (Math.min(z, zbN) - zb > wallThresh) quadCount++;
+        if (zN - Math.max(zbN, z) > wallThresh) quadCount++;
+        if (Math.min(zN, zb) - zbN > wallThresh) quadCount++;
       }
     }
-    if (inBottomRun) quadCount++;
+    if (!hasBottom && inBottomRun) quadCount++;
   }
 
   // 6 vertices per quad, 9 floats per vertex
@@ -283,6 +302,24 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
     return [r, g, b];
   };
 
+  // Machined Op 1 underside palette (matches topColor depth language when viewed from below)
+  const bottomColor = (zb, bnZ) => {
+    const absNz = Math.abs(bnZ);
+    if (absNz < 0.94 && absNz > 0.30) {
+      return [0.80, 0.89, 0.96];
+    }
+    if (zb <= zMin + 0.08) {
+      // Op 1 finished outer datum face resting on parallels/jaws
+      return [0.78, 0.84, 0.90];
+    }
+    const depthNorm = clamp((zb - zMin) / zSpan, 0, 1);
+    return [
+      lerp(0.76, 0.46, depthNorm),
+      lerp(0.84, 0.65, depthNorm),
+      lerp(0.90, 0.80, depthNorm),
+    ];
+  };
+
   const wallColor = (zMid) => {
     const normZ = clamp((zMid - zMin) / zSpan, 0, 1);
     return [
@@ -299,7 +336,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
   const OVERCUT_WALL = [0.78, 0.10, 0.18];
   const diffWallColor = (st, fallback) => (st === 1 ? UNCUT_WALL : st === 2 ? OVERCUT_WALL : fallback);
 
-  // Pass 2: emit solid cell tops, exposed/through walls, interior step walls, and greedy-merged bottom runs
+  // Pass 2: emit solid cell tops, sculpted/flat bottoms, exposed/through walls, and interior step walls
   for (let iy = 0; iy < ny; iy++) {
     const row = iy * nx;
     const y0 = yMin + iy * dy;
@@ -309,7 +346,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
     for (let ix = 0; ix < nx; ix++) {
       const idx = row + ix;
       if (!isSolid(idx)) {
-        if (botRunStart >= 0) {
+        if (!hasBottom && botRunStart >= 0) {
           const rx0 = xMin + botRunStart * dx;
           const rx1 = xMin + ix * dx;
           pushQuad(rx0, y1, zMin, rx1, y1, zMin, rx1, y0, zMin, rx0, y0, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
@@ -317,9 +354,10 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
         }
         continue;
       }
-      if (botRunStart < 0) botRunStart = ix;
+      if (!hasBottom && botRunStart < 0) botRunStart = ix;
 
       const z = heights[idx];
+      const zb = botAt(idx);
       const x0 = xMin + ix * dx;
       const x1 = x0 + dx;
 
@@ -358,35 +396,74 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
       // Cell top quad (+Z winding)
       pushQuad(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z, nmx, nmy, nmz, tr, tg, tb);
 
+      // Sculpted underside quad (-Z winding, carrying Op 1 machined pockets/bosses/holes/chamfers)
+      if (hasBottom) {
+        const zbL = solidL ? bottomZ[idx - 1] : zb;
+        const zbR = solidR ? bottomZ[idx + 1] : zb;
+        const zbD = solidD ? bottomZ[idx - nx] : zb;
+        const zbU = solidU ? bottomZ[idx + nx] : zb;
+
+        let bgx = 0;
+        const bdL = zb - zbL;
+        const bdR = zbR - zb;
+        if (Math.abs(bdL) <= slopeClamp && Math.abs(bdR) <= slopeClamp) bgx = (bdL + bdR) / (2 * dx);
+        else if (Math.abs(bdL) <= slopeClamp) bgx = bdL / dx;
+        else if (Math.abs(bdR) <= slopeClamp) bgx = bdR / dx;
+
+        let bgy = 0;
+        const bdD = zb - zbD;
+        const bdU = zbU - zb;
+        if (Math.abs(bdD) <= slopeClamp && Math.abs(bdU) <= slopeClamp) bgy = (bdD + bdU) / (2 * dy);
+        else if (Math.abs(bdD) <= slopeClamp) bgy = bdD / dy;
+        else if (Math.abs(bdU) <= slopeClamp) bgy = bdU / dy;
+
+        const bInvLen = 1.0 / Math.hypot(bgx, bgy, 1.0);
+        const bnmx = bgx * bInvLen;
+        const bnmy = bgy * bInvLen;
+        const bnmz = -bInvLen;
+        const [br, bg, bb] = bottomColor(zb, bnmz);
+        pushQuad(x0, y1, zb, x1, y1, zb, x1, y0, zb, x0, y0, zb, bnmx, bnmy, bnmz, br, bg, bb);
+      }
+
       // West (-X) outer billet skirt OR through-cut wall
       if (!solidL) {
         const [wr, wg, wb] = diffWallColor(
           st,
-          ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+          ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
-        pushQuad(x0, y1, zMin, x0, y0, zMin, x0, y0, z, x0, y1, z, -1, 0, 0, wr, wg, wb);
+        pushQuad(x0, y1, zb, x0, y0, zb, x0, y0, z, x0, y1, z, -1, 0, 0, wr, wg, wb);
       }
 
-      // East (+X) outer billet skirt, through-cut wall, OR interior step wall
+      // East (+X) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidR) {
         const [wr, wg, wb] = diffWallColor(
           st,
-          ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+          ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
-        pushQuad(x1, y0, zMin, x1, y1, zMin, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
+        pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
       } else {
-        const zn = heights[idx + 1];
-        const dz = z - zn;
-        if (Math.abs(dz) > wallThresh) {
-          const zLo = dz > 0 ? zn : z;
-          const zHi = dz > 0 ? z : zn;
-          const wallSt = cellDiff ? (dz > 0 ? st : cellDiff[idx + 1]) : 0;
-          const [wr, wg, wb] = diffWallColor(wallSt, wallColor((zLo + zHi) * 0.5));
-          if (dz > 0) {
-            pushQuad(x1, y0, zLo, x1, y1, zLo, x1, y1, zHi, x1, y0, zHi, 1, 0, 0, wr, wg, wb);
-          } else {
-            pushQuad(x1, y1, zLo, x1, y0, zLo, x1, y0, zHi, x1, y1, zHi, -1, 0, 0, wr, wg, wb);
-          }
+        const zN = heights[idx + 1];
+        const zbN = botAt(idx + 1);
+        const stN = cellDiff ? cellDiff[idx + 1] : 0;
+        const hiALo = Math.max(zb, zN);
+        if (z - hiALo > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(st, wallColor((hiALo + z) * 0.5));
+          pushQuad(x1, y0, hiALo, x1, y1, hiALo, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
+        }
+        const loAHi = Math.min(z, zbN);
+        if (loAHi - zb > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(st, wallColor((zb + loAHi) * 0.5));
+          pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, loAHi, x1, y0, loAHi, 1, 0, 0, wr, wg, wb);
+        }
+        const hiBLo = Math.max(zbN, z);
+        if (zN - hiBLo > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(stN, wallColor((hiBLo + zN) * 0.5));
+          pushQuad(x1, y1, hiBLo, x1, y0, hiBLo, x1, y0, zN, x1, y1, zN, -1, 0, 0, wr, wg, wb);
+        }
+        const loBHi = Math.min(zN, zb);
+        if (loBHi - zbN > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(stN, wallColor((zbN + loBHi) * 0.5));
+          pushQuad(x1, y1, zbN, x1, y0, zbN, x1, y0, loBHi, x1, y1, loBHi, -1, 0, 0, wr, wg, wb);
         }
       }
 
@@ -394,36 +471,46 @@ function buildSolidHeightMesh(heights, M, cellDiff = null) {
       if (!solidD) {
         const [wr, wg, wb] = diffWallColor(
           st,
-          iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+          iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
-        pushQuad(x0, y0, zMin, x1, y0, zMin, x1, y0, z, x0, y0, z, 0, -1, 0, wr, wg, wb);
+        pushQuad(x0, y0, zb, x1, y0, zb, x1, y0, z, x0, y0, z, 0, -1, 0, wr, wg, wb);
       }
 
-      // North (+Y) outer billet skirt, through-cut wall, OR interior step wall
+      // North (+Y) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidU) {
         const [wr, wg, wb] = diffWallColor(
           st,
-          iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zMin + z) * 0.5)
+          iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
-        pushQuad(x1, y1, zMin, x0, y1, zMin, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
+        pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
       } else {
-        const zn = heights[idx + nx];
-        const dz = z - zn;
-        if (Math.abs(dz) > wallThresh) {
-          const zLo = dz > 0 ? zn : z;
-          const zHi = dz > 0 ? z : zn;
-          const wallSt = cellDiff ? (dz > 0 ? st : cellDiff[idx + nx]) : 0;
-          const [wr, wg, wb] = diffWallColor(wallSt, wallColor((zLo + zHi) * 0.5));
-          if (dz > 0) {
-            pushQuad(x1, y1, zLo, x0, y1, zLo, x0, y1, zHi, x1, y1, zHi, 0, 1, 0, wr, wg, wb);
-          } else {
-            pushQuad(x0, y1, zLo, x1, y1, zLo, x1, y1, zHi, x0, y1, zHi, 0, -1, 0, wr, wg, wb);
-          }
+        const zN = heights[idx + nx];
+        const zbN = botAt(idx + nx);
+        const stN = cellDiff ? cellDiff[idx + nx] : 0;
+        const hiALo = Math.max(zb, zN);
+        if (z - hiALo > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(st, wallColor((hiALo + z) * 0.5));
+          pushQuad(x1, y1, hiALo, x0, y1, hiALo, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
+        }
+        const loAHi = Math.min(z, zbN);
+        if (loAHi - zb > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(st, wallColor((zb + loAHi) * 0.5));
+          pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, loAHi, x1, y1, loAHi, 0, 1, 0, wr, wg, wb);
+        }
+        const hiBLo = Math.max(zbN, z);
+        if (zN - hiBLo > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(stN, wallColor((hiBLo + zN) * 0.5));
+          pushQuad(x0, y1, hiBLo, x1, y1, hiBLo, x1, y1, zN, x0, y1, zN, 0, -1, 0, wr, wg, wb);
+        }
+        const loBHi = Math.min(zN, zb);
+        if (loBHi - zbN > wallThresh) {
+          const [wr, wg, wb] = diffWallColor(stN, wallColor((zbN + loBHi) * 0.5));
+          pushQuad(x0, y1, zbN, x1, y1, zbN, x1, y1, loBHi, x0, y1, loBHi, 0, -1, 0, wr, wg, wb);
         }
       }
     }
 
-    if (botRunStart >= 0) {
+    if (!hasBottom && botRunStart >= 0) {
       const rx0 = xMin + botRunStart * dx;
       const rx1 = xMax;
       pushQuad(rx0, y1, zMin, rx1, y1, zMin, rx1, y0, zMin, rx0, y0, zMin, 0, 0, -1, 0.25, 0.30, 0.36);
@@ -4688,6 +4775,9 @@ export class ClearNCVisualizer {
     const s = M.height_scale || 0.01;
     const initial = decodeHeightGrid(M.initial_z_b64, s, M.initial_z);
     const final = decodeHeightGrid(M.final_z_b64, s, M.final_z);
+    const bottom = (M.bottom_z_b64 || M.bottom_z)
+      ? decodeHeightGrid(M.bottom_z_b64, s, M.bottom_z)
+      : null;
     const breakthrough = (M.breakthrough_z_b64 || M.breakthrough_z)
       ? decodeHeightGrid(M.breakthrough_z_b64, s, M.breakthrough_z)
       : null;
@@ -4697,7 +4787,7 @@ export class ClearNCVisualizer {
       after_segment: sn.after_segment,
       heights: decodeHeightGrid(sn.heights_z_b64, s, sn.heights_z),
     }));
-    cached = { initial, final, breakthrough, snapshots };
+    cached = { initial, final, bottom, breakthrough, snapshots };
     this._decodedMillCache.set(M, cached);
     return cached;
   }
@@ -4726,6 +4816,7 @@ export class ClearNCVisualizer {
     // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
     const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
+    const bot = decoded.bottom;
     const bt = decoded.breakthrough;
     const nx = M.nx;
     const ny = M.ny;
@@ -4776,6 +4867,10 @@ export class ClearNCVisualizer {
             const zAt = baseZ + zOff;
             const idx = rowOff + ix;
             if (zAt < heights[idx]) heights[idx] = zAt;
+            // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
+            if (bot && heights[idx] <= bot[idx] + 0.04) {
+              heights[idx] = zMin;
+            }
             // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
             if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
               heights[idx] = zMin;
@@ -6046,12 +6141,14 @@ export class ClearNCVisualizer {
           this._glMeshKey = meshKey;
         }
       } else {
+        const decodedMill = this._getDecodedMillGrids(M);
         const diffTag = activeMillDiff
           ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
           : 'nodiff';
-        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+        const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
+        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
-          const built = buildSolidHeightMesh(heights, M, activeMillDiff);
+          const built = buildSolidHeightMesh(heights, M, activeMillDiff, decodedMill.bottom);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
           gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
           this._glVertexCount = built.vertexCount;
@@ -6688,14 +6785,20 @@ export class ClearNCVisualizer {
     const ixStart = xInc > 0 ? 0 : nx - step;
     const iyStart = yInc > 0 ? 0 : ny - step;
 
+    const decoded2d = this._getDecodedMillGrids(M);
+    const bot2d = decoded2d.bottom;
+
     ctx.save();
     for (let iy = iyStart; yInc > 0 ? iy < ny : iy >= 0; iy += yInc) {
       const y0 = yMin + iy * dy;
       const y1 = yMin + Math.min(ny, iy + step) * dy;
       for (let ix = ixStart; xInc > 0 ? ix < nx : ix >= 0; ix += xInc) {
+        const idx = iy * nx + ix;
+        const z = heights[idx];
+        const zb = bot2d ? bot2d[idx] : zMin;
+        if (z <= zb + 0.04) continue;
         const x0 = xMin + ix * dx;
         const x1 = xMin + Math.min(nx, ix + step) * dx;
-        const z = heights[iy * nx + ix];
         const norm = clamp((z - zMin) / zSpan, 0, 1);
         const r = Math.round(lerp(60, 195, norm));
         const g = Math.round(lerp(110, 215, norm));
