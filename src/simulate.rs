@@ -515,6 +515,10 @@ pub struct MillSimData {
     pub soft_jaw_depth_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datum_markers: Vec<SimDatumMarker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_setup: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1870,18 +1874,20 @@ fn simulate_mill_setup(
             }
         });
     let prev_geom = from_setup_idx.and_then(|i| prev_finished.get(&i));
-    let flip_mode = exp_setup
-        .workholding
-        .get("flip")
-        .and_then(EvalVal::as_str)
-        .unwrap_or("180deg_about_x");
-
     let is_z_flip = prev_geom.is_some_and(|pg| {
         (pg.orientation == "+Z" && exp_setup.orientation == "-Z")
             || (pg.orientation == "-Z" && exp_setup.orientation == "+Z")
     });
     let is_same_side = prev_geom.is_some_and(|pg| pg.orientation == exp_setup.orientation);
     let is_side_rot = prev_geom.is_some() && !is_z_flip && !is_same_side;
+    let raw_flip_opt = exp_setup.workholding.get("flip").and_then(EvalVal::as_str);
+    let flip_mode = raw_flip_opt
+        .and_then(crate::motion::normalize_flip_mode)
+        .unwrap_or(if is_same_side {
+            "none"
+        } else {
+            "flip_front_to_back"
+        });
 
     let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm, prev_geom);
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
@@ -2078,11 +2084,8 @@ fn simulate_mill_setup(
                 let row = iy * nx;
                 for ix in 0..nx {
                     let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
-                    let (cx1, cy1) = if flip_mode == "180deg_about_y" {
-                        (-cx2, cy2)
-                    } else {
-                        (cx2, -cy2)
-                    };
+                    let (cx1, cy1) =
+                        crate::motion::inverse_transform_xy_for_flip(cx2, cy2, flip_mode);
                     let idx = row + ix;
                     if let Some((z_top1, z_bot1)) = sample_prev(cx1, cy1) {
                         if z_top1 <= z_bot1 + 0.04 {
@@ -2120,8 +2123,10 @@ fn simulate_mill_setup(
                 let row = iy * nx;
                 for ix in 0..nx {
                     let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
+                    let (cx1, cy1) =
+                        crate::motion::inverse_transform_xy_for_flip(cx2, cy2, flip_mode);
                     let idx = row + ix;
-                    if let Some((z_top1, z_bot1)) = sample_prev(cx2, cy2) {
+                    if let Some((z_top1, z_bot1)) = sample_prev(cx1, cy1) {
                         if z_top1 <= z_bot1 + 0.04 {
                             heights[idx] = stock_min[2];
                             bottom_z[idx] = stock_min[2];
@@ -3276,6 +3281,11 @@ fn simulate_mill_setup(
             soft_jaw_contour,
             soft_jaw_depth_mm,
             datum_markers,
+            flip: raw_flip_opt
+                .and_then(crate::motion::normalize_flip_mode)
+                .map(str::to_string)
+                .or_else(|| if from_setup_idx.is_some() { Some(flip_mode.to_string()) } else { None }),
+            from_setup: from_setup_idx,
         }),
         mill5: None,
     };
@@ -3364,27 +3374,27 @@ fn extract_sim_pins(wh: &HashMap<String, EvalVal>, subplate_z_top: f64) -> Vec<S
 }
 
 fn flip_xy(x: f64, y: f64, flip: &str) -> (f64, f64) {
-    if flip == "180deg_about_y" {
-        (r2(-x), r2(y))
-    } else {
-        (r2(x), r2(-y))
-    }
+    let (fx, fy) = crate::motion::transform_xy_for_flip(x, y, flip);
+    (r2(fx), r2(fy))
 }
 
 fn flip_cad_contour(c: &CadContour2D, flip: &str) -> CadContour2D {
+    let norm = crate::motion::normalize_flip_mode(flip).unwrap_or("flip_front_to_back");
+    let swap_wh = matches!(norm, "turn_90_cw" | "turn_90_ccw");
+    let is_reflection = matches!(norm, "flip_front_to_back" | "flip_left_to_right");
     match c {
         CadContour2D::Rect { cx, cy, w, h, corner_rad } => {
-            let (fx, fy) = flip_xy(*cx, *cy, flip);
+            let (fx, fy) = flip_xy(*cx, *cy, norm);
             CadContour2D::Rect {
                 cx: fx,
                 cy: fy,
-                w: *w,
-                h: *h,
+                w: if swap_wh { *h } else { *w },
+                h: if swap_wh { *w } else { *h },
                 corner_rad: *corner_rad,
             }
         }
         CadContour2D::Circle { cx, cy, dia } => {
-            let (fx, fy) = flip_xy(*cx, *cy, flip);
+            let (fx, fy) = flip_xy(*cx, *cy, norm);
             CadContour2D::Circle {
                 cx: fx,
                 cy: fy,
@@ -3392,15 +3402,23 @@ fn flip_cad_contour(c: &CadContour2D, flip: &str) -> CadContour2D {
             }
         }
         CadContour2D::Polygon { pts } => {
-            let flipped: Vec<[f64; 2]> = pts
-                .iter()
-                .rev()
-                .map(|p| {
-                    let (fx, fy) = flip_xy(p[0], p[1], flip);
-                    [fx, fy]
-                })
-                .collect();
-            CadContour2D::Polygon { pts: flipped }
+            let iter_pts: Vec<[f64; 2]> = if is_reflection {
+                pts.iter()
+                    .rev()
+                    .map(|p| {
+                        let (fx, fy) = flip_xy(p[0], p[1], norm);
+                        [fx, fy]
+                    })
+                    .collect()
+            } else {
+                pts.iter()
+                    .map(|p| {
+                        let (fx, fy) = flip_xy(p[0], p[1], norm);
+                        [fx, fy]
+                    })
+                    .collect()
+            };
+            CadContour2D::Polygon { pts: iter_pts }
         }
     }
 }
@@ -3650,10 +3668,21 @@ fn infer_mill_stock_box(
             let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
             let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
             let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
+            let norm_flip = exp_setup
+                .workholding
+                .get("flip")
+                .and_then(EvalVal::as_str)
+                .and_then(crate::motion::normalize_flip_mode);
             let (sx, sy, sz) = match exp_setup.orientation.as_str() {
                 "+X" | "-X" => (raw_sz, raw_sy, raw_sx),
                 "+Y" | "-Y" => (raw_sx, raw_sz, raw_sy),
-                _ => (raw_sx, raw_sy, raw_sz),
+                _ => {
+                    if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
+                        (raw_sy, raw_sx, raw_sz)
+                    } else {
+                        (raw_sx, raw_sy, raw_sz)
+                    }
+                }
             };
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
             let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
@@ -5079,5 +5108,257 @@ setup "Op 2" (axis: -Z) {{
         assert!(nc4["setup_2"].contains("G65 P9812 Y14. H0.05 S55 (SLOT CENTER)"), "Missing slot_center P9812:\n{}", nc4["setup_2"]);
         let dm4 = &s4.setups[1].mill.as_ref().unwrap().datum_markers;
         assert!(dm4.iter().any(|d| d.kind == "slot_center" && d.w == Some(50.0) && d.h == Some(14.0)));
+    }
+
+    #[test]
+    fn test_plain_english_flip_normalization_and_aliases() {
+        use crate::motion::{
+            inverse_transform_xy_for_flip, is_flip_about_y, normalize_flip_mode,
+            transform_xy_for_flip, CANONICAL_FLIP_MODES,
+        };
+
+        assert_eq!(CANONICAL_FLIP_MODES.len(), 10);
+        for &m in CANONICAL_FLIP_MODES {
+            assert_eq!(normalize_flip_mode(m), Some(m), "canonical '{m}' must self-normalize");
+        }
+
+        // Legacy alias mappings
+        let alias_cases = [
+            ("180deg_about_x", "flip_front_to_back"),
+            ("flip_180_x", "flip_front_to_back"),
+            ("180deg_about_y", "flip_left_to_right"),
+            ("flip_180_y", "flip_left_to_right"),
+            ("-90deg_about_y", "stand_right_up"),
+            ("90deg_about_y", "stand_left_up"),
+            ("90deg_about_x", "stand_front_up"),
+            ("-90deg_about_x", "stand_back_up"),
+            ("-90deg_about_z", "turn_90_cw"),
+            ("90deg_about_z", "turn_90_ccw"),
+            ("rotate_90_z", "turn_90_ccw"),
+            ("180deg_about_z", "turn_180"),
+        ];
+        for (legacy, expected) in alias_cases {
+            assert_eq!(
+                normalize_flip_mode(legacy),
+                Some(expected),
+                "legacy '{legacy}' should normalize to '{expected}'"
+            );
+        }
+
+        // Unknown / typo values must return None
+        assert_eq!(normalize_flip_mode("flip_upside_down"), None);
+        assert_eq!(normalize_flip_mode("180deg_about_q"), None);
+
+        // Y-flip (left-to-right) mirrors X, never silently falls back to X-flip
+        for yflip in ["flip_left_to_right", "180deg_about_y", "flip_180_y"] {
+            assert!(is_flip_about_y(yflip));
+            assert_eq!(transform_xy_for_flip(20.0, 15.0, yflip), (-20.0, 15.0));
+            assert_eq!(inverse_transform_xy_for_flip(-20.0, 15.0, yflip), (20.0, 15.0));
+        }
+        // X-flip (front-to-back) mirrors Y
+        for xflip in ["flip_front_to_back", "180deg_about_x", "flip_180_x"] {
+            assert!(!is_flip_about_y(xflip));
+            assert_eq!(transform_xy_for_flip(20.0, 15.0, xflip), (20.0, -15.0));
+            assert_eq!(inverse_transform_xy_for_flip(20.0, -15.0, xflip), (20.0, 15.0));
+        }
+        // Flat Z spins
+        assert_eq!(transform_xy_for_flip(20.0, 15.0, "none"), (20.0, 15.0));
+        assert_eq!(transform_xy_for_flip(20.0, 15.0, "turn_90_cw"), (15.0, -20.0));
+        assert_eq!(inverse_transform_xy_for_flip(15.0, -20.0, "turn_90_cw"), (20.0, 15.0));
+        assert_eq!(transform_xy_for_flip(20.0, 15.0, "turn_90_ccw"), (-15.0, 20.0));
+        assert_eq!(inverse_transform_xy_for_flip(-15.0, 20.0, "turn_90_ccw"), (20.0, 15.0));
+        assert_eq!(transform_xy_for_flip(20.0, 15.0, "turn_180"), (-20.0, -15.0));
+    }
+
+    #[test]
+    fn test_plain_english_flip_end_to_end_mirroring_and_validation() {
+        use crate::{compile_program_with_pickup_mode, validate_source};
+
+        let make_two_sided = |op2_axis: &str, op2_flip: &str, op2_pkt_cx: f64, op2_pkt_cy: f64| {
+            format!(
+                r#"clearnc v1
+program "FlipVerify" {{ flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }}
+stock {{ form: block, size: (120mm, 80mm, 20mm) }}
+tools {{
+  tool em10 {{ type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 30mm, center_cutting: true }}
+  tool drl8 {{ type: twist_drill, dia: 8mm, flutes: 2, flute_len: 35mm, reach: 40mm }}
+  tool prb  {{ type: touch_probe, tip_dia: 6mm, reach: 60mm }}
+}}
+
+contour op1_pkt {{ rect center: (20mm, 15mm), size: (24mm, 18mm), corner_rad: 5mm }}
+contour op2_pkt {{ rect center: ({op2_pkt_cx}mm, {op2_pkt_cy}mm), size: (24mm, 18mm), corner_rad: 5mm }}
+points thru_hole {{ (20mm, 15mm) }}
+
+setup "Op 1 - Top" (axis: +Z) {{
+  workholding {{ type: vise, jaw_top_z: -16mm }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Op 1 Asymmetric Pocket & Through Hole" {{
+    pocket {{ tool: em10, boundary: op1_pkt, z_top: 0mm, z_bottom: -12mm, step_down: 4mm, speed: 8000 rpm, feed: 1400 mm/min, datum_tag: "D_PKT" }}
+    drill {{ tool: drl8, at: thru_hole, depth: 20mm, peck: 6mm, speed: 3000 rpm, feed: 300 mm/min }}
+  }}
+}}
+
+setup "Op 2 - Oriented" (axis: {op2_axis}) {{
+  workholding {{ type: vise, from_setup: 1, flip: "{op2_flip}", parallels_top_z: -20mm }}
+  datum {{ work_offset: "G55", part_thickness: 20mm, x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Locate Op 1 Pocket" {{
+    locate_datum {{
+      work_offset: "G55"
+      seed: known_rough
+      xy: rect_pocket(datum: "D_PKT", w: 24mm, h: 18mm, tol: 0.05mm)
+      rotation: fixed_jaw(datum: "D_PKT")
+      z: fresh_faced_top(z: 0mm)
+      probe_tool: prb
+    }}
+  }}
+  step "Op 2 Pocket" {{
+    pocket {{ tool: em10, boundary: op2_pkt, z_top: 0mm, z_bottom: -6mm, step_down: 3mm, speed: 8000 rpm, feed: 1400 mm/min }}
+  }}
+}}
+"#
+            )
+        };
+
+        // 1. flip_left_to_right, 180deg_about_y, AND flip_180_y must ALL mirror X: (20, 15) -> (-20, 15)
+        for yflip in ["flip_left_to_right", "180deg_about_y", "flip_180_y"] {
+            // Safe Op 2 pocket at (+20, -15) does NOT overlap (-20, +15)
+            let src = make_two_sided("-Z", yflip, 20.0, -15.0);
+            let res = compile_program_with_pickup_mode(
+                &src,
+                Some("mitsubishi_m80"),
+                None,
+                None,
+                Some(true),
+                Some("standard"),
+                Some(true),
+                Some("probe"),
+            );
+            assert!(res.ok, "'{yflip}' failed:\n{}", res.validation.format_human());
+            let mill2 = res.simulation.as_ref().unwrap().setups[1].mill.as_ref().unwrap();
+            assert_eq!(mill2.flip.as_deref(), Some("flip_left_to_right"));
+            let cad2 = mill2.cad.as_ref().unwrap();
+            assert!(
+                cad2.inherited_through_holes
+                    .iter()
+                    .any(|h| (h.x - (-20.0)).abs() < 0.1 && (h.y - 15.0).abs() < 0.1),
+                "'{yflip}' should mirror through-hole to (-20, 15), got {:?}",
+                cad2.inherited_through_holes
+            );
+            assert!(
+                mill2
+                    .datum_markers
+                    .iter()
+                    .any(|d| (d.x - (-20.0)).abs() < 0.1 && (d.y - 15.0).abs() < 0.1),
+                "'{yflip}' should mirror datum probe marker to (-20, 15), got {:?}",
+                mill2.datum_markers
+            );
+
+            // Breakthrough check MUST trigger when Op 2 pocket sits at (-20, +15) with depth 10mm (12+10 >= 20-0.5)
+            let clash_src = make_two_sided("-Z", yflip, -20.0, 15.0).replace("z_bottom: -6mm", "z_bottom: -10mm");
+            let (vrep, _) = validate_source(&clash_src);
+            assert!(
+                vrep.diagnostics.iter().any(|d| d.rule == "cross_setup_breakthrough"),
+                "'{yflip}' should catch cross-setup breakthrough at mirrored (-20, 15)"
+            );
+        }
+
+        // 2. flip_front_to_back, 180deg_about_x, AND flip_180_x must ALL mirror Y: (20, 15) -> (20, -15)
+        for xflip in ["flip_front_to_back", "180deg_about_x", "flip_180_x"] {
+            let src = make_two_sided("-Z", xflip, -20.0, 15.0);
+            let res = compile_program_with_pickup_mode(
+                &src,
+                Some("mitsubishi_m80"),
+                None,
+                None,
+                Some(true),
+                Some("standard"),
+                Some(true),
+                Some("probe"),
+            );
+            assert!(res.ok, "'{xflip}' failed:\n{}", res.validation.format_human());
+            let mill2 = res.simulation.as_ref().unwrap().setups[1].mill.as_ref().unwrap();
+            assert_eq!(mill2.flip.as_deref(), Some("flip_front_to_back"));
+            let cad2 = mill2.cad.as_ref().unwrap();
+            assert!(
+                cad2.inherited_through_holes
+                    .iter()
+                    .any(|h| (h.x - 20.0).abs() < 0.1 && (h.y - (-15.0)).abs() < 0.1),
+                "'{xflip}' should mirror through-hole to (20, -15), got {:?}",
+                cad2.inherited_through_holes
+            );
+            assert!(
+                mill2
+                    .datum_markers
+                    .iter()
+                    .any(|d| (d.x - 20.0).abs() < 0.1 && (d.y - (-15.0)).abs() < 0.1),
+                "'{xflip}' should mirror datum probe marker to (20, -15), got {:?}",
+                mill2.datum_markers
+            );
+        }
+
+        // 3. All remaining canonical plain-English moves + legacy aliases validate cleanly
+        let other_valid = [
+            ("+X", "stand_right_up"),
+            ("+X", "-90deg_about_y"),
+            ("-X", "stand_left_up"),
+            ("-X", "90deg_about_y"),
+            ("-Y", "stand_front_up"),
+            ("-Y", "90deg_about_x"),
+            ("+Y", "stand_back_up"),
+            ("+Y", "-90deg_about_x"),
+            ("+Z", "none"),
+            ("+Z", "turn_90_cw"),
+            ("+Z", "-90deg_about_z"),
+            ("+Z", "turn_90_ccw"),
+            ("+Z", "90deg_about_z"),
+            ("+Z", "rotate_90_z"),
+            ("+Z", "turn_180"),
+            ("+Z", "180deg_about_z"),
+        ];
+        for (axis, flip_val) in other_valid {
+            let src = format!(
+                r#"clearnc v1
+program "Flip6Side" {{ flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }}
+stock {{ form: block, size: (80mm, 80mm, 24mm) }}
+tools {{
+  tool em10 {{ type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 30mm, center_cutting: true }}
+}}
+contour pkt {{ rect center: (0mm, 0mm), size: (18mm, 14mm), corner_rad: 5mm }}
+setup "Op 1" (axis: +Z) {{
+  workholding {{ type: vise, jaw_top_z: -16mm }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Cut 1" {{ pocket {{ tool: em10, boundary: pkt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1200 mm/min }} }}
+}}
+setup "Op 2" (axis: {axis}) {{
+  workholding {{ type: vise, from_setup: 1, flip: "{flip_val}" }}
+  datum {{ work_offset: "G55", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }}
+  step "Cut 2" {{ pocket {{ tool: em10, boundary: pkt, z_top: 0mm, z_bottom: -4mm, step_down: 4mm, speed: 8000 rpm, feed: 1200 mm/min }} }}
+}}
+"#
+            );
+            let (vrep, _) = validate_source(&src);
+            assert!(
+                vrep.ok(),
+                "Valid flip '{flip_val}' (axis {axis}) unexpectedly failed validation:\n{}",
+                vrep.format_human()
+            );
+        }
+
+        // 4. Unknown / typo flip string fails validation cleanly with invalid_workholding_flip
+        let bad_src = make_two_sided("-Z", "flip_sideways_typo", -20.0, 15.0);
+        let (bad_rep, _) = validate_source(&bad_src);
+        assert!(
+            !bad_rep.ok()
+                && bad_rep
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.rule == "invalid_workholding_flip"),
+            "Typo flip string must emit invalid_workholding_flip error, got:\n{}",
+            bad_rep.format_human()
+        );
     }
 }

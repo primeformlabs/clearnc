@@ -370,3 +370,76 @@ impl SourceMap {
             .find(|e| gcode_line >= e.gcode_start_line && gcode_line <= e.gcode_end_line)
     }
 }
+
+/// All 10 canonical plain-English 6-sided setup `flip` values covering all 6 block faces
+/// plus flat in-vise spins.
+pub const CANONICAL_FLIP_MODES: &[&str] = &[
+    "none",
+    "flip_front_to_back",
+    "flip_left_to_right",
+    "stand_right_up",
+    "stand_left_up",
+    "stand_front_up",
+    "stand_back_up",
+    "turn_90_cw",
+    "turn_90_ccw",
+    "turn_180",
+];
+
+/// Normalize a canonical plain-English `flip` value or legacy angle alias into its
+/// canonical plain-English identifier. Returns `None` for unrecognized/typo values.
+pub fn normalize_flip_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "flip_front_to_back" | "180deg_about_x" | "flip_180_x" => Some("flip_front_to_back"),
+        "flip_left_to_right" | "180deg_about_y" | "flip_180_y" => Some("flip_left_to_right"),
+        "stand_right_up" | "-90deg_about_y" => Some("stand_right_up"),
+        "stand_left_up" | "90deg_about_y" | "+90deg_about_y" => Some("stand_left_up"),
+        "stand_front_up" | "90deg_about_x" | "+90deg_about_x" => Some("stand_front_up"),
+        "stand_back_up" | "-90deg_about_x" => Some("stand_back_up"),
+        "turn_90_cw" | "-90deg_about_z" => Some("turn_90_cw"),
+        "turn_90_ccw" | "90deg_about_z" | "+90deg_about_z" | "rotate_90_z" => Some("turn_90_ccw"),
+        "turn_180" | "180deg_about_z" | "flip_180_z" => Some("turn_180"),
+        _ => None,
+    }
+}
+
+/// Normalize a `flip` string, falling back to `"flip_front_to_back"` when omitted or unrecognized.
+pub fn normalize_flip_mode_or_default(raw: Option<&str>) -> &'static str {
+    raw.and_then(normalize_flip_mode)
+        .unwrap_or("flip_front_to_back")
+}
+
+/// True when `raw` normalizes to `"flip_left_to_right"` (180° about Y: `x -> -x, y -> y`).
+pub fn is_flip_about_y(raw: &str) -> bool {
+    matches!(normalize_flip_mode(raw), Some("flip_left_to_right"))
+}
+
+/// Transform a 2D XY coordinate from the prior setup into the current setup for planar flips
+/// (`flip_front_to_back`, `flip_left_to_right`) and flat table spins (`none`, `turn_90_cw`,
+/// `turn_90_ccw`, `turn_180`).
+pub fn transform_xy_for_flip(x: f64, y: f64, raw_flip: &str) -> (f64, f64) {
+    match normalize_flip_mode(raw_flip).unwrap_or("flip_front_to_back") {
+        "none" => (x, y),
+        "flip_left_to_right" => (-x, y),
+        "flip_front_to_back" => (x, -y),
+        "turn_90_cw" => (y, -x),
+        "turn_90_ccw" => (-y, x),
+        "turn_180" => (-x, -y),
+        _ => (x, y),
+    }
+}
+
+/// Inverse of `transform_xy_for_flip`: maps a current-setup `(x, y)` coordinate back to the
+/// prior setup's `(x, y)` frame (used when sampling Op 1 heightfields from Op 2).
+pub fn inverse_transform_xy_for_flip(x: f64, y: f64, raw_flip: &str) -> (f64, f64) {
+    match normalize_flip_mode(raw_flip).unwrap_or("flip_front_to_back") {
+        "none" => (x, y),
+        "flip_left_to_right" => (-x, y),
+        "flip_front_to_back" => (x, -y),
+        "turn_90_cw" => (-y, x),
+        "turn_90_ccw" => (y, -x),
+        "turn_180" => (-x, -y),
+        _ => (x, y),
+    }
+}

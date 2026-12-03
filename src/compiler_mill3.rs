@@ -70,11 +70,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             .get("cut_direction")
             .and_then(EvalVal::as_str)
             .unwrap_or("climb");
-        let flip_mode = setup
-            .workholding
-            .get("flip")
-            .and_then(EvalVal::as_str)
-            .unwrap_or("180deg_about_x");
+        let flip_mode = crate::motion::normalize_flip_mode_or_default(
+            setup.workholding.get("flip").and_then(EvalVal::as_str),
+        );
 
         let mut setup_work_offset = setup
             .datum
@@ -323,11 +321,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     };
 
                     let flip_pt = |pt: (f64, f64)| -> (f64, f64) {
-                        if flip_mode == "180deg_about_y" {
-                            (-pt.0, pt.1)
-                        } else {
-                            (pt.0, -pt.1)
-                        }
+                        crate::motion::transform_xy_for_flip(pt.0, pt.1, flip_mode)
                     };
 
                     let xy_datum = xy_kw
@@ -429,7 +423,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .copied()
                         .unwrap_or((0.0, sy / 2.0));
                     let edge_y = if raw_ry.abs() > 1.0 {
-                        if flip_mode == "180deg_about_y" { raw_ry } else { -raw_ry }
+                        flip_pt((0.0, raw_ry)).1
                     } else {
                         -sy / 2.0
                     };
@@ -1568,11 +1562,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             .get(&from_datum)
                             .copied()
                             .unwrap_or((0.0, 0.0));
-                        let (cx, cy) = if flip_mode == "180deg_about_y" {
-                            (-raw_cx, raw_cy)
-                        } else {
-                            (raw_cx, -raw_cy)
-                        };
+                        let (cx, cy) = crate::motion::transform_xy_for_flip(raw_cx, raw_cy, flip_mode);
                         let z_clear = (z_surface + 15.0).min(retract_z);
                         let z_probe = (z_surface - 7.5).min(-3.0);
                         let tip_rad = prog
