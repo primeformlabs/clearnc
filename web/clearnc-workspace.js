@@ -26,6 +26,8 @@ export const WORKSPACE_DB_NAME = 'clearnc_studio_v1';
 export const WORKSPACE_DB_VERSION = 2;
 export const WORKSPACE_BACKUP_SCHEMA = 'clearnc-workspace-v1';
 export const STEP_PROVIDER_STORAGE_KEY = 'clearnc-step-provider-config';
+export const DESIGN2CNC_REPO_URL = 'https://github.com/primeformlabs/design2cnc';
+export const DESIGN2CNC_SITE_URL = 'https://design2order.in';
 export const DEFAULT_STEP_PROVIDER_URL =
   'https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm';
 

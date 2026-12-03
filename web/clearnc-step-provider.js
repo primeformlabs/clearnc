@@ -741,13 +741,21 @@ export class ClearNCStepProviderClient {
    * Return a clean UI-ready description of the currently active provider configuration.
    */
   getStatusSummary() {
+    const isDesign2CncUrl = (u) => {
+      const s = String(u || '').toLowerCase();
+      return s.includes('design2cnc') || s.includes('cdn.primeform.in/step-provider/');
+    };
     if (this._embedderConfig) {
+      const embedUrl = this._embedderConfig.url || '';
+      const defaultLabel = isDesign2CncUrl(embedUrl)
+        ? 'Design2CNC (Open-Source STEP → ClearNC)'
+        : 'Embedder Provider';
       return {
         configured: true,
         source: 'embedder',
         mode: this._embedderConfig.mode,
-        label: this._embedderConfig.label || 'Embedder Provider',
-        detail: this._embedderConfig.url || this._embedderConfig.mode,
+        label: this._embedderConfig.label || defaultLabel,
+        detail: embedUrl || this._embedderConfig.mode,
       };
     }
     const cfg = this._workspace?.getStepProviderConfig?.() || { mode: 'none' };
@@ -756,7 +764,9 @@ export class ClearNCStepProviderClient {
         configured: true,
         source: 'user',
         mode: 'url',
-        label: 'External HTTPS WASM Provider',
+        label: isDesign2CncUrl(cfg.url)
+          ? 'Design2CNC (Open-Source STEP → ClearNC)'
+          : 'External HTTPS WASM Provider',
         detail: cfg.url,
       };
     }
