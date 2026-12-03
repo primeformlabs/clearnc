@@ -551,18 +551,87 @@ function findFlipField(source, whOpenBrace, whCloseBrace) {
 }
 
 /**
- * Read the current `(axis: ...)` and `workholding { flip: "..." }` for a 1-based setup index.
+ * Find `from_setup: N` at depth 0 inside a workholding block `[open+1, close)`.
+ */
+function findFromSetupField(source, whOpenBrace, whCloseBrace) {
+  const src = String(source || '');
+  const isIdentChar = (c) => /[A-Za-z0-9_]/.test(c);
+  let i = whOpenBrace + 1;
+  let depth = 0;
+
+  while (i < whCloseBrace) {
+    const ch = src[i];
+    if (ch === '"') {
+      i++;
+      while (i < whCloseBrace) {
+        if (src[i] === '\\') i += 2;
+        else if (src[i] === '"') {
+          i++;
+          break;
+        } else i++;
+      }
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < whCloseBrace && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < whCloseBrace && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i = Math.min(whCloseBrace, i + 2);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      i++;
+      continue;
+    }
+    if (
+      depth === 0 &&
+      src.startsWith('from_setup', i) &&
+      (i === 0 || !isIdentChar(src[i - 1])) &&
+      !isIdentChar(src[i + 10] || '')
+    ) {
+      let p = i + 10;
+      while (p < whCloseBrace && (src[p] === ' ' || src[p] === '\t')) p++;
+      if (src[p] === ':') {
+        p++;
+        while (p < whCloseBrace && (src[p] === ' ' || src[p] === '\t')) p++;
+        const numStart = p;
+        while (p < whCloseBrace && /[0-9]/.test(src[p])) p++;
+        if (p > numStart) {
+          return Number(src.slice(numStart, p));
+        }
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Read the current `(axis: ...)`, `workholding { from_setup: N }`, and `workholding { flip: "..." }`
+ * for a 1-based setup index.
  */
 export function readSetupOrientationFromSource(source, setupIndex) {
   const setup = findSetupBlock(source, setupIndex);
-  if (!setup) return { found: false, title: '', axis: null, flip: null };
+  if (!setup) return { found: false, title: '', axis: null, flip: null, fromSetup: null };
   const wh = findWorkholdingBlock(source, setup.openBrace, setup.closeBrace);
   const flipField = wh ? findFlipField(source, wh.openBrace, wh.closeBrace) : null;
+  const fromSetup = wh ? findFromSetupField(source, wh.openBrace, wh.closeBrace) : null;
   return {
     found: true,
     title: setup.title,
     axis: setup.axis,
     flip: flipField ? flipField.rawValue : null,
+    fromSetup,
   };
 }
 
@@ -666,7 +735,7 @@ export function patchSetupOrientationInSource(source, setupIndex, { axis, flip }
     edits.push({
       start: insertPos,
       end: insertPos,
-      text: `\n${innerIndent}workholding { type: vise, from_setup: ${Math.max(1, setupIndex - 1)}, flip: "${flip}" }`,
+      text: `\n${innerIndent}workholding { type: vise, from_setup: 1, flip: "${flip}" }`,
     });
   }
 
@@ -688,6 +757,143 @@ export function patchSetupOrientationInSource(source, setupIndex, { axis, flip }
 function quatNormalize(q) {
   const len = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
   return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+}
+
+function quatConj(q) {
+  return [q[0], -q[1], -q[2], -q[3]];
+}
+
+function quatMul(a, b) {
+  return quatNormalize([
+    a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+    a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+    a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+    a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+  ]);
+}
+
+function normalizeAxisLabel(axis) {
+  switch (String(axis || '').trim().toUpperCase()) {
+    case '+X':
+    case 'X':
+      return '+X';
+    case '-X':
+      return '-X';
+    case '+Y':
+    case 'Y':
+      return '+Y';
+    case '-Y':
+      return '-Y';
+    case '-Z':
+      return '-Z';
+    default:
+      return '+Z';
+  }
+}
+
+function vecToAxisLabel(v) {
+  const ax = Math.abs(v[0]);
+  const ay = Math.abs(v[1]);
+  const az = Math.abs(v[2]);
+  if (ax >= ay && ax >= az) return v[0] >= 0 ? '+X' : '-X';
+  if (ay >= ax && ay >= az) return v[1] >= 0 ? '+Y' : '-Y';
+  return v[2] >= 0 ? '+Z' : '-Z';
+}
+
+function axisFromQuat(q) {
+  const pUp = rotateVecQuat([0, 0, 1], quatConj(q));
+  return vecToAxisLabel(pUp);
+}
+
+function faceNameForAxis(axis) {
+  switch (normalizeAxisLabel(axis)) {
+    case '+X':
+      return 'RIGHT';
+    case '-X':
+      return 'LEFT';
+    case '+Y':
+      return 'BACK';
+    case '-Y':
+      return 'FRONT';
+    case '-Z':
+      return 'BOTTOM';
+    default:
+      return 'TOP';
+  }
+}
+
+function describeLocalDirection(v) {
+  switch (vecToAxisLabel(v)) {
+    case '+Z':
+      return 'facing UP toward spindle';
+    case '-Z':
+      return 'face-down on parallels';
+    case '+Y':
+      return 'clamped against Fixed Jaw (+Y)';
+    case '-Y':
+      return 'facing Operator (-Y)';
+    case '+X':
+      return 'facing Right (+X)';
+    case '-X':
+      return 'facing Left (-X)';
+    default:
+      return 'oriented in vise';
+  }
+}
+
+function defaultQuatForAxis(axis) {
+  const m = MOVE_BY_ID.get(defaultFlipForAxis(axis));
+  return m ? m.quat.slice() : [1, 0, 0, 0];
+}
+
+function resolveSetupQuat(simulation, targetIdx, fallbackAxis = '+Z') {
+  const setups = Array.isArray(simulation?.setups) ? simulation.setups : [];
+  const quats = new Map();
+  for (const s of setups) {
+    const idx = Number(s?.setup_index || 0);
+    if (!idx) continue;
+    const declAxis = normalizeAxisLabel(s.orientation || '+Z');
+    if (idx <= 1) {
+      quats.set(idx, defaultQuatForAxis(declAxis));
+      continue;
+    }
+    const fromIdx = Number(s.mill?.from_setup || 1);
+    const qFrom = quats.get(fromIdx) || [1, 0, 0, 0];
+    const flipId = normalizeFlipValue(s.mill?.flip);
+    const mv = flipId ? MOVE_BY_ID.get(flipId) : null;
+    if (mv) {
+      const cand = quatMul(mv.quat, qFrom);
+      if (axisFromQuat(cand) === declAxis) {
+        quats.set(idx, cand);
+        continue;
+      }
+    }
+    quats.set(idx, defaultQuatForAxis(declAxis));
+  }
+  if (quats.has(targetIdx)) return quats.get(targetIdx).slice();
+  return defaultQuatForAxis(fallbackAxis);
+}
+
+/**
+ * Compose a canonical flip move onto a base orientation quaternion (`fromQuat`) so target axis,
+ * 3D quaternion, up face, fixed-jaw face, and Op 1 top location update dynamically for any `from_setup`.
+ */
+export function composeMoveFromQuat(move, fromQuat = [1, 0, 0, 0]) {
+  const totalQuat = quatMul(move.quat, fromQuat);
+  const axis = axisFromQuat(totalQuat);
+  const upFace = faceNameForAxis(axis);
+  const fixedJawAxis = vecToAxisLabel(rotateVecQuat([0, 1, 0], quatConj(totalQuat)));
+  const fixedJawFace = faceNameForAxis(fixedJawAxis);
+  const op1TopDir = rotateVecQuat([0, 0, 1], totalQuat);
+  const op1TopLocation = describeLocalDirection(op1TopDir);
+  return {
+    ...move,
+    axis,
+    quat: totalQuat,
+    upFace,
+    fixedJawFace,
+    op1TopLocation,
+  };
 }
 
 function quatSlerp(q1, q2, t) {
@@ -1483,27 +1689,29 @@ function createOrienterCanvasController(canvas, geom, initialQuat, theme = 'dark
 
 // ===== MODAL UI =====
 
-function renderMoveButtons(groupId, activeMoveId) {
+function renderMoveButtons(groupId, activeMoveId, fromQuat) {
   return ORIENTER_MOVES.filter((m) => m.group === groupId)
     .map((m) => {
+      const composed = composeMoveFromQuat(m, fromQuat);
       const active = m.id === activeMoveId ? 'active' : '';
       return `
-        <button type="button" class="ori-move-btn ${active}" data-ori-move="${escapeHtml(m.id)}" title="${escapeHtml(m.shortDesc)} (${escapeHtml(m.axis)} up)">
+        <button type="button" class="ori-move-btn ${active}" data-ori-move="${escapeHtml(m.id)}" title="${escapeHtml(m.shortDesc)} (${escapeHtml(composed.axis)} up)">
           <span class="ori-move-label">${escapeHtml(m.label)}</span>
-          <span class="ori-move-axis">${escapeHtml(m.axis)}</span>
+          <span class="ori-move-axis">${escapeHtml(composed.axis)}</span>
         </button>
       `;
     })
     .join('');
 }
 
-function renderSummaryHtml(move, setupTitle) {
+function renderSummaryHtml(move, setupTitle, fromSetupIndex = 1, fromSetupAxis = '+Z') {
   const safeTitle = setupTitle || 'Op 2';
+  const fromClause = fromSetupIndex > 1 ? `from_setup: ${fromSetupIndex}, ` : '';
   return `
     <div class="ori-summary-lines">
       <div class="ori-summary-row">
         <span class="ori-summary-dot is-up"></span>
-        <span>Op 1 <strong>${escapeHtml(move.upFace)}</strong> face is now <strong>UP</strong> <span class="ori-muted">(Spindle axis: <code>${escapeHtml(move.axis)}</code>)</span></span>
+        <span>Op 1 <strong>${escapeHtml(move.upFace)}</strong> face is now <strong>UP</strong> <span class="ori-muted">(Spindle axis: <code>${escapeHtml(move.axis)}</code>, from Op ${escapeHtml(fromSetupIndex)} ${escapeHtml(fromSetupAxis)})</span></span>
       </div>
       <div class="ori-summary-row">
         <span class="ori-summary-dot is-jaw"></span>
@@ -1517,7 +1725,7 @@ function renderSummaryHtml(move, setupTitle) {
     <div class="ori-snippet">
       <div class="ori-snippet-hdr">ClearNC Setup Preview</div>
       <pre class="ori-snippet-code">setup "${escapeHtml(safeTitle)}" (axis: ${escapeHtml(move.axis)}) {
-  workholding { ... flip: "${escapeHtml(move.id)}" }
+  workholding { ${escapeHtml(fromClause)}... flip: "${escapeHtml(move.id)}" }
 }</pre>
     </div>
   `;
@@ -1556,15 +1764,29 @@ export function openVisualOrienterModal(hostRoot, options = {}) {
   const setupIndex = Number(options.setupIndex || 2);
   const srcInfo = options.source
     ? readSetupOrientationFromSource(options.source, setupIndex)
-    : { found: false, title: '', axis: null, flip: null };
+    : { found: false, title: '', axis: null, flip: null, fromSetup: null };
+
+  const fromSetupIndex = Number(options.fromSetupIndex || srcInfo.fromSetup || 1);
+  const simSetups = Array.isArray(options.simulation?.setups) ? options.simulation.setups : [];
+  const fromSimSetup = simSetups.find((s) => Number(s?.setup_index) === fromSetupIndex) || null;
+  const fromSetupAxis = normalizeAxisLabel(
+    options.fromSetupAxis || fromSimSetup?.orientation || '+Z'
+  );
+  const fromQuat = resolveSetupQuat(options.simulation, fromSetupIndex, fromSetupAxis);
 
   const setupTitle = options.setupTitle || srcInfo.title || `Op ${setupIndex}`;
   const rawFlip = options.currentFlip || srcInfo.flip || null;
-  const rawAxis = options.currentAxis || srcInfo.axis || '-Z';
-  const initialMoveId = normalizeFlipValue(rawFlip) || defaultFlipForAxis(rawAxis);
-  let selectedMove = MOVE_BY_ID.get(initialMoveId) || ORIENTER_MOVES[0];
+  const rawAxis = normalizeAxisLabel(options.currentAxis || srcInfo.axis || '-Z');
+  let initialMoveId = normalizeFlipValue(rawFlip);
+  if (!initialMoveId) {
+    const matched = ORIENTER_MOVES.find((m) => composeMoveFromQuat(m, fromQuat).axis === rawAxis);
+    initialMoveId = matched ? matched.id : defaultFlipForAxis(rawAxis);
+  }
+  let selectedBaseMove = MOVE_BY_ID.get(initialMoveId) || ORIENTER_MOVES[0];
+  let selectedMove = composeMoveFromQuat(selectedBaseMove, fromQuat);
 
-  const geom = extractOp1Geometry(options.simulation, options.fromSetupIndex || 1);
+  // Always extract Op 1 stock block & TOP-face features as the canonical 3D block being oriented
+  const geom = extractOp1Geometry(options.simulation, 1);
   const theme = options.theme || (mountTarget.getAttribute?.('data-theme') === 'light' ? 'light' : 'dark');
   const readOnly = Boolean(options.readOnly);
 
@@ -1581,7 +1803,7 @@ export function openVisualOrienterModal(hostRoot, options = {}) {
           <span class="ori-badge">OP ${escapeHtml(setupIndex)}</span>
           <div>
             <div class="ori-title">Visual Part Orienter</div>
-            <div class="ori-subtitle">${escapeHtml(setupTitle)} &middot; Choose how the part sits in the vise relative to Op ${escapeHtml(options.fromSetupIndex || 1)}</div>
+            <div class="ori-subtitle">${escapeHtml(setupTitle)} &middot; Choose how the part sits in the vise relative to Op ${escapeHtml(fromSetupIndex)} (${escapeHtml(fromSetupAxis)})</div>
           </div>
         </div>
         <button type="button" class="ori-close-btn" data-ori-action="close" title="Close (Esc)" aria-label="Close">&times;</button>
@@ -1610,26 +1832,26 @@ export function openVisualOrienterModal(hostRoot, options = {}) {
           <div class="ori-group">
             <div class="ori-group-title">Flip Upside Down</div>
             <div class="ori-btn-grid is-2col" data-ori-group="flip">
-              ${renderMoveButtons('flip', selectedMove.id)}
+              ${renderMoveButtons('flip', selectedMove.id, fromQuat)}
             </div>
           </div>
 
           <div class="ori-group">
             <div class="ori-group-title">Stand on a Side</div>
             <div class="ori-btn-grid is-2col" data-ori-group="stand">
-              ${renderMoveButtons('stand', selectedMove.id)}
+              ${renderMoveButtons('stand', selectedMove.id, fromQuat)}
             </div>
           </div>
 
           <div class="ori-group">
             <div class="ori-group-title">Spin Flat in Vise</div>
             <div class="ori-btn-grid is-2col" data-ori-group="spin">
-              ${renderMoveButtons('spin', selectedMove.id)}
+              ${renderMoveButtons('spin', selectedMove.id, fromQuat)}
             </div>
           </div>
 
           <div class="ori-summary-card" data-ori-el="summary">
-            ${renderSummaryHtml(selectedMove, setupTitle)}
+            ${renderSummaryHtml(selectedMove, setupTitle, fromSetupIndex, fromSetupAxis)}
           </div>
         </div>
       </div>
@@ -1653,16 +1875,22 @@ export function openVisualOrienterModal(hostRoot, options = {}) {
   const controller = createOrienterCanvasController(canvasEl, geom, selectedMove.quat, theme);
 
   const selectMove = (moveId) => {
-    const next = MOVE_BY_ID.get(moveId);
-    if (!next) return;
-    selectedMove = next;
+    const nextBase = MOVE_BY_ID.get(moveId);
+    if (!nextBase) return;
+    selectedBaseMove = nextBase;
+    selectedMove = composeMoveFromQuat(nextBase, fromQuat);
     backdrop.querySelectorAll('[data-ori-move]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.oriMove === next.id);
+      btn.classList.toggle('active', btn.dataset.oriMove === selectedMove.id);
     });
     if (summaryEl) {
-      summaryEl.innerHTML = renderSummaryHtml(next, setupTitle);
+      summaryEl.innerHTML = renderSummaryHtml(
+        selectedMove,
+        setupTitle,
+        fromSetupIndex,
+        fromSetupAxis
+      );
     }
-    controller.setTargetQuat(next.quat);
+    controller.setTargetQuat(selectedMove.quat);
   };
 
   backdrop.querySelectorAll('[data-ori-move]').forEach((btn) => {

@@ -1472,13 +1472,19 @@ export class ClearNCStudioElement extends HTMLElement {
   _openVisualOrienter(setup) {
     if (!setup) return;
     const setupIndex = Number(setup.setup_index || 2);
+    const fromSetupIndex = Number(setup.mill?.from_setup || 1);
+    const fromSetupObj = (this.lastSimulation?.setups || []).find(
+      (s) => Number(s?.setup_index) === fromSetupIndex
+    );
+    const fromSetupAxis = fromSetupObj?.orientation || '+Z';
     const currentSource = this.editor?.getValue() || this.source || '';
     openVisualOrienterModal(this.shadowRoot, {
       setupIndex,
       setupTitle: setup.title || `Op ${setupIndex}`,
       currentAxis: setup.orientation || '-Z',
       currentFlip: setup.mill?.flip || null,
-      fromSetupIndex: setup.mill?.from_setup || 1,
+      fromSetupIndex,
+      fromSetupAxis,
       simulation: this.lastSimulation,
       source: currentSource,
       theme: this._theme,

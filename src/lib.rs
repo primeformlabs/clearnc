@@ -36,6 +36,7 @@ pub mod simulate_millturn;
 pub mod turning_geom;
 pub mod units;
 pub mod validator;
+pub mod volumetric_mill3;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 

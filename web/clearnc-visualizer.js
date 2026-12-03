@@ -6243,13 +6243,34 @@ export class ClearNCVisualizer {
       this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
-    const useCadSolid = useWebGL && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff;
-    const heights = useCadSolid ? null : this._getMillHeightsAt(setup, fullCount);
+    const hasVolumetricMesh = Boolean(
+      M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
+    );
+    const useVolumetric3D =
+      useWebGL && hasVolumetricMesh && Number(setup.setup_index || 1) >= 2 && !activeMillDiff;
+    const useCadSolid =
+      useWebGL && !useVolumetric3D && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff;
+    const heights =
+      useVolumetric3D || useCadSolid ? null : this._getMillHeightsAt(setup, fullCount);
 
     // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
-    if (useWebGL && this.gl && (useCadSolid || heights)) {
+    if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
       const gl = this.gl;
-      if (useCadSolid) {
+      if (useVolumetric3D) {
+        const picked = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total);
+        const vMesh = picked.mesh;
+        const meshKey = `vol3:${this.setupIdx}:${picked.tag}:${this.theme}:${vMesh?.tri_count || 0}:${vMesh?.edge_count || 0}:${vMesh?.pos_f32_b64 ? vMesh.pos_f32_b64.slice(0, 14) : ''}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = this._getDecodedMill5CadMesh(vMesh, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built ? built.triData : new Float32Array(0), gl.STATIC_DRAW);
+          this._glVertexCount = built ? built.triCount : 0;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built ? built.edgeData : new Float32Array(0), gl.STATIC_DRAW);
+          this._glEdgeCount = built ? built.edgeCount : 0;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useCadSolid) {
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
         const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}`;
         const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;

@@ -60,9 +60,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
     let (sx, sy, _) = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
-    let mut published_datum_xy: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
+    let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
 
-    for setup in &prog.setups {
+    for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let retract_z = q_or(setup.safety.get("retract_z"), 25.0);
         let clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
         let cut_dir = setup
@@ -70,9 +71,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             .get("cut_direction")
             .and_then(EvalVal::as_str)
             .unwrap_or("climb");
-        let flip_mode = crate::motion::normalize_flip_mode_or_default(
-            setup.workholding.get("flip").and_then(EvalVal::as_str),
-        );
+        let resolved_ori = setup_orientations.get(setup_pos);
+        let flip_mode = resolved_ori
+            .map(|o| o.flip_mode)
+            .unwrap_or_else(|| {
+                crate::motion::normalize_flip_mode_or_default(
+                    setup.workholding.get("flip").and_then(EvalVal::as_str),
+                )
+            });
+        let cur_rot = resolved_ori
+            .map(|o| o.rot)
+            .unwrap_or(crate::motion::MAT3I_IDENTITY);
+        let cur_rot_inv = crate::motion::mat3i_transpose(cur_rot);
 
         let mut setup_work_offset = setup
             .datum
@@ -320,6 +330,11 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         None => ("fresh_faced_top", None),
                     };
 
+                    let map_datum_pt = |src_rot: crate::motion::Mat3i, px: f64, py: f64| -> (f64, f64) {
+                        let rel = crate::motion::mat3i_mul(cur_rot_inv, src_rot);
+                        let v = crate::motion::mat3i_apply_f64(rel, [px, py, 0.0]);
+                        (v[0], v[1])
+                    };
                     let flip_pt = |pt: (f64, f64)| -> (f64, f64) {
                         crate::motion::transform_xy_for_flip(pt.0, pt.1, flip_mode)
                     };
@@ -398,16 +413,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .unwrap_or(0.2);
                     let z_at_xy = z_kw.and_then(|kw| tuple_xy(kw.get("at")));
 
-                    let (cx, cy) = if let Some(&raw) = published_datum_xy.get(&xy_datum) {
-                        flip_pt(raw)
+                    let (cx, cy) = if let Some(&(src_rot, rx, ry)) = published_datum_xy.get(&xy_datum) {
+                        map_datum_pt(src_rot, rx, ry)
                     } else if two_feature_mode {
                         (-sx * 0.25, 0.0)
                     } else {
                         (0.0, 0.0)
                     };
                     let (cx2, cy2) = if !datum_b.is_empty() {
-                        if let Some(&raw_b) = published_datum_xy.get(&datum_b) {
-                            flip_pt(raw_b)
+                        if let Some(&(src_rot, rx, ry)) = published_datum_xy.get(&datum_b) {
+                            map_datum_pt(src_rot, rx, ry)
                         } else {
                             (sx * 0.25, 0.0)
                         }
@@ -418,14 +433,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     };
                     let nom_span = ((cx2 - cx).powi(2) + (cy2 - cy).powi(2)).sqrt().max(1.0);
 
-                    let (_, raw_ry) = published_datum_xy
-                        .get(&rot_datum)
-                        .copied()
-                        .unwrap_or((0.0, sy / 2.0));
-                    let edge_y = if raw_ry.abs() > 1.0 {
-                        flip_pt((0.0, raw_ry)).1
+                    let edge_y = if let Some(&(src_rot, rx, ry)) = published_datum_xy.get(&rot_datum) {
+                        if ry.abs() > 1.0 {
+                            map_datum_pt(src_rot, rx, ry).1
+                        } else {
+                            -sy / 2.0
+                        }
                     } else {
-                        -sy / 2.0
+                        let raw_ry = sy / 2.0;
+                        if raw_ry.abs() > 1.0 {
+                            flip_pt((0.0, raw_ry)).1
+                        } else {
+                            -sy / 2.0
+                        }
                     };
 
                     let use_probe = has_probe && !probe_tool.is_empty();
@@ -1557,12 +1577,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         });
                         active_tool = Some(probe_tool.clone());
 
-                        // Resolve target datum XY (flipped from earlier setup)
-                        let (raw_cx, raw_cy) = published_datum_xy
-                            .get(&from_datum)
-                            .copied()
-                            .unwrap_or((0.0, 0.0));
-                        let (cx, cy) = crate::motion::transform_xy_for_flip(raw_cx, raw_cy, flip_mode);
+                        // Resolve target datum XY (transformed from publishing setup into current setup)
+                        let (cx, cy) = if let Some(&(src_rot, raw_cx, raw_cy)) =
+                            published_datum_xy.get(&from_datum)
+                        {
+                            let rel = crate::motion::mat3i_mul(cur_rot_inv, src_rot);
+                            let v = crate::motion::mat3i_apply_f64(rel, [raw_cx, raw_cy, 0.0]);
+                            (v[0], v[1])
+                        } else {
+                            (0.0, 0.0)
+                        };
                         let z_clear = (z_surface + 15.0).min(retract_z);
                         let z_probe = (z_surface - 7.5).min(-3.0);
                         let tip_rad = prog
@@ -2972,8 +2996,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                 .or_else(|| setup.datum.get("notes")),
         );
         let soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
-        for (k, v) in cur_setup_datums {
-            published_datum_xy.insert(k, v);
+        for (k, (dx, dy)) in cur_setup_datums {
+            published_datum_xy.insert(k, (cur_rot, dx, dy));
         }
 
         setups.push(SetupMotion {

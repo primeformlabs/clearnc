@@ -68,7 +68,7 @@ impl SimResolution {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ToolTipShape {
+pub(crate) enum ToolTipShape {
     Flat,
     Cone { half_tan: f64, tip_rad: f64 },
     CenterDrill { pilot_r: f64, pilot_len: f64, cs_half_tan: f64 },
@@ -76,7 +76,7 @@ enum ToolTipShape {
 }
 
 impl ToolTipShape {
-    fn from_tool_fields(tf: Option<&HashMap<String, EvalVal>>, tool_r: f64) -> Self {
+    pub(crate) fn from_tool_fields(tf: Option<&HashMap<String, EvalVal>>, tool_r: f64) -> Self {
         let ttype = tf
             .and_then(|m| m.get("type"))
             .and_then(EvalVal::as_str)
@@ -130,7 +130,7 @@ impl ToolTipShape {
     }
 
     #[inline]
-    fn z_at_radius(self, tip_z: f64, dist: f64) -> f64 {
+    pub(crate) fn z_at_radius(self, tip_z: f64, dist: f64) -> f64 {
         match self {
             Self::Flat => tip_z,
             Self::Cone { half_tan, tip_rad } => {
@@ -523,6 +523,8 @@ pub struct MillSimData {
     pub flip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_setup: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_mesh: Option<crate::volumetric_mill3::MillVolumetricMesh>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,6 +900,48 @@ pub fn simulate_program_with_lathe_context(
         None
     };
 
+    let mill_orientations = if prog.flavor == "mill_3axis" {
+        crate::motion::resolve_setup_orientations(&prog.setups)
+    } else {
+        Vec::new()
+    };
+
+    // Enable cumulative 6-sided 3D volumetric carryover whenever a multi-setup 3-axis milling
+    // program uses any side axis (+X/-X/+Y/-Y) or 90-degree side flip on block stock.
+    let mut vol_block: Option<crate::volumetric_mill3::VolumetricBlock3D> =
+        if prog.flavor == "mill_3axis" && plan.setups.len() >= 2 {
+            let has_side_setup = mill_orientations.iter().any(|o| {
+                matches!(o.declared_axis, "+X" | "-X" | "+Y" | "-Y")
+                    || matches!(
+                        o.flip_mode,
+                        "stand_left_up" | "stand_right_up" | "stand_front_up" | "stand_back_up"
+                    )
+            });
+            let is_cyl_x = prog
+                .stock
+                .get("orientation")
+                .and_then(EvalVal::as_str)
+                .is_some_and(|o| o == "spindle_axis_along_x");
+            if has_side_setup && !is_cyl_x {
+                match prog.stock.get("size") {
+                    Some(EvalVal::Tuple(t)) if t.len() == 3 => {
+                        let rw = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
+                        let ry = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
+                        let rh = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
+                        Some(crate::volumetric_mill3::VolumetricBlock3D::new(rw, ry, rh, res))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    // Track how much facing allowance has been removed from each canonical block face:
+    // [0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z]
+    let mut faced_by_face = [0.0f64; 6];
+
     for (idx, sm) in plan.setups.iter().enumerate() {
         let Some(exp_setup) = prog.setups.get(idx) else {
             continue;
@@ -926,6 +970,7 @@ pub fn simulate_program_with_lathe_context(
             finished_lathe.insert(sm.index, (idx, fin_lathe));
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
+            let resolved_ori = mill_orientations.get(idx);
             let (s, fin) = simulate_mill_setup(
                 prog,
                 exp_setup,
@@ -933,6 +978,9 @@ pub fn simulate_program_with_lathe_context(
                 &tools,
                 res,
                 &finished_mill,
+                resolved_ori,
+                vol_block.as_mut(),
+                &mut faced_by_face,
                 &mut all_collisions,
             );
             finished_mill.insert(sm.index, fin);
@@ -1982,6 +2030,18 @@ fn simulate_lathe_setup(
 // 3-AXIS MILLING HIGH-RESOLUTION VOXEL SIMULATION
 // ============================================================================
 
+fn canonical_face_index(axis: &str) -> usize {
+    match crate::motion::normalize_axis_label(axis) {
+        "+X" => 0,
+        "-X" => 1,
+        "+Y" => 2,
+        "-Y" => 3,
+        "+Z" => 4,
+        _ => 5,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn simulate_mill_setup(
     prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
@@ -1989,37 +2049,47 @@ fn simulate_mill_setup(
     tools: &BTreeMap<String, SimToolInfo>,
     res: SimResolution,
     prev_finished: &HashMap<usize, FinishedMillSetupGeom>,
+    resolved_ori: Option<&crate::motion::ResolvedSetupOrientation>,
+    mut vol_block: Option<&mut crate::volumetric_mill3::VolumetricBlock3D>,
+    faced_by_face: &mut [f64; 6],
     all_collisions: &mut Vec<SimCollision>,
 ) -> (SetupSimulation, FinishedMillSetupGeom) {
-    let from_setup_idx = exp_setup
-        .workholding
-        .get("from_setup")
-        .and_then(EvalVal::as_qty)
-        .map(|q| q.value.round() as usize)
-        .or_else(|| {
-            if sm.index > 1 {
-                Some(sm.index - 1)
-            } else {
-                None
-            }
+    let from_setup_idx = resolved_ori
+        .map(|o| o.from_setup)
+        .unwrap_or_else(|| {
+            exp_setup
+                .workholding
+                .get("from_setup")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize)
+                .or_else(|| if sm.index > 1 { Some(1) } else { None })
         });
     let prev_geom = from_setup_idx.and_then(|i| prev_finished.get(&i));
     let is_z_flip = prev_geom.is_some_and(|pg| {
-        (pg.orientation == "+Z" && exp_setup.orientation == "-Z")
-            || (pg.orientation == "-Z" && exp_setup.orientation == "+Z")
+        crate::motion::is_opposite_axis(&pg.orientation, &exp_setup.orientation)
     });
-    let is_same_side = prev_geom.is_some_and(|pg| pg.orientation == exp_setup.orientation);
+    let is_same_side = prev_geom.is_some_and(|pg| {
+        crate::motion::is_same_axis(&pg.orientation, &exp_setup.orientation)
+    });
     let is_side_rot = prev_geom.is_some() && !is_z_flip && !is_same_side;
     let raw_flip_opt = exp_setup.workholding.get("flip").and_then(EvalVal::as_str);
-    let flip_mode = raw_flip_opt
-        .and_then(crate::motion::normalize_flip_mode)
-        .unwrap_or(if is_same_side {
-            "none"
-        } else {
-            "flip_front_to_back"
+    let flip_mode = resolved_ori
+        .map(|o| o.flip_mode)
+        .unwrap_or_else(|| {
+            raw_flip_opt
+                .and_then(crate::motion::normalize_flip_mode)
+                .unwrap_or(if is_same_side {
+                    "none"
+                } else {
+                    "flip_front_to_back"
+                })
         });
+    let setup_rot = resolved_ori
+        .map(|o| o.rot)
+        .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
 
-    let (stock_min, stock_max) = infer_mill_stock_box(prog, exp_setup, sm, prev_geom);
+    let (stock_min, stock_max) =
+        infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot));
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
     let sy = (stock_max[1] - stock_min[1]).max(1.0);
     let max_n = res.mill_max_cells();
@@ -2373,6 +2443,36 @@ fn simulate_mill_setup(
             }
         }
     }
+
+    // Track facing allowance removed on this setup's canonical face & build 3D volumetric frame
+    let face_idx = canonical_face_index(crate::motion::mat3i_up_axis_label(setup_rot));
+    let mut face_removed_this_setup = 0.0f64;
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            if op.kind == "face_mill" {
+                let fz = q_val(op.fields.get("from_z"), &[Dimension::Length]).unwrap_or(0.0);
+                let tz = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                face_removed_this_setup = face_removed_this_setup.max((fz - tz).max(0.0));
+            }
+        }
+    }
+    let vol_frame: Option<crate::volumetric_mill3::SetupFrame3D> = vol_block.as_deref().map(|vb| {
+        let raw_top_z = stock_max[2] + faced_by_face[face_idx];
+        crate::volumetric_mill3::SetupFrame3D::new(vb.raw_dims, setup_rot, raw_top_z)
+    });
+    let mut vol_initial_mesh: Option<crate::cad_csg3d::Mill5CadMesh> = None;
+    let mut vol_initial_grid: Option<crate::volumetric_mill3::VolumetricGridQuery> = None;
+    let mut vol_step_meshes: Vec<crate::cad_csg3d::Mill5CadStepMesh> = Vec::new();
+    if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+        vol_initial_mesh = Some(vb.extract_greedy_mesh(&frame));
+        vol_initial_grid = Some(vb.snapshot_query(frame));
+        if sm.index >= 2 {
+            // Project the exact cumulative 3D solid from ALL earlier setups onto this setup's
+            // 2.5D heightfield so rapid/flute collision detection sees real carried-over stock.
+            vb.project_to_heightfield(&frame, stock_min, stock_max, nx, ny, &mut heights, &mut bottom_z);
+        }
+    }
+
     let initial_z_b64 = encode_heights_b64(&heights);
     let has_sculpted_bottom = prev_geom.is_some()
         && bottom_z.iter().any(|&zb| zb > stock_min[2] + 0.005);
@@ -2447,12 +2547,21 @@ fn simulate_mill_setup(
         if mv.op_kind != "setup_end" {
             if let Some((prev_idx, ref prev_title)) = last_step {
                 if prev_idx != mv.step_index {
+                    let after_seg = segments.len().saturating_sub(1);
                     step_snapshots.push(MillStepSnapshot {
                         step_index: prev_idx,
                         step_title: prev_title.clone(),
-                        after_segment: segments.len().saturating_sub(1),
+                        after_segment: after_seg,
                         heights_z_b64: encode_heights_b64(&heights),
                     });
+                    if let (Some(vb), Some(frame)) = (vol_block.as_deref(), vol_frame) {
+                        vol_step_meshes.push(crate::cad_csg3d::Mill5CadStepMesh {
+                            step_index: prev_idx,
+                            step_title: prev_title.clone(),
+                            after_segment: after_seg,
+                            mesh: vb.extract_greedy_mesh(&frame),
+                        });
+                    }
                 }
             }
             last_step = Some((mv.step_index, mv.step_title.clone()));
@@ -3007,6 +3116,18 @@ fn simulate_mill_setup(
 
             // Analytical capsule/disk carving with true tool-tip profile
             let z_floor = stock_min[2];
+            let tool_type_str = tool_fields
+                .and_then(|tf| tf.get("type"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            let vol_cut_tag =
+                crate::volumetric_mill3::move_cut_tag(&mv.kind, &mv.op_kind, tool_type_str);
+            let vol_cut_height = if matches!(tool_type_str, "t_slot" | "dovetail") {
+                tool_flute.unwrap_or(5.0)
+            } else {
+                let top_span = (stock_max[2] - cur_z.min(next_z) + 5.0).max(20.0);
+                tool_reach.unwrap_or(top_span).max(top_span)
+            };
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
                 carve_shaped_disk(
                     &mut heights,
@@ -3023,6 +3144,19 @@ fn simulate_mill_setup(
                     next_z,
                     z_floor,
                 );
+                if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                    let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(cur_z);
+                    vb.carve_disk(
+                        &frame,
+                        next_x,
+                        next_y,
+                        tool_r,
+                        tip_shape,
+                        next_z,
+                        r_plane.max(stock_max[2] + 1.0),
+                        vol_cut_tag,
+                    );
+                }
             } else if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some() || mv.r.is_some()) {
                 let cw = mv.kind == "arc_cw";
                 let same_xy = ((next_x - cur_x).powi(2) + (next_y - cur_y).powi(2)).sqrt() < 1e-4;
@@ -3096,6 +3230,21 @@ fn simulate_mill_setup(
                         tip_shape,
                         z_floor,
                     );
+                    if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                        vb.carve_capsule(
+                            &frame,
+                            px,
+                            py,
+                            pz,
+                            nx_p,
+                            ny_p,
+                            nz_p,
+                            tool_r,
+                            tip_shape,
+                            vol_cut_height,
+                            vol_cut_tag,
+                        );
+                    }
                     px = nx_p;
                     py = ny_p;
                     pz = nz_p;
@@ -3135,6 +3284,21 @@ fn simulate_mill_setup(
                     tip_shape,
                     z_floor,
                 );
+                if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
+                    vb.carve_capsule(
+                        &frame,
+                        cur_x,
+                        cur_y,
+                        cur_z,
+                        next_x,
+                        next_y,
+                        next_z,
+                        tool_r,
+                        tip_shape,
+                        vol_cut_height,
+                        vol_cut_tag,
+                    );
+                }
                 if has_breakthrough {
                     apply_breakthrough_bbox(
                         &mut heights,
@@ -3229,6 +3393,36 @@ fn simulate_mill_setup(
             heights_z_b64: final_z_b64.clone(),
         });
     }
+
+    faced_by_face[face_idx] += face_removed_this_setup;
+    let volumetric_mesh = if let (Some(vb), Some(frame), Some(init_mesh)) =
+        (vol_block.as_deref(), vol_frame, vol_initial_mesh)
+    {
+        let final_mesh = vb.extract_greedy_mesh(&frame);
+        let final_grid = vb.snapshot_query(frame);
+        Some(crate::volumetric_mill3::MillVolumetricMesh {
+            nx: vb.dims[frame.canon_axis[0]],
+            ny: vb.dims[frame.canon_axis[1]],
+            nz: vb.dims[frame.canon_axis[2]],
+            stock_min: [
+                r2(-frame.local_raw_dims[0] * 0.5),
+                r2(-frame.local_raw_dims[1] * 0.5),
+                r2(frame.sz_center - frame.local_raw_dims[2] * 0.5),
+            ],
+            stock_max: [
+                r2(frame.local_raw_dims[0] * 0.5),
+                r2(frame.local_raw_dims[1] * 0.5),
+                r2(frame.sz_center + frame.local_raw_dims[2] * 0.5),
+            ],
+            initial_mesh: init_mesh,
+            step_meshes: vol_step_meshes,
+            final_mesh,
+            initial_grid: vol_initial_grid,
+            final_grid: Some(final_grid),
+        })
+    } else {
+        None
+    };
 
     let is_cyl_x = prog
         .stock
@@ -3416,6 +3610,7 @@ fn simulate_mill_setup(
                 .map(str::to_string)
                 .or_else(|| if from_setup_idx.is_some() { Some(flip_mode.to_string()) } else { None }),
             from_setup: from_setup_idx,
+            volumetric_mesh,
         }),
         mill5: None,
     };
@@ -3777,6 +3972,7 @@ fn infer_mill_stock_box(
     exp_setup: &ExpandedSetup,
     sm: &SetupMotion,
     prev_geom: Option<&FinishedMillSetupGeom>,
+    setup_rot: Option<crate::motion::Mat3i>,
 ) -> ([f64; 3], [f64; 3]) {
     let mut face_top: Option<f64> = None;
     let mut op_z_top: Option<f64> = None;
@@ -3798,19 +3994,33 @@ fn infer_mill_stock_box(
             let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
             let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
             let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
-            let norm_flip = exp_setup
-                .workholding
-                .get("flip")
-                .and_then(EvalVal::as_str)
-                .and_then(crate::motion::normalize_flip_mode);
-            let (sx, sy, sz) = match exp_setup.orientation.as_str() {
-                "+X" | "-X" => (raw_sz, raw_sy, raw_sx),
-                "+Y" | "-Y" => (raw_sx, raw_sz, raw_sy),
-                _ => {
-                    if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
-                        (raw_sy, raw_sx, raw_sz)
-                    } else {
-                        (raw_sx, raw_sy, raw_sz)
+            let (sx, sy, sz) = if let Some(rot) = setup_rot {
+                let raw = [raw_sx, raw_sy, raw_sz];
+                let mut dims = [raw_sx, raw_sy, raw_sz];
+                for k in 0..3 {
+                    for r in 0..3 {
+                        if rot[r][k] != 0 {
+                            dims[k] = raw[r];
+                            break;
+                        }
+                    }
+                }
+                (dims[0], dims[1], dims[2])
+            } else {
+                let norm_flip = exp_setup
+                    .workholding
+                    .get("flip")
+                    .and_then(EvalVal::as_str)
+                    .and_then(crate::motion::normalize_flip_mode);
+                match exp_setup.orientation.as_str() {
+                    "+X" | "-X" => (raw_sz, raw_sy, raw_sx),
+                    "+Y" | "-Y" => (raw_sx, raw_sz, raw_sy),
+                    _ => {
+                        if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
+                            (raw_sy, raw_sx, raw_sz)
+                        } else {
+                            (raw_sx, raw_sy, raw_sz)
+                        }
                     }
                 }
             };
