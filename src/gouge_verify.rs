@@ -88,6 +88,33 @@ fn build_tool_number_lookup(
     out
 }
 
+fn parse_setup_comment_line(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let comment_body = if let Some(rest) = trimmed.strip_prefix('(') {
+        rest.trim_start()
+    } else if let Some(rest) = trimmed.strip_prefix(';') {
+        rest.trim_start()
+    } else {
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(pos) = upper.find("(SETUP ") {
+            &trimmed[pos + 1..]
+        } else if let Some(pos) = upper.find("; SETUP ") {
+            &trimmed[pos + 2..]
+        } else if let Some(pos) = upper.find(";SETUP ") {
+            &trimmed[pos + 1..]
+        } else {
+            return None;
+        }
+    };
+    let upper = comment_body.to_ascii_uppercase();
+    let rest = upper.strip_prefix("SETUP ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
 fn parse_step_comment(line: &str) -> Option<usize> {
     let trimmed = line.trim_start();
     let comment_body = if let Some(rest) = trimmed.strip_prefix('(') {
@@ -3139,6 +3166,7 @@ fn replay_lathe_gcode_gouges(
     is_mill_turn: bool,
     worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
 ) {
+    let mut cur_setup_idx: Option<usize> = None;
     let mut step_index: usize = 0;
     let mut cur_tool: Option<String> = None;
     let mut motion_mode: i32 = 0;
@@ -3152,6 +3180,14 @@ fn replay_lathe_gcode_gouges(
 
     for (line_idx, raw_line) in nc_text.lines().enumerate() {
         let gcode_line = line_idx + 1;
+        if let Some(su) = parse_setup_comment_line(raw_line) {
+            cur_setup_idx = Some(su);
+            step_index = 0;
+            continue;
+        }
+        if cur_setup_idx.is_some_and(|su| su != setup_idx) {
+            continue;
+        }
         if let Some(st) = parse_step_comment(raw_line) {
             step_index = st;
         }

@@ -1,0 +1,473 @@
+use clearnc::compiler_lathe::compile_lathe;
+use clearnc::diagnostics::ValidationReport;
+use clearnc::expander::expand_program;
+use clearnc::parse;
+use clearnc::simulate::{simulate_program, LatheSimData};
+use clearnc::compile_program_full;
+
+fn sample_at_z(lathe: &LatheSimData, zq: f64) -> (f64, f64) {
+    let idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a) - zq).abs().partial_cmp(&((*b) - zq).abs()).unwrap())
+        .unwrap()
+        .0;
+    (lathe.initial_od_r[idx], lathe.initial_id_r[idx])
+}
+
+fn sample_final_at_z(lathe: &LatheSimData, zq: f64) -> (f64, f64) {
+    let idx = lathe
+        .z_bins
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a) - zq).abs().partial_cmp(&((*b) - zq).abs()).unwrap())
+        .unwrap()
+        .0;
+    (lathe.final_od_r[idx], lathe.final_id_r[idx])
+}
+
+#[test]
+fn op1_part_off_to_op2_flipped_carries_stepped_od_and_bore_without_raw_stock_reset() {
+    let src = r#"clearnc v1
+program "Stepped_Bushing_Op1_Op2" {
+  flavor: lathe
+  units: metric
+  material: "EN8"
+}
+stock {
+  form: round_bar
+  dia: 50mm
+  stick_out: 80mm
+}
+tools {
+  tool od_r   { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+  tool od_f   { type: od_turn, insert: "DNMG150404", hand: right, nose_rad: 0.4mm }
+  tool dr16   { type: twist_drill, dia: 16mm, max_depth: 50mm }
+  tool bb16   { type: id_bore, min_bore: 14mm, max_reach: 40mm, nose_rad: 0.4mm }
+  tool cutoff { type: part_off, width: 3mm, max_dia: 55mm }
+}
+profile od_op1 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 28mm, z 0mm
+  line  dia 28mm, z -18mm
+  line  dia 40mm, z -18mm
+  line  dia 40mm, z -32mm
+}
+profile od_op2 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 34mm, z 0mm
+  line  dia 36mm, z -1mm
+  line  dia 36mm, z -10mm
+}
+profile id_op2 (side: id) {
+  start dia 20mm, z 0mm
+  line  dia 18mm, z -1mm
+  line  dia 18mm, z -10mm
+}
+setup "Op 1 - Front Turn & Part Off" {
+  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -42mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step "Face Front" {
+    face { tool: od_r, from_z: 1.5mm, to_z: 0mm, doc: 1.5mm, speed: 200 m/min, feed: 0.22 mm/rev, coolant: flood }
+  }
+  step "Rough & Finish OD" {
+    turn_rough { tool: od_r, profile: od_op1, doc: 2mm, leave_dia: 0.5mm, leave_z: 0.2mm, speed: 200 m/min, feed: 0.22 mm/rev, coolant: flood }
+    turn_finish { tool: od_f, profile: od_op1, speed: 240 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+  step "Through Drill" {
+    drill { tool: dr16, depth: 36mm, speed: 1400 rpm, feed: 0.16 mm/rev, coolant: flood }
+  }
+  step "Part Off" {
+    part_off { tool: cutoff, at_z: -32mm, to_dia: dia 0mm, speed: 100 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+setup "Op 2 - Flip Back Face, OD & Bore" {
+  workholding { type: soft_jaws, grip_len: 24mm, jaw_face_z: -15mm, flipped: true }
+  datum { z0: op2_back_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step "Face Back Allowance" {
+    face { tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 200 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step "Turn Back OD & Chamfer" {
+    turn_rough { tool: od_r, profile: od_op2, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.15mm, speed: 200 m/min, feed: 0.20 mm/rev, coolant: flood }
+    turn_finish { tool: od_f, profile: od_op2, speed: 240 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+  step "Bore Back Chamfer" {
+    bore_finish { tool: bb16, profile: id_op2, speed: 170 m/min, feed: 0.09 mm/rev, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("syntec_22ta"), None, Some(7101), Some(false), Some("high"));
+    assert!(res.ok, "Expected 0 errors:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("simulation present");
+    assert!(
+        sim.ok && sim.collision_count == 0,
+        "Expected 0 simulation collisions, got: {:?}",
+        sim.collisions
+    );
+    let gcv = res.gcode_verification.as_ref().expect("gcode verification present");
+    assert!(
+        gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+        "Expected clean G-code verification (0 collisions, 0 gouges), got issues={:?}, gouges={:?}",
+        gcv.issues,
+        gcv.gouges
+    );
+
+    let op2 = sim.setups[1].lathe.as_ref().expect("Op 2 lathe sim data");
+
+    // 1. Back-face allowance zone [0..+1mm] in Op 2 comes from Op 1's [-32..-31mm] (Ø40mm OD, Ø16mm bore)
+    let (init_od_alw, init_id_alw) = sample_at_z(op2, 0.5);
+    assert!(
+        (init_od_alw - 20.0).abs() <= 0.4,
+        "Expected Op 2 initial OD in back-face allowance (Z=+0.5) to be ~20.0mm (Ø40), got {init_od_alw}"
+    );
+    assert!(
+        (init_id_alw - 8.0).abs() <= 0.3,
+        "Expected Op 2 initial ID in back-face allowance (Z=+0.5) to be ~8.0mm (Ø16), got {init_id_alw}"
+    );
+
+    // 2. Exposed front section Z=-6mm in Op 2 maps to Op 1 Z=-25mm -> Ø40mm (R=20mm), NOT raw Ø50mm (R=25mm)
+    let (init_od_front, init_id_front) = sample_at_z(op2, -6.0);
+    assert!(
+        (init_od_front - 20.0).abs() <= 0.4,
+        "Expected Op 2 initial OD at Z=-6mm to carry over Op 1 R=20mm (Ø40), got {init_od_front}"
+    );
+    assert!(
+        (init_id_front - 8.0).abs() <= 0.3,
+        "Expected Op 2 initial ID at Z=-6mm to carry over Op 1 R=8mm (Ø16), got {init_id_front}"
+    );
+
+    // 3. Gripped stepped journal Z=-22mm in Op 2 maps to Op 1 Z=-9mm -> Ø28mm (R=14mm), NOT raw Ø50mm (R=25mm)
+    let (init_od_step, init_id_step) = sample_at_z(op2, -22.0);
+    assert!(
+        (init_od_step - 14.0).abs() <= 0.4,
+        "Expected Op 2 initial OD at Z=-22mm to carry over Op 1 R=14mm (Ø28), got {init_od_step}"
+    );
+    assert!(
+        (init_id_step - 8.0).abs() <= 0.3,
+        "Expected Op 2 initial ID at Z=-22mm to carry over Op 1 R=8mm (Ø16), got {init_id_step}"
+    );
+
+    // 4. Empty space behind the 31mm flipped parted-off piece (Z=-36mm inside deeper jaw bore) MUST be 0.0, NOT raw stock!
+    let (init_od_behind, init_id_behind) = sample_at_z(op2, -36.0);
+    assert!(
+        init_od_behind <= 0.05 && init_id_behind <= 0.05,
+        "Expected empty air (0.0) behind flipped parted-off length at Z=-36mm, got OD={init_od_behind}, ID={init_id_behind}"
+    );
+
+    // 5. Final Op 2 profile: back-face allowance faced to 0, back OD turned to Ø36mm (R=18mm),
+    //    back bore enlarged to Ø18mm (R=9mm), and Op 1's Ø28mm journal preserved!
+    let (fin_od_alw, _) = sample_final_at_z(op2, 0.5);
+    assert!(fin_od_alw <= 0.05, "Expected Z=+0.5mm faced to 0.0, got {fin_od_alw}");
+    let (fin_od_front, fin_id_front) = sample_final_at_z(op2, -6.0);
+    assert!(
+        (fin_od_front - 18.0).abs() <= 0.4,
+        "Expected Op 2 final OD at Z=-6mm to be ~18.0mm (Ø36), got {fin_od_front}"
+    );
+    assert!(
+        (fin_id_front - 9.0).abs() <= 0.3,
+        "Expected Op 2 final ID at Z=-6mm to be ~9.0mm (Ø18), got {fin_id_front}"
+    );
+    let (fin_od_step, fin_id_step) = sample_final_at_z(op2, -22.0);
+    assert!(
+        (fin_od_step - 14.0).abs() <= 0.4 && (fin_id_step - 8.0).abs() <= 0.3,
+        "Expected Op 2 final stepped journal at Z=-22mm to retain Op 1 Ø28 OD / Ø16 ID, got OD={fin_od_step}, ID={fin_id_step}"
+    );
+}
+
+#[test]
+fn op1_part_off_to_op2_without_jaw_face_z_or_part_length_infers_blank_cleanly() {
+    let src = r#"clearnc v1
+program "Auto_Length_Flip_Op1_Op2" {
+  flavor: lathe
+  units: metric
+  material: "6061"
+}
+stock {
+  form: round_bar
+  dia: 48mm
+  stick_out: 120mm
+}
+tools {
+  tool od_r   { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+  tool cutoff { type: part_off, width: 3mm, max_dia: 55mm }
+}
+profile od_op1 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 24mm, z 0mm
+  line  dia 24mm, z -16mm
+  line  dia 38mm, z -16mm
+  line  dia 38mm, z -30mm
+}
+profile od_op2 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 32mm, z 0mm
+  line  dia 32mm, z -8mm
+}
+setup "Op 1 - Bar Work & Part Off" {
+  workholding { type: chuck_3jaw, grip_len: 25mm, jaw_face_z: -50mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Face & Turn" {
+    face { tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 300 m/min, feed: 0.22 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_op1, doc: 2mm, leave_dia: 0.2mm, leave_z: 0.1mm, speed: 300 m/min, feed: 0.22 mm/rev, coolant: flood }
+  }
+  step "Part Off" {
+    part_off { tool: cutoff, at_z: -30mm, to_dia: dia 0mm, speed: 150 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+setup "Op 2 - Flip Without Jaw Face Or Part Length" {
+  workholding { type: soft_jaws, flipped: true }
+  datum { z0: op2_back_face }
+  safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Face & Turn Back" {
+    face { tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 300 m/min, feed: 0.20 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_op2, doc: 2mm, leave_dia: 0.0mm, leave_z: 0.0mm, speed: 300 m/min, feed: 0.18 mm/rev, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("syntec_22ta"), None, Some(7102), Some(false), Some("high"));
+    assert!(res.ok, "Expected 0 errors:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("simulation present");
+    assert!(
+        sim.ok && sim.collision_count == 0,
+        "Expected 0 simulation collisions, got: {:?}",
+        sim.collisions
+    );
+    let gcv = res.gcode_verification.as_ref().expect("gcode verification present");
+    assert!(
+        gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+        "Expected clean G-code verification, got issues={:?}, gouges={:?}",
+        gcv.issues,
+        gcv.gouges
+    );
+
+    let op2 = sim.setups[1].lathe.as_ref().expect("Op 2 lathe sim data");
+
+    // Must NOT allocate 120mm+ phantom bar behind the 29mm parted-off flipped blank!
+    assert!(
+        op2.z_min_mm >= -35.0 && op2.z_min_mm <= -28.0,
+        "Expected Op 2 z_min_mm to tightly fit the 29mm flipped parted-off blank (not -145mm phantom bar), got {}",
+        op2.z_min_mm
+    );
+
+    // Carried-over OD must match Op 1's turned profile (~19.1mm at front, ~12.1mm at gripped end), NOT raw 24mm!
+    let (init_front_od, _) = sample_at_z(op2, -5.0);
+    let (init_back_od, _) = sample_at_z(op2, -20.0);
+    assert!(
+        (init_front_od - 19.1).abs() <= 0.6,
+        "Expected Op 2 initial OD at Z=-5mm to carry over Op 1 ~19.1mm, got {init_front_od}"
+    );
+    assert!(
+        (init_back_od - 12.1).abs() <= 0.6,
+        "Expected Op 2 initial OD at Z=-20mm to carry over Op 1 ~12.1mm, got {init_back_od}"
+    );
+}
+
+#[test]
+fn op1_part_off_unflipped_op2_and_from_setup_carryover() {
+    let src = r#"clearnc v1
+program "Unflipped_And_FromSetup_Carryover" {
+  flavor: lathe
+  units: metric
+  material: "6061"
+}
+stock {
+  form: round_bar
+  dia: 50mm
+  stick_out: 90mm
+}
+tools {
+  tool od_r   { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+  tool cutoff { type: part_off, width: 3mm, max_dia: 55mm }
+}
+profile od_op1 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 30mm, z 0mm
+  line  dia 30mm, z -26mm
+}
+profile od_op2 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 26mm, z 0mm
+  line  dia 26mm, z -10mm
+}
+profile od_op3 (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 28mm, z 0mm
+  line  dia 28mm, z -8mm
+}
+setup "Op 1 - Turn & Part Off" {
+  workholding { type: chuck_3jaw, grip_len: 22mm, jaw_face_z: -40mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Face & Turn" {
+    face { tool: od_r, from_z: 1.5mm, to_z: 0mm, doc: 1.5mm, speed: 280 m/min, feed: 0.20 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_op1, doc: 2mm, leave_dia: 0.0mm, leave_z: 0.0mm, speed: 280 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step "Part Off" {
+    part_off { tool: cutoff, at_z: -26mm, to_dia: dia 0mm, speed: 140 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+setup "Op 2 - Continue Unflipped" {
+  workholding { type: soft_jaws, grip_len: 12mm, jaw_face_z: -14mm, flipped: false }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Step Down Front" {
+    turn_rough { tool: od_r, profile: od_op2, doc: 2mm, leave_dia: 0.0mm, leave_z: 0.0mm, speed: 280 m/min, feed: 0.18 mm/rev, coolant: flood }
+  }
+}
+setup "Op 3 - Branch From Setup 1 Flipped" {
+  workholding { type: soft_jaws, grip_len: 12mm, jaw_face_z: -14mm, flipped: true, from_setup: 1 }
+  datum { z0: op2_back_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Turn Back From Op 1" {
+    turn_rough { tool: od_r, profile: od_op3, doc: 1mm, leave_dia: 0.0mm, leave_z: 0.0mm, speed: 280 m/min, feed: 0.18 mm/rev, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("syntec_22ta"), None, Some(7103), Some(false), Some("high"));
+    assert!(res.ok, "Expected 0 errors:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("simulation present");
+    assert!(sim.ok && sim.collision_count == 0, "Unexpected collisions: {:?}", sim.collisions);
+
+    // Op 2 unflipped: carries over Ø30mm (R=15mm) across [-26..0], NOT raw Ø50mm (R=25mm)!
+    let op2 = sim.setups[1].lathe.as_ref().expect("Op 2 lathe");
+    let (op2_init_mid, _) = sample_at_z(op2, -12.0);
+    assert!(
+        (op2_init_mid - 15.0).abs() <= 0.4,
+        "Expected unflipped Op 2 initial OD at Z=-12mm to carry over Op 1 R=15mm (Ø30), got {op2_init_mid}"
+    );
+    // Op 3 explicitly branches from Setup 1 (`from_setup: 1`): its back end (Z=-20mm -> Op 1 Z=-6mm)
+    // must carry over Setup 1's Ø30mm (R=15mm), NOT Setup 2's stepped-down Ø26mm (R=13mm)!
+    let op3 = sim.setups[2].lathe.as_ref().expect("Op 3 lathe");
+    let (op3_init_back, _) = sample_at_z(op3, -20.0);
+    assert!(
+        (op3_init_back - 15.0).abs() <= 0.4,
+        "Expected Op 3 (from_setup: 1) initial OD at Z=-20mm to match Op 1 R=15mm (not Op 2 R=13mm), got {op3_init_back}"
+    );
+}
+
+#[test]
+fn same_setup_step_after_part_off_retains_machined_cuts_in_snapshots_and_final_profile() {
+    // Directly exercise the motion + simulation pipeline when an additional step runs after `part_off`
+    // in the same setup (e.g., secondary operation on remaining bar after parting off):
+    // step_snapshots and final_od_r must NEVER reset back to raw uncut stock!
+    let src = r#"clearnc v1
+program "Post_PartOff_Same_Setup_Sim" {
+  flavor: lathe
+  units: metric
+  material: "6061"
+}
+stock {
+  form: round_bar
+  dia: 50mm
+  stick_out: 80mm
+}
+tools {
+  tool od_r   { type: od_turn, insert: "CNMG120408", hand: right, nose_rad: 0.8mm }
+  tool grv3   { type: od_groove, width: 3mm, max_depth: 12mm }
+  tool cutoff { type: part_off, width: 3mm, max_dia: 55mm }
+}
+profile od_p (side: od) {
+  start dia 0mm, z 0mm
+  line  dia 32mm, z 0mm
+  line  dia 32mm, z -28mm
+}
+setup "Op 1 - Turn, Part Off, Groove Stub" {
+  workholding { type: chuck_3jaw, grip_len: 20mm, jaw_face_z: -60mm }
+  datum { z0: finished_front_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 3000 rpm }
+  step "Face" {
+    face { tool: od_r, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 280 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step "Turn OD" {
+    turn_rough { tool: od_r, profile: od_p, doc: 2mm, leave_dia: 0.0mm, leave_z: 0.0mm, speed: 280 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step "Part Off" {
+    part_off { tool: cutoff, at_z: -28mm, to_dia: dia 0mm, speed: 140 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+  step "Post-Part Groove On Remaining Bar" {
+    groove { tool: grv3, side: od, z_start: -44mm, width: 3mm, to_dia: dia 36mm, speed: 150 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+
+    let ast = parse(src).expect("parse ok");
+    let mut rep = ValidationReport::default();
+    let prog = expand_program(&ast, &mut rep);
+    let plan = compile_lathe(&prog);
+    let sim = simulate_program(&prog, &plan);
+    assert_eq!(sim.setups.len(), 1);
+    let op1 = sim.setups[0].lathe.as_ref().expect("Op 1 lathe");
+
+    // Must have 4 monotonically ordered step snapshots (Face, Turn OD, Part Off, Post-Part Groove)
+    assert_eq!(
+        op1.step_snapshots.len(),
+        4,
+        "Expected 4 step snapshots, got {}",
+        op1.step_snapshots.len()
+    );
+    for w in op1.step_snapshots.windows(2) {
+        assert!(
+            w[1].after_segment > w[0].after_segment,
+            "Snapshot after_segment must strictly increase: {} -> {}",
+            w[0].after_segment,
+            w[1].after_segment
+        );
+    }
+
+    let z_idx = |zq: f64| -> usize {
+        op1.z_bins
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| ((*a) - zq).abs().partial_cmp(&((*b) - zq).abs()).unwrap())
+            .unwrap()
+            .0
+    };
+
+    // Snapshot after Part Off (index 2):
+    // - Turned section at Z=-14mm must still be R=16mm (Ø32), NOT raw R=25mm
+    // - Parting kerf at Z=-29.5mm must be carved to 0.0
+    // - Remaining bar at Z=-45.5mm is still raw R=25mm before Step 4
+    let snap_po = &op1.step_snapshots[2];
+    assert!(
+        (snap_po.od_r[z_idx(-14.0)] - 16.0).abs() <= 0.4,
+        "Post-part-off snapshot must retain turned OD R=16mm at Z=-14mm, got {}",
+        snap_po.od_r[z_idx(-14.0)]
+    );
+    assert!(
+        snap_po.od_r[z_idx(-29.5)] <= 0.05,
+        "Post-part-off snapshot must record parting kerf at Z=-29.5mm as 0.0, got {}",
+        snap_po.od_r[z_idx(-29.5)]
+    );
+    assert!(
+        (snap_po.od_r[z_idx(-45.5)] - 25.0).abs() <= 0.2,
+        "Remaining bar at Z=-45.5mm should still be R=25mm before post-part groove, got {}",
+        snap_po.od_r[z_idx(-45.5)]
+    );
+
+    // Final profile & Step 4 snapshot after post-part groove:
+    // - Turned section at Z=-14mm MUST still be R=16mm (never reset to R=25mm!)
+    // - Parting kerf at Z=-29.5mm MUST still be 0.0 (never reset to R=25mm!)
+    // - Post-part groove at Z=-45.5mm MUST be carved down to R=18mm (Ø36mm)!
+    let (fin_turned, _) = sample_final_at_z(op1, -14.0);
+    let (fin_kerf, _) = sample_final_at_z(op1, -29.5);
+    let (fin_groove, _) = sample_final_at_z(op1, -45.5);
+    assert!(
+        (fin_turned - 16.0).abs() <= 0.4,
+        "Final OD at Z=-14mm must stay R=16mm after post-part step, got {fin_turned}"
+    );
+    assert!(
+        fin_kerf <= 0.05,
+        "Final parting kerf at Z=-29.5mm must stay 0.0 after post-part step, got {fin_kerf}"
+    );
+    assert!(
+        (fin_groove - 18.0).abs() <= 0.4,
+        "Post-part groove at Z=-45.5mm must carve to R=18mm (Ø36), got {fin_groove}"
+    );
+}

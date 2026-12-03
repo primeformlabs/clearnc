@@ -3506,7 +3506,7 @@ fn validate_lathe(
         None
     };
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
-    let mut prev_setup_bore: Option<(&ExpandedSetup, LatheBoreProfile)> = None;
+    let mut finished_lathe_bores: HashMap<usize, (&ExpandedSetup, LatheBoreProfile)> = HashMap::new();
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
@@ -3561,11 +3561,33 @@ fn validate_lathe(
             }
         }
 
+        let from_setup_idx = setup
+            .workholding
+            .get("from_setup")
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value.round() as usize)
+            .or_else(|| if setup.index > 1 { Some(setup.index - 1) } else { None });
+        let prev_setup_bore = from_setup_idx.and_then(|k| finished_lathe_bores.get(&k));
+
         let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
         let jaw_margin = q_val(setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
         let grip_len = q_val(setup.workholding.get("grip_len"), &[Dimension::Length]);
-        let stock_stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        let prev_had_part_off = prev_setup_bore.is_some_and(|(ps, _)| {
+            ps.steps.iter().any(|st| st.ops.iter().any(|op| op.kind == "part_off"))
+        });
+        let carried_stick_out = prev_setup_bore.and_then(|(ps, _)| {
+            if jaw_face_z.is_some() {
+                jaw_face_z.map(f64::abs)
+            } else if prev_had_part_off || lathe_setup_flipped(setup) {
+                infer_lathe_flip_length(prog, ps, setup)
+                    .map(|l| (l - grip_len.unwrap_or(0.0)).max(0.0))
+            } else {
+                None
+            }
+        });
+        let stock_stick_out = carried_stick_out
+            .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
             .or_else(|| jaw_face_z.map(f64::abs));
         let eff_jaw_z = jaw_face_z.unwrap_or_else(|| -stock_stick_out.unwrap_or(0.0));
@@ -3655,7 +3677,7 @@ fn validate_lathe(
         };
         let mut center_drill_seat: Option<(String, String, f64, f64, f64)> = None;
 
-        let mut bore_profile = match &prev_setup_bore {
+        let mut bore_profile = match prev_setup_bore {
             Some((prev_setup, prev_bore)) => {
                 if lathe_setup_flipped(setup) {
                     if let Some(flip_len) = infer_lathe_flip_length(prog, prev_setup, setup) {
@@ -4753,7 +4775,7 @@ fn validate_lathe(
                 Some("Add 'tailstock { action: retract }' before setup completion."),
             );
         }
-        prev_setup_bore = Some((setup, bore_profile));
+        finished_lathe_bores.insert(setup.index, (setup, bore_profile));
     }
 }
 

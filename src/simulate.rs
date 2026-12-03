@@ -830,6 +830,7 @@ struct FinishedLatheSetupState {
     od_r: Vec<f64>,
     id_r: Vec<f64>,
     part_off_z: Option<f64>,
+    carried_part_len: Option<f64>,
 }
 
 impl FinishedLatheSetupState {
@@ -889,7 +890,7 @@ pub fn simulate_program_with_lathe_context(
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
     let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
-    let mut prev_lathe: Option<(usize, FinishedLatheSetupState)> = None;
+    let mut finished_lathe: HashMap<usize, (usize, FinishedLatheSetupState)> = HashMap::new();
     let lathe_machine = if prog.flavor == "lathe" {
         let ctrl_id = controller.unwrap_or("syntec_22ta");
         crate::machines::resolve_machine_for_flavor(ctrl_id, "lathe").ok()
@@ -902,8 +903,14 @@ pub fn simulate_program_with_lathe_context(
             continue;
         };
         if prog.flavor == "lathe" {
-            let prev_ref = prev_lathe
-                .as_ref()
+            let from_setup_idx = exp_setup
+                .workholding
+                .get("from_setup")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize)
+                .or_else(|| if sm.index > 1 { Some(sm.index - 1) } else { None });
+            let prev_ref = from_setup_idx
+                .and_then(|k| finished_lathe.get(&k))
                 .and_then(|(pidx, pst)| prog.setups.get(*pidx).map(|ps| (ps, pst)));
             let (s, fin_lathe) = simulate_lathe_setup(
                 prog,
@@ -916,7 +923,7 @@ pub fn simulate_program_with_lathe_context(
                 lathe_post,
                 &mut all_collisions,
             );
-            prev_lathe = Some((idx, fin_lathe));
+            finished_lathe.insert(sm.index, (idx, fin_lathe));
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
             let (s, fin) = simulate_mill_setup(
@@ -1077,7 +1084,7 @@ fn simulate_lathe_setup(
     let pre_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let stick_out = q_val(prog.stock.get("stick_out"), &[Dimension::Length]).unwrap_or(80.0);
     let jaw_face_z = q_val(exp_setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
-    let grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]).unwrap_or(25.0);
+    let declared_grip_len = q_val(exp_setup.workholding.get("grip_len"), &[Dimension::Length]);
     let jaw_margin = q_val(exp_setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
     let tailstock_initial_active = exp_setup
         .workholding
@@ -1090,17 +1097,100 @@ fn simulate_lathe_setup(
     let eff_lathe_post = lathe_post.unwrap_or(&default_lathe_post);
 
     let mut z_max = 0.0f64;
+    let mut face_from_max: Option<f64> = None;
+    let mut face_to_min: Option<f64> = None;
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "face" {
                 if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
                     z_max = z_max.max(fz);
+                    face_from_max = Some(face_from_max.map_or(fz, |cur| cur.max(fz)));
+                }
+                if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                    face_to_min = Some(face_to_min.map_or(tz, |cur| cur.min(tz)));
                 }
             }
         }
     }
-    let jaw_face = jaw_face_z.unwrap_or(-stick_out);
-    let z_min = (jaw_face - grip_len.max(0.0)).min(-20.0);
+    let setup_face_alw = match (face_from_max, face_to_min) {
+        (Some(f), Some(t)) if f > t => f - t,
+        (Some(f), None) if f > 0.0 => f,
+        _ => 0.0,
+    };
+
+    let flipped = prev_lathe.is_some() && (sm.flipped || crate::validator::lathe_setup_flipped(exp_setup));
+    let flip_len: Option<f64> = if let Some((prev_exp_setup, prev_state)) = prev_lathe {
+        if flipped {
+            crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
+                .or_else(|| prev_state.part_off_z.map(|pz| (-pz - setup_face_alw).max(0.5)))
+                .or_else(|| prev_state.carried_part_len.map(|pl| (pl - setup_face_alw).max(0.5)))
+                .or_else(|| Some(((-prev_state.z_min) - setup_face_alw).max(0.5)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let min_cut_z = sm
+        .moves
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind.as_str(),
+                "linear"
+                    | "arc_cw"
+                    | "arc_ccw"
+                    | "cycle_drill"
+                    | "cycle_peck"
+                    | "cycle_tap"
+                    | "cycle_thread"
+            )
+        })
+        .filter_map(|m| m.z)
+        .fold(0.0f64, f64::min);
+
+    let carried_len_opt: Option<f64> = if let Some((_, prev_state)) = prev_lathe {
+        if flipped {
+            flip_len
+        } else if let Some(pz) = prev_state.part_off_z {
+            Some((-pz).max(0.5))
+        } else {
+            prev_state.carried_part_len
+        }
+    } else {
+        None
+    };
+
+    let (z_min, grip_len) = if let Some(clen) = carried_len_opt {
+        if let Some(jfz) = jaw_face_z {
+            let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
+            let zm = (jfz - gl).min(-clen).min(min_cut_z - 2.0).min(-10.0);
+            (zm, gl)
+        } else {
+            // No explicit jaw_face_z on carried-over setup: fit Z extent cleanly to parted blank
+            // instead of generating phantom bar length from Op 1's raw stick_out.
+            let zm = (-clen).min(min_cut_z - 2.0).min(-10.0);
+            let gl = match declared_grip_len {
+                Some(g) => g.max(0.0),
+                None => {
+                    let base_g = (clen * 0.45).clamp(6.0, 25.0);
+                    let avail_behind_cut = if min_cut_z < -0.5 {
+                        ((min_cut_z - jaw_margin) - zm).max(4.0)
+                    } else {
+                        (-zm) * 0.75
+                    };
+                    base_g.min(avail_behind_cut).min((-zm) * 0.75).max(4.0)
+                }
+            };
+            (zm.min(-gl), gl)
+        }
+    } else {
+        let gl = declared_grip_len.unwrap_or(25.0);
+        let jaw_face = jaw_face_z.unwrap_or(-stick_out);
+        ((jaw_face - gl.max(0.0)).min(-20.0), gl)
+    };
+
     let span_z = (z_max - z_min).max(10.0);
     let target_bin = res.lathe_bin_mm();
     let max_bins = match res {
@@ -1117,30 +1207,51 @@ fn simulate_lathe_setup(
     let z_bins: Vec<f64> = (0..n_bins)
         .map(|i| r2(z_min + (i as f64 + 0.5) * bin_size))
         .collect();
-    let mut initial_od_r: Vec<f64> = vec![r2(stock_dia / 2.0); n_bins];
-    let mut initial_id_r: Vec<f64> = vec![r2(pre_bore / 2.0); n_bins];
 
-    // Carry over machined OD/ID workpiece profile from previous setup (e.g., Op 1 -> Op 2 flip)
-    if let Some((prev_exp_setup, prev_state)) = prev_lathe {
-        let flipped = sm.flipped || crate::validator::lathe_setup_flipped(exp_setup);
-        let flip_len = if flipped {
-            crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
-        } else {
-            None
-        };
-        if !flipped || flip_len.is_some() {
+    // Carry over machined OD/ID workpiece profile from previous setup (e.g., Op 1 part_off -> Op 2).
+    // Start from empty air (0.0) whenever carrying over so faced/parted/out-of-range bins NEVER
+    // reset back to uncut raw bar stock (`stock_dia / 2.0`).
+    let (initial_od_r, initial_id_r) = if let Some((_, prev_state)) = prev_lathe {
+        let mut init_od: Vec<f64> = vec![0.0; n_bins];
+        let mut init_id: Vec<f64> = vec![0.0; n_bins];
+        if flipped {
             let l_fin = flip_len.unwrap_or(0.0);
             for i in 0..n_bins {
-                let z_prev = if flipped { -l_fin - z_bins[i] } else { z_bins[i] };
+                let z_prev = -l_fin - z_bins[i];
                 if let Some((prev_od, prev_id)) = prev_state.sample_at_z(z_prev) {
                     if prev_od > 0.05 {
-                        initial_od_r[i] = r2(prev_od.min(stock_dia / 2.0));
-                        initial_id_r[i] = r2(prev_id.max(pre_bore / 2.0).min(initial_od_r[i]));
+                        init_od[i] = r2(prev_od.min(stock_dia / 2.0));
+                        init_id[i] = r2(prev_id.max(pre_bore / 2.0).min(init_od[i]));
                     }
                 }
             }
+        } else {
+            let has_part_off = prev_state.part_off_z.is_some();
+            let bar_back_od = prev_state.od_r.first().copied().unwrap_or(stock_dia / 2.0);
+            let bar_back_id = prev_state.id_r.first().copied().unwrap_or(pre_bore / 2.0);
+            for i in 0..n_bins {
+                let z_prev = z_bins[i];
+                if let Some((prev_od, prev_id)) = prev_state.sample_at_z(z_prev) {
+                    if prev_od > 0.05 {
+                        init_od[i] = r2(prev_od.min(stock_dia / 2.0));
+                        init_id[i] = r2(prev_id.max(pre_bore / 2.0).min(init_od[i]));
+                    }
+                } else if !has_part_off
+                    && z_prev < prev_state.z_min - prev_state.bin_size
+                    && bar_back_od > 0.05
+                {
+                    init_od[i] = r2(bar_back_od.min(stock_dia / 2.0));
+                    init_id[i] = r2(bar_back_id.max(pre_bore / 2.0).min(init_od[i]));
+                }
+            }
         }
-    }
+        (init_od, init_id)
+    } else {
+        (
+            vec![r2(stock_dia / 2.0); n_bins],
+            vec![r2(pre_bore / 2.0); n_bins],
+        )
+    };
 
     let mut od_r = initial_od_r.clone();
     let mut id_r = initial_id_r.clone();
@@ -1187,7 +1298,7 @@ fn simulate_lathe_setup(
 
         if mv.op_kind != "setup_end" {
             if let Some((prev_idx, ref prev_title)) = last_step {
-                if prev_idx != mv.step_index {
+                if prev_idx != mv.step_index && !segments.is_empty() {
                     step_snapshots.push(LatheStepSnapshot {
                         step_index: prev_idx,
                         step_title: prev_title.clone(),
@@ -1789,13 +1900,15 @@ fn simulate_lathe_setup(
     }
 
     if let Some((prev_idx, prev_title)) = last_step {
-        step_snapshots.push(LatheStepSnapshot {
-            step_index: prev_idx,
-            step_title: prev_title,
-            after_segment: segments.len().saturating_sub(1),
-            od_r: od_r.iter().map(|&v| r2(v)).collect(),
-            id_r: id_r.iter().map(|&v| r2(v)).collect(),
-        });
+        if !segments.is_empty() {
+            step_snapshots.push(LatheStepSnapshot {
+                step_index: prev_idx,
+                step_title: prev_title,
+                after_segment: segments.len().saturating_sub(1),
+                od_r: od_r.iter().map(|&v| r2(v)).collect(),
+                id_r: id_r.iter().map(|&v| r2(v)).collect(),
+            });
+        }
     }
 
     let finished_state = match pre_partoff_state {
@@ -1806,6 +1919,7 @@ fn simulate_lathe_setup(
             od_r: po_od,
             id_r: po_id,
             part_off_z: Some(po_z),
+            carried_part_len: Some((-po_z).max(0.5)),
         },
         None => FinishedLatheSetupState {
             z_min,
@@ -1814,6 +1928,7 @@ fn simulate_lathe_setup(
             od_r: od_r.clone(),
             id_r: id_r.clone(),
             part_off_z: None,
+            carried_part_len: carried_len_opt,
         },
     };
 

@@ -2060,12 +2060,22 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
     addEndCap(rEnd, true);
   }
 
-  // 3. Three solid shaded 3D chuck jaws gripping the raw bar OD (seated cleanly on hex flats at AF/2 for hex_bar!)
+  // 3. Three solid shaded 3D chuck jaws gripping the bar/carried blank OD (seated cleanly on hex flats at AF/2 for hex_bar!)
   const gripLen = Math.max(0, L.grip_len_mm || 0);
   if (gripLen > 0) {
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
-    const jawSeatR = (isHex ? hexFlatR : (L.stock_dia_mm || 40) * 0.5) + 0.08;
+    let jawBlankR = 0;
+    const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
+    if (initOdArr && initOdArr.length === nBins) {
+      for (let i = 0; i < nBins; i++) {
+        if (zBins[i] >= jawZ0 - 0.2 && zBins[i] <= jawZ1 + 0.2 && initOdArr[i] > jawBlankR) {
+          jawBlankR = initOdArr[i];
+        }
+      }
+    }
+    const baseSeatR = jawBlankR > 0.05 ? jawBlankR : (L.stock_dia_mm || 40) * 0.5;
+    const jawSeatR = (isHex ? Math.min(baseSeatR, hexFlatR) : baseSeatR) + 0.08;
     const jawOuterR = jawSeatR + Math.max(15, jawSeatR * 0.65);
     const halfThick = isHex
       ? Math.min(Math.max(5, jawSeatR * 0.34), jawSeatR * 0.52)

@@ -3828,8 +3828,9 @@ export class ClearNCVisualizer {
     let id = Float64Array.from(L.initial_id_r);
     if (Array.isArray(L.step_snapshots)) {
       for (const snap of L.step_snapshots) {
-        if (snap.after_segment <= segCount && snap.after_segment > baseIdx) {
-          baseIdx = snap.after_segment;
+        const snapCount = (snap.after_segment ?? -1) + 1;
+        if (snapCount > 0 && snapCount <= segCount && snapCount > baseIdx) {
+          baseIdx = snapCount;
           od = Float64Array.from(snap.od_r);
           id = Float64Array.from(snap.id_r);
         }
@@ -3891,7 +3892,7 @@ export class ClearNCVisualizer {
         continue;
       }
 
-      if (opKind === 'drill' || opKind === 'center_drill' || opKind === 'ream' || opKind === 'tap') {
+      if (opKind === 'drill' || opKind === 'center_drill' || opKind === 'spot_drill' || opKind === 'ream' || opKind === 'tap') {
         const drillR = (toolInfo?.dia_mm || 10) * 0.5;
         const zLo = Math.min(z0, z1) - 0.05;
         const zHi = Math.max(z0, z1) + 0.05;
@@ -4406,8 +4407,25 @@ export class ClearNCVisualizer {
     const stockR = L.stock_dia_mm * 0.5;
     const isHex = L.stock_form === 'hex_bar' && Number.isFinite(L.stock_across_flats_mm) && L.stock_across_flats_mm > 0;
     const hexFlatR = isHex ? L.stock_across_flats_mm * 0.5 : stockR;
-    const jawSeatR = isHex ? hexFlatR : stockR;
-    const jawOuterR = stockR + Math.max(16, stockR * 0.65);
+    const zBinsPre = L.z_bins || [];
+    const initOdArr = Array.isArray(L.initial_od_r) ? L.initial_od_r : null;
+    const initIdArr = Array.isArray(L.initial_id_r) ? L.initial_id_r : null;
+    const hasCarriedBlank =
+      this.setupIdx > 0 &&
+      Boolean(initOdArr) &&
+      initOdArr.some((r) => r < stockR - 0.1) &&
+      initOdArr.some((r) => r > 0.05);
+    let jawBlankR = 0;
+    if (initOdArr && zBinsPre.length === initOdArr.length) {
+      for (let i = 0; i < zBinsPre.length; i++) {
+        if (zBinsPre[i] >= jawZ0 - 0.2 && zBinsPre[i] <= jawZ1 + 0.2 && initOdArr[i] > jawBlankR) {
+          jawBlankR = initOdArr[i];
+        }
+      }
+    }
+    const baseSeatR = jawBlankR > 0.05 ? jawBlankR : stockR;
+    const jawSeatR = isHex ? Math.min(baseSeatR, hexFlatR) : baseSeatR;
+    const jawOuterR = Math.max(stockR, jawSeatR) + Math.max(16, stockR * 0.65);
 
     const zLeft = Math.min(jawZ0 - 8, L.z_min_mm - 8);
     // Keep camera framing anchored to static setup bounds so facing/part-off/tailstock never shift the part!
@@ -4450,27 +4468,70 @@ export class ClearNCVisualizer {
     ctx.fillText('Z0', toX(0) + 4, 62);
     ctx.restore();
 
-    // 2. Raw bar stock ghost (drawn behind machined solid & chuck jaws)
+    // 2. Raw bar stock ghost (or carried-over Op 2+ blank ghost, drawn behind machined solid & chuck jaws)
     if (this.showStockGhost) {
       ctx.save();
       ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.42)';
       ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.05)' : 'rgba(71, 85, 105, 0.05)';
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.2;
-      const sx = toX(L.z_min_mm);
-      const sw = toX(L.z_max_mm) - sx;
-      const sy = toY(stockR);
-      const sh = toY(-stockR) - sy;
-      ctx.fillRect(sx, sy, sw, sh);
-      ctx.strokeRect(sx, sy, sw, sh);
-      ctx.setLineDash([]);
-      ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
-      ctx.font = '10.5px monospace';
-      // Position cleanly to the right of the jaw face so it never overlaps CHUCK JAWS
-      const rawLabel = isHex
-        ? `HEX ${L.stock_across_flats_mm.toFixed(1)}mm AF (Ø${L.stock_dia_mm.toFixed(1)} AC)`
-        : `Raw Ø${L.stock_dia_mm.toFixed(1)}mm`;
-      ctx.fillText(rawLabel, toX(jawZ1) + 6, sy - 6);
+      if (hasCarriedBlank && initOdArr && zBinsPre.length > 1) {
+        let maxCarriedOd = 0;
+        const drawGhostHalf = (sign) => {
+          let runStart = -1;
+          const flushGhost = (a, b) => {
+            if (b < a) return;
+            ctx.beginPath();
+            ctx.moveTo(toX(zBinsPre[a]), toY(sign * initOdArr[a]));
+            for (let i = a + 1; i <= b; i++) {
+              ctx.lineTo(toX(zBinsPre[i]), toY(sign * initOdArr[i]));
+            }
+            const idB = initIdArr ? initIdArr[b] : 0;
+            ctx.lineTo(toX(zBinsPre[b]), toY(sign * idB));
+            for (let i = b - 1; i >= a; i--) {
+              const idI = initIdArr ? initIdArr[i] : 0;
+              ctx.lineTo(toX(zBinsPre[i]), toY(sign * idI));
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          };
+          for (let i = 0; i < zBinsPre.length; i++) {
+            const rOd = initOdArr[i];
+            const rId = initIdArr ? initIdArr[i] : 0;
+            if (rOd > maxCarriedOd) maxCarriedOd = rOd;
+            const solid = rOd - rId > 0.04;
+            if (solid && runStart === -1) runStart = i;
+            if (!solid && runStart !== -1) {
+              flushGhost(runStart, i - 1);
+              runStart = -1;
+            }
+          }
+          if (runStart !== -1) flushGhost(runStart, zBinsPre.length - 1);
+        };
+        drawGhostHalf(1);
+        drawGhostHalf(-1);
+        ctx.setLineDash([]);
+        ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
+        ctx.font = '10.5px monospace';
+        const sy = toY(Math.max(maxCarriedOd, jawSeatR));
+        ctx.fillText(`Op ${setup.setup_index} Blank Ø${(maxCarriedOd * 2).toFixed(1)}mm`, toX(jawZ1) + 6, sy - 6);
+      } else {
+        const sx = toX(L.z_min_mm);
+        const sw = toX(L.z_max_mm) - sx;
+        const sy = toY(stockR);
+        const sh = toY(-stockR) - sy;
+        ctx.fillRect(sx, sy, sw, sh);
+        ctx.strokeRect(sx, sy, sw, sh);
+        ctx.setLineDash([]);
+        ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
+        ctx.font = '10.5px monospace';
+        // Position cleanly to the right of the jaw face so it never overlaps CHUCK JAWS
+        const rawLabel = isHex
+          ? `HEX ${L.stock_across_flats_mm.toFixed(1)}mm AF (Ø${L.stock_dia_mm.toFixed(1)} AC)`
+          : `Raw Ø${L.stock_dia_mm.toFixed(1)}mm`;
+        ctx.fillText(rawLabel, toX(jawZ1) + 6, sy - 6);
+      }
       ctx.restore();
     }
 
