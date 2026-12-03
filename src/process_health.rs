@@ -1139,11 +1139,12 @@ fn evaluate_lathe_op(
         (passes * (len / feed_mm_min) * 60.0 + 3.0).max(1.0)
     });
 
-    // Presets (Safe / Balanced / Fast) guaranteed in exact prog_unit
+    // Presets (Safe / Balanced / Fast) guaranteed in exact prog_unit, capping BOTH spindle load & deflection
     let presets = build_lathe_presets(
         &speed_gauge,
         &feed_gauge,
         doc_gauge.as_ref(),
+        doc_field_key == Some("doc"),
         is_pitch_locked,
         actual_rpm,
         ref_dia,
@@ -1153,6 +1154,9 @@ fn evaluate_lathe_op(
         tool_dia,
         mech.specific_cutting_force_n_mm2,
         machine_power_kw,
+        eff_doc_mm,
+        fpr,
+        deflection_um,
     );
 
     let (overall_status, summary_note) = synthesize_op_summary(
@@ -1704,11 +1708,13 @@ fn evaluate_milling_op(
         ((approx_dist / vf_mm_min.max(20.0)) * 60.0 + 3.0).max(1.0)
     });
 
-    // Presets (Safe / Balanced / Fast) with coupled RPM <-> Feed in mm/min!
+    // Presets (Safe / Balanced / Fast) with coupled RPM <-> Feed in mm/min, capping BOTH spindle load & deflection!
+    let cur_fz = vf_mm_min / (actual_rpm * flutes).max(1.0);
     let presets = build_milling_presets(
         &speed_gauge,
         &feed_gauge,
         doc_gauge.as_ref(),
+        doc_key == Some("step_down"),
         is_pitch_locked,
         is_hole_op,
         fam,
@@ -1720,6 +1726,9 @@ fn evaluate_milling_op(
         max_rpm,
         mech.specific_cutting_force_n_mm2,
         machine_power_kw,
+        ap_mm,
+        cur_fz,
+        deflection_um,
     );
 
     let (overall_status, summary_note) = synthesize_op_summary(
@@ -1777,6 +1786,7 @@ fn build_lathe_presets(
     speed_g: &ParamGauge,
     feed_g: &ParamGauge,
     doc_g: Option<&ParamGauge>,
+    doc_editable: bool,
     is_pitch_locked: bool,
     _actual_rpm: f64,
     ref_dia: f64,
@@ -1786,8 +1796,18 @@ fn build_lathe_presets(
     tool_dia: f64,
     kc: f64,
     machine_kw: f64,
+    cur_eff_doc_mm: f64,
+    cur_fpr: f64,
+    cur_deflection_um: f64,
 ) -> ParamPresets {
-    let make = |frac: f64, power_cap_frac: f64| -> ParamPreset {
+    let defl_per_doc_fpr = if cur_deflection_um > 1e-6 && cur_eff_doc_mm > 1e-6 && cur_fpr > 1e-6 {
+        cur_deflection_um / (cur_eff_doc_mm * cur_fpr)
+    } else {
+        0.0
+    };
+    let (warn_um, _risk_um) = deflection_thresholds(kind);
+
+    let make = |frac: f64, power_cap_frac: f64, defl_cap_frac: f64| -> ParamPreset {
         let raw_spd = lerp(speed_g.opt_min, speed_g.opt_max, frac);
         let spd = if speed_g.prog_unit == "rpm" {
             round_rpm(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
@@ -1808,20 +1828,54 @@ fn build_lathe_presets(
         };
 
         let mut doc_opt = doc_g.map(|dg| round_doc(lerp(dg.opt_min, dg.opt_max, frac)).clamp(dg.opt_min, dg.opt_max));
+        let mut clamped_for_defl = false;
 
-        // Clamp doc/feed gently if cutting power would exceed target spindle load
+        // 1) Clamp doc/feed gently if cutting power would exceed target spindle load
         if !is_pitch_locked {
             if let Some(d) = doc_opt {
-                let p = turning_geom::estimate_turning_power_kw(kc, d, fpr, eff_vc, 0.80);
-                let limit_kw = machine_kw * power_cap_frac;
-                if p > limit_kw && p > 0.01 {
-                    let ratio = (limit_kw / p).clamp(0.45, 1.0);
-                    let dg = doc_g.unwrap();
-                    let new_d = round_doc((d * ratio).max(dg.opt_min));
-                    doc_opt = Some(new_d.clamp(dg.opt_min, dg.opt_max));
-                    let p2 = turning_geom::estimate_turning_power_kw(kc, new_d, fpr, eff_vc, 0.80);
-                    if p2 > limit_kw && p2 > 0.01 {
-                        fpr = (fpr * (limit_kw / p2)).clamp(fmin_rev, fmax_rev);
+                if doc_editable {
+                    let p = turning_geom::estimate_turning_power_kw(kc, d, fpr, eff_vc, 0.80);
+                    let limit_kw = machine_kw * power_cap_frac;
+                    if p > limit_kw && p > 0.01 {
+                        let ratio = (limit_kw / p).clamp(0.45, 1.0);
+                        let dg = doc_g.unwrap();
+                        let new_d = round_doc((d * ratio).max(dg.opt_min)).clamp(dg.opt_min, dg.opt_max);
+                        doc_opt = Some(new_d);
+                        let p2 = turning_geom::estimate_turning_power_kw(kc, new_d, fpr, eff_vc, 0.80);
+                        if p2 > limit_kw && p2 > 0.01 {
+                            fpr = (fpr * (limit_kw / p2)).clamp(fmin_rev, fmax_rev);
+                        }
+                    }
+                }
+            }
+
+            // 2) Clamp doc first, then feed, if predicted beam deflection exceeds target green cap
+            if defl_per_doc_fpr > 0.0 {
+                let defl_cap = warn_um * defl_cap_frac;
+                let cur_d = if doc_editable {
+                    doc_opt.unwrap_or(cur_eff_doc_mm)
+                } else {
+                    cur_eff_doc_mm
+                };
+                if defl_per_doc_fpr * cur_d * fpr > defl_cap {
+                    clamped_for_defl = true;
+                    if doc_editable {
+                        if let Some(dg) = doc_g {
+                            let target_d = (defl_cap / (defl_per_doc_fpr * fpr.max(1e-6)))
+                                .clamp(dg.opt_min, dg.opt_max);
+                            let stepped_d = ((target_d * 20.0).floor() / 20.0).clamp(dg.opt_min, dg.opt_max);
+                            doc_opt = Some(stepped_d);
+                        }
+                    }
+                    let cur_d2 = if doc_editable {
+                        doc_opt.unwrap_or(cur_eff_doc_mm)
+                    } else {
+                        cur_eff_doc_mm
+                    };
+                    if defl_per_doc_fpr * cur_d2 * fpr > defl_cap {
+                        let target_f = (defl_cap / (defl_per_doc_fpr * cur_d2.max(1e-6)))
+                            .clamp(fmin_rev, fmax_rev);
+                        fpr = ((target_f * 200.0).floor() / 200.0).clamp(fmin_rev, fmax_rev);
                     }
                 }
             }
@@ -1830,7 +1884,14 @@ fn build_lathe_presets(
         let feed_val = if is_pitch_locked {
             feed_g.prog_value
         } else if feed_g.prog_unit == "mm/min" {
-            round_feed_min(fpr * eff_rpm)
+            if clamped_for_defl {
+                let raw_f = fpr * eff_rpm;
+                ((raw_f / 5.0).floor() * 5.0).max(fmin_rev * eff_rpm).max(5.0)
+            } else {
+                round_feed_min(fpr * eff_rpm)
+            }
+        } else if clamped_for_defl {
+            round3(fpr).clamp(fmin_rev, fmax_rev)
         } else {
             round_fpr(fpr).clamp(fmin_rev, fmax_rev)
         };
@@ -1846,9 +1907,9 @@ fn build_lathe_presets(
     };
 
     ParamPresets {
-        safe: make(0.22, 0.55),
-        balanced: make(0.50, 0.68),
-        fast: make(0.82, 0.82),
+        safe: make(0.22, 0.55, 0.72),
+        balanced: make(0.50, 0.68, 0.92),
+        fast: make(0.82, 0.82, 0.98),
     }
 }
 
@@ -1857,6 +1918,7 @@ fn build_milling_presets(
     speed_g: &ParamGauge,
     feed_g: &ParamGauge,
     doc_g: Option<&ParamGauge>,
+    step_down_editable: bool,
     is_pitch_locked: bool,
     is_hole_op: bool,
     fam: MaterialFamily,
@@ -1868,8 +1930,18 @@ fn build_milling_presets(
     max_rpm: f64,
     kc: f64,
     machine_kw: f64,
+    cur_ap_mm: f64,
+    cur_fz: f64,
+    cur_deflection_um: f64,
 ) -> ParamPresets {
-    let make = |frac: f64, power_cap_frac: f64| -> ParamPreset {
+    let defl_per_ap_fz = if !is_hole_op && cur_deflection_um > 1e-6 && cur_ap_mm > 1e-6 && cur_fz > 1e-6 {
+        cur_deflection_um / (cur_ap_mm * cur_fz)
+    } else {
+        0.0
+    };
+    let (warn_um, _risk_um) = deflection_thresholds(kind);
+
+    let make = |frac: f64, power_cap_frac: f64, defl_cap_frac: f64| -> ParamPreset {
         let raw_spd = lerp(speed_g.opt_min, speed_g.opt_max, frac);
         let spd = if speed_g.prog_unit == "rpm" {
             round_rpm(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
@@ -1897,24 +1969,69 @@ fn build_milling_presets(
         } else {
             let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
             let mut fz = lerp(fz_min, fz_max, frac);
-            if let Some(d) = doc_opt {
-                let vf = fz * eff_rpm * flutes;
-                let p = turning_geom::estimate_milling_power_kw(kc, d, ae_mm, vf, 0.80);
-                let limit_kw = machine_kw * power_cap_frac;
-                if p > limit_kw && p > 0.01 {
-                    let dg = doc_g.unwrap();
-                    let new_d = round_doc((d * (limit_kw / p)).max(dg.opt_min)).clamp(dg.opt_min, dg.opt_max);
-                    doc_opt = Some(new_d);
-                    let p2 = turning_geom::estimate_milling_power_kw(kc, new_d, ae_mm, vf, 0.80);
-                    if p2 > limit_kw && p2 > 0.01 {
-                        fz = (fz * (limit_kw / p2)).clamp(fz_min, fz_max);
+            let mut clamped_for_defl = false;
+
+            // 1) Clamp stepdown/chip load if cutting power exceeds target spindle load
+            if step_down_editable {
+                if let Some(d) = doc_opt {
+                    let vf = fz * eff_rpm * flutes;
+                    let p = turning_geom::estimate_milling_power_kw(kc, d, ae_mm, vf, 0.80);
+                    let limit_kw = machine_kw * power_cap_frac;
+                    if p > limit_kw && p > 0.01 {
+                        let dg = doc_g.unwrap();
+                        let new_d = round_doc((d * (limit_kw / p)).max(dg.opt_min)).clamp(dg.opt_min, dg.opt_max);
+                        doc_opt = Some(new_d);
+                        let p2 = turning_geom::estimate_milling_power_kw(kc, new_d, ae_mm, vf, 0.80);
+                        if p2 > limit_kw && p2 > 0.01 {
+                            fz = (fz * (limit_kw / p2)).clamp(fz_min, fz_max);
+                        }
                     }
                 }
             }
+
+            // 2) Clamp stepdown first, then chip load (feed), if predicted tool deflection exceeds green cap
+            if defl_per_ap_fz > 0.0 {
+                let defl_cap = warn_um * defl_cap_frac;
+                let cur_d = if step_down_editable {
+                    doc_opt.unwrap_or(cur_ap_mm)
+                } else {
+                    cur_ap_mm
+                };
+                if defl_per_ap_fz * cur_d * fz > defl_cap {
+                    clamped_for_defl = true;
+                    if step_down_editable {
+                        if let Some(dg) = doc_g {
+                            let target_d = (defl_cap / (defl_per_ap_fz * fz.max(1e-6)))
+                                .clamp(dg.opt_min, dg.opt_max);
+                            let stepped_d = ((target_d * 20.0).floor() / 20.0).clamp(dg.opt_min, dg.opt_max);
+                            doc_opt = Some(stepped_d);
+                        }
+                    }
+                    let cur_d2 = if step_down_editable {
+                        doc_opt.unwrap_or(cur_ap_mm)
+                    } else {
+                        cur_ap_mm
+                    };
+                    if defl_per_ap_fz * cur_d2 * fz > defl_cap {
+                        let target_fz = (defl_cap / (defl_per_ap_fz * cur_d2.max(1e-6)))
+                            .clamp(fz_min, fz_max);
+                        fz = ((target_fz * 1000.0).floor() / 1000.0).clamp(fz_min, fz_max);
+                    }
+                }
+            }
+
             match feed_g.prog_unit.as_str() {
                 "mm/tooth" => round3(fz).clamp(fz_min, fz_max),
                 "mm/rev" => round3(fz * flutes),
-                _ => round_feed_min(fz * eff_rpm * flutes),
+                _ => {
+                    let raw_vf = fz * eff_rpm * flutes;
+                    if clamped_for_defl {
+                        let min_vf = fz_min * eff_rpm * flutes;
+                        ((raw_vf / 5.0).floor() * 5.0).max(min_vf).max(10.0)
+                    } else {
+                        round_feed_min(raw_vf)
+                    }
+                }
             }
         };
 
@@ -1933,9 +2050,9 @@ fn build_milling_presets(
     };
 
     ParamPresets {
-        safe: make(0.22, 0.55),
-        balanced: make(0.50, 0.68),
-        fast: make(0.82, 0.82),
+        safe: make(0.22, 0.55, 0.72),
+        balanced: make(0.50, 0.68, 0.92),
+        fast: make(0.82, 0.82, 0.98),
     }
 }
 

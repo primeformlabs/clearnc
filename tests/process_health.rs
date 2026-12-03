@@ -511,3 +511,212 @@ setup "Op 1" {
     );
     assert_eq!(turn_op.deflection_status, "optimal");
 }
+
+#[test]
+fn lathe_autotune_presets_clamp_doc_and_feed_into_green_deflection() {
+    // Ø24mm AL6061-T6 shaft cantilevered 115mm: at heavy-but-green DOC=3.0mm & feed=0.30mm/rev,
+    // all 3 gauges are green yet deflection exceeds 25 µm.
+    // Applying the Balanced (and Safe) preset must dial down DOC/feed to bring deflection into green!
+    let make_src = |speed: f64, feed: f64, doc: f64| {
+        format!(
+            r#"
+clearnc v1
+
+program "Deflection_Autotune_Lathe" {{
+  flavor:   lathe
+  units:    metric
+  material: "AL6061-T6"
+}}
+
+stock {{
+  form:      round_bar
+  dia:       30mm
+  stick_out: 115mm
+}}
+
+tools {{
+  tool t01 {{ type: od_turn, insert: "CNMG120404", hand: right, nose_rad: 0.4mm, approach: 95deg }}
+}}
+
+profile od_main (side: od) {{
+  start dia 0mm, z 0mm
+  line  dia 24mm, z 0mm
+  line  dia 24mm, z -90mm
+}}
+
+setup "Op 1" {{
+  workholding {{
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -115mm
+  }}
+  datum {{ origin: "Z0 front face" }}
+  safety {{
+    max_spindle: 3500rpm
+    safe_index:  (dia 140mm, z 60mm)
+  }}
+
+  step "S1 - Rough OD" {{
+    turn_rough {{
+      tool:      t01
+      profile:   od_main
+      doc:       {doc}mm
+      leave_dia: 0.4mm
+      feed:      {feed}mm/rev
+      speed:     {speed}m/min
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    let res1 = compile_program(&make_src(350.0, 0.30, 3.0), Some("syntec_22ta"), None, Some(1001));
+    assert!(res1.ok, "initial program failed: {:?}", res1.validation.diagnostics);
+    let op1 = res1
+        .process_health
+        .expect("health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "turn_rough")
+        .expect("turn_rough");
+
+    assert_eq!(op1.speed.status, "optimal");
+    assert_eq!(op1.feed.status, "optimal");
+    assert_eq!(op1.doc.as_ref().unwrap().status, "optimal");
+    assert!(
+        op1.deflection_um > 25.0,
+        "Initial heavy green cut should trigger deflection caution/risk (>25 µm), got {} µm",
+        op1.deflection_um
+    );
+    assert_ne!(op1.overall_status, "optimal");
+
+    // Apply Balanced preset (same as clicking Auto-Tune -> Balanced) and recompile
+    let bal = &op1.presets.balanced;
+    let res2 = compile_program(
+        &make_src(bal.speed, bal.feed, bal.doc.unwrap()),
+        Some("syntec_22ta"),
+        None,
+        Some(1001),
+    );
+    assert!(res2.ok, "tuned program failed: {:?}", res2.validation.diagnostics);
+    let op2 = res2
+        .process_health
+        .expect("health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "turn_rough")
+        .expect("turn_rough");
+
+    assert!(
+        op2.deflection_um <= 25.0,
+        "Balanced Auto-Tune preset must reduce lathe deflection into green (<= 25 µm), got {} µm (doc={}, feed={})",
+        op2.deflection_um, bal.doc.unwrap(), bal.feed
+    );
+    assert_eq!(op2.deflection_status, "optimal");
+    assert_eq!(op2.overall_status, "optimal", "Tuned op should be fully green: {}", op2.summary_note);
+}
+
+#[test]
+fn milling_autotune_presets_clamp_stepdown_and_feed_into_green_deflection() {
+    // Long-reach Ø8mm carbide endmill (reach 44mm) pocketing Mild Steel:
+    // at green upper-end step_down=5.0mm & feed=1200mm/min, deflection exceeds 25 µm.
+    // Balanced preset must dial back step_down/feed into green deflection!
+    let make_src = |speed: f64, feed: f64, step_down: f64| {
+        format!(
+            r#"
+clearnc v1
+
+program "Deflection_Autotune_Mill" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "1018 Mild Steel"
+}}
+
+stock {{
+  form: block
+  size: (100mm, 80mm, 30mm)
+}}
+
+tools {{
+  tool em8 {{ type: flat_end_mill, dia: 8mm, flutes: 4, flute_len: 24mm, reach: 44mm }}
+}}
+
+contour main_pocket {{
+  rect center: (0mm, 0mm), size: (40mm, 30mm), corner_rad: 6mm
+}}
+
+setup "Op 1" (axis: +Z) {{
+  workholding {{
+    type:      vise
+    grip_z:    10mm
+    jaw_top_z: -20mm
+  }}
+  datum {{
+    x_zero: stock_center
+    y_zero: stock_center
+    z_zero: finished_top_face
+  }}
+  safety {{
+    clearance_z: 30mm
+    retract_z:   5mm
+    max_spindle: 10000rpm
+  }}
+
+  step "S1 - Pocket" {{
+    pocket {{
+      tool:      em8
+      contour:   main_pocket
+      z_top:     0mm
+      depth:     12mm
+      step_down: {step_down}mm
+      step_over: 45%
+      feed:      {feed}mm/min
+      speed:     {speed}rpm
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    let res1 = compile_program(&make_src(5500.0, 1200.0, 5.0), Some("mitsubishi_m80"), None, Some(1001));
+    assert!(res1.ok, "initial mill program failed: {:?}", res1.validation.diagnostics);
+    let op1 = res1
+        .process_health
+        .expect("health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "pocket")
+        .expect("pocket");
+
+    assert!(
+        op1.deflection_um > 25.0,
+        "Initial long-reach steel pocket cut should trigger deflection (>25 µm), got {} µm",
+        op1.deflection_um
+    );
+
+    let bal = &op1.presets.balanced;
+    let res2 = compile_program(
+        &make_src(bal.speed, bal.feed, bal.doc.unwrap()),
+        Some("mitsubishi_m80"),
+        None,
+        Some(1001),
+    );
+    assert!(res2.ok, "tuned mill program failed: {:?}", res2.validation.diagnostics);
+    let op2 = res2
+        .process_health
+        .expect("health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "pocket")
+        .expect("pocket");
+
+    assert!(
+        op2.deflection_um <= 25.0,
+        "Balanced Auto-Tune preset must reduce endmill deflection into green (<= 25 µm), got {} µm (step_down={}, feed={})",
+        op2.deflection_um, bal.doc.unwrap(), bal.feed
+    );
+    assert_eq!(op2.deflection_status, "optimal");
+    assert_eq!(op2.overall_status, "optimal", "Tuned mill op should be fully green: {}", op2.summary_note);
+}
