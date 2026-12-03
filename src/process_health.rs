@@ -1,0 +1,2311 @@
+//! Physics-backed Process Health & Parameter Tuner engine for ClearNC Studio.
+//!
+//! Evaluates material-aware cutting windows (Vc, chip load / feed, DOC / stepdown),
+//! coupled spindle power & load %, Euler-Bernoulli workpiece/tool deflection (µm),
+//! material removal rate (MRR), per-operation cycle time, and Safe/Balanced/Fast presets
+//! across Lathe, 3-Axis Mill, 5-Axis Mill, and Mill-Turn programs.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup};
+use crate::machines::MachineProfile;
+use crate::motion::MotionPlan;
+use crate::turning_geom;
+use crate::units::Dimension;
+
+// ============================================================================
+// Public JSON Report Types
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParamGauge {
+    pub label: String,
+    pub unit: String,
+    pub prog_value: f64,
+    pub prog_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_vc_m_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_rpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_fz_mm_tooth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_text: Option<String>,
+    pub opt_min: f64,
+    pub opt_max: f64,
+    pub scale_min: f64,
+    pub scale_max: f64,
+    /// `"optimal"` | `"low"` | `"high"` | `"risk"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParamPreset {
+    pub speed: f64,
+    pub speed_unit: String,
+    pub feed: f64,
+    pub feed_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_unit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParamPresets {
+    pub safe: ParamPreset,
+    pub balanced: ParamPreset,
+    pub fast: ParamPreset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditableFields {
+    pub speed_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessHealthOp {
+    pub setup_index: usize,
+    pub setup_title: String,
+    pub step_index: usize,
+    pub step_title: String,
+    pub op_kind: String,
+    pub tool_name: String,
+    pub tool_summary: String,
+    pub source_line: usize,
+    pub op_index: usize,
+    pub speed: ParamGauge,
+    pub feed: ParamGauge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<ParamGauge>,
+    pub spindle_load_pct: f64,
+    pub power_kw: f64,
+    pub machine_power_kw: f64,
+    pub cutting_force_n: f64,
+    pub deflection_um: f64,
+    /// `"optimal"` (<= 25 µm) | `"caution"` (25–50 µm) | `"risk"` (> 50 µm)
+    pub deflection_status: String,
+    pub mrr_cm3_min: f64,
+    pub est_cycle_s: f64,
+    /// `"optimal"` | `"caution"` | `"risk"`
+    pub overall_status: String,
+    pub summary_note: String,
+    pub presets: ParamPresets,
+    pub editable_fields: EditableFields,
+    pub is_milling: bool,
+    pub work_hardening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flutes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nose_rad_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessHealthReport {
+    pub flavor: String,
+    pub material_input: String,
+    pub material_family: String,
+    pub machine_name: String,
+    pub machine_power_kw: f64,
+    /// `"optimal"` | `"caution"` | `"risk"`
+    pub overall_status: String,
+    pub optimal_count: usize,
+    pub caution_count: usize,
+    pub risk_count: usize,
+    pub total_cycle_s: f64,
+    pub peak_load_pct: f64,
+    pub peak_deflection_um: f64,
+    pub ops: Vec<ProcessHealthOp>,
+}
+
+// ============================================================================
+// Material Families & Shop-Floor Operating Windows
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterialFamily {
+    Aluminum,
+    Stainless,
+    MildSteel,
+    AlloySteel,
+    Titanium,
+    BrassCopper,
+    CastIron,
+    Polymer,
+}
+
+impl MaterialFamily {
+    fn from_mechanics_name(name: &str) -> Self {
+        match name {
+            "Aluminum Alloy" => Self::Aluminum,
+            "Stainless Steel" => Self::Stainless,
+            "Alloy Steel" => Self::AlloySteel,
+            "Titanium Alloy (Ti-6Al-4V)" => Self::Titanium,
+            "Brass / Copper Alloy" => Self::BrassCopper,
+            "Cast Iron" => Self::CastIron,
+            "Engineering Polymer (Acetal/Delrin)" => Self::Polymer,
+            _ => Self::MildSteel,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Aluminum => "Aluminum Alloy",
+            Self::Stainless => "Stainless Steel",
+            Self::MildSteel => "Mild / Carbon Steel",
+            Self::AlloySteel => "Alloy Steel",
+            Self::Titanium => "Titanium",
+            Self::BrassCopper => "Brass / Copper / Bronze",
+            Self::CastIron => "Cast Iron",
+            Self::Polymer => "Engineering Polymer",
+        }
+    }
+
+    fn work_hardening(self) -> bool {
+        matches!(self, Self::Stainless | Self::Titanium)
+    }
+
+    /// Lathe coated-carbide (and HSS for center_drill/tap) cutting speed windows `(opt_min, opt_max)` in m/min.
+    fn lathe_vc_window(self, op_kind: &str, is_hss: bool) -> (f64, f64) {
+        let base = match (self, op_kind) {
+            // Aluminum Alloy (6061/7075/2024)
+            (Self::Aluminum, "turn_finish" | "bore_finish") => (240.0, 620.0),
+            (Self::Aluminum, "bore_rough") => (180.0, 450.0),
+            (Self::Aluminum, "face" | "back_face" | "turn_rough") => (200.0, 550.0),
+            (Self::Aluminum, "groove") => (140.0, 320.0),
+            (Self::Aluminum, "part_off") => (130.0, 280.0),
+            (Self::Aluminum, "thread") => (70.0, 190.0),
+            (Self::Aluminum, "center_drill") => (25.0, 55.0),
+            (Self::Aluminum, "drill") => (55.0, 160.0),
+            (Self::Aluminum, "ream") => (25.0, 65.0),
+            (Self::Aluminum, "tap") => (10.0, 28.0),
+
+            // Stainless Steel (304/316/17-4 — work-hardening sensitive)
+            (Self::Stainless, "turn_finish" | "bore_finish") => (130.0, 210.0),
+            (Self::Stainless, "bore_rough") => (90.0, 155.0),
+            (Self::Stainless, "face" | "back_face" | "turn_rough") => (110.0, 185.0),
+            (Self::Stainless, "groove") => (70.0, 115.0),
+            (Self::Stainless, "part_off") => (65.0, 95.0),
+            (Self::Stainless, "thread") => (40.0, 90.0),
+            (Self::Stainless, "center_drill") => (10.0, 18.0),
+            (Self::Stainless, "drill") => (25.0, 65.0),
+            (Self::Stainless, "ream") => (8.0, 18.0),
+            (Self::Stainless, "tap") => (4.0, 10.0),
+
+            // Mild / Carbon Steel (EN8/1018/1045)
+            (Self::MildSteel, "turn_finish" | "bore_finish") => (175.0, 300.0),
+            (Self::MildSteel, "bore_rough") => (120.0, 215.0),
+            (Self::MildSteel, "face" | "back_face" | "turn_rough") => (145.0, 260.0),
+            (Self::MildSteel, "groove") => (90.0, 160.0),
+            (Self::MildSteel, "part_off") => (85.0, 150.0),
+            (Self::MildSteel, "thread") => (50.0, 120.0),
+            (Self::MildSteel, "center_drill") => (16.0, 30.0),
+            (Self::MildSteel, "drill") => (38.0, 95.0),
+            (Self::MildSteel, "ream") => (12.0, 28.0),
+            (Self::MildSteel, "tap") => (6.0, 15.0),
+
+            // Alloy Steel (4140/4340)
+            (Self::AlloySteel, "turn_finish" | "bore_finish") => (155.0, 265.0),
+            (Self::AlloySteel, "bore_rough") => (105.0, 185.0),
+            (Self::AlloySteel, "face" | "back_face" | "turn_rough") => (130.0, 225.0),
+            (Self::AlloySteel, "groove") => (80.0, 145.0),
+            (Self::AlloySteel, "part_off") => (75.0, 135.0),
+            (Self::AlloySteel, "thread") => (45.0, 110.0),
+            (Self::AlloySteel, "center_drill") => (14.0, 25.0),
+            (Self::AlloySteel, "drill") => (30.0, 80.0),
+            (Self::AlloySteel, "ream") => (10.0, 22.0),
+            (Self::AlloySteel, "tap") => (5.0, 12.0),
+
+            // Titanium (Ti-6Al-4V — heat & work-hardening sensitive)
+            (Self::Titanium, "turn_finish" | "bore_finish") => (48.0, 88.0),
+            (Self::Titanium, "bore_rough") => (35.0, 65.0),
+            (Self::Titanium, "face" | "back_face" | "turn_rough") => (40.0, 75.0),
+            (Self::Titanium, "groove") => (25.0, 50.0),
+            (Self::Titanium, "part_off") => (25.0, 48.0),
+            (Self::Titanium, "thread") => (18.0, 45.0),
+            (Self::Titanium, "center_drill") => (6.0, 12.0),
+            (Self::Titanium, "drill") => (12.0, 30.0),
+            (Self::Titanium, "ream") => (5.0, 12.0),
+            (Self::Titanium, "tap") => (3.0, 7.0),
+
+            // Brass / Copper / Bronze
+            (Self::BrassCopper, "turn_finish" | "bore_finish") => (200.0, 480.0),
+            (Self::BrassCopper, "bore_rough") => (150.0, 350.0),
+            (Self::BrassCopper, "face" | "back_face" | "turn_rough") => (170.0, 420.0),
+            (Self::BrassCopper, "groove") => (115.0, 260.0),
+            (Self::BrassCopper, "part_off") => (105.0, 240.0),
+            (Self::BrassCopper, "thread") => (65.0, 170.0),
+            (Self::BrassCopper, "center_drill") => (22.0, 45.0),
+            (Self::BrassCopper, "drill") => (50.0, 135.0),
+            (Self::BrassCopper, "ream") => (20.0, 52.0),
+            (Self::BrassCopper, "tap") => (10.0, 25.0),
+
+            // Cast Iron
+            (Self::CastIron, "turn_finish" | "bore_finish") => (165.0, 280.0),
+            (Self::CastIron, "bore_rough") => (115.0, 200.0),
+            (Self::CastIron, "face" | "back_face" | "turn_rough") => (135.0, 240.0),
+            (Self::CastIron, "groove") => (85.0, 150.0),
+            (Self::CastIron, "part_off") => (80.0, 140.0),
+            (Self::CastIron, "thread") => (45.0, 110.0),
+            (Self::CastIron, "center_drill") => (15.0, 28.0),
+            (Self::CastIron, "drill") => (35.0, 85.0),
+            (Self::CastIron, "ream") => (12.0, 26.0),
+            (Self::CastIron, "tap") => (6.0, 14.0),
+
+            // Engineering Polymer (Delrin/Acetal/Nylon/PEEK)
+            (Self::Polymer, "turn_finish" | "bore_finish") => (170.0, 460.0),
+            (Self::Polymer, "bore_rough") => (120.0, 320.0),
+            (Self::Polymer, "face" | "back_face" | "turn_rough") => (145.0, 390.0),
+            (Self::Polymer, "groove") => (95.0, 240.0),
+            (Self::Polymer, "part_off") => (85.0, 220.0),
+            (Self::Polymer, "thread") => (55.0, 150.0),
+            (Self::Polymer, "center_drill") => (20.0, 45.0),
+            (Self::Polymer, "drill") => (42.0, 120.0),
+            (Self::Polymer, "ream") => (18.0, 48.0),
+            (Self::Polymer, "tap") => (8.0, 22.0),
+
+            _ => (120.0, 220.0),
+        };
+        if is_hss && !matches!(op_kind, "center_drill" | "tap" | "ream") {
+            (base.0 * 0.35, base.1 * 0.40)
+        } else {
+            base
+        }
+    }
+
+    /// Lathe feed window `(opt_min, opt_max)` in mm/rev.
+    fn lathe_feed_window(self, op_kind: &str, tool_dia_mm: f64) -> (f64, f64) {
+        let d = tool_dia_mm.max(1.0);
+        match op_kind {
+            "center_drill" => match self {
+                Self::Stainless | Self::Titanium => (
+                    (0.0095 * d).clamp(0.015, 0.08),
+                    (0.0175 * d).clamp(0.030, 0.14),
+                ),
+                Self::MildSteel | Self::AlloySteel | Self::CastIron => (
+                    (0.011 * d).clamp(0.02, 0.10),
+                    (0.022 * d).clamp(0.04, 0.18),
+                ),
+                _ => (
+                    (0.014 * d).clamp(0.025, 0.12),
+                    (0.028 * d).clamp(0.05, 0.22),
+                ),
+            },
+            "drill" => match self {
+                Self::Stainless | Self::Titanium => (
+                    (0.008 * d).clamp(0.03, 0.18),
+                    (0.018 * d).clamp(0.07, 0.32),
+                ),
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (
+                    (0.012 * d).clamp(0.05, 0.25),
+                    (0.030 * d).clamp(0.12, 0.48),
+                ),
+                _ => (
+                    (0.010 * d).clamp(0.04, 0.22),
+                    (0.024 * d).clamp(0.09, 0.38),
+                ),
+            },
+            "ream" => (
+                (0.015 * d).clamp(0.08, 0.25),
+                (0.035 * d).clamp(0.18, 0.48),
+            ),
+            "turn_rough" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.18, 0.42),
+                Self::Stainless => (0.15, 0.28),
+                Self::Titanium => (0.12, 0.24),
+                _ => (0.18, 0.35),
+            },
+            "face" | "back_face" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.14, 0.34),
+                Self::Stainless => (0.12, 0.24),
+                Self::Titanium => (0.10, 0.20),
+                _ => (0.14, 0.28),
+            },
+            "turn_finish" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.08, 0.20),
+                Self::Stainless | Self::Titanium => (0.06, 0.14),
+                _ => (0.07, 0.16),
+            },
+            "bore_rough" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.14, 0.30),
+                Self::Stainless | Self::Titanium => (0.10, 0.20),
+                _ => (0.12, 0.24),
+            },
+            "bore_finish" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.06, 0.16),
+                Self::Stainless | Self::Titanium => (0.05, 0.12),
+                _ => (0.06, 0.14),
+            },
+            "groove" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.06, 0.16),
+                Self::Stainless | Self::Titanium => (0.04, 0.10),
+                _ => (0.05, 0.12),
+            },
+            "part_off" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.06, 0.16),
+                Self::Stainless | Self::Titanium => (0.04, 0.10),
+                _ => (0.05, 0.12),
+            },
+            _ => (0.08, 0.22),
+        }
+    }
+
+    /// Lathe DOC window `(opt_min, opt_max)` in mm.
+    fn lathe_doc_window(self, op_kind: &str, nose_rad_mm: f64) -> (f64, f64) {
+        let nr = nose_rad_mm.max(0.2);
+        match op_kind {
+            "turn_rough" => {
+                let min_doc = if self.work_hardening() {
+                    (nr * 1.15).max(0.85)
+                } else {
+                    (nr * 0.9).max(0.75)
+                };
+                let max_doc: f64 = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => 4.0,
+                    Self::Stainless => 2.5,
+                    Self::Titanium => 2.0,
+                    Self::AlloySteel => 2.8,
+                    _ => 3.2,
+                };
+                (min_doc, max_doc.max(min_doc + 0.6))
+            }
+            "face" | "back_face" => {
+                let min_doc = if self.work_hardening() {
+                    (nr * 0.95).max(0.6)
+                } else {
+                    0.5
+                };
+                let max_doc: f64 = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => 3.0,
+                    Self::Stainless | Self::Titanium => 2.0,
+                    _ => 2.5,
+                };
+                (min_doc, max_doc.max(min_doc + 0.5))
+            }
+            "bore_rough" => {
+                let min_doc = if self.work_hardening() {
+                    (nr * 1.0).max(0.6)
+                } else {
+                    0.5
+                };
+                let max_doc: f64 = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => 2.5,
+                    Self::Stainless | Self::Titanium => 1.5,
+                    _ => 2.0,
+                };
+                (min_doc, max_doc.max(min_doc + 0.4))
+            }
+            "groove" => (0.8, 3.0),
+            "drill" => (2.0, 12.0),
+            _ => (0.5, 2.5),
+        }
+    }
+
+    /// Milling carbide surface speed windows `(opt_min, opt_max)` in m/min.
+    fn mill_vc_window(self, op_kind: &str, is_hss: bool) -> (f64, f64) {
+        let base = match (self, op_kind) {
+            // Aluminum Alloy
+            (Self::Aluminum, "face_mill") => (220.0, 750.0),
+            (Self::Aluminum, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (55.0, 180.0),
+            (Self::Aluminum, "ream" | "bore") => (25.0, 70.0),
+            (Self::Aluminum, "tap") => (10.0, 30.0),
+            (Self::Aluminum, "chamfer" | "edge_break") => (110.0, 420.0),
+            (Self::Aluminum, _) => (140.0, 480.0),
+
+            // Stainless Steel
+            (Self::Stainless, "face_mill") => (85.0, 165.0),
+            (Self::Stainless, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (25.0, 65.0),
+            (Self::Stainless, "ream" | "bore") => (8.0, 20.0),
+            (Self::Stainless, "tap") => (4.0, 10.0),
+            (Self::Stainless, "chamfer" | "edge_break") => (55.0, 135.0),
+            (Self::Stainless, _) => (60.0, 125.0),
+
+            // Mild / Carbon Steel
+            (Self::MildSteel, "face_mill") => (125.0, 250.0),
+            (Self::MildSteel, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (38.0, 95.0),
+            (Self::MildSteel, "ream" | "bore") => (12.0, 28.0),
+            (Self::MildSteel, "tap") => (6.0, 15.0),
+            (Self::MildSteel, "chamfer" | "edge_break") => (85.0, 190.0),
+            (Self::MildSteel, _) => (90.0, 190.0),
+
+            // Alloy Steel
+            (Self::AlloySteel, "face_mill") => (100.0, 210.0),
+            (Self::AlloySteel, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (30.0, 80.0),
+            (Self::AlloySteel, "ream" | "bore") => (10.0, 24.0),
+            (Self::AlloySteel, "tap") => (5.0, 12.0),
+            (Self::AlloySteel, "chamfer" | "edge_break") => (70.0, 160.0),
+            (Self::AlloySteel, _) => (75.0, 155.0),
+
+            // Titanium
+            (Self::Titanium, "face_mill") => (38.0, 85.0),
+            (Self::Titanium, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (12.0, 30.0),
+            (Self::Titanium, "ream" | "bore") => (5.0, 12.0),
+            (Self::Titanium, "tap") => (3.0, 7.0),
+            (Self::Titanium, "chamfer" | "edge_break") => (28.0, 68.0),
+            (Self::Titanium, _) => (30.0, 65.0),
+
+            // Brass / Copper / Bronze
+            (Self::BrassCopper, "face_mill") => (190.0, 560.0),
+            (Self::BrassCopper, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (50.0, 145.0),
+            (Self::BrassCopper, "ream" | "bore") => (20.0, 55.0),
+            (Self::BrassCopper, "tap") => (10.0, 25.0),
+            (Self::BrassCopper, "chamfer" | "edge_break") => (110.0, 360.0),
+            (Self::BrassCopper, _) => (130.0, 380.0),
+
+            // Cast Iron
+            (Self::CastIron, "face_mill") => (110.0, 230.0),
+            (Self::CastIron, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (35.0, 85.0),
+            (Self::CastIron, "ream" | "bore") => (12.0, 26.0),
+            (Self::CastIron, "tap") => (6.0, 14.0),
+            (Self::CastIron, "chamfer" | "edge_break") => (80.0, 180.0),
+            (Self::CastIron, _) => (85.0, 175.0),
+
+            // Engineering Polymer
+            (Self::Polymer, "face_mill") => (150.0, 520.0),
+            (Self::Polymer, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (40.0, 130.0),
+            (Self::Polymer, "ream" | "bore") => (18.0, 50.0),
+            (Self::Polymer, "tap") => (8.0, 22.0),
+            (Self::Polymer, "chamfer" | "edge_break") => (95.0, 360.0),
+            (Self::Polymer, _) => (115.0, 380.0),
+        };
+        if is_hss && !matches!(op_kind, "tap" | "ream") {
+            (base.0 * 0.35, base.1 * 0.42)
+        } else {
+            base
+        }
+    }
+
+    /// Milling chip-load window `(fz_min, fz_max)` in mm/tooth for rotating cutters.
+    fn mill_fz_window(self, op_kind: &str, tdia_mm: f64) -> (f64, f64) {
+        let d = tdia_mm.max(1.0);
+        if op_kind == "face_mill" {
+            return match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.05, 0.18),
+                Self::Stainless | Self::Titanium => (0.05, 0.12),
+                Self::AlloySteel => (0.05, 0.14),
+                _ => (0.06, 0.16),
+            };
+        }
+        let is_finish = matches!(
+            op_kind,
+            "profile_outside" | "profile_inside" | "surface_finish" | "chamfer" | "edge_break"
+        );
+        let (r_min, r_max) = match self {
+            Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.0035, 0.012),
+            Self::Stainless => (0.0028, 0.0070),
+            Self::Titanium => (0.0025, 0.0060),
+            Self::AlloySteel => (0.0025, 0.0075),
+            _ => (0.0030, 0.0090),
+        };
+        let scale = if is_finish { 0.80 } else { 1.0 };
+        let f_min = (r_min * d * scale).clamp(0.015, 0.08);
+        let f_max = (r_max * d * scale).clamp(f_min + 0.025, 0.18);
+        (f_min, f_max)
+    }
+
+    /// Milling axial stepdown `ap` window `(opt_min, opt_max)` in mm.
+    fn mill_ap_window(self, op_kind: &str, tdia_mm: f64) -> (f64, f64) {
+        let d = tdia_mm.max(1.0);
+        match op_kind {
+            "face_mill" => match self {
+                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.5, 4.0),
+                Self::Stainless | Self::Titanium => (0.4, 2.0),
+                _ => (0.5, 3.0),
+            },
+            "slot" | "keyway" => {
+                let (kmin, kmax) = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.15, 0.85),
+                    Self::Stainless | Self::Titanium => (0.12, 0.45),
+                    _ => (0.15, 0.65),
+                };
+                ((kmin * d).max(0.4), (kmax * d).max(1.2))
+            }
+            "profile_outside" | "profile_inside" | "surface_finish" | "mill_flat" | "polygon" => {
+                let (kmin, kmax) = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.20, 2.2),
+                    Self::Stainless | Self::Titanium => (0.15, 1.25),
+                    _ => (0.20, 1.6),
+                };
+                ((kmin * d).max(0.5), (kmax * d).max(2.0))
+            }
+            _ => {
+                // pocket, rest_pocket, level_rough
+                let (kmin, kmax) = match self {
+                    Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.15, 1.0),
+                    Self::Stainless | Self::Titanium => (0.12, 0.55),
+                    _ => (0.15, 0.75),
+                };
+                ((kmin * d).max(0.5), (kmax * d).max(1.5))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Main Public Entry Point
+// ============================================================================
+
+/// Evaluate process health, physics loads, operating windows, and presets across a compiled program.
+pub fn evaluate_process_health(
+    prog: &ExpandedProgram,
+    machine: Option<&MachineProfile>,
+    plan: Option<&MotionPlan>,
+) -> ProcessHealthReport {
+    let mech = turning_geom::material_mechanics(&prog.material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    let is_lathe_flavor = prog.flavor == "lathe";
+    let default_kw = if is_lathe_flavor { 11.0 } else { 15.0 };
+    let machine_power_kw = q_val(prog.machine.get("spindle_power_kw"), &[Dimension::Count])
+        .unwrap_or_else(|| machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(default_kw));
+    let machine_name = machine
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| match prog.flavor.as_str() {
+            "lathe" => "Default CNC Lathe".into(),
+            "mill_5axis" => "Default 5-Axis Mill".into(),
+            "mill_turn" => "Default Mill-Turn Center".into(),
+            _ => "Default 3-Axis VMC".into(),
+        });
+
+    let machine_max_rpm: f64 = machine
+        .map(|m| m.kinematics.max_spindle_rpm as f64)
+        .filter(|&r| r > 100.0)
+        .unwrap_or(if is_lathe_flavor { 4000.0 } else { 12000.0 });
+
+    let (op_times_by_line, op_times_by_step) = match plan {
+        Some(p) => estimate_op_cycle_times(p, 15000.0, 6.0),
+        None => (HashMap::new(), HashMap::new()),
+    };
+
+    let mut ops: Vec<ProcessHealthOp> = Vec::new();
+    let mut seen_keys: HashMap<(usize, usize, String, usize, String), usize> = HashMap::new();
+
+    for setup in &prog.setups {
+        let mut lathe_ctx = LatheSetupContext::from_setup(prog, setup);
+        let setup_max_rpm = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed])
+            .unwrap_or(machine_max_rpm)
+            .min(machine_max_rpm);
+
+        for step in &setup.steps {
+            for op in &step.ops {
+                // Track live tailstock state across ops in lathe / mill-turn setups
+                if op.kind == "tailstock" {
+                    if let Some(act) = op.fields.get("action").and_then(EvalVal::as_str) {
+                        match act {
+                            "engage" | "advance" | "in" => lathe_ctx.tailstock_active = true,
+                            "retract" | "out" => lathe_ctx.tailstock_active = false,
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if matches!(
+                    op.kind.as_str(),
+                    "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum"
+                        | "raw_toolpath" | "sampled_5axis" | "sub_spindle_transfer" | "bar_pull"
+                ) {
+                    continue;
+                }
+
+                let tool_name = op
+                    .fields
+                    .get("tool")
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let dedup_key = (
+                    setup.index,
+                    step.index,
+                    op.kind.clone(),
+                    op.span.line,
+                    tool_name.clone(),
+                );
+                if seen_keys.contains_key(&dedup_key) {
+                    // Already evaluated this source operation (e.g., expanded via mirror/bolt_circle/repeat)
+                    continue;
+                }
+
+                // Track roughing allowance so following turn_finish / bore_finish knows its DOC
+                if op.kind == "turn_rough" {
+                    if let Some(ld) = q_val(op.fields.get("leave_dia"), &[Dimension::Length, Dimension::Diameter]) {
+                        lathe_ctx.last_od_leave_rad = Some((ld * 0.5).max(0.05));
+                    }
+                } else if op.kind == "bore_rough" {
+                    if let Some(ld) = q_val(op.fields.get("leave_dia"), &[Dimension::Length, Dimension::Diameter]) {
+                        lathe_ctx.last_id_leave_rad = Some((ld * 0.5).max(0.05));
+                    }
+                }
+
+                let tool = prog.tools.get(&tool_name);
+                let is_milling_op = classify_is_milling_op(&prog.flavor, &op.kind, tool);
+
+                let plan_cycle_s = op_times_by_line
+                    .get(&(setup.index, step.index, op.kind.clone(), op.span.line))
+                    .copied()
+                    .or_else(|| {
+                        op_times_by_step
+                            .get(&(setup.index, step.index, op.kind.clone()))
+                            .copied()
+                    });
+
+                let evaluated = if is_milling_op {
+                    evaluate_milling_op(
+                        prog,
+                        setup,
+                        step.index,
+                        &step.title,
+                        op,
+                        &tool_name,
+                        tool,
+                        fam,
+                        &mech,
+                        machine_power_kw,
+                        setup_max_rpm,
+                        plan_cycle_s,
+                    )
+                } else {
+                    evaluate_lathe_op(
+                        prog,
+                        setup,
+                        &lathe_ctx,
+                        step.index,
+                        &step.title,
+                        op,
+                        &tool_name,
+                        tool,
+                        fam,
+                        &mech,
+                        machine_power_kw,
+                        setup_max_rpm,
+                        plan_cycle_s,
+                    )
+                };
+
+                if let Some(health_op) = evaluated {
+                    let idx = ops.len();
+                    seen_keys.insert(dedup_key, idx);
+                    ops.push(health_op);
+                }
+            }
+        }
+    }
+
+    let optimal_count = ops.iter().filter(|o| o.overall_status == "optimal").count();
+    let caution_count = ops.iter().filter(|o| o.overall_status == "caution").count();
+    let risk_count = ops.iter().filter(|o| o.overall_status == "risk").count();
+
+    let overall_status = if risk_count > 0 {
+        "risk"
+    } else if caution_count > 0 {
+        "caution"
+    } else {
+        "optimal"
+    }
+    .to_string();
+
+    let peak_load_pct = ops
+        .iter()
+        .map(|o| o.spindle_load_pct)
+        .fold(0.0_f64, f64::max);
+    let peak_deflection_um = ops
+        .iter()
+        .map(|o| o.deflection_um)
+        .fold(0.0_f64, f64::max);
+
+    let total_cycle_s = plan
+        .map(|p| p.estimate_cycle_seconds(15000.0, 6.0))
+        .unwrap_or_else(|| ops.iter().map(|o| o.est_cycle_s).sum());
+
+    ProcessHealthReport {
+        flavor: prog.flavor.clone(),
+        material_input: prog.material.clone(),
+        material_family: fam.display_name().to_string(),
+        machine_name,
+        machine_power_kw: round1(machine_power_kw),
+        overall_status,
+        optimal_count,
+        caution_count,
+        risk_count,
+        total_cycle_s: round1(total_cycle_s),
+        peak_load_pct: round1(peak_load_pct),
+        peak_deflection_um: round1(peak_deflection_um),
+        ops,
+    }
+}
+
+// ============================================================================
+// Lathe Operation Evaluator
+// ============================================================================
+
+struct LatheSetupContext {
+    stock_dia: f64,
+    jaw_face_z: f64,
+    tailstock_active: bool,
+    steady_rest: bool,
+    last_od_leave_rad: Option<f64>,
+    last_id_leave_rad: Option<f64>,
+}
+
+impl LatheSetupContext {
+    fn from_setup(prog: &ExpandedProgram, setup: &ExpandedSetup) -> Self {
+        let stock_dia = q_val(prog.stock.get("dia"), &[Dimension::Diameter, Dimension::Length])
+            .or_else(|| q_val(prog.stock.get("od"), &[Dimension::Diameter, Dimension::Length]))
+            .unwrap_or(40.0)
+            .max(5.0);
+        let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length])
+            .unwrap_or_else(|| {
+                -q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+                    .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+                    .unwrap_or(80.0)
+            });
+        let tailstock_active = setup
+            .workholding
+            .get("tailstock_active")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(false);
+        let steady_rest = setup
+            .workholding
+            .get("steady_rest")
+            .and_then(EvalVal::as_bool)
+            .unwrap_or(false);
+        Self {
+            stock_dia,
+            jaw_face_z,
+            tailstock_active,
+            steady_rest,
+            last_od_leave_rad: None,
+            last_id_leave_rad: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_lathe_op(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    ctx: &LatheSetupContext,
+    step_index: usize,
+    step_title: &str,
+    op: &ExpandedOp,
+    tool_name: &str,
+    tool: Option<&HashMap<String, EvalVal>>,
+    fam: MaterialFamily,
+    mech: &turning_geom::MaterialMechanics,
+    machine_power_kw: f64,
+    max_rpm: f64,
+    plan_cycle_s: Option<f64>,
+) -> Option<ProcessHealthOp> {
+    let kind = op.kind.as_str();
+    let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
+    let is_hss = tool.is_some_and(tool_is_hss);
+    let nose_rad = tool
+        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+        .unwrap_or_else(|| if matches!(kind, "turn_finish" | "bore_finish") { 0.4 } else { 0.8 });
+    let tool_dia = tool
+        .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
+        .unwrap_or(10.0);
+    let blade_width = tool
+        .and_then(|t| q_val(t.get("width"), &[Dimension::Length]))
+        .unwrap_or(3.0);
+
+    // Determine effective cutting diameter for Vc <-> RPM conversion
+    let ref_dia = match kind {
+        "center_drill" => (tool_dia * 1.9).max(2.0),
+        "drill" | "ream" => tool_dia.max(1.0),
+        "tap" => parse_thread_spec(tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str))
+            .map(|(d, _)| d)
+            .unwrap_or(tool_dia.max(6.0)),
+        "thread" => parse_thread_spec(op.fields.get("spec").and_then(EvalVal::as_str))
+            .map(|(d, _)| d)
+            .unwrap_or(ctx.stock_dia),
+        "part_off" => {
+            let at_z = q_val(op.fields.get("at_z"), &[Dimension::Length]).unwrap_or(ctx.jaw_face_z + 10.0);
+            infer_local_od_at_z(prog, at_z).unwrap_or(ctx.stock_dia)
+        }
+        "groove" => {
+            let z_s = q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-20.0);
+            infer_local_od_at_z(prog, z_s).unwrap_or(ctx.stock_dia)
+        }
+        "bore_rough" | "bore_finish" => infer_profile_avg_dia(prog, op).unwrap_or((ctx.stock_dia * 0.5).max(12.0)),
+        _ => infer_profile_avg_dia(prog, op).unwrap_or(ctx.stock_dia),
+    };
+
+    // Resolve programmed speed, actual Vc & RPM
+    let (speed_prog_val, speed_prog_unit, actual_vc, actual_rpm) = match speed_qty.dimension {
+        Dimension::SurfaceSpeed => {
+            let vc = speed_qty.value.max(0.1);
+            let rpm = ((1000.0 * vc) / (PI * ref_dia.max(1.0))).min(max_rpm);
+            (vc, "m/min".to_string(), vc, rpm)
+        }
+        Dimension::SpindleSpeed => {
+            let rpm = speed_qty.value.max(1.0);
+            let vc = (PI * ref_dia.max(1.0) * rpm) / 1000.0;
+            (rpm, "rpm".to_string(), vc, rpm)
+        }
+        _ => return None,
+    };
+
+    // Speed window in m/min, then converted to prog_unit so gauge & slider share exact units
+    let (vc_opt_min, vc_opt_max) = fam.lathe_vc_window(kind, is_hss);
+    let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
+        let mut rmin = (1000.0 * vc_opt_min) / (PI * ref_dia.max(1.0));
+        let mut rmax = (1000.0 * vc_opt_max) / (PI * ref_dia.max(1.0));
+        rmax = rmax.min(max_rpm);
+        if rmin > rmax * 0.85 {
+            rmin = (rmax * 0.55).max(80.0);
+        }
+        (round_rpm(rmin), round_rpm(rmax))
+    } else {
+        (vc_opt_min, vc_opt_max)
+    };
+
+    let (mut speed_status, mut speed_note) = evaluate_band(
+        speed_prog_val,
+        spd_opt_min,
+        spd_opt_max,
+        "Cutting speed",
+        fam.display_name(),
+    );
+
+    // Special shop-floor diagnostics for speed
+    if kind == "part_off" && actual_vc < 45.0 && fam.work_hardening() && !is_hss {
+        speed_status = "low".to_string();
+        speed_note = Some(format!(
+            "Part-off speed ({actual_vc:.0} m/min) is below 45 m/min — carbide built-up edge & blade chatter risk in {}",
+            fam.display_name()
+        ));
+    } else if kind == "part_off" && speed_status == "low" {
+        speed_note = Some(format!(
+            "Part-off speed ({actual_vc:.0} m/min) is below optimal ({vc_opt_min:.0}–{vc_opt_max:.0} m/min) — built-up edge risk"
+        ));
+    } else if kind == "center_drill" && matches!(speed_status.as_str(), "high" | "risk") {
+        speed_note = Some(format!(
+            "Center-drill speed ({actual_vc:.1} m/min at Ø{ref_dia:.1}mm countersink) exceeds {} window ({vc_opt_min:.0}–{vc_opt_max:.0} m/min) — edge burnout risk",
+            fam.display_name()
+        ));
+    }
+
+    let speed_secondary = if speed_prog_unit == "rpm" {
+        Some(format!(
+            "{actual_vc:.1} m/min (opt {vc_opt_min:.0}–{vc_opt_max:.0} m/min)"
+        ))
+    } else {
+        Some(format!("≈ {:.0} rpm @ Ø{ref_dia:.1}mm", actual_rpm))
+    };
+
+    let (spd_smin, spd_smax) = gauge_scale(speed_prog_val, spd_opt_min, spd_opt_max, 0.0);
+    let speed_gauge = ParamGauge {
+        label: "Cutting Speed".into(),
+        unit: speed_prog_unit.clone(),
+        prog_value: round2(speed_prog_val),
+        prog_unit: speed_prog_unit.clone(),
+        actual_vc_m_min: Some(round1(actual_vc)),
+        actual_rpm: Some(actual_rpm.round()),
+        actual_fz_mm_tooth: None,
+        secondary_text: speed_secondary,
+        opt_min: round2(spd_opt_min),
+        opt_max: round2(spd_opt_max),
+        scale_min: round2(spd_smin),
+        scale_max: round2(spd_smax),
+        status: speed_status,
+        note: speed_note,
+    };
+
+    // Resolve Feed
+    let is_pitch_locked = matches!(kind, "thread" | "tap");
+    let feed_qty = op.fields.get("feed").and_then(EvalVal::as_qty);
+    let (feed_prog_val, feed_prog_unit, fpr, feed_opt_min, feed_opt_max, feed_status, feed_note, feed_secondary) =
+        if is_pitch_locked {
+            let spec = op
+                .fields
+                .get("spec")
+                .and_then(EvalVal::as_str)
+                .or_else(|| tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str));
+            let pitch = parse_thread_spec(spec).map(|(_, p)| p).unwrap_or(1.5);
+            (
+                pitch,
+                "mm/rev".to_string(),
+                pitch,
+                (pitch * 0.95).max(0.2),
+                pitch * 1.05,
+                "optimal".to_string(),
+                None,
+                Some("Pitch-locked to thread spec".to_string()),
+            )
+        } else if let Some(fq) = feed_qty {
+            let (fmin_rev, fmax_rev) = fam.lathe_feed_window(kind, tool_dia);
+            let (fp_val, fp_unit, f_rev, fopt_min, fopt_max) = match fq.dimension {
+                Dimension::FeedPerRev => (fq.value, "mm/rev".to_string(), fq.value, fmin_rev, fmax_rev),
+                Dimension::FeedPerMin => {
+                    let rev = fq.value / actual_rpm.max(1.0);
+                    (
+                        fq.value,
+                        "mm/min".to_string(),
+                        rev,
+                        round_feed_min(fmin_rev * actual_rpm),
+                        round_feed_min(fmax_rev * actual_rpm),
+                    )
+                }
+                _ => (fq.value, "mm/rev".to_string(), fq.value, fmin_rev, fmax_rev),
+            };
+            let (mut f_st, mut f_nt) = evaluate_band(fp_val, fopt_min, fopt_max, "Feed", fam.display_name());
+            if kind == "center_drill" && matches!(f_st.as_str(), "high" | "risk") {
+                f_nt = Some(format!(
+                    "Aggressive feed ({f_rev:.3} mm/rev) for Ø{tool_dia:.2}mm pilot in {} (opt {fmin_rev:.3}–{fmax_rev:.3}) — high tip snap risk",
+                    fam.display_name()
+                ));
+            } else if fam.work_hardening() && f_st == "low" && matches!(kind, "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" | "face") {
+                f_nt = Some(format!(
+                    "Feed ({f_rev:.3} mm/rev) too light for {} — rubbing & work-hardening risk",
+                    fam.display_name()
+                ));
+            }
+            if matches!(kind, "turn_finish" | "bore_finish") && nose_rad > 0.05 && f_st == "optimal" {
+                let ra = turning_geom::theoretical_turning_ra_um(f_rev, nose_rad);
+                if ra > 6.3 {
+                    f_st = "high".to_string();
+                    f_nt = Some(format!(
+                        "Finish feed produces theoretical Ra ≈ {ra:.1} µm on R{nose_rad:.1}mm nose"
+                    ));
+                }
+            }
+            let sec = if matches!(kind, "turn_finish" | "bore_finish") && nose_rad > 0.05 {
+                let ra = turning_geom::theoretical_turning_ra_um(f_rev, nose_rad);
+                Some(format!("Est. Ra ≈ {ra:.2} µm (R{nose_rad:.1}mm)"))
+            } else if fp_unit == "mm/min" {
+                Some(format!("{f_rev:.3} mm/rev (opt {fmin_rev:.3}–{fmax_rev:.3})"))
+            } else {
+                None
+            };
+            (fp_val, fp_unit, f_rev, fopt_min, fopt_max, f_st, f_nt, sec)
+        } else {
+            let (fmin_rev, fmax_rev) = fam.lathe_feed_window(kind, tool_dia);
+            let mid = 0.5 * (fmin_rev + fmax_rev);
+            (mid, "mm/rev".to_string(), mid, fmin_rev, fmax_rev, "optimal".to_string(), None, None)
+        };
+
+    let (fd_smin, fd_smax) = gauge_scale(feed_prog_val, feed_opt_min, feed_opt_max, 0.0);
+    let feed_gauge = ParamGauge {
+        label: "Feed Rate".into(),
+        unit: feed_prog_unit.clone(),
+        prog_value: round3(feed_prog_val),
+        prog_unit: feed_prog_unit.clone(),
+        actual_vc_m_min: None,
+        actual_rpm: None,
+        actual_fz_mm_tooth: None,
+        secondary_text: feed_secondary,
+        opt_min: round3(feed_opt_min),
+        opt_max: round3(feed_opt_max),
+        scale_min: round3(fd_smin),
+        scale_max: round3(fd_smax),
+        status: feed_status,
+        note: feed_note,
+    };
+
+    // Resolve DOC / Peck gauge
+    let doc_field_key = if op.fields.contains_key("doc") {
+        Some("doc")
+    } else if op.fields.contains_key("peck") && matches!(kind, "groove" | "drill") {
+        Some("peck")
+    } else {
+        None
+    };
+
+    let mut doc_gauge: Option<ParamGauge> = None;
+    let mut eff_doc_mm: f64 = match kind {
+        "part_off" | "groove" => blade_width,
+        "drill" => tool_dia * 0.5,
+        "center_drill" => (tool_dia * 0.5).max(1.0),
+        "turn_finish" => ctx.last_od_leave_rad.unwrap_or(0.35),
+        "bore_finish" => ctx.last_id_leave_rad.unwrap_or(0.25),
+        "thread" => q_val(op.fields.get("first_pass"), &[Dimension::Length]).unwrap_or(0.25),
+        _ => 1.0,
+    };
+
+    if let Some(dk) = doc_field_key {
+        if let Some(doc_val) = q_val(op.fields.get(dk), &[Dimension::Length]) {
+            if dk == "doc" {
+                eff_doc_mm = doc_val;
+            }
+            let (d_opt_min, d_opt_max) = fam.lathe_doc_window(kind, nose_rad);
+            let (mut d_st, mut d_nt) = evaluate_band(doc_val, d_opt_min, d_opt_max, "Depth of cut", fam.display_name());
+
+            // Crucial Stainless/Titanium rubbing check: doc < nose_rad * 0.85
+            if dk == "doc"
+                && matches!(kind, "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish" | "face" | "back_face")
+                && nose_rad > 0.05
+                && doc_val < nose_rad * 0.85 - 1e-6
+            {
+                if fam.work_hardening() {
+                    d_st = "low".to_string();
+                    d_nt = Some("DOC smaller than insert nose radius — radial push-off & work-hardening risk".to_string());
+                } else if d_st == "low" {
+                    d_nt = Some("DOC smaller than insert nose radius — radial push-off & poor chip breaking".to_string());
+                }
+            }
+
+            // Also warn on turn_rough if leave_dia leaves less than half the nose radius radially
+            if kind == "turn_rough" && fam.work_hardening() && d_nt.is_none() {
+                if let Some(ld) = q_val(op.fields.get("leave_dia"), &[Dimension::Length, Dimension::Diameter]) {
+                    if ld * 0.5 < nose_rad * 0.5 - 1e-6 {
+                        d_nt = Some(format!(
+                            "Finish allowance ({:.2}mm radial) is smaller than 50% of R{nose_rad:.1}mm nose — finish pass may rub",
+                            ld * 0.5
+                        ));
+                    }
+                }
+            }
+
+            let (d_smin, d_smax) = gauge_scale(doc_val, d_opt_min, d_opt_max, 0.0);
+            doc_gauge = Some(ParamGauge {
+                label: if dk == "peck" { "Peck Depth".into() } else { "Depth of Cut".into() },
+                unit: "mm".into(),
+                prog_value: round2(doc_val),
+                prog_unit: "mm".into(),
+                actual_vc_m_min: None,
+                actual_rpm: None,
+                actual_fz_mm_tooth: None,
+                secondary_text: if dk == "doc" && nose_rad > 0.05 {
+                    Some(format!("Insert nose R{nose_rad:.1}mm"))
+                } else {
+                    None
+                },
+                opt_min: round2(d_opt_min),
+                opt_max: round2(d_opt_max),
+                scale_min: round2(d_smin),
+                scale_max: round2(d_smax),
+                status: d_st,
+                note: d_nt,
+            });
+        }
+    }
+
+    // Coupled Physics: Power, Force, MRR, Beam Deflection
+    let power_vc = if matches!(kind, "drill" | "center_drill") {
+        actual_vc * 0.5
+    } else {
+        actual_vc
+    };
+    let power_kw = turning_geom::estimate_turning_power_kw(
+        mech.specific_cutting_force_n_mm2,
+        eff_doc_mm,
+        fpr,
+        power_vc,
+        0.80,
+    );
+    let spindle_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let cutting_force_n = mech.specific_cutting_force_n_mm2 * eff_doc_mm * fpr;
+
+    let mrr_cm3_min = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
+        (PI * tool_dia * tool_dia * 0.25) * (fpr * actual_rpm) / 1000.0
+    } else {
+        eff_doc_mm * fpr * actual_vc
+    };
+
+    let deflection_um = if matches!(kind, "drill" | "center_drill" | "ream" | "tap") {
+        0.0
+    } else {
+        evaluate_lathe_op_deflection_um(prog, ctx, op, eff_doc_mm, fpr, mech)
+    };
+    let deflection_status = deflection_band(deflection_um);
+
+    let est_cycle_s = plan_cycle_s.unwrap_or_else(|| {
+        let len = estimate_lathe_cut_len_mm(prog, op, ctx);
+        let feed_mm_min = (fpr * actual_rpm).max(5.0);
+        let passes = if matches!(kind, "turn_rough" | "bore_rough") { 3.0 } else { 1.0 };
+        (passes * (len / feed_mm_min) * 60.0 + 3.0).max(1.0)
+    });
+
+    // Presets (Safe / Balanced / Fast) guaranteed in exact prog_unit
+    let presets = build_lathe_presets(
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        is_pitch_locked,
+        actual_rpm,
+        ref_dia,
+        max_rpm,
+        fam,
+        kind,
+        tool_dia,
+        mech.specific_cutting_force_n_mm2,
+        machine_power_kw,
+    );
+
+    let (overall_status, summary_note) = synthesize_op_summary(
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        spindle_load_pct,
+        deflection_um,
+    );
+
+    Some(ProcessHealthOp {
+        setup_index: setup.index,
+        setup_title: setup.title.clone(),
+        step_index,
+        step_title: step_title.to_string(),
+        op_kind: kind.to_string(),
+        tool_name: tool_name.to_string(),
+        tool_summary: summarize_tool(tool_name, tool),
+        source_line: op.span.line,
+        op_index: op.op_index,
+        speed: speed_gauge,
+        feed: feed_gauge,
+        doc: doc_gauge,
+        spindle_load_pct: round1(spindle_load_pct),
+        power_kw: round2(power_kw),
+        machine_power_kw: round1(machine_power_kw),
+        cutting_force_n: cutting_force_n.round(),
+        deflection_um: round1(deflection_um),
+        deflection_status: deflection_status.to_string(),
+        mrr_cm3_min: round2(mrr_cm3_min),
+        est_cycle_s: round1(est_cycle_s),
+        overall_status,
+        summary_note,
+        presets,
+        editable_fields: EditableFields {
+            speed_key: "speed".into(),
+            feed_key: if is_pitch_locked { None } else { Some("feed".into()) },
+            doc_key: doc_field_key.map(str::to_string),
+        },
+        is_milling: false,
+        work_hardening: fam.work_hardening(),
+        tool_dia_mm: Some(round2(ref_dia)),
+        flutes: None,
+        nose_rad_mm: Some(round2(nose_rad)),
+    })
+}
+
+/// Same fixed-pinned tailstock / cantilever Euler-Bernoulli beam model used in `validator.rs`.
+fn evaluate_lathe_op_deflection_um(
+    prog: &ExpandedProgram,
+    ctx: &LatheSetupContext,
+    op: &ExpandedOp,
+    doc_mm: f64,
+    feed_mm_rev: f64,
+    mech: &turning_geom::MaterialMechanics,
+) -> f64 {
+    let mut candidates: Vec<(f64, f64, f64)> = Vec::new(); // (z_mm, live_od, bore_mm)
+    let kind = op.kind.as_str();
+
+    if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+        if let Some(prof) = prog.profiles.get(pname) {
+            for seg in &prof.segments {
+                let od = if prof.side == "id" {
+                    ctx.stock_dia
+                } else {
+                    seg.dia_mm.max(4.0)
+                };
+                let bore = if prof.side == "id" {
+                    (seg.dia_mm * 0.9).min(od * 0.9)
+                } else {
+                    0.0
+                };
+                candidates.push((seg.z_mm, od, bore));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let z = match kind {
+            "part_off" => q_val(op.fields.get("at_z"), &[Dimension::Length]).unwrap_or(ctx.jaw_face_z + 10.0),
+            "groove" => q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-20.0),
+            "thread" => q_val(op.fields.get("z_start"), &[Dimension::Length]).unwrap_or(-5.0),
+            _ => 0.0,
+        };
+        let od = infer_local_od_at_z(prog, z).unwrap_or(ctx.stock_dia);
+        candidates.push((z, od, 0.0));
+    }
+
+    let total_span = candidates
+        .iter()
+        .map(|&(z, _, _)| (z - ctx.jaw_face_z).max(0.0))
+        .fold(0.0_f64, f64::max)
+        .max((0.0 - ctx.jaw_face_z).max(0.0));
+
+    let mut worst_mm = 0.0_f64;
+    for &(z_mm, live_od, bore_mm) in &candidates {
+        let overhang = (z_mm - ctx.jaw_face_z).max(0.0);
+        if overhang <= 1e-3 || live_od < 1.0 {
+            continue;
+        }
+        let mut defl_mm = if ctx.tailstock_active && total_span > 1e-3 {
+            let u = (overhang / total_span).clamp(0.0, 1.0);
+            let s_u = (u.powi(3) * (1.0 - u).powi(2) * (3.0 + u)) / 4.0;
+            let pos_scale = (s_u / 0.0493).clamp(0.0, 1.0);
+            let r = turning_geom::evaluate_lathe_beam_deflection(
+                total_span,
+                live_od,
+                bore_mm,
+                doc_mm,
+                feed_mm_rev,
+                mech,
+                true,
+            );
+            r.deflection_mm * pos_scale
+        } else {
+            turning_geom::evaluate_lathe_beam_deflection(
+                overhang,
+                live_od,
+                bore_mm,
+                doc_mm,
+                feed_mm_rev,
+                mech,
+                false,
+            )
+            .deflection_mm
+        };
+        if ctx.steady_rest {
+            defl_mm *= 0.2;
+        }
+        if defl_mm > worst_mm {
+            worst_mm = defl_mm;
+        }
+    }
+    worst_mm * 1000.0
+}
+
+// ============================================================================
+// Milling Operation Evaluator (3-axis / 5-axis / Mill-Turn Live Tools)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_milling_op(
+    _prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    step_index: usize,
+    step_title: &str,
+    op: &ExpandedOp,
+    tool_name: &str,
+    tool: Option<&HashMap<String, EvalVal>>,
+    fam: MaterialFamily,
+    mech: &turning_geom::MaterialMechanics,
+    machine_power_kw: f64,
+    max_rpm: f64,
+    plan_cycle_s: Option<f64>,
+) -> Option<ProcessHealthOp> {
+    let kind = op.kind.as_str();
+    let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
+    let is_hss = tool.is_some_and(tool_is_hss);
+
+    let tdia = tool
+        .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
+        .or_else(|| {
+            parse_thread_spec(tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str))
+                .map(|(d, _)| d)
+        })
+        .unwrap_or(10.0)
+        .max(0.5);
+
+    let flutes = tool
+        .and_then(|t| t.get("flutes"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or_else(|| if matches!(kind, "drill" | "spot_drill" | "countersink") { 2.0 } else { 3.0 })
+        .max(1.0);
+
+    // Effective diameter for chamfer/edge_break (cuts near ~75% of cone dia)
+    let eff_dia = if matches!(kind, "chamfer" | "edge_break") {
+        (tdia * 0.75).max(1.5)
+    } else {
+        tdia
+    };
+
+    let (speed_prog_val, speed_prog_unit, actual_vc, actual_rpm) = match speed_qty.dimension {
+        Dimension::SpindleSpeed => {
+            let rpm = speed_qty.value.max(1.0);
+            let vc = (PI * eff_dia * rpm) / 1000.0;
+            (rpm, "rpm".to_string(), vc, rpm)
+        }
+        Dimension::SurfaceSpeed => {
+            let vc = speed_qty.value.max(0.1);
+            let rpm = ((1000.0 * vc) / (PI * eff_dia)).min(max_rpm);
+            (vc, "m/min".to_string(), vc, rpm)
+        }
+        _ => return None,
+    };
+
+    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(kind, is_hss);
+    let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
+        let mut rmin = (1000.0 * vc_opt_min) / (PI * eff_dia);
+        let mut rmax = (1000.0 * vc_opt_max) / (PI * eff_dia);
+        rmax = rmax.min(max_rpm);
+        if rmin > rmax * 0.80 {
+            // Small cutter on standard VMC spindle ceiling — don't falsely mark "too slow"
+            rmin = (rmax * 0.55).max(300.0);
+        }
+        (round_rpm(rmin), round_rpm(rmax))
+    } else {
+        (vc_opt_min, vc_opt_max)
+    };
+
+    let (speed_status, speed_note) = evaluate_band(
+        speed_prog_val,
+        spd_opt_min,
+        spd_opt_max,
+        "Spindle speed",
+        fam.display_name(),
+    );
+
+    let speed_secondary = if speed_prog_unit == "rpm" {
+        Some(format!(
+            "Vc {actual_vc:.0} m/min (opt {vc_opt_min:.0}–{vc_opt_max:.0} m/min)"
+        ))
+    } else {
+        Some(format!("≈ {:.0} rpm @ Ø{eff_dia:.1}mm", actual_rpm))
+    };
+
+    let (spd_smin, spd_smax) = gauge_scale(speed_prog_val, spd_opt_min, spd_opt_max, 0.0);
+    let speed_gauge = ParamGauge {
+        label: "Spindle Speed".into(),
+        unit: speed_prog_unit.clone(),
+        prog_value: round1(speed_prog_val),
+        prog_unit: speed_prog_unit.clone(),
+        actual_vc_m_min: Some(round1(actual_vc)),
+        actual_rpm: Some(actual_rpm.round()),
+        actual_fz_mm_tooth: None,
+        secondary_text: speed_secondary,
+        opt_min: round1(spd_opt_min),
+        opt_max: round1(spd_opt_max),
+        scale_min: round1(spd_smin),
+        scale_max: round1(spd_smax),
+        status: speed_status,
+        note: speed_note,
+    };
+
+    // Feed & Chip Load (fz)
+    let is_pitch_locked = kind == "tap";
+    let is_hole_op = matches!(kind, "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill");
+    let feed_qty = op.fields.get("feed").and_then(EvalVal::as_qty);
+
+    let (
+        feed_prog_val,
+        feed_prog_unit,
+        vf_mm_min,
+        actual_fz,
+        feed_opt_min,
+        feed_opt_max,
+        feed_status,
+        feed_note,
+        feed_secondary,
+    ) = if is_pitch_locked {
+        let spec = tool.and_then(|t| t.get("spec")).and_then(EvalVal::as_str);
+        let pitch = parse_thread_spec(spec).map(|(_, p)| p).unwrap_or(1.0);
+        let vf = pitch * actual_rpm;
+        (
+            round1(vf),
+            "mm/min".to_string(),
+            vf,
+            None,
+            round1(vf * 0.95),
+            round1(vf * 1.05),
+            "optimal".to_string(),
+            None,
+            Some(format!("Pitch-locked ({pitch:.2} mm/rev)")),
+        )
+    } else if let Some(fq) = feed_qty {
+        if is_hole_op {
+            let (fpr_min, fpr_max) = fam.lathe_feed_window(
+                if kind == "ream" { "ream" } else { "drill" },
+                tdia,
+            );
+            let (fp_val, fp_unit, vf, fpr, opt_lo, opt_hi) = match fq.dimension {
+                Dimension::FeedPerMin => (
+                    fq.value,
+                    "mm/min".to_string(),
+                    fq.value,
+                    fq.value / actual_rpm.max(1.0),
+                    round_feed_min(fpr_min * actual_rpm),
+                    round_feed_min(fpr_max * actual_rpm),
+                ),
+                Dimension::FeedPerRev => (
+                    fq.value,
+                    "mm/rev".to_string(),
+                    fq.value * actual_rpm,
+                    fq.value,
+                    fpr_min,
+                    fpr_max,
+                ),
+                _ => (
+                    fq.value,
+                    "mm/min".to_string(),
+                    fq.value,
+                    fq.value / actual_rpm.max(1.0),
+                    round_feed_min(fpr_min * actual_rpm),
+                    round_feed_min(fpr_max * actual_rpm),
+                ),
+            };
+            let (f_st, f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name());
+            let sec = Some(format!(
+                "{fpr:.3} mm/rev (opt {fpr_min:.3}–{fpr_max:.3})"
+            ));
+            (fp_val, fp_unit, vf, None, opt_lo, opt_hi, f_st, f_nt, sec)
+        } else {
+            let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+            let (fp_val, fp_unit, vf, fz, opt_lo, opt_hi) = match fq.dimension {
+                Dimension::FeedPerMin => {
+                    let fz_v = fq.value / (actual_rpm.max(1.0) * flutes);
+                    (
+                        fq.value,
+                        "mm/min".to_string(),
+                        fq.value,
+                        fz_v,
+                        round_feed_min(fz_min * actual_rpm * flutes),
+                        round_feed_min(fz_max * actual_rpm * flutes),
+                    )
+                }
+                Dimension::FeedPerTooth => (
+                    fq.value,
+                    "mm/tooth".to_string(),
+                    fq.value * actual_rpm * flutes,
+                    fq.value,
+                    fz_min,
+                    fz_max,
+                ),
+                Dimension::FeedPerRev => (
+                    fq.value,
+                    "mm/rev".to_string(),
+                    fq.value * actual_rpm,
+                    fq.value / flutes,
+                    round3(fz_min * flutes),
+                    round3(fz_max * flutes),
+                ),
+                _ => {
+                    let fz_v = fq.value / (actual_rpm.max(1.0) * flutes);
+                    (
+                        fq.value,
+                        "mm/min".to_string(),
+                        fq.value,
+                        fz_v,
+                        round_feed_min(fz_min * actual_rpm * flutes),
+                        round_feed_min(fz_max * actual_rpm * flutes),
+                    )
+                }
+            };
+            let (f_st, mut f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Feed / chip load", fam.display_name());
+            if fam.work_hardening() && f_st == "low" {
+                f_nt = Some(format!(
+                    "Chip load ({fz:.4} mm/tooth) too light for {} — cutter rubs and work-hardens wall",
+                    fam.display_name()
+                ));
+            }
+            let sec = Some(format!(
+                "fz {fz:.3} mm/tooth (opt {fz_min:.3}–{fz_max:.3})"
+            ));
+            (fp_val, fp_unit, vf, Some(round4(fz)), opt_lo, opt_hi, f_st, f_nt, sec)
+        }
+    } else {
+        let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+        let mid_fz = 0.5 * (fz_min + fz_max);
+        let vf = mid_fz * actual_rpm * flutes;
+        (
+            round_feed_min(vf),
+            "mm/min".to_string(),
+            vf,
+            Some(round4(mid_fz)),
+            round_feed_min(fz_min * actual_rpm * flutes),
+            round_feed_min(fz_max * actual_rpm * flutes),
+            "optimal".to_string(),
+            None,
+            None,
+        )
+    };
+
+    let (fd_smin, fd_smax) = gauge_scale(feed_prog_val, feed_opt_min, feed_opt_max, 0.0);
+    let feed_gauge = ParamGauge {
+        label: if is_hole_op { "Plunge Feed".into() } else { "Feed Rate".into() },
+        unit: feed_prog_unit.clone(),
+        prog_value: if feed_prog_unit == "mm/min" {
+            round1(feed_prog_val)
+        } else {
+            round3(feed_prog_val)
+        },
+        prog_unit: feed_prog_unit.clone(),
+        actual_vc_m_min: None,
+        actual_rpm: None,
+        actual_fz_mm_tooth: actual_fz,
+        secondary_text: feed_secondary,
+        opt_min: if feed_prog_unit == "mm/min" {
+            round1(feed_opt_min)
+        } else {
+            round3(feed_opt_min)
+        },
+        opt_max: if feed_prog_unit == "mm/min" {
+            round1(feed_opt_max)
+        } else {
+            round3(feed_opt_max)
+        },
+        scale_min: round2(fd_smin),
+        scale_max: round2(fd_smax),
+        status: feed_status,
+        note: feed_note,
+    };
+
+    // Axial Stepdown (step_down / peck)
+    let doc_key = if op.fields.contains_key("step_down") {
+        Some("step_down")
+    } else if op.fields.contains_key("peck") && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
+        Some("peck")
+    } else {
+        None
+    };
+
+    let mut doc_gauge: Option<ParamGauge> = None;
+    let mut ap_mm = q_val(op.fields.get("step_down"), &[Dimension::Length])
+        .or_else(|| q_val(op.fields.get("size"), &[Dimension::Length]))
+        .unwrap_or_else(|| if is_hole_op { tdia * 0.5 } else { (tdia * 0.25).min(2.0) });
+
+    if let Some(dk) = doc_key {
+        if let Some(val) = q_val(op.fields.get(dk), &[Dimension::Length]) {
+            if dk == "step_down" {
+                ap_mm = val;
+            }
+            let (ap_min, ap_max) = if dk == "peck" {
+                ((tdia * 0.4).max(1.0), (tdia * 2.5).max(4.0))
+            } else {
+                fam.mill_ap_window(kind, tdia)
+            };
+            let (d_st, d_nt) = evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name());
+            let (d_smin, d_smax) = gauge_scale(val, ap_min, ap_max, 0.0);
+            doc_gauge = Some(ParamGauge {
+                label: if dk == "peck" { "Peck Depth".into() } else { "Axial Stepdown".into() },
+                unit: "mm".into(),
+                prog_value: round2(val),
+                prog_unit: "mm".into(),
+                actual_vc_m_min: None,
+                actual_rpm: None,
+                actual_fz_mm_tooth: None,
+                secondary_text: Some(format!("{:.0}% of Ø{tdia:.1}mm tool", (val / tdia) * 100.0)),
+                opt_min: round2(ap_min),
+                opt_max: round2(ap_max),
+                scale_min: round2(d_smin),
+                scale_max: round2(d_smax),
+                status: d_st,
+                note: d_nt,
+            });
+        }
+    }
+
+    // Radial engagement ae
+    let ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value,
+        _ => match kind {
+            "slot" | "keyway" => tdia,
+            "face_mill" => tdia * 0.65,
+            "profile_outside" | "profile_inside" | "surface_finish" => {
+                // Finishing wall pass removes radial stock allowance (~0.25–0.5mm)
+                q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                    .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
+            }
+            "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
+            _ => tdia * 0.45,
+        },
+    };
+
+    // Coupled Physics: Milling Spindle Power, Force, MRR, Endmill Cantilever Deflection
+    let (power_kw, mrr_cm3_min) = if is_hole_op || is_pitch_locked {
+        let fpr = vf_mm_min / actual_rpm.max(1.0);
+        let p = turning_geom::estimate_turning_power_kw(
+            mech.specific_cutting_force_n_mm2,
+            tdia * 0.5,
+            fpr,
+            actual_vc * 0.5,
+            0.80,
+        );
+        let mrr = (PI * tdia * tdia * 0.25) * vf_mm_min / 1000.0;
+        (p, mrr)
+    } else {
+        let p = turning_geom::estimate_milling_power_kw(
+            mech.specific_cutting_force_n_mm2,
+            ap_mm,
+            ae_mm,
+            vf_mm_min,
+            0.80,
+        );
+        let mrr = (ap_mm * ae_mm * vf_mm_min) / 1000.0;
+        (p, mrr)
+    };
+
+    let spindle_load_pct = (power_kw / machine_power_kw.max(0.5)) * 100.0;
+    let cutting_force_n = if actual_vc > 0.5 {
+        (power_kw * 0.80 * 60_000.0) / actual_vc
+    } else {
+        0.0
+    };
+
+    // Euler-Bernoulli endmill cantilever deflection: delta = F_r * L^3 / (3 * E * I)
+    let deflection_um = if is_hole_op || is_pitch_locked {
+        0.0
+    } else {
+        let e_mpa = if is_hss { 210_000.0 } else { 580_000.0 }; // HSS vs solid carbide
+        let stickout_mm = tool
+            .and_then(|t| q_val(t.get("reach"), &[Dimension::Length]))
+            .or_else(|| {
+                tool.and_then(|t| q_val(t.get("flute_len"), &[Dimension::Length]))
+                    .map(|fl| fl * 1.35)
+            })
+            .unwrap_or_else(|| (tdia * 3.0).clamp(18.0, 55.0));
+
+        let (d_eff, l_eff) = if kind == "face_mill" {
+            // Rigid shell arbor
+            ((tdia * 0.55).max(22.0), (stickout_mm * 0.65).min(35.0))
+        } else {
+            // Fluted endmill core is ~0.80 * D
+            (tdia * 0.80, stickout_mm)
+        };
+        let inertia_mm4 = (PI * d_eff.powi(4) / 64.0).max(1e-6);
+        let radial_force_n = 0.65 * cutting_force_n;
+        let defl_mm = (radial_force_n * l_eff.powi(3)) / (3.0 * e_mpa * inertia_mm4);
+        defl_mm * 1000.0
+    };
+    let deflection_status = deflection_band(deflection_um);
+
+    let est_cycle_s = plan_cycle_s.unwrap_or_else(|| {
+        let approx_dist = 180.0;
+        ((approx_dist / vf_mm_min.max(20.0)) * 60.0 + 3.0).max(1.0)
+    });
+
+    // Presets (Safe / Balanced / Fast) with coupled RPM <-> Feed in mm/min!
+    let presets = build_milling_presets(
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        is_pitch_locked,
+        is_hole_op,
+        fam,
+        kind,
+        tdia,
+        eff_dia,
+        flutes,
+        ae_mm,
+        max_rpm,
+        mech.specific_cutting_force_n_mm2,
+        machine_power_kw,
+    );
+
+    let (overall_status, summary_note) = synthesize_op_summary(
+        &speed_gauge,
+        &feed_gauge,
+        doc_gauge.as_ref(),
+        spindle_load_pct,
+        deflection_um,
+    );
+
+    Some(ProcessHealthOp {
+        setup_index: setup.index,
+        setup_title: setup.title.clone(),
+        step_index,
+        step_title: step_title.to_string(),
+        op_kind: kind.to_string(),
+        tool_name: tool_name.to_string(),
+        tool_summary: summarize_tool(tool_name, tool),
+        source_line: op.span.line,
+        op_index: op.op_index,
+        speed: speed_gauge,
+        feed: feed_gauge,
+        doc: doc_gauge,
+        spindle_load_pct: round1(spindle_load_pct),
+        power_kw: round2(power_kw),
+        machine_power_kw: round1(machine_power_kw),
+        cutting_force_n: cutting_force_n.round(),
+        deflection_um: round1(deflection_um),
+        deflection_status: deflection_status.to_string(),
+        mrr_cm3_min: round2(mrr_cm3_min),
+        est_cycle_s: round1(est_cycle_s),
+        overall_status,
+        summary_note,
+        presets,
+        editable_fields: EditableFields {
+            speed_key: "speed".into(),
+            feed_key: if is_pitch_locked { None } else { Some("feed".into()) },
+            doc_key: doc_key.map(str::to_string),
+        },
+        is_milling: true,
+        work_hardening: fam.work_hardening(),
+        tool_dia_mm: Some(round2(tdia)),
+        flutes: Some(flutes),
+        nose_rad_mm: None,
+    })
+}
+
+// ============================================================================
+// Preset Generators
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn build_lathe_presets(
+    speed_g: &ParamGauge,
+    feed_g: &ParamGauge,
+    doc_g: Option<&ParamGauge>,
+    is_pitch_locked: bool,
+    _actual_rpm: f64,
+    ref_dia: f64,
+    max_rpm: f64,
+    fam: MaterialFamily,
+    kind: &str,
+    tool_dia: f64,
+    kc: f64,
+    machine_kw: f64,
+) -> ParamPresets {
+    let make = |frac: f64, power_cap_frac: f64| -> ParamPreset {
+        let raw_spd = lerp(speed_g.opt_min, speed_g.opt_max, frac);
+        let spd = if speed_g.prog_unit == "rpm" {
+            round_rpm(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
+        } else {
+            round_vc(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
+        };
+        let (eff_vc, eff_rpm) = if speed_g.prog_unit == "rpm" {
+            ((PI * ref_dia * spd) / 1000.0, spd)
+        } else {
+            (spd, ((1000.0 * spd) / (PI * ref_dia.max(1.0))).min(max_rpm))
+        };
+
+        let (fmin_rev, fmax_rev) = fam.lathe_feed_window(kind, tool_dia);
+        let mut fpr = if is_pitch_locked {
+            feed_g.prog_value
+        } else {
+            lerp(fmin_rev, fmax_rev, frac)
+        };
+
+        let mut doc_opt = doc_g.map(|dg| round_doc(lerp(dg.opt_min, dg.opt_max, frac)).clamp(dg.opt_min, dg.opt_max));
+
+        // Clamp doc/feed gently if cutting power would exceed target spindle load
+        if !is_pitch_locked {
+            if let Some(d) = doc_opt {
+                let p = turning_geom::estimate_turning_power_kw(kc, d, fpr, eff_vc, 0.80);
+                let limit_kw = machine_kw * power_cap_frac;
+                if p > limit_kw && p > 0.01 {
+                    let ratio = (limit_kw / p).clamp(0.45, 1.0);
+                    let dg = doc_g.unwrap();
+                    let new_d = round_doc((d * ratio).max(dg.opt_min));
+                    doc_opt = Some(new_d.clamp(dg.opt_min, dg.opt_max));
+                    let p2 = turning_geom::estimate_turning_power_kw(kc, new_d, fpr, eff_vc, 0.80);
+                    if p2 > limit_kw && p2 > 0.01 {
+                        fpr = (fpr * (limit_kw / p2)).clamp(fmin_rev, fmax_rev);
+                    }
+                }
+            }
+        }
+
+        let feed_val = if is_pitch_locked {
+            feed_g.prog_value
+        } else if feed_g.prog_unit == "mm/min" {
+            round_feed_min(fpr * eff_rpm)
+        } else {
+            round_fpr(fpr).clamp(fmin_rev, fmax_rev)
+        };
+
+        ParamPreset {
+            speed: round2(spd),
+            speed_unit: speed_g.prog_unit.clone(),
+            feed: round3(feed_val),
+            feed_unit: feed_g.prog_unit.clone(),
+            doc: doc_opt.map(round2),
+            doc_unit: doc_g.map(|dg| dg.prog_unit.clone()),
+        }
+    };
+
+    ParamPresets {
+        safe: make(0.22, 0.55),
+        balanced: make(0.50, 0.68),
+        fast: make(0.82, 0.82),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_milling_presets(
+    speed_g: &ParamGauge,
+    feed_g: &ParamGauge,
+    doc_g: Option<&ParamGauge>,
+    is_pitch_locked: bool,
+    is_hole_op: bool,
+    fam: MaterialFamily,
+    kind: &str,
+    tdia: f64,
+    eff_dia: f64,
+    flutes: f64,
+    ae_mm: f64,
+    max_rpm: f64,
+    kc: f64,
+    machine_kw: f64,
+) -> ParamPresets {
+    let make = |frac: f64, power_cap_frac: f64| -> ParamPreset {
+        let raw_spd = lerp(speed_g.opt_min, speed_g.opt_max, frac);
+        let spd = if speed_g.prog_unit == "rpm" {
+            round_rpm(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
+        } else {
+            round_vc(raw_spd).clamp(speed_g.opt_min, speed_g.opt_max)
+        };
+        let eff_rpm = if speed_g.prog_unit == "rpm" {
+            spd
+        } else {
+            ((1000.0 * spd) / (PI * eff_dia.max(0.5))).min(max_rpm)
+        };
+
+        let mut doc_opt = doc_g.map(|dg| round_doc(lerp(dg.opt_min, dg.opt_max, frac)).clamp(dg.opt_min, dg.opt_max));
+
+        let feed_val = if is_pitch_locked {
+            feed_g.prog_value
+        } else if is_hole_op {
+            let (fpr_min, fpr_max) = fam.lathe_feed_window(if kind == "ream" { "ream" } else { "drill" }, tdia);
+            let fpr = lerp(fpr_min, fpr_max, frac);
+            if feed_g.prog_unit == "mm/rev" {
+                round_fpr(fpr).clamp(fpr_min, fpr_max)
+            } else {
+                round_feed_min(fpr * eff_rpm)
+            }
+        } else {
+            let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+            let mut fz = lerp(fz_min, fz_max, frac);
+            if let Some(d) = doc_opt {
+                let vf = fz * eff_rpm * flutes;
+                let p = turning_geom::estimate_milling_power_kw(kc, d, ae_mm, vf, 0.80);
+                let limit_kw = machine_kw * power_cap_frac;
+                if p > limit_kw && p > 0.01 {
+                    let dg = doc_g.unwrap();
+                    let new_d = round_doc((d * (limit_kw / p)).max(dg.opt_min)).clamp(dg.opt_min, dg.opt_max);
+                    doc_opt = Some(new_d);
+                    let p2 = turning_geom::estimate_milling_power_kw(kc, new_d, ae_mm, vf, 0.80);
+                    if p2 > limit_kw && p2 > 0.01 {
+                        fz = (fz * (limit_kw / p2)).clamp(fz_min, fz_max);
+                    }
+                }
+            }
+            match feed_g.prog_unit.as_str() {
+                "mm/tooth" => round3(fz).clamp(fz_min, fz_max),
+                "mm/rev" => round3(fz * flutes),
+                _ => round_feed_min(fz * eff_rpm * flutes),
+            }
+        };
+
+        ParamPreset {
+            speed: round1(spd),
+            speed_unit: speed_g.prog_unit.clone(),
+            feed: if feed_g.prog_unit == "mm/min" {
+                round1(feed_val)
+            } else {
+                round3(feed_val)
+            },
+            feed_unit: feed_g.prog_unit.clone(),
+            doc: doc_opt.map(round2),
+            doc_unit: doc_g.map(|dg| dg.prog_unit.clone()),
+        }
+    };
+
+    ParamPresets {
+        safe: make(0.22, 0.55),
+        balanced: make(0.50, 0.68),
+        fast: make(0.82, 0.82),
+    }
+}
+
+// ============================================================================
+// MotionPlan Per-Operation Cycle Time Attribution
+// ============================================================================
+
+#[allow(clippy::type_complexity)]
+fn estimate_op_cycle_times(
+    plan: &MotionPlan,
+    rapid_mm_min: f64,
+    tool_change_s: f64,
+) -> (
+    HashMap<(usize, usize, String, usize), f64>,
+    HashMap<(usize, usize, String), f64>,
+) {
+    let mut by_line: HashMap<(usize, usize, String, usize), f64> = HashMap::new();
+    let mut by_step: HashMap<(usize, usize, String), f64> = HashMap::new();
+
+    for setup in &plan.setups {
+        let (mut cx, mut cy, mut cz) = (0.0, 0.0, 0.0);
+        let mut cur_feed = 300.0;
+        let mut cur_rpm = 1000.0;
+        for mv in &setup.moves {
+            let mut dt = 0.0;
+            if mv.kind == "tool_change" {
+                dt = tool_change_s;
+            } else if mv.kind == "dwell" {
+                dt = mv.meta["seconds"].as_f64().unwrap_or(0.0).max(0.0);
+            } else if mv.kind == "spindle" {
+                if let Some(rpm) = mv.spindle_rpm {
+                    cur_rpm = rpm;
+                } else if mv.surface_speed_m_min.is_some() {
+                    cur_rpm = mv.max_rpm.unwrap_or(2500.0).min(1200.0);
+                }
+            } else {
+                if let Some(f) = mv.feed {
+                    cur_feed = if mv.feed_mode.as_deref() == Some("mm_rev") {
+                        f * cur_rpm
+                    } else {
+                        f
+                    };
+                }
+                let nx = mv.dia.map(|d| d / 2.0).or(mv.x).unwrap_or(cx);
+                let ny = mv.y.unwrap_or(cy);
+                let nz = mv.z.unwrap_or(cz);
+                let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+                match mv.kind.as_str() {
+                    "rapid" => dt = (dist / rapid_mm_min.max(1.0)) * 60.0,
+                    "linear" | "arc_cw" | "arc_ccw" => dt = (dist / cur_feed.max(1.0)) * 60.0,
+                    "probe" => dt = (dist / 1500.0) * 60.0 + 0.5,
+                    "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                        let d = mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs();
+                        dt = (2.0 * d / cur_feed.max(1.0)) * 60.0;
+                    }
+                    "cycle_thread" => {
+                        let passes = mv.meta["passes"].as_u64().unwrap_or(6) as f64;
+                        let len = mv.meta["length_mm"].as_f64().unwrap_or(20.0).abs();
+                        let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+                        let tfeed = (cur_rpm * pitch).max(1.0);
+                        dt = passes * ((len / tfeed) * 60.0 + 0.4);
+                    }
+                    _ => {}
+                }
+                cx = nx;
+                cy = ny;
+                cz = nz;
+            }
+
+            if dt > 0.0 && !mv.op_kind.is_empty() {
+                if mv.source_line > 0 {
+                    *by_line
+                        .entry((setup.index, mv.step_index, mv.op_kind.clone(), mv.source_line))
+                        .or_insert(0.0) += dt;
+                }
+                *by_step
+                    .entry((setup.index, mv.step_index, mv.op_kind.clone()))
+                    .or_insert(0.0) += dt;
+            }
+        }
+    }
+
+    (by_line, by_step)
+}
+
+// ============================================================================
+// Helper Utilities
+// ============================================================================
+
+fn evaluate_band(val: f64, opt_min: f64, opt_max: f64, label: &str, mat_name: &str) -> (String, Option<String>) {
+    let lo_tol = opt_min * 0.97;
+    let hi_tol = opt_max * 1.03;
+    if val >= lo_tol && val <= hi_tol {
+        return ("optimal".into(), None);
+    }
+    if val < lo_tol {
+        let note = format!("{label} below optimal {mat_name} window — rubbing / built-up edge or slow cycle");
+        return ("low".into(), Some(note));
+    }
+    if val > opt_max * 1.38 {
+        let note = format!("{label} significantly exceeds {mat_name} window — rapid tool wear / breakage risk");
+        return ("risk".into(), Some(note));
+    }
+    let note = format!("{label} above optimal {mat_name} window — accelerated edge wear");
+    ("high".into(), Some(note))
+}
+
+fn deflection_band(deflection_um: f64) -> &'static str {
+    if deflection_um > 50.0 {
+        "risk"
+    } else if deflection_um > 25.0 {
+        "caution"
+    } else {
+        "optimal"
+    }
+}
+
+fn synthesize_op_summary(
+    speed: &ParamGauge,
+    feed: &ParamGauge,
+    doc: Option<&ParamGauge>,
+    load_pct: f64,
+    deflection_um: f64,
+) -> (String, String) {
+    let mut is_risk = false;
+    let mut is_caution = false;
+    let mut top_issue: Option<String> = None;
+
+    for g in [Some(speed), Some(feed), doc].into_iter().flatten() {
+        match g.status.as_str() {
+            "risk" => {
+                is_risk = true;
+                if top_issue.is_none() {
+                    top_issue = g.note.clone();
+                }
+            }
+            "low" | "high" => {
+                is_caution = true;
+                if top_issue.is_none() {
+                    top_issue = g.note.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if load_pct > 90.0 {
+        is_risk = true;
+        top_issue.get_or_insert_with(|| format!("Spindle load {load_pct:.0}% exceeds 90% safe ceiling"));
+    } else if load_pct > 70.0 {
+        is_caution = true;
+        top_issue.get_or_insert_with(|| format!("Elevated spindle load ({load_pct:.0}%) — watch thermal/torque headroom"));
+    }
+
+    if deflection_um > 50.0 {
+        is_risk = true;
+        top_issue.get_or_insert_with(|| format!("Predicted deflection {deflection_um:.0} µm (> 50 µm) — chatter & taper risk"));
+    } else if deflection_um > 25.0 {
+        is_caution = true;
+        top_issue.get_or_insert_with(|| format!("Moderate deflection ({deflection_um:.0} µm) — consider lighter pass or support"));
+    }
+
+    let status = if is_risk {
+        "risk"
+    } else if is_caution {
+        "caution"
+    } else {
+        "optimal"
+    }
+    .to_string();
+
+    let note = top_issue.unwrap_or_else(|| "All parameters inside optimal window".to_string());
+    (status, note)
+}
+
+fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<String, EvalVal>>) -> bool {
+    match flavor {
+        "mill_3axis" | "mill_5axis" => true,
+        "lathe" => false,
+        "mill_turn" => {
+            let turning_ops = matches!(
+                op_kind,
+                "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+                    | "groove" | "part_off" | "thread" | "center_drill"
+            );
+            if turning_ops {
+                return false;
+            }
+            if matches!(op_kind, "drill" | "ream" | "tap") {
+                // Live tool if tool specifies live_tool or milling type, otherwise centerline turning drill
+                let live = tool
+                    .and_then(|t| t.get("live_tool"))
+                    .and_then(EvalVal::as_bool)
+                    .unwrap_or(false);
+                return live;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn tool_is_hss(tool: &HashMap<String, EvalVal>) -> bool {
+    if let Some(m) = tool.get("material").and_then(EvalVal::as_str) {
+        let ml = m.to_ascii_lowercase();
+        if ml.contains("hss") || ml.contains("cobalt") || ml.contains("high speed") {
+            return true;
+        }
+        if ml.contains("carbide") || ml.contains("cbn") || ml.contains("ceramic") {
+            return false;
+        }
+    }
+    matches!(
+        tool.get("type").and_then(EvalVal::as_str),
+        Some("center_drill" | "rigid_tap" | "tap")
+    )
+}
+
+fn summarize_tool(name: &str, tool: Option<&HashMap<String, EvalVal>>) -> String {
+    let Some(t) = tool else {
+        return name.to_string();
+    };
+    let ttype = t.get("type").and_then(EvalVal::as_str).unwrap_or("tool");
+    if let Some(ins) = t.get("insert").and_then(EvalVal::as_str) {
+        if let Some(nr) = q_val(t.get("nose_rad"), &[Dimension::Length]) {
+            return format!("{name} ({ins}, R{nr:.1})");
+        }
+        return format!("{name} ({ins})");
+    }
+    if let Some(spec) = t.get("spec").and_then(EvalVal::as_str) {
+        return format!("{name} ({spec})");
+    }
+    if let Some(dia) = q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]) {
+        if let Some(fl) = t.get("flutes").and_then(EvalVal::as_qty).map(|q| q.value as usize) {
+            return format!("{name} (Ø{dia:.1}mm {fl}FL)");
+        }
+        return format!("{name} (Ø{dia:.2}mm {ttype})");
+    }
+    if let Some(w) = q_val(t.get("width"), &[Dimension::Length]) {
+        return format!("{name} ({w:.1}mm blade)");
+    }
+    format!("{name} ({ttype})")
+}
+
+fn infer_profile_avg_dia(prog: &ExpandedProgram, op: &ExpandedOp) -> Option<f64> {
+    let pname = op.fields.get("profile").and_then(EvalVal::as_str)?;
+    let prof = prog.profiles.get(pname)?;
+    let dias: Vec<f64> = prof
+        .segments
+        .iter()
+        .map(|s| s.dia_mm)
+        .filter(|&d| d > 1.0)
+        .collect();
+    if dias.is_empty() {
+        return None;
+    }
+    Some(dias.iter().sum::<f64>() / dias.len() as f64)
+}
+
+fn infer_local_od_at_z(prog: &ExpandedProgram, z_mm: f64) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None; // (dist, dia)
+    for prof in prog.profiles.values() {
+        if prof.side != "od" {
+            continue;
+        }
+        for w in prof.segments.windows(2) {
+            let (z0, z1) = (w[0].z_mm, w[1].z_mm);
+            let lo = z0.min(z1);
+            let hi = z0.max(z1);
+            if z_mm >= lo - 0.5 && z_mm <= hi + 0.5 {
+                let d = w[0].dia_mm.max(w[1].dia_mm);
+                if d > 1.0 {
+                    return Some(d);
+                }
+            }
+            let dist = if z_mm < lo { lo - z_mm } else { z_mm - hi };
+            let d = w[0].dia_mm.max(w[1].dia_mm);
+            if d > 1.0 && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, d));
+            }
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
+fn estimate_lathe_cut_len_mm(prog: &ExpandedProgram, op: &ExpandedOp, ctx: &LatheSetupContext) -> f64 {
+    if let Some(depth) = q_val(op.fields.get("depth"), &[Dimension::Length]) {
+        return depth.abs().max(2.0);
+    }
+    if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+        if let Some(prof) = prog.profiles.get(pname) {
+            let zmin = prof.segments.iter().map(|s| s.z_mm).fold(f64::INFINITY, f64::min);
+            let zmax = prof.segments.iter().map(|s| s.z_mm).fold(f64::NEG_INFINITY, f64::max);
+            if zmin.is_finite() && zmax.is_finite() {
+                return (zmax - zmin).abs().max(5.0);
+            }
+        }
+    }
+    match op.kind.as_str() {
+        "face" | "back_face" | "part_off" => ctx.stock_dia * 0.5,
+        _ => 25.0,
+    }
+}
+
+fn parse_thread_spec(spec: Option<&str>) -> Option<(f64, f64)> {
+    let s = spec?.trim();
+    // Parse "M20x1.5", "M6x1.0", "M12"
+    let up = s.to_ascii_uppercase();
+    if let Some(rest) = up.strip_prefix('M') {
+        let mut parts = rest.split(['X', '*']);
+        let dia = parts.next()?.trim().parse::<f64>().ok()?;
+        let pitch = parts
+            .next()
+            .and_then(|p| p.trim().parse::<f64>().ok())
+            .unwrap_or_else(|| if dia <= 6.0 { 1.0 } else if dia <= 12.0 { 1.5 } else { 2.0 });
+        return Some((dia, pitch));
+    }
+    None
+}
+
+fn gauge_scale(val: f64, opt_min: f64, opt_max: f64, floor: f64) -> (f64, f64) {
+    let lo = (opt_min * 0.35).min(val * 0.8).max(floor);
+    let hi = (opt_max * 1.65).max(val * 1.15).max(opt_max + 0.1);
+    (lo, hi)
+}
+
+fn q_val(v: Option<&EvalVal>, dims: &[Dimension]) -> Option<f64> {
+    let q = v?.as_qty()?;
+    if dims.contains(&q.dimension) {
+        Some(q.value)
+    } else {
+        None
+    }
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn round_rpm(v: f64) -> f64 {
+    if v >= 2000.0 {
+        (v / 50.0).round() * 50.0
+    } else if v >= 300.0 {
+        (v / 10.0).round() * 10.0
+    } else {
+        (v / 5.0).round() * 5.0
+    }
+    .max(50.0)
+}
+
+fn round_vc(v: f64) -> f64 {
+    if v >= 40.0 {
+        (v / 5.0).round() * 5.0
+    } else {
+        v.round()
+    }
+    .max(2.0)
+}
+
+fn round_feed_min(v: f64) -> f64 {
+    if v >= 250.0 {
+        (v / 10.0).round() * 10.0
+    } else {
+        (v / 5.0).round() * 5.0
+    }
+    .max(5.0)
+}
+
+fn round_fpr(v: f64) -> f64 {
+    if v >= 0.15 {
+        (v * 100.0).round() / 100.0
+    } else {
+        (v * 200.0).round() / 200.0
+    }
+    .max(0.01)
+}
+
+fn round_doc(v: f64) -> f64 {
+    if v >= 1.5 {
+        (v * 10.0).round() / 10.0
+    } else {
+        (v * 20.0).round() / 20.0
+    }
+    .max(0.1)
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}

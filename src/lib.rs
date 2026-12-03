@@ -26,6 +26,7 @@ pub mod post_mill3;
 pub mod post_mill5;
 pub mod post_millturn;
 pub mod pretty;
+pub mod process_health;
 pub mod schema;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;
@@ -69,6 +70,10 @@ pub use motion::{
 pub use optimizer::{optimize_program, OptimizationSummary};
 pub use parser::{parse, ParseError};
 pub use pretty::format_program;
+pub use process_health::{
+    evaluate_process_health, EditableFields, ParamGauge, ParamPreset, ParamPresets,
+    ProcessHealthOp, ProcessHealthReport,
+};
 pub use schema::{build_schema, ClearncSchema, ControllerSchema, OperationSchema, ParamSchema, TransformSchema};
 pub use simulate::{
     simulate_program, simulate_program_with_lathe_context, simulate_program_with_resolution,
@@ -103,6 +108,8 @@ pub struct CompileResult {
     pub optimization: Option<OptimizationSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcode_verification: Option<GcodeVerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_health: Option<ProcessHealthReport>,
 }
 
 /// Validate a [`ProgramAst`] directly in memory without reparsing text.
@@ -356,6 +363,7 @@ pub fn compile_program_with_config_and_pickup(
             simulation: None,
             optimization: None,
             gcode_verification: None,
+            process_health: None,
         };
     };
     compile_expanded(expanded, report, options, has_probe, pickup_mode)
@@ -409,10 +417,16 @@ fn compile_expanded(
     match expanded.flavor.as_str() {
         "lathe" => {
             let ctrl = controller.unwrap_or("syntec_22ta");
+            let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let plan = compiler_lathe::compile_lathe(&optimized);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let health = Some(process_health::evaluate_process_health(
+                &optimized,
+                machine.as_ref(),
+                Some(&plan),
+            ));
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -440,6 +454,7 @@ fn compile_expanded(
                     simulation: sim,
                     optimization: Some(opt_summary),
                     gcode_verification: None,
+                    process_health: health,
                 };
             }
             let post_res = if options.lathe_post.split_setups {
@@ -490,6 +505,7 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
+                        process_health: health,
                     }
                 }
                 Err(msg) => {
@@ -507,17 +523,24 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: None,
+                        process_health: health,
                     }
                 }
             }
         }
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
+            let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let health = Some(process_health::evaluate_process_health(
+                &optimized,
+                machine.as_ref(),
+                Some(&plan),
+            ));
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -545,6 +568,7 @@ fn compile_expanded(
                     simulation: sim,
                     optimization: Some(opt_summary),
                     gcode_verification: None,
+                    process_health: health,
                 };
             }
             match post_mill3::post_mill3_with_options(
@@ -583,6 +607,7 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
+                        process_health: health,
                     }
                 }
                 Err(msg) => {
@@ -600,16 +625,23 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: None,
+                        process_health: health,
                     }
                 }
             }
         }
         "mill_5axis" => {
             let ctrl = controller.unwrap_or("fanuc_5axis");
+            let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let plan = compiler_mill5::compile_mill5(&optimized);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let health = Some(process_health::evaluate_process_health(
+                &optimized,
+                machine.as_ref(),
+                Some(&plan),
+            ));
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -637,6 +669,7 @@ fn compile_expanded(
                     simulation: sim,
                     optimization: Some(opt_summary),
                     gcode_verification: None,
+                    process_health: health,
                 };
             }
             match post_mill5::post_mill5(
@@ -674,6 +707,7 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
+                        process_health: health,
                     }
                 }
                 Err(msg) => {
@@ -691,15 +725,22 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: None,
+                        process_health: health,
                     }
                 }
             }
         }
         "mill_turn" => {
             let ctrl = controller.unwrap_or("mazak_integrex_i200st");
+            let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
             let plan = compiler_millturn::compile_millturn(&optimized);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
+            let health = Some(process_health::evaluate_process_health(
+                &optimized,
+                machine.as_ref(),
+                Some(&plan),
+            ));
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -727,6 +768,7 @@ fn compile_expanded(
                     simulation: sim,
                     optimization: Some(opt_summary),
                     gcode_verification: None,
+                    process_health: health,
                 };
             }
             match post_millturn::post_millturn(
@@ -764,6 +806,7 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
+                        process_health: health,
                     }
                 }
                 Err(msg) => {
@@ -781,6 +824,7 @@ fn compile_expanded(
                         simulation: sim,
                         optimization: Some(opt_summary),
                         gcode_verification: None,
+                        process_health: health,
                     }
                 }
             }
@@ -802,6 +846,7 @@ fn compile_expanded(
                 simulation: None,
                 optimization: None,
                 gcode_verification: None,
+                process_health: None,
             }
         }
     }

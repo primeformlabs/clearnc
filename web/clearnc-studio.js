@@ -32,6 +32,11 @@ import {
   openToolsAndSetupModal,
   openStepImportModal,
 } from './clearnc-tooling-ui.js?v=0.15.0';
+import {
+  ClearNCHealthPanel,
+  patchClearncSourceOps,
+  updateHealthTabBadge,
+} from './clearnc-health.js?v=0.15.0';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -197,6 +202,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncProbeToggle();
     this._initEditor();
     this._initVisualizer();
+    this._initHealthPanel();
     this._initSplitter();
     this._bootstrapFromServer();
 
@@ -502,6 +508,7 @@ export class ClearNCStudioElement extends HTMLElement {
         this.visualizer.setSimulation(sim, { gouges, diagnostics: diags });
       }
       this._renderTimeline();
+      this._renderHealth(compJson?.process_health || null);
       this._renderGcode();
       this._renderDiagnostics(diags);
 
@@ -547,6 +554,7 @@ export class ClearNCStudioElement extends HTMLElement {
           this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
         }
         this._renderTimeline();
+        this._renderHealth(null);
         this._renderGcode();
         this._renderDiagnostics(errDiags);
       } else {
@@ -560,6 +568,7 @@ export class ClearNCStudioElement extends HTMLElement {
           this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
         }
         this._renderTimeline();
+        this._renderHealth(null);
         this._renderGcode();
         this._renderDiagnostics([]);
       }
@@ -724,6 +733,9 @@ export class ClearNCStudioElement extends HTMLElement {
                   <button type="button" class="tab-btn active" role="tab" data-tab="timeline">
                     Steps Timeline <span class="tab-badge" data-badge="timeline">0</span>
                   </button>
+                  <button type="button" class="tab-btn" role="tab" data-tab="health">
+                    Load &amp; Health <span class="tab-badge" data-badge="health">—</span>
+                  </button>
                   <button type="button" class="tab-btn" role="tab" data-tab="gcode">
                     Compiled G-Code <span class="tab-badge" data-badge="gcode">—</span>
                   </button>
@@ -751,6 +763,10 @@ export class ClearNCStudioElement extends HTMLElement {
                     <div class="kpi-card"><div class="kpi-label">Tools</div><div class="kpi-value" data-kpi="tools">0</div></div>
                   </div>
                   <div class="timeline-list" data-el="timeline-list"></div>
+                </div>
+
+                <div class="tab-pane" data-pane="health">
+                  <div class="health-mount" data-el="health-mount"></div>
                 </div>
 
                 <div class="tab-pane" data-pane="gcode">
@@ -843,6 +859,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.optPillEl = q('[data-el="opt-pill"]');
     this.optMetaEl = q('[data-el="opt-meta"]');
     this.timelineListEl = q('[data-el="timeline-list"]');
+    this.healthMountEl = q('[data-el="health-mount"]');
     this.setupSwitcherEl = q('[data-el="setup-switcher"]');
     this.gcVerifyBannerEl = q('[data-el="gc-verify-banner"]');
     this.gcodeViewerEl = q('[data-el="gcode-viewer"]');
@@ -1538,6 +1555,47 @@ export class ClearNCStudioElement extends HTMLElement {
       this.optPillEl.classList.add('is-optimal');
       this.optPillEl.textContent = `Tool changes: ${after} (already optimal)`;
       this.optMetaEl.textContent = 'Dependency-safe batching active';
+    }
+  }
+
+  _initHealthPanel() {
+    this.healthPanel = new ClearNCHealthPanel(this.healthMountEl, {
+      onApplyPatch: (patches, toastMsg) => {
+        if (this._mode === 'view') {
+          this._showToast('Switch to Edit mode to apply tuned parameters');
+          return;
+        }
+        const current = this.editor?.getValue() || '';
+        const { source: patched, changedCount } = patchClearncSourceOps(current, patches);
+        if (changedCount === 0 || patched === current) {
+          this._showToast('Parameters already match selected values');
+          return;
+        }
+        clearTimeout(this._debounceTimer);
+        this.editor.setValue(patched, { silent: false, keepHistory: true });
+        this.compileNow();
+        this._showToast(toastMsg || `Updated ${changedCount} operation${changedCount === 1 ? '' : 's'}`);
+      },
+      onJumpToLine: (lineNum) => {
+        if (lineNum > 0 && this.editor) {
+          this.editor.scrollToLine(lineNum, { focus: this._mode === 'edit', col: 1 });
+          this.editor.setHighlightRange({ start: lineNum, end: lineNum });
+        }
+      },
+      onSelectStep: (setupIndex, stepIndex, sourceLine) => {
+        if (sourceLine > 0 && this.editor) {
+          const range = this._findClearNCStepRange(setupIndex, stepIndex, sourceLine);
+          this.editor.setHighlightRange(range);
+        }
+      },
+    });
+  }
+
+  _renderHealth(report) {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="health"]');
+    updateHealthTabBadge(badgeEl, report);
+    if (this.healthPanel) {
+      this.healthPanel.setReport(report);
     }
   }
 
