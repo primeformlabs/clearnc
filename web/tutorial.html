@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.17.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.17.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.17.0</span>
+        <span class="brand-tag">v0.17.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -296,6 +296,7 @@ profile id_bearing_seat (side: id) {
                   <tbody>
                     <tr><td><code>block</code></td><td><code>size: (x, y, z)</code></td><td>Standard prismatic 3-axis &amp; 5-axis raw billet</td></tr>
                     <tr><td><code>round_bar</code></td><td><code>dia</code>, <code>stick_out</code></td><td>CNC lathe bar stock gripped in a 3-jaw chuck</td></tr>
+                    <tr><td><code>hex_bar</code></td><td><code>across_flats</code> (or <code>across_corners</code>), <code>stick_out</code></td><td>Hexagonal lathe &amp; mill-turn bar stock (grips on flats in 3-jaw chuck or <code>collet_hex</code>, clears rotating across-corners envelope automatically)</td></tr>
                     <tr><td><code>cylinder</code></td><td><code>dia</code>, <code>height</code>/<code>length</code>, optional <code>axis: z|x|y</code></td><td>Round pucks, flanges, and billet cylinders on a mill or 5-axis trunnion</td></tr>
                     <tr><td><code>tube</code></td><td><code>od</code>, <code>id</code>, <code>length</code>, optional <code>axis: z|x|y</code></td><td>Hollow pipe, rings, and impeller hubs (interior bore is modeled as empty air)</td></tr>
                     <tr><td><code>dovetail_block</code></td><td><code>size: (x, y, z)</code>, <code>dovetail_height</code>, optional <code>dovetail_angle</code></td><td>5-axis single-setup blocks pre-prepared with a bottom dovetail grip stub</td></tr>
@@ -352,10 +353,16 @@ profile id_bearing_seat (side: id) {
                       <td><code>polygon</code></td>
                       <td>
                         <code>points: [(x1, y1), ...]</code> &nbsp;|&nbsp;
-                        <code>center</code> + <code>sides</code> + <code>across_flats</code> (+ <code>angle</code>) &nbsp;|&nbsp;
-                        <code>center</code> + <code>sides</code> + <code>dia</code> / <code>rad</code> (+ <code>angle</code>)
+                        <code>center</code> + <code>sides</code> + <code>across_flats</code> / <code>dia</code> / <code>rad</code> (+ <code>angle</code>, <code>corner_rad</code>, <code>corner_chamfer</code>)
                       </td>
-                      <td>Closed vertex polygon (ideal for hex wrench seats, octagons, and custom cavities)</td>
+                      <td>Closed vertex polygon with optional uniform corner fillets (true <code>G02</code>/<code>G03</code> arcs) or chamfers</td>
+                    </tr>
+                    <tr>
+                      <td><code>start</code> / <code>line</code> / <code>arc</code></td>
+                      <td>
+                        <code>start (x, y)</code>, <code>line to (x, y)</code> (+ inline <code>fillet</code> / <code>chamfer</code>), <code>arc to (x, y), rad R cw|ccw</code>
+                      </td>
+                      <td>Freeform 2D contour with automatic tangent corner fillets/chamfers (<code>CNC-G01</code> if blend exceeds edge length)</td>
                     </tr>
                   </tbody>
                 </table>
@@ -363,7 +370,7 @@ profile id_bearing_seat (side: id) {
 
               <div class="code-block">
                 <div class="code-header">
-                  <span class="code-title"><span class="lang-pill">ClearNC</span> Multi-Way 2D Contour Constructors</span>
+                  <span class="code-title"><span class="lang-pill">ClearNC</span> Multi-Way 2D Contours, Inline Corner Fillets &amp; Polygon Radii</span>
                   <div class="code-toolbar">
                     <button type="button" class="copy-btn">Copy</button>
                   </div>
@@ -380,11 +387,21 @@ contour datum_pocket { rect corner: (10mm, 10mm), size: (60mm, 30mm), corner_rad
 contour tilted_pad   { rect center: (0mm, 0mm), size: (48mm, 22mm), corner_rad: 4mm, angle: 25deg }
 contour rib_pocket   { rect p1: (0mm, 0mm), p2: (40mm, 15mm), width: 14mm }
 
-// Obround slots &amp; regular polygons (e.g. 24mm hex valve seat)
+// Obround slots &amp; polygons with optional uniform corner_rad / corner_chamfer
 contour side_gallery { slot center: (0mm, 0mm), length: 34mm, width: 12mm, angle: 0deg }
 contour diag_slot    { slot from: (-20mm, -10mm), to: (20mm, 10mm), width: 8mm }
-contour hex_seat     { polygon center: (0mm, 0mm), sides: 6, across_flats: 24mm }
-contour octagon_boss { polygon center: (0mm, 0mm), sides: 8, dia: 36mm, angle: 22.5deg }</code></pre>
+contour hex_seat     { polygon center: (0mm, 0mm), sides: 6, across_flats: 24mm, corner_rad: 3mm }
+contour octagon_boss { polygon center: (0mm, 0mm), sides: 8, dia: 36mm, angle: 22.5deg }
+
+// Freeform 2D contour with inline corner fillets &amp; chamfers (emits true G02/G03 arcs)
+contour custom_bracket {
+  start (-40mm, -25mm),  fillet 6mm
+  line to (40mm, -25mm), fillet 8mm
+  line to (40mm,  10mm), chamfer 4mm
+  line to (15mm,  25mm), fillet rad 5mm
+  line to (-40mm, 25mm), fillet 6mm
+  line to (-40mm, -25mm)
+}</code></pre>
               </div>
 
               <div class="callout">
@@ -703,7 +720,7 @@ step "Drill outer edge holes under former clamp zones" {
 // Then in Op 2, reference them for exact G55 origin + G68 rotation:
 setup "Op 2 - Freehand Strap Clamps (Operator Seed + Two-Hole G68)" (axis: -Z) {
   workholding {
-    type: strap_clamps, from_setup: 1, flip: "180deg_about_x",
+    type: strap_clamps, from_setup: 1, flip: "flip_front_to_back",
     keep_out: [
       clamp(name: "front_strap", center: (0mm, -22mm), size: (24mm, 14mm), z_top: 12mm),
       clamp(name: "rear_strap",  center: (0mm, 22mm),  size: (24mm, 14mm), z_top: 12mm)
@@ -728,6 +745,39 @@ setup "Op 2 - Freehand Strap Clamps (Operator Seed + Two-Hole G68)" (axis: -Z) {
     }
   }
 }</code></pre>
+              </div>
+
+              <h4 class="lesson-subhead">Plain-English 6-Sided Flips &amp; Interactive Visual Orienter</h4>
+              <p class="lesson-lead">
+                Between setups, declare the physical hand move from <code>from_setup</code> using plain-English <code>flip</code> names &mdash; or click <strong>Orient Part</strong> on Op 2+ in ClearNC Studio to tumble your actual machined part between the vise jaws and apply the matching <code>axis</code> and <code>flip</code> automatically. Legacy rotation strings (<code>180deg_about_x</code>, <code>180deg_about_y</code>, <code>90deg_about_y</code>) remain fully supported.
+              </p>
+              <div class="table-wrap">
+                <table class="ref-table">
+                  <thead>
+                    <tr>
+                      <th>Move Group</th>
+                      <th><code>flip</code> Values</th>
+                      <th>Resulting Face Up &amp; Vise Motion</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Flip Upside Down</strong></td>
+                      <td><code>flip_front_to_back</code> &nbsp;|&nbsp; <code>flip_left_to_right</code></td>
+                      <td><code>-Z</code> up &mdash; roll front-over-back (X stays) or flip like turning a page (Y stays)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Stand on a Side</strong></td>
+                      <td><code>stand_right_up</code> &nbsp;|&nbsp; <code>stand_left_up</code> &nbsp;|&nbsp; <code>stand_front_up</code> &nbsp;|&nbsp; <code>stand_back_up</code></td>
+                      <td><code>+X</code>, <code>-X</code>, <code>-Y</code>, or <code>+Y</code> up &mdash; stand the block 90&deg; onto any of its 4 side faces</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Spin Flat / Reclamp</strong></td>
+                      <td><code>none</code> &nbsp;|&nbsp; <code>turn_90_cw</code> &nbsp;|&nbsp; <code>turn_90_ccw</code> &nbsp;|&nbsp; <code>turn_180</code></td>
+                      <td><code>+Z</code> stays up &mdash; reclamp in place or spin flat on the table/vise</td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
 
               <h4 class="lesson-subhead">One Source, Three Shop-Floor Datum Pickup Modes</h4>
@@ -1142,7 +1192,7 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.17.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.17.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1158,6 +1208,6 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
   </footer>
 
 
-  <script src="./landing.js?v=0.17.0"></script>
+  <script src="./landing.js?v=0.17.1"></script>
 </body>
 </html>

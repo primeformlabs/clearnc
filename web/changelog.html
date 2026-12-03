@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.17.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.17.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.17.0</span>
+        <span class="brand-tag">v0.17.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.17.0
+            Release Notes &middot; ClearNC v0.17.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 19 of 19 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 20 of 20 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.17.0 (LATEST): Lathe Hex Bar Stock, Interactive Visual Part Orienter, Plain-English 6-Sided Flips, Layout Toggle & Deflection-Aware Auto-Tune ===== -->
-          <article id="v0.17.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.17.1 (LATEST): Inline 2D Milling Contour Fillets/Chamfers, Polygon corner_rad & Tutorial Updates ===== -->
+          <article id="v0.17.1" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.1" target="_blank" rel="noopener noreferrer">v0.17.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; 2D Milling Contour Fillets, Polygon Radii &amp; Updated Tutorials</span>
+                  <h2>Inline <code>fillet</code> &amp; <code>chamfer</code> Auto-Blending on 2D Milling Contours, <code>polygon</code> Corner Radii &amp; Updated Tutorial Docs</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Inline <code>fillet</code> &amp; <code>chamfer</code> on Freeform 2D Milling Contours:</strong> Add <code>fillet 8mm</code> (or <code>fillet rad 5mm</code>) and <code>chamfer 4mm</code> directly onto <code>start</code> / <code>line to</code> corners &mdash; ClearNC automatically computes exact tangent blends (including non-90&deg; angled corners), emits true <code>G02</code>/<code>G03</code> arc toolpaths with cutter radius offsetting, and flags oversized blends with <code>CNC-G01</code>.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Uniform <code>corner_rad</code> &amp; <code>corner_chamfer</code> on <code>polygon</code> Contours:</strong> Blend every straight corner of regular n-gons (hex, octagon) or custom vertex polygons in one parameter, flowing seamlessly through CAD Solid, Voxel simulation, Profile Overlays, and Studio autocomplete.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Tutorial Documentation Updated:</strong> Documented <code>hex_bar</code> lathe/mill-turn stock, inline 2D contour fillets/chamfers, polygon corner radii, and all 10 plain-English 6-sided setup flips + Visual Part Orienter in the interactive Tutorial.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>All 122 unit tests, dedicated contour-fillet integration tests, and Web CI (55 machines, 15 built-in examples) passed with 0 errors, 0 crashes, and 0 gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./tutorial.html">Read Updated Tutorial <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.17.0: Lathe Hex Bar Stock, Interactive Visual Part Orienter, Plain-English 6-Sided Flips, Layout Toggle & Deflection-Aware Auto-Tune ===== -->
+          <article id="v0.17.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 03, 2026</span>
@@ -139,7 +170,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Hex Bar Turning, Visual Part Orienter &amp; Deflection-Aware Tuning</span>
+                  <span class="release-kicker">Hex Bar Turning, Visual Part Orienter &amp; Deflection-Aware Tuning</span>
                   <h2>Lathe Hex Bar Stock, Interactive 3D Part Orienter, Plain-English 6-Sided Flips, Code / Both / Visual Toggle &amp; Deflection-Aware Auto-Tune</h2>
                 </div>
               </div>
@@ -1066,7 +1097,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.17.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.17.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1081,6 +1112,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.17.0"></script>
+  <script src="./landing.js?v=0.17.1"></script>
 </body>
 </html>
