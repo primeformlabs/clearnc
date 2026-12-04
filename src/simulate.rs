@@ -277,6 +277,8 @@ pub struct LatheSimData {
     pub stock_across_flats_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workpiece_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_zero_mode: Option<String>,
     pub stock_dia_mm: f64,
     pub pre_bore_mm: f64,
     pub z_min_mm: f64,
@@ -1181,8 +1183,15 @@ fn simulate_lathe_setup(
     let mut tailstock_center_z = q_val(exp_setup.workholding.get("tailstock_center_z"), &[Dimension::Length]);
     let default_lathe_post = crate::motion::LathePostOptions::default();
     let eff_lathe_post = lathe_post.unwrap_or(&default_lathe_post);
+    let z_zero_mode = crate::validator::resolve_lathe_z_zero(exp_setup);
+    let is_back_datum = z_zero_mode.is_back_datum();
+    let back_front_z = if is_back_datum {
+        crate::validator::lathe_front_face_z(prog, exp_setup)
+    } else {
+        0.0
+    };
 
-    let mut z_max = 0.0f64;
+    let mut z_max = back_front_z;
     let mut face_from_max: Option<f64> = None;
     let mut face_to_min: Option<f64> = None;
     for st in &exp_setup.steps {
@@ -1272,7 +1281,34 @@ fn simulate_lathe_setup(
             None
         };
 
-    let (z_min, grip_len, eff_jaw_face_z_opt, eff_stick_out) = if let Some(clen) = carried_len_opt {
+    let (z_min, grip_len, eff_jaw_face_z_opt, eff_stick_out) = if is_back_datum {
+        if wp_mode == crate::validator::LatheWorkpieceMode::Parted {
+            if let Some((_, prev_state)) = eff_prev_lathe {
+                if let Some(pz) = prev_state.part_off_z {
+                    z_max = z_max.max((-pz).max(0.5));
+                } else if let Some(cl) = prev_state.carried_part_len {
+                    z_max = z_max.max(cl);
+                }
+            }
+        }
+        if let Some(jfz) = jaw_face_z {
+            let gl = declared_grip_len
+                .unwrap_or(if jfz > 0.5 { jfz } else { 15.0 })
+                .max(0.0);
+            let zm = (jfz - gl).min(0.0);
+            (zm, gl, Some(jfz), (z_max - jfz).max(0.0))
+        } else {
+            let gl = declared_grip_len.unwrap_or(15.0).max(0.0);
+            let zm = if wp_mode == crate::validator::LatheWorkpieceMode::Parted
+                && eff_prev_lathe.is_some()
+            {
+                0.0
+            } else {
+                -gl
+            };
+            (zm, gl, Some(0.0), z_max.max(0.0))
+        }
+    } else if let Some(clen) = carried_len_opt {
         if let Some(jfz) = jaw_face_z {
             let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
             let zm = (jfz - gl).min(-clen).min(min_cut_z - 2.0).min(-10.0);
@@ -1352,9 +1388,17 @@ fn simulate_lathe_setup(
             let mut init_od: Vec<f64> = vec![0.0; n_bins];
             let mut init_id: Vec<f64> = vec![0.0; n_bins];
             if flipped {
+                let prev_was_back = eff_prev_lathe
+                    .is_some_and(|(ps, _)| crate::validator::resolve_lathe_z_zero(ps).is_back_datum());
                 let l_fin = flip_len.unwrap_or(0.0);
                 for i in 0..n_bins {
-                    let z_prev = -l_fin - z_bins[i];
+                    let z_prev = if is_back_datum && !prev_was_back {
+                        // Op 1 front face (z_prev = 0) seats at Op 2 jaw stop (z_cur = 0),
+                        // and Op 1 parted back face (z_prev = -L) sits at z_cur = +L.
+                        -z_bins[i]
+                    } else {
+                        -l_fin - z_bins[i]
+                    };
                     if let Some((prev_od, prev_id)) = prev_state.sample_at_z(z_prev) {
                         if prev_od > 0.05 {
                             init_od[i] = r2(prev_od.min(stock_dia / 2.0));
@@ -1394,13 +1438,13 @@ fn simulate_lathe_setup(
     let mut id_r = initial_id_r.clone();
     let mut pre_partoff_state: Option<(Vec<f64>, Vec<f64>, f64, f64)> = None;
 
-    let (si_dia, si_z) = match exp_setup.safety.get("safe_index") {
-        Some(EvalVal::Tuple(t)) if t.len() == 2 => (
-            t[0].as_qty().map(|q| q.value).unwrap_or(stock_dia + 80.0),
-            t[1].as_qty().map(|q| q.value).unwrap_or(50.0),
-        ),
-        _ => (stock_dia + 80.0, 50.0),
-    };
+        let (si_dia, si_z) = match exp_setup.safety.get("safe_index") {
+            Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+                t[0].as_qty().map(|q| q.value).unwrap_or(stock_dia + 80.0),
+                t[1].as_qty().map(|q| q.value).unwrap_or(back_front_z + 50.0),
+            ),
+            _ => (stock_dia + 80.0, back_front_z + 50.0),
+        };
 
     let mut cur_dia = si_dia;
     let mut cur_z = si_z;
@@ -1560,6 +1604,81 @@ fn simulate_lathe_setup(
             continue;
         }
 
+        if matches!(mv.kind.as_str(), "pause" | "operator_stop" | "optional_stop") {
+            let reason = mv.meta["reason"]
+                .as_str()
+                .unwrap_or(if mv.kind == "optional_stop" {
+                    "OPERATOR CHECK"
+                } else {
+                    "OPERATOR ACTION"
+                })
+                .to_string();
+            let seg_idx = segments.len();
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "pause".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_dia / 2.0), 0.0, r2(cur_z)],
+                to: [r2(cur_dia / 2.0), 0.0, r2(cur_z)],
+                from_dia: Some(r2(cur_dia)),
+                to_dia: Some(r2(cur_dia)),
+                collision: false,
+                pause_reason: Some(reason),
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: Some(if mv.kind == "optional_stop" { "M01".into() } else { "M00".into() }),
+                is_checkpoint: Some(true),
+            });
+            continue;
+        }
+        if matches!(mv.kind.as_str(), "probe_datum_z" | "check_tool") {
+            let next_d = mv.dia.unwrap_or(cur_dia);
+            let next_z_p = mv.z.unwrap_or(cur_z);
+            let seg_idx = segments.len();
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "probe".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: mv.tool_name.clone().or_else(|| cur_tool.clone()),
+                source_line: mv.source_line,
+                from: [r2(cur_dia / 2.0), 0.0, r2(cur_z)],
+                to: [r2(next_d / 2.0), 0.0, r2(next_z_p)],
+                from_dia: Some(r2(cur_dia)),
+                to_dia: Some(r2(next_d)),
+                collision: false,
+                pause_reason: None,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: None,
+                controller_code: None,
+                is_checkpoint: None,
+            });
+            cur_dia = next_d;
+            cur_z = next_z_p;
+            continue;
+        }
+
         let tname = cur_tool.as_deref();
         let tool_fields = tname.and_then(|n| prog.tools.get(n));
         let tool_type = tool_fields
@@ -1649,29 +1768,48 @@ fn simulate_lathe_setup(
             }
         };
 
+        let is_non_cutting_ref = matches!(
+            mv.op_kind.as_str(),
+            "bar_stop" | "locate_datum" | "check_tool"
+        ) || mv.meta["bar_stop"].as_bool() == Some(true)
+            || mv.meta["locate_datum"].as_bool() == Some(true)
+            || matches!(tool_type, "bar_stop" | "touch_probe");
+
         // 1. Check workholding collisions (CNC-SIM02) along move
-        let blade_offset = if matches!(mv.op_kind.as_str(), "part_off" | "groove") {
-            tool_width
+        let blade_z_shift = if matches!(mv.op_kind.as_str(), "part_off" | "groove") {
+            mv.meta["blade_z_shift_mm"].as_f64().unwrap_or_else(|| {
+                tool_fields
+                    .map(|tf| crate::validator::resolve_ref_edge(tf).blade_z_shift_mm(tool_width))
+                    .unwrap_or(0.0)
+            })
         } else {
             0.0
         };
-        let end_z_for_jaw = next_z - blade_offset;
-        if let Some(jfz) = eff_jaw_face_z_opt {
-            if end_z_for_jaw <= jfz + jaw_margin - 0.05 && next_dia / 2.0 <= stock_dia / 2.0 + 30.0 {
-                push_collision(
-                    "CNC-SIM02",
-                    "workholding_collision",
-                    format!(
-                        "Lathe tool '{}' reaches Z={:.2}mm (eff {:.2}mm), colliding with chuck jaws at Z={:.2}mm (+{:.1}mm margin).",
-                        cur_tool.as_deref().unwrap_or("tool"),
+        let phys_blade_front_z = next_z - blade_z_shift;
+        let phys_blade_back_z = phys_blade_front_z - tool_width;
+        let end_z_for_jaw = if matches!(mv.op_kind.as_str(), "part_off" | "groove") {
+            phys_blade_back_z
+        } else {
+            next_z
+        };
+        if !is_non_cutting_ref {
+            if let Some(jfz) = eff_jaw_face_z_opt {
+                if end_z_for_jaw <= jfz + jaw_margin - 0.05 && next_dia / 2.0 <= stock_dia / 2.0 + 30.0 {
+                    push_collision(
+                        "CNC-SIM02",
+                        "workholding_collision",
+                        format!(
+                            "Lathe tool '{}' reaches Z={:.2}mm (eff {:.2}mm), colliding with chuck jaws at Z={:.2}mm (+{:.1}mm margin).",
+                            cur_tool.as_deref().unwrap_or("tool"),
+                            next_z,
+                            end_z_for_jaw,
+                            jfz,
+                            jaw_margin
+                        ),
+                        next_dia,
                         next_z,
-                        end_z_for_jaw,
-                        jfz,
-                        jaw_margin
-                    ),
-                    next_dia,
-                    next_z,
-                );
+                    );
+                }
             }
         }
         if tailstock_active {
@@ -1703,7 +1841,7 @@ fn simulate_lathe_setup(
         }
 
         // 2. Rapid collision into uncut stock (CNC-SIM01)
-        if mv.kind == "rapid" {
+        if mv.kind == "rapid" && !is_non_cutting_ref {
             let dr = (next_dia - cur_dia) / 2.0;
             let dz = next_z - cur_z;
             let dist = (dr * dr + dz * dz).sqrt();
@@ -1741,6 +1879,7 @@ fn simulate_lathe_setup(
         }
 
         // 3. Cutting moves: check CNC-SIM03 & remove material
+        if !is_non_cutting_ref {
         match mv.kind.as_str() {
             "linear" | "arc_cw" | "arc_ccw" => {
                 let r0 = (cur_dia / 2.0).max(0.0);
@@ -1843,10 +1982,10 @@ fn simulate_lathe_setup(
                     }
                     "groove" | "part_off" => {
                         if mv.op_kind == "part_off" && pre_partoff_state.is_none() {
-                            pre_partoff_state = Some((od_r.clone(), id_r.clone(), next_z, tool_width));
+                            pre_partoff_state = Some((od_r.clone(), id_r.clone(), phys_blade_front_z, tool_width));
                         }
-                        let z_lo = next_z - tool_width - 0.05;
-                        let z_hi = next_z + bin_size * 0.6;
+                        let z_lo = phys_blade_back_z - 0.05;
+                        let z_hi = phys_blade_front_z + bin_size * 0.6;
                         if is_id_groove {
                             for i in 0..n_bins {
                                 if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
@@ -1919,6 +2058,12 @@ fn simulate_lathe_setup(
             }
             "cycle_drill" | "cycle_peck" | "cycle_tap" => {
                 let depth = mv.meta["depth_mm"].as_f64().unwrap_or(next_z.abs());
+                let z_tip = mv.meta["z_bottom_mm"].as_f64().or(mv.z).unwrap_or(-depth);
+                let explicit_depth_ref = mv.meta["depth_ref"].as_str().or_else(|| {
+                    tool_fields
+                        .and_then(|tf| tf.get("depth_ref"))
+                        .and_then(EvalVal::as_str)
+                });
                 if let Some(md) = tool_max_depth {
                     if depth > md + 0.1 {
                         push_collision(
@@ -1932,14 +2077,14 @@ fn simulate_lathe_setup(
                                 md
                             ),
                             tool_dia,
-                            -depth,
+                            z_tip,
                         );
                     }
                 }
                 let drill_r = tool_dia / 2.0;
                 for i in 0..n_bins {
-                    if z_bins[i] >= -depth - 0.05 && od_r[i] > 0.0 {
-                        let h = (z_bins[i] + depth).max(0.0);
+                    if z_bins[i] >= z_tip - 0.05 && od_r[i] > 0.0 {
+                        let h = (z_bins[i] - z_tip).max(0.0);
                         let r_cut = if mv.kind == "cycle_tap"
                             || matches!(mv.op_kind.as_str(), "ream" | "tap")
                             || matches!(tool_type, "reamer" | "tap" | "rigid_tap" | "u_drill" | "indexable_drill")
@@ -1967,8 +2112,12 @@ fn simulate_lathe_setup(
                         } else if tool_type == "spot_drill" || mv.op_kind == "spot_drill" {
                             let spot_angle = tool_angle.unwrap_or(90.0).clamp(10.0, 179.0);
                             (h * (spot_angle * 0.5).to_radians().tan()).min(drill_r)
+                        } else if explicit_depth_ref.is_some() {
+                            // Explicit depth_ref (full_dia or tip): model the conical twist-drill point cleanly.
+                            let twist_angle = tool_angle.unwrap_or(118.0).clamp(10.0, 179.0);
+                            (h * (twist_angle * 0.5).to_radians().tan()).min(drill_r)
                         } else {
-                            // Twist drills in ClearNC lathe DSL program full-diameter depth down to -depth
+                            // Legacy twist drills without explicit depth_ref: full-diameter depth down to -depth
                             drill_r
                         };
                         id_r[i] = id_r[i].max(r_cut.min(od_r[i]));
@@ -1995,6 +2144,7 @@ fn simulate_lathe_setup(
                 }
             }
             _ => {}
+        }
         }
 
         segments.push(SimSegment {
@@ -2105,6 +2255,11 @@ fn simulate_lathe_setup(
                     None
                 },
                 workpiece_source,
+                z_zero_mode: if is_back_datum {
+                    Some(z_zero_mode.as_str().to_string())
+                } else {
+                    None
+                },
                 stock_dia_mm: r2(stock_dia),
                 pre_bore_mm: r2(pre_bore),
                 z_min_mm: r2(z_min),

@@ -133,6 +133,7 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
         if matches!(
             fop.op.kind.as_str(),
             "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+                | "bar_stop" | "check_tool"
         ) {
             continue;
         }
@@ -154,6 +155,8 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
             | "datum_pickup"
             | "reclamp"
             | "locate_datum"
+            | "bar_stop"
+            | "check_tool"
             | "face"
             | "face_mill"
             | "part_off"
@@ -217,6 +220,7 @@ fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
                     if !matches!(
                         fop.op.kind.as_str(),
                         "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+                | "bar_stop" | "check_tool"
                     ) {
                         if let Some(t) = op_tool(&fop.op) {
                             current_tool = Some(t.to_string());

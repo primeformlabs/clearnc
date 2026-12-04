@@ -1691,6 +1691,11 @@ fn verify_lathe_setup_gouges(
                                     }
                                 }
                                 "bore_finish" => {
+                                    let is_controller_tnrc = mv
+                                        .meta
+                                        .get("comp_mode")
+                                        .and_then(|v| v.as_str())
+                                        == Some("controller");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
                                     let hand_non_right = tool_fields
                                         .and_then(|t| t.get("hand"))
@@ -1701,12 +1706,13 @@ fn verify_lathe_setup_gouges(
                                         .and_then(|t| t.get("reference_point"))
                                         .and_then(EvalVal::as_str)
                                         == Some("nose_centre");
-                                    let id_comp_active = hand_non_right
-                                        || tool_fields.is_some_and(|t| {
-                                            t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
-                                                || is_nose_centre
-                                                || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
-                                        });
+                                    let id_comp_active = !is_controller_tnrc
+                                        && (hand_non_right
+                                            || tool_fields.is_some_and(|t| {
+                                                t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
+                                                    || is_nose_centre
+                                                    || t.get("tip_direction").and_then(EvalVal::as_qty).is_some()
+                                            }));
                                     let nose_r = if id_comp_active {
                                         tool_fields
                                             .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
@@ -1718,7 +1724,7 @@ fn verify_lathe_setup_gouges(
                                     let env = build_gouge_turning_envelope(tool_fields, true, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         let (tip_r, tip_z, cr_raw, cz) = resolve_turning_tip_and_center(
-                                            sr, sz, "id", &env, is_nose_centre, headstock,
+                                            sr, sz, "id", &env, is_nose_centre && !is_controller_tnrc, headstock,
                                         );
                                         if sz >= z_lo + 0.05 && sz <= z_hi - 0.05 {
                                             if nose_r > 1e-4 {
@@ -1773,7 +1779,7 @@ fn verify_lathe_setup_gouges(
                                                 }
                                             }
                                         }
-                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                        if !is_controller_tnrc && sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
                                             if let Some(rz) = poly_rz {
                                                 if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
                                                     tip_r, tip_z, "id", &env, rz, headstock,
@@ -1878,15 +1884,27 @@ fn verify_lathe_setup_gouges(
                                 "turn_finish" => {
                                     // Verify BOTH the circular nose tip (for Tip 3 right, Tip 4 left, and Tip 8 neutral)
                                     // AND the full 2D insert cutting/trailing wedge + holder clearance envelope.
+                                    // In opt-in `comp_mode: controller` (G41/G42 TNRC), programmed coordinates are nominal
+                                    // part-print coordinates (the controller offsets the nose radius dynamically).
+                                    let is_controller_tnrc = mv
+                                        .meta
+                                        .get("comp_mode")
+                                        .and_then(|v| v.as_str())
+                                        == Some("controller");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let is_nose_centre = tool_fields
-                                        .and_then(|t| t.get("reference_point"))
-                                        .and_then(EvalVal::as_str)
-                                        == Some("nose_centre");
-                                    let nose_r = tool_fields
-                                        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-                                        .unwrap_or(0.0)
-                                        .max(0.0);
+                                    let is_nose_centre = !is_controller_tnrc
+                                        && tool_fields
+                                            .and_then(|t| t.get("reference_point"))
+                                            .and_then(EvalVal::as_str)
+                                            == Some("nose_centre");
+                                    let nose_r = if is_controller_tnrc {
+                                        0.0
+                                    } else {
+                                        tool_fields
+                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                            .unwrap_or(0.0)
+                                            .max(0.0)
+                                    };
                                     let env = build_gouge_turning_envelope(tool_fields, false, nose_r, &prog.machine);
                                     for &(sz, sr) in &samples {
                                         let (tip_r, tip_z, cr, cz) = resolve_turning_tip_and_center(
@@ -1936,7 +1954,7 @@ fn verify_lathe_setup_gouges(
                                                 }
                                             }
                                         }
-                                        if sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
+                                        if !is_controller_tnrc && sz >= z_lo - 2.0 * nose_r - 0.1 && sz <= z_hi + 2.0 * nose_r + 0.1 {
                                             if let Some(rz) = poly_rz {
                                                 if let Some(w_depth) = check_insert_wedge_gouge_at_pose(
                                                     tip_r, tip_z, "od", &env, rz, headstock,

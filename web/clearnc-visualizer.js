@@ -4468,7 +4468,14 @@ export class ClearNCVisualizer {
     ctx.stroke();
     ctx.fillStyle = isDark ? '#7dd3fc' : '#0369a1';
     ctx.font = '600 11px monospace';
-    ctx.fillText('Z0', toX(0) + 4, 62);
+    const z0Label = L.z_zero_mode === 'jaw_stop'
+      ? 'Z0 (JAW STOP)'
+      : L.z_zero_mode === 'back_face'
+        ? 'Z0 (BACK FACE)'
+        : L.z_zero_mode === 'chuck_face'
+          ? 'Z0 (CHUCK FACE)'
+          : 'Z0';
+    ctx.fillText(z0Label, toX(0) + 4, 62);
     ctx.restore();
 
     // 2. Raw bar stock ghost (or carried-over Op 2+ blank ghost, drawn behind machined solid & chuck jaws)

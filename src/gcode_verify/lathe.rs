@@ -883,6 +883,77 @@ fn replay_and_verify_lathe_program(
             continue;
         }
 
+        // Optional stop M01 (manual check_tool / operator inspection)
+        if pl.has_m(1) {
+            events.push(LatheReplayEvent::Pause { line: line_no });
+            continue;
+        }
+
+        // ISO / Haas G52 local work shift (e.g. remaining_stock Z shift & G52 Z0. cancel)
+        if !is_siemens && !is_okuma && pl.has_g(52) {
+            continue;
+        }
+
+        // Siemens TRANS / ATRANS programmable work shift (remaining_stock Z shift & bare TRANS cancel)
+        if is_siemens && (pl.has_siemens_keyword("TRANS") || pl.has_siemens_keyword("ATRANS")) {
+            continue;
+        }
+
+        // Renishaw macro calls G65 P9832/P9811/P9833/P9858 (probe Z datum & tool-setter checks)
+        if !is_siemens && !is_okuma && pl.has_g(65) {
+            if spindle_on {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Probe / tool-setter macro G65 executed while spindle is still running (missing M05).",
+                    Some("Always stop the spindle (M05) before calling probing or tool-setter macros."),
+                );
+            }
+            continue;
+        }
+
+        // LinuxCNC G38.2 probe move & G10 L20 work offset update
+        if !is_siemens && !is_okuma && (pl.has_g_sub(38, 2) || pl.has_g(10)) {
+            if pl.has_g_sub(38, 2) && spindle_on {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    "Probe move G38.2 executed while spindle is still running (missing M05).",
+                    Some("Stop the spindle (M05) before G38.2 probing."),
+                );
+            }
+            continue;
+        }
+
+        // Okuma OSP probe / tool-setter macro calls (`CALL OO10 ...`, `CALL OO30 ...`)
+        if is_okuma {
+            if let Some((ref target, _)) = pl.okuma_call {
+                if matches!(target.as_str(), "OO10" | "OO30") {
+                    if spindle_on {
+                        push_issue(
+                            &mut issues,
+                            "CNC-GC02",
+                            "gcode_unsafe_modal_state",
+                            program_key,
+                            line_no,
+                            cur_setup_idx,
+                            format!("Okuma probe/tool-setter macro CALL {target} executed while spindle is still running (missing M05)."),
+                            Some("Stop the spindle (M05) before Okuma probing or tool-setter calls."),
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
         // Program pause M00 (Op 1 -> Op 2 chuck flip, operator_stop, or manual tailstock stop)
         if pl.has_m(0) {
             let comment_upper = pl.comments.join(" ").to_ascii_uppercase();
@@ -1108,6 +1179,21 @@ fn replay_and_verify_lathe_program(
                                 cur_setup_idx,
                                 "Siemens CYCLE99 executed with spindle stopped or missing D1..D9 offset.",
                                 None,
+                            );
+                        }
+                        continue;
+                    }
+                    "CYCLE978" | "CYCLE982" => {
+                        if spindle_on {
+                            push_issue(
+                                &mut issues,
+                                "CNC-GC02",
+                                "gcode_unsafe_modal_state",
+                                program_key,
+                                line_no,
+                                cur_setup_idx,
+                                format!("Siemens probe/tool-setter cycle {cname} executed while spindle is still running (missing M05)."),
+                                Some("Stop the spindle (M05) before Siemens probing/tool-setter cycles."),
                             );
                         }
                         continue;
@@ -2141,7 +2227,15 @@ fn replay_and_verify_lathe_program(
                         );
                     }
                 }
-                if !spindle_on {
+                let cur_tool_type_chk = active_tool_name
+                    .as_deref()
+                    .and_then(|n| prog.tools.get(n))
+                    .and_then(|tf| tf.get("type"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                let non_spinning_positioning = matches!(cur_tool_type_chk, "bar_stop" | "touch_probe")
+                    && active_feed_mode == Some("mm_min");
+                if !spindle_on && !non_spinning_positioning {
                     push_issue(
                         &mut issues,
                         "CNC-GC02",
@@ -2254,12 +2348,27 @@ fn replay_and_verify_lathe_program(
                 .unwrap_or("");
 
             let (sim_kind, op_kind, meta) = if mode == 0 {
-                ("rapid", "rapid", json!({}))
+                let rk = match tool_type {
+                    "bar_stop" => "bar_stop",
+                    "touch_probe" => "locate_datum",
+                    _ => "rapid",
+                };
+                ("rapid", rk, json!({}))
             } else if matches!(tool_type, "twist_drill" | "center_drill") && next_z < cur_z - 0.1 {
+                let exp_setup_opt = prog.setups.get(cur_setup_idx.saturating_sub(1));
+                let front_z_cur = exp_setup_opt
+                    .map(|es| crate::validator::lathe_front_face_z(prog, es))
+                    .unwrap_or(0.0);
+                let drill_depth = (front_z_cur - next_z).abs();
                 (
                     "cycle_drill",
                     "drill",
-                    json!({ "depth_mm": next_z.abs(), "retract_z_mm": cur_z.max(2.0) }),
+                    json!({
+                        "depth_mm": drill_depth,
+                        "z_bottom_mm": next_z,
+                        "z_start_mm": front_z_cur,
+                        "retract_z_mm": cur_z.max(front_z_cur + 2.0)
+                    }),
                 )
             } else {
                 let kind_str = match mode {
@@ -2268,14 +2377,20 @@ fn replay_and_verify_lathe_program(
                     _ => "linear",
                 };
                 let okind = match tool_type {
+                    "bar_stop" => "bar_stop",
+                    "touch_probe" => "locate_datum",
                     "part_off" => "part_off",
                     "od_groove" | "id_groove" => "groove",
                     "id_bore" => "bore_rough",
                     _ => {
+                        let exp_setup_opt = prog.setups.get(cur_setup_idx.saturating_sub(1));
+                        let front_z_cur = exp_setup_opt
+                            .map(|es| crate::validator::lathe_front_face_z(prog, es))
+                            .unwrap_or(0.0);
                         let is_radial_inward = (next_z - cur_z).abs() < 0.05
                             && next_dia < cur_dia - 0.1
                             && next_dia <= pre_bore + 0.5
-                            && next_z >= -0.05;
+                            && next_z >= front_z_cur - 0.05;
                         if is_radial_inward { "face" } else { "turn_rough" }
                     }
                 };
@@ -2603,10 +2718,14 @@ fn expand_expected_lathe_events(
                         offset: if is_siemens { 1 } else { off },
                     });
                 }
-                "pause" | "operator_stop" => {
+                "pause" | "operator_stop" | "optional_stop" => {
                     mx = None;
                     mz = None;
                     out.push(LatheReplayEvent::Pause { line: mv.source_line });
+                }
+                "probe_datum_z" | "check_tool" => {
+                    mx = None;
+                    mz = None;
                 }
                 "tailstock" => {
                     let act = mv.meta["action"].as_str().unwrap_or("retract");
@@ -2637,9 +2756,15 @@ fn expand_expected_lathe_events(
                     }
                 }
                 "linear" => {
+                    let has_tnrc = mv
+                        .meta
+                        .get("tnrc")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| matches!(s, "G41" | "G42" | "G40"));
                     let fx = mv.dia.map(fmt_modal);
                     let fz = mv.z.map(fmt_modal);
-                    let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                    let changed = has_tnrc
+                        || fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
                         || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
                     if changed {
                         cd = mv.dia.unwrap_or(cd);
@@ -2675,6 +2800,8 @@ fn expand_expected_lathe_events(
                 }
                 "cycle_drill" | "cycle_peck" => {
                     let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+                    let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(0.0);
+                    let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
                     let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
                     let exp_fm = match mv.feed_mode.as_deref() {
@@ -2689,7 +2816,7 @@ fn expand_expected_lathe_events(
                         while z_cur < depth - 1e-6 {
                             let z_next = (z_cur + peck).min(depth);
                             if !first {
-                                let z_app = -(z_cur - clearance).max(0.0);
+                                let z_app = z_start - (z_cur - clearance).max(0.0);
                                 out.push(LatheReplayEvent::Rapid {
                                     line: mv.source_line,
                                     dia: cd,
@@ -2699,7 +2826,7 @@ fn expand_expected_lathe_events(
                             out.push(LatheReplayEvent::Linear {
                                 line: mv.source_line,
                                 dia: cd,
-                                z: -z_next,
+                                z: z_start - z_next,
                                 feed_mode: exp_fm,
                             });
                             out.push(LatheReplayEvent::Rapid {
@@ -2713,12 +2840,12 @@ fn expand_expected_lathe_events(
                     } else if peck > 0.0 {
                         out.push(LatheReplayEvent::PeckDrill {
                             line: mv.source_line,
-                            z: -depth,
+                            z: z_bottom,
                             peck_mm: peck,
                             feed_mode: exp_fm,
                         });
                     } else {
-                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: -depth, feed_mode: exp_fm });
+                        out.push(LatheReplayEvent::Linear { line: mv.source_line, dia: cd, z: z_bottom, feed_mode: exp_fm });
                         out.push(LatheReplayEvent::Rapid { line: mv.source_line, dia: cd, z: retract });
                     }
                     cz = retract;
@@ -2727,7 +2854,8 @@ fn expand_expected_lathe_events(
                 }
                 "cycle_tap" => {
                     let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
-                    out.push(LatheReplayEvent::Tap { line: mv.source_line, z: -depth });
+                    let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
+                    out.push(LatheReplayEvent::Tap { line: mv.source_line, z: z_bottom });
                     mx = None;
                     mz = None;
                 }

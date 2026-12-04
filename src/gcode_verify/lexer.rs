@@ -502,7 +502,7 @@ pub fn parse_gcode_line_with_syntax(
                 if (alpha_end == bytes.len() || bytes[alpha_end].is_ascii_whitespace())
                     && matches!(
                         ident.as_str(),
-                        "SUPA" | "DIAMON" | "DIAMOF" | "MCALL" | "TRAFOOF"
+                        "SUPA" | "DIAMON" | "DIAMOF" | "MCALL" | "TRAFOOF" | "TRANS" | "ATRANS"
                     )
                 {
                     pl.siemens_keywords.push(ident);
@@ -771,7 +771,7 @@ pub fn parse_word_map_5x(line: &str) -> (Vec<String>, HashMap<char, f64>) {
             || upper.starts_with("TRAORI")
             || matches!(
                 upper.as_str(),
-                "TRAFOOF" | "SUPA" | "MCALL" | "DIAMON" | "DIAMOF"
+                "TRAFOOF" | "SUPA" | "MCALL" | "DIAMON" | "DIAMOF" | "TRANS" | "ATRANS"
             )
         {
             codes.push(upper);

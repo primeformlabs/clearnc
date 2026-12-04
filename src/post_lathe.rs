@@ -43,6 +43,107 @@ fn comment(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
+fn ref_comment(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' | '>' | '\'')
+        {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+        if out.len() >= 84 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn emit_referencing_summary(
+    lines: &mut Vec<String>,
+    setup: &crate::motion::SetupMotion,
+    slot_map: &HashMap<String, ToolSlot>,
+    dialect: ControllerDialect,
+) {
+    if setup.datum_comments.is_empty() {
+        return;
+    }
+    let is_siemens = dialect == ControllerDialect::Siemens840d;
+    let is_okuma = dialect == ControllerDialect::OkumaOsp;
+    let push_c = |lines: &mut Vec<String>, body: &str| {
+        let clean = ref_comment(body);
+        if is_siemens {
+            lines.push(format!("; {clean}"));
+        } else {
+            lines.push(format!("({clean})"));
+        }
+    };
+    for dc in &setup.datum_comments {
+        push_c(lines, &format!("REF: {dc}"));
+    }
+    let mut seen_tools: Vec<String> = Vec::new();
+    for mv in &setup.moves {
+        if mv.kind != "tool_change" {
+            continue;
+        }
+        let Some(tn) = mv.tool_name.as_deref() else {
+            continue;
+        };
+        if seen_tools.iter().any(|s| s == tn) {
+            continue;
+        }
+        seen_tools.push(tn.to_string());
+        let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+        let st = slot.tool_number;
+        let off = slot.h_offset();
+        let tcode = if is_siemens {
+            format!("T{st} D1")
+        } else if is_okuma {
+            format!("T{off:02}{st:02}{off:02}")
+        } else {
+            format!("T{st:02}{off:02}")
+        };
+        let ttype = mv.meta["tool_type"].as_str().unwrap_or("");
+        let detail = match ttype {
+            "od_turn" | "id_bore" => {
+                let tip = mv.meta["eff_tip_direction"].as_i64().unwrap_or(3);
+                let nr = mv.meta["nose_rad_mm"].as_f64().unwrap_or(0.0);
+                if mv.meta["comp_mode"].as_str() == Some("controller") {
+                    let tnrc = mv.meta["tnrc"].as_str().unwrap_or("G42");
+                    format!("TIP {tip} / CTRL {tnrc}: SET R={nr:.2} T={tip}")
+                } else {
+                    format!("TIP {tip} / CAM G40: SET R=0")
+                }
+            }
+            "part_off" | "od_groove" | "id_groove" | "face_groove" => {
+                let re = mv.meta["ref_edge_label"].as_str().unwrap_or("FRONT EDGE");
+                let bw = mv.meta["blade_width_mm"].as_f64().unwrap_or(3.0);
+                format!("{re} / W={bw:.2}MM")
+            }
+            "twist_drill" | "center_drill" | "spot_drill" | "u_drill" | "indexable_drill" => {
+                let dref = match mv.meta["depth_ref"].as_str() {
+                    Some("full_dia") => "FULL DIA DEPTH",
+                    Some("tip") => "TIP DEPTH",
+                    _ => "STANDARD DEPTH",
+                };
+                format!("DRILL TIP / {dref}")
+            }
+            "bar_stop" => "BAR STOP".into(),
+            "touch_probe" => "TOUCH PROBE".into(),
+            other => {
+                if other.is_empty() {
+                    "TOOL".into()
+                } else {
+                    other.to_ascii_uppercase()
+                }
+            }
+        };
+        push_c(lines, &format!("REF {tcode} {}: {detail}", tn.to_ascii_uppercase()));
+    }
+}
+
 fn siemens_prog_ident(name: &str) -> String {
     let mut out = String::new();
     let mut prev_underscore = false;
@@ -310,6 +411,12 @@ pub fn post_lathe_setups(
         }
         lines.push("G21 G40 G99 G18".into());
         lines.push(setup.work_offset.clone());
+        emit_referencing_summary(&mut lines, setup, &slot_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!("G52 Z{sz:.3} (REMAINING STOCK WORK SHIFT)"));
+            }
+        }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
@@ -359,6 +466,11 @@ pub fn post_lathe_setups(
                 gcode_end_line: lines.len(),
                 tools,
             });
+        }
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push("G52 Z0.".into());
+            }
         }
         modal.restore_per_rev(&mut lines, "G99");
         if opts.use_g28_home {
@@ -415,14 +527,28 @@ fn post_lathe_iso(
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
             }
-            lines.push(format!(
-                "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
-                setup.index,
-                comment(&setup.title)
-            ));
+            if setup.g52_shift.is_some() {
+                lines.push(format!(
+                    "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                    setup.index,
+                    comment(&setup.title)
+                ));
+            } else {
+                lines.push(format!(
+                    "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
+                    setup.index,
+                    comment(&setup.title)
+                ));
+            }
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
+        emit_referencing_summary(&mut lines, setup, slot_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!("G52 Z{sz:.3} (REMAINING STOCK WORK SHIFT)"));
+            }
+        }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
@@ -474,6 +600,11 @@ fn post_lathe_iso(
                 gcode_end_line: lines.len(),
                 tools,
             });
+        }
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push("G52 Z0.".into());
+            }
         }
         modal.restore_per_rev(&mut lines, "G99");
     }
@@ -636,7 +767,57 @@ fn emit_lathe_move_iso(
         "pause" | "operator_stop" => {
             modal.restore_per_rev(lines, "G99");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-            lines.push(format!("M00 ({})", comment(reason)));
+            lines.push(format!("M00 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "optional_stop" => {
+            modal.restore_per_rev(lines, "G99");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+            lines.push(format!("M01 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "probe_datum_z" => {
+            modal.restore_per_rev(lines, "G99");
+            let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+            let wo = mv.meta["work_offset"].as_str().unwrap_or("G54");
+            let wo_num = mv.meta["wo_num"].as_u64().unwrap_or(54);
+            if machine.id.to_ascii_lowercase().contains("linuxcnc") {
+                let p_idx = wo_num.saturating_sub(53).clamp(1, 9);
+                lines.push(format!(
+                    "G38.2 Z{} F100. (PROBE Z SURFACE EXPECTED Z={} TOL={})",
+                    fmt_num(ez - tol),
+                    fmt_num(ez),
+                    fmt_num(tol)
+                ));
+                lines.push(format!(
+                    "G10 L20 P{p_idx} Z{} (SET {wo} Z0)",
+                    fmt_num(ez)
+                ));
+            } else {
+                lines.push("G65 P9832 (PROBE ON)".into());
+                lines.push(format!(
+                    "G65 P9811 Z{} H{} S{} (PROBE Z SURFACE TOL {}MM -> {wo})",
+                    fmt_num(ez),
+                    fmt_num(tol),
+                    wo_num,
+                    fmt_num(tol)
+                ));
+                lines.push("G65 P9833 (PROBE OFF)".into());
+            }
+            modal.reset();
+        }
+        "check_tool" => {
+            modal.restore_per_rev(lines, "G99");
+            let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+            let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+            let st = slot_map.get(tn).map(|s| s.tool_number).unwrap_or(1);
+            lines.push(format!(
+                "G65 P9858 T{st} H{} ({})",
+                fmt_num(tol),
+                ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={:.3}MM", tol))
+            ));
             modal.reset();
         }
         "tailstock" => {
@@ -656,14 +837,15 @@ fn emit_lathe_move_iso(
         "cycle_drill" | "cycle_peck" => {
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             if peck > 0.0 {
                 lines.push("G74 R1.".into());
-                lines.push(format!("G74 Z{} Q{}{}", fmt_num(-depth), (peck * 1000.0).round() as i64, fword));
+                lines.push(format!("G74 Z{} Q{}{}", fmt_num(z_bottom), (peck * 1000.0).round() as i64, fword));
             } else {
-                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G01 Z{}{}", fmt_num(z_bottom), fword));
                 lines.push(format!("G00 Z{}", fmt_num(retract)));
             }
             modal.reset();
@@ -671,8 +853,9 @@ fn emit_lathe_move_iso(
         "cycle_tap" => {
             modal.restore_per_rev(lines, "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
-            lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
+            lines.push(format!("G84 Z{}{}", fmt_num(z_bottom), fword));
             lines.push("G80".into());
             modal.reset();
         }
@@ -796,7 +979,21 @@ fn post_lathe_haas(
     for setup in &plan.setups {
         lines.push(String::new());
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
+        emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!(
+                    "(REMAINING STOCK WORK SHIFT: Z{sz:.3}MM - APPLY VIA VZOFZ)"
+                ));
+            }
+        }
         lines.push(setup.work_offset.clone());
+        emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!("G52 Z{sz:.3} (REMAINING STOCK WORK SHIFT)"));
+            }
+        }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
@@ -862,6 +1059,11 @@ fn post_lathe_haas(
                 gcode_end_line: lines.len(),
                 tools,
             });
+        }
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push("G52 Z0.".into());
+            }
         }
         modal.restore_per_rev(&mut lines, "G99");
     }
@@ -1017,7 +1219,43 @@ fn emit_lathe_move_haas(
         "pause" | "operator_stop" => {
             modal.restore_per_rev(lines, "G99");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-            lines.push(format!("M00 ({})", comment(reason)));
+            lines.push(format!("M00 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "optional_stop" => {
+            modal.restore_per_rev(lines, "G99");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+            lines.push(format!("M01 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "probe_datum_z" => {
+            modal.restore_per_rev(lines, "G99");
+            let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+            let wo = mv.meta["work_offset"].as_str().unwrap_or("G54");
+            let wo_num = mv.meta["wo_num"].as_u64().unwrap_or(54);
+            lines.push("G65 P9832 (PROBE ON)".into());
+            lines.push(format!(
+                "G65 P9811 Z{} H{} S{} (PROBE Z SURFACE TOL {}MM -> {wo})",
+                fmt_num(ez),
+                fmt_num(tol),
+                wo_num,
+                fmt_num(tol)
+            ));
+            lines.push("G65 P9833 (PROBE OFF)".into());
+            modal.reset();
+        }
+        "check_tool" => {
+            modal.restore_per_rev(lines, "G99");
+            let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+            let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+            let st = station_map.get(tn).map(|s| s.tool_number).unwrap_or(1);
+            lines.push(format!(
+                "G65 P9858 T{st} H{} ({})",
+                fmt_num(tol),
+                ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={:.3}MM", tol))
+            ));
             modal.reset();
         }
         "tailstock" => {
@@ -1027,7 +1265,9 @@ fn emit_lathe_move_haas(
             emit_modal_rapid(lines, mv, modal);
         }
         "linear" => {
-            haas.ensure_spindle_before_cut(lines);
+            if mv.meta["bar_stop"].as_bool() != Some(true) {
+                haas.ensure_spindle_before_cut(lines);
+            }
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             emit_modal_linear(lines, mv, modal);
         }
@@ -1040,6 +1280,7 @@ fn emit_lathe_move_haas(
             haas.ensure_spindle_before_cut(lines);
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G98", "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
@@ -1048,12 +1289,12 @@ fn emit_lathe_move_haas(
                 // NO Fanuc 2-line `G74 R1.`, NO micron `Q`, NO lateral `D` shift.
                 lines.push(format!(
                     "G74 Z{} K{}{}",
-                    fmt_num(-depth),
+                    fmt_num(z_bottom),
                     fmt_num(peck),
                     fword
                 ));
             } else {
-                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G01 Z{}{}", fmt_num(z_bottom), fword));
                 lines.push(format!("G00 Z{}", fmt_num(retract)));
             }
             modal.reset();
@@ -1062,9 +1303,10 @@ fn emit_lathe_move_haas(
             haas.ensure_spindle_before_cut(lines);
             modal.restore_per_rev(lines, "G99");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
             // Native Haas synchronous rigid tap (no M29)
-            lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
+            lines.push(format!("G84 Z{}{}", fmt_num(z_bottom), fword));
             lines.push("G80".into());
             modal.reset();
         }
@@ -1138,6 +1380,12 @@ fn post_lathe_siemens(
         lines.push(String::new());
         lines.push(format!("; SETUP {}: {}", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
+        emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!("TRANS Z{sz:.3} ; REMAINING STOCK WORK SHIFT"));
+            }
+        }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
@@ -1199,6 +1447,11 @@ fn post_lathe_siemens(
                 gcode_end_line: lines.len(),
                 tools,
             });
+        }
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push("TRANS ; CANCEL WORK SHIFT".into());
+            }
         }
         modal.restore_per_rev(&mut lines, "G95");
     }
@@ -1278,7 +1531,45 @@ fn emit_lathe_move_siemens(
         "pause" | "operator_stop" => {
             modal.restore_per_rev(lines, "G95");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-            lines.push(format!("M00 ; {}", comment(reason)));
+            lines.push(format!("M00 ; {}", ref_comment(reason)));
+            modal.reset();
+        }
+        "optional_stop" => {
+            modal.restore_per_rev(lines, "G95");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+            lines.push(format!("M01 ; {}", ref_comment(reason)));
+            modal.reset();
+        }
+        "probe_datum_z" => {
+            modal.restore_per_rev(lines, "G95");
+            let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+            let wo = mv.meta["work_offset"].as_str().unwrap_or("G54");
+            let wo_num = mv.meta["wo_num"].as_u64().unwrap_or(54);
+            let wo_idx = wo_num.saturating_sub(53).clamp(1, 9);
+            lines.push(format!(
+                "; PROBE Z SURFACE EXPECTED Z={} TOL={}MM -> {wo}",
+                fmt_num(ez),
+                fmt_num(tol)
+            ));
+            lines.push(format!(
+                "CYCLE978(100, {wo_idx}, , 1, {}, {}, 5., 3, 1, , 0, 0)",
+                fmt_num(ez),
+                fmt_num(tol)
+            ));
+            modal.reset();
+        }
+        "check_tool" => {
+            modal.restore_per_rev(lines, "G95");
+            let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+            let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+            let st = station_map.get(tn).map(|s| s.tool_number).unwrap_or(1);
+            lines.push(format!(
+                "; {}",
+                ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={:.3}MM", tol))
+            ));
+            lines.push(format!("CYCLE982(1, {st}, 1, {}, 5., 0)", fmt_num(tol)));
             modal.reset();
         }
         "tailstock" => {
@@ -1316,6 +1607,8 @@ fn emit_lathe_move_siemens(
         "cycle_drill" | "cycle_peck" => {
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(0.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
@@ -1327,20 +1620,20 @@ fn emit_lathe_move_siemens(
                 while z_cur < depth - 1e-6 {
                     let z_next = (z_cur + peck).min(depth);
                     if !first {
-                        let z_app = -(z_cur - clearance).max(0.0);
+                        let z_app = z_start - (z_cur - clearance).max(0.0);
                         lines.push(format!("G00 Z{}", fmt_num(z_app)));
                     }
                     if first {
-                        lines.push(format!("G01 Z{}{}", fmt_num(-z_next), fword));
+                        lines.push(format!("G01 Z{}{}", fmt_num(z_start - z_next), fword));
                         first = false;
                     } else {
-                        lines.push(format!("G01 Z{}", fmt_num(-z_next)));
+                        lines.push(format!("G01 Z{}", fmt_num(z_start - z_next)));
                     }
                     lines.push(format!("G00 Z{}", fmt_num(retract)));
                     z_cur = z_next;
                 }
             } else {
-                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G01 Z{}{}", fmt_num(z_bottom), fword));
                 lines.push(format!("G00 Z{}", fmt_num(retract)));
             }
             st_state.cur_z = Some(retract);
@@ -1349,14 +1642,17 @@ fn emit_lathe_move_siemens(
         "cycle_tap" => {
             modal.restore_per_rev(lines, "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(0.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let pitch = mv.feed.unwrap_or(1.25);
             let rpm = st_state.last_rpm.max(100.0);
             lines.push(format!(
-                "MCALL CYCLE84({}, 0., {}, {}, , 0., 3, , {}, 0., {}, {})",
-                fmt_num(retract.max(5.0)),
-                fmt_num(retract.max(2.0)),
-                fmt_num(-depth),
+                "MCALL CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {}, {})",
+                fmt_num(retract.max(z_start + 5.0)),
+                fmt_num(z_start),
+                fmt_num((retract - z_start).max(2.0)),
+                fmt_num(z_bottom),
                 fmt_num(pitch),
                 fmt_num(rpm),
                 fmt_num(rpm),
@@ -1440,6 +1736,14 @@ fn post_lathe_okuma(
     for setup in &plan.setups {
         lines.push(String::new());
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
+        emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
+        if let Some([_, _, sz]) = setup.g52_shift {
+            if sz.abs() > 1e-6 {
+                lines.push(format!(
+                    "(REMAINING STOCK WORK SHIFT: Z{sz:.3}MM - APPLY VIA VZOFZ)"
+                ));
+            }
+        }
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut modal = LatheModalState::default();
@@ -1575,7 +1879,42 @@ fn emit_lathe_move_okuma(
         "pause" | "operator_stop" => {
             modal.restore_per_rev(lines, "G95");
             let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-            lines.push(format!("M00 ({})", comment(reason)));
+            lines.push(format!("M00 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "optional_stop" => {
+            modal.restore_per_rev(lines, "G95");
+            let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+            lines.push(format!("M01 ({})", ref_comment(reason)));
+            modal.reset();
+        }
+        "probe_datum_z" => {
+            modal.restore_per_rev(lines, "G95");
+            let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+            lines.push(format!(
+                "(PROBE Z SURFACE EXPECTED Z={} TOL={}MM)",
+                fmt_num(ez),
+                fmt_num(tol)
+            ));
+            lines.push(format!(
+                "CALL OO10 PMOD=1 PZ={} PTOL={}",
+                fmt_num(ez),
+                fmt_num(tol)
+            ));
+            modal.reset();
+        }
+        "check_tool" => {
+            modal.restore_per_rev(lines, "G95");
+            let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+            let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+            let st = station_map.get(tn).map(|s| s.tool_number).unwrap_or(1);
+            lines.push(format!(
+                "({})",
+                ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={:.3}MM", tol))
+            ));
+            lines.push(format!("CALL OO30 PT={st} PMOD=1 PTOL={}", fmt_num(tol)));
             modal.reset();
         }
         "tailstock" => {
@@ -1595,6 +1934,8 @@ fn emit_lathe_move_okuma(
         "cycle_drill" | "cycle_peck" => {
             modal.ensure_feed_mode(lines, mv.feed_mode.as_deref(), "G94", "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_start = mv.meta["z_start_mm"].as_f64().unwrap_or(0.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
             let retract = mv.meta["retract_z_mm"].as_f64().unwrap_or(2.0);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
@@ -1606,20 +1947,20 @@ fn emit_lathe_move_okuma(
                 while z_cur < depth - 1e-6 {
                     let z_next = (z_cur + peck).min(depth);
                     if !first {
-                        let z_app = -(z_cur - clearance).max(0.0);
+                        let z_app = z_start - (z_cur - clearance).max(0.0);
                         lines.push(format!("G00 Z{}", fmt_num(z_app)));
                     }
                     if first {
-                        lines.push(format!("G01 Z{}{}", fmt_num(-z_next), fword));
+                        lines.push(format!("G01 Z{}{}", fmt_num(z_start - z_next), fword));
                         first = false;
                     } else {
-                        lines.push(format!("G01 Z{}", fmt_num(-z_next)));
+                        lines.push(format!("G01 Z{}", fmt_num(z_start - z_next)));
                     }
                     lines.push(format!("G00 Z{}", fmt_num(retract)));
                     z_cur = z_next;
                 }
             } else {
-                lines.push(format!("G01 Z{}{}", fmt_num(-depth), fword));
+                lines.push(format!("G01 Z{}{}", fmt_num(z_bottom), fword));
                 lines.push(format!("G00 Z{}", fmt_num(retract)));
             }
             modal.reset();
@@ -1627,8 +1968,9 @@ fn emit_lathe_move_okuma(
         "cycle_tap" => {
             modal.restore_per_rev(lines, "G95");
             let depth = mv.meta["depth_mm"].as_f64().unwrap_or(10.0);
+            let z_bottom = mv.meta["z_bottom_mm"].as_f64().unwrap_or(-depth);
             let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
-            lines.push(format!("G84 Z{}{}", fmt_num(-depth), fword));
+            lines.push(format!("G84 Z{}{}", fmt_num(z_bottom), fword));
             lines.push("G80".into());
             modal.reset();
         }
@@ -1702,6 +2044,11 @@ fn emit_modal_rapid(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalSt
 }
 
 fn emit_modal_linear(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalState) {
+    let tnrc = mv
+        .meta
+        .get("tnrc")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "G41" | "G42" | "G40"));
     let fx = mv.dia.map(fmt_num);
     let fz = mv.z.map(fmt_num);
     let mut axis_words: Vec<String> = Vec::new();
@@ -1715,9 +2062,13 @@ fn emit_modal_linear(lines: &mut Vec<String>, mv: &Move, modal: &mut LatheModalS
             axis_words.push(format!("Z{s}"));
         }
     }
-    if !axis_words.is_empty() {
+    if tnrc.is_some() || !axis_words.is_empty() {
         let mut w: Vec<String> = Vec::new();
-        if modal.g_mode != Some(1) {
+        if let Some(code) = tnrc {
+            w.push(code.to_string());
+            w.push("G01".to_string());
+            modal.g_mode = Some(1);
+        } else if modal.g_mode != Some(1) {
             w.push("G01".to_string());
             modal.g_mode = Some(1);
         }

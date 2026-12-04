@@ -612,6 +612,7 @@ pub fn evaluate_process_health(
                 if matches!(
                     op.kind.as_str(),
                     "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum"
+                        | "bar_stop" | "check_tool"
                         | "raw_toolpath" | "sampled_5axis" | "sub_spindle_transfer" | "bar_pull"
                 ) {
                     continue;

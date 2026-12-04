@@ -18,6 +18,7 @@ const LATHE_OPS: &[&str] = &[
     "face", "turn_rough", "turn_finish", "bore_rough", "bore_finish",
     "groove", "thread", "center_drill", "drill", "ream", "tap",
     "corner_break", "part_off", "tailstock", "dwell", "raw_toolpath",
+    "locate_datum", "bar_stop", "check_tool",
 ];
 
 const MILL3_OPS: &[&str] = &[
@@ -56,7 +57,7 @@ const KNOWN_TOOL_TYPES: &[&str] = &[
     "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
     "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
     "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
-    "countersink", "rigid_tap", "tap", "reamer", "bore_head", "touch_probe",
+    "countersink", "rigid_tap", "tap", "reamer", "bore_head", "touch_probe", "bar_stop",
 ];
 
 const KNOWN_CHUCK_TYPES: &[&str] = &[
@@ -95,6 +96,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
+    "ref_edge", "depth_ref", "comp_mode", "second_offset",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -110,7 +112,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
-    "z0", "origin", "shift", "g52_shift", "notes", "instructions",
+    "z0", "z_shift", "origin", "shift", "g52_shift", "notes", "instructions",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -125,7 +127,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "profile", "doc", "depth_of_cut", "leave_dia", "leave_x", "leave_z",
             "speed", "feed", "coolant",
         ]),
-        "turn_finish" | "bore_finish" => Some(&["tool", "profile", "speed", "feed", "coolant"]),
+        "turn_finish" | "bore_finish" => Some(&["tool", "profile", "comp_mode", "speed", "feed", "coolant"]),
         "groove" => Some(&[
             "tool", "side", "z_start", "z_end", "z_face", "width", "to_dia", "peck",
             "edge_chamfer", "speed", "feed", "coolant",
@@ -149,7 +151,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "peck", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "ream" | "bore" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -205,8 +207,10 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "nominal_dia", "probe_tool", "tol_dia", "work_offset", "z_surface",
         ]),
         "locate_datum" => Some(&[
-            "manual_method", "manual_note", "probe_tool", "rotation", "seed", "work_offset", "xy", "z",
+            "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
         ]),
+        "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
+        "check_tool" => Some(&["tool", "mode", "tol", "manual_note"]),
         _ => None,
     }
 }
@@ -383,6 +387,364 @@ pub fn validate_program_for_machine(
     } else {
         validate_mill3(prog, m_ref, report);
     }
+}
+
+/// Blade reference edge for parting and grooving tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheRefEdge {
+    FrontEdge,
+    BackEdge,
+    Center,
+}
+
+impl LatheRefEdge {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FrontEdge => "front_edge",
+            Self::BackEdge => "back_edge",
+            Self::Center => "center",
+        }
+    }
+
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::FrontEdge => "FRONT EDGE",
+            Self::BackEdge => "BACK EDGE",
+            Self::Center => "CENTER",
+        }
+    }
+
+    /// Axial Z shift applied to programmed coordinates relative to the physical front/right edge
+    /// of the blade (`at_z` / `z_start`), so the physical kerf always spans `[at_z - width, at_z]`.
+    pub(crate) fn blade_z_shift_mm(self, blade_width: f64) -> f64 {
+        match self {
+            Self::FrontEdge => 0.0,
+            Self::BackEdge => -blade_width,
+            Self::Center => -0.5 * blade_width,
+        }
+    }
+}
+
+pub(crate) fn parse_ref_edge(
+    tool: &HashMap<String, EvalVal>,
+) -> Result<Option<LatheRefEdge>, String> {
+    let Some(val) = tool.get("ref_edge") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "front_edge" | "front" | "right_edge" | "right" => Ok(Some(LatheRefEdge::FrontEdge)),
+        "back_edge" | "back" | "left_edge" | "left" => Ok(Some(LatheRefEdge::BackEdge)),
+        "center" | "centre" | "center_edge" => Ok(Some(LatheRefEdge::Center)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_ref_edge(tool: &HashMap<String, EvalVal>) -> LatheRefEdge {
+    parse_ref_edge(tool).ok().flatten().unwrap_or(LatheRefEdge::FrontEdge)
+}
+
+/// Axial depth reference for twist drilling (`full_dia` adds the conical point height; `tip` stops at exact tip depth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheDepthRef {
+    FullDia,
+    Tip,
+}
+
+impl LatheDepthRef {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDia => "full_dia",
+            Self::Tip => "tip",
+        }
+    }
+}
+
+pub(crate) fn parse_depth_ref(val: Option<&EvalVal>) -> Result<Option<LatheDepthRef>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{v:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "full_dia" | "full_diameter" | "shoulder" => Ok(Some(LatheDepthRef::FullDia)),
+        "tip" | "point" | "drill_tip" => Ok(Some(LatheDepthRef::Tip)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+/// Resolve an *explicit* `depth_ref` from op -> tool. Returns `None` when omitted so legacy programs
+/// preserve exact golden-locked Z depth behavior.
+pub(crate) fn resolve_explicit_depth_ref(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> Option<LatheDepthRef> {
+    parse_depth_ref(op.fields.get("depth_ref"))
+        .ok()
+        .flatten()
+        .or_else(|| parse_depth_ref(tool.get("depth_ref")).ok().flatten())
+}
+
+pub(crate) fn drill_point_cone_height_mm(dia_mm: f64, angle_deg: f64) -> f64 {
+    if dia_mm <= 1e-6 {
+        return 0.0;
+    }
+    let half_rad = (angle_deg.clamp(10.0, 179.0) * 0.5).to_radians();
+    (dia_mm * 0.5) / half_rad.tan()
+}
+
+/// Nose-radius compensation mode for 2-axis lathe turning/boring finishing passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheCompMode {
+    Cam,
+    Controller,
+}
+
+impl LatheCompMode {
+    #[allow(dead_code)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cam => "cam",
+            Self::Controller => "controller",
+        }
+    }
+}
+
+pub(crate) fn parse_lathe_comp_mode(val: Option<&EvalVal>) -> Result<Option<LatheCompMode>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{v:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "cam" | "computer" | "g40" => Ok(Some(LatheCompMode::Cam)),
+        "controller" | "tnrc" | "control" => Ok(Some(LatheCompMode::Controller)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_lathe_comp_mode(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> LatheCompMode {
+    parse_lathe_comp_mode(op.fields.get("comp_mode"))
+        .ok()
+        .flatten()
+        .or_else(|| parse_lathe_comp_mode(tool.get("comp_mode")).ok().flatten())
+        .unwrap_or(LatheCompMode::Cam)
+}
+
+/// Lathe Z=0 datum anchor convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheZZeroMode {
+    FinishedFrontFace,
+    RawFrontFace,
+    JawStop,
+    BackFace,
+    ChuckFace,
+}
+
+impl LatheZZeroMode {
+    pub(crate) fn is_back_datum(self) -> bool {
+        matches!(self, Self::JawStop | Self::BackFace | Self::ChuckFace)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FinishedFrontFace => "finished_front_face",
+            Self::RawFrontFace => "raw_front_face",
+            Self::JawStop => "jaw_stop",
+            Self::BackFace => "back_face",
+            Self::ChuckFace => "chuck_face",
+        }
+    }
+
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::FinishedFrontFace => "FINISHED FRONT FACE",
+            Self::RawFrontFace => "RAW FRONT FACE",
+            Self::JawStop => "JAW STOP",
+            Self::BackFace => "BACK FACE",
+            Self::ChuckFace => "CHUCK FACE",
+        }
+    }
+}
+
+pub(crate) fn parse_lathe_z_zero(
+    setup: &ExpandedSetup,
+) -> Result<Option<LatheZZeroMode>, String> {
+    let Some(val) = setup.datum.get("z_zero").or_else(|| setup.datum.get("z0")) else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "finished_front_face" | "front_face" | "op2_back_face" => {
+            Ok(Some(LatheZZeroMode::FinishedFrontFace))
+        }
+        "raw_front_face" => Ok(Some(LatheZZeroMode::RawFrontFace)),
+        "jaw_stop" => Ok(Some(LatheZZeroMode::JawStop)),
+        "back_face" => Ok(Some(LatheZZeroMode::BackFace)),
+        "chuck_face" => Ok(Some(LatheZZeroMode::ChuckFace)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_lathe_z_zero(setup: &ExpandedSetup) -> LatheZZeroMode {
+    parse_lathe_z_zero(setup)
+        .ok()
+        .flatten()
+        .unwrap_or(LatheZZeroMode::FinishedFrontFace)
+}
+
+/// Work-shift policy (`datum.z_shift`) for `remaining_stock` setups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheZShiftMode {
+    Auto,
+    Manual,
+}
+
+pub(crate) fn parse_lathe_z_shift(
+    setup: &ExpandedSetup,
+) -> Result<Option<LatheZShiftMode>, String> {
+    let Some(val) = setup.datum.get("z_shift") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "auto" => Ok(Some(LatheZShiftMode::Auto)),
+        "manual" => Ok(Some(LatheZShiftMode::Manual)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+/// Finished front-face Z coordinate for a lathe setup:
+/// - `0.0` for standard front-face datums (`finished_front_face`, `raw_front_face`).
+/// - `+part_length` for back-face / jaw-stop / chuck-face datums where `Z = 0` sits at the back face.
+pub(crate) fn lathe_front_face_z(prog: &ExpandedProgram, setup: &ExpandedSetup) -> f64 {
+    if !resolve_lathe_z_zero(setup).is_back_datum() {
+        return 0.0;
+    }
+    // 1. Explicit face `to_z` (the finished front face plane)
+    let mut face_to: Option<f64> = None;
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "face" {
+                if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                    face_to = Some(face_to.map_or(tz, |cur| cur.min(tz)));
+                }
+            }
+        }
+    }
+    if let Some(tz) = face_to {
+        if tz > 1e-3 {
+            return tz;
+        }
+    }
+    // 2. Explicit part_length / stock.length
+    if let Some(pl) = q_val(setup.workholding.get("part_length"), &[Dimension::Length])
+        .or_else(|| q_val(prog.stock.get("part_length"), &[Dimension::Length]))
+        .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
+    {
+        if pl > 1e-3 {
+            return pl;
+        }
+    }
+    // 3. Max Z across profiles referenced by this setup
+    let mut max_prof_z = 0.0f64;
+    for st in &setup.steps {
+        for op in &st.ops {
+            if let Some(pname) = op.fields.get("profile").and_then(EvalVal::as_str) {
+                if let Some(prof) = prog.profiles.get(pname) {
+                    for seg in &prof.segments {
+                        max_prof_z = max_prof_z.max(seg.z_mm);
+                    }
+                }
+            }
+        }
+    }
+    if max_prof_z > 1e-3 {
+        return max_prof_z;
+    }
+    // 4. Fallback to stick_out or 50mm
+    q_val(prog.stock.get("stick_out"), &[Dimension::Length])
+        .filter(|&v| v > 1e-3)
+        .unwrap_or(50.0)
+}
+
+/// Raw (pre-facing) front-face Z coordinate for a lathe setup.
+pub(crate) fn lathe_raw_front_face_z(prog: &ExpandedProgram, setup: &ExpandedSetup) -> f64 {
+    let mut raw_z = lathe_front_face_z(prog, setup);
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "face" {
+                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                    raw_z = raw_z.max(fz);
+                }
+            }
+        }
+    }
+    raw_z
+}
+
+/// Returns `true` when a lathe program uses any explicit Phase 1 referencing feature
+/// (so legacy programs without these features remain 100% byte-identical for golden regression tests).
+pub(crate) fn program_uses_lathe_referencing(prog: &ExpandedProgram) -> bool {
+    for tf in prog.tools.values() {
+        if tf.contains_key("ref_edge")
+            || tf.contains_key("depth_ref")
+            || tf.contains_key("comp_mode")
+            || tf.contains_key("second_offset")
+        {
+            return true;
+        }
+        if matches!(
+            tf.get("type").and_then(EvalVal::as_str),
+            Some("bar_stop" | "touch_probe")
+        ) {
+            return true;
+        }
+    }
+    for setup in &prog.setups {
+        if setup.datum.contains_key("z_shift") {
+            return true;
+        }
+        let zz = resolve_lathe_z_zero(setup);
+        if zz != LatheZZeroMode::FinishedFrontFace {
+            return true;
+        }
+        if setup.index > 1
+            && resolve_lathe_workpiece_mode(setup) == LatheWorkpieceMode::RemainingStock
+        {
+            return true;
+        }
+        for st in &setup.steps {
+            for op in &st.ops {
+                if matches!(
+                    op.kind.as_str(),
+                    "bar_stop" | "locate_datum" | "check_tool"
+                ) {
+                    return true;
+                }
+                if op.fields.contains_key("comp_mode") || op.fields.contains_key("depth_ref") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Which physical piece of material a subsequent lathe setup continues on.
@@ -693,6 +1055,25 @@ impl LatheBoreProfile {
             .map(|seg| BoreSegment {
                 z_lo: -flip_len - seg.z_hi,
                 z_hi: -flip_len - seg.z_lo,
+                dia_at_lo: seg.dia_at_hi,
+                dia_at_hi: seg.dia_at_lo,
+            })
+            .collect();
+        Self {
+            base_dia: self.base_dia,
+            cuts,
+        }
+    }
+
+    /// Map bore segments from Op 1 front-face datum (`[-L, 0]`) to a flipped back-datum / jaw-stop
+    /// setup (`[0, +L]`) where Op 1's `Z = 0` front face seats against Op 2's `Z = 0` jaw stop (`z_new = -z_old`).
+    fn flip_to_back_datum(&self) -> Self {
+        let cuts = self
+            .cuts
+            .iter()
+            .map(|seg| BoreSegment {
+                z_lo: -seg.z_hi,
+                z_hi: -seg.z_lo,
                 dia_at_lo: seg.dia_at_hi,
                 dia_at_hi: seg.dia_at_lo,
             })
@@ -1197,6 +1578,97 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                 }
             }
         }
+        // Phase 1 Lathe tool referencing fields: ref_edge, depth_ref, comp_mode, second_offset
+        let tool_type = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+        if let Err(bad) = parse_ref_edge(tf) {
+            report.add_error(
+                "CNC-L25",
+                "invalid_ref_edge",
+                format!(
+                    "Tool '{tname}' has unknown ref_edge '{bad}'. Expected 'front_edge', 'back_edge', or 'center'."
+                ),
+                None,
+                None,
+                None,
+                Some("Set ref_edge to 'front_edge' (default), 'back_edge', or 'center' on grooving/parting tools."),
+            );
+        } else if tf.contains_key("ref_edge")
+            && !matches!(tool_type, "part_off" | "od_groove" | "id_groove" | "face_groove")
+        {
+            report.add_warning(
+                "CNC-L25",
+                "ref_edge_on_non_grooving_tool",
+                format!(
+                    "Tool '{tname}' (type '{tool_type}') specifies 'ref_edge', which only applies to parting and grooving blades."
+                ),
+                None,
+                None,
+                None,
+                Some("Remove ref_edge from non-grooving tools or use it on part_off / od_groove / id_groove tools."),
+            );
+        }
+
+        if let Err(bad) = parse_depth_ref(tf.get("depth_ref")) {
+            report.add_error(
+                "CNC-L26",
+                "invalid_depth_ref",
+                format!(
+                    "Tool '{tname}' has unknown depth_ref '{bad}'. Expected 'full_dia' or 'tip'."
+                ),
+                None,
+                None,
+                None,
+                Some("Use 'depth_ref: full_dia' (adds drill point cone height) or 'depth_ref: tip' (exact tip Z depth)."),
+            );
+        }
+
+        if let Some(cm_val) = tf.get("comp_mode") {
+            if prog.flavor == "lathe" || matches!(tool_type, "od_turn" | "id_bore") {
+                match parse_lathe_comp_mode(Some(cm_val)) {
+                    Ok(_) => {}
+                    Err(bad) if bad.trim().eq_ignore_ascii_case("wear") => {
+                        report.add_error(
+                            "CNC-L27",
+                            "lathe_comp_mode_wear_unsupported",
+                            format!(
+                                "Tool '{tname}' specifies comp_mode: 'wear', which is not used on 2-axis lathe turning. In lathe turning, 'cam' mode (G40) already allows direct X/Z tool-wear offset adjustments at the controller, while 'controller' mode emits nominal profile coordinates with G41/G42 TNRC."
+                            ),
+                            None,
+                            None,
+                            None,
+                            Some("Use `comp_mode: cam` (default, G40 with controller X/Z wear offsets) or `comp_mode: controller` (G41/G42 TNRC with R and T set in the tool offset table)."),
+                        );
+                    }
+                    Err(bad) => {
+                        report.add_error(
+                            "CNC-L27",
+                            "invalid_comp_mode",
+                            format!(
+                                "Tool '{tname}' has unknown comp_mode '{bad}'. Expected 'cam' or 'controller'."
+                            ),
+                            None,
+                            None,
+                            None,
+                            Some("Set comp_mode to 'cam' (default) or 'controller'."),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(so_val) = tf.get("second_offset") {
+            check_qty_unit_and_sign(
+                so_val,
+                &[Dimension::Count],
+                SignRule::Positive,
+                &format!("tool '{tname}'.second_offset"),
+                None,
+                None,
+                None,
+                report,
+            );
+        }
+
         for bk in ["wiper", "high_feed"] {
             if let Some(bv) = tf.get(bk) {
                 if bv.as_bool().is_none() {
@@ -3610,6 +4082,42 @@ fn validate_lathe(
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
         validate_hex_bar_workholding(&stock_spec, setup, s_title, report);
+        // Validate lathe datum.z_zero / datum.z0 and datum.z_shift
+        let z_zero_mode = match parse_lathe_z_zero(setup) {
+            Ok(Some(m)) => m,
+            Ok(None) => LatheZZeroMode::FinishedFrontFace,
+            Err(bad) => {
+                report.add_error(
+                    "CNC-L28",
+                    "invalid_lathe_z_zero",
+                    format!(
+                        "Unsupported lathe datum z_zero '{bad}'. Expected 'finished_front_face', 'raw_front_face', 'jaw_stop', 'back_face', or 'chuck_face'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set z_zero to 'finished_front_face' (default, part in -Z) or 'jaw_stop' / 'back_face' / 'chuck_face' (part in +Z from back stop)."),
+                );
+                LatheZZeroMode::FinishedFrontFace
+            }
+        };
+        if let Err(bad) = parse_lathe_z_shift(setup) {
+            report.add_error(
+                "CNC-L28",
+                "invalid_lathe_z_shift",
+                format!(
+                    "Unsupported lathe datum z_shift '{bad}'. Expected 'auto' or 'manual'."
+                ),
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some("Set z_shift to 'auto' (emit automatic G52/TRANS work shift on remaining_stock) or 'manual'."),
+            );
+        }
+        let is_back_datum = z_zero_mode.is_back_datum();
+        let setup_front_z = lathe_front_face_z(prog, setup);
+        let setup_raw_front_z = lathe_raw_front_face_z(prog, setup);
+
         // Rule L02: Mandatory safe_index
         match setup.safety.get("safe_index") {
             Some(EvalVal::Tuple(items)) if items.len() == 2 => {
@@ -3625,25 +4133,45 @@ fn validate_lathe(
                         None,
                         None,
                     );
-                } else if let (Some(sd), Some(sid)) = (stock_dia, si_dia) {
-                    if sid <= sd {
-                        let msg = if stock_spec.is_hex_bar {
-                            format!(
-                                "safe_index diameter ({sid:.2}mm) must exceed raw hex bar across-corners envelope (Ø{sd:.2}mm, AF {:.2}mm).",
-                                stock_spec.across_flats_mm
-                            )
-                        } else {
-                            format!("safe_index diameter ({sid}mm) must exceed raw bar diameter ({sd}mm).")
-                        };
-                        report.add_error(
-                            "CNC-L02",
-                            "lathe_safe_index",
-                            msg,
-                            Some(setup.span),
-                            Some(s_title),
-                            None,
-                            None,
-                        );
+                } else {
+                    if let (Some(sd), Some(sid)) = (stock_dia, si_dia) {
+                        if sid <= sd {
+                            let msg = if stock_spec.is_hex_bar {
+                                format!(
+                                    "safe_index diameter ({sid:.2}mm) must exceed raw hex bar across-corners envelope (Ø{sd:.2}mm, AF {:.2}mm).",
+                                    stock_spec.across_flats_mm
+                                )
+                            } else {
+                                format!("safe_index diameter ({sid}mm) must exceed raw bar diameter ({sd}mm).")
+                            };
+                            report.add_error(
+                                "CNC-L02",
+                                "lathe_safe_index",
+                                msg,
+                                Some(setup.span),
+                                Some(s_title),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if is_back_datum {
+                        if let Some(siz) = si_z {
+                            if siz <= setup_raw_front_z + 1e-6 {
+                                report.add_error(
+                                    "CNC-L02",
+                                    "lathe_safe_index",
+                                    format!(
+                                        "safe_index Z ({siz:.2}mm) must exceed +Z front face ({setup_raw_front_z:.2}mm) in '{}' back-face datum mode.",
+                                        z_zero_mode.as_str()
+                                    ),
+                                    Some(setup.span),
+                                    Some(s_title),
+                                    None,
+                                    Some("Increase safe_index Z to clear the front of the workpiece in +Z."),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3763,7 +4291,13 @@ fn validate_lathe(
 
         let max_spindle = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed]);
         let jaw_face_z = q_val(setup.workholding.get("jaw_face_z"), &[Dimension::Length]);
+        let eff_jaw_face_z_opt = if is_back_datum {
+            Some(jaw_face_z.unwrap_or(0.0))
+        } else {
+            jaw_face_z
+        };
         let jaw_margin = q_val(setup.safety.get("jaw_margin"), &[Dimension::Length]).unwrap_or(2.0);
+        let explicit_clr_rad = q_val(setup.safety.get("clearance_rad"), &[Dimension::Length]);
         let grip_len = q_val(setup.workholding.get("grip_len"), &[Dimension::Length]);
         let carried_stick_out = match wp_mode {
             LatheWorkpieceMode::Stock => None,
@@ -3795,7 +4329,11 @@ fn validate_lathe(
             .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
             .or_else(|| jaw_face_z.map(f64::abs));
-        let eff_jaw_z = jaw_face_z.unwrap_or_else(|| -stock_stick_out.unwrap_or(0.0));
+        let eff_jaw_z = if is_back_datum {
+            jaw_face_z.unwrap_or(0.0)
+        } else {
+            jaw_face_z.unwrap_or_else(|| -stock_stick_out.unwrap_or(0.0))
+        };
         let mat_mech = turning_geom::material_mechanics(&prog.material);
         let steady_rest = setup
             .workholding
@@ -3893,7 +4431,9 @@ fn validate_lathe(
             }
             (_, Some((prev_setup, prev_bore))) => {
                 if lathe_setup_flipped(setup) {
-                    if let Some(flip_len) = infer_lathe_flip_length(prog, prev_setup, setup) {
+                    if is_back_datum && !resolve_lathe_z_zero(prev_setup).is_back_datum() {
+                        prev_bore.flip_to_back_datum()
+                    } else if let Some(flip_len) = infer_lathe_flip_length(prog, prev_setup, setup) {
                         prev_bore.flip(flip_len)
                     } else {
                         LatheBoreProfile::new(stock_bore)
@@ -3904,7 +4444,7 @@ fn validate_lathe(
             }
             (_, None) => LatheBoreProfile::new(stock_bore),
         };
-        let mut current_front_z = 0.0f64;
+        let mut current_front_z = setup_front_z;
         for st in &setup.steps {
             for op in &st.ops {
                 if op.kind == "face" {
@@ -4068,6 +4608,211 @@ fn validate_lathe(
                 }
                 if op.kind == "dwell" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
+                    continue;
+                }
+                if op.kind == "bar_stop" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    if tailstock_active {
+                        report.add_error(
+                            "CNC-L03",
+                            "lathe_tailstock_collision",
+                            "Cannot run 'bar_stop' while tailstock live center is active.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Retract the tailstock before advancing the turret bar stop."),
+                        );
+                    }
+                    let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                    match prog.tools.get(tname) {
+                        None => {
+                            report.add_error(
+                                "CNC-U10",
+                                "unknown_tool",
+                                format!("Tool '{tname}' referenced by 'bar_stop' is not declared in 'tools'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Declare a bar stop tool (e.g. `tool stop { type: bar_stop }`) in the tools block."),
+                            );
+                        }
+                        Some(tf) => {
+                            let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                            if tt != "bar_stop" {
+                                report.add_warning(
+                                    "CNC-L29",
+                                    "bar_stop_tool_type",
+                                    format!("bar_stop tool '{tname}' has type '{tt}' rather than 'bar_stop'."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Declare the turret stop with `type: bar_stop` for clearest setup sheets and collision modeling."),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(zv) = op.fields.get("z") {
+                        check_qty_unit_and_sign(zv, &[Dimension::Length], SignRule::Any, "bar_stop.z", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    if let Some(dv) = op.fields.get("dia") {
+                        check_qty_unit_and_sign(dv, &[Dimension::Length, Dimension::Diameter], SignRule::NonNeg, "bar_stop.dia", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    if let Some(fv) = op.fields.get("feed") {
+                        check_qty_unit_and_sign(fv, &[Dimension::FeedPerMin, Dimension::FeedPerRev], SignRule::Positive, "bar_stop.feed", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    continue;
+                }
+                if op.kind == "locate_datum" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    if tailstock_active {
+                        report.add_error(
+                            "CNC-L03",
+                            "lathe_tailstock_collision",
+                            "Cannot run 'locate_datum' while tailstock live center is active.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Retract the tailstock before probing or locating Z0."),
+                        );
+                    }
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-L30",
+                                        "lathe_locate_datum_probe_tool",
+                                        format!("locate_datum probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-L30",
+                                            "lathe_locate_datum_probe_tool",
+                                            format!("locate_datum probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tv) = op.fields.get("tol") {
+                        check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "locate_datum.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    match op.fields.get("z") {
+                        None => {
+                            report.add_error(
+                                "CNC-L30",
+                                "lathe_locate_datum_requires_z",
+                                "Lathe 'locate_datum' requires a 'z' clause (e.g. `z: front_face(expected_z: 0mm, tol: 0.5mm)` or `z: shoulder(at_dia: 30mm, expected_z: -20mm, tol: 0.2mm)`).",
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add a `z: front_face(...)` or `z: shoulder(...)` clause."),
+                            );
+                        }
+                        Some(EvalVal::Call { name, kwargs, .. }) => {
+                            let lname = name.to_ascii_lowercase();
+                            if !matches!(lname.as_str(), "front_face" | "shoulder") {
+                                report.add_error(
+                                    "CNC-L30",
+                                    "lathe_locate_datum_invalid_z",
+                                    format!("Lathe locate_datum z clause '{name}(...)' is unsupported. Expected 'front_face(...)' or 'shoulder(...)'."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use `z: front_face(expected_z: ..., tol: ...)` or `z: shoulder(at_dia: ..., expected_z: ..., tol: ...)`."),
+                                );
+                            } else {
+                                if let Some(ez) = kwargs.get("expected_z") {
+                                    check_qty_unit_and_sign(ez, &[Dimension::Length], SignRule::Any, "locate_datum.z.expected_z", Some(op.span), Some(s_title), Some(st_title), report);
+                                }
+                                if let Some(tv) = kwargs.get("tol") {
+                                    check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "locate_datum.z.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                                }
+                                if let Some(dv) = kwargs.get("at_dia") {
+                                    check_qty_unit_and_sign(dv, &[Dimension::Length, Dimension::Diameter], SignRule::Positive, "locate_datum.z.at_dia", Some(op.span), Some(s_title), Some(st_title), report);
+                                } else if lname == "shoulder" {
+                                    report.add_error(
+                                        "CNC-L30",
+                                        "lathe_locate_datum_invalid_z",
+                                        "Lathe locate_datum `z: shoulder(...)` requires `at_dia` specifying the diameter to touch the shoulder.",
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Provide `at_dia: <dia>mm` inside `shoulder(...)`."),
+                                    );
+                                }
+                            }
+                        }
+                        Some(v) => {
+                            let s = v.as_str().unwrap_or("").to_ascii_lowercase();
+                            if !matches!(s.as_str(), "front_face" | "shoulder") {
+                                report.add_error(
+                                    "CNC-L30",
+                                    "lathe_locate_datum_invalid_z",
+                                    format!("Lathe locate_datum z value '{s}' is unsupported. Expected `front_face(...)` or `shoulder(...)`."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if op.kind == "check_tool" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                    if !prog.tools.contains_key(tname) {
+                        report.add_error(
+                            "CNC-U10",
+                            "unknown_tool",
+                            format!("Tool '{tname}' referenced by 'check_tool' is not declared in 'tools'."),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    let mode_raw = op.fields.get("mode").and_then(EvalVal::as_str);
+                    if let Some(m) = mode_raw {
+                        if !matches!(m, "breakage" | "length" | "radius" | "length_and_radius") {
+                            report.add_error(
+                                "CNC-L31",
+                                "invalid_check_tool_mode",
+                                format!("Unknown check_tool mode '{m}'. Expected 'breakage', 'length', 'radius', or 'length_and_radius'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Set mode to 'breakage', 'length', 'radius', or 'length_and_radius'."),
+                            );
+                        }
+                    } else if op.fields.contains_key("mode") {
+                        report.add_error(
+                            "CNC-L31",
+                            "invalid_check_tool_mode",
+                            "check_tool.mode must be one of 'breakage', 'length', 'radius', or 'length_and_radius'.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if let Some(tv) = op.fields.get("tol") {
+                        check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "check_tool.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
                     continue;
                 }
                 if part_off_seen {
@@ -4273,7 +5018,75 @@ fn validate_lathe(
                                 turned_od_profile = Some(prof);
                             }
                         }
-                        if let Some(jfz) = jaw_face_z {
+                        if matches!(op.kind.as_str(), "turn_finish" | "bore_finish") {
+                            if let Some(cm_val) = op.fields.get("comp_mode") {
+                                match parse_lathe_comp_mode(Some(cm_val)) {
+                                    Ok(_) => {}
+                                    Err(bad) if bad.trim().eq_ignore_ascii_case("wear") => {
+                                        report.add_error(
+                                            "CNC-L27",
+                                            "lathe_comp_mode_wear_unsupported",
+                                            format!(
+                                                "Operation '{}' specifies comp_mode: 'wear', which is not used on 2-axis lathe turning. In lathe turning, 'cam' mode (G40) already uses the tool's dedicated X/Z wear offsets directly at the controller, while 'controller' mode emits nominal profile coordinates with G41/G42 TNRC.",
+                                                op.kind
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Use `comp_mode: cam` (default, G40 with X/Z wear offsets) or `comp_mode: controller` (G41/G42 TNRC)."),
+                                        );
+                                    }
+                                    Err(bad) => {
+                                        report.add_error(
+                                            "CNC-L27",
+                                            "invalid_comp_mode",
+                                            format!(
+                                                "Operation '{}' has unknown comp_mode '{bad}'. Expected 'cam' or 'controller'.",
+                                                op.kind
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Set comp_mode to 'cam' (default) or 'controller'."),
+                                        );
+                                    }
+                                }
+                            }
+                            if resolve_lathe_comp_mode(op, tool) == LatheCompMode::Controller {
+                                let nr = q_val(tool.get("nose_rad"), &[Dimension::Length]).unwrap_or(0.0);
+                                if nr <= 1e-6 {
+                                    report.add_warning(
+                                        "CNC-L27",
+                                        "controller_tnrc_zero_nose_rad",
+                                        format!(
+                                            "Operation '{}' uses comp_mode: 'controller' (G41/G42 TNRC), but tool '{tool_name}' has nose_rad <= 0mm.",
+                                            op.kind
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Specify the physical insert nose_rad on the tool so lead-in clearance and setup-sheet R/T values are accurate."),
+                                    );
+                                } else if let Some(cr) = explicit_clr_rad {
+                                    if cr <= 2.0 * nr + 1e-6 {
+                                        report.add_warning(
+                                            "CNC-L27",
+                                            "controller_tnrc_small_clearance",
+                                            format!(
+                                                "Operation '{}' uses comp_mode: 'controller' with nose_rad={nr:.2}mm and clearance_rad={cr:.2}mm (<= 2*nose_rad); compiler will auto-expand TNRC lead-in/lead-out to >= {:.2}mm.",
+                                                op.kind,
+                                                (2.5 * nr).max(2.0)
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Increase safety.clearance_rad above 2 * nose_rad for clean G41/G42 activation."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(jfz) = eff_jaw_face_z_opt {
                             if let Some(min_z) = prof.segments.iter().map(|s| s.z_mm).reduce(f64::min) {
                                 if min_z <= jfz + jaw_margin {
                                     report.add_error(
@@ -4354,7 +5167,7 @@ fn validate_lathe(
                                 }
                             }
                             if let Some(mr) = max_reach {
-                                let depth = bore_z_lo.abs();
+                                let depth = (current_front_z - bore_z_lo).abs();
                                 if depth > mr + 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
@@ -4420,8 +5233,53 @@ fn validate_lathe(
                                 None,
                             );
                         }
+                        if op.kind == "drill" {
+                            if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
+                                report.add_error(
+                                    "CNC-L26",
+                                    "invalid_depth_ref",
+                                    format!("Operation 'drill' has unknown depth_ref '{bad}'. Expected 'full_dia' or 'tip'."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use 'depth_ref: full_dia' or 'depth_ref: tip'."),
+                                );
+                            }
+                        }
                         let depth = q_val(op.fields.get("depth"), &[Dimension::Length]);
-                        let eff_depth = depth.unwrap_or(20.0).max(0.0);
+                        let base_depth = depth.unwrap_or(20.0).max(0.0);
+                        let tool_type_dr = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                        let drill_tip_h = if op.kind == "drill"
+                            && tool_type_dr == "twist_drill"
+                            && resolve_explicit_depth_ref(op, tool) == Some(LatheDepthRef::FullDia)
+                        {
+                            let d_mm = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                            let ang = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                            drill_point_cone_height_mm(d_mm, ang)
+                        } else {
+                            0.0
+                        };
+                        let eff_depth = base_depth + drill_tip_h;
+                        let drill_z_bottom = if is_back_datum {
+                            setup_front_z - eff_depth
+                        } else {
+                            -eff_depth
+                        };
+                        if is_back_datum {
+                            if let Some(jfz) = eff_jaw_face_z_opt {
+                                if drill_z_bottom <= jfz + jaw_margin {
+                                    report.add_error(
+                                        "CNC-L03",
+                                        "lathe_chuck_collision",
+                                        format!("Centerline '{}' reaches Z={drill_z_bottom:.2}mm, violating chuck jaw face at Z={jfz}mm (+{jaw_margin}mm margin).", op.kind),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
                         if matches!(op.kind.as_str(), "center_drill" | "spot_drill") {
                             center_drilled = true;
                             let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("center_drill");
@@ -4502,7 +5360,7 @@ fn validate_lathe(
                                     );
                                 }
                             }
-                            if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, -eff_depth, current_front_z.min(-1e-3), None) {
+                            if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, drill_z_bottom, current_front_z - 1e-3, None) {
                                 if td >= min_od - 1e-6 {
                                     report.add_error(
                                         "CNC-L08",
@@ -4528,7 +5386,7 @@ fn validate_lathe(
                                 .or_else(|| tool.get("spec"))
                                 .and_then(EvalVal::as_str)
                                 .unwrap_or("");
-                            let avail_bore = bore_profile.min_dia_on_range(-eff_depth, current_front_z.min(0.0));
+                            let avail_bore = bore_profile.min_dia_on_range(drill_z_bottom, current_front_z);
                             if avail_bore < 1e-3 {
                                 report.add_error(
                                     "CNC-L08",
@@ -4590,7 +5448,7 @@ fn validate_lathe(
                                 }
                             }
                         } else if let Some(td) = tool_dia {
-                            bore_profile.add_axial_hole(current_front_z.max(0.0), -eff_depth, td);
+                            bore_profile.add_axial_hole(current_front_z.max(setup_front_z), drill_z_bottom, td);
                             if op.kind == "drill" {
                                 let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
                                 last_centerline_drill = Some((td, eff_depth, tip_angle));
@@ -4663,7 +5521,7 @@ fn validate_lathe(
                                 }
                             }
                             if let Some(mr) = q_val(tool.get("max_reach"), &[Dimension::Length]) {
-                                let depth = groove_z_lo.abs();
+                                let depth = (current_front_z - groove_z_lo).abs();
                                 if depth > mr + 1e-6 {
                                     report.add_error(
                                         "CNC-L04",
@@ -4746,7 +5604,7 @@ fn validate_lathe(
                                 );
                             }
                         }
-                        if let (Some(jfz), Some(zs), Some(g)) = (jaw_face_z, z_start, gw) {
+                        if let (Some(jfz), Some(zs), Some(g)) = (eff_jaw_face_z_opt, z_start, gw) {
                             if zs - g <= jfz + jaw_margin {
                                 report.add_error(
                                     "CNC-L03",
@@ -4889,7 +5747,7 @@ fn validate_lathe(
                                 }
                             }
                         }
-                        if let (Some(jfz), Some(ze)) = (jaw_face_z, z_end) {
+                        if let (Some(jfz), Some(ze)) = (eff_jaw_face_z_opt, z_end) {
                             if ze <= jfz + jaw_margin {
                                 report.add_error(
                                     "CNC-L05",
@@ -4943,7 +5801,7 @@ fn validate_lathe(
                         }
                         let at_z = q_val(op.fields.get("at_z"), &[Dimension::Length]);
                         let bw = q_val(tool.get("width"), &[Dimension::Length]).unwrap_or(3.0);
-                        if let (Some(jfz), Some(az)) = (jaw_face_z, at_z) {
+                        if let (Some(jfz), Some(az)) = (eff_jaw_face_z_opt, at_z) {
                             if az - bw <= jfz + jaw_margin {
                                 report.add_error(
                                     "CNC-L06",

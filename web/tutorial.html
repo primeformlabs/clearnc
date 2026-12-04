@@ -665,7 +665,12 @@ step "Drill &amp; tap inner grid" {
 
               <div class="callout tip">
                 <span class="callout-title">Continuing After Parting (<code>workpiece: parted | stock | remaining_stock</code>)</span>
-                <p>After a <code>part_off</code> cut, the next lathe setup can explicitly choose which physical piece to machine inside <code>workholding { ... }</code>: <code>workpiece: parted</code> (default) carries forward the machined, parted-off blank for back-working; <code>workpiece: stock</code> resets to fresh raw bar stock (e.g., after a bar pull or next component); and <code>workpiece: remaining_stock</code> continues directly on the remaining bar stub still clamped behind the parting kerf.</p>
+                <p>After a <code>part_off</code> cut, the next lathe setup can explicitly choose which physical piece to machine inside <code>workholding { ... }</code>: <code>workpiece: parted</code> (default) carries forward the machined, parted-off blank for back-working; <code>workpiece: stock</code> resets to fresh raw bar stock (e.g., after a bar pull or next component); and <code>workpiece: remaining_stock</code> continues directly on the remaining bar stub still clamped behind the parting kerf (automatically emitting a <code>G52</code> / Siemens <code>TRANS</code> Z work shift unless <code>datum { z_shift: manual }</code> is declared).</p>
+              </div>
+
+              <div class="callout tip">
+                <span class="callout-title">Explicit Tool &amp; Workpiece Referencing (Phase 1 Lathe Referencing)</span>
+                <p>Eliminate setup-sheet guesswork directly in your ClearNC source: set <code>ref_edge: front_edge | back_edge | center</code> on parting/grooving tools, <code>depth_ref: full_dia | tip</code> on twist drills, opt-in <code>comp_mode: controller</code> on <code>turn_finish</code>/<code>bore_finish</code> for nominal contours with <code>G41</code>/<code>G42</code> TNRC, or <code>datum { z_zero: jaw_stop }</code> for +Z back-stop datums. Use first-class <code>bar_stop</code>, lathe <code>locate_datum</code> (probe <code>G65 P9811</code>/<code>CYCLE978</code>/<code>CALL OO10</code> or manual <code>M00</code>), and <code>check_tool</code> (tool-setter or <code>M01</code>) &mdash; ClearNC automatically prints a matching operator referencing header block in the posted NC file.</p>
               </div>
 
               <div class="callout warn">

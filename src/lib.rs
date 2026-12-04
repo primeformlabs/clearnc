@@ -251,7 +251,8 @@ pub fn simulate_source_with_pickup_mode(
     }
     let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
     let plan = if optimized.flavor == "lathe" {
-        compiler_lathe::compile_lathe(&optimized)
+        let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+        compiler_lathe::compile_lathe_with_options(&optimized, None, mode)
     } else if optimized.flavor == "mill_5axis" {
         compiler_mill5::compile_mill5(&optimized)
     } else if optimized.flavor == "mill_turn" {
@@ -423,7 +424,8 @@ fn compile_expanded(
             let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
-            let plan = compiler_lathe::compile_lathe(&optimized);
+            let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+            let plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,
