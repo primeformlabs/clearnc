@@ -17,15 +17,15 @@ import {
   validateTool,
   exportToolCribJson,
   importToolCribJson,
-} from './clearnc-tooling.js?v=0.17.2';
+} from './clearnc-tooling.js?v=0.17.2a';
 import {
   downloadTextFile,
   DEFAULT_STEP_PROVIDER_URL,
   DESIGN2CNC_REPO_URL,
   DESIGN2CNC_SITE_URL,
-} from './clearnc-workspace.js?v=0.17.2';
-import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.17.2';
-import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.17.2';
+} from './clearnc-workspace.js?v=0.17.2a';
+import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.17.2a';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.17.2a';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -659,6 +659,7 @@ export function openToolsAndSetupModal(
     const status = providerClient.getStatusSummary();
     const cfg = workspace.getStepProviderConfig();
 
+    const statusVer = status.version || (status.channel === 'latest' ? 'latest' : '');
     return `
       <div class="tc-provider-pane">
         <div class="tc-provider-status${status.configured ? ' is-ready' : ''}">
@@ -666,9 +667,16 @@ export function openToolsAndSetupModal(
             <div class="tc-provider-status-title">
               <span class="tc-dot${status.configured ? ' is-ok' : ''}"></span>
               <strong>${escapeHtml(status.label)}</strong>
+              ${statusVer ? `<span class="tc-ver-badge" data-el="prov-ver-badge">${escapeHtml(statusVer)}</span>` : ''}
+              ${status.channel === 'latest' ? '<span class="tc-cat-badge">Auto-Update</span>' : ''}
               ${status.source === 'embedder' ? '<span class="tc-cat-badge">Embedder API</span>' : ''}
             </div>
-            <div class="tc-provider-status-sub">${escapeHtml(status.detail)}</div>
+            <div class="tc-provider-status-sub" data-el="prov-status-sub">${escapeHtml(status.detail)}</div>
+            ${
+              status.isDesign2Cnc
+                ? `<div class="tc-powered-inline">Powered by <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer">Design2CNC</a>${status.version ? ` <code>${escapeHtml(status.version)}</code>` : ''} &middot; <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer">design2order.in</a></div>`
+                : ''
+            }
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             ${
@@ -692,7 +700,7 @@ export function openToolsAndSetupModal(
 
         <div class="tc-section-card">
           <div class="tc-section-head">Option 1 &mdash; Design2CNC (Official Open-Source STEP &rarr; ClearNC Engine) or Custom HTTPS URL</div>
-          <p class="tc-hint">Powered by <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer"><strong>Design2CNC</strong></a> (MIT open-source by <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer">Design2Order</a>), or point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI (<code>alloc</code>, <code>free</code>, <code>result_ptr</code>, <code>result_len</code>, <code>step_to_nc_eval</code>). Strictly lazy-loaded on first STEP import.</p>
+          <p class="tc-hint">Powered by <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer"><strong>Design2CNC</strong></a> (MIT open-source by <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer"><strong>design2order.in</strong></a>) — automatically tracks the latest Design2CNC release, or point Studio to any CORS-enabled HTTPS <code>.wasm</code> module implementing ClearNC&rsquo;s zero-import C-ABI. Strictly lazy-loaded on first STEP import.</p>
           <div class="tc-inline-row">
             <input type="url" class="tc-input" data-el="prov-url-input" value="${escapeHtml(cfg.url || (status.mode === 'url' ? status.detail : '') || '')}" placeholder="${DEFAULT_STEP_PROVIDER_URL}" />
             <button type="button" class="btn btn-primary" data-prov-action="save-url">Save URL</button>
@@ -1167,8 +1175,12 @@ export function openToolsAndSetupModal(
         } else if (act === 'use-design2cnc') {
           if (urlInput) urlInput.value = DEFAULT_STEP_PROVIDER_URL;
           await workspace.saveStepProviderConfig({ mode: 'url', url: DEFAULT_STEP_PROVIDER_URL });
+          const refreshed = await providerClient.refreshProviderMetadata?.({ force: true }).catch(() => null);
           notifyChange('step_provider');
-          providerVerifyMsg = { kind: 'ok', text: 'Configured official Design2CNC WebAssembly provider (lazy-loaded on first STEP import).' };
+          providerVerifyMsg = {
+            kind: 'ok',
+            text: `Configured official Design2CNC${refreshed?.version ? ` ${refreshed.version}` : ''} WebAssembly provider (auto-updates to latest release).`,
+          };
           render();
         } else if (act === 'verify') {
           await runVerify();
@@ -1196,6 +1208,12 @@ export function openToolsAndSetupModal(
 
   render();
   mountRoot.appendChild(backdrop);
+  providerClient.refreshProviderMetadata?.().then((st) => {
+    if (!backdrop.isConnected) return;
+    if (activeTab === 'provider' && st?.version) {
+      render();
+    }
+  }).catch(() => {});
   return { close };
 }
 
@@ -1412,7 +1430,12 @@ export function openStepImportModal(
             </div>
             <div class="tc-step-prov-pill${status.configured ? ' is-ready' : ' is-missing'}">
               <span class="tc-dot${status.configured ? ' is-ok' : ''}"></span>
-              <span>${escapeHtml(status.label)}</span>
+              <span data-el="step-prov-label">${escapeHtml(status.label)}</span>
+              ${
+                status.version || status.channel === 'latest'
+                  ? `<span class="tc-ver-badge" data-el="step-prov-ver">${escapeHtml(status.version || 'latest')}</span>`
+                  : ''
+              }
               <button type="button" class="ws-mini-btn" data-step-action="open-provider"${running ? ' disabled' : ''}>${status.configured ? 'Change' : 'Configure'}</button>
             </div>
           </div>
@@ -1637,15 +1660,30 @@ export function openStepImportModal(
           }
         </div>
 
-        <div class="studio-modal-foot">
-          ${
-            running
-              ? `<button type="button" class="btn btn-danger-outline" data-step-action="cancel-run">Cancel Worker</button>`
-              : `
-                <button type="button" class="btn" data-step-close>Cancel</button>
-                <button type="button" class="btn btn-primary" data-step-action="generate"${!status.configured ? ' disabled' : ''}>Generate ClearNC Program</button>
-              `
-          }
+        <div class="studio-modal-foot tc-step-modal-foot">
+          <div class="tc-powered-by" data-el="step-powered-by">
+            ${
+              status.isDesign2Cnc || !status.configured
+                ? `Powered by <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer"><strong>Design2CNC</strong></a>${
+                    status.version
+                      ? ` <span class="tc-ver-badge" data-el="step-foot-ver">${escapeHtml(status.version)}</span>`
+                      : status.channel === 'latest'
+                        ? ` <span class="tc-ver-badge" data-el="step-foot-ver">latest</span>`
+                        : ''
+                  } &middot; <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer"><strong>design2order.in</strong></a>`
+                : `Provider: <strong>${escapeHtml(status.label)}</strong>${status.version ? ` <span class="tc-ver-badge">${escapeHtml(status.version)}</span>` : ''} &middot; <a href="${DESIGN2CNC_REPO_URL}" target="_blank" rel="noopener noreferrer">Design2CNC</a> &middot; <a href="${DESIGN2CNC_SITE_URL}" target="_blank" rel="noopener noreferrer">design2order.in</a>`
+            }
+          </div>
+          <div class="tc-step-foot-actions">
+            ${
+              running
+                ? `<button type="button" class="btn btn-danger-outline" data-step-action="cancel-run">Cancel Worker</button>`
+                : `
+                  <button type="button" class="btn" data-step-close>Cancel</button>
+                  <button type="button" class="btn btn-primary" data-step-action="generate"${!status.configured ? ' disabled' : ''}>Generate ClearNC Program</button>
+                `
+            }
+          </div>
         </div>
       </div>
     `;
@@ -1847,6 +1885,17 @@ export function openStepImportModal(
 
   render();
   mountRoot.appendChild(backdrop);
+  // Immediately resolve live Design2CNC version from `latest/version.json` and update badges in-place
+  providerClient.refreshProviderMetadata?.().then((st) => {
+    if (modalClosed || !st) return;
+    const verText = st.version || (st.channel === 'latest' ? 'latest' : '');
+    const lblEl = backdrop.querySelector('[data-el="step-prov-label"]');
+    if (lblEl) lblEl.textContent = st.label;
+    const verEl = backdrop.querySelector('[data-el="step-prov-ver"]');
+    if (verEl && verText) verEl.textContent = verText;
+    const footVerEl = backdrop.querySelector('[data-el="step-foot-ver"]');
+    if (footVerEl && verText) footVerEl.textContent = verText;
+  }).catch(() => {});
   loadPreview();
   return { close };
 }

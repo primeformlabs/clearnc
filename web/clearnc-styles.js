@@ -4281,6 +4281,51 @@ export const STUDIO_CSS = /* css */ `
 .tc-step-prov-pill.is-ready {
   border-color: color-mix(in srgb, var(--green) 45%, transparent);
 }
+.tc-ver-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  line-height: 1.35;
+}
+.tc-step-modal-foot {
+  justify-content: space-between;
+}
+.tc-step-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.tc-powered-by,
+.tc-powered-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.tc-powered-inline {
+  margin-top: 4px;
+}
+.tc-powered-by a,
+.tc-powered-inline a {
+  color: var(--text-primary);
+  text-decoration: none;
+  border-bottom: 1px dotted color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
+.tc-powered-by a:hover,
+.tc-powered-inline a:hover {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
 .tc-inline-summary {
   min-height: 28px;
   padding: 5px 8px;

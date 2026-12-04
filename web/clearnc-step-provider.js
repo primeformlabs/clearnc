@@ -17,11 +17,11 @@ import {
   buildProviderMachineProfile,
   createDefaultSetupPresets,
   isLatheFlavor,
-} from './clearnc-tooling.js?v=0.17.2';
+} from './clearnc-tooling.js?v=0.17.2a';
 import {
   encodeFloat32LEBase64,
   encodeUint32LEBase64,
-} from './clearnc-step-preview.js?v=0.17.2';
+} from './clearnc-step-preview.js?v=0.17.2a';
 
 const assetQuery = new URL(import.meta.url).search;
 const textEncoder = new TextEncoder();
@@ -634,6 +634,24 @@ setup "Op 1 - Top Features from STEP" (axis: +Z) {
  * Main Studio STEP Provider Manager.
  * Strictly lazy-spawns the Web Worker only when verifying or evaluating a STEP file.
  */
+const DESIGN2CNC_CDN_PREFIX = 'https://cdn.primeform.in/step-provider/';
+const MANIFEST_TTL_MS = 60_000;
+
+export function isDesign2CncUrl(url) {
+  const s = String(url || '').toLowerCase();
+  return s.includes('design2cnc') || s.includes('cdn.primeform.in/step-provider/');
+}
+
+function isDesign2CncLatestUrl(url) {
+  const s = String(url || '').trim().toLowerCase();
+  return s.startsWith(DESIGN2CNC_CDN_PREFIX) && s.includes('/latest/');
+}
+
+function extractVersionFromUrl(url) {
+  const m = String(url || '').match(/\/(v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\//i);
+  return m ? m[1] : null;
+}
+
 export class ClearNCStepProviderClient {
   constructor({ workspace = null } = {}) {
     this._workspace = workspace;
@@ -642,6 +660,9 @@ export class ClearNCStepProviderClient {
     this._worker = null;
     this._reqId = 0;
     this._inflight = null; // { id, reject, abortController }
+    this._resolvedManifest = null; // { sourceUrl, version, sha256, bytes, resolvedUrl, fetchedAt }
+    this._manifestPromise = null;
+    this._runtimeProviderVersion = null;
   }
 
   /**
@@ -654,7 +675,12 @@ export class ClearNCStepProviderClient {
       return;
     }
     if (typeof spec === 'string') {
-      this._embedderConfig = { mode: 'url', url: spec.trim(), label: spec.trim() };
+      const cleanUrl = spec.trim();
+      this._embedderConfig = {
+        mode: 'url',
+        url: cleanUrl,
+        label: isDesign2CncUrl(cleanUrl) ? null : cleanUrl,
+      };
       return;
     }
     if (spec.adapter && typeof spec.adapter.evaluate === 'function') {
@@ -692,7 +718,7 @@ export class ClearNCStepProviderClient {
       this._embedderConfig = {
         mode: 'url',
         url: cleanUrl,
-        label: spec.name || hostLabel,
+        label: spec.name || (isDesign2CncUrl(cleanUrl) ? null : hostLabel),
       };
       return;
     }
@@ -738,46 +764,140 @@ export class ClearNCStepProviderClient {
   }
 
   /**
+   * Resolve the live version manifest (`.../latest/version.json`) for Design2CNC `latest` URLs
+   * so Studio automatically picks up new releases and caches the immutable versioned `.wasm` binary.
+   */
+  async resolveLatestManifest(url, { force = false } = {}) {
+    const cleanUrl = String(url || '').trim();
+    if (!isDesign2CncLatestUrl(cleanUrl)) {
+      return null;
+    }
+    const now = Date.now();
+    if (
+      !force &&
+      this._resolvedManifest &&
+      this._resolvedManifest.sourceUrl === cleanUrl &&
+      now - this._resolvedManifest.fetchedAt < MANIFEST_TTL_MS
+    ) {
+      return this._resolvedManifest;
+    }
+    if (!force && this._manifestPromise && this._manifestPromise.sourceUrl === cleanUrl) {
+      return this._manifestPromise.promise;
+    }
+    const manifestUrl = cleanUrl.replace(/\/[^/]+$/, '/version.json');
+    const promise = (async () => {
+      try {
+        const resp = await fetch(manifestUrl, {
+          mode: 'cors',
+          credentials: 'omit',
+          cache: 'no-cache',
+        });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        const ver = typeof data?.version === 'string' ? data.version.trim() : '';
+        if (!ver) return null;
+        const wasmFile = cleanUrl.slice(cleanUrl.lastIndexOf('/') + 1) || 'clearnc-step-provider.wasm';
+        const basePrefix = cleanUrl.replace(/\/latest\/[^/]+$/i, '');
+        const resolvedUrl = `${basePrefix}/${encodeURIComponent(ver)}/${wasmFile}`;
+        const entry = {
+          sourceUrl: cleanUrl,
+          version: ver,
+          sha256: typeof data?.sha256 === 'string' ? data.sha256 : null,
+          bytes: Number.isFinite(Number(data?.bytes)) ? Number(data.bytes) : null,
+          resolvedUrl,
+          fetchedAt: Date.now(),
+        };
+        this._resolvedManifest = entry;
+        return entry;
+      } catch (_err) {
+        return this._resolvedManifest && this._resolvedManifest.sourceUrl === cleanUrl
+          ? this._resolvedManifest
+          : null;
+      } finally {
+        if (this._manifestPromise && this._manifestPromise.sourceUrl === cleanUrl) {
+          this._manifestPromise = null;
+        }
+      }
+    })();
+    this._manifestPromise = { sourceUrl: cleanUrl, promise };
+    return promise;
+  }
+
+  /**
+   * Refresh live metadata (e.g., latest Design2CNC version) for the active URL provider.
+   */
+  async refreshProviderMetadata({ force = false } = {}) {
+    const activeUrl =
+      this._embedderConfig?.mode === 'url'
+        ? this._embedderConfig.url
+        : this._workspace?.getStepProviderConfig?.()?.mode === 'url'
+          ? this._workspace.getStepProviderConfig().url
+          : '';
+    if (activeUrl && isDesign2CncLatestUrl(activeUrl)) {
+      await this.resolveLatestManifest(activeUrl, { force });
+    }
+    return this.getStatusSummary();
+  }
+
+  /**
    * Return a clean UI-ready description of the currently active provider configuration.
    */
   getStatusSummary() {
-    const isDesign2CncUrl = (u) => {
-      const s = String(u || '').toLowerCase();
-      return s.includes('design2cnc') || s.includes('cdn.primeform.in/step-provider/');
+    const resolveUrlVersion = (u) => {
+      if (this._resolvedManifest && this._resolvedManifest.sourceUrl === u && this._resolvedManifest.version) {
+        return this._resolvedManifest.version;
+      }
+      return extractVersionFromUrl(u) || this._runtimeProviderVersion || null;
+    };
+    const resolveUrlDetail = (u) => {
+      if (this._resolvedManifest && this._resolvedManifest.sourceUrl === u && this._resolvedManifest.resolvedUrl) {
+        return this._resolvedManifest.resolvedUrl;
+      }
+      return u;
     };
     if (this._embedderConfig) {
       const embedUrl = this._embedderConfig.url || '';
-      const defaultLabel = isDesign2CncUrl(embedUrl)
-        ? 'Design2CNC (Open-Source STEP → ClearNC)'
-        : 'Embedder Provider';
+      const isD2c = isDesign2CncUrl(embedUrl);
+      const version = isD2c ? resolveUrlVersion(embedUrl) : extractVersionFromUrl(embedUrl);
+      const defaultLabel = isD2c ? 'Design2CNC' : 'Embedder Provider';
       return {
         configured: true,
         source: 'embedder',
         mode: this._embedderConfig.mode,
+        isDesign2Cnc: isD2c,
+        version,
+        channel: isDesign2CncLatestUrl(embedUrl) ? 'latest' : version ? 'pinned' : null,
         label: this._embedderConfig.label || defaultLabel,
-        detail: embedUrl || this._embedderConfig.mode,
+        detail: resolveUrlDetail(embedUrl) || this._embedderConfig.mode,
       };
     }
     const cfg = this._workspace?.getStepProviderConfig?.() || { mode: 'none' };
     if (cfg.mode === 'url' && cfg.url) {
+      const isD2c = isDesign2CncUrl(cfg.url);
+      const version = isD2c ? resolveUrlVersion(cfg.url) : extractVersionFromUrl(cfg.url);
       return {
         configured: true,
         source: 'user',
         mode: 'url',
-        label: isDesign2CncUrl(cfg.url)
-          ? 'Design2CNC (Open-Source STEP → ClearNC)'
-          : 'External HTTPS WASM Provider',
-        detail: cfg.url,
+        isDesign2Cnc: isD2c,
+        version,
+        channel: isDesign2CncLatestUrl(cfg.url) ? 'latest' : version ? 'pinned' : null,
+        label: isD2c ? 'Design2CNC' : 'External HTTPS WASM Provider',
+        detail: resolveUrlDetail(cfg.url),
       };
     }
     if (cfg.mode === 'local' && (this._sessionLocalWasm || cfg.localFileName)) {
       const fileName = this._sessionLocalWasm?.name || cfg.localFileName;
       const sha = this._sessionLocalWasm?.sha256 || cfg.localSha256 || '';
+      const isD2c = isDesign2CncUrl(fileName);
       return {
         configured: true,
         source: 'user',
         mode: 'local',
-        label: `Local WASM (${fileName})`,
+        isDesign2Cnc: isD2c,
+        version: this._runtimeProviderVersion || null,
+        channel: null,
+        label: isD2c ? `Design2CNC Local (${fileName})` : `Local WASM (${fileName})`,
         detail: sha ? `SHA-256 ${sha.slice(0, 12)}…` : fileName,
       };
     }
@@ -786,6 +906,9 @@ export class ClearNCStepProviderClient {
         configured: true,
         source: 'user',
         mode: 'mock',
+        isDesign2Cnc: false,
+        version: null,
+        channel: null,
         label: 'Built-in Mock / Test Provider',
         detail: 'Synthetic fixture generator (no external STEP engine)',
       };
@@ -794,6 +917,9 @@ export class ClearNCStepProviderClient {
       configured: false,
       source: 'none',
       mode: 'none',
+      isDesign2Cnc: false,
+      version: null,
+      channel: null,
       label: 'No STEP Provider Configured',
       detail: 'Configure an HTTPS .wasm URL, drop a local .wasm binary, or enable the Mock Provider.',
     };
@@ -844,7 +970,10 @@ export class ClearNCStepProviderClient {
         return { kind: 'wasm', cacheKey: `bytes:${sha}`, wasmBytes: this._embedderConfig.bytes };
       }
       if (this._embedderConfig.mode === 'url') {
-        return { kind: 'wasm', cacheKey: `url:${this._embedderConfig.url}`, url: this._embedderConfig.url };
+        const rawUrl = this._embedderConfig.url;
+        const manifest = await this.resolveLatestManifest(rawUrl);
+        const effUrl = manifest?.resolvedUrl || rawUrl;
+        return { kind: 'wasm', cacheKey: `url:${effUrl}`, url: effUrl };
       }
     }
 
@@ -853,7 +982,9 @@ export class ClearNCStepProviderClient {
       return { kind: 'adapter', adapter: createMockStepProvider() };
     }
     if (cfg.mode === 'url' && cfg.url) {
-      return { kind: 'wasm', cacheKey: `url:${cfg.url}`, url: cfg.url };
+      const manifest = await this.resolveLatestManifest(cfg.url);
+      const effUrl = manifest?.resolvedUrl || cfg.url;
+      return { kind: 'wasm', cacheKey: `url:${effUrl}`, url: effUrl };
     }
     if (cfg.mode === 'local') {
       if (this._sessionLocalWasm?.bytes) {
@@ -1016,6 +1147,15 @@ export class ClearNCStepProviderClient {
 
     if (!res.ok) {
       throw new Error(res.error || 'STEP provider evaluation failed.');
+    }
+    const runtimeVer =
+      res.result?.provider_version ||
+      res.result?.engine_version ||
+      res.result?.meta?.provider_version ||
+      res.result?.version ||
+      null;
+    if (typeof runtimeVer === 'string' && runtimeVer.trim()) {
+      this._runtimeProviderVersion = runtimeVer.trim();
     }
     return res.result;
   }

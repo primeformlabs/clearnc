@@ -20,7 +20,7 @@ import {
   createDefaultSetupPresets,
   sanitizeToolCrib,
   sanitizeSetupPresets,
-} from './clearnc-tooling.js?v=0.17.2';
+} from './clearnc-tooling.js?v=0.17.2a';
 
 export const WORKSPACE_DB_NAME = 'clearnc_studio_v1';
 export const WORKSPACE_DB_VERSION = 2;
@@ -28,8 +28,13 @@ export const WORKSPACE_BACKUP_SCHEMA = 'clearnc-workspace-v1';
 export const STEP_PROVIDER_STORAGE_KEY = 'clearnc-step-provider-config';
 export const DESIGN2CNC_REPO_URL = 'https://github.com/primeformlabs/design2cnc';
 export const DESIGN2CNC_SITE_URL = 'https://design2order.in';
+export const DEFAULT_STEP_PROVIDER_MANIFEST_URL =
+  'https://cdn.primeform.in/step-provider/latest/version.json';
 export const DEFAULT_STEP_PROVIDER_URL =
-  'https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm';
+  'https://cdn.primeform.in/step-provider/latest/clearnc-step-provider.wasm';
+const LEGACY_PINNED_STEP_PROVIDER_URLS = new Set([
+  'https://cdn.primeform.in/step-provider/v0.2.0/clearnc-step-provider.wasm',
+]);
 
 const VALID_FLAVORS = new Set(['mill_3axis', 'mill_5axis', 'lathe', 'mill_turn']);
 const VALID_PICKUP_MODES = new Set(['manual', 'guided_macro', 'probe']);
@@ -790,12 +795,25 @@ export class ClearNCWorkspace {
       ...(savedProvider && typeof savedProvider === 'object' ? savedProvider : {}),
       ...(lsProvider && typeof lsProvider === 'object' ? lsProvider : {}),
     };
+    let resolvedMode = ['none', 'url', 'local', 'mock'].includes(mergedProvider.mode)
+      ? mergedProvider.mode
+      : 'url';
+    let resolvedUrl = typeof mergedProvider.url === 'string' ? mergedProvider.url.trim() : '';
+    const userDisconnected = Boolean(mergedProvider.userDisconnected);
+    // Automatically migrate legacy pinned v0.2.0 default (or pre-default empty config) to auto-updating `latest`
+    if (resolvedMode === 'url' && LEGACY_PINNED_STEP_PROVIDER_URLS.has(resolvedUrl)) {
+      resolvedUrl = DEFAULT_STEP_PROVIDER_URL;
+    } else if (resolvedMode === 'none' && !resolvedUrl && !userDisconnected) {
+      resolvedMode = 'url';
+      resolvedUrl = DEFAULT_STEP_PROVIDER_URL;
+    }
     this._stepProviderConfig = {
-      mode: ['none', 'url', 'local', 'mock'].includes(mergedProvider.mode) ? mergedProvider.mode : 'none',
-      url: typeof mergedProvider.url === 'string' ? mergedProvider.url.trim() : '',
+      mode: resolvedMode,
+      url: resolvedUrl,
       localFileName: typeof mergedProvider.localFileName === 'string' ? mergedProvider.localFileName : '',
       localSha256: typeof mergedProvider.localSha256 === 'string' ? mergedProvider.localSha256 : '',
       cacheLocalWasm: mergedProvider.cacheLocalWasm !== false,
+      userDisconnected,
     };
   }
 
@@ -1660,6 +1678,7 @@ export class ClearNCWorkspace {
       localFileName: typeof next.localFileName === 'string' ? next.localFileName : '',
       localSha256: typeof next.localSha256 === 'string' ? next.localSha256 : '',
       cacheLocalWasm: next.cacheLocalWasm !== false,
+      userDisconnected: next.mode === 'none' ? next.userDisconnected !== false : false,
     };
     await this._adapter.putState('stepProviderConfig', this._stepProviderConfig);
     try {
