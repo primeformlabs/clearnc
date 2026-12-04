@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.17.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.17.2</span>
+        <span class="brand-tag">v0.18.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.17.2
+            Release Notes &middot; ClearNC v0.18.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 21 of 21 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 22 of 22 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,42 @@
           </article>
           -->
 
-          <!-- ===== v0.17.2 (LATEST): 6-Sided 3-Axis Mill Volumetric Carryover, from_setup Honoring & Lathe Post-Parting Material Selection ===== -->
-          <article id="v0.17.2" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.18.0 (LATEST): Unified 4-Flavor Tool & Workpiece Referencing, Background Studio Compiler & Auto-Updating Design2CNC ===== -->
+          <article id="v0.18.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.0" target="_blank" rel="noopener noreferrer">v0.18.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Unified Tool &amp; Workpiece Referencing + Non-Blocking Studio</span>
+                  <h2>Unified Tool &amp; Workpiece Referencing (Lathe, Mill-Turn, 3-Axis &amp; 5-Axis), Off-Main-Thread Studio Compiler &amp; Auto-Updating Design2CNC</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Unified Cross-Machine Referencing Vocabulary:</strong> Consistent <code>locate_datum</code> (with automatic probe vs. manual fallback), <code>check_tool</code> (tool-setter/laser breakage &amp; length checks or <code>M01</code> fallback), <code>comp_mode</code> (<code>cam</code> default, opt-in <code>wear</code> on milling, opt-in <code>controller</code> <code>G41</code>/<code>G42</code> with safe lead-in/out), <code>depth_ref</code> (<code>full_dia</code> vs. <code>tip</code>), and auto-generated Operator Referencing Contract headers across Lathe, Mill-Turn, 3-Axis, and 5-Axis.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Lathe &amp; Mill-Turn Referencing Contracts:</strong> Blade touch-off edge (<code>ref_edge: front_edge | back_edge | center</code>), jaw-stop back-face <code>Z0</code> (<code>z_zero: jaw_stop</code>), standalone <code>bar_stop</code>, automatic work-shift on <code>remaining_stock</code>, explicit mill-turn tool <code>mounting</code> &amp; <code>sub_spindle_offset</code> dual-spindle B-axis turning, <code>c_zero</code> clocking, and enhanced <code>part_transfer</code> (<code>sub_work_offset</code>, automatic <code>c_phase_sync</code>, and <code>seat_mode: shoulder_seat</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>3-Axis &amp; 5-Axis Referencing Upgrades:</strong> Ball/bull-nose <code>length_ref: tip | ball_center</code> (including simultaneous 5-axis RTCP), 5-axis <code>datum.anchor</code> (<code>work_offset</code> vs. <code>trunnion_center</code>), tilted-plane <code>locate_datum</code> inside 5-axis work planes, and tailored non-probe setup checklists.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Non-Blocking Background Studio Compiler &amp; Lazy Panels:</strong> Moved WebAssembly compilation and 3D volumetric simulation into a dedicated Web Worker with latest-wins coalescing, lazy tab rendering, and a subtle non-blocking background loading indicator&mdash;eliminating editor stutter even on heavy 6-sided and 5-axis programs.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Auto-Updating Design2CNC STEP Import &amp; Attribution:</strong> Studio now tracks the live Design2CNC release manifest automatically (auto-picking up <code>v0.2.2</code>+ with zero manual updates) and displays the live engine version badge and <strong>Powered by Design2CNC &middot; design2order.in</strong> attribution right inside the STEP Import workflow.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>100% Backward-Compatible Verification:</strong> All 9 legacy golden controller regression hashes remain byte-identical alongside new Lathe, Mill-Turn, and 3/5-Axis referencing suites, 55/55 machines, and 15/15 built-in examples.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="./tutorial.html">Read Tutorials <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.17.2: 6-Sided 3-Axis Mill Volumetric Carryover, from_setup Honoring & Lathe Post-Parting Material Selection ===== -->
+          <article id="v0.17.2" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.17.2" target="_blank" rel="noopener noreferrer">v0.17.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -139,7 +173,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Setup Carryover &amp; Post-Parting Workpiece Control</span>
+                  <span class="release-kicker">Multi-Setup Carryover &amp; Post-Parting Workpiece Control</span>
                   <h2>True 6-Sided 3-Axis Volumetric Carryover, Strict <code>from_setup</code> Honoring &amp; Lathe Post-Parting Material Selection</h2>
                 </div>
               </div>
