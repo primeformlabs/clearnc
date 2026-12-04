@@ -1145,29 +1145,41 @@ fn check_mill_op_samples(
         let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
         let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
 
+        let is_controller_crc = mv.meta.get("comp_mode").and_then(|v| v.as_str()) == Some("controller");
+        let ball_shift = mv
+            .meta
+            .get("ball_center_shift_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let phys_sz = sz - ball_shift;
+
         // Only check points actually cutting below z_top
-        if sz >= z_top - 0.01 {
+        if phys_sz >= z_top - 0.01 {
             continue;
         }
 
         // Floor overcut check
         let min_z_allowed = z_bottom + leave_floor;
-        if sz < min_z_allowed - GOUGE_TOL_MM {
-            let gouge = min_z_allowed - sz;
+        if phys_sz < min_z_allowed - GOUGE_TOL_MM {
+            let gouge = min_z_allowed - phys_sz;
             record(
                 "part_gouge_floor",
                 gouge,
-                (sx, sy, sz),
+                (sx, sy, phys_sz),
                 s_idx,
                 format!(
                     "Part gouge: {} cut {:.3}mm below declared floor (Z{:.3} < min allowed Z{:.3}) at ({:.2}, {:.2}).",
-                    mv.op_kind, gouge, sz, min_z_allowed, sx, sy
+                    mv.op_kind, gouge, phys_sz, min_z_allowed, sx, sy
                 ),
                 "Verify pocket/profile z_bottom and leave_floor depth bounds.".into(),
             );
         }
 
-        let req_clear = tool_r + leave_wall;
+        let req_clear = if is_controller_crc {
+            leave_wall
+        } else {
+            tool_r + leave_wall
+        };
         match mv.op_kind.as_str() {
             "pocket" | "rest_pocket" => {
                 if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
@@ -2301,7 +2313,37 @@ fn replay_mill3_gcode_gouges(
 
                         let op_kind_str = ops[0].kind.clone();
                         let src_line = ops[0].span.line;
-                        let req_clear = tool_r + min_leave_wall;
+                        let tool_fields_opt = cur_tool
+                            .as_deref()
+                            .or_else(|| ops[0].fields.get("tool").and_then(EvalVal::as_str))
+                            .and_then(|n| prog.tools.get(n));
+                        let uses_controller_crc = tool_fields_opt.is_some_and(|tf| {
+                            ops.iter().any(|o| {
+                                crate::validator::resolve_mill_comp_mode(o, tf)
+                                    == crate::validator::MillCompMode::Controller
+                            })
+                        });
+                        let ball_shift = tool_fields_opt
+                            .filter(|tf| {
+                                crate::validator::resolve_length_ref(tf)
+                                    == crate::validator::MillLengthRef::BallCenter
+                            })
+                            .map(|tf| {
+                                let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                if tt == "ball_end_mill" {
+                                    tool_r
+                                } else if tt == "bull_nose_end_mill" {
+                                    q_val(tf.get("tip_rad"), &[Dimension::Length]).unwrap_or(0.0)
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .unwrap_or(0.0);
+                        let req_clear = if uses_controller_crc {
+                            min_leave_wall
+                        } else {
+                            tool_r + min_leave_wall
+                        };
 
                         let mut record = |rule: &'static str, depth: f64, sx: f64, sy: f64, sz: f64, msg: String, hint: String| {
                             if depth <= GOUGE_TOL_MM {
@@ -2330,7 +2372,8 @@ fn replay_mill3_gcode_gouges(
                             }
                         };
 
-                        for &(sx, sy, sz) in &samples {
+                        for &(sx, sy, raw_sz) in &samples {
+                            let sz = raw_sz - ball_shift;
                             if sz >= max_z_top - 0.01 {
                                 continue;
                             }
@@ -3013,7 +3056,37 @@ fn replay_tilted_milling_gcode_gouges(
 
                             let op_kind_str = ops[0].kind.clone();
                             let src_line = ops[0].span.line;
-                            let req_clear = tool_r + min_leave_wall;
+                            let tool_fields_opt = cur_tool
+                                .as_deref()
+                                .or_else(|| ops[0].fields.get("tool").and_then(EvalVal::as_str))
+                                .and_then(|n| prog.tools.get(n));
+                            let uses_controller_crc = tool_fields_opt.is_some_and(|tf| {
+                                ops.iter().any(|o| {
+                                    crate::validator::resolve_mill_comp_mode(o, tf)
+                                        == crate::validator::MillCompMode::Controller
+                                })
+                            });
+                            let ball_shift = tool_fields_opt
+                                .filter(|tf| {
+                                    crate::validator::resolve_length_ref(tf)
+                                        == crate::validator::MillLengthRef::BallCenter
+                                })
+                                .map(|tf| {
+                                    let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if tt == "ball_end_mill" {
+                                        tool_r
+                                    } else if tt == "bull_nose_end_mill" {
+                                        q_val(tf.get("tip_rad"), &[Dimension::Length]).unwrap_or(0.0)
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .unwrap_or(0.0);
+                            let req_clear = if uses_controller_crc {
+                                min_leave_wall
+                            } else {
+                                tool_r + min_leave_wall
+                            };
 
                             let mut record = |rule: &'static str, depth: f64, sx: f64, sy: f64, sz: f64, msg: String, hint: String| {
                                 if depth <= GOUGE_TOL_MM {
@@ -3043,7 +3116,8 @@ fn replay_tilted_milling_gcode_gouges(
                                 }
                             };
 
-                            for &(sx, sy, sz) in &samples {
+                            for &(sx, sy, raw_sz) in &samples {
+                                let sz = raw_sz - ball_shift;
                                 if sz >= max_z_top - 0.01 {
                                     continue;
                                 }

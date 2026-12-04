@@ -681,6 +681,21 @@ pub fn verify_mill5_gcode(
                 continue;
             }
 
+            // Optional stop M01, tool-setter & tilted-plane probe macros (G65, CALL OO30/OO10, CYCLE982/977/978)
+            if has_g_code(&codes, "M01")
+                || has_g_code(&codes, "G65")
+                || (codes.iter().any(|c| c == "CALL")
+                    && codes.iter().any(|c| matches!(c.as_str(), "OO30" | "OO10")))
+                || codes.iter().any(|c| {
+                    c.starts_with("CYCLE982")
+                        || c.starts_with("CYCLE971")
+                        || c.starts_with("CYCLE977")
+                        || c.starts_with("CYCLE978")
+                })
+            {
+                continue;
+            }
+
             // Tool change modal safety checks
             if has_g_code(&codes, "M06") {
                 if twp_active {

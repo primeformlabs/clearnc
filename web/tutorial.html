@@ -579,7 +579,12 @@ step "Drill &amp; tap inner grid" {
 
               <div class="callout tip">
                 <span class="callout-title">Dependency-Safe Tool-Change Batching</span>
-                <p>Even though you wrote readable per-feature steps (flange holes, then boss bolt circle), ClearNC's optimizer automatically batches all <code>spot_10</code> hits, then all <code>drill_5</code> hits, then all <code>tap_m6</code> hits &mdash; slashing ATC tool changes while strictly preserving <code>spot_drill &rarr; drill &rarr; tap</code> order per hole and never crossing hard barriers (<code>face_mill</code>, <code>clamp_swap</code>, <code>reclamp</code>, <code>locate_datum</code>, <code>part_off</code>, or <code>(order: strict)</code>).</p>
+                <p>Even though you wrote readable per-feature steps (flange holes, then boss bolt circle), ClearNC's optimizer automatically batches all <code>spot_10</code> hits, then all <code>drill_5</code> hits, then all <code>tap_m6</code> hits &mdash; slashing ATC tool changes while strictly preserving <code>spot_drill &rarr; drill &rarr; tap</code> order per hole and never crossing hard barriers (<code>face_mill</code>, <code>clamp_swap</code>, <code>reclamp</code>, <code>locate_datum</code>, <code>check_tool</code>, <code>part_off</code>, or <code>(order: strict)</code>).</p>
+              </div>
+
+              <div class="callout tip">
+                <span class="callout-title">Explicit Milling Tool Referencing (<code>comp_mode</code>, <code>depth_ref</code>, <code>length_ref</code>, <code>check_tool</code>)</span>
+                <p>Control shop-floor cutter offsets directly in ClearNC: opt into <code>comp_mode: wear</code> (pre-compensated finish pass wrapped in <code>G41</code>/<code>G42</code>..<code>G40</code> so operators start at <code>D = 0.000</code> and dial wear) or <code>comp_mode: controller</code> (nominal contour + guaranteed safe linear lead-in <code>&ge; R + 1.5mm</code>) on <code>profile_outside</code>, <code>profile_inside</code>, and <code>pocket</code>. Set <code>depth_ref: full_dia | tip</code> on twist drills, <code>length_ref: ball_center</code> on ball-end mills (shifting programmed Z by <code>+R</code> while simulating the exact ball surface), and insert <code>check_tool</code> for tool-setter checks (<code>G65 P9858</code> / <code>CYCLE982</code> / <code>CALL OO30</code>) or <code>M01</code> manual inspection.</p>
               </div>
             </article>
 
@@ -820,6 +825,11 @@ setup "Op 2 - Freehand Strap Clamps (Operator Seed + Two-Hole G68)" (axis: -Z) {
                 </table>
               </div>
 
+              <div class="callout tip">
+                <span class="callout-title">Manual Method Presets &amp; 5-Axis Datum Anchoring</span>
+                <p>In manual mode, <code>locate_datum</code> supports shop-floor <code>manual_method</code> presets including <code>edge_finder</code>, <code>vise_stop</code>, <code>coaxial_indicator</code>, <code>parallel_z_touch</code>, <code>wiggler</code>, and <code>zero_point_fixture</code>. On 5-axis setups, declare <code>datum { anchor: trunnion_center | work_offset }</code> alongside <code>workholding.riser_height</code>, and place <code>locate_datum</code> directly inside any tilted <code>work_plane</code> block to run tilted-plane probing or <code>M00</code> fixture verification without cancelling the active tilted plane.</p>
+              </div>
+
               <div class="lesson-footer-links">
                 <span class="lesson-meta" style="margin:0;">Explore all 5 multi-setup patterns:</span>
                 <div class="example-pills">
@@ -892,6 +902,11 @@ cargo run -- inspect examples/manifold_5sided_mill5.cnc
 cargo run -- compile examples/sensor_bracket_mill3.cnc --controller mitsubishi_m80
 cargo run -- compile examples/drive_shaft_lathe.cnc    --controller syntec_22ta
 cargo run -- compile examples/manifold_5sided_mill5.cnc --controller fanuc_5axis</code></pre>
+              </div>
+
+              <div class="callout tip">
+                <span class="callout-title">Referencing Diagnostics &amp; Operator Header Summary</span>
+                <p>Static validation catches invalid cutter compensation or unsafe lead-ins (<code>CNC-M15</code>), invalid <code>length_ref</code> / <code>depth_ref</code> or ball-center mismatch on non-ball tools (<code>CNC-M16</code>), and invalid or misplaced 5-axis <code>datum.anchor</code> declarations (<code>CNC-5X14</code>). Whenever a milling program uses explicit referencing fields, ClearNC prints a deterministic <code>REF:</code> header summary at the top of the posted NC file listing <code>T/H/D</code> registers, touch-off reference (<code>TIP</code> vs. <code>BALL CENTER (+R)</code>), drill depth reference, and wear/controller CRC instructions.</p>
               </div>
             </article>
 

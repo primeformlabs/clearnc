@@ -11,9 +11,12 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
+use crate::compiler_mill3::{build_mill_tool_ref_meta, compile_mill3_with_pickup_mode, PickupMode};
 use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::motion::{MotionPlan, Move, SetupMotion};
+use crate::validator::{
+    program_uses_mill_referencing, resolve_datum_anchor, resolve_length_ref, MillLengthRef,
+};
 
 /// Compute right-handed orthonormal work-plane basis `(u, v, w)` for `R = Rz(C) * Ry(B) * Rx(A)`.
 /// `w` is the unit tool-axis vector in global workpiece coordinates (pointing tip -> spindle).
@@ -223,6 +226,14 @@ fn normalize_vec3(x: f64, y: f64, z: f64) -> [f64; 3] {
 }
 
 pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
+    compile_mill5_with_pickup_mode(prog, PickupMode::Manual)
+}
+
+pub fn compile_mill5_with_pickup_mode(
+    prog: &ExpandedProgram,
+    pickup_mode: PickupMode,
+) -> MotionPlan {
+    let uses_phase3_ref = program_uses_mill_referencing(prog);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
     let clr_sphere_default = q_or(prog.machine.get("clearance_sphere_rad"), 120.0);
@@ -231,6 +242,11 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
         let retract_z = q_or(setup.safety.get("retract_z"), 30.0);
         let clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
         let clr_sphere = q_or(setup.safety.get("clearance_sphere_rad"), clr_sphere_default);
+        let cut_dir = setup
+            .safety
+            .get("cut_direction")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("climb");
         let work_offset = setup
             .datum
             .get("work_offset")
@@ -330,10 +346,17 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                 if !tools_used.iter().any(|x| x == tname) {
                     tools_used.push(tname.to_string());
                 }
+                let tc_meta = if uses_phase3_ref {
+                    let empty_tool = HashMap::new();
+                    let tf = prog.tools.get(tname).unwrap_or(&empty_tool);
+                    build_mill_tool_ref_meta(setup, tname, tf, cut_dir)
+                } else {
+                    json!({ "tool": tname })
+                };
                 moves.push(Move {
                     kind: "tool_change".into(),
                     tool_name: Some(tname.to_string()),
-                    meta: json!({ "tool": tname }),
+                    meta: tc_meta,
                     setup_title: setup_title.to_string(),
                     step_index,
                     step_title: step_title.to_string(),
@@ -378,6 +401,466 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
 
         for step in &setup.steps {
             for op in &step.ops {
+                if op.kind == "check_tool" {
+                    let chk_tool = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
+                    let mode = op.fields.get("mode").and_then(EvalVal::as_str).unwrap_or("breakage");
+                    let tol = q_or(op.fields.get("tol"), 0.1);
+                    let manual_note = op.fields.get("manual_note").and_then(EvalVal::as_str).unwrap_or("");
+                    if !chk_tool.is_empty() && !tools_used.contains(&chk_tool) {
+                        tools_used.push(chk_tool.clone());
+                    }
+                    emit_wp_cancel(
+                        &mut moves,
+                        &mut active_wp,
+                        &mut cur_global,
+                        &mut cur_axis,
+                        &mut cur_rotary,
+                        step.index,
+                        &step.title,
+                        op.span.line,
+                        &setup.title,
+                    );
+                    moves.push(Move {
+                        kind: "coolant".into(),
+                        coolant: Some("off".into()),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                        ..Default::default()
+                    });
+                    moves.push(Move {
+                        kind: "spindle".into(),
+                        spindle_dir: Some("stop".into()),
+                        setup_title: setup.title.clone(),
+                        step_index: step.index,
+                        step_title: step.title.clone(),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                        ..Default::default()
+                    });
+                    active_rpm = None;
+                    active_coolant = None;
+                    if pickup_mode == PickupMode::Probe {
+                        if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
+                            let empty_tool = HashMap::new();
+                            let tf = prog.tools.get(&chk_tool).unwrap_or(&empty_tool);
+                            let tc_meta = if uses_phase3_ref {
+                                build_mill_tool_ref_meta(setup, &chk_tool, tf, cut_dir)
+                            } else {
+                                json!({ "tool": chk_tool })
+                            };
+                            moves.push(Move {
+                                kind: "tool_change".into(),
+                                tool_name: Some(chk_tool.clone()),
+                                meta: tc_meta,
+                                setup_title: setup.title.clone(),
+                                step_index: step.index,
+                                step_title: step.title.clone(),
+                                op_kind: op.kind.clone(),
+                                source_line: op.span.line,
+                                ..Default::default()
+                            });
+                            active_tool = Some(chk_tool.clone());
+                        }
+                        moves.push(Move {
+                            kind: "check_tool".into(),
+                            tool_name: Some(chk_tool.clone()),
+                            meta: json!({
+                                "tool_name": chk_tool,
+                                "mode": mode,
+                                "tol_mm": tol,
+                                "probe": true,
+                            }),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                    } else {
+                        let reason = if !manual_note.trim().is_empty() {
+                            manual_note.trim().to_string()
+                        } else {
+                            format!(
+                                "OPERATOR CHECK: INSPECT TOOL '{}' FOR {} (TOL {:.3}MM)",
+                                chk_tool.to_ascii_uppercase(),
+                                mode.to_ascii_uppercase(),
+                                tol
+                            )
+                        };
+                        moves.push(Move {
+                            kind: "optional_stop".into(),
+                            tool_name: Some(chk_tool.clone()),
+                            meta: json!({
+                                "tool_name": chk_tool,
+                                "mode": mode,
+                                "tol_mm": tol,
+                                "probe": false,
+                                "reason": reason,
+                            }),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    let op_wp = op.work_plane.clone();
+                    let tilted = wp_is_tilted(&op_wp);
+                    let wo = op
+                        .fields
+                        .get("work_offset")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&work_offset)
+                        .to_string();
+                    let wo_num: u64 = wo
+                        .trim()
+                        .trim_start_matches('G')
+                        .trim_start_matches('g')
+                        .parse()
+                        .unwrap_or(53 + setup.index as u64);
+                    let probe_tool = op
+                        .fields
+                        .get("probe_tool")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let manual_method = op
+                        .fields
+                        .get("manual_method")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("edge_finder")
+                        .to_string();
+                    let manual_note = op
+                        .fields
+                        .get("manual_note")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let tol = q_or(op.fields.get("tol"), 0.1);
+                    let use_probe = pickup_mode == PickupMode::Probe && !probe_tool.is_empty();
+
+                    // Switch work_plane only if needed; preserve active tilted plane across ops!
+                    if !wp_same(&active_wp, &op_wp) {
+                        emit_wp_cancel(
+                            &mut moves,
+                            &mut active_wp,
+                            &mut cur_global,
+                            &mut cur_axis,
+                            &mut cur_rotary,
+                            step.index,
+                            &step.title,
+                            op.span.line,
+                            &setup.title,
+                        );
+                    }
+
+                    if use_probe {
+                        if !tools_used.contains(&probe_tool) {
+                            tools_used.push(probe_tool.clone());
+                        }
+                        if active_tool.as_deref() != Some(probe_tool.as_str()) {
+                            // Never change tools while TWP is active
+                            emit_wp_cancel(
+                                &mut moves,
+                                &mut active_wp,
+                                &mut cur_global,
+                                &mut cur_axis,
+                                &mut cur_rotary,
+                                step.index,
+                                &step.title,
+                                op.span.line,
+                                &setup.title,
+                            );
+                            let empty_tool = HashMap::new();
+                            let tf = prog.tools.get(&probe_tool).unwrap_or(&empty_tool);
+                            let tc_meta = if uses_phase3_ref {
+                                build_mill_tool_ref_meta(setup, &probe_tool, tf, cut_dir)
+                            } else {
+                                json!({ "tool": probe_tool })
+                            };
+                            moves.push(Move {
+                                kind: "tool_change".into(),
+                                tool_name: Some(probe_tool.clone()),
+                                meta: tc_meta,
+                                setup_title: setup.title.clone(),
+                                step_index: step.index,
+                                step_title: step.title.clone(),
+                                op_kind: op.kind.clone(),
+                                source_line: op.span.line,
+                                ..Default::default()
+                            });
+                            active_tool = Some(probe_tool.clone());
+                        }
+                        moves.push(Move {
+                            kind: "coolant".into(),
+                            coolant: Some("off".into()),
+                            tool_name: Some(probe_tool.clone()),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                        moves.push(Move {
+                            kind: "spindle".into(),
+                            spindle_dir: Some("stop".into()),
+                            tool_name: Some(probe_tool.clone()),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                        active_rpm = None;
+                        active_coolant = None;
+                    }
+
+                    let (origin, a_deg, b_deg, c_deg, wp_label) = if let Some(ref wp) = op_wp {
+                        (wp.origin_mm, wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg, Some(wp.name.clone()))
+                    } else {
+                        ([0.0, 0.0, 0.0], 0.0, 0.0, 0.0, None)
+                    };
+                    let (u, v, w) = work_plane_basis(a_deg, b_deg, c_deg);
+
+                    if tilted && !wp_same(&active_wp, &op_wp) {
+                        active_wp_idx += 1;
+                        let wname = wp_label.clone().unwrap_or_else(|| format!("Plane_{active_wp_idx}"));
+                        moves.push(Move {
+                            kind: "work_plane_on".into(),
+                            x: Some(origin[0]),
+                            y: Some(origin[1]),
+                            z: Some(origin[2]),
+                            a: Some(r4(a_deg)),
+                            b: Some(r4(b_deg)),
+                            c: Some(r4(c_deg)),
+                            tx: Some(r4(w[0])),
+                            ty: Some(r4(w[1])),
+                            tz: Some(r4(w[2])),
+                            work_plane: Some(wname.clone()),
+                            tool_name: active_tool.clone(),
+                            meta: json!({
+                                "index": active_wp_idx,
+                                "name": wname,
+                                "tilt_a_deg": r4(a_deg),
+                                "tilt_b_deg": r4(b_deg),
+                                "rotate_c_deg": r4(c_deg),
+                                "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
+                                "axis": [r4(w[0]), r4(w[1]), r4(w[2])],
+                                "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
+                                "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
+                                "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
+                                "euler_zyx": [r4(c_deg), r4(b_deg), r4(a_deg)],
+                            }),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: "work_plane".into(),
+                            source_line: op_wp.as_ref().map(|x| x.span.line).unwrap_or(op.span.line),
+                            ..Default::default()
+                        });
+                        active_wp = op_wp.clone();
+                        cur_axis = [r4(w[0]), r4(w[1]), r4(w[2])];
+                        cur_rotary = [r4(a_deg), r4(b_deg), r4(c_deg)];
+                    }
+
+                    if use_probe {
+                        let safe_g = transform_pt(origin, u, v, w, 0.0, 0.0, retract_z);
+                        let p_clr = transform_pt(origin, u, v, w, 0.0, 0.0, clearance_z.max(5.0));
+                        let probe_base = Move {
+                            kind: "probe".into(),
+                            a: Some(r4(a_deg)),
+                            b: Some(r4(b_deg)),
+                            c: Some(r4(c_deg)),
+                            tx: Some(r4(w[0])),
+                            ty: Some(r4(w[1])),
+                            tz: Some(r4(w[2])),
+                            work_plane: wp_label.clone(),
+                            tool_name: Some(probe_tool.clone()),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        };
+                        moves.push(Move {
+                            x: Some(safe_g[0]),
+                            y: Some(safe_g[1]),
+                            z: Some(safe_g[2]),
+                            meta: json!({
+                                "probe_cycle": "on",
+                                "work_offset": wo,
+                                "work_offset_num": wo_num,
+                                "tilted": tilted,
+                                "local_x": 0.0,
+                                "local_y": 0.0,
+                                "local_z": retract_z,
+                            }),
+                            ..probe_base.clone()
+                        });
+                        moves.push(Move {
+                            x: Some(p_clr[0]),
+                            y: Some(p_clr[1]),
+                            z: Some(p_clr[2]),
+                            feed: Some(3000.0),
+                            meta: json!({
+                                "probe_cycle": "protected",
+                                "work_offset": wo,
+                                "work_offset_num": wo_num,
+                                "tilted": tilted,
+                                "local_x": 0.0,
+                                "local_y": 0.0,
+                                "local_z": clearance_z.max(5.0),
+                            }),
+                            ..probe_base.clone()
+                        });
+                        if let Some(EvalVal::Call { name, kwargs, .. }) = op.fields.get("xy") {
+                            let dia = q_or(kwargs.get("dia").or_else(|| kwargs.get("nominal_dia")), 20.0);
+                            let cyc = match name.as_str() {
+                                "boss" => "boss",
+                                "rect_web" => "rect_web",
+                                "rect_pocket" => "rect_pocket",
+                                _ => "bore",
+                            };
+                            moves.push(Move {
+                                x: Some(p_clr[0]),
+                                y: Some(p_clr[1]),
+                                z: Some(p_clr[2]),
+                                meta: json!({
+                                    "probe_cycle": cyc,
+                                    "dia_mm": dia,
+                                    "tol_mm": tol,
+                                    "work_offset": wo,
+                                    "work_offset_num": wo_num,
+                                    "tilted": tilted,
+                                    "local_x": 0.0,
+                                    "local_y": 0.0,
+                                    "local_z": clearance_z.max(5.0),
+                                }),
+                                ..probe_base.clone()
+                            });
+                        }
+                        if op.fields.contains_key("z") || !op.fields.contains_key("xy") {
+                            let z_surf = match op.fields.get("z") {
+                                Some(EvalVal::Call { kwargs, .. }) => {
+                                    q_or(kwargs.get("z").or_else(|| kwargs.get("expected_z")), 0.0)
+                                }
+                                _ => 0.0,
+                            };
+                            moves.push(Move {
+                                x: Some(p_clr[0]),
+                                y: Some(p_clr[1]),
+                                z: Some(p_clr[2]),
+                                meta: json!({
+                                    "probe_cycle": "surface_z",
+                                    "z_surface_mm": z_surf,
+                                    "tol_mm": tol,
+                                    "work_offset": wo,
+                                    "work_offset_num": wo_num,
+                                    "tilted": tilted,
+                                    "local_x": 0.0,
+                                    "local_y": 0.0,
+                                    "local_z": clearance_z.max(5.0),
+                                }),
+                                ..probe_base.clone()
+                            });
+                        }
+                        moves.push(Move {
+                            x: Some(safe_g[0]),
+                            y: Some(safe_g[1]),
+                            z: Some(safe_g[2]),
+                            meta: json!({
+                                "probe_cycle": "off",
+                                "work_offset": wo,
+                                "work_offset_num": wo_num,
+                                "tilted": tilted,
+                                "local_x": 0.0,
+                                "local_y": 0.0,
+                                "local_z": retract_z,
+                            }),
+                            ..probe_base
+                        });
+                        cur_global = safe_g;
+                    } else {
+                        moves.push(Move {
+                            kind: "coolant".into(),
+                            coolant: Some("off".into()),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                        moves.push(Move {
+                            kind: "spindle".into(),
+                            spindle_dir: Some("stop".into()),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                        active_rpm = None;
+                        active_coolant = None;
+                        let plane_tag = wp_label.as_deref().unwrap_or("TOP");
+                        let reason = if !manual_note.trim().is_empty() {
+                            manual_note.trim().to_string()
+                        } else if tilted {
+                            format!(
+                                "VERIFY TILTED PLANE '{}' DATUM {} ({})",
+                                plane_tag.to_ascii_uppercase(),
+                                wo,
+                                manual_method.to_ascii_uppercase()
+                            )
+                        } else {
+                            format!(
+                                "VERIFY {} DATUM ({})",
+                                wo,
+                                manual_method.to_ascii_uppercase()
+                            )
+                        };
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            a: Some(r4(a_deg)),
+                            b: Some(r4(b_deg)),
+                            c: Some(r4(c_deg)),
+                            tx: Some(r4(w[0])),
+                            ty: Some(r4(w[1])),
+                            tz: Some(r4(w[2])),
+                            work_plane: wp_label.clone(),
+                            meta: json!({
+                                "mode": "manual",
+                                "work_offset": wo,
+                                "manual_method": manual_method,
+                                "tilted": tilted,
+                                "plane_name": plane_tag,
+                                "reason": reason,
+                            }),
+                            setup_title: setup.title.clone(),
+                            step_index: step.index,
+                            step_title: step.title.clone(),
+                            op_kind: op.kind.clone(),
+                            source_line: op.span.line,
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
+
                 if op.kind == "sampled_5axis" {
                     let Some(tname) = op_tool_name(op) else { continue; };
                     let rpm = op_spindle_rpm(prog, op, &tname);
@@ -421,14 +904,33 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                         .unwrap_or("mm_min")
                         .to_string();
                     let default_feed = q_or(op.fields.get("feed"), 800.0);
+                    let tool_ref = prog.tools.get(&tname);
+                    let ball_center_shift = tool_ref
+                        .filter(|tf| resolve_length_ref(tf) == MillLengthRef::BallCenter)
+                        .map(|tf| {
+                            let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                            if tt == "ball_end_mill" {
+                                q_or(tf.get("dia"), 10.0) * 0.5
+                            } else if tt == "bull_nose_end_mill" {
+                                q_or(tf.get("tip_rad"), 0.0)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
 
+                    let mut rtcp_meta = json!({
+                        "rtcp": true,
+                        "feed_mode": feed_mode,
+                    });
+                    if ball_center_shift > 1e-6 {
+                        rtcp_meta["length_ref"] = json!("ball_center");
+                        rtcp_meta["ball_center_shift_mm"] = json!(ball_center_shift);
+                    }
                     moves.push(Move {
                         kind: "rtcp_on".into(),
                         tool_name: Some(tname.clone()),
-                        meta: json!({
-                            "rtcp": true,
-                            "feed_mode": feed_mode,
-                        }),
+                        meta: rtcp_meta,
                         setup_title: setup.title.clone(),
                         step_index: step.index,
                         step_title: step.title.clone(),
@@ -489,11 +991,27 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                                 last_cut_move_idx = Some(moves.len());
                             }
 
+                            let mut mv_meta = json!({
+                                "rtcp": true,
+                                "frn": frn,
+                            });
+                            let (px, py, pz) = if ball_center_shift > 1e-6 {
+                                mv_meta["length_ref"] = json!("ball_center");
+                                mv_meta["ball_center_shift_mm"] = json!(ball_center_shift);
+                                (
+                                    r4(nx + axis[0] * ball_center_shift),
+                                    r4(ny + axis[1] * ball_center_shift),
+                                    r4(nz + axis[2] * ball_center_shift),
+                                )
+                            } else {
+                                (r4(nx), r4(ny), r4(nz))
+                            };
+
                             moves.push(Move {
                                 kind: mv_kind.to_string(),
-                                x: Some(r4(nx)),
-                                y: Some(r4(ny)),
-                                z: Some(r4(nz)),
+                                x: Some(px),
+                                y: Some(py),
+                                z: Some(pz),
                                 a: Some(r4(na)),
                                 b: Some(r4(nb)),
                                 c: Some(r4(nc)),
@@ -504,10 +1022,7 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                                 feed: if mv_kind == "linear" { Some(seg_feed) } else { None },
                                 feed_mode: if mv_kind == "linear" { Some(feed_mode.clone()) } else { None },
                                 tool_name: Some(tname.clone()),
-                                meta: json!({
-                                    "rtcp": true,
-                                    "frn": frn,
-                                }),
+                                meta: mv_meta,
                                 setup_title: setup.title.clone(),
                                 step_index: step.index,
                                 step_title: step.title.clone(),
@@ -556,11 +1071,17 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                     }
 
                     // Safe retract out along last tool axis before cancelling RTCP
+                    let ret_dist = retract_z + ball_center_shift;
                     let ret_pt = [
-                        r4(last_pt[0] + last_axis[0] * retract_z),
-                        r4(last_pt[1] + last_axis[1] * retract_z),
-                        r4(last_pt[2] + last_axis[2] * retract_z),
+                        r4(last_pt[0] + last_axis[0] * ret_dist),
+                        r4(last_pt[1] + last_axis[1] * ret_dist),
+                        r4(last_pt[2] + last_axis[2] * ret_dist),
                     ];
+                    let mut ret_meta = json!({ "rtcp": true, "retract": true });
+                    if ball_center_shift > 1e-6 {
+                        ret_meta["length_ref"] = json!("ball_center");
+                        ret_meta["ball_center_shift_mm"] = json!(ball_center_shift);
+                    }
                     moves.push(Move {
                         kind: "rapid".into(),
                         x: Some(ret_pt[0]),
@@ -573,7 +1094,7 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
                         ty: Some(last_axis[1]),
                         tz: Some(last_axis[2]),
                         tool_name: Some(tname.clone()),
-                        meta: json!({ "rtcp": true, "retract": true }),
+                        meta: ret_meta,
                         setup_title: setup.title.clone(),
                         step_index: step.index,
                         step_title: step.title.clone(),
@@ -816,13 +1337,42 @@ pub fn compile_mill5(prog: &ExpandedProgram) -> MotionPlan {
             &setup.title,
         );
 
+        let mut datum_comments = Vec::new();
+        if uses_phase3_ref {
+            let anchor = resolve_datum_anchor(setup);
+            let riser_h = setup
+                .workholding
+                .get("riser_height")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value);
+            let x0 = setup.datum.get("x_zero").and_then(EvalVal::as_str).unwrap_or("center");
+            let y0 = setup.datum.get("y_zero").and_then(EvalVal::as_str).unwrap_or("center");
+            let z0 = setup
+                .datum
+                .get("z_zero")
+                .or_else(|| setup.datum.get("z0"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("top_of_part");
+            let riser_part = match riser_h {
+                Some(rh) if rh > 0.0 => format!(" | RISER HEIGHT: {rh:.1}MM"),
+                _ => String::new(),
+            };
+            datum_comments.push(format!(
+                "REF: DATUM {work_offset} | ANCHOR: {}{riser_part} | X0={} Y0={} Z0={}",
+                anchor.header_label(),
+                x0.to_ascii_uppercase(),
+                y0.to_ascii_uppercase(),
+                z0.to_ascii_uppercase()
+            ));
+        }
+
         setups.push(SetupMotion {
             index: setup.index,
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
             work_offset,
             g52_shift: None,
-            datum_comments: Vec::new(),
+            datum_comments,
             soft_jaw: None,
             flipped: false,
             moves,

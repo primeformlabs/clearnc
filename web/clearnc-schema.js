@@ -66,10 +66,11 @@ export const FALLBACK_SCHEMA = {
       p('allowance', 'mm', false, '2mm', '2mm', 'Near-net-shape machining stock allowance'),
       p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face (lathe)'),
     ]},
-    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional lathe ref_edge, depth_ref, comp_mode, second_offset and 5-axis holder geometry)', params: [
+    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional ref_edge, length_ref, depth_ref, comp_mode, second_offset, and 5-axis holder geometry)', params: [
       p('ref_edge', 'enum', false, 'front_edge', 'front_edge', 'Parting/grooving blade touch-off edge (front_edge, back_edge, or center)', ['front_edge', 'back_edge', 'center']),
+      p('length_ref', 'enum', false, 'tip', 'tip', 'Milling tool length touch-off reference: tip (default) or ball_center (for ball_end_mill / bull_nose_end_mill, shifts programmed Z by +R)', ['tip', 'ball_center']),
       p('depth_ref', 'enum', false, 'full_dia', 'full_dia', 'Twist drill depth reference: full_dia (adds conical point height) or tip (exact tip depth)', ['full_dia', 'tip']),
-      p('comp_mode', 'enum', false, 'cam', 'cam', 'Lathe nose-radius compensation mode: cam (G40 pre-compensated) or controller (nominal contour + G41/G42)', ['cam', 'controller']),
+      p('comp_mode', 'enum', false, 'cam', 'cam', 'Cutter/nose radius compensation mode: cam (G40 pre-compensated), wear (mill G41/G42 with D=0.000 start), or controller (nominal contour + G41/G42)', ['cam', 'wear', 'controller']),
       p('second_offset', 'count', false, '12', '12', 'Optional secondary controller wear offset register'),
       p('shank_dia', 'mm', false, '10mm', '10mm', 'Tool shank diameter above flutes'),
       p('holder_dia', 'mm', false, '42mm', '42mm', 'Collet chuck / tool holder outer diameter (5-axis collision check)'),
@@ -130,8 +131,9 @@ export const FALLBACK_SCHEMA = {
         '"turn_180"',
       ]),
     ]},
-    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, work_offset, z_shift)', params: [
+    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, work_offset, z_shift, 5-axis anchor)', params: [
       p('work_offset', 'string', false, '"G54"', '"G54"', 'Controller work coordinate offset (G54..G59)'),
+      p('anchor', 'enum', false, 'work_offset', 'work_offset', '5-Axis datum anchor: work_offset (default WCS origin) or trunnion_center (rotary table center with riser_height)', ['work_offset', 'trunnion_center']),
       p('z_zero', 'enum', false, 'finished_front_face', 'finished_front_face', 'Lathe Z0 anchor: finished_front_face (part in -Z), raw_front_face, or jaw_stop / back_face / chuck_face (part in +Z)', ['finished_front_face', 'raw_front_face', 'jaw_stop', 'back_face', 'chuck_face', 'stock_top', 'finished_top_face']),
       p('z_shift', 'enum', false, 'auto', 'auto', 'Automatic G52/TRANS Z work shift on remaining_stock setups (auto or manual)', ['auto', 'manual']),
     ]},
@@ -316,9 +318,9 @@ export const FALLBACK_SCHEMA = {
     },
     {
       name: 'check_tool',
-      flavor: 'lathe',
+      flavor: 'core',
       category: 'workholding',
-      summary: 'Inspect tool breakage/length/radius via controller tool-setter (probe mode) or M01 operator check (manual mode)',
+      summary: 'Inspect tool breakage/length/radius via controller tool-setter (probe mode) or M01 operator check (manual mode) across lathe, 3-axis & 5-axis milling',
       params: [
         p('tool', 'tool', true, 'cutoff', 'cutoff', 'Tool to verify after cutting'),
         p('mode', 'enum', true, 'breakage', 'breakage', 'Inspection mode', ['breakage', 'length', 'radius', 'length_and_radius']),
@@ -379,6 +381,7 @@ export const FALLBACK_SCHEMA = {
         p('entry', 'entry', false, 'helix(dia: 10mm, ramp: 3deg)', 'helix(dia: 10mm, ramp: 3deg)', 'Z entry strategy (helix, ramp, or plunge)'),
         p('leave_wall', 'mm', false, '0.25mm', '0.25mm', 'Wall finishing allowance'),
         p('leave_floor', 'mm', false, '0.15mm', '0.15mm', 'Floor finishing allowance'),
+        p('comp_mode', 'enum', false, 'cam', 'cam', 'Cutter radius compensation for finish wall pass: cam (G40), wear (G41/G42 with D=0.000), or controller (nominal contour + G41/G42)', ['cam', 'wear', 'controller']),
         p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min', true, '1800 mm/min', '1800 mm/min', 'Cutting feed rate (mm/min)'),
         p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),
@@ -415,6 +418,7 @@ export const FALLBACK_SCHEMA = {
         p('z_bottom', 'mm', true, '-20mm', '-20mm', 'Bottom Z depth'),
         p('step_down', 'mm', true, '4.5mm', '4.5mm', 'Axial step-down per pass'),
         p('leave_wall', 'mm', false, '0mm', '0.25mm', 'Wall finishing stock (0mm for finish pass)'),
+        p('comp_mode', 'enum', false, 'cam', 'cam', 'Cutter radius compensation: cam (G40), wear (G41/G42 with D=0.000), or controller (nominal contour + G41/G42)', ['cam', 'wear', 'controller']),
         p('lead_in', 'lead', false, 'arc(rad: 4mm)', 'arc(rad: 4mm)', 'Smooth tangential arc lead-in'),
         p('speed', 'rpm', true, '8000 rpm', '8000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min', true, '1400 mm/min', '1400 mm/min', 'Cutting feed rate (mm/min)'),
@@ -433,6 +437,7 @@ export const FALLBACK_SCHEMA = {
         p('z_bottom', 'mm', true, '-10mm', '-10mm', 'Bottom Z depth'),
         p('step_down', 'mm', true, '5.0mm', '5.0mm', 'Axial depth per pass'),
         p('leave_wall', 'mm', false, '0mm', '0mm', 'Remaining radial stock'),
+        p('comp_mode', 'enum', false, 'cam', 'cam', 'Cutter radius compensation: cam (G40), wear (G41/G42 with D=0.000), or controller (nominal contour + G41/G42)', ['cam', 'wear', 'controller']),
         p('lead_in', 'lead', false, 'arc(rad: 3mm)', 'arc(rad: 3mm)', 'Tangential arc lead-in'),
         p('speed', 'rpm', true, '10000 rpm', '10000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min', true, '1100 mm/min', '1100 mm/min', 'Cutting feed rate (mm/min)'),
@@ -661,6 +666,7 @@ export const FALLBACK_SCHEMA = {
         p('at', 'point[]', false, '[(0mm, 0mm)]', '[(0mm, 0mm)]', 'Hole XY locations (mill_3axis)'),
         p('z_top', 'mm', false, '0mm', '0mm', 'Starting surface Z plane (mill_3axis)'),
         p('depth', 'mm', true, '18mm', '18mm', 'Total drill depth'),
+        p('depth_ref', 'enum', false, 'full_dia', 'full_dia', 'Twist drill depth reference: full_dia (adds conical point height) or tip (exact tip depth)', ['full_dia', 'tip']),
         p('peck', 'mm', false, '5mm', '5mm', 'Peck depth for G83 chip-breaking'),
         p('speed', 'rpm', true, '4000 rpm', '4000 rpm', 'Spindle speed (RPM)'),
         p('feed', 'mm/min | mm/rev', true, '400 mm/min', '400 mm/min', 'Feed rate (mm/min on mill, mm/rev on lathe)'),

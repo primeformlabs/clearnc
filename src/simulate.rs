@@ -3135,9 +3135,71 @@ fn simulate_mill_setup(
             continue;
         }
 
-        let next_x = mv.x.unwrap_or(cur_x);
-        let next_y = mv.y.unwrap_or(cur_y);
-        let next_z = mv.z.unwrap_or(cur_z);
+        if mv.kind == "optional_stop" {
+            let reason = mv.meta["reason"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| Some("M01 optional stop".into()));
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "pause".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                to: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: reason,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some("manual".into()),
+                controller_code: Some("M01".into()),
+                is_checkpoint: Some(true),
+            });
+            continue;
+        }
+
+        if mv.kind == "check_tool" {
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "probe".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                to: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: None,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some("probe".into()),
+                controller_code: Some("CHECK_TOOL".into()),
+                is_checkpoint: None,
+            });
+            continue;
+        }
 
         let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
         let tool_dia = tool_fields
@@ -3155,6 +3217,32 @@ fn simulate_mill_setup(
             tool_dia
         };
         let tool_r = (eff_cut_dia / 2.0).max(0.5);
+        let ball_center_shift = if mv.meta["length_ref"].as_str() == Some("ball_center")
+            || tool_fields.is_some_and(|tf| {
+                crate::validator::resolve_length_ref(tf) == crate::validator::MillLengthRef::BallCenter
+            })
+        {
+            mv.meta["ball_center_shift_mm"].as_f64().unwrap_or_else(|| {
+                let tt = tool_fields
+                    .and_then(|tf| tf.get("type"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                if tt == "ball_end_mill" {
+                    tool_dia * 0.5
+                } else if tt == "bull_nose_end_mill" {
+                    tool_fields
+                        .and_then(|tf| q_val(tf.get("tip_rad"), &[Dimension::Length]))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            })
+        } else {
+            0.0
+        };
+        let next_x = mv.x.unwrap_or(cur_x);
+        let next_y = mv.y.unwrap_or(cur_y);
+        let next_z = mv.z.map(|z| z - ball_center_shift).unwrap_or(cur_z);
         let tip_shape = ToolTipShape::from_tool_fields(tool_fields, tool_r);
         let tool_flute = tool_fields.and_then(|tf| q_val(tf.get("flute_len"), &[Dimension::Length]));
         let tool_reach = tool_fields.and_then(|tf| {

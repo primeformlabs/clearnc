@@ -26,7 +26,7 @@ const MILL3_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
 ];
 
 const MILL5_OPS: &[&str] = &[
@@ -34,7 +34,7 @@ const MILL5_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
     "sampled_5axis",
 ];
 
@@ -96,7 +96,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
-    "ref_edge", "depth_ref", "comp_mode", "second_offset",
+    "ref_edge", "depth_ref", "comp_mode", "second_offset", "length_ref",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -112,7 +112,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
-    "z0", "z_shift", "origin", "shift", "g52_shift", "notes", "instructions",
+    "z0", "z_shift", "origin", "shift", "g52_shift", "notes", "instructions", "anchor",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -166,7 +166,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "entry", "leave_wall", "leave_floor", "plunge_feed",
-            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "rest_pocket" => Some(&[
             "tool", "from_tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
@@ -176,7 +176,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_outside" | "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "slot" => Some(&[
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
@@ -736,6 +736,177 @@ pub(crate) fn program_uses_lathe_referencing(prog: &ExpandedProgram) -> bool {
                     op.kind.as_str(),
                     "bar_stop" | "locate_datum" | "check_tool"
                 ) {
+                    return true;
+                }
+                if op.fields.contains_key("comp_mode") || op.fields.contains_key("depth_ref") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Axial tool-length touch-off reference for milling cutters (`tip` default | `ball_center`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MillLengthRef {
+    Tip,
+    BallCenter,
+}
+
+impl MillLengthRef {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tip => "tip",
+            Self::BallCenter => "ball_center",
+        }
+    }
+
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::Tip => "TIP",
+            Self::BallCenter => "BALL CENTER (+R)",
+        }
+    }
+}
+
+pub(crate) fn parse_length_ref(
+    tool: &HashMap<String, EvalVal>,
+) -> Result<Option<MillLengthRef>, String> {
+    let Some(val) = tool.get("length_ref") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "tip" | "tool_tip" | "bottom" => Ok(Some(MillLengthRef::Tip)),
+        "ball_center" | "ball_centre" => Ok(Some(MillLengthRef::BallCenter)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_length_ref(tool: &HashMap<String, EvalVal>) -> MillLengthRef {
+    parse_length_ref(tool).ok().flatten().unwrap_or(MillLengthRef::Tip)
+}
+
+/// Cutter radius compensation mode for 3-axis & 5-axis milling (`cam` default | `wear` | `controller`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MillCompMode {
+    Cam,
+    Wear,
+    Controller,
+}
+
+impl MillCompMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cam => "cam",
+            Self::Wear => "wear",
+            Self::Controller => "controller",
+        }
+    }
+}
+
+pub(crate) fn parse_mill_comp_mode(val: Option<&EvalVal>) -> Result<Option<MillCompMode>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{v:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "cam" | "computer" | "g40" => Ok(Some(MillCompMode::Cam)),
+        "wear" => Ok(Some(MillCompMode::Wear)),
+        "controller" | "control" | "crc" => Ok(Some(MillCompMode::Controller)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_mill_comp_mode(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> MillCompMode {
+    parse_mill_comp_mode(op.fields.get("comp_mode"))
+        .ok()
+        .flatten()
+        .or_else(|| parse_mill_comp_mode(tool.get("comp_mode")).ok().flatten())
+        .unwrap_or(MillCompMode::Cam)
+}
+
+/// 5-Axis setup datum anchoring convention (`work_offset` default | `trunnion_center`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mill5DatumAnchor {
+    WorkOffset,
+    TrunnionCenter,
+}
+
+impl Mill5DatumAnchor {
+    #[allow(dead_code)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkOffset => "work_offset",
+            Self::TrunnionCenter => "trunnion_center",
+        }
+    }
+
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::WorkOffset => "WORK OFFSET",
+            Self::TrunnionCenter => "TRUNNION CENTER",
+        }
+    }
+}
+
+pub(crate) fn parse_datum_anchor(
+    setup: &ExpandedSetup,
+) -> Result<Option<Mill5DatumAnchor>, String> {
+    let Some(val) = setup.datum.get("anchor") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "work_offset" | "wcs" => Ok(Some(Mill5DatumAnchor::WorkOffset)),
+        "trunnion_center" | "trunnion_centre" | "table_center" => {
+            Ok(Some(Mill5DatumAnchor::TrunnionCenter))
+        }
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_datum_anchor(setup: &ExpandedSetup) -> Mill5DatumAnchor {
+    parse_datum_anchor(setup)
+        .ok()
+        .flatten()
+        .unwrap_or(Mill5DatumAnchor::WorkOffset)
+}
+
+/// Returns `true` when a 3-axis or 5-axis milling program explicitly uses any Phase 3 referencing
+/// feature (so legacy golden programs without these features remain 100% byte-identical).
+pub(crate) fn program_uses_mill_referencing(prog: &ExpandedProgram) -> bool {
+    for tf in prog.tools.values() {
+        if tf.contains_key("length_ref")
+            || tf.contains_key("comp_mode")
+            || tf.contains_key("depth_ref")
+        {
+            return true;
+        }
+    }
+    for setup in &prog.setups {
+        if setup.datum.contains_key("anchor") {
+            return true;
+        }
+        for st in &setup.steps {
+            for op in &st.ops {
+                if op.kind == "check_tool" {
+                    return true;
+                }
+                if prog.flavor == "mill_5axis" && op.kind == "locate_datum" {
                     return true;
                 }
                 if op.fields.contains_key("comp_mode") || op.fields.contains_key("depth_ref") {
@@ -1653,7 +1824,59 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                         );
                     }
                 }
+            } else if matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis")
+                || matches!(
+                    tool_type,
+                    "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill"
+                )
+            {
+                if let Err(bad) = parse_mill_comp_mode(Some(cm_val)) {
+                    report.add_error(
+                        "CNC-M15",
+                        "invalid_comp_mode",
+                        format!(
+                            "Tool '{tname}' has unknown comp_mode '{bad}'. Expected 'cam', 'wear', or 'controller'."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Set comp_mode to 'cam' (default, G40), 'wear' (G41/G42 with D=0.000 start), or 'controller' (nominal contour with G41/G42 Dnn)."),
+                    );
+                }
             }
+        }
+
+        // Phase 3 Milling tool referencing field: length_ref (tip | ball_center)
+        match parse_length_ref(tf) {
+            Err(bad) => {
+                report.add_error(
+                    "CNC-M16",
+                    "invalid_length_ref",
+                    format!(
+                        "Tool '{tname}' has unknown length_ref '{bad}'. Expected 'tip' or 'ball_center'."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Set length_ref to 'tip' (default) or 'ball_center' (for ball_end_mill / bull_nose_end_mill touched off at sphere center)."),
+                );
+            }
+            Ok(Some(MillLengthRef::BallCenter))
+                if !matches!(tool_type, "ball_end_mill" | "bull_nose_end_mill") =>
+            {
+                report.add_warning(
+                    "CNC-M16",
+                    "length_ref_on_non_ball_tool",
+                    format!(
+                        "Tool '{tname}' (type '{tool_type}') specifies length_ref: 'ball_center', which is intended for ball_end_mill or bull_nose_end_mill cutters."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Use length_ref: 'tip' (default) on flat/drill/chamfer tools, or reserve 'ball_center' for ball_end_mill / bull_nose_end_mill."),
+                );
+            }
+            _ => {}
         }
 
         if let Some(so_val) = tf.get("second_offset") {
@@ -1746,6 +1969,38 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
         check_unknown_keys(&setup.workholding, WORKHOLDING_ALLOWED_KEYS, "workholding block", Some(setup.span), Some(s_title), None, report);
         check_unknown_keys(&setup.datum, DATUM_ALLOWED_KEYS, "datum block", Some(setup.span), Some(s_title), None, report);
         check_unknown_keys(&setup.safety, SAFETY_ALLOWED_KEYS, "safety block", Some(setup.span), Some(s_title), None, report);
+
+        // Phase 3 5-axis datum anchoring field: datum.anchor (work_offset | trunnion_center)
+        match parse_datum_anchor(setup) {
+            Err(bad) => {
+                report.add_error(
+                    "CNC-5X14",
+                    "invalid_datum_anchor",
+                    format!(
+                        "Setup '{s_title}' has unknown datum anchor '{bad}'. Expected 'work_offset' or 'trunnion_center'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set datum.anchor to 'work_offset' (default) or 'trunnion_center' on 5-axis setups."),
+                );
+            }
+            Ok(Some(_)) if prog.flavor != "mill_5axis" => {
+                report.add_warning(
+                    "CNC-5X14",
+                    "datum_anchor_outside_mill5",
+                    format!(
+                        "Setup '{s_title}' declares datum.anchor in '{}' flavor; datum.anchor applies strictly to 'mill_5axis' setups.",
+                        prog.flavor
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Remove datum.anchor from non-5-axis setups."),
+                );
+            }
+            _ => {}
+        }
 
         for ck_key in ["chuck", "main_chuck"] {
             if let Some(v) = setup.workholding.get(ck_key) {
@@ -6388,6 +6643,11 @@ fn validate_mill3(
                     continue;
                 }
 
+                if op.kind == "check_tool" {
+                    validate_mill_check_tool_op(op, prog, s_title, st_title, report);
+                    continue;
+                }
+
                 if op.kind == "reclamp" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     let action = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("");
@@ -6679,6 +6939,9 @@ fn validate_mill3(
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
                 validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                    validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
+                }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, jaw_top_z, parallels_top_z, s_title, st_title, report);
                 }
@@ -7196,20 +7459,46 @@ fn validate_mill3(
                     }
 
                     if op.kind == "drill" {
+                        if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
+                            report.add_error(
+                                "CNC-M16",
+                                "invalid_depth_ref",
+                                format!(
+                                    "Operation 'drill' has unknown depth_ref '{bad}'. Expected 'full_dia' or 'tip'."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'depth_ref: full_dia' (adds drill point cone height) or 'depth_ref: tip' (exact tip depth)."),
+                            );
+                        }
                         let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
                         let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                        let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                        let explicit_dref = resolve_explicit_depth_ref(op, tool);
                         let cone_mm = drill_point_cone_mm(tdia, tip_angle);
                         let htop = z_top.unwrap_or(0.0);
                         let hdep = depth_f.unwrap_or(0.0);
-                        let tip_z = htop - hdep - cone_mm;
+                        let eff_tip_depth = if tool_type == "twist_drill"
+                            && explicit_dref == Some(LatheDepthRef::FullDia)
+                        {
+                            hdep + cone_mm
+                        } else {
+                            hdep
+                        };
+                        let tip_z = if explicit_dref == Some(LatheDepthRef::Tip) {
+                            htop - hdep
+                        } else {
+                            htop - hdep - cone_mm
+                        };
                         if let Some(ptz) = parallels_top_z {
-                            if htop - hdep < ptz {
+                            if htop - eff_tip_depth < ptz {
                                 report.add_warning(
                                     "CNC-M04",
                                     "mill_through_hole_clearance",
                                     format!(
                                         "Drill reaches Z={:.2}mm (point tip Z={tip_z:.2}mm with {tip_angle:.0}° cone={cone_mm:.2}mm, below parallels Z={ptz:.2}mm); confirm parallels clear hole exits.",
-                                        htop - hdep
+                                        htop - eff_tip_depth
                                     ),
                                     Some(op.span),
                                     Some(s_title),
@@ -7237,10 +7526,10 @@ fn validate_mill3(
                                 .entry(key)
                                 .and_modify(|e| {
                                     if tdia >= e.0 {
-                                        *e = (tdia, hdep, tip_angle);
+                                        *e = (tdia, eff_tip_depth, tip_angle);
                                     }
                                 })
-                                .or_insert((tdia, hdep, tip_angle));
+                                .or_insert((tdia, eff_tip_depth, tip_angle));
                         }
                     } else if matches!(op.kind.as_str(), "tap" | "ream" | "bore") {
                         for (px, py) in pts {
@@ -7708,6 +7997,119 @@ fn validate_hex_bar_workholding(
     }
 }
 
+fn validate_mill_check_tool_op(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    validate_op_unknown_keys(op, s_title, st_title, report);
+    let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+    if tname.is_empty() || !prog.tools.contains_key(tname) {
+        report.add_error(
+            "CNC-U10",
+            "unknown_tool",
+            format!("Tool '{tname}' referenced by 'check_tool' is not declared in 'tools'."),
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            Some("Pass a declared tool name in `check_tool { tool: <tool_name>, mode: breakage }`."),
+        );
+    }
+    if let Some(mv) = op.fields.get("mode") {
+        if let Some(m) = mv.as_str() {
+            if !matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "breakage" | "length" | "radius" | "length_and_radius"
+            ) {
+                report.add_error(
+                    "CNC-M16",
+                    "invalid_check_tool_mode",
+                    format!(
+                        "Unknown check_tool mode '{m}'. Expected 'breakage', 'length', 'radius', or 'length_and_radius'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
+        } else {
+            report.add_error(
+                "CNC-M16",
+                "invalid_check_tool_mode",
+                "check_tool.mode must be one of 'breakage', 'length', 'radius', or 'length_and_radius'.",
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                None,
+            );
+        }
+    }
+    if let Some(tv) = op.fields.get("tol") {
+        check_qty_unit_and_sign(
+            tv,
+            &[Dimension::Length],
+            SignRule::Positive,
+            "check_tool.tol",
+            Some(op.span),
+            Some(s_title),
+            Some(st_title),
+            report,
+        );
+    }
+}
+
+fn validate_mill_comp_mode_op(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    if let Some(cm_val) = op.fields.get("comp_mode") {
+        if let Err(bad) = parse_mill_comp_mode(Some(cm_val)) {
+            report.add_error(
+                "CNC-M15",
+                "invalid_comp_mode",
+                format!(
+                    "Operation '{}' has unknown comp_mode '{bad}'. Expected 'cam', 'wear', or 'controller'.",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Set comp_mode to 'cam' (default, G40), 'wear' (G41/G42 with D=0.000 start), or 'controller' (nominal contour with G41/G42 Dnn)."),
+            );
+        }
+    }
+    if resolve_mill_comp_mode(op, tool) == MillCompMode::Controller {
+        let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+        let tr = tdia * 0.5;
+        if let Some(li) = q_val(op.fields.get("lead_in"), &[Dimension::Length]) {
+            if tr > 1e-6 && li <= tr + 1e-6 {
+                report.add_error(
+                    "CNC-M15",
+                    "controller_crc_lead_in_too_small",
+                    format!(
+                        "Operation '{}' with comp_mode: 'controller' has lead_in ({li:.2}mm) <= cutter radius ({tr:.2}mm) — controller G41/G42 ramp-on will alarm or gouge.",
+                        op.kind
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some(&format!(
+                        "Increase lead_in above {:.2}mm (recommended >= {:.2}mm), or omit lead_in to let ClearNC auto-generate a safe linear lead-in.",
+                        tr,
+                        tr + 1.5
+                    )),
+                );
+            }
+        }
+    }
+}
+
 fn validate_mill5(
     prog: &ExpandedProgram,
     machine: Option<&crate::machines::MachineProfile>,
@@ -7882,7 +8284,53 @@ fn validate_mill5(
                     validate_mill5_tilted_travel_envelope(prog, setup, wp, machine, s_title, st_title, report);
                 }
 
-                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "dwell") {
+                if op.kind == "check_tool" {
+                    validate_mill_check_tool_op(op, prog, s_title, st_title, report);
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-5X14",
+                                        "mill5_locate_datum_probe_tool",
+                                        format!("locate_datum probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-5X14",
+                                            "mill5_locate_datum_probe_tool",
+                                            format!(
+                                                "locate_datum probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tv) = op.fields.get("tol") {
+                        check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "locate_datum.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    continue;
+                }
+
+                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "dwell") {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
                 }
@@ -7902,6 +8350,9 @@ fn validate_mill5(
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
                 validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                    validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
+                }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, None, None, s_title, st_title, report);
                 }
@@ -8074,12 +8525,33 @@ fn validate_mill5(
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
                 if op.kind == "drill" {
+                    if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
+                        report.add_error(
+                            "CNC-M16",
+                            "invalid_depth_ref",
+                            format!(
+                                "Operation 'drill' has unknown depth_ref '{bad}'. Expected 'full_dia' or 'tip'."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use 'depth_ref: full_dia' (adds drill point cone height) or 'depth_ref: tip' (exact tip depth)."),
+                        );
+                    }
                     let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
                     let tip_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(118.0);
+                    let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                    let eff_tip_depth = if tool_type == "twist_drill"
+                        && resolve_explicit_depth_ref(op, tool) == Some(LatheDepthRef::FullDia)
+                    {
+                        cut_depth + drill_point_cone_height_mm(tdia, tip_angle)
+                    } else {
+                        cut_depth
+                    };
                     for (x, y) in resolve_op_points(op, prog) {
                         drilled_holes.insert(
                             (wp_key.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64),
-                            (tdia, cut_depth, tip_angle),
+                            (tdia, eff_tip_depth, tip_angle),
                         );
                     }
                 } else if op.kind == "tap" {
