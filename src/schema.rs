@@ -1018,6 +1018,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("vc_max", "m/min", false, Some("300 m/min"), "300 m/min", "Optional manufacturer maximum cutting speed", &[]),
                 p("wiper", "bool", false, Some("false"), "false", "Set true for wiper turning inserts rated for higher finishing feed per rev", &["false", "true"]),
                 p("high_feed", "bool", false, Some("false"), "false", "Set true for specialty high-feed cutters/inserts", &["false", "true"]),
+                p("referenced", "bool", false, Some("true"), "false", "Whether this tool is already referenced in the controller offset table; set false (per tool or at top of tools { referenced: false }) to auto-generate a companion one-time Tool Setup G-code program", &["false", "true"]),
             ],
         ),
         op(

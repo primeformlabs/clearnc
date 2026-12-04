@@ -4,44 +4,44 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.2';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.3';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.18.2';
+} from './clearnc-schema.js?v=0.18.3';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.18.2';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.18.2';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.2';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.2';
+} from './clearnc-highlighter.js?v=0.18.3';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.18.3';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.3';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.3';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.18.2';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.2';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.2';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.2';
+} from './clearnc-workspace.js?v=0.18.3';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.3';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.3';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.3';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.18.2';
+} from './clearnc-tooling-ui.js?v=0.18.3';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.18.2';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.2';
+} from './clearnc-health.js?v=0.18.3';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.3';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.18.2';
+} from './clearnc-orienter.js?v=0.18.3';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -533,11 +533,15 @@ export class ClearNCStudioElement extends HTMLElement {
       }
 
       // Ensure selected G-code setup key is valid
+      const hasToolSetup = Boolean(compJson?.tool_setup_gcode);
       if (compJson?.gcode && typeof compJson.gcode === 'object') {
         const keys = Object.keys(compJson.gcode);
-        if (!this._selectedGcodeSetup || !keys.includes(this._selectedGcodeSetup)) {
+        const validKeys = hasToolSetup ? [...keys, 'tool_setup'] : keys;
+        if (!this._selectedGcodeSetup || !validKeys.includes(this._selectedGcodeSetup)) {
           this._selectedGcodeSetup = keys[0] || null;
         }
+      } else if (hasToolSetup && this._selectedGcodeSetup === 'tool_setup') {
+        this._selectedGcodeSetup = 'tool_setup';
       } else {
         this._selectedGcodeSetup = null;
       }
@@ -636,7 +640,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.2 Release Notes">v0.18.2</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.3 Release Notes">v0.18.3</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -2835,6 +2839,9 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _getActiveGcodeString() {
+    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
+      return this.lastCompile.tool_setup_gcode;
+    }
     const gc = this.lastCompile?.gcode;
     if (!gc) return '';
     if (typeof gc === 'string') return gc;
@@ -2845,6 +2852,9 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _getActiveGcodeProgramKey() {
+    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
+      return 'tool_setup';
+    }
     const gc = this.lastCompile?.gcode;
     if (!gc) return 'main';
     if (typeof gc === 'string') return 'main';
@@ -2872,6 +2882,16 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _renderGcodeVerificationBanner(gv) {
     if (!this.gcVerifyBannerEl) return;
+    if (this._selectedGcodeSetup === 'tool_setup' && this.lastCompile?.tool_setup_gcode) {
+      this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
+      this.gcVerifyBannerEl.innerHTML = `
+        <div class="gc-verify-head">
+          <span>&#9881; One-Time Tool Setup Program (Unreferenced Tools)</span>
+          <span class="gc-verify-meta">Run once at job setup to teach offsets at safe home &middot; then load the main production program</span>
+        </div>
+      `;
+      return;
+    }
     if (!gv) {
       this.gcVerifyBannerEl.className = 'gc-verify-banner';
       this.gcVerifyBannerEl.innerHTML = '';
@@ -2960,19 +2980,37 @@ export class ClearNCStudioElement extends HTMLElement {
         .map((i) => i.program_key)
     );
 
-    // Setup switcher buttons for multi-setup mill_3axis programs
+    // Setup switcher buttons for multi-setup programs and/or companion one-time Tool Setup program
+    const hasToolSetup = Boolean(this.lastCompile?.tool_setup_gcode);
     if (typeof gc === 'object') {
       const keys = Object.keys(gc);
-      this.setupSwitcherEl.innerHTML = keys
+      const setupBtns = keys
         .map((k) => {
           const active = k === this._selectedGcodeSetup ? 'active' : '';
           const errCls = failedKeys.has(k) ? 'has-gc-error' : '';
           return `<button type="button" class="setup-switch-btn ${active} ${errCls}" data-gc-setup="${escapeHtml(k)}">${escapeHtml(k)}${failedKeys.has(k) ? ' !' : ''}</button>`;
         })
         .join('');
+      const toolSetupBtn = hasToolSetup
+        ? `<button type="button" class="setup-switch-btn ${this._selectedGcodeSetup === 'tool_setup' ? 'active' : ''}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)</button>`
+        : '';
+      this.setupSwitcherEl.innerHTML = setupBtns + toolSetupBtn;
       this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
         btn.addEventListener('click', () => {
           this._selectedGcodeSetup = btn.dataset.gcSetup;
+          this._renderGcode();
+        });
+      });
+    } else if (hasToolSetup) {
+      const mainLabel = escapeHtml(this.lastCompile?.controller || 'production');
+      const mainActive = this._selectedGcodeSetup !== 'tool_setup' ? 'active' : '';
+      const setupActive = this._selectedGcodeSetup === 'tool_setup' ? 'active' : '';
+      this.setupSwitcherEl.innerHTML =
+        `<button type="button" class="setup-switch-btn ${mainActive}" data-gc-setup="">Production (${mainLabel})</button>` +
+        `<button type="button" class="setup-switch-btn ${setupActive}" data-gc-setup="tool_setup" title="One-time Tool Touch-Off Setup Program — run once before production">Tool Setup (One-Time)</button>`;
+      this.setupSwitcherEl.querySelectorAll('[data-gc-setup]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this._selectedGcodeSetup = btn.dataset.gcSetup || null;
           this._renderGcode();
         });
       });
@@ -3770,7 +3808,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.18.2';
+      : 'v0.18.3';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     openReviewSubmitModal(this.shadowRoot, {

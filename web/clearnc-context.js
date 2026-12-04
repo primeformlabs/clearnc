@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.18.2';
+} from './clearnc-schema.js?v=0.18.3';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -145,6 +145,7 @@ function getToolFieldsForType(toolType, flavor) {
   const base = [
     { name: 'type', defaultVal: isLathe ? 'od_turn' : 'flat_end_mill', required: true, desc: 'Tool category / geometry type', triggerValues: true },
     { name: isLathe ? 'station' : 'pocket', defaultVal: '1', required: false, desc: isLathe ? 'Turret station number' : 'ATC magazine pocket number' },
+    { name: 'referenced', defaultVal: 'false', required: false, desc: 'Set false if tool offset is not yet taught on machine (auto-generates a one-time Tool Setup G-code program)', triggerValues: true },
   ];
 
   if (toolType === 'od_thread' || toolType === 'id_thread') {
@@ -1431,12 +1432,19 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         { v: '6', desc: 'Quadrant 6 — Neutral ID grooving/threading' },
       ].map((q) => ({ kind: 'choice', name: q.v, badge: 'ISO tip', description: q.desc }));
     }
-    if (key === 'nose_comp' || key === 'center_cutting') {
-      return ['true', 'false'].map((v) => ({
+    if (key === 'nose_comp' || key === 'center_cutting' || key === 'referenced') {
+      return ['false', 'true'].map((v) => ({
         kind: 'choice',
         name: v,
         badge: 'bool',
-        description: key === 'nose_comp' ? `G40 imaginary-tip nose compensation: ${v}` : `Center-cutting plunge capable: ${v}`,
+        description:
+          key === 'referenced'
+            ? (v === 'false'
+                ? 'Unreferenced tool — auto-generate companion one-time Tool Setup G-code program'
+                : 'Tool offset is already taught in the controller (default)')
+            : key === 'nose_comp'
+              ? `G40 imaginary-tip nose compensation: ${v}`
+              : `Center-cutting plunge capable: ${v}`,
       }));
     }
     if (key === 'ref_edge') {
@@ -2006,25 +2014,40 @@ export function getCompletionsAtCaret(source, caret, schema, programCtx, { force
 
   // 9. Tools block
   else if (activeFrame.kind === 'tools') {
-    title = 'Declare Tool';
-    items = [
-      {
-        kind: 'snippet',
-        name: 'tool',
-        badge: 'block',
-        insertText: flavor === 'lathe'
-          ? 'tool od_finish {\n  type: od_turn\n  nose_rad: 0.4mm\n  hand: right\n}'
-          : 'tool endmill_10 {\n  type: flat_end_mill\n  dia: 10mm\n  flute_len: 25mm\n  reach: 38mm\n  center_cutting: true\n}',
-        description: 'Declare a new cutting tool or touch probe',
-      },
-      ...(flavor !== 'lathe' ? [{
-        kind: 'snippet',
-        name: 'tool probe_3d',
-        badge: 'probe',
-        insertText: 'tool probe_3d {\n  type: touch_probe\n  dia: 6mm\n  reach: 50mm\n}',
-        description: 'Declare a 3D ruby-tip spindle touch probe',
-      }] : []),
-    ];
+    if (mode === 'value' && activeKey === 'referenced') {
+      title = 'tools › referenced';
+      items = [
+        { kind: 'choice', name: 'false', badge: 'setup', description: 'Mark all tools in this block unreferenced — auto-generates a companion one-time Tool Setup G-code program' },
+        { kind: 'choice', name: 'true', badge: 'default', description: 'All tools already have geometry offsets taught in the controller (default)' },
+      ];
+    } else {
+      title = 'Declare Tool';
+      items = [
+        {
+          kind: 'snippet',
+          name: 'referenced',
+          badge: 'setup',
+          insertText: 'referenced: false',
+          description: 'Mark all tools unreferenced so ClearNC auto-generates a one-time Tool Setup G-code program (override per tool with referenced: true)',
+        },
+        {
+          kind: 'snippet',
+          name: 'tool',
+          badge: 'block',
+          insertText: flavor === 'lathe'
+            ? 'tool od_finish {\n  type: od_turn\n  nose_rad: 0.4mm\n  hand: right\n}'
+            : 'tool endmill_10 {\n  type: flat_end_mill\n  dia: 10mm\n  flute_len: 25mm\n  reach: 38mm\n  center_cutting: true\n}',
+          description: 'Declare a new cutting tool or touch probe',
+        },
+        ...(flavor !== 'lathe' ? [{
+          kind: 'snippet',
+          name: 'tool probe_3d',
+          badge: 'probe',
+          insertText: 'tool probe_3d {\n  type: touch_probe\n  dia: 6mm\n  reach: 50mm\n}',
+          description: 'Declare a 3D ruby-tip spindle touch probe',
+        }] : []),
+      ];
+    }
   }
 
   // 10. Single Tool block

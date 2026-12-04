@@ -291,7 +291,20 @@ impl Parser {
     fn parse_tools(&mut self, out: &mut Vec<ToolDecl>) -> Result<(), ParseError> {
         self.expect_ident("tools")?;
         self.expect(TokenKind::LBrace)?;
+        let start_idx = out.len();
+        let mut default_referenced: Option<Expr> = None;
         while self.match_kind(TokenKind::RBrace).is_none() {
+            if self.peek(0).kind == TokenKind::Ident
+                && self.peek(0).value == "referenced"
+                && self.peek(1).kind == TokenKind::Colon
+            {
+                let _ = self.advance();
+                self.expect(TokenKind::Colon)?;
+                default_referenced = Some(self.parse_expr()?);
+                self.match_kind(TokenKind::Comma);
+                self.match_kind(TokenKind::Semi);
+                continue;
+            }
             let t = self.expect_ident("tool")?;
             let name = self.expect(TokenKind::Ident)?.value;
             if out.iter().any(|existing| existing.name == name) {
@@ -306,6 +319,13 @@ impl Parser {
                 fields,
                 span: t.span,
             });
+        }
+        if let Some(def_ref) = default_referenced {
+            for td in &mut out[start_idx..] {
+                if !td.fields.iter().any(|(k, _)| k == "referenced") {
+                    td.fields.push(("referenced".to_string(), def_ref.clone()));
+                }
+            }
         }
         Ok(())
     }

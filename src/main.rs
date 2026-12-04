@@ -254,6 +254,9 @@ fn main() -> ExitCode {
                 }
                 None => {}
             }
+            if let Some(setup_nc) = res.tool_setup_gcode {
+                println!("=== tool_setup ===\n{setup_nc}");
+            }
             ExitCode::SUCCESS
         }
         "inspect" => {

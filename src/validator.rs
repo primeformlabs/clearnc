@@ -97,6 +97,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
+    "referenced",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -1830,6 +1831,19 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
     for tname in tool_names {
         let tf = &prog.tools[tname];
         check_unknown_keys(tf, TOOL_ALLOWED_KEYS, &format!("tool '{tname}'"), None, None, None, report);
+        if let Some(rv) = tf.get("referenced") {
+            if rv.as_bool().is_none() {
+                report.add_error(
+                    "CNC-T12",
+                    "invalid_tool_referenced",
+                    format!("Tool '{tname}'.referenced must be a boolean ('true' or 'false')."),
+                    None,
+                    None,
+                    None,
+                    Some("Set referenced: false to generate a one-time tool touch-off setup program, or referenced: true (default) if offsets are already set."),
+                );
+            }
+        }
         match tf.get("type").and_then(EvalVal::as_str) {
             Some(tt) if KNOWN_TOOL_TYPES.contains(&tt) => {}
             Some(other) => {

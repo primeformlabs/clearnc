@@ -25,6 +25,7 @@ pub mod post_lathe;
 pub mod post_mill3;
 pub mod post_mill5;
 pub mod post_millturn;
+pub mod post_tool_setup;
 pub mod pretty;
 pub mod process_health;
 pub mod schema;
@@ -101,6 +102,8 @@ pub struct CompileResult {
     pub validation: ValidationReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gcode: Option<CompiledGcode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_setup_gcode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_map: Option<SourceMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,7 @@ pub fn compile_program_with_config_and_pickup(
             estimated_cycle_seconds: None,
             validation: report,
             gcode: None,
+            tool_setup_gcode: None,
             source_map: None,
             motion_plan: None,
             simulation: None,
@@ -456,6 +460,7 @@ fn compile_expanded(
                     estimated_cycle_seconds: Some(est),
                     validation: report,
                     gcode: None,
+                    tool_setup_gcode: None,
                     source_map: None,
                     motion_plan: Some(plan),
                     simulation: sim,
@@ -499,6 +504,14 @@ fn compile_expanded(
                         gc_verify.append_diagnostics(&mut report);
                     }
                     let ok = report.ok() && gc_verify.ok;
+                    let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        options.program_number.unwrap_or(5001),
+                        mode,
+                    );
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -507,6 +520,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: Some(gcode),
+                        tool_setup_gcode,
                         source_map: Some(smap),
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -525,6 +539,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: None,
+                        tool_setup_gcode: None,
                         source_map: None,
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -570,6 +585,7 @@ fn compile_expanded(
                     estimated_cycle_seconds: Some(est),
                     validation: report,
                     gcode: None,
+                    tool_setup_gcode: None,
                     source_map: None,
                     motion_plan: Some(plan),
                     simulation: sim,
@@ -601,6 +617,14 @@ fn compile_expanded(
                         gc_verify.append_diagnostics(&mut report);
                     }
                     let ok = report.ok() && gc_verify.ok;
+                    let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        options.program_number.unwrap_or(1001),
+                        mode,
+                    );
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -609,6 +633,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: Some(gcode),
+                        tool_setup_gcode,
                         source_map: Some(smap),
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -627,6 +652,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: None,
+                        tool_setup_gcode: None,
                         source_map: None,
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -672,6 +698,7 @@ fn compile_expanded(
                     estimated_cycle_seconds: Some(est),
                     validation: report,
                     gcode: None,
+                    tool_setup_gcode: None,
                     source_map: None,
                     motion_plan: Some(plan),
                     simulation: sim,
@@ -702,6 +729,14 @@ fn compile_expanded(
                         gc_verify.append_diagnostics(&mut report);
                     }
                     let ok = report.ok() && gc_verify.ok;
+                    let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        options.program_number.unwrap_or(5001),
+                        mode,
+                    );
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -710,6 +745,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: Some(gcode),
+                        tool_setup_gcode,
                         source_map: Some(smap),
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -728,6 +764,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: None,
+                        tool_setup_gcode: None,
                         source_map: None,
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -772,6 +809,7 @@ fn compile_expanded(
                     estimated_cycle_seconds: Some(est),
                     validation: report,
                     gcode: None,
+                    tool_setup_gcode: None,
                     source_map: None,
                     motion_plan: Some(plan),
                     simulation: sim,
@@ -802,6 +840,14 @@ fn compile_expanded(
                         gc_verify.append_diagnostics(&mut report);
                     }
                     let ok = report.ok() && gc_verify.ok;
+                    let tool_setup_gcode = post_tool_setup::generate_tool_setup_gcode(
+                        &optimized,
+                        &plan,
+                        ctrl,
+                        options.tooling_map.as_ref(),
+                        options.program_number.unwrap_or(6001),
+                        mode,
+                    );
                     CompileResult {
                         ok,
                         program_name: Some(optimized.name),
@@ -810,6 +856,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: Some(gcode),
+                        tool_setup_gcode,
                         source_map: Some(smap),
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -828,6 +875,7 @@ fn compile_expanded(
                         estimated_cycle_seconds: Some(est),
                         validation: report,
                         gcode: None,
+                        tool_setup_gcode: None,
                         source_map: None,
                         motion_plan: Some(plan),
                         simulation: sim,
@@ -850,6 +898,7 @@ fn compile_expanded(
                 estimated_cycle_seconds: None,
                 validation: report,
                 gcode: None,
+                tool_setup_gcode: None,
                 source_map: None,
                 motion_plan: None,
                 simulation: None,

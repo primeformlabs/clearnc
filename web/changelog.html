@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.2</span>
+        <span class="brand-tag">v0.18.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.2
+            Release Notes &middot; ClearNC v0.18.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 24 of 24 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 25 of 25 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.18.2 (LATEST): Cumulative Multi-Setup Remaining-Stock Work Shift (G52/TRANS) & Configurable Inter-Setup Pause (m00/m01/none) ===== -->
-          <article id="v0.18.2" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.18.3 (LATEST): One-Time Tool Setup G-Code Program for Unreferenced Tools ===== -->
+          <article id="v0.18.3" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.3" target="_blank" rel="noopener noreferrer">v0.18.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Automatic Companion Tool Touch-Off Program</span>
+                  <h2>One-Time Tool Setup G-Code Program for Unreferenced Tools (Manual Touch-Off &amp; Tool-Setter Support)</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>One-Line Unreferenced Tool Declaration:</strong> Declare <code>referenced: false</code> once at the top of a <code>tools</code> block (with optional per-tool <code>referenced: true</code> overrides) or on individual tools &mdash; no manual referencing steps to write.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Companion One-Time Tool Setup Program:</strong> ClearNC automatically outputs a separate, crash-safe Tool Setup G-code program alongside the clean production program across Lathe, Mill-Turn, 3-Axis, and 5-Axis controllers (Syntec, Fanuc, Haas, Siemens, Okuma, Mitsubishi, Brother, Mazak). All indexing happens at safe machine home with zero rapid approaches toward stock.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Automatic Tool-Specific Touch-Off Procedures:</strong> Infers the exact manual touch-off sequence per tool type &mdash; OD turning/threading micrometer skim &amp; tip quadrant, ID boring/grooving pre-bore touch-off, blade <code>front_edge</code>/<code>back_edge</code>/<code>center</code> touch-off, centerline drill tip touch-off, and mill <code>H</code> length / <code>D</code> compensation guidance &mdash; and automatically emits native tool-setter cycles when Probe mode is active.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>ClearNC Studio One-Click Switcher &amp; Download:</strong> Studio automatically surfaces a <strong>Tool Setup (One-Time)</strong> tab next to the production G-code with dedicated copy and download (<code>_tool_setup</code>) actions, plus schema autocomplete for <code>referenced</code>.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Cross-Dialect &amp; Zero-Regression Proof:</strong> Verified across Syntec, Fanuc, Haas, Siemens, Okuma, Mitsubishi, and Brother dialects, Probe vs. Manual modes, and full regression + WASM checks (55/55 machines, 16/16 examples).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.2: Cumulative Multi-Setup Remaining-Stock Work Shift (G52/TRANS) & Configurable Inter-Setup Pause (m00/m01/none) ===== -->
+          <article id="v0.18.2" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.2" target="_blank" rel="noopener noreferrer">v0.18.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Part Bar Work Shift + Continuous Run Control</span>
+                  <span class="release-kicker">Multi-Part Bar Work Shift + Continuous Run Control</span>
                   <h2>Cumulative Remaining-Stock Work Shifts Across 3+ Chained Setups &amp; Configurable Inter-Setup Pause Modes</h2>
                 </div>
               </div>
