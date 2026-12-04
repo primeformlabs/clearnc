@@ -280,11 +280,16 @@ fn replay_and_verify_mill_setup(
         .unwrap_or_else(|| "+Z".into());
     let flip_arcs = opts.flip_arcs_on_neg_z && orientation.trim() == "-Z";
 
+    // Half the stock's extent along this setup's own X/Y (a side setup sees a different face).
+    let setup_rot = crate::motion::resolve_setup_orientations(&prog.setups)
+        .get(setup_idx.saturating_sub(1))
+        .map_or(crate::motion::MAT3I_IDENTITY, |o| o.rot);
     let stock_half_xy: Option<(f64, f64)> = match prog.stock.get("size") {
-        Some(EvalVal::Tuple(t)) if t.len() == 3 => Some((
-            t[0].as_qty().map(|q| q.value / 2.0).unwrap_or(50.0),
-            t[1].as_qty().map(|q| q.value / 2.0).unwrap_or(50.0),
-        )),
+        Some(EvalVal::Tuple(t)) if t.len() == 3 => {
+            let d = |i: usize| t[i].as_qty().map(|q| q.value).unwrap_or(100.0);
+            let (lx, ly, _) = crate::motion::setup_local_extents(setup_rot, (d(0), d(1), d(2)));
+            Some((lx / 2.0, ly / 2.0))
+        }
         _ => None,
     };
 

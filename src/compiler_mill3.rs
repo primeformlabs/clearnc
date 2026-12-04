@@ -62,7 +62,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
     let has_probe = pickup_mode == PickupMode::Probe;
     let is_guided = pickup_mode == PickupMode::GuidedMacro;
     let uses_phase3_ref = program_uses_mill_referencing(prog);
-    let (sx, sy, _) = stock_xyz(&prog.stock);
+    let stock_dims = stock_xyz(&prog.stock);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
@@ -88,6 +88,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             .map(|o| o.rot)
             .unwrap_or(crate::motion::MAT3I_IDENTITY);
         let cur_rot_inv = crate::motion::mat3i_transpose(cur_rot);
+        // Stock extents along this setup's own X/Y (face_mill passes, datum pickup positions, stock
+        // roughing offsets): on a side setup they are not the Op 1 X/Y.
+        let (sx, sy, _) = crate::motion::setup_local_extents(cur_rot, stock_dims);
 
         let mut setup_work_offset = setup
             .datum

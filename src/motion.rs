@@ -530,6 +530,15 @@ pub fn flip_rotation_matrix(raw_flip: &str) -> Mat3i {
     }
 }
 
+/// Extents `(x, y, z)` of an axis-aligned block of size `dims` (Op 1 part frame) as a setup with
+/// orientation `rot` (setup-local -> part, see [`flip_rotation_matrix`]) sees it. A block stood on
+/// its side has its long edge along the setup's X, not the Op 1 X.
+pub fn setup_local_extents(rot: Mat3i, dims: (f64, f64, f64)) -> (f64, f64, f64) {
+    let d = [dims.0, dims.1, dims.2];
+    let along = |i: usize| (0..3).map(|j| f64::from(rot[j][i]).abs() * d[j]).sum::<f64>();
+    (along(0), along(1), along(2))
+}
+
 #[inline]
 pub fn mat3i_mul(a: Mat3i, b: Mat3i) -> Mat3i {
     let mut out = [[0i8; 3]; 3];

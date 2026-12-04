@@ -3386,6 +3386,13 @@ fn simulate_mill_setup(
             .and_then(|tf| {
                 q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
                     .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+                    // A tap given only `spec: "M6x1"` is a 6 mm tool, not the 10 mm fallback.
+                    .or_else(|| {
+                        tf.get("spec")
+                            .and_then(EvalVal::as_str)
+                            .and_then(crate::validator::parse_iso_metric)
+                            .map(|(d, _)| d)
+                    })
             })
             .unwrap_or(10.0);
         let eff_cut_dia = if tool_fields.and_then(|tf| tf.get("type")).and_then(EvalVal::as_str) == Some("center_drill") {
