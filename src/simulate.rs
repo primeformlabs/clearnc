@@ -1243,9 +1243,12 @@ fn simulate_lathe_setup(
         && (sm.flipped || crate::validator::lathe_setup_flipped(exp_setup));
     let flip_len: Option<f64> = if let Some((prev_exp_setup, prev_state)) = eff_prev_lathe {
         if flipped {
-            crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
+            // What the program declares, then the part the previous setup actually carried, and
+            // only then the stock/stick-out guess (which always answers, so it must come last).
+            crate::validator::infer_lathe_flip_length_declared(prog, prev_exp_setup, exp_setup)
                 .or_else(|| prev_state.part_off_z.map(|pz| (-pz - setup_face_alw).max(0.5)))
                 .or_else(|| prev_state.carried_part_len.map(|pl| (pl - setup_face_alw).max(0.5)))
+                .or_else(|| crate::validator::lathe_flip_length_fallback(prog, prev_exp_setup, exp_setup))
                 .or_else(|| Some(((-prev_state.z_min) - setup_face_alw).max(0.5)))
         } else {
             None
@@ -1349,8 +1352,15 @@ fn simulate_lathe_setup(
                 }
             };
             let zm_fin = zm.min(-gl);
-            let jfz_inferred = zm_fin + gl;
-            (zm_fin, gl, None, (-jfz_inferred).max(0.0))
+            if declared_grip_len.is_some() {
+                // The blank's far end (z = -clen) sits `gl` deep in the jaws: check against that
+                // jaw face instead of skipping the chuck collision check.
+                let jfz = (gl - clen).min(0.0);
+                (zm_fin.min(jfz - gl), gl, Some(jfz), (-jfz).max(0.0))
+            } else {
+                let jfz_inferred = zm_fin + gl;
+                (zm_fin, gl, None, (-jfz_inferred).max(0.0))
+            }
         }
     } else if let Some(rem_so) = remaining_stick_out_opt {
         let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
