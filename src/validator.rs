@@ -381,6 +381,27 @@ pub fn validate_program_for_machine(
     });
     let m_ref = resolved_machine.as_ref();
 
+    // Okuma OSP-M has no G52-style local shift that ClearNC posts, so a mill datum shift would be
+    // dropped from the program. Say so here instead of failing later as a G-code mismatch.
+    if prog.flavor == "mill_3axis" && m_ref.is_some_and(|m| m.dialect == crate::machines::ControllerDialect::OkumaOsp) {
+        for setup in &prog.setups {
+            if setup.datum.contains_key("g52_shift") || setup.datum.contains_key("shift") {
+                report.add_error(
+                    "CNC-GC07",
+                    "local_shift_unsupported_dialect",
+                    format!(
+                        "Setup '{}' declares a datum shift (G52), which the Okuma OSP-M post cannot emit.",
+                        setup.title
+                    ),
+                    Some(setup.span),
+                    Some(&setup.title),
+                    None,
+                    Some("Put the shift into the setup's work offset (G15 H<n>) instead of `g52_shift`."),
+                );
+            }
+        }
+    }
+
     if prog.flavor == "lathe" {
         validate_lathe(prog, m_ref, report);
     } else if prog.flavor == "mill_5axis" {
