@@ -397,8 +397,9 @@ pub fn normalize_flip_mode(raw: &str) -> Option<&'static str> {
         "flip_left_to_right" | "180deg_about_y" | "flip_180_y" => Some("flip_left_to_right"),
         "stand_right_up" | "-90deg_about_y" => Some("stand_right_up"),
         "stand_left_up" | "90deg_about_y" | "+90deg_about_y" => Some("stand_left_up"),
-        "stand_front_up" | "90deg_about_x" | "+90deg_about_x" => Some("stand_front_up"),
-        "stand_back_up" | "-90deg_about_x" => Some("stand_back_up"),
+        // Right-hand rule, like the Y and Z aliases: +90 deg about X lifts +Y (the back) to +Z.
+        "stand_front_up" | "-90deg_about_x" => Some("stand_front_up"),
+        "stand_back_up" | "90deg_about_x" | "+90deg_about_x" => Some("stand_back_up"),
         "turn_90_cw" | "-90deg_about_z" => Some("turn_90_cw"),
         "turn_90_ccw" | "90deg_about_z" | "+90deg_about_z" | "rotate_90_z" => Some("turn_90_ccw"),
         "turn_180" | "180deg_about_z" | "flip_180_z" => Some("turn_180"),
