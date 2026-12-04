@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.4" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.3</span>
+        <span class="brand-tag">v0.18.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.3
+            Release Notes &middot; ClearNC v0.18.4
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 25 of 25 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 26 of 26 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.18.3 (LATEST): One-Time Tool Setup G-Code Program for Unreferenced Tools ===== -->
-          <article id="v0.18.3" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.4 (LATEST): Machinist-Grade Skim-Cut & Centerline Tool Setup Guidance ===== -->
+          <article id="v0.18.4" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.4" target="_blank" rel="noopener noreferrer">v0.18.4</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Skim-Cut &amp; Centerline Setup Guidance</span>
+                  <h2>Machinist-Grade Skim-Cut, Single-Axis Retract &amp; Centerline Guidance in One-Time Tool Setup G-Code</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Skim-Cut &amp; Single-Axis Retract Instructions:</strong> Lathe turning and boring tool setup prompts now instruct operators to skim-cut face and OD/ID with explicit single-axis retract warnings (<code>RETRACT X ONLY - DO NOT MOVE Z</code> / <code>RETRACT Z ONLY - DO NOT MOVE X</code>) before measuring with a micrometer or bore mic.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Exact G40 vs. G41/G42 Geometry Alignment:</strong> Tool setup prompts now align automatically with the production referencing contract &mdash; specifying <code>SET R=0.00</code> in default CAM <code>G40</code> mode and <code>SET R=&lt;nose_rad&gt;</code> when controller <code>G41/G42</code> compensation is active.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Clear Centerline &amp; Threading Tip Guidance:</strong> Drills and taps explicitly note that turret bores sit on spindle centerline (<code>NO OD TOUCH NEEDED -&gt; SET X=0.000</code>), threading tools protect the 60&deg; tip with 0.05&nbsp;mm feeler touch-off + gauge wear dial-in, and all comments are formatted cleanly for compact CNC controller screens.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Full Dialect &amp; WASM Verification:</strong> Verified across all lathe and milling controller dialects and WebAssembly Studio bundle (55/55 machines, 16/16 examples, 0 errors, 0 crashes, 0 gouges).</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.3: One-Time Tool Setup G-Code Program for Unreferenced Tools ===== -->
+          <article id="v0.18.3" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.3" target="_blank" rel="noopener noreferrer">v0.18.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Automatic Companion Tool Touch-Off Program</span>
+                  <span class="release-kicker">Automatic Companion Tool Touch-Off Program</span>
                   <h2>One-Time Tool Setup G-Code Program for Unreferenced Tools (Manual Touch-Off &amp; Tool-Setter Support)</h2>
                 </div>
               </div>

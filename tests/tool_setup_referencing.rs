@@ -58,9 +58,23 @@ setup "Op 1" {
         // od_f was explicitly marked referenced: true, so it must NOT appear in the setup program
         assert!(!setup_nc.contains("OD_F"), "ctrl={ctrl} must skip referenced: true tool od_f:\n{setup_nc}");
         // Tool-specific automatically inferred procedures
-        assert!(setup_nc.contains("OD_R") && setup_nc.contains("MICROMETER"), "ctrl={ctrl} missing OD turn touch-off:\n{setup_nc}");
-        assert!(setup_nc.contains("D10") && setup_nc.contains("ALWAYS TOUCH DRILL TIP"), "ctrl={ctrl} missing centerline drill tip instruction:\n{setup_nc}");
-        assert!(setup_nc.contains("CUTOFF") && setup_nc.contains("BACK EDGE OF 3.00MM BLADE"), "ctrl={ctrl} missing back_edge blade instruction:\n{setup_nc}");
+        assert!(
+            setup_nc.contains("OD_R")
+                && setup_nc.contains("RETRACT X ONLY - DO NOT MOVE Z")
+                && setup_nc.contains("RETRACT Z ONLY - DO NOT MOVE X")
+                && setup_nc.contains("CAM G40 MODE -> SET R=0.00"),
+            "ctrl={ctrl} missing OD turn skim-cut + CAM G40 R=0 instructions:\n{setup_nc}"
+        );
+        assert!(
+            setup_nc.contains("D10")
+                && setup_nc.contains("NO OD TOUCH NEEDED - TURRET BORE IS ON SPINDLE CENTERLINE")
+                && setup_nc.contains("ALWAYS TOUCH DRILL TIP"),
+            "ctrl={ctrl} missing centerline drill instruction:\n{setup_nc}"
+        );
+        assert!(
+            setup_nc.contains("CUTOFF") && setup_nc.contains("BACK EDGE OF 3.00MM BLADE"),
+            "ctrl={ctrl} missing back_edge blade instruction:\n{setup_nc}"
+        );
         assert_eq!(setup_nc.matches("M00").count(), 3, "ctrl={ctrl} expected 3 M00 stops (one per unreferenced tool):\n{setup_nc}");
         if forbid_paren {
             assert!(!setup_nc.contains('(') && !setup_nc.contains(')'), "Siemens setup program must never contain parentheses:\n{setup_nc}");
