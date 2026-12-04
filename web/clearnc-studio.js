@@ -166,10 +166,22 @@ export class ClearNCStudioElement extends HTMLElement {
     this.lastSimulation = null;
     this.lastOptimization = null;
     this._lastCompileError = null;
+    this._lastDiagnostics = [];
+    this._lastGouges = [];
     this.selectedTrace = null; // TraceEntry or { setup_index, step_index, source_line, ... }
     this.programCtx = extractProgramContext('');
     this._debounceTimer = null;
+    this._typingDebounceMs = 500;
     this._reqSeq = 0;
+    this._compileState = 'idle'; // 'idle' | 'pending' | 'compiling'
+    this._dirtyPanels = {
+      visualize: false,
+      timeline: false,
+      health: false,
+      gcode: false,
+      diagnostics: false,
+    };
+    this._pendingVisualizerJump = null;
 
     this._renderShell();
   }
@@ -226,6 +238,8 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   disconnectedCallback() {
+    clearTimeout(this._debounceTimer);
+    this._debounceTimer = null;
     if (this._onBeforeUnload) {
       window.removeEventListener('beforeunload', this._onBeforeUnload);
     }
@@ -353,7 +367,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.editor.setHighlightRange(null);
     this._updateProgramHeader();
     this._syncControllerDropdown();
-    this._renderTimeline();
+    this._updateTimelineBadge();
+    this._renderOrMarkDirty('timeline');
     if (compile) this.compileNow();
   }
 
@@ -378,11 +393,15 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   async compileNow() {
+    if (this._debounceTimer) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
     const seq = ++this._reqSeq;
     const source = this.source;
     const controller = this._getEffectiveController();
 
-    this._setStatus('Checking...', 'is-warn');
+    this._setCompileState('compiling');
 
     try {
       let valJson = null;
@@ -393,8 +412,7 @@ export class ClearNCStudioElement extends HTMLElement {
       const toolOffsets = this._getActiveToolOffsets(source);
 
       if (this._backend === 'wasm') {
-        valJson = await ClearNCWasm.validate({ source });
-        compJson = await ClearNCWasm.compile({
+        const fullRes = await ClearNCWasm.compileFull({
           source,
           controller: controller || null,
           tool_offsets: toolOffsets,
@@ -403,22 +421,12 @@ export class ClearNCStudioElement extends HTMLElement {
           pickup_mode: this._pickupMode,
           has_probe: this._pickupMode === 'probe',
         });
-        if (seq !== this._reqSeq) return;
-        sim = compJson?.simulation || null;
-        opt = compJson?.optimization || null;
-        if (!sim && source.trim()) {
-          try {
-            const simJson = await ClearNCWasm.simulate({
-              source,
-              optimize_tool_changes: this._optimizeToolChanges,
-              resolution: this._resolution,
-              pickup_mode: this._pickupMode,
-              has_probe: this._pickupMode === 'probe',
-            });
-            sim = simJson?.simulation || null;
-            if (!opt && simJson?.optimization) opt = simJson.optimization;
-          } catch (_e) { /* ignore optional simulate error */ }
-        }
+        if (fullRes?.superseded || seq !== this._reqSeq) return;
+        valJson = fullRes?.validate || null;
+        compJson = fullRes?.compile || null;
+        const simJson = fullRes?.simulate || null;
+        sim = compJson?.simulation || simJson?.simulation || null;
+        opt = compJson?.optimization || simJson?.optimization || null;
       } else {
         const [valRes, compRes] = await Promise.all([
           fetch(`${this._apiBase}/api/validate`, {
@@ -475,6 +483,7 @@ export class ClearNCStudioElement extends HTMLElement {
       }
 
       if (seq !== this._reqSeq) return;
+      this._setCompileState('idle');
       this.online = true;
       this._lastCompileError = null;
       this.lastValidate = valJson;
@@ -493,6 +502,10 @@ export class ClearNCStudioElement extends HTMLElement {
       const gouges = Array.isArray(gcVerify?.gouges) ? gcVerify.gouges : [];
       const gougeCount = gcVerify?.part_gouges_total || gouges.length || 0;
       const gcFailed = gcVerify && !gcVerify.ok;
+
+      this._lastDiagnostics = diags;
+      this._lastGouges = gouges;
+      this._pendingVisualizerJump = null;
 
       this.editor.setDiagnostics(diags);
 
@@ -530,15 +543,17 @@ export class ClearNCStudioElement extends HTMLElement {
       }
 
       this._updateProgramHeader();
-      this._updateVisualizeBadge(sim, gougeCount);
       this._renderOptimizationBanner(opt);
-      if (this.visualizer) {
-        this.visualizer.setSimulation(sim, { gouges, diagnostics: diags });
+      this._updateAllTabBadges(sim, gougeCount, diags, compJson?.process_health || null);
+
+      // Lazy panel rendering: mark all 5 output panels dirty, then flush ONLY the
+      // currently visible active tab (skipping all right-hand renders in Code-only layout).
+      this._markAllPanelsDirty();
+      if (this._isRightPaneVisible()) {
+        this._flushActivePanel();
+      } else if (this.visualizer?.playing) {
+        this.visualizer.pause();
       }
-      this._renderTimeline();
-      this._renderHealth(compJson?.process_health || null);
-      this._renderGcode();
-      this._renderDiagnostics(diags);
 
       this.dispatchEvent(
         new CustomEvent('clearnc-compile', {
@@ -549,6 +564,7 @@ export class ClearNCStudioElement extends HTMLElement {
       );
     } catch (err) {
       if (seq !== this._reqSeq) return;
+      this._setCompileState('idle');
       // Safety: immediately clear all stale compiled NC, verification state, and 3D simulation so
       // an operator can never view a stale green "Verified" badge or download stale NC after a failure.
       this.lastValidate = null;
@@ -557,6 +573,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this.lastOptimization = null;
       this._selectedGcodeSetup = null;
       this.selectedTrace = null;
+      this._pendingVisualizerJump = null;
+      this._lastGouges = [];
       this.editor?.setHighlightRange(null);
 
       const isWasmFailure = this._backend === 'wasm';
@@ -573,32 +591,32 @@ export class ClearNCStudioElement extends HTMLElement {
             line: 1,
           },
         ];
+        this._lastDiagnostics = errDiags;
         this._setStatus('Compiler Error', 'is-error');
         this.editor?.setDiagnostics(errDiags);
         this._updateProgramHeader();
-        this._updateVisualizeBadge(null, 0);
         this._renderOptimizationBanner(null);
-        if (this.visualizer) {
-          this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
+        this._updateAllTabBadges(null, 0, errDiags, null);
+        this._markAllPanelsDirty();
+        if (this._isRightPaneVisible()) {
+          this._flushActivePanel();
+        } else if (this.visualizer?.playing) {
+          this.visualizer.pause();
         }
-        this._renderTimeline();
-        this._renderHealth(null);
-        this._renderGcode();
-        this._renderDiagnostics(errDiags);
       } else {
         this.online = false;
+        this._lastDiagnostics = [];
         this._setStatus('Offline Mode', '');
         this.editor?.setDiagnostics([]);
         this._updateProgramHeader();
-        this._updateVisualizeBadge(null, 0);
         this._renderOptimizationBanner(null);
-        if (this.visualizer) {
-          this.visualizer.setSimulation(null, { gouges: [], diagnostics: [] });
+        this._updateAllTabBadges(null, 0, [], null);
+        this._markAllPanelsDirty();
+        if (this._isRightPaneVisible()) {
+          this._flushActivePanel();
+        } else if (this.visualizer?.playing) {
+          this.visualizer.pause();
         }
-        this._renderTimeline();
-        this._renderHealth(null);
-        this._renderGcode();
-        this._renderDiagnostics([]);
       }
     }
   }
@@ -608,7 +626,7 @@ export class ClearNCStudioElement extends HTMLElement {
   _renderShell() {
     this.shadowRoot.innerHTML = `
       <style>${STUDIO_CSS}</style>
-      <div class="studio-root" data-theme="dark" data-mode="edit" data-layout="both">
+      <div class="studio-root" data-theme="dark" data-mode="edit" data-layout="both" data-compile-state="idle">
         <header class="toolbar">
           <div class="toolbar-group">
             <button type="button" class="btn btn-files is-active" data-action="toggle-sidebar" aria-pressed="true" title="Toggle Local Workspace &amp; Files Sidebar">
@@ -684,7 +702,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
             <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
             <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
-            <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-text">Ready</span></span>
+            <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-spinner" aria-hidden="true"></span><span class="status-text">Ready</span></span>
           </div>
         </header>
 
@@ -758,7 +776,10 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <div class="splitter" title="Drag to resize panes"></div>
 
-            <aside class="pane-right">
+            <aside class="pane-right" data-active-tab="timeline">
+              <div class="pane-progress-bar" data-el="pane-progress-bar" aria-hidden="true">
+                <div class="pane-progress-fill"></div>
+              </div>
               <div class="panel-tabs">
                 <div class="tab-list" role="tablist">
                   <button type="button" class="tab-btn" role="tab" data-tab="visualize">
@@ -821,6 +842,11 @@ export class ClearNCStudioElement extends HTMLElement {
 
                 <div class="tab-pane" data-pane="diagnostics">
                   <div class="diag-list" data-el="diag-list"></div>
+                </div>
+
+                <div class="bg-compile-pill" data-el="bg-compile-pill" aria-live="polite">
+                  <span class="bg-compile-spinner" aria-hidden="true"></span>
+                  <span class="bg-compile-label" data-el="bg-compile-label">Updating&hellip;</span>
                 </div>
               </div>
             </aside>
@@ -1333,6 +1359,16 @@ export class ClearNCStudioElement extends HTMLElement {
     sr.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => this._switchTab(btn.dataset.tab));
     });
+
+    // Global Studio shortcut: Ctrl+Enter / Cmd+Enter triggers immediate compile
+    sr.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === 'Enter') {
+        const origin = typeof e.composedPath === 'function' ? e.composedPath()[0] : e.target;
+        if (origin && (origin.tagName === 'INPUT' || origin.tagName === 'SELECT')) return;
+        e.preventDefault();
+        this.compileNow();
+      }
+    });
   }
 
   _initEditor() {
@@ -1393,6 +1429,9 @@ export class ClearNCStudioElement extends HTMLElement {
       onLineClick: (lineNum) => {
         this._traceFromClearNCLine(lineNum);
       },
+      onCompileNow: () => {
+        this.compileNow();
+      },
     });
   }
 
@@ -1431,8 +1470,8 @@ export class ClearNCStudioElement extends HTMLElement {
             this._selectedGcodeSetup = sk;
           }
         }
-        this._renderTimeline();
-        this._renderGcode();
+        this._renderOrMarkDirty('timeline');
+        this._renderOrMarkDirty('gcode');
       },
       onCollisionClick: (collision) => {
         if (collision?.source_line > 0) {
@@ -1612,8 +1651,8 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _renderHealth(report) {
-    const badgeEl = this.shadowRoot.querySelector('[data-badge="health"]');
-    updateHealthTabBadge(badgeEl, report);
+    this._dirtyPanels.health = false;
+    this._updateHealthBadge(report);
     if (this.healthPanel) {
       this.healthPanel.setReport(report);
     }
@@ -1872,10 +1911,15 @@ export class ClearNCStudioElement extends HTMLElement {
     if (userAction && this._layout === 'visual' && this._activeTab === 'timeline') {
       this._switchTab('visualize');
     }
-    if (this._layout !== 'code' && this.visualizer) {
-      requestAnimationFrame(() => {
-        this.visualizer?.resize?.();
-      });
+    if (this._layout !== 'code') {
+      this._flushActivePanel();
+      if (this._activeTab === 'visualize' && this.visualizer) {
+        requestAnimationFrame(() => {
+          this.visualizer?.resize?.();
+        });
+      }
+    } else if (this.visualizer?.playing) {
+      this.visualizer.pause();
     }
   }
 
@@ -2347,7 +2391,27 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _scheduleCompile() {
     clearTimeout(this._debounceTimer);
-    this._debounceTimer = setTimeout(() => this.compileNow(), 280);
+    this._setCompileState('pending');
+    this._debounceTimer = setTimeout(() => {
+      this._debounceTimer = null;
+      this.compileNow();
+    }, this._typingDebounceMs);
+  }
+
+  _setCompileState(state) {
+    this._compileState = state;
+    if (this.rootEl) {
+      this.rootEl.dataset.compileState = state;
+    }
+    if (state === 'pending') {
+      this._setStatus('Pending…', 'is-pending');
+    } else if (state === 'compiling') {
+      const label =
+        this._backend === 'wasm' && ClearNCWasm.isUsingWorker()
+          ? 'Compiling in background…'
+          : 'Compiling…';
+      this._setStatus(label, 'is-compiling');
+    }
   }
 
   _setStatus(text, cls) {
@@ -2355,14 +2419,151 @@ export class ClearNCStudioElement extends HTMLElement {
     this.statusPillEl.className = `status-pill ${cls || ''}`.trim();
   }
 
+  /* ===== LAZY PANEL RENDERING & LIGHTWEIGHT TAB BADGES ===== */
+
+  _isRightPaneVisible() {
+    return this._layout !== 'code';
+  }
+
+  _markAllPanelsDirty() {
+    this._dirtyPanels.visualize = true;
+    this._dirtyPanels.timeline = true;
+    this._dirtyPanels.health = true;
+    this._dirtyPanels.gcode = true;
+    this._dirtyPanels.diagnostics = true;
+  }
+
+  _markPanelDirty(tabName) {
+    if (Object.prototype.hasOwnProperty.call(this._dirtyPanels, tabName)) {
+      this._dirtyPanels[tabName] = true;
+    }
+  }
+
+  _flushPanel(tabName) {
+    if (!this._dirtyPanels[tabName]) return false;
+    this._dirtyPanels[tabName] = false;
+    if (tabName === 'visualize') {
+      if (this.visualizer) {
+        this.visualizer.setSimulation(this.lastSimulation, {
+          gouges: this._lastGouges,
+          diagnostics: this._lastDiagnostics,
+        });
+        if (this._pendingVisualizerJump && this._pendingVisualizerJump.type === 'step') {
+          const { setupIndex, stepIndex } = this._pendingVisualizerJump;
+          this._pendingVisualizerJump = null;
+          this.visualizer.jumpToStep(setupIndex, stepIndex);
+        }
+      }
+    } else if (tabName === 'timeline') {
+      this._renderTimeline();
+    } else if (tabName === 'health') {
+      this._renderHealth(this.lastCompile?.process_health || null);
+    } else if (tabName === 'gcode') {
+      this._renderGcode();
+    } else if (tabName === 'diagnostics') {
+      this._renderDiagnostics(this._lastDiagnostics);
+    }
+    return true;
+  }
+
+  _flushActivePanel() {
+    if (!this._isRightPaneVisible()) return false;
+    return this._flushPanel(this._activeTab);
+  }
+
+  _renderOrMarkDirty(tabName) {
+    this._markPanelDirty(tabName);
+    if (this._isRightPaneVisible() && this._activeTab === tabName) {
+      this._flushPanel(tabName);
+    }
+  }
+
+  _updateAllTabBadges(sim, gougeCount, diags, healthReport) {
+    this._updateVisualizeBadge(sim, gougeCount);
+    this._updateTimelineBadge();
+    this._updateHealthBadge(healthReport);
+    this._updateGcodeBadge();
+    this._updateDiagnosticsBadge(diags);
+  }
+
+  _updateTimelineBadge() {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="timeline"]');
+    if (!badgeEl) return;
+    const setupsFromServer = this.lastValidate?.setups || [];
+    const setupsFromClient = this.programCtx.setups || [];
+    const setups = setupsFromServer.length > 0 ? setupsFromServer : setupsFromClient;
+    let totalSteps = 0;
+    for (const su of setups) totalSteps += (su.steps || []).length;
+    badgeEl.textContent = String(totalSteps);
+  }
+
+  _updateHealthBadge(report) {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="health"]');
+    updateHealthTabBadge(badgeEl, report);
+  }
+
+  _updateGcodeBadge() {
+    this._syncDownloadGcodeButton();
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="gcode"]');
+    const gc = this.lastCompile?.gcode;
+    const gv = this.lastCompile?.gcode_verification || null;
+    if (this.downloadGcodeBtnEl) {
+      this.downloadGcodeBtnEl.disabled = !gc;
+    }
+    if (!badgeEl) return;
+    if (!gc) {
+      if (this._lastCompileError) {
+        badgeEl.textContent = 'ERR';
+        badgeEl.className = 'tab-badge has-errors';
+      } else {
+        badgeEl.textContent = '—';
+        badgeEl.className = 'tab-badge';
+      }
+      return;
+    }
+    const ncText = this._getActiveGcodeString();
+    let lineCount = ncText.length > 0 ? 1 : 0;
+    for (let i = 0; i < ncText.length; i++) {
+      if (ncText.charCodeAt(i) === 10) lineCount++;
+    }
+    badgeEl.className = 'tab-badge';
+    if (gv && !gv.ok) {
+      badgeEl.textContent = `${gv.error_count || 1} ERR`;
+      badgeEl.classList.add('has-errors');
+    } else if (gv && gv.ok) {
+      badgeEl.textContent = `${lineCount}L ✓`;
+      badgeEl.classList.add('is-clean');
+    } else {
+      badgeEl.textContent = `${lineCount}L`;
+    }
+  }
+
+  _updateDiagnosticsBadge(diags = []) {
+    const badgeEl = this.shadowRoot.querySelector('[data-badge="diagnostics"]');
+    if (!badgeEl) return;
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+    const warnCount = diags.filter((d) => d.severity === 'warning').length;
+    badgeEl.textContent = String(diags.length);
+    badgeEl.className = 'tab-badge';
+    if (errCount > 0) badgeEl.classList.add('has-errors');
+    else if (warnCount > 0) badgeEl.classList.add('has-warnings');
+    else badgeEl.classList.add('is-clean');
+  }
+
   _switchTab(tabName) {
     this._activeTab = tabName;
+    if (this.paneRightEl) {
+      this.paneRightEl.dataset.activeTab = tabName;
+    }
     this.shadowRoot.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === tabName);
     });
     this.shadowRoot.querySelectorAll('.tab-pane').forEach((p) => {
       p.classList.toggle('active', p.dataset.pane === tabName);
     });
+    if (this._isRightPaneVisible()) {
+      this._flushPanel(tabName);
+    }
     if (tabName === 'visualize' && this.visualizer) {
       requestAnimationFrame(() => this.visualizer.resize());
     }
@@ -2371,6 +2572,7 @@ export class ClearNCStudioElement extends HTMLElement {
   /* ===== STEPS TIMELINE & BIDIRECTIONAL TRACEABILITY ===== */
 
   _renderTimeline() {
+    this._dirtyPanels.timeline = false;
     const entries = this.lastCompile?.source_map?.entries || [];
     const setupsFromServer = this.lastValidate?.setups || [];
     const setupsFromClient = this.programCtx.setups || [];
@@ -2536,17 +2738,25 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     }
 
-    this._renderTimeline();
-    this._renderGcode();
+    this._renderOrMarkDirty('timeline');
+    this._renderOrMarkDirty('gcode');
 
     if (this.visualizer) {
-      this.visualizer.jumpToStep(setupIndex, stepIndex);
+      if (this._dirtyPanels.visualize) {
+        this._pendingVisualizerJump = { type: 'step', setupIndex, stepIndex };
+      } else {
+        this.visualizer.jumpToStep(setupIndex, stepIndex);
+      }
     }
 
     if (openGcode && trace) {
+      if (this._layout === 'code') {
+        this._layout = 'both';
+        this._applyLayout({ save: true });
+      }
       this._switchTab('gcode');
     }
-    if (trace) {
+    if (trace && this._isRightPaneVisible() && this._activeTab === 'gcode') {
       this._scrollGcodeToLine(trace.gcode_start_line);
     }
 
@@ -2586,18 +2796,26 @@ export class ClearNCStudioElement extends HTMLElement {
     const range = this._findClearNCStepRange(hit.setup_index, hit.step_index, hit.source_line);
     this.editor.setHighlightRange(range);
     if (range) this.editor.scrollToLine(range.start);
-    this._renderTimeline();
-    this._renderGcode();
+    this._renderOrMarkDirty('timeline');
+    this._renderOrMarkDirty('gcode');
     if (this.visualizer) {
-      this.visualizer.jumpToStep(hit.setup_index, hit.step_index);
+      if (this._dirtyPanels.visualize) {
+        this._pendingVisualizerJump = {
+          type: 'step',
+          setupIndex: hit.setup_index,
+          stepIndex: hit.step_index,
+        };
+      } else {
+        this.visualizer.jumpToStep(hit.setup_index, hit.step_index);
+      }
     }
   }
 
   _clearTraceSelection() {
     this.selectedTrace = null;
     this.editor.setHighlightRange(null);
-    this._renderTimeline();
-    this._renderGcode();
+    this._renderOrMarkDirty('timeline');
+    this._renderOrMarkDirty('gcode');
   }
 
   _findClearNCStepRange(setupIndex, stepIndex, fallbackLine) {
@@ -2641,8 +2859,12 @@ export class ClearNCStudioElement extends HTMLElement {
     if (gc && typeof gc === 'object' && programKey && Object.prototype.hasOwnProperty.call(gc, programKey)) {
       this._selectedGcodeSetup = programKey;
     }
+    if (this._layout === 'code') {
+      this._layout = 'both';
+      this._applyLayout({ save: true });
+    }
+    this._markPanelDirty('gcode');
     this._switchTab('gcode');
-    this._renderGcode();
     if (gcodeLine > 0) {
       requestAnimationFrame(() => this._scrollGcodeToLine(gcodeLine));
     }
@@ -2705,6 +2927,7 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _renderGcode() {
+    this._dirtyPanels.gcode = false;
     this._syncDownloadGcodeButton();
     const badgeEl = this.shadowRoot.querySelector('[data-badge="gcode"]');
     const gc = this.lastCompile?.gcode;
@@ -2847,16 +3070,11 @@ export class ClearNCStudioElement extends HTMLElement {
 
   /* ===== DIAGNOSTICS PANEL ===== */
 
-  _renderDiagnostics(diags) {
-    const badgeEl = this.shadowRoot.querySelector('[data-badge="diagnostics"]');
+  _renderDiagnostics(diags = []) {
+    this._dirtyPanels.diagnostics = false;
+    this._updateDiagnosticsBadge(diags);
     const errCount = diags.filter((d) => d.severity === 'error').length;
     const warnCount = diags.filter((d) => d.severity === 'warning').length;
-
-    badgeEl.textContent = String(diags.length);
-    badgeEl.className = 'tab-badge';
-    if (errCount > 0) badgeEl.classList.add('has-errors');
-    else if (warnCount > 0) badgeEl.classList.add('has-warnings');
-    else badgeEl.classList.add('is-clean');
 
     if (diags.length === 0) {
       const gv = this.lastCompile?.gcode_verification;

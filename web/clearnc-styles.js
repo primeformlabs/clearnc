@@ -356,6 +356,7 @@ export const STUDIO_CSS = /* css */ `
 .status-pill {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 400;
@@ -366,6 +367,30 @@ export const STUDIO_CSS = /* css */ `
 .status-pill .dot {
   display: none;
 }
+.status-pill .status-spinner {
+  display: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  flex-shrink: 0;
+}
+.status-pill.is-pending {
+  color: var(--text-secondary);
+}
+.status-pill.is-pending .status-spinner {
+  display: inline-block;
+  opacity: 0.72;
+  animation: clearnc-spin 1.15s linear infinite;
+}
+.status-pill.is-compiling {
+  color: var(--amber);
+}
+.status-pill.is-compiling .status-spinner {
+  display: inline-block;
+  animation: clearnc-spin 0.7s linear infinite;
+}
 .status-pill.is-ok {
   color: var(--green);
 }
@@ -374,6 +399,14 @@ export const STUDIO_CSS = /* css */ `
 }
 .status-pill.is-warn {
   color: var(--amber);
+}
+
+@keyframes clearnc-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes clearnc-shimmer {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(350%); }
 }
 
 /* ===== MAIN SPLIT PANE ===== */
@@ -422,6 +455,44 @@ export const STUDIO_CSS = /* css */ `
   min-height: 0;
   overflow: hidden;
   background: var(--bg-app);
+  position: relative;
+}
+
+/* Subtle non-blocking background compile shimmer along top edge of output pane */
+.pane-progress-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  z-index: 35;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+  background: transparent;
+}
+.pane-progress-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  border-radius: 1px;
+  background: linear-gradient(90deg, transparent 0%, var(--amber) 42%, var(--accent) 58%, transparent 100%);
+  transform: translateX(-110%);
+  will-change: transform;
+}
+.studio-root[data-compile-state="pending"] .pane-progress-bar {
+  opacity: 0.45;
+}
+.studio-root[data-compile-state="pending"] .pane-progress-fill {
+  animation: clearnc-shimmer 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.studio-root[data-compile-state="compiling"] .pane-progress-bar {
+  opacity: 1;
+}
+.studio-root[data-compile-state="compiling"] .pane-progress-fill {
+  animation: clearnc-shimmer 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 /* Workspace layout toggle: Code only / Both / Visual only */
@@ -1152,6 +1223,67 @@ export const STUDIO_CSS = /* css */ `
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  position: relative;
+}
+
+/* Non-blocking corner pill shown on output/visual pane while background compile is running */
+.bg-compile-pill {
+  position: absolute;
+  bottom: 14px;
+  right: 14px;
+  z-index: 30;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-elevated) 90%, transparent);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.studio-root[data-theme="light"] .bg-compile-pill {
+  box-shadow: 0 4px 14px rgba(12, 12, 13, 0.1);
+}
+.pane-right[data-active-tab="visualize"] .bg-compile-pill {
+  bottom: 84px;
+  right: 12px;
+}
+.studio-root[data-compile-state="compiling"] .bg-compile-pill {
+  opacity: 1;
+  transform: translateY(0);
+}
+.bg-compile-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--amber);
+  border-top-color: transparent;
+  flex-shrink: 0;
+  animation: clearnc-spin 0.7s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .status-pill.is-pending .status-spinner,
+  .status-pill.is-compiling .status-spinner,
+  .bg-compile-spinner,
+  .studio-root[data-compile-state="pending"] .pane-progress-fill,
+  .studio-root[data-compile-state="compiling"] .pane-progress-fill {
+    animation: none;
+  }
+  .studio-root[data-compile-state="compiling"] .pane-progress-fill {
+    width: 100%;
+    transform: none;
+  }
 }
 .tab-pane {
   display: none;

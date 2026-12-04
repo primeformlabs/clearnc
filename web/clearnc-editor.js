@@ -429,6 +429,8 @@ export class ClearNCEditor {
     this.schema = options.schema;
     this.onChange = options.onChange || (() => {});
     this.onLineClick = options.onLineClick || (() => {});
+    this.onCompileNow = options.onCompileNow || null;
+    this._ctxTimer = null;
 
     this.mode = options.mode || 'edit';
     this.value = '';
@@ -695,6 +697,8 @@ export class ClearNCEditor {
     this._lastTypingDir = 0;
     this._lastSelStart = 0;
     this._lastSelEnd = 0;
+    clearTimeout(this._ctxTimer);
+    this._ctxTimer = null;
     this.programCtx = extractProgramContext(normalized);
     this._hideAutocomplete();
     this._exitTabSession();
@@ -784,6 +788,8 @@ export class ClearNCEditor {
     this.value = snap.value;
     this.lastValue = snap.value;
     this.textareaEl.value = snap.value;
+    clearTimeout(this._ctxTimer);
+    this._ctxTimer = null;
     this.programCtx = extractProgramContext(snap.value);
 
     const maxLen = snap.value.length;
@@ -1221,6 +1227,13 @@ export class ClearNCEditor {
     const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
     const lowerKey = (e.key || '').toLowerCase();
 
+    // Immediate Compile shortcut (Ctrl+Enter / Cmd+Enter) in Edit mode
+    if (mod && !e.shiftKey && e.key === 'Enter' && this.onCompileNow) {
+      e.preventDefault();
+      this.onCompileNow();
+      return;
+    }
+
     // IDE Navigation & Search shortcuts (available in both Edit and View modes)
     if (mod && !e.shiftKey && lowerKey === 'f') {
       e.preventDefault();
@@ -1429,7 +1442,19 @@ export class ClearNCEditor {
 
     this.value = newVal;
     this.lastValue = newVal;
-    this.programCtx = extractProgramContext(newVal);
+    // Keep keystrokes snappy on large files (>20 KB) by debouncing full symbol extraction
+    // while keeping small/typical files instantaneous (<0.2 ms).
+    if (newVal.length > 20000) {
+      clearTimeout(this._ctxTimer);
+      this._ctxTimer = setTimeout(() => {
+        this._ctxTimer = null;
+        this.programCtx = extractProgramContext(this.value);
+      }, 120);
+    } else {
+      clearTimeout(this._ctxTimer);
+      this._ctxTimer = null;
+      this.programCtx = extractProgramContext(newVal);
+    }
 
     // 1. Update active Tab-Stop offsets if a session is live
     if (this.tabSession) {
