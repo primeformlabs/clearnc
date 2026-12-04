@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.1</span>
+        <span class="brand-tag">v0.18.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.1
+            Release Notes &middot; ClearNC v0.18.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 23 of 23 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 24 of 24 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.18.1 (LATEST): Hybrid 2D/3D Lathe Thread Visualization, Threading Tip-Allowance Collision Checks & Lathe Tool Context Help ===== -->
-          <article id="v0.18.1" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.18.2 (LATEST): Cumulative Multi-Setup Remaining-Stock Work Shift (G52/TRANS) & Configurable Inter-Setup Pause (m00/m01/none) ===== -->
+          <article id="v0.18.2" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.2" target="_blank" rel="noopener noreferrer">v0.18.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Part Bar Work Shift + Continuous Run Control</span>
+                  <h2>Cumulative Remaining-Stock Work Shifts Across 3+ Chained Setups &amp; Configurable Inter-Setup Pause Modes</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Cumulative Multi-Part Work Shift (G52 / TRANS / VZOFZ):</strong> Chained lathe setups using <code>workpiece: remaining_stock</code> now accumulate the full Z work shift across Setup 2, Setup 3, Setup 4, and beyond &mdash; including every preceding part length, parting blade kerf, and each setup&rsquo;s face clean-up allowance &mdash; so emitted G-code matches 3D simulation and chuck-jaw clearance validation exactly.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Configurable Inter-Setup Pause (<code>workholding.pause</code>):</strong> Added <code>pause: m00 | m01 | none</code> for <code>remaining_stock</code> chains across Syntec, Fanuc, Haas, Siemens, and Okuma post-processors: mandatory stop (<code>m00</code>, default), Optional Stop (<code>m01</code>), or continuous non-stop multi-part bar runs (<code>none</code>). Physical chuck-flip setups remain strictly protected and reject <code>m01</code> / <code>none</code> with diagnostic <code>CNC-L28</code>.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Studio Schema &amp; Context Help:</strong> Added autocomplete and documentation for lathe <code>workholding.workpiece</code>, <code>workholding.pause</code>, and <code>datum.z_shift</code> directly in ClearNC Studio.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>4-Part Bar Chain Verification:</strong> Verified 4-part chained bar production across all lathe dialects (Syntec, Fanuc, Haas, Siemens, Okuma) with exact cumulative shifts, zero collisions, all pause modes, and full G-code verification.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=hb401_threaded_body_id_lathe">Open Lathe Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.1: Hybrid 2D/3D Lathe Thread Visualization, Threading Tip-Allowance Collision Checks & Lathe Tool Context Help ===== -->
+          <article id="v0.18.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.1" target="_blank" rel="noopener noreferrer">v0.18.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Visual Threading + Tip-Allowance Safety + Tool Context Help</span>
+                  <span class="release-kicker">Visual Threading + Tip-Allowance Safety + Tool Context Help</span>
                   <h2>Hybrid 2D/3D Lathe Thread Rendering, Threading Tip-Allowance Collision Checks &amp; Full Lathe Tool Context Help</h2>
                 </div>
               </div>

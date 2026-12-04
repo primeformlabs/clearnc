@@ -2401,6 +2401,7 @@ pub fn compile_millturn_with_options(
             datum_comments,
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves,
         });
     }

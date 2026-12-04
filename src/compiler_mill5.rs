@@ -1375,6 +1375,7 @@ pub fn compile_mill5_with_pickup_mode(
             datum_comments,
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves,
         });
     }

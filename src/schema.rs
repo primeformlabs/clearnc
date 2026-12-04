@@ -1128,6 +1128,8 @@ pub fn build_schema() -> ClearncSchema {
                 p("riser_height", "mm", false, Some("45mm"), "45mm", "5-axis fixture riser height above trunnion platter", &[]),
                 p("parallels_top_z", "mm", false, None, "-22mm", "Optional parallels Z level for through-hole clearance warning", &[]),
                 p("from_setup", "count", false, None, "1", "Prior setup index to inherit finished CAD geometry from", &[]),
+                p("workpiece", "enum", false, Some("parted"), "remaining_stock", "Lathe carried workpiece source on Setup 2+ (`parted`, `remaining_stock`, or `stock`)", &["parted", "remaining_stock", "stock"]),
+                p("pause", "enum", false, Some("m00"), "m01", "Inter-setup stop mode for `remaining_stock` chains (`m00` mandatory stop, `m01` optional stop, `none` continuous run)", &["m00", "m01", "none"]),
                 p(
                     "flip",
                     "string",

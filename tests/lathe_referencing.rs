@@ -473,13 +473,13 @@ setup "Op 2 - Part 2 on Remaining Stub" {{
         )
     };
 
-    // Auto work shift: -(30 + 3) = -33.000mm
+    // Auto work shift: -(30 + 3 kerf + 0.5 face cleanup) = -33.500mm
     let auto_src = make_src("");
     for (ctrl, shift_on, shift_off) in [
-        ("syntec_22ta", "G52 Z-33.000", "G52 Z0."),
-        ("haas_st20", "G52 Z-33.000", "G52 Z0."),
-        ("siemens_828d_lathe", "TRANS Z-33.000", "TRANS ; CANCEL"),
-        ("okuma_lb3000_ex2", "Z-33.000MM", "VZOFZ"),
+        ("syntec_22ta", "G52 Z-33.500", "G52 Z0."),
+        ("haas_st20", "G52 Z-33.500", "G52 Z0."),
+        ("siemens_828d_lathe", "TRANS Z-33.500", "TRANS ; CANCEL"),
+        ("okuma_lb3000_ex2", "Z-33.500MM", "VZOFZ"),
     ] {
         let res = compile_program_full(&auto_src, Some(ctrl), None, Some(8050), Some(false), Some("standard"));
         assert!(res.ok, "remaining_stock ctrl={ctrl} failed:\n{}", res.validation.format_human());
@@ -496,6 +496,137 @@ setup "Op 2 - Part 2 on Remaining Stub" {{
     assert!(res_man.ok, "z_shift: manual failed:\n{}", res_man.validation.format_human());
     let nc_man = gcode_text(res_man.gcode.as_ref().unwrap());
     assert!(!nc_man.contains("G52 Z-33"), "z_shift: manual must not emit G52 shift:\n{nc_man}");
+}
+
+#[test]
+fn remaining_stock_four_chained_setups_accumulate_g52_and_honor_pause_modes() {
+    let make_4part = |pause_clause: &str| {
+        format!(
+            r#"clearnc v1
+program "Chained_4Part_Bar_Work" {{
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}}
+stock {{ form: round_bar, dia: 30mm, stick_out: 95mm }}
+tools {{
+  tool od_r   {{ type: od_turn,  nose_rad: 0.8mm }}
+  tool cutoff {{ type: part_off, width: 3.0mm, max_dia: 50mm }}
+}}
+setup "Op 1 - Spacer A (10mm)" {{
+  workholding {{ chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm }}
+  datum {{ work_offset: "G54", z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }}
+  step "Face & part off Part 1" {{
+    face {{ tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 240 m/min, feed: 0.20 mm/rev, coolant: flood }}
+    part_off {{ tool: cutoff, at_z: -10.0mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+}}
+setup "Op 2 - Washer B (5mm, no face)" {{
+  workholding {{ chuck: hard_3jaw, from_setup: 1, workpiece: remaining_stock {pause_clause}, grip_len: 25mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }}
+  step "Part off Part 2" {{
+    part_off {{ tool: cutoff, at_z: -5.0mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+}}
+setup "Op 3 - Bushing C (20mm + 2mm face)" {{
+  workholding {{ chuck: hard_3jaw, from_setup: 2, workpiece: remaining_stock {pause_clause}, grip_len: 25mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }}
+  step "Face 2mm & part off Part 3" {{
+    face {{ tool: od_r, from_z: 2.0mm, to_z: 0mm, doc: 1.0mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood }}
+    part_off {{ tool: cutoff, at_z: -20.0mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+}}
+setup "Op 4 - Pin D (12mm + 4.5mm face)" {{
+  workholding {{ chuck: hard_3jaw, from_setup: 3, workpiece: remaining_stock {pause_clause}, grip_len: 25mm }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{ safe_index: (dia 140mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }}
+  step "Face 4.5mm & part off Part 4" {{
+    face {{ tool: od_r, from_z: 4.5mm, to_z: 0mm, doc: 1.5mm, speed: 240 m/min, feed: 0.18 mm/rev, coolant: flood }}
+    part_off {{ tool: cutoff, at_z: -12.0mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // 1. Default (M00) across Syntec, Fanuc, Haas, Siemens, Okuma:
+    //    Setup 2: -(10 + 3) = -13.000
+    //    Setup 3: -13 - (5 + 3 + 2.0) = -23.000
+    //    Setup 4: -23 - (20 + 3 + 4.5) = -50.500
+    let src_m00 = make_4part("");
+    for (ctrl, s2, s3, s4) in [
+        ("syntec_22ta", "G52 Z-13.000", "G52 Z-23.000", "G52 Z-50.500"),
+        ("fanuc_lathe", "G52 Z-13.000", "G52 Z-23.000", "G52 Z-50.500"),
+        ("haas_st20", "G52 Z-13.000", "G52 Z-23.000", "G52 Z-50.500"),
+        ("siemens_828d_lathe", "TRANS Z-13.000", "TRANS Z-23.000", "TRANS Z-50.500"),
+        ("okuma_lb3000_ex2", "Z-13.000MM", "Z-23.000MM", "Z-50.500MM"),
+    ] {
+        let res = compile_program_full(&src_m00, Some(ctrl), None, Some(8060), Some(false), Some("standard"));
+        assert!(res.ok, "4-part ctrl={ctrl} failed:\n{}", res.validation.format_human());
+        let sim = res.simulation.as_ref().expect("sim");
+        assert!(sim.ok && sim.collision_count == 0, "4-part ctrl={ctrl} collisions: {:?}", sim.collisions);
+        let gcv = res.gcode_verification.as_ref().expect("gcv");
+        assert!(gcv.ok, "4-part ctrl={ctrl} gcv failed: {:?}", gcv.issues);
+        let nc = gcode_text(res.gcode.as_ref().unwrap());
+        assert!(nc.contains(s2), "ctrl={ctrl} missing Setup 2 cumulative shift '{s2}':\n{nc}");
+        assert!(nc.contains(s3), "ctrl={ctrl} missing Setup 3 cumulative shift '{s3}':\n{nc}");
+        assert!(nc.contains(s4), "ctrl={ctrl} missing Setup 4 cumulative shift '{s4}':\n{nc}");
+        assert_eq!(nc.matches("M00 ").count(), 3, "ctrl={ctrl} expected 3 M00 stops by default:\n{nc}");
+    }
+
+    // 2. pause: m01 -> M01 optional stops, zero M00
+    let src_m01 = make_4part(", pause: m01");
+    let res_m01 = compile_program_full(&src_m01, Some("syntec_22ta"), None, Some(8061), Some(false), Some("standard"));
+    assert!(res_m01.ok, "pause: m01 failed:\n{}", res_m01.validation.format_human());
+    assert!(res_m01.gcode_verification.as_ref().unwrap().ok);
+    let nc_m01 = gcode_text(res_m01.gcode.as_ref().unwrap());
+    assert!(!nc_m01.contains("M00"), "pause: m01 must not emit M00:\n{nc_m01}");
+    assert_eq!(nc_m01.matches("M01 (OPTIONAL STOP").count(), 3, "Expected 3 M01 optional stops:\n{nc_m01}");
+
+    // 3. pause: none -> continuous non-stop run, zero M00 and zero M01
+    let src_none = make_4part(", pause: none");
+    let res_none = compile_program_full(&src_none, Some("syntec_22ta"), None, Some(8062), Some(false), Some("standard"));
+    assert!(res_none.ok, "pause: none failed:\n{}", res_none.validation.format_human());
+    assert!(res_none.gcode_verification.as_ref().unwrap().ok);
+    let nc_none = gcode_text(res_none.gcode.as_ref().unwrap());
+    assert!(!nc_none.contains("M00"), "pause: none must not emit M00:\n{nc_none}");
+    assert!(!nc_none.contains("M01"), "pause: none must not emit M01:\n{nc_none}");
+    assert!(nc_none.contains("G52 Z-50.500"), "pause: none must still emit cumulative G52:\n{nc_none}");
+
+    // 4. Safety check: pause: none on a physical chuck-flip (workpiece: parted) MUST be rejected!
+    let unsafe_flip = r#"clearnc v1
+program "Unsafe_Flip_No_Pause" { flavor: lathe, units: metric, material: "6061-T6" }
+stock { form: round_bar, dia: 30mm, stick_out: 60mm }
+tools {
+  tool od_r   { type: od_turn,  nose_rad: 0.8mm }
+  tool cutoff { type: part_off, width: 3.0mm, max_dia: 50mm }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -50mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }
+  step "Part off" { part_off { tool: cutoff, at_z: -20mm, to_dia: dia 0mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood } }
+}
+setup "Op 2 - Flipped" {
+  workholding { chuck: soft_jaws, from_setup: 1, workpiece: parted, pause: none, grip_len: 10mm, jaw_face_z: -15mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 120mm, z 40mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm }
+  step "Face back" { face { tool: od_r, from_z: 0.5mm, to_z: 0mm, doc: 0.5mm, speed: 240 m/min, feed: 0.16 mm/rev, coolant: flood } }
+}
+"#;
+    let (rep_flip, _) = validate_source(unsafe_flip);
+    assert!(!rep_flip.ok());
+    assert!(
+        rep_flip
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CNC-L28" && d.rule == "lathe_pause_requires_remaining_stock"),
+        "Expected lathe_pause_requires_remaining_stock error, got: {:?}",
+        rep_flip.diagnostics
+    );
 }
 
 #[test]

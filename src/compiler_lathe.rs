@@ -23,7 +23,8 @@ use crate::turning_geom::{
 use crate::units::Dimension;
 use crate::validator::{
     drill_point_cone_height_mm, lathe_front_face_z, od_dia_at_z, parse_iso_metric,
-    parse_lathe_z_shift, program_uses_lathe_referencing, resolve_explicit_depth_ref,
+    lathe_setup_face_allowance, parse_lathe_setup_pause, parse_lathe_z_shift,
+    program_uses_lathe_referencing, resolve_explicit_depth_ref,
     resolve_lathe_comp_mode, resolve_lathe_workpiece_mode, resolve_lathe_z_zero, resolve_ref_edge,
     LatheCompMode, LatheDepthRef, LatheWorkpieceMode, LatheZShiftMode,
 };
@@ -283,8 +284,8 @@ pub fn compile_lathe_with_options(
     let uses_phase1_ref = program_uses_lathe_referencing(prog);
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
-    // setup_index -> (work_offset, Option<(part_off_at_z, blade_width, setup_front_z)>)
-    let mut prev_setup_info: HashMap<usize, (String, Option<(f64, f64, f64)>)> = HashMap::new();
+    // setup_index -> (work_offset, cumulative_g52_z_mm, Option<(part_off_at_z, blade_width, setup_front_z)>)
+    let mut prev_setup_info: HashMap<usize, (String, f64, Option<(f64, f64, f64)>)> = HashMap::new();
 
     for setup in &prog.setups {
         let z_zero_mode = resolve_lathe_z_zero(setup);
@@ -325,6 +326,11 @@ pub fn compile_lathe_with_options(
             .map(str::to_string);
         let z_shift_opt = parse_lathe_z_shift(setup).ok().flatten();
         let z_shift_mode = z_shift_opt.unwrap_or(LatheZShiftMode::Auto);
+        let setup_face_alw = lathe_setup_face_allowance(setup);
+        let setup_pause = parse_lathe_setup_pause(setup)
+            .ok()
+            .flatten()
+            .map(|p| p.as_str().to_string());
         let prev_info = from_setup_idx.and_then(|idx| prev_setup_info.get(&idx));
         let work_offset = if let Some(wo) = explicit_wo.clone() {
             wo
@@ -333,7 +339,7 @@ pub fn compile_lathe_with_options(
             && z_shift_mode != LatheZShiftMode::Manual
         {
             prev_info
-                .map(|(pwo, _)| pwo.clone())
+                .map(|(pwo, _, _)| pwo.clone())
                 .unwrap_or_else(|| format!("G{}", 53 + setup.index))
         } else {
             format!("G{}", 53 + setup.index)
@@ -342,11 +348,14 @@ pub fn compile_lathe_with_options(
             && wp_mode == LatheWorkpieceMode::RemainingStock
             && z_shift_mode != LatheZShiftMode::Manual
         {
-            if let Some((prev_wo, Some((po_z, bw, prev_front_z)))) = prev_info {
+            if let Some((prev_wo, prev_cum_z, Some((po_z, bw, prev_front_z)))) = prev_info {
                 let same_wo = work_offset == *prev_wo || z_shift_opt == Some(LatheZShiftMode::Auto);
                 if same_wo {
+                    // Accumulate prior setup's cumulative shift when sharing the same base work offset,
+                    // plus previous part length, parting blade kerf, and this setup's face clean-up allowance.
+                    let base_z = if work_offset == *prev_wo { *prev_cum_z } else { 0.0 };
                     let part_off_len = (prev_front_z - po_z).abs();
-                    let shift_z = -((part_off_len + bw) * 1000.0).round() / 1000.0;
+                    let shift_z = ((base_z - (part_off_len + bw + setup_face_alw)) * 1000.0).round() / 1000.0;
                     Some([0.0, 0.0, shift_z])
                 } else {
                     None
@@ -1939,7 +1948,8 @@ pub fn compile_lathe_with_options(
             }
         }
 
-        prev_setup_info.insert(setup.index, (work_offset.clone(), setup_part_off));
+        let cur_cum_z = g52_shift.map(|s| s[2]).unwrap_or(0.0);
+        prev_setup_info.insert(setup.index, (work_offset.clone(), cur_cum_z, setup_part_off));
 
         setups.push(SetupMotion {
             index: setup.index,
@@ -1950,6 +1960,7 @@ pub fn compile_lathe_with_options(
             datum_comments,
             soft_jaw: None,
             flipped,
+            setup_pause,
             moves,
         });
     }

@@ -3312,6 +3312,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
             datum_comments,
             soft_jaw,
             flipped: false,
+            setup_pause: None,
             moves,
         });
     }

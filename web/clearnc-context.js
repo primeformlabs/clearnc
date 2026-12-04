@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.18.1';
+} from './clearnc-schema.js?v=0.18.2';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -286,9 +286,12 @@ const WORKHOLDING_FIELDS_MILL = [
 ];
 
 const WORKHOLDING_FIELDS_LATHE = [
-  { name: 'chuck', defaultVal: 'three_jaw_hard', required: true, desc: 'Spindle workholding chuck or collet type', triggerValues: true },
+  { name: 'chuck', defaultVal: 'hard_3jaw', required: true, desc: 'Spindle workholding chuck or collet type', triggerValues: true },
   { name: 'grip_len', defaultVal: '25mm', required: true, desc: 'Axial length of bar gripped inside jaws' },
   { name: 'jaw_face_z', defaultVal: '-85mm', required: false, desc: 'Z coordinate of chuck jaw front face (collision limit)' },
+  { name: 'from_setup', defaultVal: '1', required: false, desc: 'Prior setup index (1-based) to continue from' },
+  { name: 'workpiece', defaultVal: 'remaining_stock', required: false, desc: 'Workpiece carried from prior setup (parted, remaining_stock, stock)', triggerValues: true },
+  { name: 'pause', defaultVal: 'm00', required: false, desc: 'Inter-setup stop for remaining_stock chains (m00 = stop, m01 = optional stop, none = continuous run)', triggerValues: true },
   { name: 'tailstock', defaultVal: 'false', required: false, desc: 'Whether live tailstock center is engaged', triggerValues: true },
 ];
 
@@ -296,7 +299,8 @@ const DATUM_FIELDS = [
   { name: 'work_offset', defaultVal: '"G54"', required: true, desc: 'CNC work coordinate offset register (G54..G59)', triggerValues: true },
   { name: 'x_zero', defaultVal: 'part_center', required: false, desc: 'X0 physical origin reference', triggerValues: true },
   { name: 'y_zero', defaultVal: 'part_center', required: false, desc: 'Y0 physical origin reference', triggerValues: true },
-  { name: 'z_zero', defaultVal: 'finished_top', required: false, desc: 'Z0 height origin reference', triggerValues: true },
+  { name: 'z_zero', defaultVal: 'finished_front_face', required: false, desc: 'Z0 height origin reference', triggerValues: true },
+  { name: 'z_shift', defaultVal: 'auto', required: false, desc: 'Lathe remaining_stock work-shift mode (auto = cumulative G52/TRANS, manual = suppress)', triggerValues: true },
   { name: 'xy_from_datum', defaultVal: '"D_CENTER_BORE"', required: false, desc: 'Inherit XY datum from an earlier setup datum_tag', triggerValues: true },
   { name: 'z_from_datum', defaultVal: '"D_TOP_FACE"', required: false, desc: 'Inherit Z datum from an earlier setup datum_tag', triggerValues: true },
   { name: 'note', defaultVal: '"Origin at part center, Z0 at finished top face"', required: false, desc: 'Setup sheet datum note for operator' },
@@ -1472,6 +1476,20 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
         kind: 'choice', name: v, badge: 'chuck', description: `Lathe chuck type: ${v}`,
       }));
     }
+    if (key === 'workpiece') {
+      return [
+        { name: 'remaining_stock', desc: 'Continue machining the bar stub left behind after prior part_off (auto cumulative G52/TRANS)' },
+        { name: 'parted', desc: 'Re-chuck or flip the parted-off component from the prior setup' },
+        { name: 'stock', desc: 'Start fresh from raw bar stock' },
+      ].map((w) => ({ kind: 'choice', name: w.name, badge: 'workpiece', description: w.desc }));
+    }
+    if (key === 'pause') {
+      return [
+        { name: 'm00', desc: 'Mandatory operator stop (M00) before setup (default)' },
+        { name: 'm01', desc: 'Optional stop (M01) for remaining_stock — honors CNC OPT STOP switch' },
+        { name: 'none', desc: 'No stop between remaining_stock setups — continuous multi-part bar run' },
+      ].map((p) => ({ kind: 'choice', name: p.name, badge: 'pause', description: p.desc }));
+    }
     if (key === 'flip') {
       const FLIP_CHOICES = [
         { v: 'flip_front_to_back', badge: '-Z up', desc: 'Roll top → bottom front-over-back (BOTTOM up; X stays, Front goes to Fixed Jaw)' },
@@ -1521,6 +1539,12 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       return ['finished_top', 'stock_top', 'finished_face', 'parallels', 'subplate_top', 'chuck_face'].map((v) => ({
         kind: 'choice', name: v, badge: 'z origin', description: `Z0 height reference: ${v}`,
       }));
+    }
+    if (key === 'z_shift') {
+      return [
+        { kind: 'choice', name: 'auto', badge: 'z_shift', description: 'Automatically accumulate cumulative G52 / TRANS work shift across remaining_stock setups (default)' },
+        { kind: 'choice', name: 'manual', badge: 'z_shift', description: 'Suppress automatic work shift (operator uses manual bar-puller or separate work offset)' },
+      ];
     }
     if (key === 'xy_from_datum' || key === 'z_from_datum') {
       return liveSymbolItems('datumTag', ctx, inQuotes);

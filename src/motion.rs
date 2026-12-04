@@ -271,6 +271,8 @@ pub struct SetupMotion {
     pub soft_jaw: Option<SoftJawSpec>,
     #[serde(default)]
     pub flipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_pause: Option<String>,
     pub moves: Vec<Move>,
 }
 

@@ -1293,7 +1293,7 @@ fn simulate_lathe_setup(
             eff_prev_lathe.and_then(|(_, prev_state)| {
                 prev_state.part_off_z.map(|po_z| {
                     let remnant_face = po_z - prev_state.part_off_kerf.max(0.0);
-                    (remnant_face - prev_state.jaw_face_z).max(5.0)
+                    (remnant_face - setup_face_alw - prev_state.jaw_face_z).max(5.0)
                 })
             })
         } else {

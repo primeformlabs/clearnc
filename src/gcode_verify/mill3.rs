@@ -2545,6 +2545,7 @@ fn replay_and_verify_mill_setup(
         datum_comments: Vec::new(),
         soft_jaw: None,
         flipped: false,
+        setup_pause: None,
         moves: sim_moves,
     };
 
@@ -2611,6 +2612,7 @@ fn verify_single_soft_jaw_program(
             orientation: "+Z".into(),
             work_offset: "G54".into(),
             flipped: false,
+            setup_pause: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,

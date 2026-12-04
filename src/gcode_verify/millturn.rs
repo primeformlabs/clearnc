@@ -2017,6 +2017,7 @@ pub fn verify_millturn_gcode(
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves: sim_moves,
         });
 

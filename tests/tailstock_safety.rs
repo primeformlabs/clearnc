@@ -537,6 +537,7 @@ fn operator_stop_emits_m00_and_resets_modal_state_across_all_four_dialects() {
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves: vec![
                 Move {
                     kind: "operator_stop".into(),

@@ -2577,6 +2577,7 @@ fn replay_and_verify_lathe_program(
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: exp.flipped,
+            setup_pause: exp.setup_pause.clone(),
             moves: mvs,
         });
     }
@@ -2593,6 +2594,7 @@ fn replay_and_verify_lathe_program(
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves: mvs,
         });
     }
@@ -2695,7 +2697,14 @@ fn expand_expected_lathe_events(
         let mut mx: Option<String> = None;
         let mut mz: Option<String> = None;
 
-        if is_iso && is_combined && s_pos > 0 {
+        let expects_setup_pause = is_combined
+            && s_pos > 0
+            && if setup.g52_shift.is_some() || setup.setup_pause.is_some() {
+                setup.setup_pause.as_deref() != Some("none")
+            } else {
+                is_iso
+            };
+        if expects_setup_pause {
             out.push(LatheReplayEvent::Pause { line: 0 });
         }
 

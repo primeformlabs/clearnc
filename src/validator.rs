@@ -107,7 +107,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
     "clamp_on_dia", "part_length", "size", "vise_stop_x", "soft_jaw_contour",
     "soft_jaw_depth", "soft_jaw_feed", "soft_jaw_speed", "soft_jaw_step_down",
-    "soft_jaw_tool",
+    "soft_jaw_tool", "pause",
 ];
 
 const DATUM_ALLOWED_KEYS: &[&str] = &[
@@ -629,6 +629,68 @@ pub(crate) fn parse_lathe_z_shift(
         "auto" => Ok(Some(LatheZShiftMode::Auto)),
         "manual" => Ok(Some(LatheZShiftMode::Manual)),
         _ => Err(raw.to_string()),
+    }
+}
+
+/// Inter-setup pause policy (`workholding.pause`) for chained lathe setups.
+/// - `M00` (default): mandatory operator stop (`M00`) between setups.
+/// - `M01`: optional stop (`M01`) for `remaining_stock` setups (operator OPT STOP toggle).
+/// - `None`: continuous run with no `M00`/`M01` pause between `remaining_stock` setups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatheSetupPauseMode {
+    M00,
+    M01,
+    None,
+}
+
+impl LatheSetupPauseMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::M00 => "m00",
+            Self::M01 => "m01",
+            Self::None => "none",
+        }
+    }
+}
+
+pub(crate) fn parse_lathe_setup_pause(
+    setup: &ExpandedSetup,
+) -> Result<Option<LatheSetupPauseMode>, String> {
+    let Some(val) = setup.workholding.get("pause") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(format!("{val:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "m00" | "stop" | "mandatory" => Ok(Some(LatheSetupPauseMode::M00)),
+        "m01" | "optional_stop" | "optional" => Ok(Some(LatheSetupPauseMode::M01)),
+        "none" | "continuous" | "off" | "no_stop" => Ok(Some(LatheSetupPauseMode::None)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+/// Compute total facing clean-up allowance (`from_z - to_z`) declared in a lathe setup.
+pub(crate) fn lathe_setup_face_allowance(setup: &ExpandedSetup) -> f64 {
+    let mut face_from_max: Option<f64> = None;
+    let mut face_to_min: Option<f64> = None;
+    for st in &setup.steps {
+        for op in &st.ops {
+            if op.kind == "face" {
+                if let Some(fz) = q_val(op.fields.get("from_z"), &[Dimension::Length]) {
+                    face_from_max = Some(face_from_max.map_or(fz, |cur| cur.max(fz)));
+                }
+                if let Some(tz) = q_val(op.fields.get("to_z"), &[Dimension::Length]) {
+                    face_to_min = Some(face_to_min.map_or(tz, |cur| cur.min(tz)));
+                }
+            }
+        }
+    }
+    match (face_from_max, face_to_min) {
+        (Some(f), Some(t)) if f > t => f - t,
+        (Some(f), None) if f > 0.0 => f,
+        _ => 0.0,
     }
 }
 
@@ -4587,6 +4649,7 @@ fn validate_lathe(
     };
     let stock_bore = q_val(prog.stock.get("pre_bore"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let mut finished_lathe_bores: HashMap<usize, (&ExpandedSetup, LatheBoreProfile)> = HashMap::new();
+    let mut setup_stick_outs: HashMap<usize, f64> = HashMap::new();
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
@@ -4622,6 +4685,44 @@ fn validate_lathe(
                 None,
                 Some("Set z_shift to 'auto' (emit automatic G52/TRANS work shift on remaining_stock) or 'manual'."),
             );
+        }
+        match parse_lathe_setup_pause(setup) {
+            Ok(Some(pm)) => {
+                let wp_for_pause = resolve_lathe_workpiece_mode(setup);
+                if setup.index > 1
+                    && wp_for_pause != LatheWorkpieceMode::RemainingStock
+                    && pm != LatheSetupPauseMode::M00
+                {
+                    report.add_error(
+                        "CNC-L28",
+                        "lathe_pause_requires_remaining_stock",
+                        format!(
+                            "workholding.pause '{}' cannot suppress mandatory M00 stop on setup '{}' (workpiece '{}') because physical re-chucking or flipping is required.",
+                            pm.as_str(),
+                            s_title,
+                            wp_for_pause.as_str()
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Use pause: m01 or pause: none only on workpiece: remaining_stock setups where the bar stays clamped in the chuck."),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(bad) => {
+                report.add_error(
+                    "CNC-L28",
+                    "invalid_lathe_setup_pause",
+                    format!(
+                        "Unsupported workholding.pause '{bad}'. Expected 'm00', 'm01', or 'none'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set pause to 'm00' (mandatory stop, default), 'm01' (optional stop), or 'none' (continuous bar run on remaining_stock)."),
+                );
+            }
         }
         let is_back_datum = z_zero_mode.is_back_datum();
         let setup_front_z = lathe_front_face_z(prog, setup);
@@ -4814,11 +4915,17 @@ fn validate_lathe(
                 if jaw_face_z.is_some() {
                     jaw_face_z.map(f64::abs)
                 } else if let Some((po_z, kerf)) = prev_part_off_info {
-                    let prev_so = raw_prev_setup_bore
-                        .and_then(|(ps, _)| q_val(ps.workholding.get("jaw_face_z"), &[Dimension::Length]).map(f64::abs))
+                    let prev_so = from_setup_idx
+                        .and_then(|k| setup_stick_outs.get(&k).copied())
+                        .or_else(|| {
+                            raw_prev_setup_bore.and_then(|(ps, _)| {
+                                q_val(ps.workholding.get("jaw_face_z"), &[Dimension::Length]).map(f64::abs)
+                            })
+                        })
                         .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
                         .unwrap_or(80.0);
-                    Some((prev_so - (po_z.abs() + kerf)).max(5.0))
+                    let setup_face_alw = lathe_setup_face_allowance(setup);
+                    Some((prev_so - (po_z.abs() + kerf + setup_face_alw)).max(5.0))
                 } else {
                     None
                 }
@@ -6372,6 +6479,9 @@ fn validate_lathe(
                 None,
                 Some("Add 'tailstock { action: retract }' before setup completion."),
             );
+        }
+        if let Some(so) = stock_stick_out {
+            setup_stick_outs.insert(setup.index, so);
         }
         finished_lathe_bores.insert(setup.index, (setup, bore_profile));
     }

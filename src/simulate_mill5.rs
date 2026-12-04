@@ -2266,6 +2266,7 @@ mod tests {
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves: Vec::new(),
         };
         let mut cols = Vec::new();
@@ -2409,6 +2410,7 @@ mod tests {
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves,
         };
         let mut cols = Vec::new();
@@ -2471,6 +2473,7 @@ mod tests {
             datum_comments: Vec::new(),
             soft_jaw: None,
             flipped: false,
+            setup_pause: None,
             moves: bad_moves,
         };
         let mut bad_cols = Vec::new();

@@ -527,12 +527,30 @@ fn post_lathe_iso(
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
             }
-            if setup.g52_shift.is_some() {
-                lines.push(format!(
-                    "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                    setup.index,
-                    comment(&setup.title)
-                ));
+            if setup.g52_shift.is_some() || setup.setup_pause.is_some() {
+                match setup.setup_pause.as_deref() {
+                    Some("none") => {
+                        lines.push(format!(
+                            "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                            setup.index,
+                            comment(&setup.title)
+                        ));
+                    }
+                    Some("m01") => {
+                        lines.push(format!(
+                            "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                            setup.index,
+                            comment(&setup.title)
+                        ));
+                    }
+                    _ => {
+                        lines.push(format!(
+                            "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                            setup.index,
+                            comment(&setup.title)
+                        ));
+                    }
+                }
             } else {
                 lines.push(format!(
                     "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
@@ -976,17 +994,34 @@ fn post_lathe_haas(
     let tsc_off = machine.options.tsc_off_mcode.as_deref().unwrap_or("M89");
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
 
-    for setup in &plan.setups {
+    for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
-        emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
-        if let Some([_, _, sz]) = setup.g52_shift {
-            if sz.abs() > 1e-6 {
-                lines.push(format!(
-                    "(REMAINING STOCK WORK SHIFT: Z{sz:.3}MM - APPLY VIA VZOFZ)"
-                ));
+        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
+            match setup.setup_pause.as_deref() {
+                Some("none") => {
+                    lines.push(format!(
+                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                Some("m01") => {
+                    lines.push(format!(
+                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                _ => {
+                    lines.push(format!(
+                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
             }
         }
+        lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
         emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
         if let Some([_, _, sz]) = setup.g52_shift {
@@ -1376,8 +1411,33 @@ fn post_lathe_siemens(
 
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
 
-    for setup in &plan.setups {
+    for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
+        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
+            match setup.setup_pause.as_deref() {
+                Some("none") => {
+                    lines.push(format!(
+                        "; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                Some("m01") => {
+                    lines.push(format!(
+                        "M01 ; OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                _ => {
+                    lines.push(format!(
+                        "M00 ; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+            }
+        }
         lines.push(format!("; SETUP {}: {}", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
         emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
@@ -1733,8 +1793,33 @@ fn post_lathe_okuma(
 
     let max_machine_rpm = machine.kinematics.max_spindle_rpm as f64;
 
-    for setup in &plan.setups {
+    for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
+        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
+            match setup.setup_pause.as_deref() {
+                Some("none") => {
+                    lines.push(format!(
+                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                Some("m01") => {
+                    lines.push(format!(
+                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+                _ => {
+                    lines.push(format!(
+                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
+                        setup.index,
+                        comment(&setup.title)
+                    ));
+                }
+            }
+        }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
         if let Some([_, _, sz]) = setup.g52_shift {
