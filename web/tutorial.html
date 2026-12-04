@@ -1171,6 +1171,11 @@ step "Op 2 Sub-Spindle Back-Face &amp; Rear Bearing Bore" {
                 </table>
               </div>
 
+              <div class="callout tip">
+                <span class="callout-title">Mill-Turn Tool, C-Axis &amp; Transfer Referencing (Phase 2)</span>
+                <p>Declare explicit tool <code>mounting: static_main | static_sub | axial | radial | sub_axial | b_axis</code> (with <code>gauge_len</code> checked by <code>CNC-MT15</code> on tilted B-axis work planes), <code>sub_spindle_offset</code> for dual-spindle B-axis turning tools (auto-flipping <code>B180&deg;</code>, mirroring tip orientation, and emitting secondary offset registers), and <code>datum { c_zero: hex_flat | keyway | cross_hole | arbitrary | feature }</code>. Inside <code>part_transfer</code>, control <code>sub_work_offset</code>, <code>c_phase_sync: auto | true | false</code> (automatically locking C1&harr;C2 phase only when Op 2 mills), and <code>seat_mode: grip_len | shoulder_seat</code> &mdash; plus first-class <code>locate_datum</code> (Z face/shoulder &amp; C-axis flat/cross-hole probing via <code>G65 P9811</code>/<code>P9822</code>, <code>CYCLE978</code>/<code>CYCLE998</code>, <code>CALL OO10</code>/<code>OO18</code>, or manual <code>M00</code>), <code>bar_stop</code>, <code>check_tool</code>, <code>ref_edge</code>, <code>depth_ref</code>, and <code>comp_mode</code> with an automatic operator referencing contract header.</p>
+              </div>
+
               <div class="lesson-footer-links">
                 <span class="lesson-meta" style="margin:0;">Watch horizontal main/sub-spindle + tilting B-axis head live:</span>
                 <div class="example-pills">

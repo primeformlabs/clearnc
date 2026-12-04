@@ -505,6 +505,15 @@ pub fn verify_millturn_gcode(
                     continue;
                 }
 
+                // Okuma probe / tool-setter macro calls (`CALL OO10`, `CALL OO18`, `CALL OO30`)
+                if has_g_code(&codes, "CALL")
+                    && (has_g_code(&codes, "OO10")
+                        || has_g_code(&codes, "OO18")
+                        || has_g_code(&codes, "OO30"))
+                {
+                    continue;
+                }
+
                 // Okuma 3D Coordinate Conversion CALL OO88
                 if has_g_code(&codes, "CALL") && has_g_code(&codes, "OO88") {
                     if let Some((orig, _pa, pb, pc, ph)) = parse_okuma_oo88_args(trim) {
@@ -706,12 +715,26 @@ pub fn verify_millturn_gcode(
                 }
             }
 
-            if !is_okuma && has_g_code(&codes, "G55") {
-                cur_spindle = "sub".into();
-                in_transfer_block = false;
+            if !is_okuma
+                && (has_g_code(&codes, "G55")
+                    || has_g_code(&codes, "G56")
+                    || has_g_code(&codes, "G57")
+                    || has_g_code(&codes, "G58")
+                    || has_g_code(&codes, "G59"))
+            {
+                if in_transfer_block || has_g_code(&codes, "G55") {
+                    cur_spindle = "sub".into();
+                    in_transfer_block = false;
+                }
                 continue;
             }
             if !is_okuma && has_g_code(&codes, "G54") {
+                continue;
+            }
+            if !is_okuma && has_g_code(&codes, "G65") {
+                continue;
+            }
+            if has_g_code(&codes, "M00") || has_g_code(&codes, "M01") {
                 continue;
             }
 
@@ -1711,6 +1734,8 @@ pub fn verify_millturn_gcode(
                         .unwrap_or("");
                     let op_k = if motion_mode == 0 {
                         "rapid"
+                    } else if tool_type == "bar_stop" {
+                        "bar_stop"
                     } else if tool_type == "id_bore" {
                         "bore_finish"
                     } else if matches!(tool_type, "od_groove" | "id_groove" | "face_groove") {
@@ -1723,6 +1748,13 @@ pub fn verify_millturn_gcode(
                         "turn_finish"
                     };
                     let g = [next_dia * 0.5, 0.0, next_z];
+                    let mut mv_meta = json!({ "mt_turn": true, "mt_mode": "turn", "spindle": cur_spindle });
+                    if tool_type == "bar_stop" {
+                        mv_meta["bar_stop"] = json!(true);
+                    }
+                    if tnrc_active {
+                        mv_meta["comp_mode"] = json!("controller");
+                    }
                     sim_moves.push(Move {
                         kind: kind.to_string(),
                         dia: Some(next_dia),
@@ -1733,7 +1765,7 @@ pub fn verify_millturn_gcode(
                         feed: if motion_mode != 0 { Some(cur_feed) } else { None },
                         tool_name: active_tool.clone(),
                         op_kind: op_k.into(),
-                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": cur_spindle }),
+                        meta: mv_meta,
                         source_line: ln,
                         setup_title: prog_key.clone(),
                         step_index: 1,
@@ -1805,7 +1837,9 @@ pub fn verify_millturn_gcode(
                 match m.kind.as_str() {
                     "mode_turn" => { exp_mill = false; emx = None; emy = None; emz = None; }
                     "mode_mill" => { exp_mill = true; emx = None; emy = None; emz = None; }
-                    "tool_change" | "work_plane_on" | "work_plane_off" | "part_transfer" | "cycle_thread" => {
+                    "tool_change" | "work_plane_on" | "work_plane_off" | "part_transfer" | "cycle_thread"
+                    | "pause" | "operator_stop" | "optional_stop" | "probe_datum_z" | "probe_datum_c"
+                    | "check_tool" => {
                         emx = None; emy = None; emz = None;
                     }
                     "rapid" => {
@@ -1819,11 +1853,14 @@ pub fn verify_millturn_gcode(
                         }
                     }
                     "linear" => {
+                        let has_comp_word = m.meta.get("tnrc").and_then(|v| v.as_str()).is_some()
+                            || m.meta.get("crc").and_then(|v| v.as_str()).is_some();
                         let changed = if exp_mill {
                             let fx = m.meta["local_x"].as_f64().or(m.x).map(fmt_modal);
                             let fy = m.meta["local_y"].as_f64().or(m.y).map(fmt_modal);
                             let fz = m.meta["local_z"].as_f64().or(m.z).map(fmt_modal);
-                            let c = fx.as_ref().is_some_and(|s| emx.as_deref() != Some(s.as_str()))
+                            let c = has_comp_word
+                                || fx.as_ref().is_some_and(|s| emx.as_deref() != Some(s.as_str()))
                                 || fy.as_ref().is_some_and(|s| emy.as_deref() != Some(s.as_str()))
                                 || fz.as_ref().is_some_and(|s| emz.as_deref() != Some(s.as_str()));
                             if c {
@@ -1835,7 +1872,8 @@ pub fn verify_millturn_gcode(
                         } else {
                             let fx = m.dia.map(fmt_modal);
                             let fz = m.z.map(fmt_modal);
-                            let c = fx.as_ref().is_some_and(|s| emx.as_deref() != Some(s.as_str()))
+                            let c = has_comp_word
+                                || fx.as_ref().is_some_and(|s| emx.as_deref() != Some(s.as_str()))
                                 || fz.as_ref().is_some_and(|s| emz.as_deref() != Some(s.as_str()));
                             if c {
                                 if let Some(s) = fx { emx = Some(s); }

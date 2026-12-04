@@ -256,7 +256,8 @@ pub fn simulate_source_with_pickup_mode(
     } else if optimized.flavor == "mill_5axis" {
         compiler_mill5::compile_mill5(&optimized)
     } else if optimized.flavor == "mill_turn" {
-        compiler_millturn::compile_millturn(&optimized)
+        let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+        compiler_millturn::compile_millturn_with_options(&optimized, mode)
     } else {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
@@ -739,7 +740,8 @@ fn compile_expanded(
             let ctrl = controller.unwrap_or("mazak_integrex_i200st");
             let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
-            let plan = compiler_millturn::compile_millturn(&optimized);
+            let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+            let plan = compiler_millturn::compile_millturn_with_options(&optimized, mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,

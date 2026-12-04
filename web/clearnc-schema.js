@@ -66,7 +66,9 @@ export const FALLBACK_SCHEMA = {
       p('allowance', 'mm', false, '2mm', '2mm', 'Near-net-shape machining stock allowance'),
       p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face (lathe)'),
     ]},
-    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional lathe ref_edge, depth_ref, comp_mode, second_offset and 5-axis holder geometry)', params: [
+    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional lathe/mill-turn mounting, sub_spindle_offset, ref_edge, depth_ref, comp_mode, second_offset and 5-axis holder geometry)', params: [
+      p('mounting', 'enum', false, 'b_axis', 'b_axis', 'Tool mounting orientation (mill-turn: static_main, static_sub, axial, radial, sub_axial, b_axis; lathe: inverted, upright)', ['static_main', 'static_sub', 'axial', 'radial', 'sub_axial', 'b_axis', 'inverted', 'upright']),
+      p('sub_spindle_offset', 'count', false, '12', '12', 'Secondary offset register for dual-spindle B-axis turning tools when flipped to sub-spindle (e.g. T0112 / Siemens D2)'),
       p('ref_edge', 'enum', false, 'front_edge', 'front_edge', 'Parting/grooving blade touch-off edge (front_edge, back_edge, or center)', ['front_edge', 'back_edge', 'center']),
       p('depth_ref', 'enum', false, 'full_dia', 'full_dia', 'Twist drill depth reference: full_dia (adds conical point height) or tip (exact tip depth)', ['full_dia', 'tip']),
       p('comp_mode', 'enum', false, 'cam', 'cam', 'Lathe nose-radius compensation mode: cam (G40 pre-compensated) or controller (nominal contour + G41/G42)', ['cam', 'controller']),
@@ -130,10 +132,11 @@ export const FALLBACK_SCHEMA = {
         '"turn_180"',
       ]),
     ]},
-    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, work_offset, z_shift)', params: [
+    { name: 'datum', flavor: 'core', category: 'safety', summary: 'Part coordinate zero reference (X0, Y0, Z0, C0, work_offset, z_shift)', params: [
       p('work_offset', 'string', false, '"G54"', '"G54"', 'Controller work coordinate offset (G54..G59)'),
       p('z_zero', 'enum', false, 'finished_front_face', 'finished_front_face', 'Lathe Z0 anchor: finished_front_face (part in -Z), raw_front_face, or jaw_stop / back_face / chuck_face (part in +Z)', ['finished_front_face', 'raw_front_face', 'jaw_stop', 'back_face', 'chuck_face', 'stock_top', 'finished_top_face']),
       p('z_shift', 'enum', false, 'auto', 'auto', 'Automatic G52/TRANS Z work shift on remaining_stock setups (auto or manual)', ['auto', 'manual']),
+      p('c_zero', 'enum', false, 'arbitrary', 'hex_flat', 'Mill-turn C-axis angular zero anchor (hex_flat, keyway, cross_hole, arbitrary, or feature)', ['hex_flat', 'keyway', 'cross_hole', 'arbitrary', 'feature']),
     ]},
     { name: 'safety', flavor: 'core', category: 'safety', summary: 'Safe index/retract heights, clearance, and max RPM cap', params: [] },
     { name: 'apply', flavor: 'mill_3axis', category: 'transform', summary: 'Apply symmetry or pattern transforms (mirror_x, mirror_y, bolt_circle, grid)', params: [] },
@@ -644,6 +647,9 @@ export const FALLBACK_SCHEMA = {
         p('sync_rpm', 'rpm', true, '600 rpm', '600 rpm', 'Synchronized main + sub-spindle rotation speed during transfer'),
         p('part_off_tool', 'tool', true, 'cutoff', 'cutoff', 'Part-off grooving blade tool'),
         p('at_z', 'mm', true, '-72mm', '-72mm', 'Axial cutoff Z coordinate'),
+        p('sub_work_offset', 'string', false, '"G55"', '"G55"', 'Sub-spindle Op 2 work coordinate offset switched to after handoff (default G55)'),
+        p('c_phase_sync', 'enum', false, 'auto', 'auto', 'C1↔C2 angular phase synchronization during handoff: auto (ON when Op 2 mills, OFF for pure back-turning), true, or false', ['auto', 'true', 'false']),
+        p('seat_mode', 'enum', false, 'grip_len', 'shoulder_seat', 'Sub-spindle seating policy: grip_len (rapid to W depth) or shoulder_seat (torque-skip / shoulder-seated advance)', ['grip_len', 'shoulder_seat']),
         p('speed', 'm/min | rpm', true, '120 m/min', '120 m/min', 'Cutoff cutting speed or RPM'),
         p('feed', 'mm/rev', true, '0.08 mm/rev', '0.08 mm/rev', 'Cutoff feed per revolution'),
         p('coolant', 'enum', false, 'flood', 'flood', 'Coolant delivery mode', COOLANT_CHOICES),

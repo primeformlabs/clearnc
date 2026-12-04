@@ -944,12 +944,13 @@ fn verify_milling_setup_gouges(
         let next_lz = mv.meta.get("local_z").and_then(|v| v.as_f64()).unwrap_or(if is_local_plane_flavor { cur_lz } else { next_z });
 
         let is_cut = matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw");
+        let is_controller_crc = mv.meta.get("comp_mode").and_then(|v| v.as_str()) == Some("controller");
         let checkable_op = matches!(
             mv.op_kind.as_str(),
             "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
         );
 
-        if is_cut && checkable_op && (!is_local_plane_flavor || has_local) {
+        if is_cut && checkable_op && !is_controller_crc && (!is_local_plane_flavor || has_local) {
             let key = (mv.step_index, mv.op_kind.clone(), mv.source_line);
             if let Some(ops) = op_lookup.get(&key) {
                 let tool_r = cur_tool
@@ -2243,6 +2244,23 @@ fn replay_mill3_gcode_gouges(
                 let all_outside = !ops.is_empty() && ops.iter().all(|o| o.kind == "profile_outside");
 
                 if all_inside || all_outside {
+                    let any_controller_crc = ops.iter().any(|o| {
+                        let empty_tf = HashMap::new();
+                        let tf = o
+                            .fields
+                            .get("tool")
+                            .and_then(EvalVal::as_str)
+                            .and_then(|n| prog.tools.get(n))
+                            .unwrap_or(&empty_tf);
+                        crate::validator::resolve_mill_comp_mode(o, tf)
+                            == crate::validator::MillCompMode::Controller
+                    });
+                    if any_controller_crc {
+                        cur_x = next_x;
+                        cur_y = next_y;
+                        cur_z = next_z;
+                        continue;
+                    }
                     let tool_r = cur_tool
                         .as_deref()
                         .or_else(|| ops[0].fields.get("tool").and_then(EvalVal::as_str))
@@ -2778,7 +2796,7 @@ fn replay_tilted_milling_gcode_gouges(
                     let g = val.round() as i32;
                     match g {
                         0..=3 => motion_mode = g,
-                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 70 | 71 | 130 | 131 | 140 | 141
+                        4 | 5 | 10 | 15 | 28 | 30 | 33 | 53 | 65 | 70 | 71 | 130 | 131 | 140 | 141
                         | 187 => {
                             skip_line = true;
                         }
@@ -2938,6 +2956,23 @@ fn replay_tilted_milling_gcode_gouges(
                 let all_outside = !ops.is_empty() && ops.iter().all(|o| o.kind == "profile_outside");
 
                 if all_inside || all_outside {
+                    let any_controller_crc = ops.iter().any(|o| {
+                        let empty_tf = HashMap::new();
+                        let tf = o
+                            .fields
+                            .get("tool")
+                            .and_then(EvalVal::as_str)
+                            .and_then(|n| prog.tools.get(n))
+                            .unwrap_or(&empty_tf);
+                        crate::validator::resolve_mill_comp_mode(o, tf)
+                            == crate::validator::MillCompMode::Controller
+                    });
+                    if any_controller_crc {
+                        cur_x = next_x;
+                        cur_y = next_y;
+                        cur_z = next_z;
+                        continue;
+                    }
                     let tool_r = cur_tool
                         .as_deref()
                         .or_else(|| ops[0].fields.get("tool").and_then(EvalVal::as_str))
@@ -3284,7 +3319,7 @@ fn replay_lathe_gcode_gouges(
                         54 if is_mill_turn => {
                             in_sub_spindle = false;
                         }
-                        55 if is_mill_turn => {
+                        55..=59 if is_mill_turn => {
                             in_sub_spindle = true;
                         }
                         140 => {
@@ -3301,8 +3336,8 @@ fn replay_lathe_gcode_gouges(
                         }
                         // Non-contour/cycle/home/smoothing blocks (includes Haas 1-line G74,
                         // G53 home, G69, G187/G234/G254/G255, Siemens G71 metric / G75 home,
-                        // Okuma G71 threading / G169/G170, Fanuc G70..G76/G92)
-                        4 | 5 | 28 | 30 | 50 | 53 | 69 | 70..=76 | 92 | 169 | 170
+                        // Okuma G71 threading / G169/G170, Fanuc G70..G76/G92, G65/G31/G22 probing/skip)
+                        4 | 5 | 22 | 28 | 30 | 31 | 50 | 53 | 65 | 69 | 70..=76 | 92 | 169 | 170
                         | 187 | 234 | 254 | 255 => {
                             skip_line = true;
                         }
@@ -3425,16 +3460,26 @@ fn replay_lathe_gcode_gouges(
                                 if all_bore {
                                     let has_finish = ops.iter().any(|o| o.kind == "bore_finish");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+                                    let empty_tf = HashMap::new();
+                                    let is_controller_tnrc = ops.iter().any(|o| {
+                                        o.kind == "bore_finish"
+                                            && crate::validator::resolve_lathe_comp_mode(
+                                                o,
+                                                tool_fields.unwrap_or(&empty_tf),
+                                            ) == crate::validator::LatheCompMode::Controller
+                                    });
                                     let hand_non_right = tool_fields
                                         .and_then(|t| t.get("hand"))
                                         .and_then(EvalVal::as_str)
                                         .and_then(|h| TurningHand::parse(h).ok())
                                         .is_some_and(|h| h != TurningHand::Right);
-                                    let is_nose_centre = tool_fields
-                                        .and_then(|t| t.get("reference_point"))
-                                        .and_then(EvalVal::as_str)
-                                        == Some("nose_centre");
-                                    let id_comp_active = has_finish
+                                    let is_nose_centre = !is_controller_tnrc
+                                        && tool_fields
+                                            .and_then(|t| t.get("reference_point"))
+                                            .and_then(EvalVal::as_str)
+                                            == Some("nose_centre");
+                                    let id_comp_active = !is_controller_tnrc
+                                        && has_finish
                                         && (hand_non_right
                                             || tool_fields.is_some_and(|t| {
                                                 t.get("nose_comp").and_then(EvalVal::as_bool).unwrap_or(false)
@@ -3518,14 +3563,27 @@ fn replay_lathe_gcode_gouges(
                                 } else if all_turn {
                                     let has_finish = ops.iter().any(|o| o.kind == "turn_finish");
                                     let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
-                                    let is_nose_centre = tool_fields
-                                        .and_then(|t| t.get("reference_point"))
-                                        .and_then(EvalVal::as_str)
-                                        == Some("nose_centre");
-                                    let raw_nose_r = tool_fields
-                                        .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
-                                        .unwrap_or(0.0)
-                                        .max(0.0);
+                                    let empty_tf = HashMap::new();
+                                    let is_controller_tnrc = ops.iter().any(|o| {
+                                        o.kind == "turn_finish"
+                                            && crate::validator::resolve_lathe_comp_mode(
+                                                o,
+                                                tool_fields.unwrap_or(&empty_tf),
+                                            ) == crate::validator::LatheCompMode::Controller
+                                    });
+                                    let is_nose_centre = !is_controller_tnrc
+                                        && tool_fields
+                                            .and_then(|t| t.get("reference_point"))
+                                            .and_then(EvalVal::as_str)
+                                            == Some("nose_centre");
+                                    let raw_nose_r = if is_controller_tnrc {
+                                        0.0
+                                    } else {
+                                        tool_fields
+                                            .and_then(|t| q_val(t.get("nose_rad"), &[Dimension::Length]))
+                                            .unwrap_or(0.0)
+                                            .max(0.0)
+                                    };
                                     let env = build_gouge_turning_envelope(tool_fields, false, raw_nose_r, &prog.machine);
                                     let rule_name = if has_finish {
                                         "part_gouge_od_finish"

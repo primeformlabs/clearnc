@@ -1171,13 +1171,14 @@ fn check_mill_assembly_chuck_hit(
     jaw_face_z: f64,
     sub_jaw_face_z: f64,
     has_sub_spindle: bool,
+    on_sub_spindle: bool,
     chuck_r: f64,
     jaw_margin: f64,
 ) -> Option<(&'static str, &'static str, [f64; 3])> {
     let check_pt = |c: [f64; 3], rad: f64| -> Option<&'static str> {
         let xy_r = c[0].hypot(c[1]);
         if xy_r <= chuck_r + rad - 0.1 {
-            if c[2] - rad < jaw_face_z + jaw_margin - 0.15 {
+            if !on_sub_spindle && c[2] - rad < jaw_face_z + jaw_margin - 0.15 {
                 return Some("main spindle 3-jaw chuck");
             }
             if has_sub_spindle && c[2] + rad > sub_jaw_face_z - jaw_margin + 0.15 {
@@ -1557,6 +1558,12 @@ pub fn simulate_millturn_setup(
             }
             "mode_mill" => {
                 cur_mode = "mill".to_string();
+                cur_pos = [
+                    si_dia * 0.5,
+                    0.0,
+                    if cur_spindle == "sub" { part_rear_z - 30.0 } else { si_z },
+                ];
+                cur_dia = si_dia;
                 pending_plane_index = true;
                 continue;
             }
@@ -1654,7 +1661,11 @@ pub fn simulate_millturn_setup(
 
         // Automated Sub-Spindle Part Transfer event
         if mv.kind == "part_transfer" {
-            if let Some(at_z) = mv.meta["at_z_mm"].as_f64().or_else(|| mv.meta["at_z"].as_f64()) {
+            if let Some(at_z) = mv.meta["physical_at_z_mm"]
+                .as_f64()
+                .or_else(|| mv.meta["at_z_mm"].as_f64())
+                .or_else(|| mv.meta["at_z"].as_f64())
+            {
                 for i in 0..n_bins {
                     if z_bins[i] < at_z - 0.05 {
                         od_r[i] = 0.0;
@@ -1700,10 +1711,18 @@ pub fn simulate_millturn_setup(
             continue;
         }
 
-        if mv.kind == "pause" {
+        if matches!(
+            mv.kind.as_str(),
+            "pause" | "operator_stop" | "optional_stop" | "probe_datum_z" | "probe_datum_c" | "check_tool"
+        ) {
+            let seg_k = if matches!(mv.kind.as_str(), "probe_datum_z" | "probe_datum_c" | "check_tool") {
+                "probe"
+            } else {
+                "pause"
+            };
             segments.push(SimSegment {
                 index: seg_idx,
-                kind: "pause".into(),
+                kind: seg_k.into(),
                 setup_index: sm.index,
                 step_index: mv.step_index,
                 step_title: mv.step_title.clone(),
@@ -1838,8 +1857,9 @@ pub fn simulate_millturn_setup(
             } else {
                 0.0
             };
+            let blade_z_shift = mv.meta["blade_z_shift_mm"].as_f64().unwrap_or(0.0);
             if cur_spindle == "main" {
-                let end_z = next_z - blade_offset;
+                let end_z = next_z - blade_z_shift - blade_offset;
                 if end_z <= jaw_face_z + jaw_margin - 0.05 && next_dia * 0.5 <= chuck_r + 5.0 {
                     push_collision(
                         "CNC-SIM02",
@@ -1873,7 +1893,10 @@ pub fn simulate_millturn_setup(
             }
 
             // 2. Rapid into uncut bar stock (CNC-SIM01)
-            if mv.kind == "rapid" {
+            let is_non_cutting_ref = mv.meta["bar_stop"].as_bool() == Some(true)
+                || mv.meta["locate_datum"].as_bool() == Some(true)
+                || matches!(tool_type, "bar_stop" | "touch_probe");
+            if mv.kind == "rapid" && !is_non_cutting_ref {
                 let pure_outward_radial = (next_z - cur_z).abs() < 1e-3 && next_dia > cur_dia;
                 let pure_away_z = (next_dia - cur_dia).abs() < 1e-3
                     && ((cur_spindle == "main" && next_z > cur_z)
@@ -1952,7 +1975,7 @@ pub fn simulate_millturn_setup(
 
             // 4. Material removal (1D profile + 3D voxel grid)
             match mv.kind.as_str() {
-                "linear" | "arc_cw" | "arc_ccw" => {
+                "linear" | "arc_cw" | "arc_ccw" if !is_non_cutting_ref => {
                     let r0 = cur_dia * 0.5;
                     let r1 = next_dia * 0.5;
                     let za = cur_z.min(next_z);
@@ -1984,7 +2007,7 @@ pub fn simulate_millturn_setup(
                         turn_dirty_for_cad = true;
                     } else if mv.op_kind == "part_off" {
                         if r1 <= 1.0 {
-                            let cut_z = next_z;
+                            let cut_z = mv.meta["physical_at_z_mm"].as_f64().unwrap_or(next_z - blade_z_shift);
                             for i in 0..n_bins {
                                 if z_bins[i] < cut_z + 0.05 {
                                     od_r[i] = 0.0;
@@ -2271,7 +2294,7 @@ pub fn simulate_millturn_setup(
 
             let is_clearance_index_arc = mv.kind == "rapid"
                 && (pending_plane_index || mv.meta["clearance_index"].as_bool().unwrap_or(false))
-                && point_outside_stock_margin(cur_pos, 4.0)
+                && point_outside_stock_margin(cur_pos, 1.5)
                 && point_outside_stock_margin(next_pos, 4.0);
             pending_plane_index = false;
 
@@ -2354,6 +2377,7 @@ pub fn simulate_millturn_setup(
                         jaw_face_z,
                         sub_jaw_face_z,
                         has_sub_spindle,
+                        cur_spindle == "sub",
                         chuck_r,
                         jaw_margin,
                     ) {

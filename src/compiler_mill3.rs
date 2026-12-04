@@ -2592,6 +2592,11 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         let tdia = q_or(tool.get("dia"), 10.0);
                         let tr = tdia / 2.0;
                         let plunge_feed = (feed * 4.0).round() / 10.0;
+                        let mill_comp = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                            crate::validator::resolve_mill_comp_mode(op, tool)
+                        } else {
+                            crate::validator::MillCompMode::Cam
+                        };
                         let (z_top, z_bot, step_down, inside, offset, leave_w) = if op.kind == "edge_break" {
                             let zf = q_or(op.fields.get("z_face"), 0.0);
                             let sz = q_or(op.fields.get("size"), 0.5);
@@ -2604,7 +2609,12 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let sd = q_or(op.fields.get("step_down"), 5.0).max(0.1);
                             let lw = q_or(op.fields.get("leave_wall"), 0.0);
                             let ins = op.kind == "profile_inside";
-                            (zt, zb, sd, ins, if ins { -(tr + lw) } else { tr + lw }, lw)
+                            let eff_r = if mill_comp == crate::validator::MillCompMode::Controller {
+                                0.0
+                            } else {
+                                tr
+                            };
+                            (zt, zb, sd, ins, if ins { -(eff_r + lw) } else { eff_r + lw }, lw)
                         };
 
                         let is_cyl_stock = prog
@@ -2721,6 +2731,66 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             )
                                         }
                                         EntryStrategy::Plunge => {
+                                            if mill_comp != crate::validator::MillCompMode::Cam {
+                                                let crc_on = if cut_dir == "conventional" { "G42" } else { "G41" };
+                                                let lead_d = if mill_comp == crate::validator::MillCompMode::Controller {
+                                                    (tr + 2.0).max(3.0)
+                                                } else {
+                                                    (tr * 0.5).max(2.0)
+                                                };
+                                                let (tx, ty) = match path.segs.first() {
+                                                    Some(PathSeg2D::Line { to }) => (to.0 - path.start.0, to.1 - path.start.1),
+                                                    Some(PathSeg2D::Arc { to, .. }) => (to.0 - path.start.0, to.1 - path.start.1),
+                                                    None => (1.0, 0.0),
+                                                };
+                                                let tlen = tx.hypot(ty).max(1e-6);
+                                                let (nx, ny) = if cut_dir == "conventional" {
+                                                    (ty / tlen, -tx / tlen)
+                                                } else {
+                                                    (-ty / tlen, tx / tlen)
+                                                };
+                                                let lead_x = ((path.start.0 + nx * lead_d) * 1000.0).round() / 1000.0;
+                                                let lead_y = ((path.start.1 + ny * lead_d) * 1000.0).round() / 1000.0;
+                                                moves.push(Move { kind: "rapid".into(), x: Some(lead_x), y: Some(lead_y), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    x: Some(path.start.0),
+                                                    y: Some(path.start.1),
+                                                    z: Some(z_next),
+                                                    feed: Some(feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    meta: json!({ "comp_mode": mill_comp.as_str(), "crc": crc_on }),
+                                                    ..base.clone()
+                                                });
+                                                let prev_len = moves.len();
+                                                emit_contour_path_moves(&mut moves, path, z_next, feed, &base);
+                                                for m in &mut moves[prev_len..] {
+                                                    if let serde_json::Value::Object(ref mut obj) = m.meta {
+                                                        obj.insert("comp_mode".into(), json!(mill_comp.as_str()));
+                                                    } else {
+                                                        m.meta = json!({ "comp_mode": mill_comp.as_str() });
+                                                    }
+                                                }
+                                                let end_pt = match path.segs.last() {
+                                                    Some(PathSeg2D::Line { to }) | Some(PathSeg2D::Arc { to, .. }) => *to,
+                                                    None => path.start,
+                                                };
+                                                let out_x = ((end_pt.0 + nx * lead_d) * 1000.0).round() / 1000.0;
+                                                let out_y = ((end_pt.1 + ny * lead_d) * 1000.0).round() / 1000.0;
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    x: Some(out_x),
+                                                    y: Some(out_y),
+                                                    z: Some(z_next),
+                                                    feed: Some(feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    meta: json!({ "comp_mode": mill_comp.as_str(), "crc": "G40" }),
+                                                    ..base.clone()
+                                                });
+                                                continue;
+                                            }
                                             moves.push(Move { kind: "rapid".into(), x: Some(path.start.0), y: Some(path.start.1), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
@@ -2861,7 +2931,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         let pts = resolve_op_points(op, prog);
                         if !pts.is_empty() {
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
-                            let depth = q_or(op.fields.get("depth"), 10.0);
+                            let raw_depth = q_or(op.fields.get("depth"), 10.0);
                             let peck = q_or(op.fields.get("peck"), 0.0);
                             let dwell_s = q_or(op.fields.get("dwell"), 0.0);
                             let r_plane = z_top + clearance_z;
@@ -2901,6 +2971,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     .unwrap_or_else(|| q_or(tool.get("dia"), 6.0))
                             } else {
                                 q_or(tool.get("dia"), 6.0)
+                            };
+                            let explicit_dref = if op.kind == "drill" {
+                                crate::validator::resolve_explicit_depth_ref(op, tool)
+                            } else {
+                                None
+                            };
+                            let depth = if explicit_dref == Some(crate::validator::LatheDepthRef::FullDia)
+                                && tool_type == "twist_drill"
+                            {
+                                let tip_h = crate::validator::drill_point_cone_height_mm(hole_dia, tip_angle_deg);
+                                ((raw_depth + tip_h) * 1000.0).round() / 1000.0
+                            } else {
+                                raw_depth
                             };
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             for (px, py) in pts {
@@ -6507,7 +6590,11 @@ fn attach_cad_to_last_cut(moves: &mut [Move], cad_ev: serde_json::Value) {
         .rev()
         .find(|m| matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw"))
     {
-        mv.meta = json!({ "cad_event": cad_ev });
+        if let serde_json::Value::Object(ref mut map) = mv.meta {
+            map.insert("cad_event".into(), cad_ev);
+        } else {
+            mv.meta = json!({ "cad_event": cad_ev });
+        }
     }
 }
 

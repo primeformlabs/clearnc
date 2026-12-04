@@ -1,4 +1,4 @@
-//! Mazak INTEGREX i-200ST (Matrix 2 — Single-Channel EIA/ISO Multi-Tasking Mill-Turn)
+﻿//! Mazak INTEGREX i-200ST (Matrix 2 — Single-Channel EIA/ISO Multi-Tasking Mill-Turn)
 //! post-processor + exact step-to-G-code SourceMap.
 //!
 //! Emits full shop-floor ISO modal output with authentic Mazak Matrix 2 codes:
@@ -42,6 +42,113 @@ fn comment(text: &str) -> String {
     }
     let trimmed = out.trim();
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn ref_comment(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' | '|' | '>' | '\'')
+        {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+        if out.len() >= 92 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn emit_millturn_referencing_summary(
+    lines: &mut Vec<String>,
+    setup: &crate::motion::SetupMotion,
+    pocket_map: &HashMap<String, usize>,
+    dialect: crate::machines::ControllerDialect,
+) {
+    if setup.datum_comments.is_empty() {
+        return;
+    }
+    let is_siemens = dialect == crate::machines::ControllerDialect::Siemens840d;
+    let is_okuma = dialect == crate::machines::ControllerDialect::OkumaOsp;
+    let push_c = |lines: &mut Vec<String>, body: &str| {
+        let clean = ref_comment(body);
+        if is_siemens {
+            lines.push(format!("; {clean}"));
+        } else {
+            lines.push(format!("({clean})"));
+        }
+    };
+    push_c(lines, "MILL-TURN REFERENCING CONTRACT");
+    for dc in &setup.datum_comments {
+        push_c(lines, &format!("REF: {dc}"));
+    }
+    let mut seen_tools: Vec<String> = Vec::new();
+    for mv in &setup.moves {
+        if mv.kind != "tool_change" {
+            continue;
+        }
+        let Some(tn) = mv.tool_name.as_deref() else {
+            continue;
+        };
+        if seen_tools.iter().any(|s| s == tn) {
+            continue;
+        }
+        seen_tools.push(tn.to_string());
+        let pk = pocket_map.get(tn).copied().unwrap_or(1);
+        let tcode = if is_siemens {
+            format!("T{pk} D1")
+        } else if is_okuma {
+            format!("T{pk:02}{pk:02}{pk:02}")
+        } else {
+            format!("T{pk:02}{pk:02}")
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(m) = mv.meta["mounting"].as_str() {
+            parts.push(format!("MOUNT={}", m.to_ascii_uppercase()));
+        }
+        if let Some(gl) = mv.meta["gauge_len_mm"].as_f64() {
+            parts.push(format!("GAUGE={gl:.1}MM"));
+        }
+        if let Some(so) = mv.meta["sub_spindle_offset"].as_u64() {
+            let so_lbl = if is_siemens {
+                format!("SUB_OFF=D{so}")
+            } else {
+                format!("SUB_OFF={so:02}")
+            };
+            parts.push(so_lbl);
+        }
+        if let Some(re) = mv.meta["ref_edge_label"].as_str() {
+            let bw = mv.meta["blade_width_mm"].as_f64().unwrap_or(3.0);
+            parts.push(format!("REF_EDGE={re} W={bw:.2}MM"));
+        }
+        if let Some(dr) = mv.meta["depth_ref"].as_str() {
+            parts.push(format!("DEPTH_REF={}", dr.to_ascii_uppercase()));
+        }
+        if let Some(cm) = mv.meta["comp_mode"].as_str() {
+            if cm == "controller" {
+                if let Some(tnrc) = mv.meta["tnrc"].as_str() {
+                    let tip = mv.meta["eff_tip_direction"].as_i64().unwrap_or(3);
+                    let nr = mv.meta["nose_rad_mm"].as_f64().unwrap_or(0.0);
+                    parts.push(format!("COMP=CTRL {tnrc} R={nr:.2} T={tip}"));
+                } else {
+                    parts.push("COMP=CONTROLLER".into());
+                }
+            } else {
+                parts.push(format!("COMP={}", cm.to_ascii_uppercase()));
+            }
+        }
+        if parts.is_empty() {
+            let tt = mv.meta["tool_type"].as_str().unwrap_or("TOOL");
+            parts.push(tt.to_ascii_uppercase());
+        }
+        push_c(
+            lines,
+            &format!("REF {tcode} {}: {}", tn.to_ascii_uppercase(), parts.join(" | ")),
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -106,7 +213,24 @@ pub fn post_millturn(
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_turn")?;
+    Ok(post_millturn_for_machine(
+        plan,
+        &machine,
+        controller,
+        tooling_map,
+        program_number,
+    ))
+}
 
+/// Post-process a mill-turn `MotionPlan` for an explicit `MachineProfile` (Mazak/Fanuc EIA,
+/// Okuma OSP, or Siemens SINUMERIK 840D sl / ONE).
+pub fn post_millturn_for_machine(
+    plan: &MotionPlan,
+    machine: &crate::machines::MachineProfile,
+    controller: &str,
+    tooling_map: Option<&HashMap<String, usize>>,
+    program_number: u32,
+) -> (BTreeMap<String, String>, SourceMap) {
     let mut pocket_map: HashMap<String, usize> = HashMap::new();
     for (idx, t) in plan.tools_used.iter().enumerate() {
         let pk = tooling_map.and_then(|m| m.get(t).copied()).unwrap_or(idx + 1);
@@ -114,13 +238,21 @@ pub fn post_millturn(
     }
 
     if machine.dialect == crate::machines::ControllerDialect::OkumaOsp {
-        return Ok(post_millturn_okuma_osp(
+        return post_millturn_okuma_osp(
             plan,
-            &machine,
+            machine,
             controller,
             &pocket_map,
             program_number,
-        ));
+        );
+    }
+    if machine.dialect == crate::machines::ControllerDialect::Siemens840d {
+        return post_millturn_siemens_840d(
+            plan,
+            machine,
+            controller,
+            &pocket_map,
+        );
     }
 
     let mut out_files = BTreeMap::new();
@@ -152,6 +284,7 @@ pub fn post_millturn(
         lines.push("G21 G40 G80 G90".into());
         lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
         lines.push(wo.clone());
+        emit_millturn_referencing_summary(&mut lines, setup, &pocket_map, machine.dialect);
 
         let mut in_mill_mode = false;
         let mut twp_active = false;
@@ -159,6 +292,7 @@ pub fn post_millturn(
         let mut active_pocket = 1usize;
         let mut h_active = false;
         let mut active_spindle = "main";
+        let mut active_sub_wo = "G55".to_string();
         let mut modal = MtModalState::default();
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
@@ -255,7 +389,13 @@ pub fn post_millturn(
                         lines.push("G91 G28 X0. Z0.".into());
                         lines.push("G90".into());
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
-                        lines.push(if active_spindle == "sub" { "G55".into() } else { wo.clone() });
+                        lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() });
+                    } else if let Some(so) = mv.meta["active_offset"].as_u64() {
+                        let so_u = so as usize;
+                        lines.push(format!("T{pk:02}{so_u:02} ({} SUB-SPINDLE OFFSET)", comment(tn)));
+                        if let Some(b_deg) = mv.meta["b_axis_flip_deg"].as_f64() {
+                            lines.push(format!("G00 B{} (B-AXIS SUB-SPINDLE FLIP)", fmt_num(b_deg)));
+                        }
                     } else {
                         lines.push(format!("T{pk:02}{pk:02} ({})", comment(tn)));
                     }
@@ -349,12 +489,29 @@ pub fn post_millturn(
                     let max_r = mv.max_rpm.unwrap_or(3000.0).round() as i64;
                     let vc = mv.surface_speed_m_min.unwrap_or(110.0).round() as i64;
                     let cool = mv.coolant.as_deref().unwrap_or("flood");
+                    let sub_wo = mv.meta["sub_work_offset"].as_str().unwrap_or("G55");
+                    let c_phase_explicit = mv.meta["c_phase_sync_explicit"].as_bool().unwrap_or(false);
+                    let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
+                    let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
                     lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 -> OP 2)".into());
                     lines.push("M307 (SUB-SPINDLE CHUCK OPEN)".into());
                     lines.push(format!("G97 S{sync_rpm} M03"));
-                    lines.push("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE PHASE/SPEED)".into());
-                    lines.push(format!("G00 W{} (SUB-SPINDLE APPROACH TO GRIP)", fmt_num(-sub_grip)));
+                    if !c_phase_explicit {
+                        lines.push("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE PHASE/SPEED)".into());
+                    } else if c_phase_on {
+                        lines.push("M511 (SYNCHRONIZE MAIN & SUB-SPINDLE SPEED)".into());
+                        lines.push("M513 (LOCK C1-C2 PHASE SYNC)".into());
+                    } else {
+                        lines.push("M511 (SPEED SYNC ONLY - C-PHASE SYNC SKIPPED)".into());
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        let pre_w = (sub_grip - 2.0).max(0.0);
+                        lines.push(format!("G00 W{} (PRE-POSITION FOR SHOULDER SEAT)", fmt_num(-pre_w)));
+                        lines.push(format!("G31 W{} F200. (TORQUE-SKIP SHOULDER SEAT ADVANCE)", fmt_num(-sub_grip)));
+                    } else {
+                        lines.push(format!("G00 W{} (SUB-SPINDLE APPROACH TO GRIP)", fmt_num(-sub_grip)));
+                    }
                     lines.push("M306 (SUB-SPINDLE CHUCK CLAMP)".into());
                     lines.push(format!("G50 S{max_r}"));
                     lines.push(format!("G96 S{vc} M03"));
@@ -368,8 +525,77 @@ pub fn post_millturn(
                     lines.push("M510 (CANCEL SPINDLE SYNC)".into());
                     lines.push("M207 (MAIN CHUCK UNCLAMP)".into());
                     lines.push("G28 W0. (RETRACT SUB-SPINDLE TO HOME)".into());
-                    lines.push("G55 (SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET)".into());
+                    lines.push(format!("{sub_wo} (SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET)"));
                     active_spindle = "sub";
+                    active_sub_wo = sub_wo.to_string();
+                    modal.reset();
+                }
+                "pause" | "operator_stop" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+                    lines.push(format!("M00 ({})", ref_comment(reason)));
+                    modal.reset();
+                }
+                "optional_stop" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+                    lines.push(format!("M01 ({})", ref_comment(reason)));
+                    modal.reset();
+                }
+                "probe_datum_z" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
+                    let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&wo);
+                    let wo_num = mv.meta["wo_num"].as_u64().unwrap_or(54);
+                    lines.push("G65 P9832 (PROBE ON)".into());
+                    lines.push(format!(
+                        "G65 P9811 Z{} H{} S{} (PROBE Z SURFACE -> {loc_wo})",
+                        fmt_num(ez),
+                        fmt_num(tol),
+                        wo_num
+                    ));
+                    lines.push("G65 P9833 (PROBE OFF)".into());
+                    modal.reset();
+                }
+                "probe_datum_c" => {
+                    let az = mv.meta["at_z_mm"].as_f64().or(mv.z).unwrap_or(-20.0);
+                    let ec = mv.meta["expected_c_deg"].as_f64().or(mv.c).unwrap_or(0.0);
+                    let tol = mv.meta["tol_deg"].as_f64().unwrap_or(1.0);
+                    let feat = mv.meta["feature"].as_str().unwrap_or("flat");
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&wo);
+                    let wo_num = mv.meta["wo_num"].as_u64().unwrap_or(54);
+                    lines.push("G65 P9832 (PROBE ON)".into());
+                    lines.push(format!(
+                        "G65 P9822 Z{} C{} H{} S{} (PROBE C-AXIS {} -> {loc_wo})",
+                        fmt_num(az),
+                        fmt_num(ec),
+                        fmt_num(tol),
+                        wo_num,
+                        ref_comment(feat)
+                    ));
+                    lines.push("G65 P9833 (PROBE OFF)".into());
+                    modal.reset();
+                }
+                "check_tool" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G99");
+                    }
+                    let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+                    let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let st = pocket_map.get(tn).copied().unwrap_or(active_pocket);
+                    lines.push(format!(
+                        "G65 P9858 T{st} H{} ({})",
+                        fmt_num(tol),
+                        ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={tol:.3}MM"))
+                    ));
                     modal.reset();
                 }
                 "rapid" => {
@@ -449,6 +675,7 @@ pub fn post_millturn(
                 }
                 "linear" => {
                     if in_mill_mode {
+                        let crc = mv.meta.get("crc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
                         let fx = mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num);
                         let fy = mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num);
                         let fz = mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num);
@@ -462,9 +689,16 @@ pub fn post_millturn(
                         if let Some(ref s) = fz {
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
-                        if !axis_words.is_empty() {
+                        if crc.is_some() || !axis_words.is_empty() {
                             let mut w = Vec::new();
-                            if modal.g_mode != Some(1) {
+                            if let Some(code) = crc {
+                                w.push(code.to_string());
+                                if matches!(code, "G41" | "G42") {
+                                    w.push(format!("D{active_pocket:02}"));
+                                }
+                                w.push("G01".to_string());
+                                modal.g_mode = Some(1);
+                            } else if modal.g_mode != Some(1) {
                                 w.push("G01".to_string());
                                 modal.g_mode = Some(1);
                             }
@@ -483,6 +717,7 @@ pub fn post_millturn(
                         }
                     } else {
                         modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
+                        let tnrc = mv.meta.get("tnrc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
                         let fx = mv.dia.map(fmt_num);
                         let fz = mv.z.map(fmt_num);
                         let mut axis_words = Vec::new();
@@ -492,9 +727,13 @@ pub fn post_millturn(
                         if let Some(ref s) = fz {
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
-                        if !axis_words.is_empty() {
+                        if tnrc.is_some() || !axis_words.is_empty() {
                             let mut w = Vec::new();
-                            if modal.g_mode != Some(1) {
+                            if let Some(code) = tnrc {
+                                w.push(code.to_string());
+                                w.push("G01".to_string());
+                                modal.g_mode = Some(1);
+                            } else if modal.g_mode != Some(1) {
                                 w.push("G01".to_string());
                                 modal.g_mode = Some(1);
                             }
@@ -711,14 +950,14 @@ pub fn post_millturn(
         out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }
 
-    Ok((
+    (
         out_files,
         SourceMap {
             program_name: plan.program_name.clone(),
             controller: controller.to_string(),
             entries,
         },
-    ))
+    )
 }
 
 fn okuma_prog_filename(name: &str, setup_idx: usize) -> String {
@@ -805,6 +1044,7 @@ fn post_millturn_okuma_osp(
         lines.push(format!("G15 H{wo_h} (OKUMA WORK COORDINATE SYSTEM {wo_h})"));
         lines.push("G130 (ENSURE SUPER-NURBS OFF)".into());
         lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
+        emit_millturn_referencing_summary(&mut lines, setup, pocket_map, machine.dialect);
 
         let mut in_mill_mode = false;
         let mut twp_active = false;
@@ -816,6 +1056,7 @@ fn post_millturn_okuma_osp(
         let mut g71_ret_plane: Option<f64> = None;
         let mut active_spindle = "main";
         let mut active_spindle_g = 140i32;
+        let mut active_sub_h = 2u32;
         let mut modal = MtModalState::default();
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
@@ -934,8 +1175,14 @@ fn post_millturn_okuma_osp(
                     if in_mill_mode {
                         lines.push("G30 P1 (SAFE TOOL CHANGE HOME)".into());
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
-                        let h_wcs = if active_spindle == "sub" { 2 } else { wo_h };
+                        let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
                         lines.push(format!("G15 H{h_wcs}"));
+                    } else if let Some(so) = mv.meta["active_offset"].as_u64() {
+                        let so_u = so as usize;
+                        lines.push(format!("T{so_u:02}{pk:02}{so_u:02} ({} SUB-SPINDLE OFFSET)", comment(tn)));
+                        if let Some(b_deg) = mv.meta["b_axis_flip_deg"].as_f64() {
+                            lines.push(format!("G00 B{} (B-AXIS SUB-SPINDLE FLIP)", fmt_num(b_deg)));
+                        }
                     } else {
                         lines.push(format!("T{pk:02}{pk:02}{pk:02} ({})", comment(tn)));
                     }
@@ -985,7 +1232,7 @@ fn post_millturn_okuma_osp(
                     let oz = mv.meta["origin"][2].as_f64().unwrap_or(0.0);
                     let b = mv.meta["tilt_b_deg"].as_f64().unwrap_or(0.0);
                     let c = mv.meta["rotate_c_deg"].as_f64().unwrap_or(0.0);
-                    let h_wcs = if active_spindle == "sub" { 2 } else { wo_h };
+                    let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h };
                     if h_active {
                         lines.push("G53 (CANCEL TOOL LENGTH OFFSET)".into());
                         h_active = false;
@@ -1042,12 +1289,31 @@ fn post_millturn_okuma_osp(
                     let max_r = mv.max_rpm.unwrap_or(3000.0).round() as i64;
                     let vc = mv.surface_speed_m_min.unwrap_or(110.0).round() as i64;
                     let cool = mv.coolant.as_deref().unwrap_or("flood");
+                    let sub_wo = mv.meta["sub_work_offset"].as_str().unwrap_or("G55");
+                    let sub_h = okuma_wcs_h(sub_wo);
+                    let c_phase_explicit = mv.meta["c_phase_sync_explicit"].as_bool().unwrap_or(false);
+                    let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
+                    let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
 
                     lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 G140 -> OP 2 G141)".into());
                     lines.push("M249 (SUB-SPINDLE CHUCK OPEN)".into());
                     lines.push(format!("G97 S{sync_rpm} M03"));
-                    lines.push("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)".into());
-                    lines.push(format!("G00 W{} (SUB-SPINDLE APPROACH TO GRIP)", fmt_num(-sub_grip)));
+                    if !c_phase_explicit {
+                        lines.push("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)".into());
+                    } else if c_phase_on {
+                        lines.push("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE SPEED)".into());
+                        lines.push("M189 (LOCK C1-C2 PHASE SYNC)".into());
+                    } else {
+                        lines.push("M151 (SPEED SYNC ONLY - C-PHASE SYNC SKIPPED)".into());
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        lines.push(format!(
+                            "G22 W{} D5. L1. F200. (TORQUE-LIMIT SHOULDER SEAT ADVANCE)",
+                            fmt_num(-sub_grip)
+                        ));
+                    } else {
+                        lines.push(format!("G00 W{} (SUB-SPINDLE APPROACH TO GRIP)", fmt_num(-sub_grip)));
+                    }
                     lines.push("M248 (SUB-SPINDLE CHUCK CLAMP)".into());
                     lines.push(format!("G50 S{max_r}"));
                     lines.push(format!("G96 S{vc} M03"));
@@ -1067,9 +1333,82 @@ fn post_millturn_okuma_osp(
                     lines.push("G30 P1 (SAFE RETRACT BEFORE G141 SPINDLE SWITCH)".into());
                     lines.push("G40".into());
                     lines.push("G141 (SWITCH TO SUB-SPINDLE OP 2 MODE)".into());
-                    lines.push("G15 H2 (SUB-SPINDLE WORK COORDINATE SYSTEM 2)".into());
+                    lines.push(format!("G15 H{sub_h} (SUB-SPINDLE WORK COORDINATE SYSTEM {sub_h})"));
                     active_spindle = "sub";
                     active_spindle_g = 141;
+                    active_sub_h = sub_h;
+                    modal.reset();
+                }
+                "pause" | "operator_stop" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+                    lines.push(format!("M00 ({})", ref_comment(reason)));
+                    modal.reset();
+                }
+                "optional_stop" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+                    lines.push(format!("M01 ({})", ref_comment(reason)));
+                    modal.reset();
+                }
+                "probe_datum_z" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&setup.work_offset);
+                    let h_idx = okuma_wcs_h(loc_wo);
+                    lines.push(format!(
+                        "(PROBE Z SURFACE EXPECTED Z={} TOL={}MM -> G15 H{h_idx})",
+                        fmt_num(ez),
+                        fmt_num(tol)
+                    ));
+                    lines.push(format!(
+                        "CALL OO10 PMOD=1 PZ={} PTOL={}",
+                        fmt_num(ez),
+                        fmt_num(tol)
+                    ));
+                    modal.reset();
+                }
+                "probe_datum_c" => {
+                    let az = mv.meta["at_z_mm"].as_f64().or(mv.z).unwrap_or(-20.0);
+                    let ec = mv.meta["expected_c_deg"].as_f64().or(mv.c).unwrap_or(0.0);
+                    let tol = mv.meta["tol_deg"].as_f64().unwrap_or(1.0);
+                    let feat = mv.meta["feature"].as_str().unwrap_or("flat");
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&setup.work_offset);
+                    let h_idx = okuma_wcs_h(loc_wo);
+                    lines.push(format!(
+                        "(PROBE C-AXIS {} AT Z={} EXPECTED C={} -> G15 H{h_idx})",
+                        ref_comment(feat),
+                        fmt_num(az),
+                        fmt_num(ec)
+                    ));
+                    lines.push(format!(
+                        "CALL OO18 PMOD=1 PZ={} PC={} PTOL={}",
+                        fmt_num(az),
+                        fmt_num(ec),
+                        fmt_num(tol)
+                    ));
+                    modal.reset();
+                }
+                "check_tool" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+                    let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let st = pocket_map.get(tn).copied().unwrap_or(active_pocket);
+                    lines.push(format!(
+                        "({})",
+                        ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={tol:.3}MM"))
+                    ));
+                    lines.push(format!("CALL OO30 PT={st} PMOD=1 PTOL={}", fmt_num(tol)));
                     modal.reset();
                 }
                 "rapid" => {
@@ -1149,6 +1488,7 @@ fn post_millturn_okuma_osp(
                 }
                 "linear" => {
                     if in_mill_mode {
+                        let crc = mv.meta.get("crc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
                         let fx = mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num);
                         let fy = mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num);
                         let fz = mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num);
@@ -1162,9 +1502,16 @@ fn post_millturn_okuma_osp(
                         if let Some(ref s) = fz {
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
-                        if !axis_words.is_empty() {
+                        if crc.is_some() || !axis_words.is_empty() {
                             let mut w = Vec::new();
-                            if modal.g_mode != Some(1) {
+                            if let Some(code) = crc {
+                                w.push(code.to_string());
+                                if matches!(code, "G41" | "G42") {
+                                    w.push(format!("D{active_pocket:02}"));
+                                }
+                                w.push("G01".to_string());
+                                modal.g_mode = Some(1);
+                            } else if modal.g_mode != Some(1) {
                                 w.push("G01".to_string());
                                 modal.g_mode = Some(1);
                             }
@@ -1183,6 +1530,7 @@ fn post_millturn_okuma_osp(
                         }
                     } else {
                         modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
+                        let tnrc = mv.meta.get("tnrc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"));
                         let fx = mv.dia.map(fmt_num);
                         let fz = mv.z.map(fmt_num);
                         let mut axis_words = Vec::new();
@@ -1192,9 +1540,13 @@ fn post_millturn_okuma_osp(
                         if let Some(ref s) = fz {
                             if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
                         }
-                        if !axis_words.is_empty() {
+                        if tnrc.is_some() || !axis_words.is_empty() {
                             let mut w = Vec::new();
-                            if modal.g_mode != Some(1) {
+                            if let Some(code) = tnrc {
+                                w.push(code.to_string());
+                                w.push("G01".to_string());
+                                modal.g_mode = Some(1);
+                            } else if modal.g_mode != Some(1) {
                                 w.push("G01".to_string());
                                 modal.g_mode = Some(1);
                             }
@@ -1418,6 +1770,417 @@ fn post_millturn_okuma_osp(
         }
         lines.push("M02".into());
         lines.push("%".into());
+
+        out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
+    }
+
+    (
+        out_files,
+        SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.to_string(),
+            entries,
+        },
+    )
+}
+
+fn siemens_mt_prog_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in name.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "CLEARNC_MT".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Siemens SINUMERIK 840D sl / ONE Multi-Tasking Mill-Turn Post-Processor.
+///
+/// Emits native SINUMERIK mill-turn syntax:
+/// - `%_N_<PROG>_MPF`, `; ...` comments, `DIAMON`, `G18 G95` / `G17 G94`, `SETMS(1)`/`SETMS(2)`
+/// - Secondary B-axis sub-spindle tool offsets via `T<st> D<sub_off>` (e.g. `D2`) + `G00 B180.`
+/// - Sub-spindle handoff: `COUPON(S2,S1,0)` (C-phase locked) vs `COUPON(S2,S1)` (speed-only),
+///   `FXS[Z2]=1 FXST[Z2]=25` torque-limit shoulder seating, `COUPOF(S2,S1)`
+/// - Native probing & tool-setter cycles: `CYCLE978` (Z surface), `CYCLE998` (C-axis rotary), `CYCLE982` (tool check)
+fn post_millturn_siemens_840d(
+    plan: &MotionPlan,
+    machine: &crate::machines::MachineProfile,
+    controller: &str,
+    pocket_map: &HashMap<String, usize>,
+) -> (BTreeMap<String, String>, SourceMap) {
+    let mut out_files = BTreeMap::new();
+    let mut entries = Vec::new();
+    let ident = siemens_mt_prog_ident(&plan.program_name);
+
+    for setup in &plan.setups {
+        let mut lines: Vec<String> = Vec::new();
+        let wo = if setup.work_offset.is_empty() {
+            "G54".to_string()
+        } else {
+            setup.work_offset.clone()
+        };
+
+        lines.push(format!("%_N_{ident}_S{}_MPF", setup.index));
+        lines.push(format!(
+            "; CLEARNC MILL-TURN | CONTROLLER: {} | MATERIAL: {}",
+            comment(&machine.header_label()),
+            comment(&plan.material)
+        ));
+        lines.push("G21 G40 G80 G90".into());
+        lines.push("DIAMON".into());
+        lines.push("CYCLE800() ; CANCEL SWIVEL WORK PLANE".into());
+        lines.push(wo.clone());
+        emit_millturn_referencing_summary(&mut lines, setup, pocket_map, machine.dialect);
+
+        let mut in_mill_mode = false;
+        let mut twp_active = false;
+        let mut active_pocket = 1usize;
+        let mut active_spindle = "main";
+        let mut active_sub_wo = "G55".to_string();
+        let mut modal = MtModalState::default();
+        let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
+
+        for mv in &setup.moves {
+            if mv.op_kind != "setup_end" {
+                let same = cur_step
+                    .as_ref()
+                    .is_some_and(|(idx, ttl, _, _, _)| *idx == mv.step_index && ttl == &mv.step_title);
+                if !same {
+                    if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+                        entries.push(TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: si,
+                            step_title: st,
+                            source_line: src_ln,
+                            gcode_start_line: start_ln,
+                            gcode_end_line: lines.len(),
+                            tools,
+                        });
+                    }
+                    lines.push(format!("; STEP {}: {}", mv.step_index, comment(&mv.step_title)));
+                    cur_step = Some((
+                        mv.step_index,
+                        mv.step_title.clone(),
+                        mv.source_line,
+                        lines.len(),
+                        Vec::new(),
+                    ));
+                }
+            }
+            if let (Some(tn), Some((_, _, _, _, ref mut tools))) = (&mv.tool_name, &mut cur_step) {
+                if !tools.contains(tn) {
+                    tools.push(tn.clone());
+                }
+            }
+
+            match mv.kind.as_str() {
+                "mode_turn" => {
+                    if twp_active {
+                        lines.push("CYCLE800()".into());
+                        twp_active = false;
+                    }
+                    active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
+                    lines.push(if active_spindle == "sub" {
+                        "SETMS(2) ; SUB-SPINDLE TURNING MODE".into()
+                    } else {
+                        "SETMS(1) ; MAIN SPINDLE TURNING MODE".into()
+                    });
+                    lines.push("DIAMON".into());
+                    lines.push("G18 G95".into());
+                    in_mill_mode = false;
+                    modal.turn_feed_mode = MtTurnFeedMode::PerRev;
+                    modal.reset();
+                }
+                "mode_mill" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
+                    lines.push("M05".into());
+                    lines.push("SPOS=0 ; ENGAGE C-AXIS MILLING MODE".into());
+                    lines.push("DIAMOF".into());
+                    lines.push("G17 G94".into());
+                    in_mill_mode = true;
+                    modal.reset();
+                }
+                "tool_change" => {
+                    if !in_mill_mode {
+                        modal.restore_turn_per_rev(&mut lines, "G95");
+                    }
+                    if twp_active {
+                        lines.push("CYCLE800()".into());
+                        twp_active = false;
+                    }
+                    let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
+                    let pk = pocket_map.get(tn).copied().unwrap_or(1);
+                    active_pocket = pk;
+                    let d_edge = mv.meta["active_offset"].as_u64().unwrap_or(1);
+                    lines.push(format!("T{pk} M06 ; {}", comment(tn)));
+                    lines.push(format!("D{d_edge}"));
+                    if let Some(b_deg) = mv.meta["b_axis_flip_deg"].as_f64() {
+                        lines.push(format!("G00 B{} ; B-AXIS SUB-SPINDLE FLIP", fmt_num(b_deg)));
+                    }
+                    if in_mill_mode {
+                        lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() });
+                    }
+                    modal.reset();
+                }
+                "spindle" => {
+                    if mv.spindle_dir.as_deref() == Some("stop") {
+                        lines.push("M05".into());
+                    } else if in_mill_mode {
+                        let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
+                        lines.push(format!("S3={rpm} M3=3 ; LIVE TOOL SPINDLE"));
+                    } else {
+                        let m_run = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
+                        if let Some(vc) = mv.surface_speed_m_min {
+                            if let Some(mx) = mv.max_rpm {
+                                lines.push(format!("LIMS={}", mx.round() as i64));
+                            }
+                            lines.push(format!("G96 S{} {m_run}", vc.round() as i64));
+                        } else if let Some(rpm) = mv.spindle_rpm {
+                            lines.push(format!("G97 S{} {m_run}", rpm.round() as i64));
+                        }
+                    }
+                }
+                "coolant" => {
+                    let c = mv.coolant.as_deref().unwrap_or("flood");
+                    lines.push(match c {
+                        "off" => "M09".into(),
+                        "through_spindle" | "tsc" => "M07 ; THROUGH-SPINDLE COOLANT".into(),
+                        _ => "M08".into(),
+                    });
+                }
+                "work_plane_on" => {
+                    let wname = mv.meta["name"].as_str().unwrap_or("PLANE");
+                    let ox = mv.meta["origin"][0].as_f64().unwrap_or(0.0);
+                    let oy = mv.meta["origin"][1].as_f64().unwrap_or(0.0);
+                    let oz = mv.meta["origin"][2].as_f64().unwrap_or(0.0);
+                    let b = mv.meta["tilt_b_deg"].as_f64().unwrap_or(0.0);
+                    let c = mv.meta["rotate_c_deg"].as_f64().unwrap_or(0.0);
+                    lines.push(format!(
+                        "; SWIVEL WORK PLANE: {} B={} C={}",
+                        comment(wname),
+                        fmt_num(b),
+                        fmt_num(c)
+                    ));
+                    lines.push(format!(
+                        "CYCLE800(1,\"\",0,57,{},{},{},{},{},0,0,0,0,1)",
+                        fmt_num(ox),
+                        fmt_num(oy),
+                        fmt_num(oz),
+                        fmt_num(c),
+                        fmt_num(b)
+                    ));
+                    twp_active = true;
+                    modal.reset();
+                }
+                "work_plane_off" => {
+                    if twp_active {
+                        lines.push("CYCLE800()".into());
+                        twp_active = false;
+                        modal.reset();
+                    }
+                }
+                "part_transfer" => {
+                    let sub_grip = mv.meta["sub_grip_len_mm"].as_f64().unwrap_or(20.0);
+                    let sync_rpm = mv.meta["sync_rpm"].as_f64().unwrap_or(800.0).round() as i64;
+                    let at_z = mv.meta["at_z_mm"].as_f64().unwrap_or(-80.0);
+                    let start_dia = mv.meta["start_dia_mm"].as_f64().unwrap_or(54.0);
+                    let feed = mv.feed.unwrap_or(0.08);
+                    let max_r = mv.max_rpm.unwrap_or(3000.0).round() as i64;
+                    let vc = mv.surface_speed_m_min.unwrap_or(110.0).round() as i64;
+                    let sub_wo = mv.meta["sub_work_offset"].as_str().unwrap_or("G55");
+                    let c_phase_on = mv.meta["c_phase_sync"].as_bool().unwrap_or(false);
+                    let seat_mode = mv.meta["seat_mode"].as_str().unwrap_or("grip_len");
+
+                    lines.push("; AUTOMATED SUB-SPINDLE HANDOFF: OP 1 -> OP 2".into());
+                    lines.push(format!("G97 S1={sync_rpm} M1=3"));
+                    if c_phase_on {
+                        lines.push("COUPDEF(S2,S1,1,1,\"FINE\",\"DV\") ; C1-C2 PHASE SYNC".into());
+                        lines.push("COUPON(S2,S1,0) ; LOCK C1-C2 PHASE SYNC".into());
+                    } else {
+                        lines.push("COUPON(S2,S1) ; SPEED SYNC ONLY - C-PHASE SYNC SKIPPED".into());
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        lines.push("FXS[Z2]=1 FXST[Z2]=25 ; TORQUE-LIMIT SHOULDER SEAT".into());
+                        lines.push(format!("G01 W={} F200. ; SHOULDER SEAT ADVANCE", fmt_num(-sub_grip)));
+                        lines.push("FXS[Z2]=0".into());
+                    } else {
+                        lines.push(format!("G00 W={} ; SUB-SPINDLE APPROACH TO GRIP", fmt_num(-sub_grip)));
+                    }
+                    lines.push(format!("LIMS={max_r}"));
+                    lines.push(format!("G96 S{vc} M03"));
+                    lines.push("M08".into());
+                    lines.push(format!("G00 X{} Z{}", fmt_num(start_dia), fmt_num(at_z)));
+                    lines.push(format!("G01 X0. F{} ; SYNCHRONIZED PART-OFF", fmt_num(feed)));
+                    lines.push(format!("G00 X{}", fmt_num(start_dia)));
+                    lines.push("M09".into());
+                    lines.push("COUPOF(S2,S1) ; CANCEL SPINDLE SYNC".into());
+                    lines.push("SETMS(2)".into());
+                    lines.push(format!("{sub_wo} ; SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET"));
+                    active_spindle = "sub";
+                    active_sub_wo = sub_wo.to_string();
+                    modal.reset();
+                }
+                "pause" | "operator_stop" => {
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
+                    lines.push(format!("M00 ; {}", ref_comment(reason)));
+                    modal.reset();
+                }
+                "optional_stop" => {
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR CHECK");
+                    lines.push(format!("M01 ; {}", ref_comment(reason)));
+                    modal.reset();
+                }
+                "probe_datum_z" => {
+                    let ez = mv.meta["expected_z_mm"].as_f64().or(mv.z).unwrap_or(0.0);
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.5);
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&wo);
+                    lines.push(format!(
+                        "; PROBE Z SURFACE EXPECTED Z={} TOL={}MM -> {loc_wo}",
+                        fmt_num(ez),
+                        fmt_num(tol)
+                    ));
+                    lines.push(format!(
+                        "CYCLE978(100,10000,,1,{},10,10,3,2,1,\"\",,0,1.01,1.01,-1.01,0.34,1,0,,1,1)",
+                        fmt_num(ez)
+                    ));
+                    modal.reset();
+                }
+                "probe_datum_c" => {
+                    let az = mv.meta["at_z_mm"].as_f64().or(mv.z).unwrap_or(-20.0);
+                    let ec = mv.meta["expected_c_deg"].as_f64().or(mv.c).unwrap_or(0.0);
+                    let feat = mv.meta["feature"].as_str().unwrap_or("flat");
+                    let loc_wo = mv.meta["work_offset"].as_str().unwrap_or(&wo);
+                    lines.push(format!(
+                        "; PROBE C-AXIS {} AT Z={} EXPECTED C={} -> {loc_wo}",
+                        ref_comment(feat),
+                        fmt_num(az),
+                        fmt_num(ec)
+                    ));
+                    lines.push(format!(
+                        "CYCLE998(100,10000,,1,{},10,10,3,2,1,\"\",,0,1.01,1.01,-1.01,0.34,1,0,,1,1)",
+                        fmt_num(ec)
+                    ));
+                    modal.reset();
+                }
+                "check_tool" => {
+                    let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+                    let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let st = pocket_map.get(tn).copied().unwrap_or(active_pocket);
+                    lines.push(format!(
+                        "; {}",
+                        ref_comment(&format!("TOOL SETTER CHECK: {tn} MODE={mode} TOL={tol:.3}MM"))
+                    ));
+                    lines.push(format!("CYCLE982(100,10000,{st},1,{},0,0,0)", fmt_num(tol)));
+                    modal.reset();
+                }
+                "rapid" => {
+                    let (fx, fy, fz) = if in_mill_mode {
+                        (
+                            mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num),
+                            mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num),
+                            mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num),
+                        )
+                    } else {
+                        (mv.dia.map(fmt_num), None, mv.z.map(fmt_num))
+                    };
+                    let mut w = vec!["G00".to_string()];
+                    if let Some(s) = fx { w.push(format!("X{s}")); }
+                    if let Some(s) = fy { w.push(format!("Y{s}")); }
+                    if let Some(s) = fz { w.push(format!("Z{s}")); }
+                    if w.len() > 1 {
+                        lines.push(w.join(" "));
+                    }
+                }
+                "linear" => {
+                    if !in_mill_mode {
+                        modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G94", "G95");
+                    }
+                    let comp = if in_mill_mode {
+                        mv.meta.get("crc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"))
+                    } else {
+                        mv.meta.get("tnrc").and_then(|v| v.as_str()).filter(|s| matches!(*s, "G41" | "G42" | "G40"))
+                    };
+                    let (fx, fy, fz) = if in_mill_mode {
+                        (
+                            mv.meta["local_x"].as_f64().or(mv.x).map(fmt_num),
+                            mv.meta["local_y"].as_f64().or(mv.y).map(fmt_num),
+                            mv.meta["local_z"].as_f64().or(mv.z).map(fmt_num),
+                        )
+                    } else {
+                        (mv.dia.map(fmt_num), None, mv.z.map(fmt_num))
+                    };
+                    let mut w = Vec::new();
+                    if let Some(code) = comp { w.push(code.to_string()); }
+                    w.push("G01".to_string());
+                    if let Some(s) = fx { w.push(format!("X{s}")); }
+                    if let Some(s) = fy { w.push(format!("Y{s}")); }
+                    if let Some(s) = fz { w.push(format!("Z{s}")); }
+                    if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
+                    if w.len() > 1 {
+                        lines.push(w.join(" "));
+                    }
+                }
+                "arc_cw" | "arc_ccw" => {
+                    let g = if mv.kind == "arc_cw" { "G02" } else { "G03" };
+                    let mut w = vec![g.to_string()];
+                    if in_mill_mode {
+                        if let Some(v) = mv.meta["local_x"].as_f64().or(mv.x) { w.push(format!("X{}", fmt_num(v))); }
+                        if let Some(v) = mv.meta["local_y"].as_f64().or(mv.y) { w.push(format!("Y{}", fmt_num(v))); }
+                        if let Some(v) = mv.meta["local_i"].as_f64().or(mv.i) { w.push(format!("I{}", fmt_num(v))); }
+                        if let Some(v) = mv.meta["local_j"].as_f64().or(mv.j) { w.push(format!("J{}", fmt_num(v))); }
+                    } else {
+                        if let Some(v) = mv.dia { w.push(format!("X{}", fmt_num(v))); }
+                        if let Some(v) = mv.z { w.push(format!("Z{}", fmt_num(v))); }
+                        if let Some(v) = mv.r { w.push(format!("CR={}", fmt_num(v))); }
+                    }
+                    if let Some(f) = mv.feed { w.push(format!("F{}", fmt_num(f))); }
+                    lines.push(w.join(" "));
+                }
+                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    let z_target = mv.z.unwrap_or(-15.0);
+                    let fword = mv.feed.map(|f| format!(" F{}", fmt_num(f))).unwrap_or_default();
+                    lines.push(format!("G01 Z{}{}", fmt_num(z_target), fword));
+                }
+                _ => {}
+            }
+        }
+
+        if twp_active {
+            lines.push("CYCLE800()".into());
+        }
+        if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
+            entries.push(TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: si,
+                step_title: st,
+                source_line: src_ln,
+                gcode_start_line: start_ln,
+                gcode_end_line: lines.len(),
+                tools,
+            });
+        }
+        lines.push("M09".into());
+        lines.push("M05".into());
+        lines.push("M30".into());
 
         out_files.insert(format!("setup_{}", setup.index), format!("{}\n", lines.join("\n")));
     }

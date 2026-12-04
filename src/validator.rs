@@ -96,7 +96,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
-    "ref_edge", "depth_ref", "comp_mode", "second_offset",
+    "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -112,7 +112,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
-    "z0", "z_shift", "origin", "shift", "g52_shift", "notes", "instructions",
+    "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes", "instructions",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -144,6 +144,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "part_transfer" => Some(&[
             "sub_grip_len", "sync_rpm", "part_off_tool", "at_z", "speed", "feed", "coolant",
+            "sub_work_offset", "c_phase_sync", "seat_mode",
         ]),
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
         "dwell" => Some(&["seconds", "dwell"]),
@@ -176,7 +177,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_outside" | "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "slot" => Some(&[
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
@@ -207,7 +208,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "nominal_dia", "probe_tool", "tol_dia", "work_offset", "z_surface",
         ]),
         "locate_datum" => Some(&[
-            "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
+            "c", "manual_method", "manual_note", "probe_tool", "rotation", "seed", "tol", "work_offset", "xy", "z",
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
         "check_tool" => Some(&["tool", "mode", "tol", "manual_note"]),
@@ -739,6 +740,256 @@ pub(crate) fn program_uses_lathe_referencing(prog: &ExpandedProgram) -> bool {
                     return true;
                 }
                 if op.fields.contains_key("comp_mode") || op.fields.contains_key("depth_ref") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Explicit mill-turn tool mounting orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MillTurnToolMounting {
+    StaticMain,
+    StaticSub,
+    Axial,
+    Radial,
+    SubAxial,
+    BAxis,
+    Inverted,
+    Upright,
+}
+
+impl MillTurnToolMounting {
+    #[allow(dead_code)]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::StaticMain => "static_main",
+            Self::StaticSub => "static_sub",
+            Self::Axial => "axial",
+            Self::Radial => "radial",
+            Self::SubAxial => "sub_axial",
+            Self::BAxis => "b_axis",
+            Self::Inverted => "inverted",
+            Self::Upright => "upright",
+        }
+    }
+
+    pub(crate) fn is_phase2_explicit(self) -> bool {
+        !matches!(self, Self::Inverted | Self::Upright)
+    }
+
+    pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "static_main" => Ok(Self::StaticMain),
+            "static_sub" => Ok(Self::StaticSub),
+            "axial" => Ok(Self::Axial),
+            "radial" => Ok(Self::Radial),
+            "sub_axial" => Ok(Self::SubAxial),
+            "b_axis" => Ok(Self::BAxis),
+            "inverted" => Ok(Self::Inverted),
+            "upright" => Ok(Self::Upright),
+            _ => Err(s.to_string()),
+        }
+    }
+}
+
+/// Mill-turn C-axis zero angular anchor declared in `datum { c_zero: ... }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MillTurnCZero {
+    HexFlat,
+    Keyway,
+    CrossHole,
+    Arbitrary,
+    Feature,
+}
+
+impl MillTurnCZero {
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::HexFlat => "HEX FLAT",
+            Self::Keyway => "KEYWAY",
+            Self::CrossHole => "CROSS HOLE",
+            Self::Arbitrary => "ARBITRARY",
+            Self::Feature => "FEATURE",
+        }
+    }
+
+    pub(crate) fn parse(val: Option<&EvalVal>) -> Result<Option<Self>, String> {
+        let Some(v) = val else {
+            return Ok(None);
+        };
+        let Some(raw) = v.as_str() else {
+            return Err(format!("{v:?}"));
+        };
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "hex_flat" => Ok(Some(Self::HexFlat)),
+            "keyway" => Ok(Some(Self::Keyway)),
+            "cross_hole" => Ok(Some(Self::CrossHole)),
+            "arbitrary" => Ok(Some(Self::Arbitrary)),
+            "feature" => Ok(Some(Self::Feature)),
+            _ => Err(raw.to_string()),
+        }
+    }
+}
+
+/// Cutter radius compensation mode for milling finish ops (`profile_outside` / `profile_inside`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MillCompMode {
+    Cam,
+    Wear,
+    Controller,
+}
+
+impl MillCompMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cam => "cam",
+            Self::Wear => "wear",
+            Self::Controller => "controller",
+        }
+    }
+}
+
+pub(crate) fn parse_mill_comp_mode(val: Option<&EvalVal>) -> Result<Option<MillCompMode>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{v:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "cam" | "computer" | "g40" => Ok(Some(MillCompMode::Cam)),
+        "wear" => Ok(Some(MillCompMode::Wear)),
+        "controller" | "control" => Ok(Some(MillCompMode::Controller)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+pub(crate) fn resolve_mill_comp_mode(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> MillCompMode {
+    parse_mill_comp_mode(op.fields.get("comp_mode"))
+        .ok()
+        .flatten()
+        .or_else(|| parse_mill_comp_mode(tool.get("comp_mode")).ok().flatten())
+        .unwrap_or(MillCompMode::Cam)
+}
+
+/// C-axis phase synchronization mode for `part_transfer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartTransferCPhaseSync {
+    Auto,
+    On,
+    Off,
+}
+
+pub(crate) fn parse_c_phase_sync(val: Option<&EvalVal>) -> Result<Option<PartTransferCPhaseSync>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(if b {
+            PartTransferCPhaseSync::On
+        } else {
+            PartTransferCPhaseSync::Off
+        }));
+    }
+    if let Some(raw) = v.as_str() {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        return match norm.as_str() {
+            "auto" => Ok(Some(PartTransferCPhaseSync::Auto)),
+            "true" | "on" => Ok(Some(PartTransferCPhaseSync::On)),
+            "false" | "off" => Ok(Some(PartTransferCPhaseSync::Off)),
+            _ => Err(raw.to_string()),
+        };
+    }
+    Err(format!("{v:?}"))
+}
+
+/// Sub-spindle seating mode for `part_transfer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartTransferSeatMode {
+    GripLen,
+    ShoulderSeat,
+}
+
+impl PartTransferSeatMode {
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::GripLen => "GRIP_LEN",
+            Self::ShoulderSeat => "SHOULDER_SEAT",
+        }
+    }
+}
+
+pub(crate) fn parse_seat_mode(val: Option<&EvalVal>) -> Result<Option<PartTransferSeatMode>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(raw) = v.as_str() else {
+        return Err(format!("{v:?}"));
+    };
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "grip_len" | "grip" => Ok(Some(PartTransferSeatMode::GripLen)),
+        "shoulder_seat" | "shoulder" => Ok(Some(PartTransferSeatMode::ShoulderSeat)),
+        _ => Err(raw.to_string()),
+    }
+}
+
+/// Returns `true` when a mill-turn program uses any explicit Phase 2 referencing feature
+/// (so legacy mill-turn programs remain 100% byte-identical for golden regression tests).
+pub(crate) fn program_uses_millturn_referencing(prog: &ExpandedProgram) -> bool {
+    for tf in prog.tools.values() {
+        if tf.contains_key("sub_spindle_offset")
+            || tf.contains_key("ref_edge")
+            || tf.contains_key("depth_ref")
+            || tf.contains_key("comp_mode")
+            || tf.contains_key("second_offset")
+        {
+            return true;
+        }
+        if let Some(ms) = tf.get("mounting").and_then(EvalVal::as_str) {
+            if MillTurnToolMounting::parse(ms).is_ok_and(MillTurnToolMounting::is_phase2_explicit) {
+                return true;
+            }
+        }
+        if matches!(
+            tf.get("type").and_then(EvalVal::as_str),
+            Some("bar_stop" | "touch_probe")
+        ) {
+            return true;
+        }
+    }
+    for setup in &prog.setups {
+        if setup.datum.contains_key("c_zero")
+            || setup.datum.contains_key("z_zero")
+            || setup.datum.contains_key("z0")
+        {
+            return true;
+        }
+        for st in &setup.steps {
+            for op in &st.ops {
+                if matches!(
+                    op.kind.as_str(),
+                    "bar_stop" | "locate_datum" | "check_tool"
+                ) {
+                    return true;
+                }
+                if op.fields.contains_key("comp_mode") || op.fields.contains_key("depth_ref") {
+                    return true;
+                }
+                if op.kind == "part_transfer"
+                    && (op.fields.contains_key("sub_work_offset")
+                        || op.fields.contains_key("c_phase_sync")
+                        || op.fields.contains_key("seat_mode"))
+                {
                     return true;
                 }
             }
@@ -1528,7 +1779,21 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
         }
         if let Some(mv) = tf.get("mounting") {
             let ms = mv.as_str().unwrap_or("");
-            if turning_geom::ToolMounting::parse(ms).is_err() {
+            if prog.flavor == "mill_turn" {
+                if MillTurnToolMounting::parse(ms).is_err() {
+                    report.add_error(
+                        "CNC-U00",
+                        "invalid_tool_mounting",
+                        format!(
+                            "Tool '{tname}' has unknown mill-turn mounting '{ms}'. Expected 'static_main', 'static_sub', 'axial', 'radial', 'sub_axial', 'b_axis', 'inverted', or 'upright'."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Use `mounting: static_main | static_sub | axial | radial | sub_axial | b_axis` (or legacy `inverted | upright`)."),
+                    );
+                }
+            } else if turning_geom::ToolMounting::parse(ms).is_err() {
                 report.add_error(
                     "CNC-U00",
                     "invalid_tool_mounting",
@@ -1631,7 +1896,7 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                             "CNC-L27",
                             "lathe_comp_mode_wear_unsupported",
                             format!(
-                                "Tool '{tname}' specifies comp_mode: 'wear', which is not used on 2-axis lathe turning. In lathe turning, 'cam' mode (G40) already allows direct X/Z tool-wear offset adjustments at the controller, while 'controller' mode emits nominal profile coordinates with G41/G42 TNRC."
+                                "Tool '{tname}' specifies comp_mode: 'wear', which is not used on lathe turning passes. In turning, 'cam' mode (G40) already allows direct X/Z tool-wear offset adjustments at the controller, while 'controller' mode emits nominal profile coordinates with G41/G42 TNRC."
                             ),
                             None,
                             None,
@@ -1653,6 +1918,18 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                         );
                     }
                 }
+            } else if let Err(bad) = parse_mill_comp_mode(Some(cm_val)) {
+                report.add_error(
+                    "CNC-MT16",
+                    "invalid_comp_mode",
+                    format!(
+                        "Tool '{tname}' has unknown comp_mode '{bad}'. Expected 'cam', 'wear', or 'controller'."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Set comp_mode to 'cam' (default), 'wear', or 'controller' on milling cutters."),
+                );
             }
         }
 
@@ -1667,6 +1944,35 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                 None,
                 report,
             );
+        }
+
+        if let Some(sso_val) = tf.get("sub_spindle_offset") {
+            check_qty_unit_and_sign(
+                sso_val,
+                &[Dimension::Count],
+                SignRule::Positive,
+                &format!("tool '{tname}'.sub_spindle_offset"),
+                None,
+                None,
+                None,
+                report,
+            );
+            if let Some(q) = sso_val.as_qty() {
+                if (q.value - q.value.round()).abs() > 1e-6 || q.value < 1.0 {
+                    report.add_error(
+                        "CNC-MT15",
+                        "invalid_sub_spindle_offset",
+                        format!(
+                            "Tool '{tname}' sub_spindle_offset ({}) must be a positive integer offset register (e.g. 2 or 12).",
+                            q.value
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Use a positive integer register such as `sub_spindle_offset: 12` (or `2` for Siemens D2)."),
+                    );
+                }
+            }
         }
 
         for bk in ["wiper", "high_feed"] {
@@ -8216,6 +8522,20 @@ fn validate_millturn(
             .and_then(EvalVal::as_bool)
             .unwrap_or(machine_sub_spindle);
 
+        if let Err(bad) = MillTurnCZero::parse(setup.datum.get("c_zero")) {
+            report.add_error(
+                "CNC-MT14",
+                "invalid_millturn_c_zero",
+                format!(
+                    "Datum c_zero '{bad}' is invalid. Expected 'hex_flat', 'keyway', 'cross_hole', 'arbitrary', or 'feature'."
+                ),
+                Some(setup.span),
+                Some(s_title),
+                None,
+                Some("Set `datum { c_zero: hex_flat | keyway | cross_hole | arbitrary | feature }`."),
+            );
+        }
+
         let mut current_bore_dia = stock_bore;
         let mut bore_profile = LatheBoreProfile::new(stock_bore);
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
@@ -8223,6 +8543,7 @@ fn validate_millturn(
         let mut transferred_to_sub = false;
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
         let mut last_centerline_drill: Option<(f64, f64, f64)> = None;
+        let mut warned_b_axis_gauge: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -8324,7 +8645,286 @@ fn validate_millturn(
                             );
                         }
                     }
+                    if let Some(swo_val) = op.fields.get("sub_work_offset") {
+                        let swo = swo_val.as_str().unwrap_or("").trim();
+                        let valid_wo = !swo.is_empty()
+                            && (swo.to_ascii_uppercase().starts_with("G5")
+                                || swo.to_ascii_uppercase().starts_with("G15"));
+                        if !valid_wo {
+                            report.add_error(
+                                "CNC-MT05",
+                                "invalid_sub_work_offset",
+                                format!(
+                                    "`part_transfer` sub_work_offset '{swo}' is invalid. Expected a work offset such as \"G55\" or \"G56\"."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Specify `sub_work_offset: \"G55\"` (or \"G56\"..\"G59\")."),
+                            );
+                        }
+                    }
+                    if let Err(bad) = parse_c_phase_sync(op.fields.get("c_phase_sync")) {
+                        report.add_error(
+                            "CNC-MT05",
+                            "invalid_c_phase_sync",
+                            format!(
+                                "`part_transfer` c_phase_sync '{bad}' is invalid. Expected 'auto', true, or false."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Set `c_phase_sync: auto` (default), `c_phase_sync: true`, or `c_phase_sync: false`."),
+                        );
+                    }
+                    if let Err(bad) = parse_seat_mode(op.fields.get("seat_mode")) {
+                        report.add_error(
+                            "CNC-MT05",
+                            "invalid_seat_mode",
+                            format!(
+                                "`part_transfer` seat_mode '{bad}' is invalid. Expected 'grip_len' or 'shoulder_seat'."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Set `seat_mode: grip_len` (default) or `seat_mode: shoulder_seat`."),
+                        );
+                    }
                     transferred_to_sub = true;
+                    continue;
+                }
+
+                if op.kind == "bar_stop" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                    match prog.tools.get(tname) {
+                        None => {
+                            report.add_error(
+                                "CNC-U10",
+                                "unknown_tool",
+                                format!("Tool '{tname}' referenced by 'bar_stop' is not declared in 'tools'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Declare a bar stop tool (e.g. `tool stop { type: bar_stop }`) in the tools block."),
+                            );
+                        }
+                        Some(tf) => {
+                            let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                            if tt != "bar_stop" {
+                                report.add_warning(
+                                    "CNC-L29",
+                                    "bar_stop_tool_type",
+                                    format!("bar_stop tool '{tname}' has type '{tt}' rather than 'bar_stop'."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Declare the stop tool with `type: bar_stop`."),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(zv) = op.fields.get("z") {
+                        check_qty_unit_and_sign(zv, &[Dimension::Length], SignRule::Any, "bar_stop.z", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    if let Some(dv) = op.fields.get("dia") {
+                        check_qty_unit_and_sign(dv, &[Dimension::Length, Dimension::Diameter], SignRule::NonNeg, "bar_stop.dia", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    if let Some(fv) = op.fields.get("feed") {
+                        check_qty_unit_and_sign(fv, &[Dimension::FeedPerMin, Dimension::FeedPerRev], SignRule::Positive, "bar_stop.feed", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-MT12",
+                                        "millturn_locate_datum_probe_tool",
+                                        format!("locate_datum probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-MT12",
+                                            "millturn_locate_datum_probe_tool",
+                                            format!("locate_datum probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tv) = op.fields.get("tol") {
+                        check_qty_unit_and_sign(tv, &[Dimension::Length, Dimension::Angle], SignRule::Positive, "locate_datum.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
+                    let has_z = op.fields.contains_key("z");
+                    let has_c = op.fields.contains_key("c");
+                    if !has_z && !has_c {
+                        report.add_error(
+                            "CNC-MT12",
+                            "millturn_locate_datum_requires_z_or_c",
+                            "Mill-turn 'locate_datum' requires a `z` clause (`front_face(...)` / `shoulder(...)`) and/or a `c` clause (`flat(...)` / `cross_hole(...)`).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Add `z: front_face(...)`, `z: shoulder(...)`, `c: flat(...)`, or `c: cross_hole(...)`."),
+                        );
+                    }
+                    if let Some(zv) = op.fields.get("z") {
+                        match zv {
+                            EvalVal::Call { name, kwargs, .. } => {
+                                let lname = name.to_ascii_lowercase();
+                                if !matches!(lname.as_str(), "front_face" | "shoulder") {
+                                    report.add_error(
+                                        "CNC-MT12",
+                                        "millturn_locate_datum_invalid_z",
+                                        format!("Mill-turn locate_datum z clause '{name}(...)' is unsupported. Expected 'front_face(...)' or 'shoulder(...)'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                } else {
+                                    if let Some(ez) = kwargs.get("expected_z") {
+                                        check_qty_unit_and_sign(ez, &[Dimension::Length], SignRule::Any, "locate_datum.z.expected_z", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                    if let Some(tv) = kwargs.get("tol") {
+                                        check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "locate_datum.z.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                    if let Some(dv) = kwargs.get("at_dia") {
+                                        check_qty_unit_and_sign(dv, &[Dimension::Length, Dimension::Diameter], SignRule::Positive, "locate_datum.z.at_dia", Some(op.span), Some(s_title), Some(st_title), report);
+                                    } else if lname == "shoulder" {
+                                        report.add_error(
+                                            "CNC-MT12",
+                                            "millturn_locate_datum_invalid_z",
+                                            "Mill-turn locate_datum `z: shoulder(...)` requires `at_dia`.",
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Provide `at_dia: <dia>mm` inside `shoulder(...)`."),
+                                        );
+                                    }
+                                }
+                            }
+                            other => {
+                                let s = other.as_str().unwrap_or("").to_ascii_lowercase();
+                                if !matches!(s.as_str(), "front_face" | "shoulder") {
+                                    report.add_error(
+                                        "CNC-MT12",
+                                        "millturn_locate_datum_invalid_z",
+                                        format!("Mill-turn locate_datum z value '{s}' is unsupported. Expected `front_face(...)` or `shoulder(...)`."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cv) = op.fields.get("c") {
+                        match cv {
+                            EvalVal::Call { name, kwargs, .. } => {
+                                let lname = name.to_ascii_lowercase();
+                                if !matches!(lname.as_str(), "flat" | "cross_hole") {
+                                    report.add_error(
+                                        "CNC-MT12",
+                                        "millturn_locate_datum_invalid_c",
+                                        format!("Mill-turn locate_datum c clause '{name}(...)' is unsupported. Expected 'flat(...)' or 'cross_hole(...)'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Use `c: flat(at_z: ..., expected_c: ...)` or `c: cross_hole(at_z: ..., expected_c: ...)`."),
+                                    );
+                                } else {
+                                    if let Some(az) = kwargs.get("at_z") {
+                                        check_qty_unit_and_sign(az, &[Dimension::Length], SignRule::Any, "locate_datum.c.at_z", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                    if let Some(ad) = kwargs.get("at_dia") {
+                                        check_qty_unit_and_sign(ad, &[Dimension::Length, Dimension::Diameter], SignRule::Positive, "locate_datum.c.at_dia", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                    if let Some(ec) = kwargs.get("expected_c") {
+                                        check_qty_unit_and_sign(ec, &[Dimension::Angle], SignRule::Any, "locate_datum.c.expected_c", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                    if let Some(tv) = kwargs.get("tol") {
+                                        check_qty_unit_and_sign(tv, &[Dimension::Angle, Dimension::Length], SignRule::Positive, "locate_datum.c.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                                    }
+                                }
+                            }
+                            other => {
+                                let s = other.as_str().unwrap_or("").to_ascii_lowercase();
+                                if !matches!(s.as_str(), "flat" | "cross_hole") {
+                                    report.add_error(
+                                        "CNC-MT12",
+                                        "millturn_locate_datum_invalid_c",
+                                        format!("Mill-turn locate_datum c value '{s}' is unsupported. Expected `flat(...)` or `cross_hole(...)`."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if op.kind == "check_tool" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                    if !prog.tools.contains_key(tname) {
+                        report.add_error(
+                            "CNC-U10",
+                            "unknown_tool",
+                            format!("Tool '{tname}' referenced by 'check_tool' is not declared in 'tools'."),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if let Some(m) = op.fields.get("mode").and_then(EvalVal::as_str) {
+                        if !matches!(m, "breakage" | "length" | "radius" | "length_and_radius") {
+                            report.add_error(
+                                "CNC-L31",
+                                "invalid_check_tool_mode",
+                                format!("Unknown check_tool mode '{m}'. Expected 'breakage', 'length', 'radius', or 'length_and_radius'."),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Set mode to 'breakage', 'length', 'radius', or 'length_and_radius'."),
+                            );
+                        }
+                    } else if op.fields.contains_key("mode") {
+                        report.add_error(
+                            "CNC-L31",
+                            "invalid_check_tool_mode",
+                            "check_tool.mode must be one of 'breakage', 'length', 'radius', or 'length_and_radius'.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                    if let Some(tv) = op.fields.get("tol") {
+                        check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "check_tool.tol", Some(op.span), Some(s_title), Some(st_title), report);
+                    }
                     continue;
                 }
 
@@ -8423,6 +9023,112 @@ fn validate_millturn(
                     continue;
                 };
                 let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+
+                // CNC-MT15: Warn if a `mounting: b_axis` tool lacks `gauge_len` when used on tilted work planes / B-axis indexing
+                if let Some(ms) = tool.get("mounting").and_then(EvalVal::as_str) {
+                    if MillTurnToolMounting::parse(ms) == Ok(MillTurnToolMounting::BAxis)
+                        && tool.get("gauge_len").is_none()
+                        && (op.work_plane.is_some()
+                            || (transferred_to_sub && tool.contains_key("sub_spindle_offset")))
+                        && warned_b_axis_gauge.insert(tool_name.to_string())
+                    {
+                        report.add_warning(
+                            "CNC-MT15",
+                            "millturn_b_axis_missing_gauge_len",
+                            format!(
+                                "B-axis tool '{tool_name}' (`mounting: b_axis`) is used on a tilted work plane / B-axis index without `gauge_len`. Pivot-to-tip gauge length is critical for B-axis kinematics and G68.2 / CALL OO88 accuracy."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Add `gauge_len: <L>mm` (spindle gage line to tool tip) on the B-axis tool declaration."),
+                        );
+                    }
+                }
+
+                // Validate op-level comp_mode and depth_ref in mill_turn
+                if matches!(op.kind.as_str(), "turn_finish" | "bore_finish") {
+                    if let Some(cm_val) = op.fields.get("comp_mode") {
+                        match parse_lathe_comp_mode(Some(cm_val)) {
+                            Ok(_) => {}
+                            Err(bad) if bad.trim().eq_ignore_ascii_case("wear") => {
+                                report.add_error(
+                                    "CNC-L27",
+                                    "lathe_comp_mode_wear_unsupported",
+                                    format!(
+                                        "Operation '{}' specifies comp_mode: 'wear', which is not used on turning passes. In turning, 'cam' mode (G40) already allows direct X/Z wear offset adjustments at the controller, while 'controller' mode emits nominal profile coordinates with G41/G42 TNRC.",
+                                        op.kind
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use `comp_mode: cam` (default, G40 with X/Z wear offsets) or `comp_mode: controller` (G41/G42 TNRC)."),
+                                );
+                            }
+                            Err(bad) => {
+                                report.add_error(
+                                    "CNC-L27",
+                                    "invalid_comp_mode",
+                                    format!(
+                                        "Operation '{}' has unknown comp_mode '{bad}'. Expected 'cam' or 'controller'.",
+                                        op.kind
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Set comp_mode to 'cam' (default) or 'controller'."),
+                                );
+                            }
+                        }
+                    }
+                    if resolve_lathe_comp_mode(op, tool) == LatheCompMode::Controller {
+                        let nr = q_val(tool.get("nose_rad"), &[Dimension::Length]).unwrap_or(0.0);
+                        if nr <= 1e-6 {
+                            report.add_error(
+                                "CNC-L27",
+                                "controller_tnrc_missing_nose_rad",
+                                format!(
+                                    "Operation '{}' uses comp_mode: 'controller' (G41/G42 TNRC), but tool '{tool_name}' has nose_rad <= 0mm.",
+                                    op.kind
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Declare a positive `nose_rad` (e.g. `nose_rad: 0.4mm`) on the turning/boring tool."),
+                            );
+                        }
+                    }
+                } else if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                    if let Err(bad) = parse_mill_comp_mode(op.fields.get("comp_mode")) {
+                        report.add_error(
+                            "CNC-MT16",
+                            "invalid_comp_mode",
+                            format!(
+                                "Operation '{}' has unknown comp_mode '{bad}'. Expected 'cam', 'wear', or 'controller'.",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Set comp_mode to 'cam' (default), 'wear', or 'controller'."),
+                        );
+                    }
+                }
+                if op.kind == "drill" {
+                    if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
+                        report.add_error(
+                            "CNC-L26",
+                            "invalid_depth_ref",
+                            format!(
+                                "Operation 'drill' has unknown depth_ref '{bad}'. Expected 'full_dia' or 'tip'."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use `depth_ref: full_dia` (adds drill cone height) or `depth_ref: tip`."),
+                        );
+                    }
+                }
 
                 // Common op checks: unknown keys, strict tool-type match (CNC-MT04), speed/feed units & positivity,
                 // non-negative allowances, unknown contour/island/points, required params, inverted Z

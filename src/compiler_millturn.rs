@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::compiler_lathe::{
     build_turning_envelope_on, compensated_od_finish_path, default_tip_direction,
     od_rough_z_intervals_with_tool, parse_tool_hand, profile_finish_min_z, sample_profile_polyline,
-    tip_vector,
+    tip_vector, tnrc_code_for_tip,
 };
 use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
 use crate::compiler_mill5::work_plane_basis;
@@ -29,7 +29,12 @@ use crate::turning_geom::{
     required_spindle_dir, HeadstockSide, ToolMounting, TurningHand, TurretPosition,
 };
 use crate::units::Dimension;
-use crate::validator::{od_dia_at_z, parse_iso_metric};
+use crate::validator::{
+    drill_point_cone_height_mm, od_dia_at_z, parse_c_phase_sync, parse_iso_metric,
+    parse_seat_mode, program_uses_millturn_referencing, resolve_explicit_depth_ref,
+    resolve_lathe_comp_mode, resolve_mill_comp_mode, resolve_ref_edge, LatheCompMode,
+    LatheDepthRef, MillCompMode, MillTurnCZero, PartTransferCPhaseSync, PartTransferSeatMode,
+};
 
 /// Compute authentic Mazak INTEGREX right-handed work-plane basis `(u, v, w)` for `R = Rz(C) * Ry(B)`.
 pub fn integrex_work_plane_basis(tilt_b_deg: f64, rotate_c_deg: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -140,9 +145,42 @@ fn wp_same(a: &Option<WorkPlaneSpec>, b: &Option<WorkPlaneSpec>) -> bool {
     }
 }
 
+fn mirror_tip_direction_for_sub(tip: i64) -> i64 {
+    match tip {
+        3 => 4,
+        4 => 3,
+        2 => 1,
+        1 => 2,
+        other => other,
+    }
+}
+
+fn mirror_hand_for_sub(hand: TurningHand) -> TurningHand {
+    match hand {
+        TurningHand::Right => TurningHand::Left,
+        TurningHand::Left => TurningHand::Right,
+        TurningHand::Neutral => TurningHand::Neutral,
+    }
+}
+
+fn tool_sub_spindle_offset(tf: &HashMap<String, EvalVal>) -> Option<usize> {
+    tf.get("sub_spindle_offset")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round() as usize)
+        .filter(|&v| v > 0)
+}
+
 pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
+    compile_millturn_with_options(prog, PickupMode::Manual)
+}
+
+pub fn compile_millturn_with_options(
+    prog: &ExpandedProgram,
+    pickup_mode: PickupMode,
+) -> MotionPlan {
     let stock_spec = crate::turning_geom::resolve_turning_stock(&prog.stock, 50.0);
     let stock_dia = stock_spec.envelope_dia_mm;
+    let uses_phase2_ref = program_uses_millturn_referencing(prog);
     let mut tools_used: Vec<String> = Vec::new();
     let mut setups: Vec<SetupMotion> = Vec::new();
 
@@ -171,6 +209,233 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| "G54".into());
+
+        // Pre-scan setup ops for transfer policy and per-tool referencing contract metadata
+        let mut active_sub_work_offset = "G55".to_string();
+        let mut tool_comp_used: HashMap<String, String> = HashMap::new();
+        let mut tool_tnrc_used: HashMap<String, (&'static str, i64)> = HashMap::new();
+        let mut tool_depth_ref_used: HashMap<String, LatheDepthRef> = HashMap::new();
+        let mut transfer_summary_info: Option<(String, bool, &'static str, PartTransferSeatMode)> = None;
+
+        // Flatten step/op index for post-transfer milling lookahead
+        let flat_ops: Vec<(usize, usize, &ExpandedOp)> = setup
+            .steps
+            .iter()
+            .enumerate()
+            .flat_map(|(si, st)| st.ops.iter().enumerate().map(move |(oi, op)| (si, oi, op)))
+            .collect();
+
+        let mut transfer_sync_by_pos: HashMap<(usize, usize), (bool, &'static str)> = HashMap::new();
+        for (pos, &(si, oi, op)) in flat_ops.iter().enumerate() {
+            if op.kind == "part_transfer" {
+                let has_post_mill = flat_ops[pos + 1..].iter().any(|&(_, _, later_op)| {
+                    if matches!(
+                        later_op.kind.as_str(),
+                        "part_transfer" | "bar_stop" | "locate_datum" | "check_tool" | "dwell"
+                    ) {
+                        return false;
+                    }
+                    !is_turning_op(later_op) || later_op.work_plane.is_some()
+                });
+                let sync_opt = parse_c_phase_sync(op.fields.get("c_phase_sync"))
+                    .ok()
+                    .flatten()
+                    .unwrap_or(PartTransferCPhaseSync::Auto);
+                let (sync_on, policy_lbl) = match sync_opt {
+                    PartTransferCPhaseSync::On => (true, "FORCED ON"),
+                    PartTransferCPhaseSync::Off => (false, "FORCED OFF"),
+                    PartTransferCPhaseSync::Auto => (
+                        has_post_mill,
+                        if has_post_mill {
+                            "AUTO ON - OP2 MILLING"
+                        } else {
+                            "AUTO OFF - CONCENTRIC OP2"
+                        },
+                    ),
+                };
+                transfer_sync_by_pos.insert((si, oi), (sync_on, policy_lbl));
+                let sub_wo = op
+                    .fields
+                    .get("sub_work_offset")
+                    .and_then(EvalVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("G55")
+                    .to_string();
+                let seat = parse_seat_mode(op.fields.get("seat_mode"))
+                    .ok()
+                    .flatten()
+                    .unwrap_or(PartTransferSeatMode::GripLen);
+                transfer_summary_info = Some((sub_wo, sync_on, policy_lbl, seat));
+            }
+            if uses_phase2_ref {
+                let tn = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                if !tn.is_empty() {
+                    if let Some(tf) = prog.tools.get(tn) {
+                        if matches!(op.kind.as_str(), "turn_finish" | "bore_finish")
+                            && resolve_lathe_comp_mode(op, tf) == LatheCompMode::Controller
+                        {
+                            let is_id = op.kind == "bore_finish";
+                            let hand = parse_tool_hand(tf);
+                            let tip_dir = tf
+                                .get("tip_direction")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value.round() as i64)
+                                .unwrap_or_else(|| default_tip_direction(hand, is_id));
+                            let reversed = op
+                                .fields
+                                .get("profile")
+                                .and_then(EvalVal::as_str)
+                                .and_then(|n| prog.profiles.get(n))
+                                .and_then(|pr| pr.segments.first().zip(pr.segments.last()))
+                                .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
+                            tool_tnrc_used.insert(
+                                tn.to_string(),
+                                (tnrc_code_for_tip(tip_dir, is_id, reversed), tip_dir),
+                            );
+                            tool_comp_used.insert(tn.to_string(), "controller".into());
+                        } else if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                            let mcm = resolve_mill_comp_mode(op, tf);
+                            if mcm != MillCompMode::Cam {
+                                tool_comp_used.insert(tn.to_string(), mcm.as_str().into());
+                            }
+                        }
+                        if op.kind == "drill" {
+                            if let Some(dref) = resolve_explicit_depth_ref(op, tf) {
+                                tool_depth_ref_used.insert(tn.to_string(), dref);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut datum_comments: Vec<String> = Vec::new();
+        if uses_phase2_ref {
+            let z0_label = setup
+                .datum
+                .get("z_zero")
+                .or_else(|| setup.datum.get("z0"))
+                .and_then(EvalVal::as_str)
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "FRONT FACE".into());
+            let c0_label = MillTurnCZero::parse(setup.datum.get("c_zero"))
+                .ok()
+                .flatten()
+                .map(MillTurnCZero::header_label)
+                .unwrap_or("ARBITRARY");
+            if let Some((ref sub_wo, sync_on, policy_lbl, seat)) = transfer_summary_info {
+                datum_comments.push(format!(
+                    "MAIN: {work_offset} Z0={z0_label} C0={c0_label} | SUB: {sub_wo}"
+                ));
+                datum_comments.push(format!(
+                    "TRANSFER: C-PHASE SYNC: {} ({policy_lbl}) | SEAT: {}",
+                    if sync_on { "ON" } else { "OFF" },
+                    seat.header_label()
+                ));
+            } else {
+                datum_comments.push(format!(
+                    "MAIN: {work_offset} Z0={z0_label} C0={c0_label}"
+                ));
+            }
+        }
+
+        let build_mt_tc_meta = |tn: &str,
+                                mt_mode: &str,
+                                spindle: &str,
+                                cur_sub_wo: &str|
+         -> serde_json::Value {
+            let empty = HashMap::new();
+            let tf = prog.tools.get(tn).unwrap_or(&empty);
+            let sub_off = tool_sub_spindle_offset(tf);
+            let is_sub_flip = spindle == "sub" && sub_off.is_some();
+            let mut m = json!({
+                "mt_mode": mt_mode,
+                "spindle": spindle,
+            });
+            if spindle == "sub" && cur_sub_wo != "G55" {
+                m["work_offset"] = json!(cur_sub_wo);
+            }
+            if is_sub_flip {
+                if let Some(so) = sub_off {
+                    m["active_offset"] = json!(so);
+                    m["sub_spindle_offset"] = json!(so);
+                    m["b_axis_flip_deg"] = json!(180.0);
+                    m["mirrored_for_sub"] = json!(true);
+                }
+            }
+            if uses_phase2_ref {
+                let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                m["tool_type"] = json!(tt);
+                if let Some(ms) = tf.get("mounting").and_then(EvalVal::as_str) {
+                    m["mounting"] = json!(ms);
+                }
+                if let Some(gl) = tf.get("gauge_len").and_then(EvalVal::as_qty) {
+                    m["gauge_len_mm"] = json!(gl.value);
+                }
+                if let Some(so) = sub_off {
+                    m["sub_spindle_offset"] = json!(so);
+                }
+                if matches!(tt, "od_turn" | "id_bore") {
+                    let is_id = tt == "id_bore";
+                    let hand = parse_tool_hand(tf);
+                    let base_tip = tf
+                        .get("tip_direction")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value.round() as i64)
+                        .unwrap_or_else(|| default_tip_direction(hand, is_id));
+                    let eff_tip = if is_sub_flip {
+                        mirror_tip_direction_for_sub(base_tip)
+                    } else {
+                        base_tip
+                    };
+                    let nr = q_or(tf.get("nose_rad"), 0.0);
+                    m["eff_tip_direction"] = json!(eff_tip);
+                    m["nose_rad_mm"] = json!(nr);
+                    if let Some(&(tnrc, td)) = tool_tnrc_used.get(tn) {
+                        m["comp_mode"] = json!("controller");
+                        m["tnrc"] = json!(tnrc);
+                        m["eff_tip_direction"] = json!(if is_sub_flip {
+                            mirror_tip_direction_for_sub(td)
+                        } else {
+                            td
+                        });
+                    } else if crate::validator::parse_lathe_comp_mode(tf.get("comp_mode"))
+                        .ok()
+                        .flatten()
+                        == Some(LatheCompMode::Controller)
+                    {
+                        m["comp_mode"] = json!("controller");
+                        m["tnrc"] = json!(tnrc_code_for_tip(eff_tip, is_id, false));
+                    } else {
+                        m["comp_mode"] = json!("cam");
+                    }
+                } else if matches!(tt, "part_off" | "od_groove" | "id_groove" | "face_groove") {
+                    let re = resolve_ref_edge(tf);
+                    let bw = q_or(tf.get("width"), 3.0);
+                    m["ref_edge"] = json!(re.as_str());
+                    m["ref_edge_label"] = json!(re.header_label());
+                    m["blade_width_mm"] = json!(bw);
+                } else if matches!(
+                    tt,
+                    "twist_drill" | "center_drill" | "spot_drill" | "u_drill" | "indexable_drill"
+                ) {
+                    if let Some(&dref) = tool_depth_ref_used.get(tn) {
+                        m["depth_ref"] = json!(dref.as_str());
+                    } else if let Ok(Some(dref)) =
+                        crate::validator::parse_depth_ref(tf.get("depth_ref"))
+                    {
+                        m["depth_ref"] = json!(dref.as_str());
+                    }
+                } else if let Some(cm) = tool_comp_used.get(tn) {
+                    m["comp_mode"] = json!(cm);
+                } else if let Ok(Some(cm)) =
+                    crate::validator::parse_mill_comp_mode(tf.get("comp_mode"))
+                {
+                    m["comp_mode"] = json!(cm.as_str());
+                }
+            }
+            m
+        };
 
         let mut moves: Vec<Move> = Vec::new();
         let mut active_mode: Option<&'static str> = None; // "turn" | "mill"
@@ -213,8 +478,8 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
             }
         };
 
-        for step in &setup.steps {
-            for op in &step.ops {
+        for (step_pos, step) in setup.steps.iter().enumerate() {
+            for (op_pos, op) in step.ops.iter().enumerate() {
                 let base = Move {
                     setup_title: setup.title.clone(),
                     step_index: step.index,
@@ -224,6 +489,391 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                     transform_label: op.transform.label.clone(),
                     ..Default::default()
                 };
+
+                // 0. Mill-Turn Referencing Ops: bar_stop, locate_datum, check_tool
+                if op.kind == "bar_stop" {
+                    emit_wp_cancel(
+                        &mut moves,
+                        &mut active_wp,
+                        cur_global,
+                        step.index,
+                        &step.title,
+                        op.span.line,
+                        &setup.title,
+                    );
+                    if active_mode != Some("turn") {
+                        if active_tool.is_some() {
+                            moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
+                        moves.push(Move {
+                            kind: "mode_turn".into(),
+                            meta: json!({ "spindle": active_spindle, "mt_mode": "turn" }),
+                            ..base.clone()
+                        });
+                        active_mode = Some("turn");
+                        active_tool = None;
+                    }
+                    let stop_tool = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
+                    if !stop_tool.is_empty() && !tools_used.contains(&stop_tool) {
+                        tools_used.push(stop_tool.clone());
+                    }
+                    let stop_z = q_or(op.fields.get("z"), 0.0);
+                    let stop_dia = q_or(op.fields.get("dia"), 0.0);
+                    let stop_feed = q_or(op.fields.get("feed"), 200.0).max(1.0);
+                    let clr_stop_z = stop_z + clr_z.max(10.0);
+                    let note = op
+                        .fields
+                        .get("pause_note")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!("PULL BAR AGAINST STOP AT Z={stop_z:.2}MM & CLAMP")
+                        });
+                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        dia: Some(si_dia),
+                        x: Some(si_dia * 0.5),
+                        y: Some(0.0),
+                        z: Some(si_z),
+                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": active_spindle, "bar_stop": true }),
+                        ..base.clone()
+                    });
+                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    if !stop_tool.is_empty() && active_tool.as_deref() != Some(stop_tool.as_str()) {
+                        moves.push(Move {
+                            kind: "tool_change".into(),
+                            tool_name: Some(stop_tool.clone()),
+                            meta: build_mt_tc_meta(&stop_tool, "turn", active_spindle, &active_sub_work_offset),
+                            ..base.clone()
+                        });
+                        active_tool = Some(stop_tool.clone());
+                    }
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        dia: Some(stop_dia),
+                        x: Some(stop_dia * 0.5),
+                        y: Some(0.0),
+                        z: Some(clr_stop_z),
+                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": active_spindle, "bar_stop": true }),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        dia: Some(stop_dia),
+                        x: Some(stop_dia * 0.5),
+                        y: Some(0.0),
+                        z: Some(stop_z),
+                        feed: Some(stop_feed),
+                        feed_mode: Some("mm_min".into()),
+                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": active_spindle, "bar_stop": true }),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "pause".into(),
+                        meta: json!({
+                            "reason": note,
+                            "bar_stop": true,
+                            "z_mm": stop_z,
+                            "dia_mm": stop_dia,
+                            "spindle": active_spindle,
+                            "mt_mode": "turn",
+                        }),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        dia: Some(stop_dia),
+                        x: Some(stop_dia * 0.5),
+                        y: Some(0.0),
+                        z: Some(clr_stop_z),
+                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": active_spindle, "bar_stop": true }),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        dia: Some(si_dia),
+                        x: Some(si_dia * 0.5),
+                        y: Some(0.0),
+                        z: Some(si_z),
+                        meta: json!({ "mt_turn": true, "mt_mode": "turn", "spindle": active_spindle, "bar_stop": true }),
+                        ..base.clone()
+                    });
+                    cur_global = [si_dia * 0.5, 0.0, si_z];
+                    continue;
+                }
+
+                if op.kind == "locate_datum" {
+                    emit_wp_cancel(
+                        &mut moves,
+                        &mut active_wp,
+                        cur_global,
+                        step.index,
+                        &step.title,
+                        op.span.line,
+                        &setup.title,
+                    );
+                    let default_wo = if active_spindle == "sub" {
+                        active_sub_work_offset.as_str()
+                    } else {
+                        work_offset.as_str()
+                    };
+                    let loc_wo = op
+                        .fields
+                        .get("work_offset")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_wo)
+                        .to_string();
+                    let wo_num: u64 = loc_wo
+                        .trim()
+                        .trim_start_matches(['G', 'g'])
+                        .parse()
+                        .unwrap_or(if active_spindle == "sub" { 55 } else { 54 });
+                    let probe_tool = op
+                        .fields
+                        .get("probe_tool")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let manual_method = op
+                        .fields
+                        .get("manual_method")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("touch_face");
+                    let manual_note = op
+                        .fields
+                        .get("manual_note")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
+                    let default_ez = if active_spindle == "sub" { rear_face_z } else { 0.0 };
+                    let z_clause = op.fields.get("z").map(|zv| match zv {
+                        EvalVal::Call { name, kwargs, .. } => {
+                            let fk = name.to_ascii_lowercase();
+                            let ez = q_or(kwargs.get("expected_z"), default_ez);
+                            let pd = q_or(kwargs.get("at_dia"), (stock_dia * 0.5).max(10.0));
+                            let tl = q_or(kwargs.get("tol"), q_or(op.fields.get("tol"), 0.5));
+                            (fk, ez, pd, tl)
+                        }
+                        _ => (
+                            "front_face".to_string(),
+                            default_ez,
+                            (stock_dia * 0.5).max(10.0),
+                            q_or(op.fields.get("tol"), 0.5),
+                        ),
+                    });
+                    let c_clause = op.fields.get("c").map(|cv| match cv {
+                        EvalVal::Call { name, kwargs, .. } => {
+                            let fk = name.to_ascii_lowercase();
+                            let az = q_or(kwargs.get("at_z"), -20.0);
+                            let ad = q_or(kwargs.get("at_dia"), stock_dia);
+                            let ec = q_or(kwargs.get("expected_c"), 0.0);
+                            let tl = q_or(kwargs.get("tol"), q_or(op.fields.get("tol"), 1.0));
+                            (fk, az, ad, ec, tl)
+                        }
+                        _ => (
+                            "flat".to_string(),
+                            -20.0,
+                            stock_dia,
+                            0.0,
+                            q_or(op.fields.get("tol"), 1.0),
+                        ),
+                    });
+                    let safe_z_here = if active_spindle == "sub" {
+                        rear_face_z - 30.0
+                    } else {
+                        si_z
+                    };
+
+                    if active_tool.is_some() {
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    }
+
+                    if pickup_mode == PickupMode::Probe && !probe_tool.is_empty() {
+                        if !tools_used.contains(&probe_tool) {
+                            tools_used.push(probe_tool.clone());
+                        }
+                        let desired_mode = if c_clause.is_some() { "mill" } else { "turn" };
+                        if active_mode != Some(desired_mode) {
+                            moves.push(Move {
+                                kind: if desired_mode == "mill" { "mode_mill".into() } else { "mode_turn".into() },
+                                meta: json!({ "spindle": active_spindle, "mt_mode": desired_mode }),
+                                ..base.clone()
+                            });
+                            active_mode = Some(desired_mode);
+                            active_tool = None;
+                        }
+                        if active_tool.as_deref() != Some(probe_tool.as_str()) {
+                            moves.push(Move {
+                                kind: "tool_change".into(),
+                                tool_name: Some(probe_tool.clone()),
+                                meta: build_mt_tc_meta(&probe_tool, desired_mode, active_spindle, &active_sub_work_offset),
+                                ..base.clone()
+                            });
+                            active_tool = Some(probe_tool.clone());
+                        }
+                        if let Some((ref fk, ez, pd, z_tol)) = z_clause {
+                            moves.push(Move {
+                                kind: "probe_datum_z".into(),
+                                dia: Some(pd),
+                                x: Some(pd * 0.5),
+                                y: Some(0.0),
+                                z: Some(ez),
+                                tool_name: Some(probe_tool.clone()),
+                                meta: json!({
+                                    "locate_datum": true,
+                                    "feature": fk,
+                                    "expected_z_mm": ez,
+                                    "dia_mm": pd,
+                                    "tol_mm": z_tol,
+                                    "work_offset": loc_wo,
+                                    "wo_num": wo_num,
+                                    "spindle": active_spindle,
+                                    "mt_mode": desired_mode,
+                                }),
+                                ..base.clone()
+                            });
+                        }
+                        if let Some((ref fk, az, ad, ec, c_tol)) = c_clause {
+                            moves.push(Move {
+                                kind: "probe_datum_c".into(),
+                                dia: Some(ad),
+                                x: Some(ad * 0.5),
+                                y: Some(0.0),
+                                z: Some(az),
+                                c: Some(ec),
+                                tool_name: Some(probe_tool.clone()),
+                                meta: json!({
+                                    "locate_datum": true,
+                                    "feature": fk,
+                                    "at_z_mm": az,
+                                    "at_dia_mm": ad,
+                                    "expected_c_deg": ec,
+                                    "tol_deg": c_tol,
+                                    "work_offset": loc_wo,
+                                    "wo_num": wo_num,
+                                    "spindle": active_spindle,
+                                    "mt_mode": desired_mode,
+                                }),
+                                ..base.clone()
+                            });
+                        }
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some((ref fk, ez, _, _)) = z_clause {
+                            parts.push(format!("Z0 {fk} EXPECTED Z={ez:.2}MM"));
+                        }
+                        if let Some((ref fk, az, _, ec, _)) = c_clause {
+                            parts.push(format!("C0 CLOCK {fk} AT Z={az:.2}MM C={ec:.1}DEG"));
+                        }
+                        let target_desc = parts.join(" + ");
+                        let reason = if !manual_note.trim().is_empty() {
+                            format!(
+                                "MANUAL LOCATE {loc_wo}: {} | {target_desc}",
+                                manual_note.trim()
+                            )
+                        } else {
+                            format!(
+                                "MANUAL LOCATE {manual_method} -> {loc_wo}: {target_desc}"
+                            )
+                        };
+                        moves.push(Move {
+                            kind: "pause".into(),
+                            meta: json!({
+                                "reason": reason,
+                                "locate_datum": true,
+                                "work_offset": loc_wo,
+                                "manual_method": manual_method,
+                                "spindle": active_spindle,
+                                "mt_mode": active_mode.unwrap_or("turn"),
+                            }),
+                            ..base.clone()
+                        });
+                    }
+                    cur_global = [si_dia * 0.5, 0.0, safe_z_here];
+                    continue;
+                }
+
+                if op.kind == "check_tool" {
+                    emit_wp_cancel(
+                        &mut moves,
+                        &mut active_wp,
+                        cur_global,
+                        step.index,
+                        &step.title,
+                        op.span.line,
+                        &setup.title,
+                    );
+                    let chk_tool = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
+                    let mode = op.fields.get("mode").and_then(EvalVal::as_str).unwrap_or("breakage");
+                    let tol = q_or(op.fields.get("tol"), 0.1);
+                    let manual_note = op.fields.get("manual_note").and_then(EvalVal::as_str).unwrap_or("");
+                    if !chk_tool.is_empty() && !tools_used.contains(&chk_tool) {
+                        tools_used.push(chk_tool.clone());
+                    }
+                    let safe_z_here = if active_spindle == "sub" {
+                        rear_face_z - 30.0
+                    } else {
+                        si_z
+                    };
+                    if active_tool.is_some() {
+                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    }
+                    if pickup_mode == PickupMode::Probe {
+                        let cur_mode_str = active_mode.unwrap_or("turn");
+                        if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
+                            moves.push(Move {
+                                kind: "tool_change".into(),
+                                tool_name: Some(chk_tool.clone()),
+                                meta: build_mt_tc_meta(&chk_tool, cur_mode_str, active_spindle, &active_sub_work_offset),
+                                ..base.clone()
+                            });
+                            active_tool = Some(chk_tool.clone());
+                        }
+                        moves.push(Move {
+                            kind: "check_tool".into(),
+                            tool_name: Some(chk_tool.clone()),
+                            meta: json!({
+                                "tool_name": chk_tool,
+                                "mode": mode,
+                                "tol_mm": tol,
+                                "probe": true,
+                                "spindle": active_spindle,
+                                "mt_mode": cur_mode_str,
+                            }),
+                            ..base.clone()
+                        });
+                    } else {
+                        let reason = if !manual_note.trim().is_empty() {
+                            manual_note.trim().to_string()
+                        } else {
+                            format!(
+                                "OPERATOR CHECK: INSPECT TOOL '{}' FOR {}",
+                                chk_tool.to_ascii_uppercase(),
+                                mode.to_ascii_uppercase()
+                            )
+                        };
+                        moves.push(Move {
+                            kind: "optional_stop".into(),
+                            tool_name: Some(chk_tool.clone()),
+                            meta: json!({
+                                "tool_name": chk_tool,
+                                "mode": mode,
+                                "tol_mm": tol,
+                                "reason": reason,
+                                "spindle": active_spindle,
+                                "mt_mode": active_mode.unwrap_or("turn"),
+                            }),
+                            ..base.clone()
+                        });
+                    }
+                    cur_global = [si_dia * 0.5, 0.0, safe_z_here];
+                    continue;
+                }
 
                 // 1. Automated Sub-Spindle Transfer (Op 1 -> Op 2)
                 if op.kind == "part_transfer" {
@@ -259,13 +909,35 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                     let po_speed = op.fields.get("speed").and_then(EvalVal::as_qty);
                     let (po_feed, po_fmode) = feed_args(op);
                     let po_cool = op.fields.get("coolant").and_then(EvalVal::as_str).unwrap_or("flood");
-                    let po_width = prog
-                        .tools
-                        .get(&po_tool)
-                        .and_then(|t| t.get("width"))
+                    let empty_tool = HashMap::new();
+                    let po_tf = prog.tools.get(&po_tool).unwrap_or(&empty_tool);
+                    let po_width = po_tf
+                        .get("width")
                         .and_then(EvalVal::as_qty)
                         .map(|q| q.value)
                         .unwrap_or(3.0);
+                    let po_ref_edge = resolve_ref_edge(po_tf);
+                    let po_edge_shift = po_ref_edge.blade_z_shift_mm(po_width);
+                    let prog_at_z = at_z + po_edge_shift;
+                    let sub_wo = op
+                        .fields
+                        .get("sub_work_offset")
+                        .and_then(EvalVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("G55")
+                        .to_string();
+                    let (c_phase_sync_on, c_phase_policy) = transfer_sync_by_pos
+                        .get(&(step_pos, op_pos))
+                        .copied()
+                        .unwrap_or((false, "AUTO OFF - CONCENTRIC OP2"));
+                    let c_phase_sync_explicit = op.fields.contains_key("c_phase_sync")
+                        || op.fields.contains_key("seat_mode")
+                        || op.fields.contains_key("sub_work_offset")
+                        || uses_phase2_ref;
+                    let seat_mode = parse_seat_mode(op.fields.get("seat_mode"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(PartTransferSeatMode::GripLen);
 
                     if active_tool.as_deref() != Some(po_tool.as_str()) {
                         if active_tool.is_some() {
@@ -288,7 +960,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         moves.push(Move {
                             kind: "tool_change".into(),
                             tool_name: Some(po_tool.clone()),
-                            meta: json!({ "mt_mode": "turn", "spindle": "main" }),
+                            meta: build_mt_tc_meta(&po_tool, "turn", "main", &sub_wo),
                             ..base.clone()
                         });
                     }
@@ -308,7 +980,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                         dia: Some(stock_dia + 2.0 * clr_r),
                         x: Some((stock_dia + 2.0 * clr_r) * 0.5),
                         y: Some(0.0),
-                        z: Some(at_z),
+                        z: Some(prog_at_z),
                         b: Some(90.0),
                         c: Some(0.0),
                         tx: Some(1.0),
@@ -324,13 +996,21 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             "sub_grip_len": sub_grip_len,
                             "sub_grip_len_mm": sub_grip_len,
                             "sync_rpm": sync_rpm,
-                            "at_z": at_z,
-                            "at_z_mm": at_z,
+                            "at_z": prog_at_z,
+                            "at_z_mm": prog_at_z,
+                            "physical_at_z_mm": at_z,
+                            "ref_edge": po_ref_edge.as_str(),
+                            "blade_z_shift_mm": po_edge_shift,
                             "part_off_tool": po_tool,
                             "part_off_width_mm": po_width,
                             "stock_dia_mm": stock_dia,
                             "start_dia_mm": stock_dia + 2.0 * clr_r,
                             "clearance_rad_mm": clr_r,
+                            "sub_work_offset": sub_wo,
+                            "c_phase_sync": c_phase_sync_on,
+                            "c_phase_sync_policy": c_phase_policy,
+                            "c_phase_sync_explicit": c_phase_sync_explicit,
+                            "seat_mode": seat_mode.header_label().to_ascii_lowercase(),
                             "spindle": "sub",
                             "mt_mode": "turn",
                         }),
@@ -338,10 +1018,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                     });
 
                     active_spindle = "sub";
+                    active_sub_work_offset = sub_wo;
                     rear_face_z = at_z;
                     turned_id_profile = None;
                     drilled_bore_dia = 0.0;
-                    active_tool = None; // Next Op 2 tool starts cleanly on G55 sub-spindle
+                    active_tool = None; // Next Op 2 tool starts cleanly on sub-spindle offset
                     cur_global = [si_dia * 0.5, 0.0, at_z - 30.0];
                     continue;
                 }
@@ -394,15 +1075,28 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             op.kind.as_str(),
                             "bore_rough" | "bore_finish" | "center_drill" | "drill" | "ream" | "tap"
                         );
-                    let turn_b = if active_spindle == "sub" {
-                        if is_axial_turn_op { 180.0 } else { 90.0 }
+                    let empty_tool_map = HashMap::new();
+                    let cur_tool_fields = prog.tools.get(&tool_name).unwrap_or(&empty_tool_map);
+                    let has_sub_spindle_flip =
+                        (active_spindle == "sub" || op.kind == "back_face")
+                            && tool_sub_spindle_offset(cur_tool_fields).is_some();
+                    let turn_b = if active_spindle == "sub" || has_sub_spindle_flip {
+                        if is_axial_turn_op || has_sub_spindle_flip {
+                            180.0
+                        } else {
+                            90.0
+                        }
                     } else if is_axial_turn_op {
                         0.0
                     } else {
                         90.0
                     };
-                    let (ttx, tty, ttz) = if active_spindle == "sub" {
-                        if is_axial_turn_op { (0.0, 0.0, -1.0) } else { (1.0, 0.0, 0.0) }
+                    let (ttx, tty, ttz) = if active_spindle == "sub" || has_sub_spindle_flip {
+                        if is_axial_turn_op || has_sub_spindle_flip {
+                            (0.0, 0.0, -1.0)
+                        } else {
+                            (1.0, 0.0, 0.0)
+                        }
                     } else if is_axial_turn_op {
                         (0.0, 0.0, 1.0)
                     } else {
@@ -454,10 +1148,11 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
                         }
                         moves.push(make_turn_mv("rapid", Some(si_dia), Some(safe_z_here), None, None, None, json!({})));
+                        let tc_spindle = if op.kind == "back_face" { "sub" } else { active_spindle };
                         moves.push(Move {
                             kind: "tool_change".into(),
                             tool_name: Some(tool_name.clone()),
-                            meta: json!({ "mt_mode": "turn", "spindle": active_spindle }),
+                            meta: build_mt_tc_meta(&tool_name, "turn", tc_spindle, &active_sub_work_offset),
                             ..base.clone()
                         });
                         active_tool = Some(tool_name.clone());
@@ -721,32 +1416,98 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 let tool_fields = prog.tools.get(&tool_name);
                                 let (_, mt_turret, mt_default_mounting) =
                                     crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
-                                let hand = tool_fields
+                                let raw_hand = tool_fields
                                     .map(|t| crate::turning_geom::resolve_effective_tool_hand(t, mt_turret, mt_default_mounting))
                                     .unwrap_or(TurningHand::Right);
+                                let hand = if has_sub_spindle_flip {
+                                    mirror_hand_for_sub(raw_hand)
+                                } else {
+                                    raw_hand
+                                };
                                 let nose_r = tool_fields
                                     .and_then(|t| t.get("nose_rad"))
                                     .and_then(EvalVal::as_qty)
                                     .map(|q| q.value)
                                     .unwrap_or(0.0);
-                                let path = compensated_od_finish_path(prof, nose_r, hand);
-                                if let Some((start, path_moves)) = path {
-                                    let (d0, z0) = (2.0 * start.r, start.z);
-                                    let back_to_front = prof.segments.first().zip(prof.segments.last())
-                                        .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
-                                    let approach_z = if back_to_front { z0 } else { z0 + clr_z };
-                                    moves.push(make_turn_mv("rapid", Some(d0 + 2.0 * clr_r), Some(approach_z), None, None, None, json!({})));
-                                    moves.push(make_turn_mv("linear", Some(d0), Some(z0), None, Some(feed), Some(fmode.clone()), json!({})));
-                                    for pm in &path_moves {
-                                        let (kind, r) = match pm.arc {
-                                            Some((rad, true)) => ("arc_cw", Some(rad)),
-                                            Some((rad, false)) => ("arc_ccw", Some(rad)),
-                                            None => ("linear", None),
-                                        };
-                                        moves.push(make_turn_mv(kind, Some(2.0 * pm.to.r), Some(pm.to.z), r, Some(feed), Some(fmode.clone()), json!({})));
+                                let comp_mode = resolve_lathe_comp_mode(op, cur_tool_fields);
+                                if comp_mode == LatheCompMode::Controller {
+                                    let base_tip = tool_fields
+                                        .and_then(|t| t.get("tip_direction"))
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| q.value.round() as i64)
+                                        .unwrap_or_else(|| default_tip_direction(raw_hand, false));
+                                    let tip_dir = if has_sub_spindle_flip {
+                                        mirror_tip_direction_for_sub(base_tip)
+                                    } else {
+                                        base_tip
+                                    };
+                                    let tnrc_clr = clr_r.max(2.5 * nose_r).max(2.0);
+                                    let tnrc_z_clr = clr_z.max(2.5 * nose_r).max(2.0);
+                                    let path = compensated_od_finish_path(prof, 0.0, hand);
+                                    if let Some((start, path_moves)) = path {
+                                        let (d0, z0) = (2.0 * start.r, start.z);
+                                        let back_to_front = prof.segments.first().zip(prof.segments.last())
+                                            .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
+                                        let tnrc_on = tnrc_code_for_tip(tip_dir, false, back_to_front);
+                                        let approach_z = if back_to_front { z0 - tnrc_z_clr } else { z0 + tnrc_z_clr };
+                                        moves.push(make_turn_mv("rapid", Some(d0 + 2.0 * tnrc_clr), Some(approach_z), None, None, None, json!({})));
+                                        moves.push(make_turn_mv(
+                                            "linear",
+                                            Some(d0),
+                                            Some(z0),
+                                            None,
+                                            Some(feed),
+                                            Some(fmode.clone()),
+                                            json!({ "comp_mode": "controller", "tnrc": tnrc_on }),
+                                        ));
+                                        for pm in &path_moves {
+                                            let (kind, r) = match pm.arc {
+                                                Some((rad, true)) => ("arc_cw", Some(rad)),
+                                                Some((rad, false)) => ("arc_ccw", Some(rad)),
+                                                None => ("linear", None),
+                                            };
+                                            moves.push(make_turn_mv(
+                                                kind,
+                                                Some(2.0 * pm.to.r),
+                                                Some(pm.to.z),
+                                                r,
+                                                Some(feed),
+                                                Some(fmode.clone()),
+                                                json!({ "comp_mode": "controller" }),
+                                            ));
+                                        }
+                                        let last = path_moves.last().map(|m| m.to).unwrap_or(start);
+                                        moves.push(make_turn_mv(
+                                            "linear",
+                                            Some(2.0 * last.r + 2.0 * tnrc_clr),
+                                            Some(last.z),
+                                            None,
+                                            Some(feed),
+                                            Some(fmode.clone()),
+                                            json!({ "comp_mode": "controller", "tnrc": "G40" }),
+                                        ));
+                                        moves.push(make_turn_mv("rapid", Some(2.0 * last.r + 2.0 * tnrc_clr), Some(last.z + tnrc_z_clr), None, None, None, json!({})));
                                     }
-                                    let last = path_moves.last().map(|m| m.to).unwrap_or(start);
-                                    moves.push(make_turn_mv("rapid", Some(2.0 * last.r + 2.0 * clr_r), Some(last.z + clr_z), None, None, None, json!({})));
+                                } else {
+                                    let path = compensated_od_finish_path(prof, nose_r, hand);
+                                    if let Some((start, path_moves)) = path {
+                                        let (d0, z0) = (2.0 * start.r, start.z);
+                                        let back_to_front = prof.segments.first().zip(prof.segments.last())
+                                            .is_some_and(|(a, b)| a.z_mm < b.z_mm - 1e-6);
+                                        let approach_z = if back_to_front { z0 } else { z0 + clr_z };
+                                        moves.push(make_turn_mv("rapid", Some(d0 + 2.0 * clr_r), Some(approach_z), None, None, None, json!({})));
+                                        moves.push(make_turn_mv("linear", Some(d0), Some(z0), None, Some(feed), Some(fmode.clone()), json!({})));
+                                        for pm in &path_moves {
+                                            let (kind, r) = match pm.arc {
+                                                Some((rad, true)) => ("arc_cw", Some(rad)),
+                                                Some((rad, false)) => ("arc_ccw", Some(rad)),
+                                                None => ("linear", None),
+                                            };
+                                            moves.push(make_turn_mv(kind, Some(2.0 * pm.to.r), Some(pm.to.z), r, Some(feed), Some(fmode.clone()), json!({})));
+                                        }
+                                        let last = path_moves.last().map(|m| m.to).unwrap_or(start);
+                                        moves.push(make_turn_mv("rapid", Some(2.0 * last.r + 2.0 * clr_r), Some(last.z + clr_z), None, None, None, json!({})));
+                                    }
                                 }
                             }
                         }
@@ -789,14 +1550,83 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 let tool_fields = prog.tools.get(&tool_name);
                                 let (_, mt_turret, mt_default_mounting) =
                                     crate::turning_geom::resolve_lathe_machine_layout(&prog.machine, None);
-                                let hand = tool_fields
+                                let raw_hand = tool_fields
                                     .map(|t| crate::turning_geom::resolve_effective_tool_hand(t, mt_turret, mt_default_mounting))
                                     .unwrap_or(TurningHand::Right);
+                                let hand = if has_sub_spindle_flip {
+                                    mirror_hand_for_sub(raw_hand)
+                                } else {
+                                    raw_hand
+                                };
                                 let nose_r = tool_fields
                                     .and_then(|t| t.get("nose_rad"))
                                     .and_then(EvalVal::as_qty)
                                     .map(|q| q.value)
                                     .unwrap_or(0.0);
+                                let comp_mode = resolve_lathe_comp_mode(op, cur_tool_fields);
+                                let segs = lathe_path::explicit(prof);
+                                if comp_mode == LatheCompMode::Controller {
+                                    let base_tip = tool_fields
+                                        .and_then(|t| t.get("tip_direction"))
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| q.value.round() as i64)
+                                        .unwrap_or_else(|| default_tip_direction(raw_hand, true));
+                                    let tip_dir = if has_sub_spindle_flip {
+                                        mirror_tip_direction_for_sub(base_tip)
+                                    } else {
+                                        base_tip
+                                    };
+                                    let tnrc_clr = clr_r.max(2.5 * nose_r).max(2.0);
+                                    let tnrc_z_clr = clr_z.max(2.5 * nose_r).max(2.0);
+                                    if let Some(first_seg) = segs.first() {
+                                        let back_to_front = active_spindle == "sub";
+                                        let tnrc_on = tnrc_code_for_tip(tip_dir, true, back_to_front);
+                                        let z_entry = if back_to_front {
+                                            first_seg.a.z - tnrc_z_clr
+                                        } else {
+                                            first_seg.a.z + tnrc_z_clr
+                                        };
+                                        let safe_bore_d = (2.0 * first_seg.a.r - 2.0 * tnrc_clr).max(0.0);
+                                        moves.push(make_turn_mv("rapid", Some(safe_bore_d), Some(z_entry), None, None, None, json!({})));
+                                        moves.push(make_turn_mv(
+                                            "linear",
+                                            Some(2.0 * first_seg.a.r),
+                                            Some(first_seg.a.z),
+                                            None,
+                                            Some(feed),
+                                            Some(fmode.clone()),
+                                            json!({ "comp_mode": "controller", "tnrc": tnrc_on }),
+                                        ));
+                                        for seg in &segs {
+                                            let (kind, rad) = match seg.arc {
+                                                Some((_, r, true)) => ("arc_cw", Some(r)),
+                                                Some((_, r, false)) => ("arc_ccw", Some(r)),
+                                                None => ("linear", None),
+                                            };
+                                            moves.push(make_turn_mv(
+                                                kind,
+                                                Some(2.0 * seg.b.r),
+                                                Some(seg.b.z),
+                                                rad,
+                                                Some(feed),
+                                                Some(fmode.clone()),
+                                                json!({ "comp_mode": "controller" }),
+                                            ));
+                                        }
+                                        let last_pt = segs.last().unwrap().b;
+                                        let ret_d = (2.0 * last_pt.r - 2.0 * tnrc_clr).max(0.0);
+                                        moves.push(make_turn_mv(
+                                            "linear",
+                                            Some(ret_d),
+                                            Some(last_pt.z),
+                                            None,
+                                            Some(feed),
+                                            Some(fmode.clone()),
+                                            json!({ "comp_mode": "controller", "tnrc": "G40" }),
+                                        ));
+                                        moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
+                                    }
+                                } else {
                                 let apply_id_comp = hand != TurningHand::Right && nose_r > 1e-6;
                                 let (tip_dr, tip_dz) = if apply_id_comp {
                                     let td = default_tip_direction(hand, true);
@@ -804,7 +1634,6 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 } else {
                                     (0.0, 0.0)
                                 };
-                                let segs = lathe_path::explicit(prof);
                                 if apply_id_comp && prof.segments.len() >= 2 {
                                     // Apply Tip 1 (left) / Tip 6 (neutral) ID nose compensation along outward air normals
                                     let n = prof.segments.len();
@@ -894,6 +1723,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                     moves.push(make_turn_mv("linear", Some(ret_d), Some(last.z_mm), None, Some(feed), Some(fmode.clone()), json!({})));
                                     moves.push(make_turn_mv("rapid", Some(ret_d), Some(z_entry), None, None, None, json!({})));
                                 }
+                                }
                             }
                         }
                         "groove" => {
@@ -907,19 +1737,21 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             };
                             let z_start = z_start_raw + op.transform.dz;
                             let width = q_or(op.fields.get("width"), 3.0);
-                            let tw = prog.tools.get(&tool_name).and_then(|t| t.get("width")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(3.0);
+                            let tw = cur_tool_fields.get("width").and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(3.0);
+                            let ref_edge = resolve_ref_edge(cur_tool_fields);
+                            let blade_z_shift = ref_edge.blade_z_shift_mm(tw);
                             let peck = q_or(op.fields.get("peck"), 2.0).max(0.2);
                             let edge_chamfer = q_or(op.fields.get("edge_chamfer"), 0.0).max(0.0);
-                            let mut stations = vec![z_start];
+                            let mut stations = vec![z_start + blade_z_shift];
                             if width > tw + 0.05 {
                                 let step_w = (tw * 0.75).max(0.5);
                                 let mut cur_z = z_start - step_w;
                                 let end_z = z_start - (width - tw);
                                 while cur_z > end_z + 1e-6 {
-                                    stations.push(cur_z);
+                                    stations.push(cur_z + blade_z_shift);
                                     cur_z -= step_w;
                                 }
-                                stations.push(end_z);
+                                stations.push(end_z + blade_z_shift);
                             }
                             if is_face_groove_op {
                                 let z_face = q_or(op.fields.get("z_face"), 0.0) + op.transform.dz;
@@ -978,7 +1810,13 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 let clr_gap = (2.0 * clr_r).min((throat_id - 1.0).max(0.4));
                                 let safe_id_dia = (throat_id - clr_gap).max(0.5);
                                 let local_id = throat_id.min(to_dia);
-                                let id_meta = || json!({ "tool_width_mm": tw, "groove_side": "id" });
+                                let id_meta = || {
+                                    if cur_tool_fields.contains_key("ref_edge") {
+                                        json!({ "tool_width_mm": tw, "groove_side": "id", "ref_edge": ref_edge.as_str(), "blade_z_shift_mm": blade_z_shift })
+                                    } else {
+                                        json!({ "tool_width_mm": tw, "groove_side": "id" })
+                                    }
+                                };
 
                                 moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_entry), None, None, None, id_meta()));
                                 for z_pos in stations {
@@ -1002,11 +1840,12 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 if edge_chamfer > 1e-4 {
                                     let ec = edge_chamfer.min(((to_dia - local_id) * 0.5).max(0.0));
                                     if ec > 1e-4 {
-                                        let z_ch = if from_rear { z_start - ec } else { z_start + ec };
+                                        let z_st_prog = z_start + blade_z_shift;
+                                        let z_ch = if from_rear { z_st_prog - ec } else { z_st_prog + ec };
                                         moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_ch), None, None, None, id_meta()));
                                         moves.push(make_turn_mv("linear", Some(local_id), Some(z_ch), None, Some(feed), Some(fmode.clone()), id_meta()));
-                                        moves.push(make_turn_mv("linear", Some(local_id + 2.0 * ec), Some(z_start), None, Some(feed), Some(fmode.clone()), id_meta()));
-                                        moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_start), None, None, None, id_meta()));
+                                        moves.push(make_turn_mv("linear", Some(local_id + 2.0 * ec), Some(z_st_prog), None, Some(feed), Some(fmode.clone()), id_meta()));
+                                        moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_st_prog), None, None, None, id_meta()));
                                     }
                                 }
                                 moves.push(make_turn_mv("rapid", Some(safe_id_dia), Some(z_entry), None, None, None, id_meta()));
@@ -1014,29 +1853,37 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 let local_od = od_dia_at_z(turned_od_profile, Some(z_start), stock_dia);
                                 let start_dia = local_od + 2.0 * clr_r;
                                 let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia);
+                                let od_meta = || {
+                                    if cur_tool_fields.contains_key("ref_edge") {
+                                        json!({ "tool_width_mm": tw, "ref_edge": ref_edge.as_str(), "blade_z_shift_mm": blade_z_shift })
+                                    } else {
+                                        json!({ "tool_width_mm": tw })
+                                    }
+                                };
                                 for z_pos in stations {
-                                    moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, json!({ "tool_width_mm": tw })));
-                                    moves.push(make_turn_mv("rapid", None, Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
-                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                    moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, od_meta()));
+                                    moves.push(make_turn_mv("rapid", None, Some(z_pos), None, None, None, od_meta()));
+                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, od_meta()));
                                     let mut cur_d = local_od;
                                     while cur_d > to_dia + 1e-6 {
                                         let next_d = (cur_d - 2.0 * peck).max(to_dia);
-                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_pos), None, Some(feed), Some(fmode.clone()), json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("rapid", Some((next_d + 2.0).min(start_dia)), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                        moves.push(make_turn_mv("linear", Some(next_d), Some(z_pos), None, Some(feed), Some(fmode.clone()), od_meta()));
+                                        moves.push(make_turn_mv("rapid", Some((next_d + 2.0).min(start_dia)), Some(z_pos), None, None, None, od_meta()));
                                         cur_d = next_d;
                                     }
-                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, json!({ "tool_width_mm": tw })));
+                                    moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_pos), None, None, None, od_meta()));
                                 }
                                 if edge_chamfer > 1e-4 {
                                     let ec = edge_chamfer.min(((local_od - to_dia) * 0.5).max(0.0));
                                     if ec > 1e-4 {
-                                        let z_ch = z_start + ec;
-                                        moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("rapid", Some(safe_od_dia), Some(z_ch), None, None, None, json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_ch), None, None, None, json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("linear", Some(local_od), Some(z_ch), None, Some(feed), Some(fmode.clone()), json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("linear", Some(local_od - 2.0 * ec), Some(z_start), None, Some(feed), Some(fmode.clone()), json!({ "tool_width_mm": tw })));
-                                        moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_start), None, None, None, json!({ "tool_width_mm": tw })));
+                                        let z_st_prog = z_start + blade_z_shift;
+                                        let z_ch = z_st_prog + ec;
+                                        moves.push(make_turn_mv("rapid", Some(safe_od_dia), None, None, None, None, od_meta()));
+                                        moves.push(make_turn_mv("rapid", Some(safe_od_dia), Some(z_ch), None, None, None, od_meta()));
+                                        moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_ch), None, None, None, od_meta()));
+                                        moves.push(make_turn_mv("linear", Some(local_od), Some(z_ch), None, Some(feed), Some(fmode.clone()), od_meta()));
+                                        moves.push(make_turn_mv("linear", Some(local_od - 2.0 * ec), Some(z_st_prog), None, Some(feed), Some(fmode.clone()), od_meta()));
+                                        moves.push(make_turn_mv("rapid", Some(start_dia), Some(z_st_prog), None, None, None, od_meta()));
                                     }
                                 }
                             }
@@ -1136,17 +1983,36 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 cur_global = [si_dia * 0.5, 0.0, safe_z_here];
                                 continue;
                             };
+                            let tdia_opt = cur_tool_fields
+                                .get("dia")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value);
                             if matches!(op.kind.as_str(), "drill" | "ream") {
-                                if let Some(tdia) = prog
-                                    .tools
-                                    .get(&tool_name)
-                                    .and_then(|t| t.get("dia"))
-                                    .and_then(EvalVal::as_qty)
-                                    .map(|q| q.value)
-                                {
+                                if let Some(tdia) = tdia_opt {
                                     drilled_bore_dia = drilled_bore_dia.max(tdia);
                                 }
                             }
+                            let explicit_dref = if op.kind == "drill" {
+                                resolve_explicit_depth_ref(op, cur_tool_fields)
+                            } else {
+                                None
+                            };
+                            let drill_angle = q_or(cur_tool_fields.get("angle"), 118.0);
+                            let tip_h = if op.kind == "drill"
+                                && tool_type == "twist_drill"
+                                && tdia_opt.unwrap_or(0.0) > 1e-6
+                            {
+                                drill_point_cone_height_mm(tdia_opt.unwrap_or(0.0), drill_angle)
+                            } else {
+                                0.0
+                            };
+                            let prog_depth = if explicit_dref == Some(LatheDepthRef::FullDia)
+                                && tool_type == "twist_drill"
+                            {
+                                ((depth + tip_h) * 1000.0).round() / 1000.0
+                            } else {
+                                depth
+                            };
                             let peck = q_or(op.fields.get("peck"), 0.0);
                             let ckind = if peck > 0.0 {
                                 "cycle_peck"
@@ -1157,11 +2023,17 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             };
                             let (z_entry, z_target) = if active_spindle == "sub" {
                                 let zs = q_or(op.fields.get("z_start"), rear_face_z);
-                                (zs - clr_z, zs + depth)
+                                (zs - clr_z, zs + prog_depth)
                             } else {
                                 let zs = q_or(op.fields.get("z_start"), 0.0);
-                                (zs + clr_z, zs - depth)
+                                (zs + clr_z, zs - prog_depth)
                             };
+                            let mut dmeta = json!({ "depth_mm": prog_depth, "peck_mm": peck, "retract_z_mm": z_entry });
+                            if let Some(dref) = explicit_dref {
+                                dmeta["depth_ref"] = json!(dref.as_str());
+                                dmeta["full_dia_depth_mm"] = json!(depth);
+                                dmeta["tip_cone_mm"] = json!((tip_h * 1000.0).round() / 1000.0);
+                            }
                             moves.push(make_turn_mv("rapid", Some(0.0), Some(z_entry), None, None, None, json!({})));
                             moves.push(make_turn_mv(
                                 ckind,
@@ -1170,7 +2042,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                                 None,
                                 Some(feed),
                                 Some(fmode.clone()),
-                                json!({ "depth_mm": depth, "peck_mm": peck, "retract_z_mm": z_entry }),
+                                dmeta,
                             ));
                             moves.push(make_turn_mv("rapid", Some(0.0), Some(z_entry), None, None, None, json!({})));
                         }
@@ -1248,30 +2120,41 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             let to_dia = q_or(op.fields.get("to_dia"), 0.0);
                             let slow_below = q_or(op.fields.get("slow_feed_below"), 12.0);
                             let back_chamfer = q_or(op.fields.get("back_chamfer"), 0.0).max(0.0);
+                            let blade_w = q_or(cur_tool_fields.get("width"), 3.0);
+                            let ref_edge = resolve_ref_edge(cur_tool_fields);
+                            let blade_z_shift = ref_edge.blade_z_shift_mm(blade_w);
+                            let prog_at_z = at_z + blade_z_shift;
+                            let po_meta = || {
+                                if cur_tool_fields.contains_key("ref_edge") {
+                                    json!({ "ref_edge": ref_edge.as_str(), "blade_z_shift_mm": blade_z_shift, "physical_at_z_mm": at_z })
+                                } else {
+                                    json!({})
+                                }
+                            };
                             let local_od = od_dia_at_z(turned_od_profile, Some(at_z), stock_dia);
                             let start_dia = stock_dia.max(local_od) + 2.0 * clr_r;
-                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(at_z), None, None, None, json!({})));
+                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(prog_at_z), None, None, None, po_meta()));
                             let bc = back_chamfer.min(((local_od - to_dia) * 0.5 - 0.1).max(0.0));
                             if bc > 1e-4 {
                                 let pre_d = (local_od - 2.0 * bc - 1.0).max(to_dia);
-                                moves.push(make_turn_mv("linear", Some(pre_d), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
-                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(at_z), None, None, None, json!({})));
-                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(at_z + bc), None, None, None, json!({})));
-                                moves.push(make_turn_mv("linear", Some(local_od), Some(at_z + bc), None, Some(feed), Some(fmode.clone()), json!({})));
-                                moves.push(make_turn_mv("linear", Some(local_od - 2.0 * bc), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                moves.push(make_turn_mv("linear", Some(pre_d), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
+                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(prog_at_z), None, None, None, po_meta()));
+                                moves.push(make_turn_mv("rapid", Some(start_dia), Some(prog_at_z + bc), None, None, None, po_meta()));
+                                moves.push(make_turn_mv("linear", Some(local_od), Some(prog_at_z + bc), None, Some(feed), Some(fmode.clone()), po_meta()));
+                                moves.push(make_turn_mv("linear", Some(local_od - 2.0 * bc), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
                                 if slow_below > to_dia && slow_below < local_od - 2.0 * bc - 1e-4 {
-                                    moves.push(make_turn_mv("linear", Some(slow_below), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
-                                    moves.push(make_turn_mv("linear", Some(to_dia), Some(at_z), None, Some((feed * 500.0).round() / 1000.0), Some(fmode.clone()), json!({})));
+                                    moves.push(make_turn_mv("linear", Some(slow_below), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
+                                    moves.push(make_turn_mv("linear", Some(to_dia), Some(prog_at_z), None, Some((feed * 500.0).round() / 1000.0), Some(fmode.clone()), po_meta()));
                                 } else {
-                                    moves.push(make_turn_mv("linear", Some(to_dia), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                    moves.push(make_turn_mv("linear", Some(to_dia), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
                                 }
                             } else if slow_below > to_dia {
-                                moves.push(make_turn_mv("linear", Some(slow_below), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
-                                moves.push(make_turn_mv("linear", Some(to_dia), Some(at_z), None, Some((feed * 500.0).round() / 1000.0), Some(fmode.clone()), json!({})));
+                                moves.push(make_turn_mv("linear", Some(slow_below), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
+                                moves.push(make_turn_mv("linear", Some(to_dia), Some(prog_at_z), None, Some((feed * 500.0).round() / 1000.0), Some(fmode.clone()), po_meta()));
                             } else {
-                                moves.push(make_turn_mv("linear", Some(to_dia), Some(at_z), None, Some(feed), Some(fmode.clone()), json!({})));
+                                moves.push(make_turn_mv("linear", Some(to_dia), Some(prog_at_z), None, Some(feed), Some(fmode.clone()), po_meta()));
                             }
-                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(at_z), None, None, None, json!({})));
+                            moves.push(make_turn_mv("rapid", Some(start_dia), Some(prog_at_z), None, None, None, po_meta()));
                         }
                         _ => {}
                     }
@@ -1332,7 +2215,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                     moves.push(Move {
                         kind: "tool_change".into(),
                         tool_name: Some(tool_name.clone()),
-                        meta: json!({ "mt_mode": "mill", "spindle": active_spindle }),
+                        meta: build_mt_tc_meta(&tool_name, "mill", active_spindle, &active_sub_work_offset),
                         ..base.clone()
                     });
                     active_tool = Some(tool_name.clone());
@@ -1385,6 +2268,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
                             "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
                             "mt_mode": "mill",
                             "spindle": active_spindle,
+                            "sub_work_offset": active_sub_work_offset,
                         }),
                         setup_title: setup.title.clone(),
                         step_index: step.index,
@@ -1514,7 +2398,7 @@ pub fn compile_millturn(prog: &ExpandedProgram) -> MotionPlan {
             orientation: setup.orientation.clone(),
             work_offset,
             g52_shift: None,
-            datum_comments: Vec::new(),
+            datum_comments,
             soft_jaw: None,
             flipped: false,
             moves,
