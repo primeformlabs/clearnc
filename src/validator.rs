@@ -3460,10 +3460,13 @@ fn validate_lathe_cut_deflection(
     if steady_rest || candidates.is_empty() {
         return;
     }
+    // The tailstock centre sits in the front face (Z0), not at the last station cut: a single
+    // groove or thread station would otherwise be treated as sitting on the centre (no deflection).
     let total_span = candidates
         .iter()
         .map(|&(z, _, _)| (z - jaw_z).max(0.0))
-        .fold(0.0_f64, f64::max);
+        .fold(0.0_f64, f64::max)
+        .max((0.0 - jaw_z).max(0.0));
 
     let mut worst: Option<(f64, turning_geom::BeamDeflectionResult)> = None;
     for &(z_mm, live_od, bore_mm) in candidates {
@@ -3477,10 +3480,9 @@ fn validate_lathe_cut_deflection(
         let mut res = if tailstock_active && total_span > 1e-3 {
             // Fixed-pinned beam (fixed at chuck jaws, pinned at tailstock live center):
             // points right on the live center (u -> 1) are directly supported (zero deflection);
-            // peak compliance occurs near mid-span (u ≈ 0.586, S_max ≈ 0.0493).
+            // peak compliance occurs near mid-span (u ≈ 0.586).
             let u = (overhang / total_span).clamp(0.0, 1.0);
-            let s_u = (u.powi(3) * (1.0 - u).powi(2) * (3.0 + u)) / 4.0;
-            let pos_scale = (s_u / 0.0493).clamp(0.0, 1.0);
+            let pos_scale = turning_geom::tailstock_compliance_scale(u);
             // Use the full between-centers span for L/D at unsupported mid-span stations,
             // scaled by local compliance so a short thin nose pinned on the live center doesn't
             // masquerade as a uniform thin wire along the entire bar.
@@ -3945,12 +3947,24 @@ fn validate_turning_cutting_load(
         }
     }
     if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
-        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+        // Compare in mm/rev so `feed: 300 mm/min` is still checked against `max_feed: 0.25 mm/rev`.
+        let to_mm_rev = |q: &crate::units::Quantity| match q.dimension {
+            Dimension::FeedPerRev => Some(q.value),
+            Dimension::FeedPerMin => eff_rpm.filter(|&r| r > 1.0).map(|r| q.value / r),
+            _ => None,
+        };
+        let (f, mf) = if fq.dimension == mfq.dimension {
+            (Some(fq.value), Some(mfq.value))
+        } else {
+            (to_mm_rev(&fq), to_mm_rev(&mfq))
+        };
+        if let Some((f, mf)) = f.zip(mf).filter(|(f, mf)| *f > *mf + 1e-6) {
+            let conv = if fq.dimension == mfq.dimension { String::new() } else { format!(" ≈ {f:.3} mm/rev vs {mf:.3} mm/rev") };
             report.add_error(
                 "CNC-L16",
                 "lathe_tool_max_feed_exceeded",
                 format!(
-                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}){conv}.",
                     op.kind
                 ),
                 Some(op.span),
@@ -4270,12 +4284,28 @@ fn validate_milling_cutting_load(
         }
     }
     if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
-        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+        // Compare in mm/min so `feed: 1500 mm/min` is still checked against `max_feed: 0.15 mm/rev`.
+        let to_mm_min = |q: &crate::units::Quantity| {
+            let rpm = eff_rpm.filter(|&r| r > 1.0);
+            match q.dimension {
+                Dimension::FeedPerMin => Some(q.value),
+                Dimension::FeedPerRev => rpm.map(|r| q.value * r),
+                Dimension::FeedPerTooth => rpm.map(|r| q.value * r * flutes),
+                _ => None,
+            }
+        };
+        let (f, mf) = if fq.dimension == mfq.dimension {
+            (Some(fq.value), Some(mfq.value))
+        } else {
+            (to_mm_min(&fq), to_mm_min(&mfq))
+        };
+        if let Some((f, mf)) = f.zip(mf).filter(|(f, mf)| *f > *mf + 1e-6) {
+            let conv = if fq.dimension == mfq.dimension { String::new() } else { format!(" ≈ {f:.0} mm/min vs {mf:.0} mm/min") };
             report.add_error(
                 "CNC-M13",
                 "mill_tool_max_feed_exceeded",
                 format!(
-                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}){conv}.",
                     op.kind
                 ),
                 Some(op.span),
@@ -6753,7 +6783,17 @@ fn contour_xy_bbox(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -
             return Some((wcx - r, wcx + r, wcy - r, wcy + r));
         }
     }
-    None
+    // polygon, polyline, slot and start/line/arc contours
+    let poly = crate::geom2d::contour_to_polygon(cont)?;
+    let pts: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| tr.apply_xy(x, y)).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let x_min = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let x_max = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let y_min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let y_max = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    Some((x_min, x_max, y_min, y_max))
 }
 
 fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
@@ -7638,16 +7678,22 @@ fn validate_mill3(
                         _ => None,
                     };
                     if let Some((feat_name, span)) = feature_span_opt {
+                        // These ops run the cutter along the feature wall, so a holder stage below
+                        // the top must fit inside the cutter radius (plus any wall stock left), not
+                        // just inside half the feature width.
+                        let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
+                        let wall_clearance = tool_dia_opt
+                            .map_or(span * 0.5, |td| (td * 0.5 + leave_wall).min(span * 0.5));
                         if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
                             &holder_stages,
                             total_immersion,
-                            span * 0.5,
+                            wall_clearance,
                         ) {
                             report.add_error(
                                 "CNC-M12",
                                 "mill_holder_clearance",
                                 format!(
-                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm; {:.2}mm radial interference).",
+                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm) and reaches {:.2}mm into the wall the cutter runs along.",
                                     stage.dia_mm, stage.z_from_tip_mm, op.kind, pen
                                 ),
                                 Some(op.span),
