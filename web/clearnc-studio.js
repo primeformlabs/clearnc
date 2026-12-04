@@ -4,44 +4,44 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.17.2a';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.17.2b';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.17.2a';
+} from './clearnc-schema.js?v=0.17.2b';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.17.2a';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.17.2a';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.17.2a';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.17.2a';
+} from './clearnc-highlighter.js?v=0.17.2b';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.17.2b';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.17.2b';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.17.2b';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.17.2a';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.17.2a';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.17.2a';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.17.2a';
+} from './clearnc-workspace.js?v=0.17.2b';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.17.2b';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.17.2b';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.17.2b';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.17.2a';
+} from './clearnc-tooling-ui.js?v=0.17.2b';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.17.2a';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.17.2a';
+} from './clearnc-health.js?v=0.17.2b';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.17.2b';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.17.2a';
+} from './clearnc-orienter.js?v=0.17.2b';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
