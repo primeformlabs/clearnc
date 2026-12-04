@@ -1590,12 +1590,13 @@ pub fn simulate_mill5_setup(
 
         let seg_idx = segments.len();
 
-        if mv.kind == "pause" {
+        if matches!(mv.kind.as_str(), "pause" | "optional_stop") {
             let reason = mv.meta["reason"].as_str().map(str::to_string);
             let checkpoint = mv
                 .meta
                 .get("checkpoint")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let ctrl_code = if mv.kind == "optional_stop" { Some("M01".into()) } else { None };
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -1620,7 +1621,38 @@ pub fn simulate_mill5_setup(
                 tailstock_state: None,
                 tailstock_z: None,
                 mode: None,
-                controller_code: None,
+                controller_code: ctrl_code,
+                is_checkpoint: None,
+            });
+            continue;
+        }
+
+        if mv.kind == "check_tool" {
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "probe".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])],
+                to: [r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: None,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: Some([r4(cur_axis[0]), r4(cur_axis[1]), r4(cur_axis[2])]),
+                from_tool_axis: Some([r4(cur_axis[0]), r4(cur_axis[1]), r4(cur_axis[2])]),
+                rotary_deg: Some([r2(cur_rotary[0]), r2(cur_rotary[1]), r2(cur_rotary[2])]),
+                work_plane: cur_work_plane.clone(),
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some("probe".into()),
+                controller_code: Some("CHECK_TOOL".into()),
                 is_checkpoint: None,
             });
             continue;
@@ -1636,11 +1668,6 @@ pub fn simulate_mill5_setup(
             _ => continue,
         };
 
-        let next_pos = [
-            mv.x.unwrap_or(cur_pos[0]),
-            mv.y.unwrap_or(cur_pos[1]),
-            mv.z.unwrap_or(cur_pos[2]),
-        ];
         let from_axis = cur_axis;
         let next_axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
             v_norm([
@@ -1656,6 +1683,79 @@ pub fn simulate_mill5_setup(
             mv.b.unwrap_or(cur_rotary[1]),
             mv.c.unwrap_or(cur_rotary[2]),
         ];
+        let tool = ToolAssembly5::from_program(prog, tools, cur_tool.as_deref());
+        let tf_opt = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
+        let ball_center_shift = if mv.meta["length_ref"].as_str() == Some("ball_center")
+            || tf_opt.is_some_and(|tf| {
+                crate::validator::resolve_length_ref(tf) == crate::validator::MillLengthRef::BallCenter
+            })
+        {
+            mv.meta["ball_center_shift_mm"].as_f64().unwrap_or_else(|| {
+                let tt = tf_opt
+                    .and_then(|tf| tf.get("type"))
+                    .and_then(EvalVal::as_str)
+                    .unwrap_or("");
+                if tt == "ball_end_mill" {
+                    tool.radius
+                } else if tt == "bull_nose_end_mill" {
+                    tf_opt
+                        .and_then(|tf| q_val(tf.get("tip_rad"), &[Dimension::Length]))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            })
+        } else {
+            0.0
+        };
+        let raw_next_pos = [
+            mv.x.unwrap_or(cur_pos[0]),
+            mv.y.unwrap_or(cur_pos[1]),
+            mv.z.unwrap_or(cur_pos[2]),
+        ];
+        let next_pos = if ball_center_shift > 1e-6 && (mv.x.is_some() || mv.y.is_some() || mv.z.is_some()) {
+            v_sub(raw_next_pos, v_scale(next_axis, ball_center_shift))
+        } else {
+            raw_next_pos
+        };
+        if mv.kind == "probe" {
+            let seg_wp_p = mv
+                .work_plane
+                .clone()
+                .or_else(|| mv.meta["work_plane"].as_str().map(str::to_string))
+                .or_else(|| cur_work_plane.clone());
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: "probe".into(),
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_pos[0]), r2(cur_pos[1]), r2(cur_pos[2])],
+                to: [r2(next_pos[0]), r2(next_pos[1]), r2(next_pos[2])],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: None,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: Some([r4(next_axis[0]), r4(next_axis[1]), r4(next_axis[2])]),
+                from_tool_axis: Some([r4(from_axis[0]), r4(from_axis[1]), r4(from_axis[2])]),
+                rotary_deg: Some([r2(next_rotary[0]), r2(next_rotary[1]), r2(next_rotary[2])]),
+                work_plane: seg_wp_p,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some("probe".into()),
+                controller_code: None,
+                is_checkpoint: None,
+            });
+            cur_pos = next_pos;
+            cur_axis = next_axis;
+            cur_rotary = next_rotary;
+            continue;
+        }
         let seg_wp = mv
             .work_plane
             .clone()
@@ -1675,8 +1775,6 @@ pub fn simulate_mill5_setup(
                 );
             }
         }
-
-        let tool = ToolAssembly5::from_program(prog, tools, cur_tool.as_deref());
         let mut seg_hit = false;
 
         let mut push_collision = |code: &str, kind: &str, msg: String, pt: [f64; 3]| {

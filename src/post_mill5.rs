@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::compiler_mill5::{g68_2_euler_zxz, work_plane_basis};
 use crate::machines::{ControllerDialect, MachineProfile, RigidTapStyle};
-use crate::motion::{MotionPlan, SourceMap, TraceEntry};
+use crate::motion::{
+    tooling_map_from_pockets, MotionPlan, SourceMap, ToolSlot, ToolingMap, TraceEntry,
+};
 
 fn fmt_num(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
@@ -341,6 +343,16 @@ pub fn post_mill5(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> Result<(BTreeMap<String, String>, SourceMap), String> {
+    let tmap = tooling_map.map(tooling_map_from_pockets);
+    post_mill5_with_tooling_map(plan, controller, tmap.as_ref(), program_number)
+}
+
+pub fn post_mill5_with_tooling_map(
+    plan: &MotionPlan,
+    controller: &str,
+    tooling_map: Option<&ToolingMap>,
+    program_number: u32,
+) -> Result<(BTreeMap<String, String>, SourceMap), String> {
     let machine = crate::machines::resolve_machine_for_flavor(controller, "mill_5axis")?;
     let is_siemens = machine.dialect == ControllerDialect::Siemens840d;
     let is_haas = machine.dialect == ControllerDialect::HaasNgc;
@@ -366,10 +378,14 @@ pub fn post_mill5(
     let unclamp_c = machine.options.c_axis_unclamp_mcode.as_deref();
     let clamp_c = machine.options.c_axis_clamp_mcode.as_deref();
 
+    let mut slot_map: HashMap<String, ToolSlot> = HashMap::new();
     let mut pocket_map: HashMap<String, usize> = HashMap::new();
     for (idx, t) in plan.tools_used.iter().enumerate() {
-        let pk = tooling_map.and_then(|m| m.get(t).copied()).unwrap_or(idx + 1);
-        pocket_map.insert(t.clone(), pk);
+        let slot = tooling_map
+            .and_then(|m| m.get(t).copied())
+            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
+        slot_map.insert(t.clone(), slot);
+        pocket_map.insert(t.clone(), slot.tool_number);
     }
 
     let mut out_files = BTreeMap::new();
@@ -388,6 +404,10 @@ pub fn post_mill5(
         if is_siemens {
             lines.push(format!("; CLEARNC 5-AXIS {} - {}", comment(&plan.program_name), comment(&setup.title)));
             lines.push(format!("; CONTROLLER: {} | MATERIAL: {}", comment(&machine.header_label()), comment(&plan.material)));
+            for note in &setup.datum_comments {
+                lines.push(format!("; {}", comment(note)));
+            }
+            crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, true);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -406,6 +426,10 @@ pub fn post_mill5(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            for note in &setup.datum_comments {
+                lines.push(format!("({})", comment(note)));
+            }
+            crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -426,6 +450,10 @@ pub fn post_mill5(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            for note in &setup.datum_comments {
+                lines.push(format!("({})", comment(note)));
+            }
+            crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -448,6 +476,10 @@ pub fn post_mill5(
                 comment(&machine.header_label()),
                 comment(&plan.material)
             ));
+            for note in &setup.datum_comments {
+                lines.push(format!("({})", comment(note)));
+            }
+            crate::post_mill3::emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -460,6 +492,7 @@ pub fn post_mill5(
         }
 
         let mut active_pocket: usize = 1;
+        let mut active_slot = ToolSlot::simple(1);
         let mut h_active = false;
         let mut twp_active = false;
         let mut rtcp_active = false;
@@ -547,8 +580,10 @@ pub fn post_mill5(
             match mv.kind.as_str() {
                 "tool_change" => {
                     let tn = mv.tool_name.as_deref().unwrap_or("tool");
-                    let pk = *pocket_map.get(tn).unwrap_or(&1);
+                    let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+                    let pk = slot.tool_number;
                     active_pocket = pk;
+                    active_slot = slot;
                     cancel_smoothing(&mut lines, &mut smoothing_active);
                     if g93_active {
                         lines.push("G94".into());
@@ -666,6 +701,11 @@ pub fn post_mill5(
                     modal.reset();
                 }
                 "spindle" => {
+                    if mv.spindle_dir.as_deref() == Some("stop") {
+                        lines.push("M05".into());
+                        spindle_running = false;
+                        continue;
+                    }
                     let rpm = mv.spindle_rpm.unwrap_or(6000.0).round() as i64;
                     let m = if mv.spindle_dir.as_deref() == Some("ccw") { "M04" } else { "M03" };
                     active_rpm = rpm;
@@ -961,6 +1001,13 @@ pub fn post_mill5(
                     cancel_smoothing(&mut lines, &mut smoothing_active);
                     active_xform = ActivePlaneTransform::identity();
                     rtcp_prev_c = Some(0.0);
+                    if mv.meta["length_ref"].as_str() == Some("ball_center") {
+                        if is_siemens {
+                            lines.push("; BALL CENTER LENGTH REF (+R) - TOUCH OFF AT BALL CENTER".into());
+                        } else {
+                            lines.push("(BALL CENTER LENGTH REF +R - TOUCH OFF AT BALL CENTER)".into());
+                        }
+                    }
                     if is_siemens {
                         lines.push("SUPA G00 Z0.".into());
                         lines.push("TRAORI(1) ; ENABLE 5-AXIS RTCP".into());
@@ -1228,12 +1275,14 @@ pub fn post_mill5(
                         (None, None, None)
                     };
 
+                    let crc_cmd = mv.meta["crc"].as_str();
+                    let force_crc_xy = crc_cmd.is_some();
                     let mut axis_words: Vec<String> = Vec::new();
                     if let Some(ref s) = fx {
-                        if modal.x.as_deref() != Some(s.as_str()) { axis_words.push(format!("X{s}")); }
+                        if force_crc_xy || modal.x.as_deref() != Some(s.as_str()) { axis_words.push(format!("X{s}")); }
                     }
                     if let Some(ref s) = fy {
-                        if modal.y.as_deref() != Some(s.as_str()) { axis_words.push(format!("Y{s}")); }
+                        if force_crc_xy || modal.y.as_deref() != Some(s.as_str()) { axis_words.push(format!("Y{s}")); }
                     }
                     if let Some(ref s) = fz {
                         if modal.z.as_deref() != Some(s.as_str()) { axis_words.push(format!("Z{s}")); }
@@ -1247,11 +1296,23 @@ pub fn post_mill5(
                     if let Some(ref s) = fc {
                         if modal.c.as_deref() != Some(s.as_str()) { axis_words.push(format!("C{s}")); }
                     }
-                    if !axis_words.is_empty() {
+                    if !axis_words.is_empty() || crc_cmd.is_some() {
                         let mut w: Vec<String> = Vec::new();
-                        if modal.g_mode != Some(1) {
+                        if crc_cmd.is_some() || modal.g_mode != Some(1) {
                             w.push("G01".to_string());
                             modal.g_mode = Some(1);
+                        }
+                        if let Some(crc) = crc_cmd {
+                            w.push(crc.to_string());
+                            if matches!(crc, "G41" | "G42") && !is_siemens {
+                                let d_num = mv
+                                    .tool_name
+                                    .as_deref()
+                                    .and_then(|tn| slot_map.get(tn).copied())
+                                    .unwrap_or(active_slot)
+                                    .d_offset();
+                                w.push(format!("D{d_num:02}"));
+                            }
                         }
                         w.extend(axis_words);
                         if g93_active {
@@ -1264,7 +1325,7 @@ pub fn post_mill5(
                             modal.f = None;
                         } else if let Some(f) = mv.feed {
                             let fs = fmt_num(f);
-                            if modal.f.as_deref() != Some(fs.as_str()) {
+                            if crc_cmd.is_some() || modal.f.as_deref() != Some(fs.as_str()) {
                                 w.push(format!("F{fs}"));
                                 modal.f = Some(fs);
                             }
@@ -1482,6 +1543,188 @@ pub fn post_mill5(
                         _ => {}
                     }
                     canned_active = true;
+                    modal.reset();
+                }
+                "check_tool" => {
+                    cancel_smoothing(&mut lines, &mut smoothing_active);
+                    let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+                    let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let slot = slot_map.get(tn).copied().unwrap_or(active_slot);
+                    let pk = slot.tool_number;
+                    let h_num = slot.h_offset();
+                    let note = format!(
+                        "TOOL SETTER CHECK: {} MODE={} TOL={:.3}MM",
+                        tn.to_ascii_uppercase(),
+                        mode.to_ascii_uppercase(),
+                        tol
+                    );
+                    if is_siemens {
+                        lines.push("SUPA G00 Z0. D0".into());
+                        lines.push(format!("CYCLE982(1,{pk},1,{}) ; {}", fmt_num(tol), comment(&note)));
+                        lines.push("D1".into());
+                        h_active = true;
+                    } else if is_okuma {
+                        lines.push("G30 P1".into());
+                        lines.push(format!("CALL OO30 PT={pk} PH={h_num} ({})", comment(&note)));
+                    } else if is_haas {
+                        lines.push("G53 G00 Z0.".into());
+                        lines.push(format!("G65 P9858 T{pk} H{h_num} ({})", comment(&note)));
+                    } else {
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push(format!("G65 P9858 T{pk} H{h_num} ({})", comment(&note)));
+                    }
+                    modal.reset();
+                }
+                "optional_stop" => {
+                    cancel_smoothing(&mut lines, &mut smoothing_active);
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR TOOL CHECK");
+                    if is_siemens {
+                        lines.push("SUPA G00 Z0. D0".into());
+                        lines.push(format!("M01 ; {}", comment(reason)));
+                        lines.push("D1".into());
+                        h_active = true;
+                    } else if is_okuma {
+                        lines.push("G30 P1".into());
+                        lines.push(format!("M01 ({})", comment(reason)));
+                    } else if is_haas {
+                        lines.push("G53 G00 Z0.".into());
+                        lines.push(format!("M01 ({})", comment(reason)));
+                    } else {
+                        lines.push("G91 G28 Z0.".into());
+                        lines.push("G90".into());
+                        lines.push(format!("M01 ({})", comment(reason)));
+                    }
+                    modal.reset();
+                }
+                "pause" => {
+                    cancel_smoothing(&mut lines, &mut smoothing_active);
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR VERIFICATION");
+                    if is_siemens {
+                        lines.push(format!("M00 ; {}", comment(reason)));
+                    } else {
+                        lines.push(format!("M00 ({})", comment(reason)));
+                    }
+                    modal.reset();
+                }
+                "probe" => {
+                    cancel_smoothing(&mut lines, &mut smoothing_active);
+                    let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("surface_z");
+                    let wo_num = mv.meta["work_offset_num"].as_u64().unwrap_or(54);
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let raw_x = mv.meta["local_x"].as_f64().or(mv.x);
+                    let raw_y = mv.meta["local_y"].as_f64().or(mv.y);
+                    let raw_z = mv.meta["local_z"].as_f64().or(mv.z);
+                    let (px, py, pz) = active_xform.map_xyz(raw_x, raw_y, raw_z);
+                    if is_siemens {
+                        match cycle {
+                            "on" => lines.push("; PROBE ON (TILTED PLANE)".into()),
+                            "protected" => {
+                                lines.push(format!(
+                                    "; PROTECTED PROBE MOVE X{} Y{} Z{}",
+                                    fmt_num(px.unwrap_or(0.0)),
+                                    fmt_num(py.unwrap_or(0.0)),
+                                    fmt_num(pz.unwrap_or(10.0))
+                                ));
+                            }
+                            "bore" | "boss" => {
+                                let dia = mv.meta["dia_mm"].as_f64().unwrap_or(20.0);
+                                lines.push(format!(
+                                    "CYCLE977(101,10001,,1,{},,,{},{}) ; TILTED {} PROBE",
+                                    fmt_num(dia),
+                                    fmt_num(tol),
+                                    wo_num.saturating_sub(53).clamp(1, 6),
+                                    cycle.to_ascii_uppercase()
+                                ));
+                            }
+                            "surface_z" => {
+                                let z_surf = mv.meta["z_surface_mm"].as_f64().unwrap_or(0.0);
+                                lines.push(format!(
+                                    "CYCLE978(100,10001,,1,{},{},3,{}) ; TILTED SURFACE Z PROBE",
+                                    fmt_num(z_surf),
+                                    fmt_num(tol),
+                                    wo_num.saturating_sub(53).clamp(1, 6)
+                                ));
+                            }
+                            "off" => lines.push("; PROBE OFF".into()),
+                            _ => {}
+                        }
+                    } else if is_okuma {
+                        match cycle {
+                            "on" => lines.push("(OKUMA TOUCH PROBE ON)".into()),
+                            "protected" => {
+                                lines.push(format!(
+                                    "(PROTECTED PROBE MOVE X{} Y{} Z{})",
+                                    fmt_num(px.unwrap_or(0.0)),
+                                    fmt_num(py.unwrap_or(0.0)),
+                                    fmt_num(pz.unwrap_or(10.0))
+                                ));
+                            }
+                            "bore" | "boss" => {
+                                let dia = mv.meta["dia_mm"].as_f64().unwrap_or(20.0);
+                                lines.push(format!(
+                                    "CALL OO10 PMOD=1 PDIA={} PTOL={} PH={wcs_h} (TILTED {} PROBE)",
+                                    fmt_num(dia),
+                                    fmt_num(tol),
+                                    cycle.to_ascii_uppercase()
+                                ));
+                            }
+                            "surface_z" => {
+                                let z_surf = mv.meta["z_surface_mm"].as_f64().unwrap_or(0.0);
+                                lines.push(format!(
+                                    "CALL OO10 PMOD=3 PZ={} PTOL={} PH={wcs_h} (TILTED SURFACE Z PROBE)",
+                                    fmt_num(z_surf),
+                                    fmt_num(tol)
+                                ));
+                            }
+                            "off" => lines.push("(OKUMA TOUCH PROBE OFF)".into()),
+                            _ => {}
+                        }
+                    } else {
+                        match cycle {
+                            "on" => lines.push("G65 P9832 (RENISHAW PROBE ON)".into()),
+                            "protected" => {
+                                let mut w = vec!["G65".to_string(), "P9810".to_string()];
+                                if let Some(x) = px { w.push(format!("X{}", fmt_num(x))); }
+                                if let Some(y) = py { w.push(format!("Y{}", fmt_num(y))); }
+                                if let Some(z) = pz { w.push(format!("Z{}", fmt_num(z))); }
+                                w.push(format!("F{}", fmt_num(mv.feed.unwrap_or(3000.0))));
+                                lines.push(w.join(" "));
+                            }
+                            "bore" | "boss" => {
+                                let dia = mv.meta["dia_mm"].as_f64().unwrap_or(20.0);
+                                lines.push(format!(
+                                    "G65 P9814 D{} H{} S{} (TILTED {} PROBE)",
+                                    fmt_num(dia),
+                                    fmt_num(tol),
+                                    wo_num,
+                                    cycle.to_ascii_uppercase()
+                                ));
+                            }
+                            "rect_web" | "rect_pocket" => {
+                                let dia = mv.meta["dia_mm"].as_f64().unwrap_or(40.0);
+                                lines.push(format!(
+                                    "G65 P9812 X{} H{} S{} (TILTED {} PROBE)",
+                                    fmt_num(dia),
+                                    fmt_num(tol),
+                                    wo_num,
+                                    cycle.to_ascii_uppercase()
+                                ));
+                            }
+                            "surface_z" => {
+                                let z_surf = mv.meta["z_surface_mm"].as_f64().unwrap_or(0.0);
+                                lines.push(format!(
+                                    "G65 P9811 Z{} H{} S{} (TILTED SURFACE Z PROBE)",
+                                    fmt_num(z_surf),
+                                    fmt_num(tol),
+                                    wo_num
+                                ));
+                            }
+                            "off" => lines.push("G65 P9833 (RENISHAW PROBE OFF)".into()),
+                            _ => {}
+                        }
+                    }
                     modal.reset();
                 }
                 _ => {}

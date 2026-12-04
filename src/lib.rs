@@ -254,7 +254,8 @@ pub fn simulate_source_with_pickup_mode(
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_lathe::compile_lathe_with_options(&optimized, None, mode)
     } else if optimized.flavor == "mill_5axis" {
-        compiler_mill5::compile_mill5(&optimized)
+        let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+        compiler_mill5::compile_mill5_with_pickup_mode(&optimized, mode)
     } else if optimized.flavor == "mill_turn" {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_millturn::compile_millturn_with_options(&optimized, mode)
@@ -641,7 +642,8 @@ fn compile_expanded(
             let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
-            let plan = compiler_mill5::compile_mill5(&optimized);
+            let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
+            let plan = compiler_mill5::compile_mill5_with_pickup_mode(&optimized, mode);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,
@@ -678,10 +680,10 @@ fn compile_expanded(
                     process_health: health,
                 };
             }
-            match post_mill5::post_mill5(
+            match post_mill5::post_mill5_with_tooling_map(
                 &plan,
                 ctrl,
-                pocket_map_legacy.as_ref(),
+                options.tooling_map.as_ref(),
                 options.program_number.unwrap_or(5001),
             ) {
                 Ok((nc_map, smap)) => {

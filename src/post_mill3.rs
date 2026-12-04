@@ -58,7 +58,48 @@ fn sanitize_siemens_prog_name(text: &str) -> String {
     if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
 }
 
+fn ref_comment(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.to_ascii_uppercase().chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',')
+        {
+            out.push(ch);
+        } else if ch == '|' {
+            out.push('/');
+        } else if ch == '(' || ch == ')' {
+            out.push(' ');
+        } else {
+            out.push(' ');
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() { "CLEARNC".into() } else { trimmed.to_string() }
+}
+
+fn fmt_ref_comment_line(is_siemens: bool, text: &str) -> String {
+    if is_siemens {
+        format!("; {}", ref_comment(text))
+    } else {
+        format!("({})", ref_comment(text))
+    }
+}
+
+fn fmt_ref_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
+    if is_siemens {
+        format!("{code} ; {}", ref_comment(text))
+    } else {
+        format!("{code} ({})", ref_comment(text))
+    }
+}
+
 fn fmt_comment_line(is_siemens: bool, text: &str) -> String {
+    if text.starts_with("REF:") {
+        return fmt_ref_comment_line(is_siemens, text);
+    }
     if is_siemens {
         format!("; {}", comment(text))
     } else {
@@ -71,6 +112,92 @@ fn fmt_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
         format!("{code} ; {}", comment(text))
     } else {
         format!("{code} ({})", comment(text))
+    }
+}
+
+pub(crate) fn emit_mill_tool_referencing_summary(
+    lines: &mut Vec<String>,
+    setup: &crate::motion::SetupMotion,
+    slot_map: &HashMap<String, ToolSlot>,
+    is_siemens: bool,
+) {
+    let has_ref = setup
+        .moves
+        .iter()
+        .any(|m| m.kind == "tool_change" && m.meta["ref_summary"].as_bool() == Some(true));
+    if !has_ref {
+        return;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for mv in &setup.moves {
+        if mv.kind != "tool_change" {
+            continue;
+        }
+        let Some(tn) = mv.tool_name.as_deref() else {
+            continue;
+        };
+        if seen.iter().any(|s| s == tn) {
+            continue;
+        }
+        seen.push(tn.to_string());
+        let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+        let pk = slot.tool_number;
+        let h_num = slot.h_offset();
+        let d_num = slot.d_offset();
+        let reg = if is_siemens {
+            format!("T{pk} D1")
+        } else {
+            format!("T{pk:02} H{h_num:02} D{d_num:02}")
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let lref = mv.meta["length_ref"].as_str().unwrap_or("tip");
+        if lref == "ball_center" {
+            parts.push("LENGTH REF: BALL CENTER (+R) - TOUCH OFF AT BALL CENTER (+R)".into());
+        } else {
+            parts.push("LENGTH REF: TIP".into());
+        }
+        if let Some(gl) = mv.meta["gauge_len_mm"].as_f64() {
+            if gl > 0.0 {
+                parts.push(format!("GAUGE LEN: {gl:.1}MM"));
+            }
+        }
+        if let Some(dref) = mv.meta["depth_ref"].as_str() {
+            let lbl = if dref == "full_dia" { "FULL DIA DEPTH" } else { "TIP DEPTH" };
+            parts.push(format!("DEPTH REF: {lbl}"));
+        }
+        let cm = mv.meta["comp_mode"].as_str().unwrap_or("cam");
+        let crc = mv.meta["crc"].as_str().unwrap_or("G41");
+        let dia = mv.meta["dia_mm"].as_f64().unwrap_or(0.0);
+        let ttype = mv.meta["tool_type"].as_str().unwrap_or("");
+        if matches!(
+            ttype,
+            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill"
+        ) || cm != "cam"
+        {
+            let comp_lbl = match cm {
+                "wear" => {
+                    if is_siemens {
+                        format!("WEAR {crc}: START D WEAR=0.000")
+                    } else {
+                        format!("WEAR {crc} D{d_num:02}: START D=0.000")
+                    }
+                }
+                "controller" => {
+                    let r = dia * 0.5;
+                    if is_siemens {
+                        format!("CTRL {crc}: SET R={r:.2}")
+                    } else {
+                        format!("CTRL {crc} D{d_num:02}: SET R={r:.2}")
+                    }
+                }
+                _ => "CAM G40".into(),
+            };
+            parts.push(comp_lbl);
+        }
+        lines.push(fmt_ref_comment_line(
+            is_siemens,
+            &format!("REF {reg} {}: {}", tn.to_ascii_uppercase(), parts.join(" | ")),
+        ));
     }
 }
 
@@ -293,6 +420,7 @@ pub fn post_mill3_with_options(
             for note in &datum_notes {
                 lines.push(fmt_comment_line(true, note));
             }
+            emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, true);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -324,6 +452,7 @@ pub fn post_mill3_with_options(
             for note in &datum_notes {
                 lines.push(fmt_comment_line(false, note));
             }
+            emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -355,6 +484,7 @@ pub fn post_mill3_with_options(
             for note in &datum_notes {
                 lines.push(fmt_comment_line(false, note));
             }
+            emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
             }
@@ -385,6 +515,7 @@ pub fn post_mill3_with_options(
             for note in &datum_notes {
                 lines.push(fmt_comment_line(false, note));
             }
+            emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             if opts.emit_soft_jaw_subprograms {
                 if let Some(ref sj) = setup.soft_jaw {
                     let sj_prog_num = program_number + 100 + (setup.index as u32) - 1;
@@ -430,6 +561,7 @@ pub fn post_mill3_with_options(
         let mut active_mcall: Option<String> = None;
         let mut mcall_consumed_next_cycle = false;
         let mut has_active_tool = false;
+        let mut active_slot = ToolSlot::simple(1);
         let mut tsc_active = false;
         let mut flood_active = false;
         let mut tsc_pre_emitted = false;
@@ -585,6 +717,7 @@ pub fn post_mill3_with_options(
                     spindle_needs_restart = false;
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
+                    active_slot = slot;
                     let pk = slot.tool_number;
                     let h_num = slot.h_offset();
                     let d_num = slot.d_offset();
@@ -1110,6 +1243,65 @@ pub fn post_mill3_with_options(
                     }
                     modal.reset();
                 }
+                "check_tool" => {
+                    if smoothing_active {
+                        if let Some(off) = smooth_off {
+                            lines.push(off.into());
+                        }
+                        smoothing_active = false;
+                    }
+                    let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
+                    let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
+                    let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.1);
+                    let slot = slot_map.get(tn).copied().unwrap_or(active_slot);
+                    let pk = slot.tool_number;
+                    let h_num = slot.h_offset();
+                    let note = format!(
+                        "TOOL SETTER CHECK: {} MODE={} TOL={:.3}MM",
+                        tn.to_ascii_uppercase(),
+                        mode.to_ascii_uppercase(),
+                        tol
+                    );
+                    emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                    if is_siemens {
+                        lines.push(fmt_ref_inline_comment(
+                            true,
+                            &format!("CYCLE982(1,{pk},1,{})", fmt_num(tol)),
+                            &note,
+                        ));
+                        if has_active_tool {
+                            lines.push("D1".into());
+                        }
+                    } else if is_okuma {
+                        lines.push(fmt_ref_inline_comment(
+                            false,
+                            &format!("CALL OO30 PT={pk} PH={h_num}"),
+                            &note,
+                        ));
+                    } else {
+                        lines.push(fmt_ref_inline_comment(
+                            false,
+                            &format!("G65 P9858 T{pk} H{h_num}"),
+                            &note,
+                        ));
+                    }
+                    modal.reset();
+                }
+                "optional_stop" => {
+                    if smoothing_active {
+                        if let Some(off) = smooth_off {
+                            lines.push(off.into());
+                        }
+                        smoothing_active = false;
+                    }
+                    let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR TOOL CHECK");
+                    emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                    lines.push(fmt_ref_inline_comment(is_siemens, "M01", reason));
+                    if is_siemens && has_active_tool {
+                        lines.push("D1".into());
+                    }
+                    modal.reset();
+                }
                 "g69_cancel" => {
                     lines.push(fmt_inline_comment(is_siemens, "G69", "CANCEL COORD ROTATION"));
                     modal.reset();
@@ -1164,17 +1356,19 @@ pub fn post_mill3_with_options(
                             smoothing_active = true;
                         }
                     }
+                    let crc_cmd = mv.meta["crc"].as_str();
+                    let force_crc_xy = crc_cmd.is_some();
                     let fx = mv.x.map(fmt_num);
                     let fy = mv.y.map(fmt_num);
                     let fz = mv.z.map(fmt_num);
                     let mut axis_words: Vec<String> = Vec::new();
                     if let Some(ref s) = fx {
-                        if modal.x.as_deref() != Some(s.as_str()) {
+                        if force_crc_xy || modal.x.as_deref() != Some(s.as_str()) {
                             axis_words.push(format!("X{s}"));
                         }
                     }
                     if let Some(ref s) = fy {
-                        if modal.y.as_deref() != Some(s.as_str()) {
+                        if force_crc_xy || modal.y.as_deref() != Some(s.as_str()) {
                             axis_words.push(format!("Y{s}"));
                         }
                     }
@@ -1183,16 +1377,28 @@ pub fn post_mill3_with_options(
                             axis_words.push(format!("Z{s}"));
                         }
                     }
-                    if !axis_words.is_empty() {
+                    if !axis_words.is_empty() || crc_cmd.is_some() {
                         let mut w: Vec<String> = Vec::new();
-                        if modal.g_mode != Some(1) {
+                        if crc_cmd.is_some() || modal.g_mode != Some(1) {
                             w.push("G01".to_string());
                             modal.g_mode = Some(1);
+                        }
+                        if let Some(crc) = crc_cmd {
+                            w.push(crc.to_string());
+                            if matches!(crc, "G41" | "G42") && !is_siemens {
+                                let d_num = mv
+                                    .tool_name
+                                    .as_deref()
+                                    .and_then(|tn| slot_map.get(tn).copied())
+                                    .unwrap_or(active_slot)
+                                    .d_offset();
+                                w.push(format!("D{d_num:02}"));
+                            }
                         }
                         w.extend(axis_words);
                         if let Some(f) = mv.feed {
                             let fs = fmt_num(f);
-                            if modal.f.as_deref() != Some(fs.as_str()) {
+                            if crc_cmd.is_some() || modal.f.as_deref() != Some(fs.as_str()) {
                                 w.push(format!("F{fs}"));
                                 modal.f = Some(fs);
                             }

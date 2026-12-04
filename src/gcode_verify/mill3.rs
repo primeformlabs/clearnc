@@ -782,7 +782,7 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // Siemens CYCLE832 high-speed contour smoothing
+        // Siemens CYCLE832 high-speed contour smoothing & CYCLE982/971 tool-setter check
         if let Some((ref cname, ref cargs)) = pl.cycle_call {
             if cname == "CYCLE832" {
                 let is_off = cargs.is_empty()
@@ -794,6 +794,24 @@ fn replay_and_verify_mill_setup(
                 g05_active = !is_off;
                 continue;
             }
+            if cname == "CYCLE982" || cname == "CYCLE971" {
+                continue;
+            }
+        }
+        if is_siemens
+            && (pl.has_siemens_keyword("CYCLE982") || pl.has_siemens_keyword("CYCLE971"))
+        {
+            continue;
+        }
+
+        // Okuma CALL OO30 tool-setter check
+        if is_okuma && raw.trim_start().to_ascii_uppercase().starts_with("CALL OO30") {
+            continue;
+        }
+
+        // Optional stop M01 (manual tool verification)
+        if pl.has_m(1) {
+            continue;
         }
 
         // Siemens MCALL modal drilling/peck/rigid-tap cycle invocation or bare MCALL cancel
@@ -2750,6 +2768,11 @@ fn expand_expected_mill_events(
                     _ => {}
                 }
             }
+            "check_tool" | "optional_stop" => {
+                mx = None;
+                my = None;
+                mz = None;
+            }
             "g69_cancel" => {
                 mx = None;
                 my = None;
@@ -2782,7 +2805,8 @@ fn expand_expected_mill_events(
                 let fx = mv.x.map(fmt_modal);
                 let fy = mv.y.map(fmt_modal);
                 let fz = mv.z.map(fmt_modal);
-                let changed = fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
+                let changed = mv.meta.get("crc").is_some()
+                    || fx.as_ref().is_some_and(|s| mx.as_deref() != Some(s.as_str()))
                     || fy.as_ref().is_some_and(|s| my.as_deref() != Some(s.as_str()))
                     || fz.as_ref().is_some_and(|s| mz.as_deref() != Some(s.as_str()));
                 if changed {

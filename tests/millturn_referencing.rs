@@ -513,9 +513,9 @@ setup "Full Mill-Turn Referencing" {
     assert!(nc_m.contains("Z-23.004"), "Expected full_dia centerline drill Z-23.004:\n{nc_m}");
     // depth_ref: full_dia on live-tool d6_cross (6mm 118deg cone = 1.803mm -> Z-13.803)
     assert!(nc_m.contains("Z-13.803"), "Expected full_dia cross-drill Z-13.803:\n{nc_m}");
-    // comp_mode: wear on milling profile_outside (G41 D07 G01 ... G40 G01)
-    assert!(nc_m.contains("G41 D07 G01"), "Expected milling wear comp G41 D07 G01:\n{nc_m}");
-    assert!(nc_m.contains("G40 G01 X-6.414 Y-17.414"), "Expected milling wear comp cancel G40 G01:\n{nc_m}");
+    // comp_mode: wear on milling profile_outside (midpoint-split straight-wall G41 D07 G01 ... G40 G01)
+    assert!(nc_m.contains("G41 D07 G01 X-11."), "Expected milling wear comp G41 D07 G01:\n{nc_m}");
+    assert!(nc_m.contains("G40 G01 X-13."), "Expected milling wear comp cancel G40 G01:\n{nc_m}");
     // pre-transfer check_tool in probe mode -> G65 P9858
     assert!(nc_m.contains("G65 P9858 T6 H0.1"), "Expected tool-setter G65 P9858 for d6_cross:\n{nc_m}");
     // part_transfer part_off_tool with ref_edge: center (at_z=-75mm, width=3mm -> programmed Z-76.5)
