@@ -689,5 +689,5 @@ fn all_15_builtin_examples_pass_strict_validation() {
         );
         count += 1;
     }
-    assert_eq!(count, 15, "expected 15 built-in examples");
+    assert_eq!(count, 16, "expected 16 built-in examples");
 }

@@ -94,7 +94,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
-    "hand", "insert", "mounting", "form", "pitch_range",
+    "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
 ];
@@ -133,8 +133,9 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "edge_chamfer", "speed", "feed", "coolant",
         ]),
         "thread" => Some(&[
-            "tool", "side", "spec", "class", "z_start", "z_end", "infeed", "first_pass",
-            "min_pass", "spring_passes", "cycle", "chamfer", "finish_allowance", "speed", "coolant",
+            "tool", "side", "spec", "class", "z_start", "z_end", "run_in", "infeed", "infeed_angle",
+            "angle", "first_pass", "min_pass", "spring_passes", "cycle", "chamfer", "finish_allowance",
+            "taper", "speed", "coolant",
         ]),
         "corner_break" => Some(&[
             "tool", "side", "at_dia", "dia", "at_z", "kind", "size", "speed", "feed", "coolant",
@@ -1968,6 +1969,9 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                     );
                 }
             }
+        }
+        if let Some(to) = tf.get("tip_offset") {
+            check_qty_unit_and_sign(to, &[Dimension::Length], SignRule::NonNeg, &format!("tool '{tname}'.tip_offset"), None, None, None, report);
         }
         // Phase 1 Lathe tool referencing fields: ref_edge, depth_ref, comp_mode, second_offset
         let tool_type = tf.get("type").and_then(EvalVal::as_str).unwrap_or("");
@@ -6252,16 +6256,31 @@ fn validate_lathe(
                                 }
                             }
                         }
+                        let parsed_pitch = parse_iso_metric(spec).map(|(_, p)| p).unwrap_or(1.5);
+                        let run_in = q_val(op.fields.get("run_in"), &[Dimension::Length])
+                            .unwrap_or(2.0 * parsed_pitch)
+                            .max(parsed_pitch);
+                        let default_tip_offset = if thread_side == "id" {
+                            (2.0 * parsed_pitch).max(2.0)
+                        } else {
+                            (1.5 * parsed_pitch).max(1.5)
+                        };
+                        let tip_offset = q_val(tool.get("tip_offset"), &[Dimension::Length])
+                            .unwrap_or(default_tip_offset)
+                            .max(0.0);
                         if let (Some(jfz), Some(ze)) = (eff_jaw_face_z_opt, z_end) {
-                            if ze <= jfz + jaw_margin {
+                            let eff_end = ze - tip_offset;
+                            if eff_end <= jfz + jaw_margin {
                                 report.add_error(
                                     "CNC-L05",
                                     "lathe_thread_clearance",
-                                    format!("Thread end Z={ze}mm leaves insufficient run-out before chuck jaws (Z={jfz}mm)."),
+                                    format!(
+                                        "Thread end Z={ze}mm (effective leading edge Z={eff_end:.2}mm with {tip_offset:.2}mm tip_offset) leaves insufficient clearance before chuck jaws (Z={jfz}mm +{jaw_margin}mm margin)."
+                                    ),
                                     Some(op.span),
                                     Some(s_title),
                                     Some(st_title),
-                                    None,
+                                    Some("Increase jaw clearance, shorten thread length, or adjust tool tip_offset."),
                                 );
                             }
                         }
@@ -6277,15 +6296,18 @@ fn validate_lathe(
                                     Some("Retract the tailstock before internal threading."),
                                 );
                             } else if let (Some(tz), Some(zs)) = (tailstock_z, z_start) {
-                                if zs >= tz {
+                                let lead_z = zs + run_in;
+                                if lead_z >= tz {
                                     report.add_error(
                                         "CNC-L03",
                                         "lathe_tailstock_collision",
-                                        format!("Thread lead-in at Z={zs}mm collides with tailstock at Z={tz}mm."),
+                                        format!(
+                                            "Thread lead-in (z_start={zs}mm + run_in={run_in:.2}mm -> Z={lead_z:.2}mm) collides with tailstock at Z={tz}mm."
+                                        ),
                                         Some(op.span),
                                         Some(s_title),
                                         Some(st_title),
-                                        None,
+                                        Some("Reduce run_in or retract tailstock before threading near the front face."),
                                     );
                                 }
                             }

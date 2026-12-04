@@ -1676,7 +1676,66 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
  * - Crisp dark CAD edge loops on steps, grooves, bores, and cutaway boundaries
  * - 3 solid shaded 3D chuck jaws spaced 120° apart gripping the raw bar OD inside `[jawZ0..jawZ1]`
  */
-export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null) {
+const MAX_3D_GEOMETRIC_THREAD_PITCHES = 60;
+
+function sampleLatheArrayAtZ(zBins, arr, z) {
+  const n = zBins.length;
+  if (n === 0) return 0;
+  if (z <= zBins[0]) return arr[0];
+  if (z >= zBins[n - 1]) return arr[n - 1];
+  const span = zBins[n - 1] - zBins[0];
+  if (span <= 1e-9) return arr[0];
+  const f = ((z - zBins[0]) / span) * (n - 1);
+  const i0 = Math.max(0, Math.min(n - 2, Math.floor(f)));
+  const t = f - i0;
+  return arr[i0] + (arr[i0 + 1] - arr[i0]) * t;
+}
+
+function nearestLatheBin(zBins, z) {
+  const n = zBins.length;
+  if (n <= 1) return 0;
+  const span = zBins[n - 1] - zBins[0];
+  if (span <= 1e-9) return 0;
+  return Math.max(0, Math.min(n - 1, Math.round(((z - zBins[0]) / span) * (n - 1))));
+}
+
+/**
+ * Evaluate exact ISO 60° sawtooth groove factor in [0..1] (0 = crest, 1 = root) at axial position `z`
+ * inside a thread zone `th`, honoring pull-out chamfer at `z_end_mm` and progressive `depthFraction`.
+ */
+export function evalLatheThreadGrooveFactor(th, z) {
+  const zLo = Math.min(th.z_start_mm, th.z_end_mm);
+  const zHi = Math.max(th.z_start_mm, th.z_end_mm);
+  if (z < zLo - 1e-4 || z > zHi + 1e-4) return 0;
+  const pitch = Math.max(0.2, th.pitch_mm || 1.5);
+  const progress = th.depthFraction != null ? Math.max(0, Math.min(1, th.depthFraction)) : 1;
+  if (progress <= 0.01) return 0;
+
+  const u = (((z - zLo) % pitch) + pitch) % pitch;
+  const phase = u / pitch;
+  let groove = 0;
+  if (phase <= 0.125 || phase >= 0.875) {
+    groove = 0;
+  } else if (phase < 0.4375) {
+    groove = (phase - 0.125) / 0.3125;
+  } else if (phase <= 0.5625) {
+    groove = 1;
+  } else {
+    groove = (0.875 - phase) / 0.3125;
+  }
+
+  const chamferLen = ((th.chamfer_tenths || 0) / 10) * pitch;
+  let env = 1;
+  if (chamferLen > 0.05) {
+    const distFromEnd = Math.abs(z - th.z_end_mm);
+    if (distFromEnd < chamferLen) {
+      env = Math.max(0, distFromEnd / chamferLen);
+    }
+  }
+  return groove * env * progress;
+}
+
+export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null, activeThreads = []) {
   const ec = getEdgeColor(theme);
   const mb = new MeshBuilder(ec);
   const zBins = L.z_bins || [];
@@ -1684,13 +1743,29 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
   if (nBins < 2) return mb.finish();
 
   const COL_OD = [0.78, 0.83, 0.88];
+  const COL_THREAD_OD = [0.64, 0.72, 0.82];
   const COL_ID = [0.54, 0.64, 0.74];
+  const COL_THREAD_ID = [0.46, 0.57, 0.70];
   const COL_END = [0.70, 0.76, 0.82];
   const COL_CUTAWAY = [0.88, 0.78, 0.66]; // warm machined cross-section steel so internal bore pops!
   const COL_JAW = [0.78, 0.43, 0.16];
   const COL_UNCUT = [0.98, 0.34, 0.22];
   const COL_UNCUT_CUT = [0.98, 0.30, 0.18];
   const COL_OVERCUT = [0.96, 0.14, 0.22];
+
+  const validThreads = (Array.isArray(activeThreads) ? activeThreads : []).filter(
+    (th) => th && (th.pitch_mm || 0) >= 0.2 && Math.abs((th.z_start_mm ?? 0) - (th.z_end_mm ?? 0)) > 0.2
+  );
+  const geomThreads = [];
+  const cosmeticThreads = [];
+  for (const th of validThreads) {
+    const pitches = Math.abs(th.z_start_mm - th.z_end_mm) / Math.max(0.2, th.pitch_mm);
+    if (pitches <= MAX_3D_GEOMETRIC_THREAD_PITCHES) {
+      geomThreads.push(th);
+    } else {
+      cosmeticThreads.push(th);
+    }
+  }
 
   const spanStatus = (arr, i0, i1) => {
     if (!arr) return 0;
@@ -1800,7 +1875,7 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
     const nodes = [];
     for (let k = 0; k < stations.length; k++) {
       const idx = stations[k];
-      nodes.push({ z: zBins[idx], od: od[idx], id: id[idx], binIdx: idx });
+      nodes.push({ z: zBins[idx], od: od[idx], id: id[idx], binIdx: idx, isOdTh: false, isIdTh: false });
       if (k + 1 < stations.length) {
         const nxt = stations[k + 1];
         const sharpOd = isSharpBinStep(od, idx, nxt);
@@ -1811,8 +1886,64 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
           const midOd1 = sharpOd ? od[nxt] : 0.5 * (od[idx] + od[nxt]);
           const midId0 = sharpId ? id[idx] : 0.5 * (id[idx] + id[nxt]);
           const midId1 = sharpId ? id[nxt] : 0.5 * (id[idx] + id[nxt]);
-          nodes.push({ z: zMid, od: midOd0, id: midId0, binIdx: idx });
-          nodes.push({ z: zMid, od: midOd1, id: midId1, binIdx: nxt });
+          nodes.push({ z: zMid, od: midOd0, id: midId0, binIdx: idx, isOdTh: false, isIdTh: false });
+          nodes.push({ z: zMid, od: midOd1, id: midId1, binIdx: nxt, isOdTh: false, isIdTh: false });
+        }
+      }
+    }
+
+    // Splice exact ISO 60° V-groove tooth nodes inside geometric thread zones (up to 60 pitches)
+    const runZMin = zBins[rStart];
+    const runZMax = zBins[rEnd];
+    if (geomThreads.length > 0) {
+      const extraZ = [];
+      for (const th of geomThreads) {
+        const zLo = Math.max(runZMin, Math.min(th.z_start_mm, th.z_end_mm));
+        const zHi = Math.min(runZMax, Math.max(th.z_start_mm, th.z_end_mm));
+        if (zHi <= zLo + 0.1) continue;
+        const pitch = Math.max(0.2, th.pitch_mm);
+        extraZ.push(zLo, zHi);
+        const nP = Math.ceil((zHi - zLo) / pitch);
+        for (let p = 0; p < nP; p++) {
+          const zBase = zLo + p * pitch;
+          for (const frac of [0.125, 0.5, 0.875]) {
+            const zt = zBase + frac * pitch;
+            if (zt > zLo + 0.01 && zt < zHi - 0.01) extraZ.push(zt);
+          }
+        }
+      }
+      if (extraZ.length > 0) {
+        for (const zt of extraZ) {
+          nodes.push({
+            z: zt,
+            od: sampleLatheArrayAtZ(zBins, od, zt),
+            id: sampleLatheArrayAtZ(zBins, id, zt),
+            binIdx: nearestLatheBin(zBins, zt),
+            isOdTh: false,
+            isIdTh: false,
+          });
+        }
+        nodes.sort((a, b) => a.z - b.z);
+      }
+      for (const nd of nodes) {
+        for (const th of geomThreads) {
+          const zLo = Math.min(th.z_start_mm, th.z_end_mm);
+          const zHi = Math.max(th.z_start_mm, th.z_end_mm);
+          if (nd.z < zLo - 1e-4 || nd.z > zHi + 1e-4) continue;
+          const g = evalLatheThreadGrooveFactor(th, nd.z);
+          const majorR = (th.major_dia_mm || 20) * 0.5;
+          const minorR = (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5;
+          if (th.side === 'id') {
+            if (nd.id > 0.05 && nd.id <= majorR + 0.1) {
+              nd.isIdTh = true;
+              const crestR = Math.max(nd.id, minorR);
+              nd.id = Math.min(nd.od - 0.05, Math.max(nd.id, crestR + g * Math.max(0, majorR - crestR)));
+            }
+          } else if (nd.od > minorR + 0.03) {
+            nd.isOdTh = true;
+            const crestR = Math.min(nd.od, majorR);
+            nd.od = Math.max(nd.id + 0.05, Math.min(nd.od, crestR - g * Math.max(0, crestR - minorR)));
+          }
         }
       }
     }
@@ -1826,11 +1957,13 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
       const x0 = n0.z, x1 = n1.z;
       const r0 = n0.od, r1 = n1.od;
       const ir0 = n0.id, ir1 = n1.id;
+      const segOdThread = n0.isOdTh && n1.isOdTh;
+      const segIdThread = n0.isIdTh && n1.isIdTh;
 
       const odSt = stepDiff ? spanStatus(stepDiff.odStatus, i0, i1) : 0;
       const idSt = stepDiff ? spanStatus(stepDiff.idStatus, i0, i1) : 0;
-      const odSkinCol = odSt === 1 ? COL_UNCUT : odSt === 2 ? COL_OVERCUT : COL_OD;
-      const idSkinCol = idSt === 1 ? COL_UNCUT : idSt === 2 ? COL_OVERCUT : COL_ID;
+      const odSkinCol = odSt === 1 ? COL_UNCUT : odSt === 2 ? COL_OVERCUT : (segOdThread ? COL_THREAD_OD : COL_OD);
+      const idSkinCol = idSt === 1 ? COL_UNCUT : idSt === 2 ? COL_OVERCUT : (segIdThread ? COL_THREAD_ID : COL_ID);
 
       // OD skin normal slope
       const dx = x1 - x0;
@@ -1911,8 +2044,8 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
         }
       }
 
-      // Crisp CAD circular/hexagonal arc edges whenever OD or ID steps noticeably
-      if (Math.abs(dr) > 0.25) {
+      // Crisp CAD circular/hexagonal arc edges whenever OD or ID steps noticeably (skip per-tooth flood)
+      if (!segOdThread && Math.abs(dr) > 0.25) {
         for (let s = 0; s < slices; s++) {
           const [, c0, s0] = angles[s];
           const [, c1, s1] = angles[s + 1];
@@ -1979,6 +2112,30 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
 
       addCutawayPlane(0, 0, 0, 1, true); // (-1, 0) -> plane z = 0, y <= 0, outward normal (0, 0, +1)
       addCutawayPlane(slices, 0, -1, 0, false); // (0, +1) -> plane y = 0, z >= 0, outward normal (0, -1, 0)
+    }
+
+    // 1b. Cosmetic helical-ring fallback for very long/fine-pitch threads (> 60 pitches)
+    for (const th of cosmeticThreads) {
+      const zLo = Math.max(runZMin, Math.min(th.z_start_mm, th.z_end_mm));
+      const zHi = Math.min(runZMax, Math.max(th.z_start_mm, th.z_end_mm));
+      if (zHi <= zLo + 0.2) continue;
+      const ringCount = 36;
+      const stepZ = (zHi - zLo) / ringCount;
+      const pitch = Math.max(0.2, th.pitch_mm || 1.0);
+      for (let r = 0; r <= ringCount; r++) {
+        const zr = zLo + r * stepZ;
+        const rSurf = th.side === 'id'
+          ? sampleLatheArrayAtZ(zBins, id, zr)
+          : sampleLatheArrayAtZ(zBins, od, zr) + 0.03;
+        if (rSurf <= 0.1) continue;
+        for (let s = 0; s < slices; s++) {
+          const [, c0, s0] = angles[s];
+          const [, c1, s1] = angles[s + 1];
+          const zx0 = Math.min(zHi, Math.max(zLo, zr + (s / slices) * pitch * 0.75));
+          const zx1 = Math.min(zHi, Math.max(zLo, zr + ((s + 1) / slices) * pitch * 0.75));
+          mb.addEdge(zx0, c0 * rSurf, s0 * rSurf, zx1, c1 * rSurf, s1 * rSurf);
+        }
+      }
     }
 
     // 2. Annular end caps at rStart (normal -X) and rEnd (normal +X)

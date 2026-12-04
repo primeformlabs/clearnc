@@ -269,6 +269,23 @@ pub struct LatheStepSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatheThreadZone {
+    pub step_index: usize,
+    pub after_segment: usize,
+    pub spec: String,
+    pub class: String,
+    pub side: String,
+    pub z_start_mm: f64,
+    pub z_end_mm: f64,
+    pub major_dia_mm: f64,
+    pub minor_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub thread_depth_mm: f64,
+    pub chamfer_tenths: i64,
+    pub tip_offset_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatheSimData {
     pub resolution: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,6 +317,8 @@ pub struct LatheSimData {
     pub final_od_r: Vec<f64>,
     pub final_id_r: Vec<f64>,
     pub step_snapshots: Vec<LatheStepSnapshot>,
+    #[serde(default)]
+    pub threads: Vec<LatheThreadZone>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1451,6 +1470,7 @@ fn simulate_lathe_setup(
     let mut cur_tool: Option<String> = None;
     let mut segments: Vec<SimSegment> = Vec::new();
     let mut step_snapshots: Vec<LatheStepSnapshot> = Vec::new();
+    let mut threads: Vec<LatheThreadZone> = Vec::new();
     let mut tailstock_events: Vec<TailstockSimEvent> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
 
@@ -1789,6 +1809,13 @@ fn simulate_lathe_setup(
         let phys_blade_back_z = phys_blade_front_z - tool_width;
         let end_z_for_jaw = if matches!(mv.op_kind.as_str(), "part_off" | "groove") {
             phys_blade_back_z
+        } else if mv.kind == "cycle_thread" {
+            let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let side = mv.meta["side"].as_str().unwrap_or("od");
+            let tip_off = mv.meta["tip_offset_mm"]
+                .as_f64()
+                .unwrap_or_else(|| if side == "id" { (2.0 * pitch).max(2.0) } else { (1.5 * pitch).max(1.5) });
+            next_z - tip_off
         } else {
             next_z
         };
@@ -2125,23 +2152,175 @@ fn simulate_lathe_setup(
                 }
             }
             "cycle_thread" => {
-                let z_s = mv.meta["z_start_mm"].as_f64().unwrap_or(cur_z);
+                let raw_z_s = mv.meta["raw_z_start_mm"]
+                    .as_f64()
+                    .or_else(|| mv.meta["z_start_mm"].as_f64())
+                    .unwrap_or(cur_z);
+                let lead_z = mv.meta["z_start_mm"].as_f64().unwrap_or(raw_z_s);
                 let z_e = mv.meta["z_end_mm"].as_f64().unwrap_or(next_z);
                 let major = mv.meta["major_dia_mm"].as_f64().unwrap_or(cur_dia);
                 let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
                 let side = mv.meta["side"].as_str().unwrap_or("od");
-                let pitch_r = (major - 0.65 * pitch) / 2.0;
-                let za = z_s.min(z_e);
-                let zb = z_s.max(z_e);
-                for i in 0..n_bins {
-                    if z_bins[i] >= za && z_bins[i] <= zb && od_r[i] > 0.0 {
-                        if side == "id" {
-                            id_r[i] = id_r[i].max(pitch_r.min(od_r[i]));
-                        } else {
-                            od_r[i] = od_r[i].min(pitch_r);
+                let tdepth = mv.meta["thread_depth_mm"]
+                    .as_f64()
+                    .unwrap_or(if side == "id" { 0.5413 * pitch } else { 0.6134 * pitch });
+                let minor = mv.meta["minor_dia_mm"]
+                    .as_f64()
+                    .unwrap_or(major - 2.0 * tdepth);
+                let chamfer_tenths = mv.meta["chamfer"].as_i64().unwrap_or(10);
+                let tip_offset = mv.meta["tip_offset_mm"]
+                    .as_f64()
+                    .unwrap_or_else(|| if side == "id" { (2.0 * pitch).max(2.0) } else { (1.5 * pitch).max(1.5) });
+                let spec_str = mv.meta["spec"].as_str().unwrap_or("M20x1.5").to_string();
+                let class_str = mv.meta["class"]
+                    .as_str()
+                    .unwrap_or(if side == "id" { "6H" } else { "6g" })
+                    .to_string();
+                let major_r = major / 2.0;
+                let minor_r = minor / 2.0;
+
+                // Check tailstock clearance at actual synchronized lead-in Z (z_start + run_in)
+                if tailstock_active {
+                    if let Some(tz) = tailstock_center_z {
+                        if lead_z >= tz - 0.05 {
+                            push_collision(
+                                "CNC-SIM02",
+                                "workholding_collision",
+                                format!(
+                                    "Threading lead-in Z={:.2}mm (with run-in before Z={:.2}mm) collides with active tailstock at Z={:.2}mm.",
+                                    lead_z, raw_z_s, tz
+                                ),
+                                major,
+                                lead_z,
+                            );
                         }
                     }
                 }
+
+                // Compute actual turned blank OD along the threaded span so G92 single-pass replay
+                // never mistakes the thread blank itself for a larger shoulder.
+                let span_za = raw_z_s.min(z_e);
+                let span_zb = raw_z_s.max(z_e);
+                let mut blank_od_r = major_r;
+                for i in 0..n_bins {
+                    if z_bins[i] >= span_za && z_bins[i] <= span_zb && od_r[i] > 0.05 {
+                        if od_r[i] > blank_od_r && od_r[i] <= major_r + 1.5 * pitch {
+                            blank_od_r = od_r[i];
+                        }
+                    }
+                }
+                let shoulder_ref_r = major_r.max(blank_od_r);
+
+                // Check leading tip allowance ahead of z_end (`[z_end - tip_offset .. z_end]`)
+                // for OD shoulder / insufficient relief groove or ID blind-bore bottom collision
+                if tip_offset > 0.05 {
+                    let tip_z_lo = z_e - tip_offset + 0.05;
+                    let tip_z_hi = z_e - bin_size.max(0.25);
+                    if tip_z_lo <= tip_z_hi {
+                        for i in 0..n_bins {
+                            let zb = z_bins[i];
+                            if zb < tip_z_lo || zb > tip_z_hi {
+                                continue;
+                            }
+                            if side == "od" {
+                                if od_r[i] > shoulder_ref_r + 0.25 {
+                                    push_collision(
+                                        "CNC-SIM02",
+                                        "thread_tip_clearance",
+                                        format!(
+                                            "Threading insert '{}' leading tip allowance ({:.2}mm ahead of Z={:.2}mm) collides with larger OD shoulder (Ø{:.2}mm) at Z={:.2}mm.",
+                                            cur_tool.as_deref().unwrap_or("thread"),
+                                            tip_offset,
+                                            z_e,
+                                            od_r[i] * 2.0,
+                                            zb
+                                        ),
+                                        od_r[i] * 2.0,
+                                        zb,
+                                    );
+                                    break;
+                                }
+                                if chamfer_tenths == 0 && od_r[i] > minor_r + 0.35 {
+                                    push_collision(
+                                        "CNC-SIM02",
+                                        "thread_relief_insufficient",
+                                        format!(
+                                            "Threading insert '{}' leading tip allowance ({:.2}mm ahead of Z={:.2}mm, chamfer=0) requires relief below Ø{:.2}mm, but stock is Ø{:.2}mm at Z={:.2}mm.",
+                                            cur_tool.as_deref().unwrap_or("thread"),
+                                            tip_offset,
+                                            z_e,
+                                            minor,
+                                            od_r[i] * 2.0,
+                                            zb
+                                        ),
+                                        od_r[i] * 2.0,
+                                        zb,
+                                    );
+                                    break;
+                                }
+                            } else if od_r[i] > 0.05 && id_r[i] < minor_r - 0.25 {
+                                push_collision(
+                                    "CNC-SIM02",
+                                    "thread_blind_bore_collision",
+                                    format!(
+                                        "Internal threading bar '{}' leading tip allowance ({:.2}mm ahead of Z={:.2}mm) collides with blind bore bottom/step (ID Ø{:.2}mm) at Z={:.2}mm.",
+                                        cur_tool.as_deref().unwrap_or("thread"),
+                                        tip_offset,
+                                        z_e,
+                                        id_r[i] * 2.0,
+                                        zb
+                                    ),
+                                    id_r[i] * 2.0,
+                                    zb,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Preserve true crest radius in od_r / id_r so visualizer carves exact ISO 60° teeth
+                let has_nominal_spec = mv.meta.get("spec").and_then(|v| v.as_str()).is_some();
+                let za = raw_z_s.min(z_e);
+                let zb = raw_z_s.max(z_e);
+                let mut mat_min_z = f64::INFINITY;
+                let mut mat_max_z = f64::NEG_INFINITY;
+                for i in 0..n_bins {
+                    if z_bins[i] >= za - 0.05 && z_bins[i] <= zb + 0.05 && od_r[i] > 0.05 {
+                        if side == "id" {
+                            if id_r[i] > 0.05 {
+                                if has_nominal_spec {
+                                    id_r[i] = id_r[i].max(minor_r.min(od_r[i]));
+                                }
+                                mat_min_z = mat_min_z.min(z_bins[i]);
+                                mat_max_z = mat_max_z.max(z_bins[i]);
+                            }
+                        } else if od_r[i] >= minor_r + 0.05 {
+                            if has_nominal_spec {
+                                od_r[i] = od_r[i].min(major_r);
+                            }
+                            mat_min_z = mat_min_z.min(z_bins[i]);
+                            mat_max_z = mat_max_z.max(z_bins[i]);
+                        }
+                    }
+                }
+                let eff_z_end = if mat_min_z.is_finite() { mat_min_z } else { za };
+                let eff_z_start = if mat_max_z.is_finite() { mat_max_z } else { zb };
+                threads.push(LatheThreadZone {
+                    step_index: mv.step_index,
+                    after_segment: seg_idx,
+                    spec: spec_str,
+                    class: class_str,
+                    side: side.to_string(),
+                    z_start_mm: r2(eff_z_start),
+                    z_end_mm: r2(eff_z_end),
+                    major_dia_mm: r2(major),
+                    minor_dia_mm: r2(minor),
+                    pitch_mm: r2(pitch),
+                    thread_depth_mm: r2(tdepth),
+                    chamfer_tenths,
+                    tip_offset_mm: r2(tip_offset),
+                });
             }
             _ => {}
         }
@@ -2278,6 +2457,7 @@ fn simulate_lathe_setup(
                 final_od_r: od_r.iter().map(|&v| r2(v)).collect(),
                 final_id_r: id_r.iter().map(|&v| r2(v)).collect(),
                 step_snapshots,
+                threads,
             }),
             mill: None,
             mill5: None,

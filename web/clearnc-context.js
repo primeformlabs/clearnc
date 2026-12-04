@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.18.0';
+} from './clearnc-schema.js?v=0.18.1';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -147,12 +147,85 @@ function getToolFieldsForType(toolType, flavor) {
     { name: isLathe ? 'station' : 'pocket', defaultVal: '1', required: false, desc: isLathe ? 'Turret station number' : 'ATC magazine pocket number' },
   ];
 
-  if (isLathe || ['od_turn', 'id_bore', 'od_groove', 'id_groove', 'od_thread', 'id_thread', 'part_off'].includes(toolType)) {
+  if (toolType === 'od_thread' || toolType === 'id_thread') {
     return [
       ...base,
-      { name: 'nose_rad', defaultVal: '0.4mm', required: false, desc: 'Insert corner nose radius' },
-      { name: 'width', defaultVal: '3.0mm', required: false, desc: 'Groove or part-off blade width' },
+      { name: 'form', defaultVal: '"ISO_60"', required: false, desc: 'Threading insert profile standard ("ISO_60", "UN_60", "BSW_55", "ACME_29", "TR_30")', triggerValues: true },
+      { name: 'pitch_range', defaultVal: '1.0mm..3.0mm', required: false, desc: 'Supported thread pitch range min..max (validated against thread spec)', triggerValues: true },
+      { name: 'tip_offset', defaultVal: toolType === 'id_thread' ? '4.0mm' : '3.0mm', required: false, desc: 'Non-cutting nose distance ahead of cutting tip toward -Z (for shoulder, blind-bore & chuck clearance)' },
+      ...(toolType === 'id_thread'
+        ? [
+            { name: 'min_bore', defaultVal: '16mm', required: false, desc: 'Minimum pre-bored diameter required for internal threading bar' },
+            { name: 'max_reach', defaultVal: '50mm', required: false, desc: 'Maximum internal threading bar axial reach' },
+          ]
+        : []),
       { name: 'hand', defaultVal: 'right', required: false, desc: 'Cutting hand (right, left, neutral)', triggerValues: true },
+      { name: 'nose_rad', defaultVal: '0.2mm', required: false, desc: 'Threading insert root nose radius' },
+      { name: 'mounting', defaultVal: 'inverted', required: false, desc: 'Turret holder mounting orientation (inverted, upright)', triggerValues: true },
+      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
+    ];
+  }
+
+  if (toolType === 'od_turn' || toolType === 'id_bore') {
+    return [
+      ...base,
+      { name: 'insert', defaultVal: toolType === 'id_bore' ? '"DCMT11T304"' : '"CNMG120408"', required: false, desc: 'ISO 1832 turning/boring insert designation' },
+      { name: 'hand', defaultVal: 'right', required: false, desc: 'Cutting hand (right, left, neutral)', triggerValues: true },
+      { name: 'nose_rad', defaultVal: '0.4mm', required: false, desc: 'Insert corner nose radius' },
+      { name: 'approach', defaultVal: '95deg', required: false, desc: 'Holder cutting-edge approach angle Kr' },
+      ...(toolType === 'id_bore'
+        ? [
+            { name: 'min_bore', defaultVal: '14mm', required: false, desc: 'Minimum pre-existing bore diameter for boring bar' },
+            { name: 'max_reach', defaultVal: '50mm', required: false, desc: 'Maximum axial boring reach' },
+          ]
+        : []),
+      { name: 'tip_direction', defaultVal: toolType === 'id_bore' ? '2' : '3', required: false, desc: 'ISO imaginary tool-tip quadrant 1–8 (3=RH OD, 2=RH ID)', triggerValues: true },
+      { name: 'nose_comp', defaultVal: 'true', required: false, desc: 'Enable G40 imaginary-tip nose radius compensation', triggerValues: true },
+      { name: 'comp_mode', defaultVal: 'toolpath', required: false, desc: 'Nose radius compensation mode (toolpath, wear, controller)', triggerValues: true },
+      { name: 'mounting', defaultVal: 'inverted', required: false, desc: 'Turret holder mounting orientation (inverted, upright)', triggerValues: true },
+      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
+    ];
+  }
+
+  if (toolType === 'od_groove' || toolType === 'id_groove' || toolType === 'part_off') {
+    return [
+      ...base,
+      { name: 'width', defaultVal: '3.0mm', required: true, desc: 'Groove or part-off insert blade width' },
+      ...(toolType === 'part_off'
+        ? [{ name: 'max_dia', defaultVal: '50mm', required: false, desc: 'Maximum bar diameter capacity for part-off blade' }]
+        : [{ name: 'max_depth', defaultVal: '10mm', required: false, desc: 'Maximum radial grooving depth' }]),
+      ...(toolType === 'id_groove'
+        ? [
+            { name: 'min_bore', defaultVal: '16mm', required: false, desc: 'Minimum pre-bored diameter required for internal grooving bar' },
+            { name: 'max_reach', defaultVal: '45mm', required: false, desc: 'Maximum internal grooving bar axial reach' },
+          ]
+        : []),
+      { name: 'ref_edge', defaultVal: 'front_edge', required: false, desc: 'Touch-off reference edge of blade (front_edge, back_edge, center)', triggerValues: true },
+      { name: 'hand', defaultVal: 'right', required: false, desc: 'Cutting hand (right, left, neutral)', triggerValues: true },
+      { name: 'nose_rad', defaultVal: '0.2mm', required: false, desc: 'Corner radius on grooving insert' },
+      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
+    ];
+  }
+
+  if (isLathe) {
+    return [
+      ...base,
+      { name: 'insert', defaultVal: '"CNMG120408"', required: false, desc: 'ISO 1832 turning insert designation' },
+      { name: 'form', defaultVal: '"ISO_60"', required: false, desc: 'Threading insert profile standard (od_thread / id_thread)', triggerValues: true },
+      { name: 'pitch_range', defaultVal: '1.0mm..3.0mm', required: false, desc: 'Supported thread pitch range min..max (od_thread / id_thread)', triggerValues: true },
+      { name: 'tip_offset', defaultVal: '3.0mm', required: false, desc: 'Non-cutting insert nose distance ahead of threading tip toward -Z' },
+      { name: 'nose_rad', defaultVal: '0.4mm', required: false, desc: 'Insert corner nose radius' },
+      { name: 'approach', defaultVal: '95deg', required: false, desc: 'Holder cutting-edge approach angle Kr' },
+      { name: 'width', defaultVal: '3.0mm', required: false, desc: 'Groove or part-off blade width' },
+      { name: 'max_depth', defaultVal: '10mm', required: false, desc: 'Maximum radial groove or drill depth' },
+      { name: 'max_dia', defaultVal: '50mm', required: false, desc: 'Maximum bar diameter for part-off blade' },
+      { name: 'min_bore', defaultVal: '14mm', required: false, desc: 'Minimum bore diameter for internal bars' },
+      { name: 'max_reach', defaultVal: '50mm', required: false, desc: 'Maximum axial reach for internal bars' },
+      { name: 'hand', defaultVal: 'right', required: false, desc: 'Cutting hand (right, left, neutral)', triggerValues: true },
+      { name: 'tip_direction', defaultVal: '3', required: false, desc: 'ISO imaginary tool-tip quadrant 1–8', triggerValues: true },
+      { name: 'nose_comp', defaultVal: 'true', required: false, desc: 'Enable G40 imaginary-tip nose radius compensation', triggerValues: true },
+      { name: 'ref_edge', defaultVal: 'front_edge', required: false, desc: 'Touch-off reference edge (front_edge, back_edge, center)', triggerValues: true },
+      { name: 'comp_mode', defaultVal: 'toolpath', required: false, desc: 'Compensation mode (toolpath, wear, controller)', triggerValues: true },
       { name: 'dia', defaultVal: '12mm', required: false, desc: 'Shank / drill diameter' },
       { name: 'reach', defaultVal: '45mm', required: false, desc: 'Usable overhang / boring reach' },
       { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
@@ -1318,11 +1391,58 @@ function getValueItemsForScope(scopeKind, key, ctx, schema, inQuotes, opName = n
       const list = flavor === 'lathe' ? TOOL_TYPES_LATHE : TOOL_TYPES_MILL;
       return list.map((t) => ({ kind: 'choice', name: t.name, badge: 'tool type', description: t.desc }));
     }
+    if (key === 'form') {
+      const forms = [
+        { v: 'ISO_60', desc: 'ISO 60° Metric thread profile (M-series)' },
+        { v: 'UN_60', desc: 'Unified 60° thread profile (UNC/UNF)' },
+        { v: 'BSW_55', desc: 'Whitworth / BSP 55° thread profile' },
+        { v: 'ACME_29', desc: '29° ACME trapezoidal power thread' },
+        { v: 'TR_30', desc: 'ISO 30° Metric trapezoidal thread' },
+      ];
+      return forms.map((f) => ({
+        kind: 'choice',
+        name: inQuotes ? f.v : `"${f.v}"`,
+        badge: 'thread form',
+        description: f.desc,
+      }));
+    }
+    if (key === 'pitch_range') {
+      return [
+        { v: '0.5mm..1.5mm', desc: 'Fine-pitch partial-profile threading insert' },
+        { v: '1.0mm..3.0mm', desc: 'General-purpose partial-profile metric threading insert (AG60)' },
+        { v: '1.5mm..3.0mm', desc: 'Medium/coarse-pitch metric threading insert' },
+        { v: '2.0mm..4.0mm', desc: 'Heavy coarse-pitch metric threading insert' },
+      ].map((p) => ({ kind: 'choice', name: p.v, badge: 'range', description: p.desc }));
+    }
     if (key === 'hand') {
       return ['right', 'left', 'neutral'].map((v) => ({ kind: 'choice', name: v, badge: 'hand', description: `Cutting hand: ${v}` }));
     }
-    if (key === 'center_cutting') {
-      return ['true', 'false'].map((v) => ({ kind: 'choice', name: v, badge: 'bool', description: `Center-cutting plunge capable: ${v}` }));
+    if (key === 'tip_direction') {
+      return [
+        { v: '3', desc: 'Quadrant 3 — Right-hand OD turning (standard)' },
+        { v: '2', desc: 'Quadrant 2 — Right-hand ID boring (standard)' },
+        { v: '4', desc: 'Quadrant 4 — Left-hand OD turning' },
+        { v: '1', desc: 'Quadrant 1 — Left-hand ID boring' },
+        { v: '8', desc: 'Quadrant 8 — Neutral OD grooving/threading' },
+        { v: '6', desc: 'Quadrant 6 — Neutral ID grooving/threading' },
+      ].map((q) => ({ kind: 'choice', name: q.v, badge: 'ISO tip', description: q.desc }));
+    }
+    if (key === 'nose_comp' || key === 'center_cutting') {
+      return ['true', 'false'].map((v) => ({
+        kind: 'choice',
+        name: v,
+        badge: 'bool',
+        description: key === 'nose_comp' ? `G40 imaginary-tip nose compensation: ${v}` : `Center-cutting plunge capable: ${v}`,
+      }));
+    }
+    if (key === 'ref_edge') {
+      return ['front_edge', 'back_edge', 'center'].map((v) => ({ kind: 'choice', name: v, badge: 'ref edge', description: `Blade touch-off reference edge: ${v}` }));
+    }
+    if (key === 'comp_mode') {
+      return ['toolpath', 'wear', 'controller'].map((v) => ({ kind: 'choice', name: v, badge: 'comp mode', description: `Compensation mode: ${v}` }));
+    }
+    if (key === 'mounting') {
+      return ['inverted', 'upright'].map((v) => ({ kind: 'choice', name: v, badge: 'mounting', description: `Turret insert mounting: ${v}` }));
     }
     if (key === 'material') {
       return ['carbide', 'hss', 'cobalt', 'ceramic'].map((v) => ({ kind: 'choice', name: v, badge: 'substrate', description: `Tool substrate: ${v}` }));

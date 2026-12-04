@@ -1800,7 +1800,7 @@ fn replay_and_verify_lathe_program(
                 meta: json!({
                     "z_start_mm": prev_z,
                     "z_end_mm": z_end,
-                    "major_dia_mm": if side == "od" { pass_dia + 0.65 * pitch } else { pass_dia },
+                    "major_dia_mm": if side == "od" { pass_dia + 2.0 * 0.6134 * pitch } else { pass_dia },
                     "pitch_mm": pitch,
                     "side": side
                 }),
@@ -1902,7 +1902,7 @@ fn replay_and_verify_lathe_program(
                 meta: json!({
                     "z_start_mm": cur_z,
                     "z_end_mm": z_end,
-                    "major_dia_mm": if side == "od" { final_dia + h_val } else { final_dia },
+                    "major_dia_mm": if side == "od" { final_dia + 2.0 * h_val } else { final_dia },
                     "pitch_mm": pitch,
                     "side": side
                 }),
@@ -1977,7 +1977,7 @@ fn replay_and_verify_lathe_program(
                 meta: json!({
                     "z_start_mm": cur_z,
                     "z_end_mm": z_end,
-                    "major_dia_mm": if side == "od" { pass_dia + 0.65 * pitch } else { pass_dia },
+                    "major_dia_mm": if side == "od" { pass_dia + 2.0 * 0.6134 * pitch } else { pass_dia },
                     "pitch_mm": pitch,
                     "side": side
                 }),

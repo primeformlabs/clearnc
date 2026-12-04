@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.0</span>
+        <span class="brand-tag">v0.18.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.0
+            Release Notes &middot; ClearNC v0.18.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 22 of 22 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 23 of 23 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.18.0 (LATEST): Unified 4-Flavor Tool & Workpiece Referencing, Background Studio Compiler & Auto-Updating Design2CNC ===== -->
-          <article id="v0.18.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.18.1 (LATEST): Hybrid 2D/3D Lathe Thread Visualization, Threading Tip-Allowance Collision Checks & Lathe Tool Context Help ===== -->
+          <article id="v0.18.1" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.1" target="_blank" rel="noopener noreferrer">v0.18.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Visual Threading + Tip-Allowance Safety + Tool Context Help</span>
+                  <h2>Hybrid 2D/3D Lathe Thread Rendering, Threading Tip-Allowance Collision Checks &amp; Full Lathe Tool Context Help</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Hybrid 2D &amp; 3D Lathe Thread Visualization:</strong> External (OD) and internal (ID) threads now render as true ISO 60&deg; V-groove teeth across both the 3D revolved cutaway and 2D cross-section (with dashed root/major drafting lines and spec callout badges), automatically falling back to lightweight helical ridges on very long fine-pitch threads (&gt;60 pitches) to maintain smooth 60 FPS performance.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Threading Tip-Allowance &amp; Run-In Collision Checks:</strong> Added <code>tip_offset</code> on threading tools (with smart physical defaults) and enforced leading-edge clearance beyond <code>z_end</code> against chuck jaws, larger OD shoulders, insufficient relief grooves (when <code>chamfer: 0</code>), and internal blind-bore bottoms, plus tailstock collision checks at the true synchronized lead-in position (<code>z_start + run_in</code>).</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Lathe Tool &amp; G76 Threading Context Help:</strong> Expanded ClearNC Studio context help and language schema with tool-type-filtered lathe parameters (<code>form</code>, <code>pitch_range</code>, <code>tip_offset</code>, <code>insert</code>, <code>approach</code>, <code>tip_direction</code>, <code>nose_comp</code>, <code>min_bore</code>, <code>max_reach</code>, <code>max_depth</code>, <code>max_dia</code>, <code>ref_edge</code>, <code>comp_mode</code>) and full <code>G76</code> threading parameters (<code>cycle</code>, <code>run_in</code>, <code>finish_allowance</code>, <code>chamfer</code>, <code>taper</code>, <code>infeed_angle</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Internal Lathe Threading Example:</strong> Added the <strong>HB-401 Threaded Body (Internal M24&times;2-6H)</strong> built-in lathe example demonstrating core drilling, ISO 6H minor-diameter boring, internal thread relief undercutting, and G76 internal threading.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Full Regression &amp; WASM Verification:</strong> Verified across all unit, integration, golden controller regression, and web WASM checks with 16/16 built-in examples passing cleanly.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=hb401_threaded_body_id_lathe">Try Internal Threading in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-ghost btn-sm" href="./studio.html?example=drive_shaft_lathe">Try OD Threading <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.0: Unified 4-Flavor Tool & Workpiece Referencing, Background Studio Compiler & Auto-Updating Design2CNC ===== -->
+          <article id="v0.18.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.0" target="_blank" rel="noopener noreferrer">v0.18.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -140,7 +172,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Unified Tool &amp; Workpiece Referencing + Non-Blocking Studio</span>
+                  <span class="release-kicker">Unified Tool &amp; Workpiece Referencing + Non-Blocking Studio</span>
                   <h2>Unified Tool &amp; Workpiece Referencing (Lathe, Mill-Turn, 3-Axis &amp; 5-Axis), Off-Main-Thread Studio Compiler &amp; Auto-Updating Design2CNC</h2>
                 </div>
               </div>

@@ -12,11 +12,12 @@ import {
   buildFixtureSolidAndEdgeMesh,
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
-} from './clearnc-cad.js?v=0.18.0';
+  evalLatheThreadGrooveFactor,
+} from './clearnc-cad.js?v=0.18.1';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.18.0';
+} from './clearnc-step-preview.js?v=0.18.1';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -3844,7 +3845,7 @@ export class ClearNCVisualizer {
 
     for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
       const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') continue;
       const r0 = Math.abs(s.from[0]);
       const z0 = s.from[2];
       const r1 = Math.abs(s.to[0]);
@@ -3938,6 +3939,25 @@ export class ClearNCVisualizer {
     this._carveCacheKey = cacheKey;
     this._carveCacheData = res;
     return res;
+  }
+
+  _getActiveLatheThreads(setup, fullCount, playPos) {
+    const L = setup.lathe;
+    const raw = Array.isArray(L?.threads) ? L.threads : [];
+    if (raw.length === 0) return [];
+    const total = (setup.segments || []).length;
+    const atEnd = fullCount >= total || playPos >= total;
+    const out = [];
+    for (const th of raw) {
+      const segIdx = th.after_segment ?? 0;
+      if (atEnd || fullCount > segIdx) {
+        out.push({ ...th, depthFraction: 1 });
+      } else if (fullCount === segIdx) {
+        const frac = clamp(playPos - fullCount, 0.05, 1);
+        out.push({ ...th, depthFraction: Math.round(frac * 10) / 10 });
+      }
+    }
+    return out;
   }
 
   /**
@@ -4552,8 +4572,64 @@ export class ClearNCVisualizer {
     }
 
     // 3. Crisp machined turned steel cross-section (extends cleanly inside the chuck jaws!)
+    const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
     const zBins = L.z_bins;
     if (zBins && zBins.length > 1) {
+      const build2DRunWithThreads = (a, b) => {
+        const zLoRun = zBins[a];
+        const zHiRun = zBins[b];
+        const zList = [];
+        for (let i = a; i <= b; i++) zList.push(zBins[i]);
+        for (const th of activeThreads) {
+          const tLo = Math.max(zLoRun, Math.min(th.z_start_mm, th.z_end_mm));
+          const tHi = Math.min(zHiRun, Math.max(th.z_start_mm, th.z_end_mm));
+          const pitch = Math.max(0.2, th.pitch_mm || 1.5);
+          if (tHi <= tLo + 0.1) continue;
+          const nP = Math.ceil((tHi - tLo) / pitch);
+          if (nP > 120) continue;
+          zList.push(tLo, tHi);
+          for (let p = 0; p < nP; p++) {
+            const zb = tLo + p * pitch;
+            for (const f of [0.125, 0.5, 0.875]) {
+              const zt = zb + f * pitch;
+              if (zt > tLo + 0.01 && zt < tHi - 0.01) zList.push(zt);
+            }
+          }
+        }
+        zList.sort((x, y) => x - y);
+        const span = zBins[zBins.length - 1] - zBins[0] || 1;
+        const pts = [];
+        for (const z of zList) {
+          if (pts.length > 0 && z - pts[pts.length - 1].z < 0.02) continue;
+          const idxF = clamp(((z - zBins[0]) / span) * (zBins.length - 1), 0, zBins.length - 1);
+          const i0 = Math.min(zBins.length - 2, Math.floor(idxF));
+          const t = idxF - i0;
+          let rOd = lerp(od[i0], od[i0 + 1], t);
+          let rId = lerp(id[i0], id[i0 + 1], t);
+          for (const th of activeThreads) {
+            const tLo = Math.min(th.z_start_mm, th.z_end_mm);
+            const tHi = Math.max(th.z_start_mm, th.z_end_mm);
+            if (z < tLo - 1e-4 || z > tHi + 1e-4) continue;
+            const pitch = Math.max(0.2, th.pitch_mm || 1.5);
+            if ((tHi - tLo) / pitch > 120) continue;
+            const g = evalLatheThreadGrooveFactor(th, z);
+            const majorR = (th.major_dia_mm || 20) * 0.5;
+            const minorR = (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5;
+            if (th.side === 'id') {
+              if (rId > 0.05 && rId <= majorR + 0.1) {
+                const crestR = Math.max(rId, minorR);
+                rId = Math.min(rOd - 0.05, Math.max(rId, crestR + g * Math.max(0, majorR - crestR)));
+              }
+            } else if (rOd > minorR + 0.03) {
+              const crestR = Math.min(rOd, majorR);
+              rOd = Math.max(rId + 0.05, Math.min(rOd, crestR - g * Math.max(0, crestR - minorR)));
+            }
+          }
+          pts.push({ z, rOd, rId });
+        }
+        return pts;
+      };
+
       const drawHalf = (sign) => {
         ctx.save();
         const grad = ctx.createLinearGradient(0, toY(sign * stockR), 0, originY);
@@ -4586,6 +4662,22 @@ export class ClearNCVisualizer {
         let runStart = -1;
         const flushRun = (a, b) => {
           if (b < a) return;
+          if (activeThreads.length > 0) {
+            const pts = build2DRunWithThreads(a, b);
+            if (pts.length < 2) return;
+            ctx.beginPath();
+            ctx.moveTo(toX(pts[0].z), toY(sign * pts[0].rOd));
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(toX(pts[i].z), toY(sign * pts[i].rOd));
+            }
+            for (let i = pts.length - 1; i >= 0; i--) {
+              ctx.lineTo(toX(pts[i].z), toY(sign * pts[i].rId));
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            return;
+          }
           ctx.beginPath();
           ctx.moveTo(toX(zBins[a]), toY(sign * od[a]));
           for (let i = a + 1; i <= b; i++) {
@@ -4623,6 +4715,47 @@ export class ClearNCVisualizer {
       };
       drawHalf(1);
       drawHalf(-1);
+
+      // 3b. Engineering thread drafting callouts (dashed root/major lines + spec badge)
+      for (const th of activeThreads) {
+        const zLo = Math.min(th.z_start_mm, th.z_end_mm);
+        const zHi = Math.max(th.z_start_mm, th.z_end_mm);
+        if (zHi <= zLo + 0.2) continue;
+        const majorR = (th.major_dia_mm || 20) * 0.5;
+        const minorR = (th.minor_dia_mm || (majorR * 2 - 1.5)) * 0.5;
+        const refR = th.side === 'id' ? majorR : minorR;
+        const x1 = toX(zLo);
+        const x2 = toX(zHi);
+
+        ctx.save();
+        ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.72)' : 'rgba(2, 132, 199, 0.78)';
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x1, toY(refR));
+        ctx.lineTo(x2, toY(refR));
+        ctx.moveTo(x1, toY(-refR));
+        ctx.lineTo(x2, toY(-refR));
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const label = `${th.spec}${th.class ? `-${th.class}` : ''} (${(th.side || 'od').toUpperCase()})`;
+        ctx.font = '600 10.5px monospace';
+        const tw = ctx.measureText(label).width;
+        const mx = (x1 + x2) * 0.5;
+        const labelY = th.side === 'id' ? toY(0) - 4 : toY(majorR) - 10;
+        ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.84)' : 'rgba(255, 255, 255, 0.90)';
+        ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.65)' : 'rgba(2, 132, 199, 0.65)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(mx - tw * 0.5 - 5, labelY - 11, tw + 10, 15, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isDark ? '#38bdf8' : '#0369a1';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, mx, labelY);
+        ctx.restore();
+      }
 
       // Subtle dashed Across-Flats (AF/2) reference line across untouched hex bar regions
       if (isHex) {
@@ -4964,7 +5097,7 @@ export class ClearNCVisualizer {
 
     for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
       const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') continue;
       const tInfo = setup.tools?.[s.tool_name];
       const dia = tInfo?.dia_mm || 8;
       const tType = tInfo?.tool_type || 'flat_end_mill';
@@ -5250,9 +5383,11 @@ export class ClearNCVisualizer {
       this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.latheDiff
         : null;
-    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}`;
+    const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
+    const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
+    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
     if (this._glMeshKey !== meshKey) {
-      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff);
+      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads);
       const gl = this.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
       gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);

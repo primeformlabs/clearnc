@@ -1612,7 +1612,22 @@ pub fn compile_lathe_with_options(
                             .get("cycle")
                             .and_then(EvalVal::as_str)
                             .unwrap_or("g92");
+                        let class_str = op
+                            .fields
+                            .get("class")
+                            .and_then(EvalVal::as_str)
+                            .unwrap_or(if side == "id" { "6H" } else { "6g" });
                         let run_in = q_or(op.fields.get("run_in"), 2.0 * pitch).max(pitch);
+                        let default_tip_offset = if side == "id" {
+                            (2.0 * pitch).max(2.0)
+                        } else {
+                            (1.5 * pitch).max(1.5)
+                        };
+                        let tip_offset = tool
+                            .get("tip_offset")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value.max(0.0))
+                            .unwrap_or(default_tip_offset);
 
                         let mut depths: Vec<f64> = Vec::new();
                         let mut n = 1usize;
@@ -1646,6 +1661,7 @@ pub fn compile_lathe_with_options(
                             z: Some(z_end),
                             meta: json!({
                                 "spec": spec,
+                                "class": class_str,
                                 "side": side,
                                 "cycle": cycle_str,
                                 "major_dia_mm": major,
@@ -1653,6 +1669,9 @@ pub fn compile_lathe_with_options(
                                 "final_dia_mm": final_dia,
                                 "thread_depth_mm": (tdepth * 1000.0).round() / 1000.0,
                                 "pitch_mm": pitch,
+                                "raw_z_start_mm": z_start,
+                                "run_in_mm": run_in,
+                                "tip_offset_mm": tip_offset,
                                 "z_start_mm": lead_z,
                                 "z_end_mm": z_end,
                                 "length_mm": (z_end - lead_z).abs(),
