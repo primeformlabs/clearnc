@@ -3386,6 +3386,13 @@ fn simulate_mill_setup(
             .and_then(|tf| {
                 q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
                     .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+                    // A tap given only `spec: "M6x1"` is a 6 mm tool, not the 10 mm fallback.
+                    .or_else(|| {
+                        tf.get("spec")
+                            .and_then(EvalVal::as_str)
+                            .and_then(crate::validator::parse_iso_metric)
+                            .map(|(d, _)| d)
+                    })
             })
             .unwrap_or(10.0);
         let eff_cut_dia = if tool_fields.and_then(|tf| tf.get("type")).and_then(EvalVal::as_str) == Some("center_drill") {
@@ -5998,8 +6005,8 @@ setup "Op 2" (axis: -Z) {{
             ("flip_180_y", "flip_left_to_right"),
             ("-90deg_about_y", "stand_right_up"),
             ("90deg_about_y", "stand_left_up"),
-            ("90deg_about_x", "stand_front_up"),
-            ("-90deg_about_x", "stand_back_up"),
+            ("90deg_about_x", "stand_back_up"),
+            ("-90deg_about_x", "stand_front_up"),
             ("-90deg_about_z", "turn_90_cw"),
             ("90deg_about_z", "turn_90_ccw"),
             ("rotate_90_z", "turn_90_ccw"),
@@ -6173,9 +6180,9 @@ setup "Op 2 - Oriented" (axis: {op2_axis}) {{
             ("-X", "stand_left_up"),
             ("-X", "90deg_about_y"),
             ("-Y", "stand_front_up"),
-            ("-Y", "90deg_about_x"),
+            ("-Y", "-90deg_about_x"),
             ("+Y", "stand_back_up"),
-            ("+Y", "-90deg_about_x"),
+            ("+Y", "90deg_about_x"),
             ("+Z", "none"),
             ("+Z", "turn_90_cw"),
             ("+Z", "-90deg_about_z"),

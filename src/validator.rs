@@ -6836,6 +6836,13 @@ fn validate_mill3(
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let s_title = setup.title.as_str();
         let resolved_ori = setup_orientations.get(setup_pos);
+        // Billet size as this setup sees it: a side setup's Z height is a side of the Op 1 block.
+        let stock_dims = stock_dims.map(|d| {
+            crate::motion::setup_local_extents(
+                resolved_ori.map_or(crate::motion::MAT3I_IDENTITY, |o| o.rot),
+                d,
+            )
+        });
         if setup.datum.is_empty() {
             report.add_error(
                 "CNC-M11",

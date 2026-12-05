@@ -397,8 +397,9 @@ pub fn normalize_flip_mode(raw: &str) -> Option<&'static str> {
         "flip_left_to_right" | "180deg_about_y" | "flip_180_y" => Some("flip_left_to_right"),
         "stand_right_up" | "-90deg_about_y" => Some("stand_right_up"),
         "stand_left_up" | "90deg_about_y" | "+90deg_about_y" => Some("stand_left_up"),
-        "stand_front_up" | "90deg_about_x" | "+90deg_about_x" => Some("stand_front_up"),
-        "stand_back_up" | "-90deg_about_x" => Some("stand_back_up"),
+        // Right-hand rule, like the Y and Z aliases: +90 deg about X lifts +Y (the back) to +Z.
+        "stand_front_up" | "-90deg_about_x" => Some("stand_front_up"),
+        "stand_back_up" | "90deg_about_x" | "+90deg_about_x" => Some("stand_back_up"),
         "turn_90_cw" | "-90deg_about_z" => Some("turn_90_cw"),
         "turn_90_ccw" | "90deg_about_z" | "+90deg_about_z" | "rotate_90_z" => Some("turn_90_ccw"),
         "turn_180" | "180deg_about_z" | "flip_180_z" => Some("turn_180"),
@@ -528,6 +529,15 @@ pub fn flip_rotation_matrix(raw_flip: &str) -> Mat3i {
         "turn_180" => [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
         _ => MAT3I_IDENTITY,
     }
+}
+
+/// Extents `(x, y, z)` of an axis-aligned block of size `dims` (Op 1 part frame) as a setup with
+/// orientation `rot` (setup-local -> part, see [`flip_rotation_matrix`]) sees it. A block stood on
+/// its side has its long edge along the setup's X, not the Op 1 X.
+pub fn setup_local_extents(rot: Mat3i, dims: (f64, f64, f64)) -> (f64, f64, f64) {
+    let d = [dims.0, dims.1, dims.2];
+    let along = |i: usize| (0..3).map(|j| f64::from(rot[j][i]).abs() * d[j]).sum::<f64>();
+    (along(0), along(1), along(2))
 }
 
 #[inline]
