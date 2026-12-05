@@ -1173,8 +1173,8 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // G52 local coordinate shift
-        if pl.has_g(52) {
+        // G52 local coordinate shift (Siemens: programmable frame `TRANS X.. Y.. Z..`, bare `TRANS` cancels)
+        if pl.has_g(52) || (is_siemens && pl.siemens_keywords.iter().any(|k| k == "TRANS")) {
             let sx = pl.x.unwrap_or(0.0);
             let sy = pl.y.unwrap_or(0.0);
             let sz = pl.z.unwrap_or(0.0);

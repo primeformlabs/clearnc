@@ -426,6 +426,14 @@ pub fn post_mill3_with_options(
             }
             lines.push("G17 G40 G90 G71 G94 G64".into());
             lines.push(work_offset.clone());
+            if let Some([sx, sy, sz]) = g52_shift {
+                lines.push(format!(
+                    "TRANS X{} Y{} Z{} ; LOCAL WORK SHIFT",
+                    fmt_num(sx),
+                    fmt_num(sy),
+                    fmt_num(sz)
+                ));
+            }
             lines.push("CYCLE832() ; ENSURE HSC SMOOTHING OFF".into());
         } else if is_okuma {
             lines.push(format!(
@@ -1700,6 +1708,9 @@ pub fn post_mill3_with_options(
         emit_safe_home(&mut lines, safe_home_style, true);
         if cancels_g52 {
             lines.push("G52 X0. Y0. Z0.".into());
+        }
+        if is_siemens && g52_shift.is_some() {
+            lines.push("TRANS ; CANCEL LOCAL WORK SHIFT".into());
         }
         for hook in &machine.hooks.program_footer_lines {
             lines.push(hook.clone());
