@@ -1747,6 +1747,110 @@ pub fn material_cutting_envelope(material_str: &str) -> MaterialCuttingEnvelope 
     }
 }
 
+/// Unified milling chip-load operating window and diagnostic safety thresholds (mm/tooth).
+///
+/// Single source of truth shared between `process_health` (Load & Health optimal band)
+/// and `validator` (`CNC-M14` work-hardening rubbing and aggressive chip-load checks).
+///
+/// Invariant: `diag_rubbing_min < opt_min * 0.97` and `diag_aggressive_max > opt_max * 1.38`,
+/// guaranteeing that any feed inside Load & Health's green optimal window (including presets)
+/// never triggers a conflicting `CNC-M14` chip-load warning.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MillingChipLoadBounds {
+    /// Shop-floor optimal green window lower bound (mm/tooth).
+    pub opt_min: f64,
+    /// Shop-floor optimal green window upper bound (mm/tooth).
+    pub opt_max: f64,
+    /// Work-hardening rubbing warning threshold (mm/tooth).
+    pub diag_rubbing_min: f64,
+    /// Aggressive chip-load warning threshold (mm/tooth).
+    pub diag_aggressive_max: f64,
+}
+
+/// Default flute count when a milling/drilling tool definition omits `flutes`.
+pub fn default_milling_flutes(op_kind: &str) -> f64 {
+    if matches!(op_kind, "drill" | "spot_drill" | "countersink") {
+        2.0
+    } else {
+        3.0
+    }
+}
+
+/// Compute unified milling chip-load optimal window and diagnostic thresholds (mm/tooth)
+/// for a given material cutting envelope, operation kind, tool type, and cutter diameter.
+pub fn milling_chip_load_bounds_for_envelope(
+    env: &MaterialCuttingEnvelope,
+    op_kind: &str,
+    tool_type: &str,
+    tdia_mm: f64,
+) -> MillingChipLoadBounds {
+    let d = tdia_mm.max(1.0);
+    let is_face_mill = op_kind == "face_mill" || tool_type == "face_mill";
+
+    let (opt_min, opt_max) = if is_face_mill {
+        // Indexable face mills are governed by insert edge geometry, not cutter body diameter.
+        match env.name {
+            "Aluminum Alloy"
+            | "Brass / Copper Alloy"
+            | "Engineering Polymer (Acetal/Delrin)" => (0.05, 0.18),
+            "Stainless Steel" => (0.05, 0.15),
+            "Titanium Alloy (Ti-6Al-4V)" => (0.05, 0.12),
+            "Alloy Steel" => (0.05, 0.14),
+            _ => (0.06, 0.16),
+        }
+    } else {
+        let is_finish = matches!(
+            op_kind,
+            "profile_outside" | "profile_inside" | "surface_finish" | "chamfer" | "edge_break"
+        );
+        let (r_min, r_max) = match env.name {
+            "Aluminum Alloy"
+            | "Brass / Copper Alloy"
+            | "Engineering Polymer (Acetal/Delrin)" => (0.0035, 0.012),
+            "Stainless Steel" => (0.0028, 0.0070),
+            "Titanium Alloy (Ti-6Al-4V)" => (0.0025, 0.0060),
+            "Alloy Steel" => (0.0025, 0.0075),
+            _ => (0.0030, 0.0090),
+        };
+        let scale = if is_finish { 0.80 } else { 1.0 };
+        let f_min = (r_min * d * scale).clamp(0.015, 0.08);
+        let f_max = (r_max * d * scale).clamp(f_min + 0.025, 0.18);
+        (f_min, f_max)
+    };
+
+    // Keep rubbing warning strictly below Load & Health's green lower band (opt_min * 0.97)
+    // with rounding headroom, while still scaling down for micro-diameter end mills.
+    let diag_rubbing_min = (opt_min * 0.80).min(env.mill_fz_dia_ratio.0 * tdia_mm.max(0.5));
+
+    // Keep aggressive chip-load warning strictly above Load & Health's risk band (opt_max * 1.38)
+    // while preventing uncapped linear blow-up on large-diameter face mills / end mills.
+    let diag_aggressive_max = if is_face_mill {
+        (opt_max * 2.0).max(0.24)
+    } else {
+        (env.mill_fz_dia_ratio.1 * d)
+            .clamp(opt_max * 1.6, opt_max * 2.5)
+            .max(0.06)
+    };
+
+    MillingChipLoadBounds {
+        opt_min,
+        opt_max,
+        diag_rubbing_min,
+        diag_aggressive_max,
+    }
+}
+
+/// Resolve unified milling chip-load bounds directly from a ClearNC `material` string.
+pub fn milling_chip_load_bounds(
+    material_str: &str,
+    op_kind: &str,
+    tool_type: &str,
+    tdia_mm: f64,
+) -> MillingChipLoadBounds {
+    let env = material_cutting_envelope(material_str);
+    milling_chip_load_bounds_for_envelope(&env, op_kind, tool_type, tdia_mm)
+}
+
 /// Estimate required lathe spindle power (kW): $P = (K_c \cdot a_p \cdot f \cdot V_c) / (60{,}000 \cdot \eta)$.
 pub fn estimate_turning_power_kw(
     kc_n_mm2: f64,

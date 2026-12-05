@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.4" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.5" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.4</span>
+        <span class="brand-tag">v0.18.5</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.4
+            Release Notes &middot; ClearNC v0.18.5
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 26 of 26 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 27 of 27 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.18.4 (LATEST): Machinist-Grade Skim-Cut & Centerline Tool Setup Guidance ===== -->
-          <article id="v0.18.4" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.5 (LATEST): Unified Milling Chip-Load Windows Across Load & Health and Diagnostics ===== -->
+          <article id="v0.18.5" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.5" target="_blank" rel="noopener noreferrer">v0.18.5</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 05, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Unified Chip-Load Physics</span>
+                  <h2>Unified Milling Chip-Load Windows Across Load &amp; Health and Diagnostics</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>No More Conflicting Face-Mill &amp; Work-Hardening Warnings:</strong> Unified Load &amp; Health and <code>CNC-M14</code> Diagnostics onto a single milling chip-load model so tuning an indexable face mill or finishing pass into Load &amp; Health&rsquo;s green optimal band can no longer trigger a contradictory rubbing or aggressive chip-load warning.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Insert-Governed Face-Mill &amp; Stainless Operating Window:</strong> Indexable face mills now use insert-governed chip-load thresholds in Diagnostics instead of uncapped linear diameter scaling, and the Stainless Steel face-mill optimal window is calibrated to 0.05&ndash;0.15&nbsp;mm/tooth (keeping Titanium at 0.05&ndash;0.12&nbsp;mm/tooth) with consistent default flute counts across panels.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Cross-Panel Regression Guard:</strong> Added automated invariant checks across all 8 material families, 8 milling operation types, and cutter diameters from &Oslash;1&nbsp;mm to &Oslash;100&nbsp;mm guaranteeing Diagnostics warning thresholds strictly enclose Load &amp; Health&rsquo;s green optimal window and Safe / Balanced / Fast presets.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.4: Machinist-Grade Skim-Cut & Centerline Tool Setup Guidance ===== -->
+          <article id="v0.18.4" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.4" target="_blank" rel="noopener noreferrer">v0.18.4</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 04, 2026</span>
@@ -138,7 +166,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Skim-Cut &amp; Centerline Setup Guidance</span>
+                  <span class="release-kicker">Shop-Floor Skim-Cut &amp; Centerline Setup Guidance</span>
                   <h2>Machinist-Grade Skim-Cut, Single-Axis Retract &amp; Centerline Guidance in One-Time Tool Setup G-Code</h2>
                 </div>
               </div>

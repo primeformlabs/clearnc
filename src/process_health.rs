@@ -159,6 +159,19 @@ impl MaterialFamily {
         }
     }
 
+    fn mechanics_name(self) -> &'static str {
+        match self {
+            Self::Aluminum => "Aluminum Alloy",
+            Self::Stainless => "Stainless Steel",
+            Self::MildSteel => "Mild / Carbon Steel",
+            Self::AlloySteel => "Alloy Steel",
+            Self::Titanium => "Titanium Alloy (Ti-6Al-4V)",
+            Self::BrassCopper => "Brass / Copper Alloy",
+            Self::CastIron => "Cast Iron",
+            Self::Polymer => "Engineering Polymer (Acetal/Delrin)",
+        }
+    }
+
     fn display_name(self) -> &'static str {
         match self {
             Self::Aluminum => "Aluminum Alloy",
@@ -487,31 +500,10 @@ impl MaterialFamily {
     }
 
     /// Milling chip-load window `(fz_min, fz_max)` in mm/tooth for rotating cutters.
-    fn mill_fz_window(self, op_kind: &str, tdia_mm: f64) -> (f64, f64) {
-        let d = tdia_mm.max(1.0);
-        if op_kind == "face_mill" {
-            return match self {
-                Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.05, 0.18),
-                Self::Stainless | Self::Titanium => (0.05, 0.12),
-                Self::AlloySteel => (0.05, 0.14),
-                _ => (0.06, 0.16),
-            };
-        }
-        let is_finish = matches!(
-            op_kind,
-            "profile_outside" | "profile_inside" | "surface_finish" | "chamfer" | "edge_break"
-        );
-        let (r_min, r_max) = match self {
-            Self::Aluminum | Self::BrassCopper | Self::Polymer => (0.0035, 0.012),
-            Self::Stainless => (0.0028, 0.0070),
-            Self::Titanium => (0.0025, 0.0060),
-            Self::AlloySteel => (0.0025, 0.0075),
-            _ => (0.0030, 0.0090),
-        };
-        let scale = if is_finish { 0.80 } else { 1.0 };
-        let f_min = (r_min * d * scale).clamp(0.015, 0.08);
-        let f_max = (r_max * d * scale).clamp(f_min + 0.025, 0.18);
-        (f_min, f_max)
+    /// Delegates to the single shared source of truth in `turning_geom::milling_chip_load_bounds`.
+    fn mill_fz_window(self, op_kind: &str, tool_type: &str, tdia_mm: f64) -> (f64, f64) {
+        let b = turning_geom::milling_chip_load_bounds(self.mechanics_name(), op_kind, tool_type, tdia_mm);
+        (b.opt_min, b.opt_max)
     }
 
     /// Milling axial stepdown `ap` window `(opt_min, opt_max)` in mm.
@@ -1345,11 +1337,16 @@ fn evaluate_milling_op(
         .unwrap_or(10.0)
         .max(0.5);
 
+    let tool_type = tool
+        .and_then(|t| t.get("type"))
+        .and_then(EvalVal::as_str)
+        .unwrap_or("");
+
     let flutes = tool
         .and_then(|t| t.get("flutes"))
         .and_then(EvalVal::as_qty)
         .map(|q| q.value)
-        .unwrap_or_else(|| if matches!(kind, "drill" | "spot_drill" | "countersink") { 2.0 } else { 3.0 })
+        .unwrap_or_else(|| turning_geom::default_milling_flutes(kind))
         .max(1.0);
 
     // Effective diameter for chamfer/edge_break (cuts near ~75% of cone dia)
@@ -1489,7 +1486,7 @@ fn evaluate_milling_op(
             ));
             (fp_val, fp_unit, vf, None, opt_lo, opt_hi, f_st, f_nt, sec)
         } else {
-            let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+            let (fz_min, fz_max) = fam.mill_fz_window(kind, tool_type, tdia);
             let (fp_val, fp_unit, vf, fz, opt_lo, opt_hi) = match fq.dimension {
                 Dimension::FeedPerMin => {
                     let fz_v = fq.value / (actual_rpm.max(1.0) * flutes);
@@ -1543,7 +1540,7 @@ fn evaluate_milling_op(
             (fp_val, fp_unit, vf, Some(round4(fz)), opt_lo, opt_hi, f_st, f_nt, sec)
         }
     } else {
-        let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+        let (fz_min, fz_max) = fam.mill_fz_window(kind, tool_type, tdia);
         let mid_fz = 0.5 * (fz_min + fz_max);
         let vf = mid_fz * actual_rpm * flutes;
         (
@@ -1725,6 +1722,7 @@ fn evaluate_milling_op(
         is_hole_op,
         fam,
         kind,
+        tool_type,
         tdia,
         eff_dia,
         flutes,
@@ -1929,6 +1927,7 @@ fn build_milling_presets(
     is_hole_op: bool,
     fam: MaterialFamily,
     kind: &str,
+    tool_type: &str,
     tdia: f64,
     eff_dia: f64,
     flutes: f64,
@@ -1973,7 +1972,7 @@ fn build_milling_presets(
                 round_feed_min(fpr * eff_rpm)
             }
         } else {
-            let (fz_min, fz_max) = fam.mill_fz_window(kind, tdia);
+            let (fz_min, fz_max) = fam.mill_fz_window(kind, tool_type, tdia);
             let mut fz = lerp(fz_min, fz_max, frac);
             let mut clamped_for_defl = false;
 

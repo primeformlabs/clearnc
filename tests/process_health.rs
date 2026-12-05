@@ -720,3 +720,230 @@ setup "Op 1" (axis: +Z) {{
     assert_eq!(op2.deflection_status, "optimal");
     assert_eq!(op2.overall_status, "optimal", "Tuned mill op should be fully green: {}", op2.summary_note);
 }
+
+#[test]
+fn milling_chipload_diagnostics_strictly_enclose_health_optimal_windows() {
+    let materials = [
+        "6061-T6",
+        "SUS304",
+        "Ti-6Al-4V",
+        "4140 Alloy Steel",
+        "1018 Mild Steel",
+        "Gray Cast Iron",
+        "C360 Brass",
+        "Acetal Delrin",
+    ];
+    let ops = [
+        ("face_mill", "face_mill"),
+        ("pocket", "flat_end_mill"),
+        ("slot", "flat_end_mill"),
+        ("profile_outside", "flat_end_mill"),
+        ("profile_inside", "flat_end_mill"),
+        ("surface_finish", "ball_end_mill"),
+        ("edge_break", "chamfer_mill"),
+        ("chamfer", "chamfer_mill"),
+    ];
+    let dias = [1.0, 2.0, 4.0, 6.0, 10.0, 12.0, 20.0, 32.0, 50.0, 63.0, 80.0, 100.0];
+
+    for mat in materials {
+        for (op_kind, tool_type) in ops {
+            for dia in dias {
+                let b = clearnc::turning_geom::milling_chip_load_bounds(mat, op_kind, tool_type, dia);
+                assert!(
+                    b.opt_min > 0.0 && b.opt_max > b.opt_min,
+                    "invalid optimal window for ({mat}, {op_kind}, Ø{dia}): {b:?}"
+                );
+                assert!(
+                    b.diag_rubbing_min < b.opt_min * 0.97,
+                    "rubbing floor ({}) overlaps Health green lower band ({}) for ({mat}, {op_kind}, Ø{dia})",
+                    b.diag_rubbing_min,
+                    b.opt_min * 0.97
+                );
+                assert!(
+                    b.diag_aggressive_max > b.opt_max * 1.38,
+                    "aggressive ceiling ({}) overlaps Health yellow/green band ({}) for ({mat}, {op_kind}, Ø{dia})",
+                    b.diag_aggressive_max,
+                    b.opt_max * 1.38
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stainless_large_face_mill_health_tune_produces_zero_conflicting_diagnostics() {
+    let make_src = |face_rpm: f64, face_feed: f64, face_ap: f64, prof_feed: f64| -> String {
+        format!(
+            r#"clearnc v1
+program "SUS304_FaceMill_Consistency" {{
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+  author:   engineer
+}}
+stock {{ form: block, size: (125mm, 104mm, 16mm) }}
+tools {{
+  tool face_63 {{ type: face_mill,     dia: 63mm, flutes: 5, reach: 40mm, max_step_over: 75% }}
+  tool em_12   {{ type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 28mm, reach: 45mm, center_cutting: true }}
+  tool csk_10  {{ type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.0mm, reach: 30mm }}
+}}
+contour outer_profile {{ rect center: (0mm, 0mm), size: (114mm, 100mm), corner_rad: 10mm }}
+setup "Op 1" (axis: +Z) {{
+  workholding {{ type: vise, grip_z: 2.0mm, jaw_top_z: -13.5mm }}
+  datum {{ x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }}
+  step "Face top to Z0" {{
+    face_mill {{
+      tool:      face_63
+      from_z:    0.5mm
+      to_z:      0mm
+      step_down: {face_ap}mm
+      step_over: 65%
+      speed:     {face_rpm} rpm
+      feed:      {face_feed} mm/min
+      coolant:   flood
+    }}
+  }}
+  step "Finish outer profile" {{
+    profile_outside {{
+      tool:      em_12
+      contour:   outer_profile
+      z_top:     0mm
+      z_bottom:  -12.5mm
+      step_down: 12.5mm
+      lead_in:   arc(rad: 6mm)
+      speed:     3000 rpm
+      feed:      {prof_feed} mm/min
+      coolant:   flood
+    }}
+  }}
+  step "Break top edge" {{
+    edge_break {{
+      tool:    csk_10
+      contour: outer_profile
+      side:    outside
+      z_face:  0mm
+      size:    1.0mm
+      speed:   5150 rpm
+      feed:    770 mm/min
+      coolant: flood
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    // 1) Original 490 mm/min on Ø63mm 5FL SUS304 face mill -> Load & Health flags high (> 450 mm/min)
+    let res_orig = compile_program(&make_src(600.0, 490.0, 1.7, 720.0), Some("mitsubishi_m80"), None, Some(1001));
+    assert!(res_orig.ok, "orig compile failed: {:?}", res_orig.validation.diagnostics);
+    let h_orig = res_orig.process_health.expect("health");
+    let face_orig = h_orig.ops.iter().find(|o| o.op_kind == "face_mill").expect("face_mill");
+    assert_eq!(face_orig.feed.opt_min, 150.0);
+    assert_eq!(face_orig.feed.opt_max, 450.0);
+    assert_eq!(face_orig.feed.status, "high");
+
+    // 2) Tuning feed to 333 mm/min (0.111 mm/tooth) AND profile_outside to lower green edge (340 mm/min -> 0.0283 mm/tooth)
+    // must be 100% optimal in Load & Health AND produce ZERO CNC-M14 chip-load warnings in Diagnostics!
+    let res_tuned = compile_program(&make_src(600.0, 333.0, 1.7, 340.0), Some("mitsubishi_m80"), None, Some(1001));
+    assert!(res_tuned.ok, "tuned compile failed: {:?}", res_tuned.validation.diagnostics);
+    let m14_tuned: Vec<_> = res_tuned
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CNC-M14")
+        .collect();
+    assert!(
+        m14_tuned.is_empty(),
+        "Green-tuned SUS304 face_mill / profile_outside must NOT emit CNC-M14 warnings, got: {:?}",
+        m14_tuned
+    );
+    let h_tuned = res_tuned.process_health.expect("tuned health");
+    for op in &h_tuned.ops {
+        assert_eq!(
+            op.overall_status, "optimal",
+            "expected '{}' to be optimal, got {} ({})",
+            op.op_kind, op.overall_status, op.summary_note
+        );
+    }
+
+    // 3) Every Load & Health preset (Safe, Balanced, Fast) on face_mill must yield optimal Health AND 0 CNC-M14 warnings
+    for (name, preset) in [
+        ("safe", &face_orig.presets.safe),
+        ("balanced", &face_orig.presets.balanced),
+        ("fast", &face_orig.presets.fast),
+    ] {
+        let res_p = compile_program(
+            &make_src(preset.speed, preset.feed, preset.doc.unwrap_or(1.7), 720.0),
+            Some("mitsubishi_m80"),
+            None,
+            Some(1001),
+        );
+        assert!(res_p.ok, "preset '{name}' compile failed: {:?}", res_p.validation.diagnostics);
+        let m14_p: Vec<_> = res_p
+            .validation
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CNC-M14")
+            .collect();
+        assert!(
+            m14_p.is_empty(),
+            "preset '{name}' (speed={}, feed={}) must NOT trigger CNC-M14, got: {:?}",
+            preset.speed,
+            preset.feed,
+            m14_p
+        );
+        let face_p = res_p
+            .process_health
+            .expect("preset health")
+            .ops
+            .into_iter()
+            .find(|o| o.op_kind == "face_mill")
+            .expect("face_mill");
+        assert_eq!(
+            face_p.overall_status, "optimal",
+            "preset '{name}' should be optimal in Load & Health, got {} ({})",
+            face_p.overall_status, face_p.summary_note
+        );
+    }
+
+    // 4) Genuine rubbing feed (100 mm/min = 0.0333 mm/tooth < 0.040 mm/tooth) flags BOTH Load & Health AND Diagnostics
+    let res_rub = compile_program(&make_src(600.0, 100.0, 1.7, 720.0), Some("mitsubishi_m80"), None, Some(1001));
+    assert!(
+        res_rub
+            .validation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CNC-M14" && d.rule == "mill_rubbing_work_hardening"),
+        "True rubbing feed (0.0333 mm/tooth) must trigger CNC-M14 rubbing warning, got: {:?}",
+        res_rub.validation.diagnostics
+    );
+    let face_rub = res_rub
+        .process_health
+        .expect("rub health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "face_mill")
+        .expect("face_mill");
+    assert_eq!(face_rub.feed.status, "low");
+
+    // 5) Genuinely aggressive insert feed (950 mm/min = 0.3167 mm/tooth > 0.300 mm/tooth) flags BOTH panels
+    let res_agg = compile_program(&make_src(600.0, 950.0, 1.7, 720.0), Some("mitsubishi_m80"), None, Some(1001));
+    assert!(
+        res_agg
+            .validation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CNC-M14" && d.rule == "mill_aggressive_chip_load"),
+        "Excessive face_mill feed (0.3167 mm/tooth) must trigger CNC-M14 aggressive chip-load warning, got: {:?}",
+        res_agg.validation.diagnostics
+    );
+    let face_agg = res_agg
+        .process_health
+        .expect("agg health")
+        .ops
+        .into_iter()
+        .find(|o| o.op_kind == "face_mill")
+        .expect("face_mill");
+    assert_eq!(face_agg.feed.status, "risk");
+}

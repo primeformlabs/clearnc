@@ -4199,12 +4199,13 @@ fn validate_milling_cutting_load(
     let env = turning_geom::material_cutting_envelope(&prog.material);
     let machine_kw = machine.map(|m| m.rated_spindle_power_kw()).unwrap_or(15.0);
     let high_feed = tool.get("high_feed").and_then(EvalVal::as_bool).unwrap_or(false);
+    let ttype = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
     let tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
     let flutes = tool
         .get("flutes")
         .and_then(EvalVal::as_qty)
         .map(|q| q.value)
-        .unwrap_or(2.0)
+        .unwrap_or_else(|| turning_geom::default_milling_flutes(&op.kind))
         .max(1.0);
     let tool_max_doc = q_val(tool.get("max_doc"), &[Dimension::Length]);
     let tool_max_fz = q_val(tool.get("max_fz"), &[Dimension::FeedPerTooth, Dimension::Length]);
@@ -4372,8 +4373,11 @@ fn validate_milling_cutting_load(
                     Some("Check for a feed or RPM decimal-point slip, or declare `high_feed: true` for specialty high-feed cutters."),
                 );
             } else if tool_max_fz.is_none() && !high_feed {
-                let soft_max = (env.mill_fz_dia_ratio.1 * tdia).max(0.06);
-                let soft_min = env.mill_fz_dia_ratio.0 * tdia;
+                let bounds = turning_geom::milling_chip_load_bounds_for_envelope(
+                    &env, &op.kind, ttype, tdia,
+                );
+                let soft_max = bounds.diag_aggressive_max;
+                let soft_min = bounds.diag_rubbing_min;
                 if fz > soft_max + 1e-6 {
                     report.add_warning(
                         "CNC-M14",
