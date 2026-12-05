@@ -116,8 +116,10 @@ pub struct Mill3PostOptions {
     /// Emit `T{next}` pre-staging block right after `T{cur} M06` for ATC double-arm changers.
     #[serde(default)]
     pub prestage_next_tool: bool,
-    /// Flip `G02`/`G03` arc direction automatically on `-Z` approach setups (matches D2O `milling_nc_post`).
-    #[serde(default = "default_true")]
+    /// Flip `G02`/`G03` arc direction on `-Z` approach setups (matches D2O `milling_nc_post`).
+    /// Opt-in only: ClearNC's own motion plan already lays `-Z` setups out in the machine frame,
+    /// so flipping just the direction sends every arc the long way round its center.
+    #[serde(default)]
     pub flip_arcs_on_neg_z: bool,
     /// Emit dedicated soft-jaw pocket sub-programs (`setup_N_soft_jaws`) when a setup uses `soft_jaws`.
     #[serde(default)]
@@ -138,7 +140,7 @@ impl Default for Mill3PostOptions {
             work_offsets: HashMap::new(),
             datum_comments: HashMap::new(),
             prestage_next_tool: false,
-            flip_arcs_on_neg_z: true,
+            flip_arcs_on_neg_z: false,
             emit_soft_jaw_subprograms: false,
             emit_diameter_offset_comment: true,
         }
