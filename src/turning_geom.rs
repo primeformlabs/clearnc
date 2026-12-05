@@ -1545,6 +1545,17 @@ pub struct BeamDeflectionResult {
     pub tailstock_supported: bool,
 }
 
+/// Deflection under a point load on a fixed–pinned beam (chuck jaws fixed, tailstock centre
+/// pinned), as a fraction of the worst case along the span. `u` is the load position from the
+/// jaws as a fraction of the span: $\delta(u) \propto u^3 (1-u)^2 (4-u)$, zero at both supports and
+/// 1.0 at $u = 2 - \sqrt{2} \approx 0.586$.
+pub fn tailstock_compliance_scale(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    let shape = |u: f64| u.powi(3) * (1.0 - u).powi(2) * (4.0 - u);
+    let peak = shape(2.0 - std::f64::consts::SQRT_2);
+    (shape(u) / peak).clamp(0.0, 1.0)
+}
+
 /// Evaluate radial push-off deflection and overhang $L/D$ ratio for a rotating bar/tube on a lathe:
 /// - $I = \pi (D^4 - d^4) / 64$ ($\text{mm}^4$)
 /// - $F_r = 0.35 \cdot K_c \cdot a_p \cdot f$ ($\text{N}$)

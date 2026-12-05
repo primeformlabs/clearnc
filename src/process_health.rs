@@ -1270,8 +1270,7 @@ fn evaluate_lathe_op_deflection_um(
         }
         let mut defl_mm = if ctx.tailstock_active && total_span > 1e-3 {
             let u = (overhang / total_span).clamp(0.0, 1.0);
-            let s_u = (u.powi(3) * (1.0 - u).powi(2) * (3.0 + u)) / 4.0;
-            let pos_scale = (s_u / 0.0493).clamp(0.0, 1.0);
+            let pos_scale = turning_geom::tailstock_compliance_scale(u);
             let r = turning_geom::evaluate_lathe_beam_deflection(
                 total_span,
                 live_od,
