@@ -38,11 +38,13 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x850d6dd564e5800e, 995),
         // Updated in v0.13.0 (line-by-line audited): PR #17 G68.2 Euler Z-X-Z planes & ASCII comments,
         // PR #12 helical pocket/slot entry, and Issue #18 Bug #1 rigid tap M29 S600 -> M29 S700
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd35ac7f88a1cc6c4, 516),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xd88f78f8b5b063e3, 517),
+        // Updated for the batched tool-order fix: the front face now runs spot drill -> drill -> tap
+        // instead of tapping first with the tap still loaded from the top face.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x5d4c4ea958cdbf79, 546),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x8b2b15f523f73e7e, 547),
         // Updated in v0.13.0 (line-by-line audited): PR #17 Siemens CYCLE800 _MODE 27, native
         // CYCLE81/83/84 cycles & ASCII comments, plus PR #12 helical pocket/slot entry
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x72d5a27d41acf02b, 373),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0xe8e57e9d28a3c2af, 390),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),

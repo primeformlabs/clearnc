@@ -153,7 +153,7 @@ fn parse_iso_metric_dia(spec: &str) -> Option<f64> {
     (d > 0.0).then_some(d)
 }
 
-fn op_spindle_rpm(prog: &ExpandedProgram, op: &ExpandedOp, tool_name: &str) -> f64 {
+pub(crate) fn op_spindle_rpm(prog: &ExpandedProgram, op: &ExpandedOp, tool_name: &str) -> f64 {
     if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty) {
         if sp.dimension == crate::units::Dimension::SpindleSpeed {
             return sp.value;

@@ -2697,13 +2697,9 @@ fn expand_expected_lathe_events(
         let mut mx: Option<String> = None;
         let mut mz: Option<String> = None;
 
-        let expects_setup_pause = is_combined
-            && s_pos > 0
-            && if setup.g52_shift.is_some() || setup.setup_pause.is_some() {
-                setup.setup_pause.as_deref() != Some("none")
-            } else {
-                is_iso
-            };
+        // Every controller stops between setups unless the setup asked for `pause: none`.
+        let expects_setup_pause =
+            is_combined && s_pos > 0 && setup.setup_pause.as_deref() != Some("none");
         if expects_setup_pause {
             out.push(LatheReplayEvent::Pause { line: 0 });
         }
