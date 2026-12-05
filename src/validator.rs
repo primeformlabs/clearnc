@@ -1279,6 +1279,12 @@ pub(crate) fn infer_lathe_flip_length(
     prev_setup: &ExpandedSetup,
     cur_setup: &ExpandedSetup,
 ) -> Option<f64> {
+    infer_lathe_flip_length_declared(prog, prev_setup, cur_setup)
+        .or_else(|| lathe_flip_length_fallback(prog, prev_setup, cur_setup))
+}
+
+/// Facing allowance (`from_z - to_z`) of the setup's `face` ops, taken off a carried length.
+fn lathe_flip_face_allowance(cur_setup: &ExpandedSetup) -> f64 {
     let mut op2_face_from: Option<f64> = None;
     let mut op2_face_to: Option<f64> = None;
     for step in &cur_setup.steps {
@@ -1293,10 +1299,21 @@ pub(crate) fn infer_lathe_flip_length(
             }
         }
     }
-    let op2_face_alw = match (op2_face_from, op2_face_to) {
+    match (op2_face_from, op2_face_to) {
         (Some(f), Some(t)) if f > t => f - t,
         _ => 0.0,
-    };
+    }
+}
+
+/// The flip length from what the program states: `part_length`, the previous setup's `part_off`,
+/// or this setup's jaw face and grip. `None` when only a guess is left, so a caller that tracks
+/// the carried part (the simulator) can use that before [`lathe_flip_length_fallback`].
+pub(crate) fn infer_lathe_flip_length_declared(
+    prog: &ExpandedProgram,
+    prev_setup: &ExpandedSetup,
+    cur_setup: &ExpandedSetup,
+) -> Option<f64> {
+    let op2_face_alw = lathe_flip_face_allowance(cur_setup);
 
     // 1. Explicit part_length if declared on workholding or stock
     if let Some(pl) = q_val(cur_setup.workholding.get("part_length"), &[Dimension::Length])
@@ -1335,6 +1352,17 @@ pub(crate) fn infer_lathe_flip_length(
         }
     }
 
+    None
+}
+
+/// Last-resort flip length when nothing declares it: the stock length, the previous setup's
+/// workholding envelope, or the bar stick-out.
+pub(crate) fn lathe_flip_length_fallback(
+    prog: &ExpandedProgram,
+    prev_setup: &ExpandedSetup,
+    cur_setup: &ExpandedSetup,
+) -> Option<f64> {
+    let op2_face_alw = lathe_flip_face_allowance(cur_setup);
     // 4. Fallback when no part_off or Op 2 workholding length: declared stock length, prev workholding, or stick_out
     if let Some(sl) = q_val(prog.stock.get("length"), &[Dimension::Length]) {
         if sl > 1e-3 {
@@ -4959,6 +4987,12 @@ fn validate_lathe(
                 }
             }),
         };
+        // A parted part re-chucked with a declared grip_len sits that deep in the jaws, so its jaw
+        // face is known without jaw_face_z. Without this every chuck-jaw check below was skipped.
+        let eff_jaw_face_z_opt = eff_jaw_face_z_opt.or(match (wp_mode, grip_len, carried_stick_out) {
+            (LatheWorkpieceMode::Parted, Some(_), Some(so)) => Some(-so),
+            _ => None,
+        });
         let stock_stick_out = carried_stick_out
             .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
@@ -5822,6 +5856,12 @@ fn validate_lathe(
                                     let z_hi = a.z_mm.max(b.z_mm);
                                     let max_seg_id = a.dia_mm.max(b.dia_mm);
                                     if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia) {
+                                        // On hex bar the wall is thinnest at the flats, not the corners.
+                                        let min_od = if stock_spec.is_hex_bar && stock_spec.has_explicit_size {
+                                            min_od.min(stock_spec.across_flats_mm)
+                                        } else {
+                                            min_od
+                                        };
                                         if max_seg_id >= min_od - 1e-6 {
                                             report.add_error(
                                                 "CNC-L04",

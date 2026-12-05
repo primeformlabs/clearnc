@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use crate::compiler_mill3::PickupMode;
-use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup};
+use crate::expander::{EvalVal, EvaluatedProfile, EvaluatedProfileSeg, ExpandedOp, ExpandedProgram, ExpandedSetup};
 use crate::lathe_path;
 use crate::machines::MachineProfile;
 use crate::motion::{MotionPlan, Move, SetupMotion};
@@ -152,6 +152,39 @@ pub(crate) fn build_turning_envelope_on(
     .ok()
 }
 
+/// The profile with its corner `chamfer` / `fillet` modifiers turned into explicit line and arc
+/// segments, for the finishing paths that walk `segments` vertex by vertex. Without this those
+/// paths cut the sharp corner the modifier was meant to remove.
+fn with_explicit_corners(prof: &EvaluatedProfile) -> EvaluatedProfile {
+    let has_blend = prof.segments.iter().any(|s| {
+        s.chamfer_mm.is_some_and(|c| c > 1e-9) || s.fillet_mm.is_some_and(|f| f > 1e-9)
+    });
+    let segs = lathe_path::explicit(prof);
+    let Some(first) = segs.first().filter(|_| has_blend) else {
+        return prof.clone();
+    };
+    let mut out = Vec::with_capacity(segs.len() + 1);
+    out.push(EvaluatedProfileSeg {
+        dia_mm: first.a.r * 2.0,
+        z_mm: first.a.z,
+        chamfer_mm: None,
+        fillet_mm: None,
+        ..prof.segments[0].clone()
+    });
+    for s in &segs {
+        out.push(EvaluatedProfileSeg {
+            kind: if s.arc.is_some() { "arc" } else { "line" }.into(),
+            dia_mm: s.b.r * 2.0,
+            z_mm: s.b.z,
+            radius_mm: s.arc.map(|(_, r, _)| r),
+            chamfer_mm: None,
+            fillet_mm: None,
+            direction: s.arc.map(|(_, _, cw)| if cw { "cw" } else { "ccw" }.to_string()),
+        });
+    }
+    EvaluatedProfile { segments: out, ..prof.clone() }
+}
+
 /// Compute exact corner-rolled nose-radius compensated OD finish path for `right` (Tip 3),
 /// `left` (Tip 4: mirrored Z offset), and `neutral` (Tip 8: radial-only, zero Z-shift from nose center).
 ///
@@ -286,6 +319,10 @@ pub fn compile_lathe_with_options(
     let mut setups = Vec::new();
     // setup_index -> (work_offset, cumulative_g52_z_mm, Option<(part_off_at_z, blade_width, setup_front_z)>)
     let mut prev_setup_info: HashMap<usize, (String, f64, Option<(f64, f64, f64)>)> = HashMap::new();
+    // setup_index -> (bore dia, full-diameter bore depth from that setup's front face)
+    let mut setup_bores: HashMap<usize, (f64, f64)> = HashMap::new();
+    // A tube or pre-bored bar: `id` and `pre_bore` both name the existing through bore.
+    let stock_bore = q_or(prog.stock.get("id").or_else(|| prog.stock.get("pre_bore")), 0.0);
 
     for setup in &prog.setups {
         let z_zero_mode = resolve_lathe_z_zero(setup);
@@ -414,7 +451,35 @@ pub fn compile_lathe_with_options(
         let mut active_tool: Option<String> = None;
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
         let mut turned_id_profile: Option<&EvaluatedProfile> = None;
-        let mut drilled_bore_dia: f64 = q_or(prog.stock.get("id"), 0.0);
+        // The bore this setup starts with: the stock's own, or one drilled in `from_setup` that
+        // reaches this setup's front face (all of it re-chucked the same way round; flipped, only
+        // if it went right through; on the remaining bar, only the part past the part-off).
+        let carried_bore = from_setup_idx.and_then(|k| {
+            let &(dia, depth) = setup_bores.get(&k)?;
+            let part_off = prev_setup_info.get(&k).and_then(|(_, _, po)| *po);
+            match wp_mode {
+                LatheWorkpieceMode::Stock => None,
+                LatheWorkpieceMode::Parted => {
+                    let part_len = part_off.map(|(at_z, _, fz)| (fz - at_z).abs());
+                    if !flipped {
+                        Some((dia, depth))
+                    } else {
+                        part_len.filter(|&l| depth >= l - 0.01).map(|l| (dia, l))
+                    }
+                }
+                LatheWorkpieceMode::RemainingStock => {
+                    let (at_z, blade_w, fz) = part_off?;
+                    let rest = depth - ((fz - at_z).abs() + blade_w);
+                    (rest > 0.01).then_some((dia, rest))
+                }
+            }
+        });
+        let mut drilled_bore_dia: f64 = stock_bore.max(carried_bore.map_or(0.0, |b| b.0));
+        let mut drilled_bore_depth: f64 = if stock_bore > 0.0 {
+            f64::INFINITY
+        } else {
+            carried_bore.map_or(0.0, |b| b.1)
+        };
         let mut setup_part_off: Option<(f64, f64, f64)> = None;
 
         let build_tool_change_meta = |tname: &str, tf: &HashMap<String, EvalVal>, is_id_op: bool| {
@@ -1110,6 +1175,8 @@ pub fn compile_lathe_with_options(
                     "turn_finish" => {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_od_profile = Some(prof);
+                            let expanded = with_explicit_corners(prof);
+                            let prof = &expanded;
                             let tool_fields = prog.tools.get(&tool_name);
                             let hand = tool_fields
                                 .map(|t| resolve_effective_tool_hand(t, turret, default_mounting))
@@ -1326,6 +1393,8 @@ pub fn compile_lathe_with_options(
                     "bore_finish" => {
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_id_profile = Some(prof);
+                            let expanded = with_explicit_corners(prof);
+                            let prof = &expanded;
                             let comp_mode = resolve_lathe_comp_mode(op, tool);
                             if comp_mode == LatheCompMode::Controller {
                                 if let Some(first) = prof.segments.first() {
@@ -1726,6 +1795,9 @@ pub fn compile_lathe_with_options(
                         } else {
                             depth
                         };
+                        if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
+                            drilled_bore_depth = drilled_bore_depth.max(prog_depth - tip_h);
+                        }
                         let z_bottom = if is_back_datum {
                             front_z - prog_depth
                         } else {
@@ -1950,6 +2022,7 @@ pub fn compile_lathe_with_options(
 
         let cur_cum_z = g52_shift.map(|s| s[2]).unwrap_or(0.0);
         prev_setup_info.insert(setup.index, (work_offset.clone(), cur_cum_z, setup_part_off));
+        setup_bores.insert(setup.index, (drilled_bore_dia, drilled_bore_depth));
 
         setups.push(SetupMotion {
             index: setup.index,
