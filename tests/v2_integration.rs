@@ -314,14 +314,14 @@ fn ast_builder_pretty_printer_roundtrip_compile_and_simulate() {
     // Active G52 shift + start/end cancel
     assert!(nc.contains("G55\nG52 X12.5 Y-4. Z0."));
     assert_eq!(nc.matches("G52 X0. Y0. Z0.").count(), 2);
-    // Decoupled T / H / D
+    // Decoupled T / H / D (combined G00 G43 H.. Z.. after XY positioning)
     assert!(nc.contains("T03 M06 (EM10 D23)"));
-    assert!(nc.contains("G43 H13"));
+    assert!(nc.contains("G00 G43 H13 Z"));
     assert!(nc.contains("T07 M06 (D5)"));
-    assert!(nc.contains("G43 H17"));
-    // Next-tool pre-staging
-    assert!(nc.contains("G43 H13\nT07"));
-    assert!(nc.contains("G43 H17\nT09"));
+    assert!(nc.contains("G00 G43 H17 Z"));
+    // Next-tool pre-staging immediately after tool change
+    assert!(nc.contains("T03 M06 (EM10 D23)\nT07"));
+    assert!(nc.contains("T07 M06 (D5)\nT09"));
     // Datum header comments
     assert!(nc.contains("(G55 ZERO AT FIXED JAW LEFT STOP)"));
     // M80 G04 X dwell

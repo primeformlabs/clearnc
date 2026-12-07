@@ -33,9 +33,11 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x4a14cd438a8addf1, 980),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc9093ebe419a139f, 984),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x850d6dd564e5800e, 995),
+        // Updated in v0.18.8 (audited): 3-axis tool changes now position XY first at Z home and
+        // combine G43 H.. with the Z rapid (`G00 G43 H.. Z..`) to prevent M80/ISO +Z soft-overtravel.
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x114e040c40d4e9fc, 971),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc3bf32242c8a4282, 975),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x86c3d90b67fcdf31, 986),
         // Updated in v0.18.7 (audited): tool numbers now follow top-level `tools { ... }` declaration
         // order (e.g., manifold_5sided's 6th-declared `ch6` is T6 even when executed 3rd).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xf5d72c2d87ad9922, 516),

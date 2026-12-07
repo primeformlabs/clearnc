@@ -293,8 +293,10 @@ pub struct MotionPlan {
 
 impl MotionPlan {
     /// Resolve canonical tool station/pocket and H/D offsets with strict precedence:
-    /// 1. Explicit runtime `tooling_map` override (e.g., Studio Tool Crib / CLI `--tooling`),
-    /// 2. Explicit `station` / `pocket` / `tool_number` / `index` declared on the tool itself,
+    /// 1. Explicit `station` / `pocket` / `tool_number` / `index` declared directly on the tool
+    ///    in the program source (`self.tool_declared_slots`) — always honored over background defaults,
+    /// 2. External `tooling_map` override (e.g., Studio Tool Crib / CLI `--tooling`) for tools
+    ///    without an explicit station/pocket in the program,
     /// 3. 1-based top-level `tools { ... }` declaration order (automatically skipping numbers
     ///    already claimed by explicit assignments so two tools never collide on the same station).
     /// Falls back cleanly to `tools_used` order only for synthetic plans without `tools_declared`.
@@ -305,15 +307,15 @@ impl MotionPlan {
         let mut map = HashMap::new();
         let mut claimed_numbers = std::collections::HashSet::new();
 
-        // First pass: register all explicitly assigned tool numbers (tooling_map > tool_declared_slots).
+        // First pass: register all explicitly assigned tool numbers (program declaration > tooling_map).
         for tname in self.tools_declared.iter().chain(self.tools_used.iter()) {
             if map.contains_key(tname) {
                 continue;
             }
-            if let Some(slot) = tooling_map.and_then(|m| m.get(tname).copied()) {
+            if let Some(slot) = self.tool_declared_slots.get(tname).copied() {
                 claimed_numbers.insert(slot.tool_number);
                 map.insert(tname.clone(), slot);
-            } else if let Some(slot) = self.tool_declared_slots.get(tname).copied() {
+            } else if let Some(slot) = tooling_map.and_then(|m| m.get(tname).copied()) {
                 claimed_numbers.insert(slot.tool_number);
                 map.insert(tname.clone(), slot);
             }

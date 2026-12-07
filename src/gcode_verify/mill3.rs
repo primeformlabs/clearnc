@@ -1271,10 +1271,27 @@ fn replay_and_verify_mill_setup(
             if !is_siemens && !is_okuma {
                 if let Some(h) = pl.h.filter(|&v| v > 0) {
                     h_active = true;
-                    if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events.last_mut() {
+                    if let Some(MillReplayEvent::ToolChange { h: ev_h, .. }) = events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, MillReplayEvent::ToolChange { .. }))
+                    {
                         if ev_h.is_none() {
                             *ev_h = Some(h as usize);
                         }
+                    }
+                    if pl.z.is_none() {
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_standalone_g43_without_z".into(),
+                            program_key: program_key.into(),
+                            gcode_line: line_no,
+                            message: "Standalone G43 H.. without a Z coordinate causes +Z soft-overtravel alarm on Mitsubishi M80 and ISO mills at Z home.".into(),
+                            hint: Some("Position XY first, then combine G43 H<offset> with the Z approach on the same block (e.g. G00 G43 H05 Z30.).".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
                     }
                 } else {
                     issues.push(GcodeVerifyIssue {
@@ -1284,13 +1301,15 @@ fn replay_and_verify_mill_setup(
                         program_key: program_key.into(),
                         gcode_line: line_no,
                         message: "G43 tool length compensation is missing a valid positive H register.".into(),
-                        hint: Some("Emit G43 H<offset> immediately after T<tool> M06.".into()),
+                        hint: Some("Emit G00 G43 H<offset> Z<retract> after XY positioning.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
                 }
             }
-            continue;
+            if pl.x.is_none() && pl.y.is_none() && pl.z.is_none() {
+                continue;
+            }
         }
 
         // Brother Speedio G100 concurrent ATC block
@@ -2509,7 +2528,14 @@ fn replay_and_verify_mill_setup(
             _ => {}
         }
 
-        let expected_events = expand_expected_mill_events(exp, retract_z, slot_map, is_siemens, flip_arcs);
+        let expected_events = expand_expected_mill_events(
+            exp,
+            retract_z,
+            slot_map,
+            is_siemens,
+            !is_siemens && !is_okuma,
+            flip_arcs,
+        );
         max_dev = max_dev.max(compare_mill_events(
             program_key,
             setup_idx,
@@ -2667,6 +2693,7 @@ fn expand_expected_mill_events(
     retract_z: f64,
     slot_map: &HashMap<String, ToolSlot>,
     is_siemens: bool,
+    defer_g43_xy_first: bool,
     flip_arcs: bool,
 ) -> Vec<MillReplayEvent> {
     let mut out = Vec::new();
@@ -2676,8 +2703,14 @@ fn expand_expected_mill_events(
     let mut mx: Option<String> = None;
     let mut my: Option<String> = None;
     let mut mz: Option<String> = None;
+    let mut pending_g43 = false;
+    let mut skip_next_xy = false;
 
-    for mv in &setup.moves {
+    for (mv_idx, mv) in setup.moves.iter().enumerate() {
+        if skip_next_xy {
+            skip_next_xy = false;
+            continue;
+        }
         match mv.kind.as_str() {
             "tool_change" => {
                 let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
@@ -2686,6 +2719,7 @@ fn expand_expected_mill_events(
                 mx = None;
                 my = None;
                 mz = None;
+                pending_g43 = defer_g43_xy_first;
                 out.push(MillReplayEvent::ToolChange {
                     line: mv.source_line,
                     t: slot.tool_number,
@@ -2720,7 +2754,21 @@ fn expand_expected_mill_events(
                 mz = None;
                 let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
                 match cycle {
-                    "on" => out.push(MillReplayEvent::ProbeOn { line: mv.source_line }),
+                    "on" => {
+                        if pending_g43 {
+                            pending_g43 = false;
+                            let z_safe = mv.z.unwrap_or(25.0);
+                            cz = z_safe;
+                            mz = Some(fmt_modal(z_safe));
+                            out.push(MillReplayEvent::Rapid {
+                                line: mv.source_line,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                            });
+                        }
+                        out.push(MillReplayEvent::ProbeOn { line: mv.source_line });
+                    }
                     "off" => {
                         out.push(MillReplayEvent::ProbeOff { line: mv.source_line });
                         if let Some(z) = mv.z {
@@ -2784,6 +2832,51 @@ fn expand_expected_mill_events(
                 out.push(MillReplayEvent::G69Cancel { line: mv.source_line });
             }
             "rapid" => {
+                if pending_g43 && mv.z.is_some() && mv.x.is_none() && mv.y.is_none() {
+                    if let Some(next_mv) = setup.moves.get(mv_idx + 1) {
+                        if next_mv.kind == "rapid"
+                            && next_mv.z.is_none()
+                            && (next_mv.x.is_some() || next_mv.y.is_some())
+                            && next_mv.step_index == mv.step_index
+                            && next_mv.step_title == mv.step_title
+                        {
+                            cx = next_mv.x.unwrap_or(cx);
+                            cy = next_mv.y.unwrap_or(cy);
+                            if let Some(x) = next_mv.x { mx = Some(fmt_modal(x)); }
+                            if let Some(y) = next_mv.y { my = Some(fmt_modal(y)); }
+                            out.push(MillReplayEvent::Rapid {
+                                line: next_mv.source_line,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                            });
+                            cz = mv.z.unwrap_or(cz);
+                            mz = mv.z.map(fmt_modal);
+                            out.push(MillReplayEvent::Rapid {
+                                line: mv.source_line,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                            });
+                            pending_g43 = false;
+                            skip_next_xy = true;
+                            continue;
+                        }
+                    }
+                    cz = mv.z.unwrap_or(cz);
+                    mz = mv.z.map(fmt_modal);
+                    out.push(MillReplayEvent::Rapid {
+                        line: mv.source_line,
+                        x: cx,
+                        y: cy,
+                        z: cz,
+                    });
+                    pending_g43 = false;
+                    continue;
+                }
+                if pending_g43 && mv.z.is_some() {
+                    pending_g43 = false;
+                }
                 let fx = mv.x.map(fmt_modal);
                 let fy = mv.y.map(fmt_modal);
                 let fz = mv.z.map(fmt_modal);

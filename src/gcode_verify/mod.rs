@@ -591,7 +591,7 @@ mod tests {
             crate::post_mill3::post_mill3(&plan, "mitsubishi_m80", None, 1001).unwrap();
 
         let mut no_g43 = nc_map.clone();
-        no_g43.insert("setup_1".into(), nc_map["setup_1"].replacen("G43 H01\n", "", 1));
+        no_g43.insert("setup_1".into(), nc_map["setup_1"].replacen("G43 H01 ", "", 1));
         let rep = verify_mill_gcode(
             &opt_prog,
             &plan,
@@ -602,6 +602,27 @@ mod tests {
         );
         assert!(!rep.ok);
         assert!(rep.issues.iter().any(|i| i.code == "CNC-GC02" && i.message.contains("G43")));
+
+        // 1b. Standalone G43 H01 without Z coordinate at Z home MUST be rejected (M80 soft-overtravel)
+        let mut standalone_g43 = nc_map.clone();
+        standalone_g43.insert(
+            "setup_1".into(),
+            nc_map["setup_1"].replacen("G00 G43 H01 Z", "G43 H01\nG00 Z", 1),
+        );
+        let rep_sa = verify_mill_gcode(
+            &opt_prog,
+            &plan,
+            &CompiledGcode::Setups(standalone_g43),
+            "mitsubishi_m80",
+            None,
+            SimResolution::Standard,
+        );
+        assert!(!rep_sa.ok);
+        assert!(
+            rep_sa.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_standalone_g43_without_z"),
+            "Expected standalone G43 rejection, got: {:?}",
+            rep_sa.issues
+        );
 
         // 2. Missing G69 cancel on G68 program
         let g68_src = read_example("curved_arm_two_hole_g68_mill3.cnc");

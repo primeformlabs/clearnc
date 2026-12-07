@@ -580,6 +580,25 @@ export function sanitizeSetupPresets(raw = {}) {
 }
 
 /**
+ * Extract all declared `tool <ident> {` or `tool "<name>" {` logical tool names from ClearNC source text,
+ * along with whether each declaration specifies an explicit `station`/`pocket`/`tool_number`/`index`.
+ */
+function extractDeclaredToolSlotPresence(source) {
+  const explicitSet = new Set();
+  const text = String(source || '');
+  const re = /\btool\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*\{([^}]*)\}/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const name = (m[1] || m[2] || '').trim();
+    const body = m[3] || '';
+    if (name && /\b(?:station|pocket|tool_number|index)\s*:/.test(body)) {
+      explicitSet.add(name);
+    }
+  }
+  return explicitSet;
+}
+
+/**
  * Extract all declared `tool <ident> {` or `tool "<name>" {` logical tool names from ClearNC source text.
  */
 export function extractDeclaredToolNames(source) {
@@ -605,6 +624,8 @@ export function extractDeclaredToolNames(source) {
  * Returns `null` if the crib has offset mapping disabled or contains no tools.
  * Maps each tool's `assembly_id` (and case-insensitive / slug-matched names found in
  * `source` when provided) to `{ tool_number, length_offset_number, diameter_offset_number }`.
+ * Tools that declare an explicit `station`/`pocket`/`tool_number`/`index` in `source` are
+ * never overwritten by fuzzy Tool Crib defaults.
  *
  * @param {object|null} crib
  * @param {string} [source='']
@@ -616,6 +637,7 @@ export function buildToolOffsetsMap(crib, source = '') {
   }
 
   const isLathe = isLatheFlavor(crib.flavor);
+  const explicitInSource = source ? extractDeclaredToolSlotPresence(source) : new Set();
   const byExact = new Map();
   const byNorm = new Map();
   const offsets = {};
@@ -634,16 +656,19 @@ export function buildToolOffsetsMap(crib, source = '') {
     if (!isLathe) {
       slot.diameter_offset_number = Math.max(1, Math.round(Number(raw.diameter_offset_number ?? tNum)));
     }
-    offsets[id] = slot;
+    if (!explicitInSource.has(id)) {
+      offsets[id] = slot;
+    }
     byExact.set(id, slot);
     const nk = normKey(id);
     if (nk && !byNorm.has(nk)) byNorm.set(nk, slot);
   }
 
   // Also bind exact/normalized matches for `tool "..."` declarations in the active source
+  // (skipping tools that already declare an explicit station/pocket/index in the program)
   if (source) {
     for (const toolName of extractDeclaredToolNames(source)) {
-      if (byExact.has(toolName)) continue;
+      if (explicitInSource.has(toolName) || byExact.has(toolName)) continue;
       const nk = normKey(toolName);
       if (nk && byNorm.has(nk)) {
         offsets[toolName] = { ...byNorm.get(nk) };

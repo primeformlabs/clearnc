@@ -432,6 +432,7 @@ fn compile_expanded(
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
+            validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,
@@ -557,6 +558,7 @@ fn compile_expanded(
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
+            validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,
@@ -670,6 +672,7 @@ fn compile_expanded(
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_mill5::compile_mill5_with_pickup_mode(&optimized, mode);
+            validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,
@@ -781,6 +784,7 @@ fn compile_expanded(
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_millturn::compile_millturn_with_options(&optimized, mode);
+            validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let health = Some(process_health::evaluate_process_health(
                 &optimized,

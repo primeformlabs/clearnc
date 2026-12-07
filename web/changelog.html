@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.7" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.8" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.7</span>
+        <span class="brand-tag">v0.18.8</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.7
+            Release Notes &middot; ClearNC v0.18.8
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 29 of 29 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 30 of 30 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.18.7 (LATEST): Explicit Tool Station/Pocket & Declaration-Order Numbering ===== -->
-          <article id="v0.18.7" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.8 (LATEST): Safe Combined G43 Z Approach & Resolved Duplicate-Tool Guard ===== -->
+          <article id="v0.18.8" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.8" target="_blank" rel="noopener noreferrer">v0.18.8</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; M80 Tool-Change &amp; Pocket Safety</span>
+                  <h2>Safe XY-First Combined G43 Z-Approach &amp; Final Tool-Pocket Conflict Guard</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Eliminated Mitsubishi M80 Soft-Overtravel Alarm on Tool Change:</strong> 3-axis milling tool changes now position XY first while Z remains safely at machine home, then combine tool-length compensation with the Z clearance rapid on the same block (<code>G00 G43 H.. Z..</code>) before turning coolant on&mdash;preventing <code>M01 S/W stroke end axis exists</code> alarms triggered by standalone <code>G43 H..</code> at +Z home.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Explicit Program Pockets Always Win Over Background Tool Crib Defaults:</strong> Explicit <code>pocket</code> / <code>station</code> / <code>index</code> numbers declared on a tool now take strict precedence over Studio&rsquo;s background default Tool Crib fuzzy matches, preventing two different tools (such as <code>em_4</code> and <code>em_6</code>) from colliding on the same pocket.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Final Resolved Tool Table Validation &amp; Standalone-G43 Guard:</strong> Added end-to-end <code>CNC-T13</code> validation on the final merged tool table after Tool Crib overrides and a G-code verifier rule rejecting standalone <code>G43 H..</code> blocks without a Z coordinate.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.7: Explicit Tool Station/Pocket & Declaration-Order Numbering ===== -->
+          <article id="v0.18.7" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.7" target="_blank" rel="noopener noreferrer">v0.18.7</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
@@ -138,7 +166,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Tool Numbering</span>
+                  <span class="release-kicker">Shop-Floor Tool Numbering</span>
                   <h2>Explicit Tool Station/Pocket Numbers &amp; Declaration-Order Consistency</h2>
                 </div>
               </div>

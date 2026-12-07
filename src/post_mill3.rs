@@ -561,6 +561,9 @@ pub fn post_mill3_with_options(
         let mut tsc_pre_emitted = false;
         let mut spindle_running = false;
         let mut spindle_needs_restart = false;
+        let mut pending_g43_h: Option<usize> = None;
+        let mut pending_flood_after_g43 = false;
+        let mut skip_next_xy_rapid = false;
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
             if mv.op_kind != "setup_end" {
@@ -603,6 +606,11 @@ pub fn post_mill3_with_options(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+
+            if skip_next_xy_rapid {
+                skip_next_xy_rapid = false;
+                continue;
             }
 
             // Consume paired Siemens MCALL hole cycle triggered by its preceding XY rapid
@@ -722,6 +730,8 @@ pub fn post_mill3_with_options(
                         lines.push("G53".into());
                     }
                     emit_safe_home(&mut lines, safe_home_style, true);
+                    pending_g43_h = None;
+                    pending_flood_after_g43 = false;
                     if is_siemens {
                         lines.push(format!("T{pk} M6 ; {}", comment(tn)));
                         lines.push("D1".into());
@@ -730,14 +740,14 @@ pub fn post_mill3_with_options(
                         lines.push(format!("G56 H{h_num:02}"));
                     } else if is_brother {
                         lines.push(format!("M06 T{pk:02} ({})", comment(tn)));
-                        lines.push(format!("G43 H{h_num:02}"));
+                        pending_g43_h = Some(h_num);
                     } else {
                         if opts.emit_diameter_offset_comment && d_num != pk {
                             lines.push(format!("T{pk:02} M06 ({} D{d_num:02})", comment(tn)));
                         } else {
                             lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         }
-                        lines.push(format!("G43 H{h_num:02}"));
+                        pending_g43_h = Some(h_num);
                     }
                     has_active_tool = true;
                     if prestage_next {
@@ -843,8 +853,12 @@ pub fn post_mill3_with_options(
                             }
                         }
                         _ => {
-                            lines.push("M08".into());
-                            flood_active = true;
+                            if pending_g43_h.is_some() {
+                                pending_flood_after_g43 = true;
+                            } else {
+                                lines.push("M08".into());
+                                flood_active = true;
+                            }
                         }
                     }
                 }
@@ -1054,6 +1068,13 @@ pub fn post_mill3_with_options(
                         .unwrap_or_else(|| wo_num.saturating_sub(53).clamp(1, 6));
                     match cycle {
                         "on" => {
+                            if let Some(h) = pending_g43_h.take() {
+                                let z_safe = mv.z.unwrap_or(25.0);
+                                let fz = fmt_num(z_safe);
+                                lines.push(format!("G00 G43 H{h:02} Z{fz}"));
+                                modal.g_mode = Some(0);
+                                modal.z = Some(fz);
+                            }
                             lines.push(fmt_inline_comment(is_siemens, "G65 P9832", "RENISHAW PROBE ON"));
                         }
                         "protected" | "protected_xy" => {
@@ -1301,6 +1322,83 @@ pub fn post_mill3_with_options(
                     modal.reset();
                 }
                 "rapid" => {
+                    if let Some(h) = pending_g43_h {
+                        // Standard crash-safe VMC startup after tool change at Z home:
+                        // position XY FIRST while Z is at machine home, then combine G43 H.. with
+                        // the Z rapid on the same block (prevents +Z soft-overtravel alarm on
+                        // Mitsubishi M80 / ISO mills from standalone G43 H.. at Z home), then M08.
+                        if mv.z.is_some() && mv.x.is_none() && mv.y.is_none() {
+                            if let Some(next_mv) = setup.moves.get(mv_idx + 1) {
+                                if next_mv.kind == "rapid"
+                                    && next_mv.z.is_none()
+                                    && (next_mv.x.is_some() || next_mv.y.is_some())
+                                    && next_mv.step_index == mv.step_index
+                                    && next_mv.step_title == mv.step_title
+                                {
+                                    let nfx = next_mv.x.map(fmt_num);
+                                    let nfy = next_mv.y.map(fmt_num);
+                                    let mut xy_w: Vec<String> = vec!["G00".to_string()];
+                                    if let Some(ref s) = nfx {
+                                        xy_w.push(format!("X{s}"));
+                                        modal.x = Some(s.clone());
+                                    }
+                                    if let Some(ref s) = nfy {
+                                        xy_w.push(format!("Y{s}"));
+                                        modal.y = Some(s.clone());
+                                    }
+                                    modal.g_mode = Some(0);
+                                    lines.push(xy_w.join(" "));
+
+                                    let fz = fmt_num(mv.z.unwrap());
+                                    lines.push(format!("G00 G43 H{h:02} Z{fz}"));
+                                    modal.z = Some(fz);
+                                    pending_g43_h = None;
+                                    if pending_flood_after_g43 {
+                                        lines.push("M08".into());
+                                        flood_active = true;
+                                        pending_flood_after_g43 = false;
+                                    }
+                                    skip_next_xy_rapid = true;
+                                    continue;
+                                }
+                            }
+                            let fz = fmt_num(mv.z.unwrap());
+                            lines.push(format!("G00 G43 H{h:02} Z{fz}"));
+                            modal.g_mode = Some(0);
+                            modal.z = Some(fz);
+                            pending_g43_h = None;
+                            if pending_flood_after_g43 {
+                                lines.push("M08".into());
+                                flood_active = true;
+                                pending_flood_after_g43 = false;
+                            }
+                            continue;
+                        } else if mv.z.is_some() {
+                            let fx = mv.x.map(fmt_num);
+                            let fy = mv.y.map(fmt_num);
+                            let fz = fmt_num(mv.z.unwrap());
+                            let mut w = vec!["G00".to_string(), "G43".to_string(), format!("H{h:02}")];
+                            if let Some(ref s) = fx {
+                                w.push(format!("X{s}"));
+                                modal.x = Some(s.clone());
+                            }
+                            if let Some(ref s) = fy {
+                                w.push(format!("Y{s}"));
+                                modal.y = Some(s.clone());
+                            }
+                            w.push(format!("Z{fz}"));
+                            modal.g_mode = Some(0);
+                            modal.z = Some(fz);
+                            lines.push(w.join(" "));
+                            pending_g43_h = None;
+                            if pending_flood_after_g43 {
+                                lines.push("M08".into());
+                                flood_active = true;
+                                pending_flood_after_g43 = false;
+                            }
+                            continue;
+                        }
+                    }
                     let fx = mv.x.map(fmt_num);
                     let fy = mv.y.map(fmt_num);
                     let fz = mv.z.map(fmt_num);
@@ -1766,9 +1864,7 @@ fn emit_soft_jaw_subprogram(
     lines.push("G91 G28 Z0.".into());
     lines.push("G90".into());
     lines.push(format!("T{t_num:02} M06 ({})", comment(tname)));
-    lines.push(format!("G43 H{h_num:02}"));
     lines.push(format!("S{} M03", sj.spindle_rpm.round() as i64));
-    lines.push("M08".into());
 
     if !sj.pocket_points.is_empty() {
         let mut z_cur = 0.0;
@@ -1779,8 +1875,9 @@ fn emit_soft_jaw_subprogram(
             let z_next = (z_cur - step_down).max(z_bot);
             let p0 = sj.pocket_points[0];
             if first_pass {
-                lines.push(format!("G00 Z{}", fmt_num(sj.retract_z_mm)));
                 lines.push(format!("G00 X{} Y{}", fmt_num(p0.0), fmt_num(p0.1)));
+                lines.push(format!("G00 G43 H{h_num:02} Z{}", fmt_num(sj.retract_z_mm)));
+                lines.push("M08".into());
                 first_pass = false;
             }
             lines.push(format!("G00 Z{}", fmt_num(z_cur + sj.clearance_z_mm)));

@@ -10365,3 +10365,40 @@ fn validate_millturn(
         }
     }
 }
+
+/// Defense-in-depth validation on the **final resolved** tool station/pocket map (after merging
+/// program declarations, external Tool Crib / CLI `tooling_map` overrides, and fallbacks).
+/// Guarantees two distinct tools can never silently emit the same `T<num>` / `H<off>` pair.
+pub fn validate_resolved_tool_slots(
+    plan: &crate::motion::MotionPlan,
+    tooling_map: Option<&crate::motion::ToolingMap>,
+    report: &mut ValidationReport,
+) {
+    let slot_map = plan.resolve_tool_slot_map(tooling_map);
+    let mut seen: HashMap<(usize, usize), String> = HashMap::new();
+    let mut ordered_tools: Vec<&String> = Vec::new();
+    for tn in plan.tools_declared.iter().chain(plan.tools_used.iter()) {
+        if !ordered_tools.contains(&tn) && plan.tools_used.contains(tn) {
+            ordered_tools.push(tn);
+        }
+    }
+    for tname in ordered_tools {
+        if let Some(slot) = slot_map.get(tname) {
+            let key = (slot.tool_number, slot.h_offset());
+            if let Some(prev_tool) = seen.insert(key, tname.clone()) {
+                report.add_error(
+                    "CNC-T13",
+                    "duplicate_tool_station",
+                    format!(
+                        "Tools '{prev_tool}' and '{tname}' both resolved to station/pocket T{:02} with offset {:02} (check tool declarations and active Tool Crib mappings).",
+                        key.0, key.1
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Assign each tool a unique station/pocket number in `tools { ... }` or update conflicting Tool Crib pocket assignments."),
+                );
+            }
+        }
+    }
+}

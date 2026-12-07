@@ -625,3 +625,93 @@ setup "Op 1" {
     assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "conflicting_tool_number"), "missing conflicting_tool_number:\n{}", rep.format_human());
     assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "invalid_tool_number"), "missing invalid_tool_number:\n{}", rep.format_human());
 }
+
+#[test]
+fn m80_bug_report_g43_combines_with_z_after_xy_and_explicit_pockets_beat_default_crib_and_catch_duplicates() {
+    use std::collections::HashMap;
+    use clearnc::{compile_program_with_config, CompileOptions, ToolSlot};
+
+    // Bug 1 + Bug 2A: M80 program with spot_10 (pocket 5), em_4 (pocket 4), em_6 (pocket 6)
+    // compiled while a background Tool Crib tries to map em_6 -> T04 H04 D04 (default EM-6 pocket 4).
+    let src = r#"
+program "M80_Bug_Report_Repro" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (100mm, 100mm, 20mm) }
+tools {
+  tool em_4    { pocket: 4, type: flat_end_mill, dia: 4mm, flutes: 3, flute_len: 12mm, reach: 20mm, center_cutting: true, comp_mode: wear }
+  tool spot_10 { pocket: 5, type: spot_drill,    dia: 10mm, flute_len: 20mm, reach: 30mm }
+  tool em_6    { pocket: 6, type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 16mm, reach: 25mm, center_cutting: true, comp_mode: wear }
+}
+contour p4 { rect center: (-20mm, 0mm), size: (20mm, 20mm), corner_rad: 3mm }
+contour p6 { rect center: (20mm, 0mm),  size: (24mm, 24mm), corner_rad: 4mm }
+points hole_pt { (0mm, 35mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm }
+  step "Spot" {
+    spot_drill { tool: spot_10, at: hole_pt, depth: 2.0mm, speed: 1830 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Profile EM4" {
+    profile_inside { tool: em_4, contour: p4, z_bottom: -4mm, step_down: 2mm, speed: 8000 rpm, feed: 600 mm/min, coolant: flood }
+  }
+  step "Profile EM6" {
+    profile_inside { tool: em_6, contour: p6, z_bottom: -4mm, step_down: 2mm, speed: 7000 rpm, feed: 700 mm/min, coolant: flood }
+  }
+}
+"#;
+    let mut crib_map: HashMap<String, ToolSlot> = HashMap::new();
+    // Simulate Studio's default Tool Crib matching em_6 -> EM-6 (pocket 4)!
+    crib_map.insert("em_6".into(), ToolSlot::simple(4));
+
+    let mut opts = CompileOptions::default();
+    opts.controller = Some("mitsubishi_m80".into());
+    opts.tooling_map = Some(crib_map);
+    opts.optimize_tool_changes = Some(false);
+    let res = compile_program_with_config(src, &opts);
+    assert!(res.ok, "M80 repro compile failed:\n{}", res.validation.format_human());
+    assert!(res.gcode_verification.as_ref().unwrap().ok, "gcode verify failed: {:?}", res.gcode_verification);
+
+    let nc = match res.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+
+    // Bug 1 check: exact M80-safe sequence (XY first, then combined G00 G43 H05 Z30., then M08)
+    assert!(
+        nc.contains("T05 M06 (SPOT_10)\nS1830 M03\nG00 X0. Y35.\nG00 G43 H05 Z30.\nM08"),
+        "Expected M80-safe XY-first + combined G00 G43 H05 Z30. sequence:\n{nc}"
+    );
+    // Never any standalone G43 H.. line without Z!
+    for line in nc.lines() {
+        let code = line.split('(').next().unwrap_or("").trim();
+        if code.contains("G43") {
+            assert!(code.contains('Z'), "Found unsafe standalone G43 without Z: {line}");
+        }
+    }
+
+    // Bug 2A check: explicit pocket: 6 on em_6 MUST beat background crib T04 -> T04 for em_4, T06 for em_6!
+    assert!(nc.contains("T04 M06 (EM_4)") && nc.contains("G00 G43 H04 Z30.") && nc.contains("G41 D04"), "em_4 must keep T04/H04/D04:\n{nc}");
+    assert!(nc.contains("T06 M06 (EM_6)") && nc.contains("G00 G43 H06 Z30.") && nc.contains("G41 D06"), "em_6 explicit pocket 6 must win over crib T04:\n{nc}");
+
+    // Bug 2B check: if tools have NO explicit pocket in source and external tooling_map maps BOTH em_4 and em_6 to T04,
+    // final resolved validation MUST reject with CNC-T13 duplicate_tool_station!
+    let unnumbered_src = src.replace("pocket: 4, ", "").replace("pocket: 6, ", "");
+    let mut colliding_crib: HashMap<String, ToolSlot> = HashMap::new();
+    colliding_crib.insert("em_4".into(), ToolSlot::simple(4));
+    colliding_crib.insert("em_6".into(), ToolSlot::simple(4));
+    let mut bad_opts = CompileOptions::default();
+    bad_opts.controller = Some("mitsubishi_m80".into());
+    bad_opts.tooling_map = Some(colliding_crib);
+    bad_opts.optimize_tool_changes = Some(false);
+    let bad_res = compile_program_with_config(&unnumbered_src, &bad_opts);
+    assert!(!bad_res.ok, "Colliding tooling_map T04 for em_4 & em_6 MUST fail with CNC-T13!");
+    assert!(
+        bad_res.validation.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "duplicate_tool_station"),
+        "Expected CNC-T13 duplicate_tool_station, got:\n{}",
+        bad_res.validation.format_human()
+    );
+}
