@@ -687,3 +687,348 @@ setup "Op 1" {
         rep_anc.format_human()
     );
 }
+
+#[test]
+fn op2_two_slots_and_parallels_z_all_pickup_modes() {
+    let src = r#"clearnc v1
+program "Two_Slots_Parallels_Plate" {
+  flavor: mill_3axis
+  units: metric
+  material: "304SS"
+}
+stock { form: block, size: (180mm, 140mm, 13mm) }
+tools {
+  tool face50   { type: face_mill,     dia: 50mm, flutes: 4, flute_len: 10mm, reach: 35mm }
+  tool em10     { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 25mm, reach: 35mm }
+  tool em8      { type: flat_end_mill, dia: 8mm,  flutes: 4, flute_len: 22mm, reach: 32mm }
+  tool probe_3d { type: touch_probe,   dia: 6mm,  reach: 50mm }
+}
+contour outer_rect { rect center: (0mm, 0mm), size: (180mm, 140mm), corner_rad: 2mm }
+contour slot_l     { slot center: (-60mm, 0mm), length: 40mm, width: 10mm, angle: 90deg }
+contour slot_r     { slot center: (60mm, 0mm),  length: 40mm, width: 10mm, angle: 90deg }
+
+setup "Op 1 - Top Half & Thru Slots" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -7.5mm, parallels_top_z: -12.5mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+
+  step "Face Top" {
+    face_mill { tool: face50, from_z: 0.5mm, to_z: 0mm, step_down: 0.5mm, step_over: 70%, speed: 1200 rpm, feed: 350 mm/min, coolant: flood }
+  }
+  step "Profile Upper Half" {
+    profile_outside { tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -6.5mm, step_down: 3.25mm, speed: 2200 rpm, feed: 300 mm/min, coolant: flood }
+  }
+  step "Mill Thru Slots" {
+    slot { tool: em8, contour: slot_l, z_top: 0mm, z_bottom: -12.4mm, step_down: 3.1mm, entry: ramp(angle: 2deg), speed: 2400 rpm, feed: 250 mm/min, coolant: flood, datum_tag: "D_SLOT_L" }
+    slot { tool: em8, contour: slot_r, z_top: 0mm, z_bottom: -12.4mm, step_down: 3.1mm, entry: ramp(angle: 2deg), speed: 2400 rpm, feed: 250 mm/min, coolant: flood, datum_tag: "D_SLOT_R" }
+  }
+}
+
+setup "Op 2 - Flipped On Parallels" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", jaw_top_z: -7.5mm, parallels_top_z: -12mm }
+  datum { work_offset: "G55", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+
+  step "Locate G55 via Two Thru-Slots & Parallels Z" {
+    locate_datum {
+      work_offset: "G55"
+      xy:          two_slots(datum_a: "D_SLOT_L", datum_b: "D_SLOT_R", origin: midpoint, tol: 0.05mm)
+      rotation:    fixed_jaw()
+      z:           parallels(height: 12mm)
+      probe_tool:  probe_3d
+    }
+  }
+  step "Deck Carrier Tab To Finished Thickness" {
+    face_mill { tool: face50, from_z: 0.5mm, to_z: 0mm, step_down: 0.5mm, step_over: 70%, speed: 1200 rpm, feed: 350 mm/min, coolant: flood }
+  }
+  step "Finish Lower Outer Walls" {
+    profile_outside { tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -6.5mm, step_down: 3.25mm, speed: 2200 rpm, feed: 300 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    for mode in ["manual", "guided_macro", "probe"] {
+        let res = compile_program_with_pickup_mode(
+            src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(3701),
+            Some(false),
+            Some("standard"),
+            Some(false),
+            Some(mode),
+        );
+        assert!(
+            res.ok,
+            "two_slots + parallels mode='{mode}' failed:\n{}\ngv={:?}",
+            res.validation.format_human(),
+            res.gcode_verification.as_ref().map(|g| &g.issues)
+        );
+        assert_eq!(
+            res.simulation.as_ref().unwrap().collision_count,
+            0,
+            "two_slots + parallels mode='{mode}' had simulation collisions: {:?}",
+            res.simulation.as_ref().unwrap().collisions
+        );
+        let nc = gcode_text(res.gcode.as_ref().unwrap());
+        match mode {
+            "manual" => {
+                assert!(nc.contains("M00"), "manual mode must emit M00 pause");
+                assert!(nc.contains("D_SLOT_L") && nc.contains("D_SLOT_R"), "manual note should mention both slots:\n{nc}");
+            }
+            "guided_macro" => {
+                assert!(nc.contains("G10 L2 P2"), "guided_macro must write G55 via G10 L2 P2:\n{nc}");
+                assert!(nc.contains("#5021") && nc.contains("#5022") && nc.contains("#5023+12."), "guided_macro must capture machine XYZ + part height from parallels:\n{nc}");
+            }
+            "probe" => {
+                assert!(nc.contains("G65 P9832"), "probe mode must enable probe");
+                assert!(nc.contains("G65 P9812"), "probe mode must run P9812 slot cycles");
+                assert!(nc.contains("G10 L2 P2"), "two_slots probe must write midpoint via G10 L2 P2");
+                assert!(nc.contains("G65 P9811 Z-12."), "parallels z probe must touch parallels top Z-12.");
+                assert!(nc.contains("G65 P9833"), "probe mode must turn off probe");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn op1_selective_non_jaw_sides_and_op2_x_web_and_end_wall_all_modes() {
+    for xy_spec in [
+        r#"x_web(datum: "D_X_ENDS", w: 178mm, y_wall: fixed_jaw, tol: 0.05mm)"#,
+        r#"end_wall(datum: "D_X_ENDS", side: left, y_wall: fixed_jaw, tol: 0.05mm)"#,
+    ] {
+        let src = format!(
+            r#"clearnc v1
+program "Plate_No_Through_Features" {{
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}}
+stock {{ form: block, size: (182mm, 142mm, 13mm) }}
+tools {{
+  tool face50   {{ type: face_mill,     dia: 50mm, flutes: 4, flute_len: 10mm, reach: 35mm }}
+  tool em10     {{ type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm }}
+  tool probe_3d {{ type: touch_probe,   dia: 6mm,  reach: 50mm }}
+}}
+contour outer_rect {{ rect center: (0mm, 0mm), size: (178mm, 138mm) }}
+
+setup "Op 1 - Half Depth + Full X-Ends" (axis: +Z) {{
+  workholding {{ type: vise, jaw_top_z: -7.5mm, parallels_top_z: -12.5mm }}
+  datum {{ work_offset: "G54", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }}
+  safety {{ retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }}
+
+  step "Face Top" {{
+    face_mill {{ tool: face50, from_z: 0.5mm, to_z: 0mm, step_down: 0.5mm, step_over: 70%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }}
+  }}
+  step "Profile All 4 Sides Upper Half" {{
+    profile_outside {{ tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -6.5mm, step_down: 3.25mm, speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }}
+  }}
+  step "Full-Depth Non-Jaw X Ends" {{
+    profile_outside {{ tool: em10, contour: outer_rect, sides: x_ends, z_top: -6.5mm, z_bottom: -12.2mm, step_down: 2.85mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood, datum_tag: "D_X_ENDS" }}
+  }}
+}}
+
+setup "Op 2 - Flipped Locate Off X-Ends & Fixed Jaw" (axis: -Z) {{
+  workholding {{ type: vise, from_setup: 1, flip: "180deg_about_x", jaw_top_z: -7.5mm, parallels_top_z: -12mm }}
+  datum {{ work_offset: "G55", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }}
+  safety {{ retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }}
+
+  step "Deck Carrier Tab" {{
+    face_mill {{ tool: face50, from_z: 0.5mm, to_z: 0mm, step_down: 0.5mm, step_over: 70%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }}
+  }}
+  step "Locate G55 Off Full-Depth X Ends & Fixed Jaw" {{
+    locate_datum {{
+      work_offset: "G55"
+      xy:          {xy_spec}
+      rotation:    fixed_jaw()
+      z:           parallels(height: 12mm)
+      probe_tool:  probe_3d
+    }}
+  }}
+  step "Finish Lower Outer Walls" {{
+    profile_outside {{ tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -6.5mm, step_down: 3.25mm, speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }}
+  }}
+}}
+"#
+        );
+
+        for mode in ["manual", "guided_macro", "probe"] {
+            let res = compile_program_with_pickup_mode(
+                &src,
+                Some("mitsubishi_m80"),
+                None,
+                Some(3702),
+                Some(false),
+                Some("standard"),
+                Some(false),
+                Some(mode),
+            );
+            assert!(
+                res.ok,
+                "xy='{xy_spec}' mode='{mode}' failed:\n{}\ngv={:?}",
+                res.validation.format_human(),
+                res.gcode_verification.as_ref().map(|g| &g.issues)
+            );
+            assert_eq!(
+                res.simulation.as_ref().unwrap().collision_count,
+                0,
+                "xy='{xy_spec}' mode='{mode}' had collisions: {:?}",
+                res.simulation.as_ref().unwrap().collisions
+            );
+            let nc = gcode_text(res.gcode.as_ref().unwrap());
+            if mode == "probe" {
+                assert!(nc.contains("G65 P9811 Z-12."), "parallels Z probe missing for {xy_spec}:\n{nc}");
+                if xy_spec.starts_with("x_web") {
+                    assert!(nc.contains("G65 P9812 X178."), "x_web must probe X web via P9812:\n{nc}");
+                    assert!(nc.contains("G65 P9811 Y"), "x_web must probe fixed jaw Y via P9811:\n{nc}");
+                } else {
+                    assert!(nc.contains("G65 P9811 X"), "end_wall must probe X wall via P9811:\n{nc}");
+                    assert!(nc.contains("G65 P9811 Y"), "end_wall must probe fixed jaw Y via P9811:\n{nc}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn op2_datum_and_parallels_validator_guardrails() {
+    // 1. Half-depth Op 1 + Op 2 rect_web -> CNC-M13 rect_web_on_unmachined_op2_wall
+    //    AND Op 2 vise z_zero: stock_top on carrier tab -> CNC-M15 warning op2_z_zero_on_raw_carrier_tab
+    let bad_rect_web_and_z0 = r#"clearnc v1
+program "Guardrail_RectWeb_Z0" { flavor: mill_3axis, units: metric, material: "6061-T6" }
+stock { form: block, size: (120mm, 80mm, 13mm) }
+tools {
+  tool face50 { type: face_mill, dia: 50mm, flutes: 4, flute_len: 10mm, reach: 35mm }
+  tool em10   { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 35mm }
+}
+contour outer_rect { rect center: (0mm, 0mm), size: (118mm, 78mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -7.5mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Face" { face_mill { tool: face50, from_z: 0mm, to_z: -0.5mm, step_down: 0.5mm, step_over: 70%, speed: 3000 rpm, feed: 800 mm/min, coolant: flood } }
+  step "Half Outer" { profile_outside { tool: em10, contour: outer_rect, z_top: -0.5mm, z_bottom: -7.0mm, step_down: 3.25mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood } }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", jaw_top_z: -7.5mm }
+  datum { work_offset: "G55", x_zero: center, y_zero: center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Face" { face_mill { tool: face50, from_z: 0mm, to_z: -0.5mm, step_down: 0.5mm, step_over: 70%, speed: 3000 rpm, feed: 800 mm/min, coolant: flood } }
+  step "Bad Rect Web" {
+    locate_datum { work_offset: "G55", xy: rect_web(w: 118mm, h: 78mm), rotation: fixed_jaw(), z: surface(z: 0mm) }
+  }
+}
+"#;
+    let (rep1, _) = validate_source(bad_rect_web_and_z0);
+    assert!(
+        rep1.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "CNC-M13" && d.rule == "rect_web_on_unmachined_op2_wall"),
+        "Expected CNC-M13 rect_web_on_unmachined_op2_wall, got:\n{}",
+        rep1.format_human()
+    );
+    assert!(
+        rep1.diagnostics.iter().any(|d| d.severity == Severity::Warning && d.code == "CNC-M15" && d.rule == "op2_z_zero_on_raw_carrier_tab"),
+        "Expected CNC-M15 op2_z_zero_on_raw_carrier_tab warning, got:\n{}",
+        rep1.format_human()
+    );
+
+    // 2. Half-depth Op 1 without sides: x_ends + Op 2 x_web -> CNC-M13 end_wall_not_full_depth
+    let bad_x_web = r#"clearnc v1
+program "Guardrail_XWeb" { flavor: mill_3axis, units: metric, material: "6061-T6" }
+stock { form: block, size: (120mm, 80mm, 13mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 35mm }
+}
+contour outer_rect { rect center: (0mm, 0mm), size: (118mm, 78mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -7.5mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Half Outer" { profile_outside { tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -6.5mm, step_down: 3.25mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood } }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", jaw_top_z: -7.5mm, parallels_top_z: -12mm }
+  datum { work_offset: "G55", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad X Web" {
+    locate_datum { work_offset: "G55", xy: x_web(w: 118mm, y_wall: fixed_jaw), rotation: fixed_jaw(), z: parallels(height: 12mm) }
+  }
+}
+"#;
+    let (rep2, _) = validate_source(bad_x_web);
+    assert!(
+        rep2.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "CNC-M13" && d.rule == "end_wall_not_full_depth"),
+        "Expected CNC-M13 end_wall_not_full_depth, got:\n{}",
+        rep2.format_human()
+    );
+
+    // 3. Blind Op 1 slots + Op 2 two_slots before decking -> CNC-M13 buried feature
+    let bad_buried_slots = r#"clearnc v1
+program "Guardrail_BuriedSlots" { flavor: mill_3axis, units: metric, material: "6061-T6" }
+stock { form: block, size: (120mm, 80mm, 14mm) }
+tools {
+  tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 35mm }
+}
+contour sl_a { slot center: (-35mm, 0mm), length: 30mm, width: 10mm, angle: 90deg }
+contour sl_b { slot center: (35mm, 0mm),  length: 30mm, width: 10mm, angle: 90deg }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -9mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Blind Slots" {
+    slot { tool: em8, contour: sl_a, z_top: 0mm, z_bottom: -5mm, step_down: 2.5mm, speed: 6000 rpm, feed: 600 mm/min, coolant: flood, datum_tag: "D_SL_A" }
+    slot { tool: em8, contour: sl_b, z_top: 0mm, z_bottom: -5mm, step_down: 2.5mm, speed: 6000 rpm, feed: 600 mm/min, coolant: flood, datum_tag: "D_SL_B" }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", jaw_top_z: -9mm, parallels_top_z: -12mm }
+  datum { work_offset: "G55", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Buried Two Slots" {
+    locate_datum { work_offset: "G55", xy: two_slots(datum_a: "D_SL_A", datum_b: "D_SL_B"), rotation: fixed_jaw(), z: parallels(height: 12mm) }
+  }
+}
+"#;
+    let (rep3, _) = validate_source(bad_buried_slots);
+    assert!(
+        rep3.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "CNC-M13" && d.rule == "datum_not_accessible_or_overhang"),
+        "Expected CNC-M13 buried two_slots error, got:\n{}",
+        rep3.format_human()
+    );
+
+    // 4. Invalid sides enum -> CNC-M15; y_ends below jaw_top_z -> still CNC-M06; x_ends below parallels_top_z -> CNC-M04 warning
+    let sides_checks = r#"clearnc v1
+program "Guardrail_Sides" { flavor: mill_3axis, units: metric, material: "6061-T6" }
+stock { form: block, size: (120mm, 80mm, 13mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 35mm }
+}
+contour outer_rect { rect center: (0mm, 0mm), size: (118mm, 78mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -7.5mm, parallels_top_z: -12.5mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: finished_top_face, part_thickness: 12mm }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad Sides" {
+    profile_outside { tool: em10, contour: outer_rect, sides: diagonal, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: em10, contour: outer_rect, sides: y_ends, z_top: 0mm, z_bottom: -9mm, step_down: 4.5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: em10, contour: outer_rect, sides: x_ends, z_top: -6mm, z_bottom: -13mm, step_down: 3.5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (rep4, _) = validate_source(sides_checks);
+    assert!(
+        rep4.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "CNC-M15" && d.rule == "invalid_profile_sides"),
+        "Expected CNC-M15 invalid_profile_sides, got:\n{}",
+        rep4.format_human()
+    );
+    assert!(
+        rep4.diagnostics.iter().any(|d| d.severity == Severity::Error && d.code == "CNC-M06" && d.rule == "mill_vise_jaw_collision"),
+        "Expected CNC-M06 mill_vise_jaw_collision on y_ends below jaw_top_z, got:\n{}",
+        rep4.format_human()
+    );
+    assert!(
+        rep4.diagnostics.iter().any(|d| d.severity == Severity::Warning && d.code == "CNC-M04" && d.rule == "mill_non_jaw_side_parallels_clearance"),
+        "Expected CNC-M04 warning when x_ends cuts below parallels_top_z, got:\n{}",
+        rep4.format_human()
+    );
+}

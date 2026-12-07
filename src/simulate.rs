@@ -3503,7 +3503,9 @@ fn simulate_mill_setup(
                 break;
             }
         }
-        if matches!(mv.op_kind.as_str(), "profile_outside" | "face_mill") {
+        if matches!(mv.op_kind.as_str(), "profile_outside" | "face_mill")
+            && !mv.meta["non_jaw_sides"].as_bool().unwrap_or(false)
+        {
             if let Some(jtz) = jaw_top_z {
                 if next_z <= jtz + 0.5 - 0.05 {
                     push_collision(

@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.9" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.10" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.9</span>
+        <span class="brand-tag">v0.18.10</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.9
+            Release Notes &middot; ClearNC v0.18.10
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,39 @@
           </article>
           -->
 
-          <!-- ===== v0.18.9 (LATEST): Per-Step & Per-Setup Cycle Times in Steps Timeline ===== -->
-          <article id="v0.18.9" class="release-entry latest" data-categories="sim language">
+          <!-- ===== v0.18.10 (LATEST): Op 2 Vise Datum Pickup, Shop-Floor Milling Safety & SUS304 Process Health ===== -->
+          <article id="v0.18.10" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.10" target="_blank" rel="noopener noreferrer">v0.18.10</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Safety &amp; Op 2 Referencing</span>
+                  <h2>Op 2 Vise Referencing, Climb Facing, Native G83 Pecking &amp; Tool-Substrate Health</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Op 2 Vise Referencing &amp; Selective Non-Jaw Clearance:</strong> Added native two-slot midpoint pickup, mixed-axis fixed-jaw + end-wall/X-web pickup, vise-parallels Z calibration across Manual, Guided Macro, and Probe modes, selective non-jaw side clearance on outside profiles, and automatic Op 2 raw-wall &amp; raw-carrier-tab Z0 guardrails.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Post-Check Tool-Change Safety:</strong> Eliminated the unwanted rapid plunge and duplicate Z-home retract after operator tool-check pauses (<code>M01</code>), and ensured spindle stop (<code>M05</code>) is always emitted before normal tool changes.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Native Canned Drilling &amp; Bolt-Circle Grouping:</strong> Replaced expanded air-feeding peck moves with native <code>G98 G83</code> / <code>G98 G81</code> canned cycles (plus <code>G80</code>), grouped consecutive bolt-circle holes into a single modal cycle, and deduplicated redundant spindle/coolant repeats.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Multi-Turn Helical Ramps, True Climb Facing &amp; Multi-Pass Outer Roughing:</strong> Helical pocket entries now calculate multi-turn pitch directly from the programmed ramp angle; climb face milling now runs one-way climb passes capped to the programmed step-over from Pass 1; oversized outer profiles and raw stock corners now automatically step in radially; and arc lead-ins emit true tangential <code>G02</code>/<code>G03</code> arcs.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Tool Substrate, Coolant Delivery &amp; Shop-Floor Health Checks:</strong> Tools now accept cutting substrate (<code>hss</code>, <code>hss_co</code>, <code>carbide</code>, <code>coated_carbide</code>, <code>indexable</code>) and coolant delivery (<code>external</code> vs <code>tsc</code>), enabling realistic stainless-steel speed/peck envelopes, coupled axial/radial/stickout load checks, spot-diameter vs drill-diameter &amp; angle warnings, thin-DOC facing plowing guards, and advisory shallow-grip vise warnings.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.9: Per-Step & Per-Setup Cycle Times in Steps Timeline ===== -->
+          <article id="v0.18.9" class="release-entry" data-categories="sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.9" target="_blank" rel="noopener noreferrer">v0.18.9</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
@@ -1422,7 +1453,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.17.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.10 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1437,6 +1468,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.17.1"></script>
+  <script src="./landing.js?v=0.18.10"></script>
 </body>
 </html>

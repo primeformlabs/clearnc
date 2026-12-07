@@ -425,8 +425,10 @@ impl MaterialFamily {
         }
     }
 
-    /// Milling carbide surface speed windows `(opt_min, opt_max)` in m/min.
-    fn mill_vc_window(self, op_kind: &str, is_hss: bool) -> (f64, f64) {
+    /// Milling surface speed windows `(opt_min, opt_max)` in m/min, accounting for
+    /// tool substrate (`hss`, `hss_co`, `carbide`, `coated_carbide`, `indexable_carbide`)
+    /// and coolant delivery (`external` vs `tsc`).
+    fn mill_vc_window(self, op_kind: &str, substrate: &str, is_tsc: bool) -> (f64, f64) {
         let base = match (self, op_kind) {
             // Aluminum Alloy
             (Self::Aluminum, "face_mill") => (220.0, 750.0),
@@ -436,13 +438,15 @@ impl MaterialFamily {
             (Self::Aluminum, "chamfer" | "edge_break") => (110.0, 420.0),
             (Self::Aluminum, _) => (140.0, 480.0),
 
-            // Stainless Steel
-            (Self::Stainless, "face_mill") => (85.0, 165.0),
-            (Self::Stainless, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (25.0, 65.0),
+            // Stainless Steel (realistic external-flood vs TSC carbide windows)
+            (Self::Stainless, "face_mill") => if is_tsc { (85.0, 145.0) } else { (75.0, 115.0) },
+            (Self::Stainless, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => {
+                if is_tsc { (32.0, 60.0) } else { (25.0, 45.0) }
+            }
             (Self::Stainless, "ream" | "bore") => (8.0, 20.0),
             (Self::Stainless, "tap") => (4.0, 10.0),
-            (Self::Stainless, "chamfer" | "edge_break") => (55.0, 135.0),
-            (Self::Stainless, _) => (60.0, 125.0),
+            (Self::Stainless, "chamfer" | "edge_break") => if is_tsc { (55.0, 120.0) } else { (45.0, 95.0) },
+            (Self::Stainless, _) => if is_tsc { (60.0, 115.0) } else { (50.0, 88.0) },
 
             // Mild / Carbon Steel
             (Self::MildSteel, "face_mill") => (125.0, 250.0),
@@ -492,10 +496,29 @@ impl MaterialFamily {
             (Self::Polymer, "chamfer" | "edge_break") => (95.0, 360.0),
             (Self::Polymer, _) => (115.0, 380.0),
         };
-        if is_hss && !matches!(op_kind, "tap" | "ream") {
-            (base.0 * 0.35, base.1 * 0.42)
+        if matches!(op_kind, "tap" | "ream") {
+            return base;
+        }
+        match substrate {
+            "hss" => (base.0 * 0.28, base.1 * 0.34),
+            "hss_co" => (base.0 * 0.35, base.1 * 0.42),
+            "superhard" => (base.0 * 1.4, base.1 * 1.8),
+            _ => base,
+        }
+    }
+
+    fn mill_peck_window(self, tdia_mm: f64, substrate: &str, is_tsc: bool) -> (f64, f64) {
+        let d = tdia_mm.max(1.0);
+        if matches!(self, Self::Stainless | Self::Titanium) {
+            if matches!(substrate, "hss" | "hss_co") {
+                ((d * 0.20).max(0.5), (d * 0.60).max(1.5))
+            } else if is_tsc {
+                ((d * 0.50).max(1.5), (d * 2.0).max(4.0))
+            } else {
+                ((d * 0.30).max(0.8), (d * 1.0).max(2.0))
+            }
         } else {
-            base
+            ((d * 0.4).max(1.0), (d * 2.5).max(4.0))
         }
     }
 
@@ -1311,7 +1334,7 @@ fn evaluate_lathe_op_deflection_um(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_milling_op(
-    _prog: &ExpandedProgram,
+    prog: &ExpandedProgram,
     setup: &ExpandedSetup,
     step_index: usize,
     step_title: &str,
@@ -1326,7 +1349,9 @@ fn evaluate_milling_op(
 ) -> Option<ProcessHealthOp> {
     let kind = op.kind.as_str();
     let speed_qty = op.fields.get("speed").and_then(EvalVal::as_qty)?;
-    let is_hss = tool.is_some_and(tool_is_hss);
+    let substrate = tool.map(tool_substrate_class).unwrap_or("carbide");
+    let is_hss = matches!(substrate, "hss" | "hss_co");
+    let is_tsc = is_tsc_coolant(op, tool);
 
     let tdia = tool
         .and_then(|t| q_val(t.get("dia"), &[Dimension::Diameter, Dimension::Length]))
@@ -1370,7 +1395,7 @@ fn evaluate_milling_op(
         _ => return None,
     };
 
-    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(kind, is_hss);
+    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(kind, substrate, is_tsc);
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let mut rmin = (1000.0 * vc_opt_min) / (PI * eff_dia);
         let mut rmax = (1000.0 * vc_opt_max) / (PI * eff_dia);
@@ -1481,8 +1506,22 @@ fn evaluate_milling_op(
                 ),
             };
             let (f_st, f_nt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name());
+            let spot_suffix = if kind == "spot_drill" {
+                let dep = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+                let ang = tool
+                    .and_then(|t| q_val(t.get("angle"), &[Dimension::Angle]))
+                    .unwrap_or(90.0);
+                if dep > 0.0 {
+                    let s_dia = (2.0 * dep * (ang.to_radians() * 0.5).tan()).min(tdia);
+                    format!(" · spot Ø{s_dia:.2}mm ({ang:.0}°)")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let sec = Some(format!(
-                "{fpr:.3} mm/rev (opt {fpr_min:.3}–{fpr_max:.3})"
+                "{fpr:.3} mm/rev (opt {fpr_min:.3}–{fpr_max:.3}){spot_suffix}"
             ));
             (fp_val, fp_unit, vf, None, opt_lo, opt_hi, f_st, f_nt, sec)
         } else {
@@ -1586,7 +1625,28 @@ fn evaluate_milling_op(
         note: feed_note,
     };
 
-    // Axial Stepdown (step_down / peck)
+    // Radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
+    let ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value,
+        _ => match kind {
+            "slot" | "keyway" => tdia,
+            "face_mill" => tdia * 0.65,
+            "profile_outside" => {
+                let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
+                eff_ae
+            }
+            "profile_inside" | "surface_finish" => {
+                q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+                    .filter(|&w| w > 0.05)
+                    .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
+            }
+            "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
+            _ => tdia * 0.45,
+        },
+    };
+
+    // Axial Stepdown (step_down / peck) — coupled with actual radial engagement ae and L/D stickout!
     let doc_key = if op.fields.contains_key("step_down") {
         Some("step_down")
     } else if op.fields.contains_key("peck") && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
@@ -1595,21 +1655,66 @@ fn evaluate_milling_op(
         None
     };
 
+    let cut_span_z = if kind == "face_mill" {
+        match (
+            q_val(op.fields.get("from_z"), &[Dimension::Length]),
+            q_val(op.fields.get("to_z"), &[Dimension::Length]),
+        ) {
+            (Some(fz), Some(tz)) => Some((fz - tz).abs()).filter(|&d| d > 1e-4),
+            _ => None,
+        }
+    } else {
+        match (
+            q_val(op.fields.get("z_top"), &[Dimension::Length]),
+            q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+        ) {
+            (Some(zt), Some(zb)) => Some((zt - zb).abs()).filter(|&d| d > 1e-4),
+            _ => None,
+        }
+    };
+
+    let stickout_ld = if kind == "face_mill" || is_hole_op {
+        1.0
+    } else {
+        let reach_mm = tool
+            .and_then(|t| q_val(t.get("reach"), &[Dimension::Length]))
+            .unwrap_or(tdia * 2.5);
+        (reach_mm / tdia.max(0.5)).max(1.0)
+    };
+
     let mut doc_gauge: Option<ParamGauge> = None;
     let mut ap_mm = q_val(op.fields.get("step_down"), &[Dimension::Length])
+        .map(|sd| cut_span_z.map_or(sd, |span| sd.min(span)))
         .or_else(|| q_val(op.fields.get("size"), &[Dimension::Length]))
         .unwrap_or_else(|| if is_hole_op { tdia * 0.5 } else { (tdia * 0.25).min(2.0) });
 
     if let Some(dk) = doc_key {
-        if let Some(val) = q_val(op.fields.get(dk), &[Dimension::Length]) {
-            if dk == "step_down" {
-                ap_mm = val;
-            }
-            let (ap_min, ap_max) = if dk == "peck" {
-                ((tdia * 0.4).max(1.0), (tdia * 2.5).max(4.0))
+        if let Some(raw_val) = q_val(op.fields.get(dk), &[Dimension::Length]) {
+            let val = if dk == "step_down" {
+                let eff = cut_span_z.map_or(raw_val, |span| raw_val.min(span));
+                ap_mm = eff;
+                eff
+            } else {
+                raw_val
+            };
+            let (ap_min, mut ap_max) = if dk == "peck" {
+                fam.mill_peck_window(tdia, substrate, is_tsc)
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
+            // Couple allowable ap_max with actual radial engagement ae and L/D stickout!
+            if dk == "step_down" && kind == "profile_outside" && ae_mm > tdia * 0.18 {
+                let rough_cap = match fam {
+                    MaterialFamily::Stainless | MaterialFamily::Titanium => (tdia * 0.45).max(1.5),
+                    MaterialFamily::MildSteel | MaterialFamily::AlloySteel | MaterialFamily::CastIron => (tdia * 0.75).max(2.0),
+                    _ => (tdia * 1.10).max(2.5),
+                };
+                ap_max = ap_max.min(rough_cap);
+            }
+            if dk == "step_down" && stickout_ld > 3.0 {
+                let derate = (3.0 / stickout_ld).clamp(0.45, 1.0);
+                ap_max = (ap_max * derate).max(ap_min + 0.2);
+            }
             let (d_st, d_nt) = evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name());
             let (d_smin, d_smax) = gauge_scale(val, ap_min, ap_max, 0.0);
             doc_gauge = Some(ParamGauge {
@@ -1630,23 +1735,6 @@ fn evaluate_milling_op(
             });
         }
     }
-
-    // Radial engagement ae
-    let ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
-        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
-        Some(q) if q.dimension == Dimension::Length => q.value,
-        _ => match kind {
-            "slot" | "keyway" => tdia,
-            "face_mill" => tdia * 0.65,
-            "profile_outside" | "profile_inside" | "surface_finish" => {
-                // Finishing wall pass removes radial stock allowance (~0.25–0.5mm)
-                q_val(op.fields.get("leave_wall"), &[Dimension::Length])
-                    .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
-            }
-            "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
-            _ => tdia * 0.45,
-        },
-    };
 
     // Coupled Physics: Milling Spindle Power, Force, MRR, Endmill Cantilever Deflection
     let (power_kw, mrr_cm3_min) = if is_hole_op || is_pitch_locked {
@@ -2285,20 +2373,150 @@ fn classify_is_milling_op(flavor: &str, op_kind: &str, tool: Option<&HashMap<Str
     }
 }
 
-fn tool_is_hss(tool: &HashMap<String, EvalVal>) -> bool {
+pub(crate) fn tool_substrate_class(tool: &HashMap<String, EvalVal>) -> &'static str {
     if let Some(m) = tool.get("material").and_then(EvalVal::as_str) {
         let ml = m.to_ascii_lowercase();
-        if ml.contains("hss") || ml.contains("cobalt") || ml.contains("high speed") {
-            return true;
+        if ml == "hss" || ml == "high_speed_steel" {
+            return "hss";
         }
-        if ml.contains("carbide") || ml.contains("cbn") || ml.contains("ceramic") {
-            return false;
+        if ml.contains("hss_co") || ml.contains("hss-co") || ml.contains("cobalt") || ml.contains("m35") || ml.contains("m42") || ml.contains("hss") {
+            return "hss_co";
+        }
+        if ml.contains("cbn") || ml.contains("ceramic") || ml.contains("pcd") {
+            return "superhard";
+        }
+        if ml.contains("indexable") {
+            return "indexable_carbide";
+        }
+        if ml.contains("coated") {
+            return "coated_carbide";
+        }
+        if ml.contains("carbide") {
+            return "carbide";
         }
     }
-    matches!(
-        tool.get("type").and_then(EvalVal::as_str),
-        Some("center_drill" | "rigid_tap" | "tap")
-    )
+    match tool.get("type").and_then(EvalVal::as_str) {
+        Some("center_drill" | "rigid_tap" | "tap") => "hss_co",
+        Some("face_mill" | "indexable_drill" | "u_drill") => "indexable_carbide",
+        _ => "carbide",
+    }
+}
+
+pub(crate) fn is_tsc_coolant(op: &ExpandedOp, tool: Option<&HashMap<String, EvalVal>>) -> bool {
+    let op_tsc = op
+        .fields
+        .get("coolant")
+        .and_then(EvalVal::as_str)
+        .is_some_and(|c| matches!(c, "tsc" | "through_spindle"));
+    let tool_tsc = tool
+        .and_then(|t| t.get("coolant_type"))
+        .and_then(EvalVal::as_str)
+        .is_some_and(|c| matches!(c, "tsc" | "through_spindle"));
+    op_tsc || tool_tsc
+}
+
+pub(crate) fn mill_vc_window_for(
+    material: &str,
+    op_kind: &str,
+    tool: Option<&HashMap<String, EvalVal>>,
+    is_tsc: bool,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
+    fam.mill_vc_window(op_kind, sub, is_tsc)
+}
+
+pub(crate) fn mill_peck_window_for(
+    material: &str,
+    tdia_mm: f64,
+    tool: Option<&HashMap<String, EvalVal>>,
+    is_tsc: bool,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
+    fam.mill_peck_window(tdia_mm, sub, is_tsc)
+}
+
+/// Computes `(effective_pass_ae_mm, raw_corner_overhang_mm)` for `profile_outside` against raw stock.
+pub(crate) fn profile_outside_radial_engagement_mm(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    tdia: f64,
+    tool: Option<&HashMap<String, EvalVal>>,
+) -> (f64, f64) {
+    let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+    let stock_xy = match prog.stock.get("size") {
+        Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+            let sx = t[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+            let sy = t[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+            if sx > 0.1 && sy > 0.1 { Some((sx, sy)) } else { None }
+        }
+        _ => None,
+    };
+    let cont = op
+        .fields
+        .get("contour")
+        .and_then(EvalVal::as_str)
+        .and_then(|n| prog.contours.get(n));
+    let mut raw_max_over = 0.0f64;
+    if let (Some((sx, sy)), Some(c)) = (stock_xy, cont) {
+        for it in &c.items {
+            if it.kind == "rect" {
+                if let Some(EvalVal::Tuple(sz)) = it.fields.get("size") {
+                    if sz.len() >= 2 {
+                        let w = sz[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+                        let h = sz[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+                        if w >= sx * 0.5 || h >= sy * 0.5 {
+                            let cr = q_val(it.fields.get("corner_rad"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
+                            let over_x = (sx * 0.5 - (w * 0.5 + leave_w)).max(0.0);
+                            let over_y = (sy * 0.5 - (h * 0.5 + leave_w)).max(0.0);
+                            let corner_over = if cr > 0.0 {
+                                let dx_c = (sx * 0.5 - (w * 0.5 - cr)).max(0.0);
+                                let dy_c = (sy * 0.5 - (h * 0.5 - cr)).max(0.0);
+                                (dx_c.hypot(dy_c) - (cr + leave_w)).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            raw_max_over = over_x.max(over_y).max(corner_over);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if leave_w > 0.05 && raw_max_over > 0.25 {
+        let mech = turning_geom::material_mechanics(&prog.material);
+        let ml = mech.name.to_ascii_lowercase();
+        let default_frac = if ml.contains("stainless") || ml.contains("titanium") {
+            0.25
+        } else if ml.contains("steel") || ml.contains("iron") {
+            0.35
+        } else {
+            0.45
+        };
+        let tool_frac = tool
+            .and_then(|t| t.get("max_step_over"))
+            .and_then(EvalVal::as_qty)
+            .map(|q| {
+                if q.dimension == Dimension::Percent {
+                    (q.value / 100.0).clamp(0.10, 0.80)
+                } else {
+                    (q.value / tdia.max(0.5)).clamp(0.10, 0.80)
+                }
+            });
+        let step_cap = (tdia * tool_frac.map_or(default_frac, |tf| tf.min(default_frac))).max(0.5);
+        (raw_max_over.min(step_cap), raw_max_over)
+    } else {
+        let fin_ae = if leave_w > 0.05 { leave_w } else { (tdia * 0.08).clamp(0.25, 1.0) };
+        (fin_ae, raw_max_over)
+    }
+}
+
+#[allow(dead_code)]
+fn tool_is_hss(tool: &HashMap<String, EvalVal>) -> bool {
+    matches!(tool_substrate_class(tool), "hss" | "hss_co")
 }
 
 fn summarize_tool(name: &str, tool: Option<&HashMap<String, EvalVal>>) -> String {

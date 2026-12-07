@@ -226,6 +226,60 @@ fn emit_safe_home(lines: &mut Vec<String>, style: SafeHomeStyle, cancel_siemens_
     }
 }
 
+/// Build a canonical ISO canned drill/peck cycle signature for grouping consecutive holes
+/// (e.g. `apply bolt_circle`) into a single modal `G98 G81/G82/G83 ... G80` block.
+fn build_iso_drill_cycle_sig(
+    mv: &Move,
+    is_okuma: bool,
+    dialect: ControllerDialect,
+) -> Option<String> {
+    let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+    let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+    let z_bot = mv.z?;
+    let f = mv.feed.unwrap_or(300.0);
+    match mv.kind.as_str() {
+        "cycle_drill" => {
+            let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
+            let p = dwell
+                .map(|d| format_cycle_dwell_p(dialect, d))
+                .unwrap_or_default();
+            Some(format!(
+                "{}:G81:Z{}:R{}:RET{}:P{p}:F{}",
+                if is_okuma { "OK" } else { "ISO" },
+                fmt_num(z_bot),
+                fmt_num(r_plane),
+                fmt_num(retract_z),
+                fmt_num(f)
+            ))
+        }
+        "cycle_peck" => {
+            let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
+            Some(format!(
+                "{}:G83:Z{}:R{}:RET{}:Q{}:F{}",
+                if is_okuma { "OK" } else { "ISO" },
+                fmt_num(z_bot),
+                fmt_num(r_plane),
+                fmt_num(retract_z),
+                fmt_num(peck),
+                fmt_num(f)
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn format_cycle_dwell_p(dialect: ControllerDialect, seconds: f64) -> String {
+    match dialect {
+        ControllerDialect::HaasNgc | ControllerDialect::OkumaOsp => {
+            format!("P{}", fmt_num(seconds))
+        }
+        _ => {
+            let ms = (seconds * 1000.0).round() as i64;
+            format!("P{ms}")
+        }
+    }
+}
+
 /// Build a native Siemens SINUMERIK `MCALL CYCLE81/83/84(...)` line + optional required feedrate + R-plane.
 fn build_siemens_mcall(mv: &Move, active_rpm: i64) -> Option<(String, Option<f64>, f64)> {
     siemens_drill_cycle(mv, mv.z.unwrap_or(-10.0), active_rpm)
@@ -554,6 +608,9 @@ pub fn post_mill3_with_options(
         let mut smoothing_active = false;
         let mut active_mcall: Option<String> = None;
         let mut mcall_consumed_next_cycle = false;
+        let mut active_iso_cycle: Option<(String, f64)> = None;
+        let mut iso_cycle_consumed_next = false;
+        let mut z_at_home = false;
         let mut has_active_tool = false;
         let mut active_slot = ToolSlot::simple(1);
         let mut tsc_active = false;
@@ -574,6 +631,11 @@ pub fn post_mill3_with_options(
                     if active_mcall.is_some() {
                         lines.push("MCALL".into());
                         active_mcall = None;
+                        modal.reset();
+                    }
+                    if active_iso_cycle.is_some() {
+                        lines.push("G80".into());
+                        active_iso_cycle = None;
                         modal.reset();
                     }
                     if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -620,9 +682,66 @@ pub fn post_mill3_with_options(
                 mcall_consumed_next_cycle = false;
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                 modal.z = Some(fmt_num(r_plane));
+                z_at_home = false;
                 continue;
             }
             mcall_consumed_next_cycle = false;
+
+            // Consume paired ISO modal G81/G82/G83 hole cycle triggered by its preceding XY rapid
+            if iso_cycle_consumed_next
+                && matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck")
+            {
+                iso_cycle_consumed_next = false;
+                z_at_home = false;
+                continue;
+            }
+            iso_cycle_consumed_next = false;
+
+            // ISO modal canned drilling/peck cycle continuation (X.. Y.. inside active G98 G81/G82/G83)
+            if !emit_siemens_native
+                && active_iso_cycle.is_some()
+                && mv.kind == "rapid"
+                && mv.z.is_none()
+                && (mv.x.is_some() || mv.y.is_some())
+            {
+                if let Some(next_mv) = setup.moves.get(mv_idx + 1) {
+                    if next_mv.step_index == mv.step_index
+                        && next_mv.step_title == mv.step_title
+                        && matches!(next_mv.kind.as_str(), "cycle_drill" | "cycle_peck")
+                    {
+                        if let Some((ref cur_sig, ret_z)) = active_iso_cycle {
+                            let next_sig = build_iso_drill_cycle_sig(next_mv, is_okuma, machine.dialect);
+                            if next_sig.as_deref() == Some(cur_sig.as_str()) {
+                                let mut w: Vec<String> = Vec::new();
+                                if let Some(x) = mv.x {
+                                    let sx = fmt_num(x);
+                                    w.push(format!("X{sx}"));
+                                    modal.x = Some(sx);
+                                }
+                                if let Some(y) = mv.y {
+                                    let sy = fmt_num(y);
+                                    w.push(format!("Y{sy}"));
+                                    modal.y = Some(sy);
+                                }
+                                if !w.is_empty() {
+                                    lines.push(w.join(" "));
+                                }
+                                modal.z = Some(fmt_num(ret_z));
+                                iso_cycle_consumed_next = true;
+                                z_at_home = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Close any active ISO canned cycle before non-matching moves
+            if active_iso_cycle.is_some() {
+                lines.push("G80".into());
+                active_iso_cycle = None;
+                modal.reset();
+            }
 
             // Siemens native MCALL hole grouping: arm MCALL CYCLE81/83/84 before the hole XY rapid
             if emit_siemens_native
@@ -716,6 +835,14 @@ pub fn post_mill3_with_options(
                             spindle_running = false;
                         }
                     }
+                    if flood_active {
+                        lines.push("M09".into());
+                        flood_active = false;
+                    }
+                    if spindle_running {
+                        lines.push("M05".into());
+                        spindle_running = false;
+                    }
                     spindle_needs_restart = false;
                     let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                     let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
@@ -729,7 +856,10 @@ pub fn post_mill3_with_options(
                     if is_okuma && has_active_tool {
                         lines.push("G53".into());
                     }
-                    emit_safe_home(&mut lines, safe_home_style, true);
+                    if !z_at_home || is_siemens {
+                        emit_safe_home(&mut lines, safe_home_style, true);
+                        z_at_home = true;
+                    }
                     pending_g43_h = None;
                     pending_flood_after_g43 = false;
                     if is_siemens {
@@ -777,8 +907,10 @@ pub fn post_mill3_with_options(
                 }
                 "spindle" => {
                     if mv.spindle_dir.as_deref() == Some("stop") {
-                        lines.push("M05".into());
-                        spindle_running = false;
+                        if spindle_running {
+                            lines.push("M05".into());
+                            spindle_running = false;
+                        }
                         spindle_needs_restart = false;
                     } else if let Some(rpm) = mv.spindle_rpm {
                         active_rpm = rpm.round() as i64;
@@ -831,7 +963,7 @@ pub fn post_mill3_with_options(
                                     lines.push("M09".into());
                                     flood_active = false;
                                 }
-                            } else {
+                            } else if flood_active {
                                 lines.push("M09".into());
                                 flood_active = false;
                             }
@@ -908,6 +1040,12 @@ pub fn post_mill3_with_options(
                         let two_feat = mv.meta["two_feature_mode"].as_bool().unwrap_or(false);
                         let origin_mode = mv.meta["origin_mode"].as_str().unwrap_or("midpoint");
                         let nom_span = mv.meta["nominal_span_mm"].as_f64().unwrap_or(96.0);
+                        let xy_kind = mv.meta["xy_kind"].as_str().unwrap_or("");
+                        let y_datum = mv.meta["y_datum"].as_str().unwrap_or("FIXED_JAW");
+                        let end_side = mv.meta["end_side"].as_str().unwrap_or("left");
+                        let rect_w = mv.meta["rect_w"].as_f64().unwrap_or(100.0);
+                        let x_off = mv.meta["x_offset_mm"].as_f64().unwrap_or(0.0);
+                        let y_off = mv.meta["y_offset_mm"].as_f64().unwrap_or(0.0);
                         let span_mm = mv.meta["edge_span"].as_f64().unwrap_or(100.0);
                         let min_span = (span_mm * 0.5).max(20.0);
 
@@ -916,7 +1054,144 @@ pub fn post_mill3_with_options(
                             &format!("GUIDED MACRO B DATUM CAPTURE -> {} / G10 L2 P{}", comment(wo), p_num),
                         ));
                         emit_safe_home(&mut lines, safe_home_style, false);
-                        if two_feat {
+                        if xy_kind == "two_slots" {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH OUTER X WALL OF {} THEN CYCLE START", comment(from_d)),
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#111=#5021", "SLOT A OUTER X"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH OUTER X WALL OF {} THEN CYCLE START", comment(datum_b)),
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#113=#5021", "SLOT B OUTER X"));
+                            lines.push(fmt_inline_comment(is_siemens, "#101=[#111+#113]/2.", "TWO-SLOT X MIDPOINT"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH +Y END OF {} THEN CYCLE START", comment(from_d)),
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#112=#5022", "SLOT A +Y END"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH -Y END OF {} THEN CYCLE START", comment(from_d)),
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#114=#5022", "SLOT A -Y END"));
+                            lines.push(fmt_inline_comment(is_siemens, "#102=[#112+#114]/2.", "SLOT Y MIDPOINT"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                "TOUCH Z DATUM SURFACE OR PARALLELS THEN CYCLE START",
+                            ));
+                            if z_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#103=#5023+{}", fmt_num(z_off)),
+                                    "CAPTURE MACHINE Z + PART HEIGHT",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#103=#5023", "CAPTURE MACHINE Z"));
+                            }
+                            lines.push(format!("G10 L2 P{} X#101 Y#102 Z#103", p_num));
+                            lines.push(wo.to_string());
+                        } else if xy_kind == "x_web" {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                "TOUCH FULL-DEPTH LEFT END WALL (-X) THEN CYCLE START",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#111=#5021", "LEFT END WALL X"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                "TOUCH FULL-DEPTH RIGHT END WALL (+X) THEN CYCLE START",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#113=#5021", "RIGHT END WALL X"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("IF [ABS[ABS[#113-#111]-{}] GT 10.5] THEN #3000=3", fmt_num(rect_w)),
+                                "X-WEB SPAN CHECK",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#101=[#111+#113]/2.", "X-WEB MIDPOINT"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH FIXED JAW / {} Y FACE THEN CYCLE START", comment(y_datum)),
+                            ));
+                            if y_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#102=#5022-{}", fmt_num(y_off)),
+                                    "FIXED JAW Y MINUS HALF WIDTH",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#102=#5022", "FIXED JAW Y"));
+                            }
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                "TOUCH Z DATUM SURFACE OR PARALLELS THEN CYCLE START",
+                            ));
+                            if z_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#103=#5023+{}", fmt_num(z_off)),
+                                    "CAPTURE MACHINE Z + PART HEIGHT",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#103=#5023", "CAPTURE MACHINE Z"));
+                            }
+                            lines.push(format!("G10 L2 P{} X#101 Y#102 Z#103", p_num));
+                            lines.push(wo.to_string());
+                        } else if matches!(xy_kind, "end_wall" | "fixed_jaw_and_end_wall" | "left_wall" | "right_wall") {
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH FULL-DEPTH {} END WALL THEN CYCLE START", comment(end_side)),
+                            ));
+                            if x_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#101=#5021-{}", fmt_num(x_off)),
+                                    "END WALL X SHIFT TO ORIGIN",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#101=#5021", "END WALL X"));
+                            }
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                &format!("TOUCH FIXED JAW / {} Y FACE THEN CYCLE START", comment(y_datum)),
+                            ));
+                            if y_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#102=#5022-{}", fmt_num(y_off)),
+                                    "FIXED JAW Y SHIFT TO ORIGIN",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#102=#5022", "FIXED JAW Y"));
+                            }
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                "#3006=1",
+                                "TOUCH Z DATUM SURFACE OR PARALLELS THEN CYCLE START",
+                            ));
+                            if z_off.abs() > 1e-4 {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("#103=#5023+{}", fmt_num(z_off)),
+                                    "CAPTURE MACHINE Z + PART HEIGHT",
+                                ));
+                            } else {
+                                lines.push(fmt_inline_comment(is_siemens, "#103=#5023", "CAPTURE MACHINE Z"));
+                            }
+                            lines.push(format!("G10 L2 P{} X#101 Y#102 Z#103", p_num));
+                            lines.push(wo.to_string());
+                        } else if two_feat {
                             lines.push(fmt_inline_comment(
                                 is_siemens,
                                 "#3006=1",
@@ -1223,7 +1498,68 @@ pub fn post_mill3_with_options(
                                 "ENABLE COORD ROTATION",
                             ));
                         }
-                        "surface_z" | "shelf_z" => {
+                        "two_slots_a" => {
+                            let sw = mv.meta["slot_w_mm"].as_f64().unwrap_or(10.0);
+                            let sl = mv.meta["slot_len_mm"].as_f64().unwrap_or(40.0);
+                            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.05);
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9812 X{} H{}", fmt_num(sw), fmt_num(tol)),
+                                "SLOT A X CENTER",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#131=#135", "STORE SLOT A X"));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9812 Y{} H{}", fmt_num(sl), fmt_num(tol)),
+                                "SLOT A Y CENTER",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#132=#136", "STORE SLOT A Y"));
+                        }
+                        "two_slots_b" => {
+                            let sw = mv.meta["slot_w_mm"].as_f64().unwrap_or(10.0);
+                            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.05);
+                            let wo = mv.meta["work_offset"].as_str().unwrap_or(&setup.work_offset);
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9812 X{} H{}", fmt_num(sw), fmt_num(tol)),
+                                "SLOT B X CENTER",
+                            ));
+                            lines.push(fmt_inline_comment(is_siemens, "#133=#135", "STORE SLOT B X"));
+                            lines.push(fmt_inline_comment(is_siemens, "#101=[#131+#133]/2.", "TWO-SLOT MIDPOINT X"));
+                            lines.push(fmt_inline_comment(is_siemens, "#102=#132", "SLOT MIDPOINT Y"));
+                            lines.push(format!("G10 L2 P{} X#101 Y#102", p_num));
+                            lines.push(wo.to_string());
+                        }
+                        "x_web" => {
+                            let w = mv.meta["w_mm"].as_f64().unwrap_or(100.0);
+                            let ye = mv.meta["y_edge_mm"].as_f64().unwrap_or(50.0);
+                            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.05);
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9812 X{} H{} S{}", fmt_num(w), fmt_num(tol), wo_num),
+                                "FULL-DEPTH X-END WEB",
+                            ));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9811 Y{} S{}", fmt_num(ye), wo_num),
+                                "FIXED JAW Y REFERENCE",
+                            ));
+                        }
+                        "end_wall" => {
+                            let xe = mv.meta["x_edge_mm"].as_f64().unwrap_or(-50.0);
+                            let ye = mv.meta["y_edge_mm"].as_f64().unwrap_or(50.0);
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9811 X{} S{}", fmt_num(xe), wo_num),
+                                "FULL-DEPTH END WALL X",
+                            ));
+                            lines.push(fmt_inline_comment(
+                                is_siemens,
+                                &format!("G65 P9811 Y{} S{}", fmt_num(ye), wo_num),
+                                "FIXED JAW Y REFERENCE",
+                            ));
+                        }
+                        "surface_z" | "shelf_z" | "parallels_z" => {
                             let z_surf = mv.meta["z_surface_mm"]
                                 .as_f64()
                                 .or(mv.z)
@@ -1239,6 +1575,12 @@ pub fn post_mill3_with_options(
                                         wo_num
                                     ),
                                     "SHELF Z",
+                                ));
+                            } else if cycle == "parallels_z" {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    &format!("G65 P9811 Z{} S{}", fmt_num(z_surf), wo_num),
+                                    "PARALLELS TOP Z REFERENCE",
                                 ));
                             } else {
                                 lines.push(format!(
@@ -1256,6 +1598,7 @@ pub fn post_mill3_with_options(
                         }
                         _ => {}
                     }
+                    z_at_home = false;
                     modal.reset();
                 }
                 "check_tool" => {
@@ -1278,6 +1621,7 @@ pub fn post_mill3_with_options(
                         tol
                     );
                     emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                    z_at_home = true;
                     if is_siemens {
                         lines.push(fmt_ref_inline_comment(
                             true,
@@ -1311,6 +1655,7 @@ pub fn post_mill3_with_options(
                     }
                     let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR TOOL CHECK");
                     emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                    z_at_home = true;
                     lines.push(fmt_ref_inline_comment(is_siemens, "M01", reason));
                     if is_siemens && has_active_tool {
                         lines.push("D1".into());
@@ -1322,6 +1667,9 @@ pub fn post_mill3_with_options(
                     modal.reset();
                 }
                 "rapid" => {
+                    if mv.z.is_some() {
+                        z_at_home = false;
+                    }
                     if let Some(h) = pending_g43_h {
                         // Standard crash-safe VMC startup after tool change at Z home:
                         // position XY FIRST while Z is at machine home, then combine G43 H.. with
@@ -1432,6 +1780,7 @@ pub fn post_mill3_with_options(
                     }
                 }
                 "linear" => {
+                    z_at_home = false;
                     if is_haas && spindle_needs_restart && !spindle_running {
                         lines.push(format!("S{active_rpm} M03"));
                         spindle_running = true;
@@ -1502,6 +1851,7 @@ pub fn post_mill3_with_options(
                     }
                 }
                 "arc_cw" | "arc_ccw" => {
+                    z_at_home = false;
                     if is_haas && spindle_needs_restart && !spindle_running {
                         lines.push(format!("S{active_rpm} M03"));
                         spindle_running = true;
@@ -1580,16 +1930,49 @@ pub fn post_mill3_with_options(
                         }
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                    let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
                     let z_bot = mv.z.unwrap_or(-5.0);
                     let f = mv.feed.unwrap_or(300.0);
                     let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
-                    lines.push(format!("G00 Z{}", fmt_num(r_plane)));
-                    lines.push(format!("G01 Z{} F{}", fmt_num(z_bot), fmt_num(f)));
-                    if let Some(dw) = dwell {
-                        lines.push(format_dwell(machine.dialect, dw));
+                    let gx = mv.x.map(fmt_num).or_else(|| modal.x.clone()).unwrap_or_else(|| "0.".into());
+                    let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
+                    if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
+                        if is_okuma {
+                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            let gcode = if dwell.is_some() { "G82" } else { "G81" };
+                            let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
+                            lines.push(format!(
+                                "{gcode} X{gx} Y{gy} Z{} R{}{p_str} F{} M53",
+                                fmt_num(z_bot),
+                                fmt_num(r_plane),
+                                fmt_num(f)
+                            ));
+                        } else {
+                            let gcode = if dwell.is_some() { "G82" } else { "G81" };
+                            let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
+                            lines.push(format!(
+                                "G98 {gcode} X{gx} Y{gy} Z{} R{}{p_str} F{}",
+                                fmt_num(z_bot),
+                                fmt_num(r_plane),
+                                fmt_num(f)
+                            ));
+                        }
+                        active_iso_cycle = Some((sig, retract_z));
+                        modal.x = Some(gx);
+                        modal.y = Some(gy);
+                        modal.z = Some(fmt_num(retract_z));
+                        modal.f = Some(fmt_num(f));
+                        z_at_home = false;
+                    } else {
+                        lines.push(format!("G00 Z{}", fmt_num(r_plane)));
+                        lines.push(format!("G01 Z{} F{}", fmt_num(z_bot), fmt_num(f)));
+                        if let Some(dw) = dwell {
+                            lines.push(format_dwell(machine.dialect, dw));
+                        }
+                        lines.push(format!("G00 Z{}", fmt_num(r_plane)));
+                        modal.reset();
+                        z_at_home = false;
                     }
-                    lines.push(format!("G00 Z{}", fmt_num(r_plane)));
-                    modal.reset();
                 }
                 "cycle_peck" => {
                     if is_haas && spindle_needs_restart && !spindle_running {
@@ -1617,36 +2000,65 @@ pub fn post_mill3_with_options(
                             lines.push("MCALL".into());
                             modal.reset();
                             modal.z = Some(fmt_num(r_plane));
+                            z_at_home = false;
                             continue;
                         }
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                    let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
                     let z_bot = mv.z.unwrap_or(-10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                     let f = mv.feed.unwrap_or(300.0);
-                    let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
-                    lines.push(format!("G00 Z{}", fmt_num(r_plane)));
-                    let mut z_cur = r_plane;
-                    let mut first_peck = true;
-                    while z_cur > z_bot + 1e-6 {
-                        let z_next = (z_cur - peck).max(z_bot);
-                        if first_peck {
-                            lines.push(format!("G01 Z{} F{}", fmt_num(z_next), fmt_num(f)));
-                            first_peck = false;
+                    let gx = mv.x.map(fmt_num).or_else(|| modal.x.clone()).unwrap_or_else(|| "0.".into());
+                    let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
+                    if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
+                        if is_okuma {
+                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            lines.push(format!(
+                                "G83 X{gx} Y{gy} Z{} R{} Q{} F{} M53",
+                                fmt_num(z_bot),
+                                fmt_num(r_plane),
+                                fmt_num(peck),
+                                fmt_num(f)
+                            ));
                         } else {
-                            lines.push(format!("G01 Z{}", fmt_num(z_next)));
+                            lines.push(format!(
+                                "G98 G83 X{gx} Y{gy} Z{} R{} Q{} F{}",
+                                fmt_num(z_bot),
+                                fmt_num(r_plane),
+                                fmt_num(peck),
+                                fmt_num(f)
+                            ));
                         }
-                        if let Some(dw) = dwell {
-                            if z_next <= z_bot + 1e-6 {
-                                lines.push(format_dwell(machine.dialect, dw));
-                            }
-                        }
+                        active_iso_cycle = Some((sig, retract_z));
+                        modal.x = Some(gx);
+                        modal.y = Some(gy);
+                        modal.z = Some(fmt_num(retract_z));
+                        modal.f = Some(fmt_num(f));
+                        z_at_home = false;
+                    } else {
+                        let z_top_cut = mv.meta["z_top_mm"].as_f64().unwrap_or(r_plane);
                         lines.push(format!("G00 Z{}", fmt_num(r_plane)));
-                        z_cur = z_next;
+                        let mut z_cur = z_top_cut;
+                        let mut first_peck = true;
+                        while z_cur > z_bot + 1e-6 {
+                            let z_next = (z_cur - peck).max(z_bot);
+                            if first_peck {
+                                lines.push(format!("G01 Z{} F{}", fmt_num(z_next), fmt_num(f)));
+                                first_peck = false;
+                            } else {
+                                lines.push(format!("G00 Z{}", fmt_num((z_cur + 0.5).min(r_plane))));
+                                lines.push(format!("G01 Z{}", fmt_num(z_next)));
+                            }
+                            lines.push(format!("G00 Z{}", fmt_num(r_plane)));
+                            z_cur = z_next;
+                        }
+                        modal.reset();
+                        z_at_home = false;
                     }
-                    modal.reset();
                 }
                 "cycle_tap" => {
+                    z_at_home = false;
                     if is_haas && spindle_needs_restart && !spindle_running {
                         lines.push(format!("S{active_rpm} M03"));
                         spindle_running = true;
@@ -1750,6 +2162,9 @@ pub fn post_mill3_with_options(
         if active_mcall.is_some() {
             lines.push("MCALL".into());
         }
+        if active_iso_cycle.is_some() {
+            lines.push("G80".into());
+        }
 
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
             entries.push(TraceEntry {
@@ -1789,7 +2204,9 @@ pub fn post_mill3_with_options(
         } else if is_brother {
             lines.push("G49".into());
         }
-        emit_safe_home(&mut lines, safe_home_style, true);
+        if !z_at_home || is_siemens {
+            emit_safe_home(&mut lines, safe_home_style, true);
+        }
         if cancels_g52 {
             lines.push("G52 X0. Y0. Z0.".into());
         }

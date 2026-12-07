@@ -96,6 +96,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
+    "material", "coolant_type",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
     "referenced", "station", "pocket", "tool_number", "index", "offset", "h_offset", "d_offset",
 ];
@@ -176,7 +177,12 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "step_down", "step_over", "entry", "leave_wall", "leave_floor",
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
-        "profile_outside" | "profile_inside" => Some(&[
+        "profile_outside" => Some(&[
+            "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down",
+            "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
+            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -1977,6 +1983,46 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                     None,
                     None,
                     None,
+                );
+            }
+        }
+        if let Some(mat_s) = tf.get("material").and_then(EvalVal::as_str) {
+            let ml = mat_s.to_ascii_lowercase();
+            if !matches!(
+                ml.as_str(),
+                "hss" | "high_speed_steel" | "hss_co" | "hss-co" | "cobalt" | "m35" | "m42"
+                    | "carbide" | "solid_carbide" | "coated_carbide"
+                    | "indexable" | "indexable_carbide" | "cbn" | "ceramic" | "pcd"
+            ) {
+                report.add_error(
+                    "CNC-U10",
+                    "invalid_tool_material",
+                    format!(
+                        "Tool '{tname}' has unknown material '{mat_s}' (expected one of: hss, hss_co, carbide, coated_carbide, indexable, indexable_carbide, cbn, ceramic, pcd)."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Set `material: hss_co`, `carbide`, `coated_carbide`, or `indexable`."),
+                );
+            }
+        }
+        if let Some(ct_s) = tf.get("coolant_type").and_then(EvalVal::as_str) {
+            let cl = ct_s.to_ascii_lowercase();
+            if !matches!(
+                cl.as_str(),
+                "external" | "flood" | "tsc" | "through_spindle" | "mql" | "mist" | "air" | "dry"
+            ) {
+                report.add_error(
+                    "CNC-U10",
+                    "invalid_tool_coolant_type",
+                    format!(
+                        "Tool '{tname}' has unknown coolant_type '{ct_s}' (expected one of: external, flood, tsc, through_spindle, mql, mist, air, dry)."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Set `coolant_type: external` (flood) or `coolant_type: tsc` (through-spindle coolant)."),
                 );
             }
         }
@@ -4328,18 +4374,23 @@ fn validate_milling_cutting_load(
     let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
     let feed = op.fields.get("feed").and_then(EvalVal::as_qty);
 
+    let eff_dia_vc = if matches!(op.kind.as_str(), "chamfer" | "edge_break") {
+        (tdia * 0.75).max(1.5)
+    } else {
+        tdia
+    };
     let (eff_rpm, vc_m_min) = match speed {
         Some(q) if q.dimension == Dimension::SpindleSpeed && q.value > 0.0 => {
-            let vc = if tdia > 0.1 {
-                Some((std::f64::consts::PI * tdia * q.value) / 1000.0)
+            let vc = if eff_dia_vc > 0.1 {
+                Some((std::f64::consts::PI * eff_dia_vc * q.value) / 1000.0)
             } else {
                 None
             };
             (Some(q.value), vc)
         }
         Some(q) if q.dimension == Dimension::SurfaceSpeed && q.value > 0.0 => {
-            let rpm = if tdia > 0.1 {
-                Some((1000.0 * q.value) / (std::f64::consts::PI * tdia))
+            let rpm = if eff_dia_vc > 0.1 {
+                Some((1000.0 * q.value) / (std::f64::consts::PI * eff_dia_vc))
             } else {
                 None
             };
@@ -4442,7 +4493,42 @@ fn validate_milling_cutting_load(
         }
     }
 
-    // Tier 1: Physically impossible drill feed-per-rev or milling chip-load
+    // Tier 1 & Tier 2: Tool substrate + coolant-aware surface speed check (applies to BOTH drilling and milling!)
+    let is_tsc = crate::process_health::is_tsc_coolant(op, Some(tool));
+    let substrate = crate::process_health::tool_substrate_class(tool);
+    let (vc_opt_min, vc_opt_max) = crate::process_health::mill_vc_window_for(&prog.material, &op.kind, Some(tool), is_tsc);
+    if tool_vc_max.is_none() {
+        if let Some(vc) = vc_m_min {
+            if vc > vc_opt_max * 1.15 {
+                let burn_hint = if matches!(substrate, "hss" | "hss_co") {
+                    format!(
+                        "Reduce RPM so Vc stays within {vc_opt_min:.0}–{vc_opt_max:.0} m/min for {substrate} in {} (tool will burn rapidly at {vc:.1} m/min).",
+                        env.name
+                    )
+                } else {
+                    format!(
+                        "Reduce RPM so Vc stays within {vc_opt_min:.0}–{vc_opt_max:.0} m/min for {substrate} ({}) in {}, or declare explicit `vc_max` / `coolant_type: tsc`.",
+                        if is_tsc { "TSC" } else { "external flood" },
+                        env.name
+                    )
+                };
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_surface_speed_too_high",
+                    format!(
+                        "Operation '{}' surface speed ({vc:.1} m/min with {substrate} '{tool_name}') exceeds recommended {} range ({vc_opt_min:.0}–{vc_opt_max:.0} m/min).",
+                        op.kind, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some(&burn_hint),
+                );
+            }
+        }
+    }
+
+    // Tier 1: Physically impossible drill feed-per-rev, rubbing floor, and peck depth checks
     if matches!(op.kind.as_str(), "drill" | "spot_drill" | "countersink") {
         if let (Some(vf), Some(rpm)) = (vf_mm_min, eff_rpm) {
             if rpm > 1.0 && tdia > 0.5 && tool_max_feed.is_none() {
@@ -4460,6 +4546,38 @@ fn validate_milling_cutting_load(
                         Some(s_title),
                         Some(st_title),
                         Some("Check for a feed/RPM typo; typical drilling feed is 1–3% of drill diameter per revolution."),
+                    );
+                } else if env.work_hardening && fpr < (0.006 * tdia).max(0.02) {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_drill_rubbing_work_hardening",
+                        format!(
+                            "Operation '{}' feed-per-rev ({fpr:.3} mm/rev) is very low for work-hardening {} with Ø{tdia:.1}mm '{tool_name}' — drill tip may rub and work-harden the hole bottom.",
+                            op.kind, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Increase feed per rev or lower RPM proportionally so the drill shears a clean chip."),
+                    );
+                }
+            }
+        }
+        if op.kind == "drill" && env.work_hardening && tdia > 0.5 {
+            if let Some(peck_v) = q_val(op.fields.get("peck"), &[Dimension::Length]) {
+                let (_, peck_max) = crate::process_health::mill_peck_window_for(&prog.material, tdia, Some(tool), is_tsc);
+                if peck_v > peck_max * 1.15 {
+                    report.add_warning(
+                        "CNC-M14",
+                        "mill_drill_peck_too_deep",
+                        format!(
+                            "Drill peck depth ({peck_v:.2}mm = {:.2}×D) is too deep for {} with {substrate} Ø{tdia:.1}mm '{tool_name}' (recommended <= {peck_max:.2}mm) — high chip-packing and overheating risk.",
+                            peck_v / tdia, env.name
+                        ),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some("Reduce `peck` to <= 0.5×D for HSS/Co or <= 1.0×D for external-flood carbide in stainless/titanium."),
                     );
                 }
             }
@@ -4520,14 +4638,104 @@ fn validate_milling_cutting_load(
         }
     }
 
-    // Tier 2: Milling spindle power check
-    if let (Some(ap_v), Some(vf)) = (ap, vf_mm_min) {
+    // Tier 2: Minimum facing DOC plowing guard, coupled (ap, ae, L/D) load check, stickout warning, and spindle power
+    let cut_span_z = if op.kind == "face_mill" {
+        match (
+            q_val(op.fields.get("from_z"), &[Dimension::Length]),
+            q_val(op.fields.get("to_z"), &[Dimension::Length]),
+        ) {
+            (Some(fz), Some(tz)) => Some((fz - tz).abs()).filter(|&d| d > 1e-4),
+            _ => None,
+        }
+    } else {
+        match (
+            q_val(op.fields.get("z_top"), &[Dimension::Length]),
+            q_val(op.fields.get("z_bottom"), &[Dimension::Length]),
+        ) {
+            (Some(zt), Some(zb)) => Some((zt - zb).abs()).filter(|&d| d > 1e-4),
+            _ => None,
+        }
+    };
+    let eff_ap = ap.map(|sd| cut_span_z.map_or(sd, |span| sd.min(span)));
+
+    if op.kind == "face_mill" && env.work_hardening {
+        if let Some(doc_mm) = eff_ap {
+            if doc_mm < 0.35 - 1e-6 {
+                report.add_warning(
+                    "CNC-M14",
+                    "face_mill_min_doc_plowing",
+                    format!(
+                        "Face mill depth of cut ({doc_mm:.2}mm) is very shallow for work-hardening {} — inserts may plow below their edge hone/nose radius instead of shearing cleanly.",
+                        env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Increase facing depth of cut to >= 0.35–0.50mm (or use a sharp ground finishing wiper insert)."),
+                );
+            }
+        }
+    }
+
+    let ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value,
+        _ => if op.kind == "slot" {
+            tdia
+        } else if op.kind == "profile_outside" {
+            let (eff_ae, _) = crate::process_health::profile_outside_radial_engagement_mm(prog, op, tdia, Some(tool));
+            eff_ae
+        } else {
+            tdia * 0.45
+        },
+    };
+
+    if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot") && tdia > 0.5 {
+        let reach_mm = q_val(tool.get("reach"), &[Dimension::Length]).unwrap_or(0.0);
+        let ld_ratio = if reach_mm > 0.1 { reach_mm / tdia } else { 0.0 };
+        if let Some(ap_v) = eff_ap {
+            if env.work_hardening && ap_v > tdia * 0.50 && ae_v > tdia * 0.22 {
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_coupled_load_excessive",
+                    format!(
+                        "Operation '{}' combines deep axial cut (ap={ap_v:.2}mm = {:.0}%D) with heavy radial engagement (ae={ae_v:.2}mm = {:.0}%D) in work-hardening {} — high chatter/breakage risk.",
+                        op.kind, (ap_v / tdia) * 100.0, (ae_v / tdia) * 100.0, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Reduce `step_down` to <= 0.35–0.50×D for heavy radial cuts, or use a lighter radial step-over (<= 15% D) for deep axial HSM passes."),
+                );
+            }
+        }
+        let ld_thresh = if env.work_hardening {
+            3.0
+        } else if env.specific_cutting_force_n_mm2 >= 1500.0 {
+            4.5
+        } else {
+            7.0
+        };
+        if ld_ratio > ld_thresh {
+            let actual_depth = cut_span_z.or(eff_ap).unwrap_or(0.0);
+            if actual_depth > 0.0 && reach_mm > actual_depth * 2.2 + 8.0 {
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_tool_stickout_excessive",
+                    format!(
+                        "Tool '{tool_name}' stickout ratio L/D = {ld_ratio:.2} ({reach_mm:.1}mm reach / Ø{tdia:.1}mm) exceeds {ld_thresh:.1}×D while cutting only {actual_depth:.1}mm deep — unnecessary deflection and chatter risk."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Choke up tool stickout (<= 2.5–3.0×D) or use a stub-length end mill to dramatically increase rigidity."),
+                );
+            }
+        }
+    }
+
+    if let (Some(ap_v), Some(vf)) = (eff_ap, vf_mm_min) {
         if tdia > 0.5 && ap_v > 0.0 {
-            let ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
-                Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
-                Some(q) if q.dimension == Dimension::Length => q.value,
-                _ => if op.kind == "slot" { tdia } else { tdia * 0.45 },
-            };
             let req_kw = turning_geom::estimate_milling_power_kw(
                 env.specific_cutting_force_n_mm2,
                 ap_v,
@@ -6678,6 +6886,8 @@ struct SetupOuterSummary {
     w: f64,
     h: f64,
     depth_mm: f64,
+    left_depth_mm: f64,
+    right_depth_mm: f64,
     removed_top_alw: f64,
 }
 
@@ -7107,9 +7317,67 @@ fn validate_mill3(
         }
 
         let jaw_top_z = q_val(setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
+        let grip_z = q_val(setup.workholding.get("grip_z"), &[Dimension::Length]);
         let parallels_top_z = q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length]);
+        let z_zero_str = setup
+            .datum
+            .get("z_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("finished_top_face");
+        let setup_has_face_mill = setup
+            .steps
+            .iter()
+            .any(|st| st.ops.iter().any(|o| o.kind == "face_mill"));
+        if is_opp_from_setup && wh_type == "vise" && z_zero_str == "stock_top" {
+            let has_raw_carrier_tab = setup_has_face_mill
+                || part_thickness
+                    .zip(remaining_billet_h)
+                    .is_some_and(|(pt, rh)| rh > pt + 0.1);
+            if has_raw_carrier_tab {
+                report.add_warning(
+                    "CNC-M15",
+                    "op2_z_zero_on_raw_carrier_tab",
+                    "Flipped Op 2 vise setup sets `z_zero: stock_top` on a raw carrier tab; raw stock thickness variation will directly transfer into finished part thickness.",
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set `parallels_top_z: -<part_thickness>` in workholding, use `z_zero: finished_top_face` in datum, and calibrate Z0 from the vise parallels (`z: parallels(...)` in locate_datum)."),
+                );
+            }
+        }
         // (round(x*100), round(y*100)) -> (dia_mm, depth_mm, tip_angle_deg)
         let mut drilled_holes: HashMap<(i64, i64), (f64, f64, f64)> = HashMap::new();
+        // (round(x*100), round(y*100)) -> (spot_dia_at_top_mm, spot_angle_deg, spot_depth_mm, tool_name)
+        let mut spotted_holes: HashMap<(i64, i64), (f64, f64, f64, String)> = HashMap::new();
+        // Pre-scan tapped holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
+        let mut tapped_hole_major: HashMap<(i64, i64), f64> = HashMap::new();
+        for st in &setup.steps {
+            for o in &st.ops {
+                if o.kind == "tap" {
+                    let t_nm = o.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                    let major = prog
+                        .tools
+                        .get(t_nm)
+                        .and_then(|tf| tf.get("spec").and_then(EvalVal::as_str))
+                        .and_then(parse_iso_metric)
+                        .map(|(d, _)| d)
+                        .or_else(|| {
+                            prog.tools
+                                .get(t_nm)
+                                .and_then(|tf| q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                        })
+                        .unwrap_or(0.0);
+                    if major > 0.0 {
+                        for (px, py) in resolve_op_points(o, prog) {
+                            let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
+                            tapped_hole_major.insert(key, major);
+                        }
+                    }
+                }
+            }
+        }
+        let setup_mat_env = turning_geom::material_cutting_envelope(&prog.material);
+        let mut warned_vise_overhang = false;
         let mut seen_cutting_op = false;
         let mut seen_precision_op = false;
         let mut decked_to_zero = false;
@@ -7117,6 +7385,8 @@ fn validate_mill3(
         let mut cur_setup_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
         let mut cur_setup_pockets: Vec<SetupPocketBBox> = Vec::new();
         let mut cur_outer_info: Option<(f64, f64, f64)> = None;
+        let mut cur_left_depth = 0.0f64;
+        let mut cur_right_depth = 0.0f64;
         let mut cur_removed_top_alw = 0.0f64;
 
         for step in &setup.steps {
@@ -7297,11 +7567,11 @@ fn validate_mill3(
                     if !decked_to_zero {
                         let mut bore_tags_to_check: Vec<String> = Vec::new();
                         if let Some((xname, Some(kw))) = xy_call {
-                            if xname == "bore" {
+                            if matches!(xname, "bore" | "slot_center") {
                                 if let Some(t) = kw.get("datum").and_then(EvalVal::as_str) {
                                     bore_tags_to_check.push(t.to_string());
                                 }
-                            } else if xname == "two_holes" {
+                            } else if matches!(xname, "two_holes" | "two_slots") {
                                 for k in ["datum_a", "datum_b"] {
                                     if let Some(t) = kw.get(k).and_then(EvalVal::as_str) {
                                         bore_tags_to_check.push(t.to_string());
@@ -7327,12 +7597,82 @@ fn validate_mill3(
                                         "CNC-M13",
                                         "datum_not_accessible_or_overhang",
                                         format!(
-                                            "Datum bore '{tag}' (Op 1 depth {bore_depth:.1}mm) is buried beneath the un-faced Op 2 carrier tab ({rem_h:.1}mm billet height) and cannot be probed or indicated yet."
+                                            "Datum feature '{tag}' (Op 1 depth {bore_depth:.1}mm) is buried beneath the un-faced Op 2 carrier tab ({rem_h:.1}mm billet height) and cannot be probed or indicated yet."
                                         ),
                                         Some(op.span),
                                         Some(s_title),
                                         Some(st_title),
-                                        Some("Either bore all the way through the billet in Op 1, or deck off the carrier tab before calling locate_datum."),
+                                        Some("Either machine the datum feature all the way through the billet in Op 1, or deck off the carrier tab before calling locate_datum."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Guardrail A & B (CNC-M13): verify Op 1 outer walls are actually machined full-depth
+                    // before probing rect_web / x_web / end_wall in flipped Op 2.
+                    if let (true, Some(po)) = (is_opp_from_setup, prev_outer) {
+                        let req_wall_h = part_thickness.or_else(|| {
+                            remaining_billet_h.map(|rh| (rh - cur_removed_top_alw).max(0.0))
+                        });
+                        if let (Some(req_h), Some((xname, kw_opt))) = (req_wall_h, xy_call) {
+                            if xname == "rect_web" && po.depth_mm < req_h - 0.1 {
+                                report.add_error(
+                                    "CNC-M13",
+                                    "rect_web_on_unmachined_op2_wall",
+                                    format!(
+                                        "locate_datum uses 'rect_web' on flipped Op 2, but Op 1 only machined the outer walls {:.1}mm deep (part thickness {:.1}mm) — the upper Op 2 perimeter is still raw stock.",
+                                        po.depth_mm, req_h
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Reference Op 2 from through-features (`two_slots`, `slot_center`, `bore`), or add a full-depth `profile_outside { sides: x_ends }` pass in Op 1 and locate with `x_web` or `end_wall` + `fixed_jaw`."),
+                                );
+                            } else if xname == "x_web" {
+                                let x_ends_d = po.left_depth_mm.min(po.right_depth_mm);
+                                if x_ends_d < req_h - 0.1 {
+                                    report.add_error(
+                                        "CNC-M13",
+                                        "end_wall_not_full_depth",
+                                        format!(
+                                            "locate_datum uses 'x_web' on flipped Op 2, but Op 1 only machined both ±X end walls {:.1}mm deep (part thickness {:.1}mm).",
+                                            x_ends_d, req_h
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a full-depth `profile_outside { sides: x_ends, z_bottom: -<part_thickness + 0.2> }` pass in Op 1 so both non-jaw X ends are machined clean for Op 2 pickup."),
+                                    );
+                                }
+                            } else if matches!(
+                                xname,
+                                "end_wall" | "fixed_jaw_and_end_wall" | "left_wall" | "right_wall"
+                            ) {
+                                let req_side = match xname {
+                                    "right_wall" => "right",
+                                    "left_wall" => "left",
+                                    _ => kw_opt
+                                        .and_then(|kw| kw.get("side").and_then(EvalVal::as_str))
+                                        .unwrap_or("left"),
+                                };
+                                let swap_x = flip_mode == "180deg_about_y";
+                                let op1_side_d = match (req_side, swap_x) {
+                                    ("right", false) | ("left", true) => po.right_depth_mm,
+                                    _ => po.left_depth_mm,
+                                };
+                                if op1_side_d < req_h - 0.1 {
+                                    report.add_error(
+                                        "CNC-M13",
+                                        "end_wall_not_full_depth",
+                                        format!(
+                                            "locate_datum uses '{xname}' (side: {req_side}) on flipped Op 2, but Op 1 only machined that end wall {:.1}mm deep (part thickness {:.1}mm).",
+                                            op1_side_d, req_h
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a full-depth `profile_outside { sides: x_ends }` (or `sides: left` / `right`) pass in Op 1 before locating off that end wall in Op 2."),
                                     );
                                 }
                             }
@@ -7503,8 +7843,28 @@ fn validate_mill3(
                     }
                 }
 
-                // Track Op 1 outer_profile envelope for CNC-M13 carrier-tab overhang detection
+                // Track Op 1 outer_profile envelope for CNC-M13 carrier-tab overhang & full-depth wall checks
                 if op.kind == "profile_outside" {
+                    let sides = op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all");
+                    if !matches!(sides, "all" | "x_ends" | "left" | "right" | "y_ends" | "front" | "rear") {
+                        report.add_error(
+                            "CNC-M15",
+                            "invalid_profile_sides",
+                            format!(
+                                "profile_outside has invalid sides '{sides}' (expected one of: all, x_ends, left, right, y_ends, front, rear)."
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Use `sides: x_ends` (or `left`/`right`) for full-depth non-jaw clearance in a vise."),
+                        );
+                    }
+                    let finished_top_z = if z_zero_str == "stock_top" {
+                        -cur_removed_top_alw
+                    } else {
+                        0.0
+                    };
+                    let cum_wall_depth = (finished_top_z - eff_z_bot).max(cut_depth);
                     if let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) {
                         if let Some(cont) = prog.contours.get(cname) {
                             if let Some((x0, x1, y0, y1)) = contour_xy_bbox(cont, &op.transform) {
@@ -7513,7 +7873,25 @@ fn validate_mill3(
                                 let is_larger = cur_outer_info.map_or(true, |(cw, ch, _)| w * h >= cw * ch - 1.0);
                                 if is_larger {
                                     let prev_d = cur_outer_info.map(|(_, _, d)| d).unwrap_or(0.0);
-                                    cur_outer_info = Some((w, h, prev_d.max(cut_depth)));
+                                    let next_d = if sides == "all" {
+                                        prev_d.max(cum_wall_depth)
+                                    } else {
+                                        prev_d
+                                    };
+                                    cur_outer_info = Some((w, h, next_d));
+                                    match sides {
+                                        "all" | "x_ends" => {
+                                            cur_left_depth = cur_left_depth.max(cum_wall_depth);
+                                            cur_right_depth = cur_right_depth.max(cum_wall_depth);
+                                        }
+                                        "left" => {
+                                            cur_left_depth = cur_left_depth.max(cum_wall_depth);
+                                        }
+                                        "right" => {
+                                            cur_right_depth = cur_right_depth.max(cum_wall_depth);
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -7848,22 +8226,64 @@ fn validate_mill3(
                 }
 
                 if op.kind == "profile_outside" {
-                    if let (Some(jtz), Some(zb)) = (jaw_top_z, z_bot) {
-                        if zb <= jtz + 0.5 {
-                            report.add_error(
-                                "CNC-M06",
-                                "mill_vise_jaw_collision",
-                                format!("Outer profile cuts to Z={zb}mm, colliding with vise jaw top at Z={jtz}mm."),
+                    let sides = op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all");
+                    let is_non_jaw_sides = matches!(sides, "x_ends" | "left" | "right");
+                    if !is_non_jaw_sides {
+                        if let (Some(jtz), Some(zb)) = (jaw_top_z, z_bot) {
+                            if zb <= jtz + 0.5 {
+                                report.add_error(
+                                    "CNC-M06",
+                                    "mill_vise_jaw_collision",
+                                    format!("Outer profile cuts to Z={zb}mm, colliding with vise jaw top at Z={jtz}mm."),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Stay above vise jaw_top_z (+0.5mm margin), or use `sides: x_ends` (non-jaw ±X ends) for full-depth end clearance."),
+                                );
+                            }
+                        }
+                    } else if let (Some(ptz), Some(zb)) = (parallels_top_z, z_bot) {
+                        if zb < ptz - 0.05 {
+                            report.add_warning(
+                                "CNC-M04",
+                                "mill_non_jaw_side_parallels_clearance",
+                                format!(
+                                    "Non-jaw outer profile (sides: {sides}) cuts to Z={zb:.2}mm, below parallels top Z={ptz:.2}mm; confirm vise parallels do not extend under the ±X end overhang."
+                                ),
                                 Some(op.span),
                                 Some(s_title),
                                 Some(st_title),
-                                None,
+                                Some("Use parallels narrower than the part width in X, or stop Z slightly above parallels_top_z."),
                             );
                         }
                     }
                 }
 
                 if op.kind == "face_mill" {
+                    // Advisory vise overhang warning on high-force large face mills in high-force alloys (steel/stainless/Ti)
+                    if !warned_vise_overhang
+                        && wh_type == "vise"
+                        && setup_mat_env.specific_cutting_force_n_mm2 >= 1800.0
+                    {
+                        let tdia_fm = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                        if let (Some(gz), Some((_, _, sz))) = (grip_z, stock_dims) {
+                            let overhang_z = (sz - gz).max(0.0);
+                            if tdia_fm >= 40.0 && gz < 8.0 && overhang_z > gz {
+                                warned_vise_overhang = true;
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "mill_vise_shallow_grip_overhang",
+                                    format!(
+                                        "High-force face milling with Ø{tdia_fm:.0}mm '{tool_name}' runs against shallow vise grip ({gz:.1}mm gripped, {overhang_z:.1}mm sticking above jaws)."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Verify vise clamping torque, use climb passes with <= 60% step_over, or increase jaw grip depth if chatter occurs."),
+                                );
+                            }
+                        }
+                    }
                     // Bug #9: Enforce vise jaw clearance on face_mill just like profile_outside
                     if let Some(jtz) = jaw_top_z {
                         if eff_z_bot <= jtz + 0.5 {
@@ -7969,7 +8389,18 @@ fn validate_mill3(
                         }
                     }
 
-                    if op.kind == "drill" {
+                    if op.kind == "spot_drill" {
+                        let sd_tdia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+                        let sd_angle = q_val(tool.get("angle"), &[Dimension::Angle]).unwrap_or(90.0);
+                        let sd_dep = depth_f.unwrap_or(0.0);
+                        if sd_dep > 0.0 {
+                            let spot_dia = (2.0 * sd_dep * (sd_angle.to_radians() * 0.5).tan()).min(sd_tdia);
+                            for (px, py) in &pts {
+                                let key = ((*px * 100.0).round() as i64, (*py * 100.0).round() as i64);
+                                spotted_holes.insert(key, (spot_dia, sd_angle, sd_dep, tool_name.to_string()));
+                            }
+                        }
+                    } else if op.kind == "drill" {
                         if let Err(bad) = parse_depth_ref(op.fields.get("depth_ref")) {
                             report.add_error(
                                 "CNC-M16",
@@ -8031,8 +8462,46 @@ fn validate_mill3(
                                 );
                             }
                         }
+                        let mut warned_spot_dia = false;
+                        let mut warned_spot_angle = false;
                         for (px, py) in pts {
                             let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
+                            if let Some((spot_dia, spot_angle, spot_dep, spot_tool)) = spotted_holes.get(&key) {
+                                // For tapped holes, spotting up to tap_major + 1.2mm is an intentional 45-deg thread lead-in chamfer.
+                                let max_ok_spot_dia = tapped_hole_major
+                                    .get(&key)
+                                    .map(|&maj| maj + 1.2)
+                                    .unwrap_or(tdia - 0.05);
+                                if !warned_spot_dia && *spot_dia >= max_ok_spot_dia {
+                                    warned_spot_dia = true;
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "spot_dia_exceeds_drill_dia",
+                                        format!(
+                                            "Spot drill '{spot_tool}' produces Ø{spot_dia:.2}mm cone at top face (depth {spot_dep:.2}mm × {spot_angle:.0}°), which meets/exceeds following Ø{tdia:.2}mm drill '{tool_name}'."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Reduce spot_drill depth so computed spot diameter stays below the following drill diameter (unless an intentional top chamfer is desired)."),
+                                    );
+                                }
+                                if !warned_spot_angle && setup_mat_env.work_hardening && *spot_angle < tip_angle - 1.0 {
+                                    warned_spot_angle = true;
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "spot_angle_sharper_than_drill",
+                                        format!(
+                                            "Spot drill '{spot_tool}' ({spot_angle:.0}°) is sharper than following drill '{tool_name}' ({tip_angle:.0}°) in work-hardening {}; outer corners of the drill will engage first and may chip or burn.",
+                                            setup_mat_env.name
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Use a spot drill with point angle >= the following twist drill angle (e.g. 120°/140° spot drill for 118°/135° twist drills), or skip spotting for split-point carbide drills."),
+                                    );
+                                }
+                            }
                             drilled_holes
                                 .entry(key)
                                 .and_modify(|e| {
@@ -8153,6 +8622,8 @@ fn validate_mill3(
                     w,
                     h,
                     depth_mm,
+                    left_depth_mm: cur_left_depth.max(depth_mm),
+                    right_depth_mm: cur_right_depth.max(depth_mm),
                     removed_top_alw: cur_removed_top_alw,
                 },
             );
@@ -8163,6 +8634,8 @@ fn validate_mill3(
                     w: sx,
                     h: sy,
                     depth_mm: sz,
+                    left_depth_mm: sz,
+                    right_depth_mm: sz,
                     removed_top_alw: cur_removed_top_alw,
                 },
             );

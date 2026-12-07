@@ -110,6 +110,11 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
         let mut moves = Vec::new();
         let mut active_tool: Option<String> = None;
+        let mut at_z_home = true;
+        let mut last_spindle_rpm: Option<f64> = None;
+        let mut last_coolant: Option<String> = None;
+        let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut setup_uses_g68 = false;
 
@@ -140,7 +145,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         }
 
         for step in &setup.steps {
-            for op in &step.ops {
+            for (op_idx_in_step, op) in step.ops.iter().enumerate() {
                 let base = Move {
                     setup_title: setup.title.clone(),
                     step_index: step.index,
@@ -162,9 +167,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         "2. Verify released clamps are completely removed from toolpath zone".to_string(),
                         "3. Confirm remaining clamps are tight before pressing Cycle Start".to_string(),
                     ];
-                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        }
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if last_spindle_rpm.is_some() {
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
+                    }
+                    last_spindle_rpm = None;
+                    last_coolant = None;
+                    at_z_home = true;
                     moves.push(Move {
                         kind: "pause".into(),
                         meta: json!({
@@ -256,9 +270,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .unwrap_or_default();
 
                     let reason = format!("RECLAMP: {}", title.to_ascii_uppercase());
-                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        }
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if last_spindle_rpm.is_some() {
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
+                    }
+                    last_spindle_rpm = None;
+                    last_coolant = None;
+                    at_z_home = true;
                     moves.push(Move {
                         kind: "pause".into(),
                         meta: json!({
@@ -390,12 +413,62 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .unwrap_or("midpoint")
                         .to_string();
 
+                    let is_two_slots = xy_kind == "two_slots";
+                    let is_x_web = xy_kind == "x_web";
+                    let is_end_wall = matches!(
+                        xy_kind,
+                        "end_wall" | "fixed_jaw_and_end_wall" | "left_wall" | "right_wall"
+                    );
+                    let is_parallels_z = matches!(z_kind, "parallels" | "parallels_top" | "parallels_z");
+
+                    let end_side = xy_kw
+                        .and_then(|kw| kw.get("side").and_then(EvalVal::as_str))
+                        .unwrap_or(if xy_kind == "right_wall" { "right" } else { "left" })
+                        .to_string();
+                    let y_datum = xy_kw
+                        .and_then(|kw| kw.get("y_datum").and_then(EvalVal::as_str))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| if !rot_datum.is_empty() { rot_datum.as_str() } else { "fixed_jaw" })
+                        .to_string();
                     let rect_w = xy_kw
-                        .and_then(|kw| q_opt(kw.get("w")).or_else(|| q_opt(kw.get("width"))))
-                        .unwrap_or_else(|| if xy_kind == "slot_center" { 12.0 } else { (sx * 0.5).max(30.0) });
+                        .and_then(|kw| {
+                            q_opt(kw.get("w"))
+                                .or_else(|| q_opt(kw.get("width")))
+                                .or_else(|| q_opt(kw.get("x_span")))
+                                .or_else(|| q_opt(kw.get("slot_w")))
+                        })
+                        .unwrap_or_else(|| {
+                            if xy_kind == "slot_center" {
+                                12.0
+                            } else if is_two_slots {
+                                (sx * 0.8).max(40.0)
+                            } else {
+                                (sx * 0.5).max(30.0)
+                            }
+                        });
                     let rect_h = xy_kw
-                        .and_then(|kw| q_opt(kw.get("h")).or_else(|| q_opt(kw.get("height"))).or_else(|| q_opt(kw.get("length"))))
-                        .unwrap_or_else(|| if xy_kind == "slot_center" { 40.0 } else { (sy * 0.5).max(20.0) });
+                        .and_then(|kw| {
+                            q_opt(kw.get("h"))
+                                .or_else(|| q_opt(kw.get("height")))
+                                .or_else(|| q_opt(kw.get("length")))
+                                .or_else(|| q_opt(kw.get("slot_len")))
+                        })
+                        .unwrap_or_else(|| if matches!(xy_kind, "slot_center" | "two_slots") { 40.0 } else { (sy * 0.5).max(20.0) });
+                    let slot_w_each = xy_kw
+                        .and_then(|kw| q_opt(kw.get("slot_w")).or_else(|| q_opt(kw.get("width"))))
+                        .unwrap_or(10.0);
+                    let x_offset_mm = xy_kw
+                        .and_then(|kw| q_opt(kw.get("x_offset")).or_else(|| q_opt(kw.get("x"))))
+                        .unwrap_or_else(|| {
+                            if end_side.eq_ignore_ascii_case("right") {
+                                sx * 0.5
+                            } else {
+                                -sx * 0.5
+                            }
+                        });
+                    let y_offset_mm = xy_kw
+                        .and_then(|kw| q_opt(kw.get("y_offset")).or_else(|| q_opt(kw.get("y"))))
+                        .unwrap_or(sy * 0.5);
                     let slot_axis = xy_kw
                         .and_then(|kw| kw.get("axis").and_then(EvalVal::as_str))
                         .unwrap_or("x")
@@ -410,9 +483,25 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     let edge_span = rot_kw
                         .and_then(|kw| q_opt(kw.get("span")))
                         .unwrap_or((sx * 0.6).max(60.0));
-                    let z_surface = z_kw
-                        .and_then(|kw| q_opt(kw.get("z")).or_else(|| q_opt(kw.get("expected_z"))))
+                    let parallels_part_h = z_kw
+                        .and_then(|kw| {
+                            q_opt(kw.get("part_thickness"))
+                                .or_else(|| q_opt(kw.get("height")))
+                                .or_else(|| q_opt(kw.get("top_z")).map(f64::abs))
+                                .or_else(|| q_opt(kw.get("z")).map(f64::abs))
+                        })
+                        .or_else(|| q_opt(setup.datum.get("part_thickness")))
+                        .or_else(|| q_opt(setup.workholding.get("parallels_top_z")).map(f64::abs))
                         .unwrap_or(0.0);
+                    let z_surface = if is_parallels_z {
+                        z_kw
+                            .and_then(|kw| q_opt(kw.get("top_z")).or_else(|| q_opt(kw.get("z"))))
+                            .unwrap_or(-parallels_part_h)
+                    } else {
+                        z_kw
+                            .and_then(|kw| q_opt(kw.get("z")).or_else(|| q_opt(kw.get("expected_z"))))
+                            .unwrap_or(0.0)
+                    };
                     let z_tol = z_kw
                         .and_then(|kw| q_opt(kw.get("tol")))
                         .unwrap_or(0.2);
@@ -483,9 +572,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .and_then(|kw| q_opt(kw.get("h")).or_else(|| q_opt(kw.get("height"))))
                         .unwrap_or(sy);
 
-                    let z_offset_mm = z_kw
-                        .and_then(|kw| q_opt(kw.get("height")).or_else(|| q_opt(kw.get("z"))).or_else(|| q_opt(kw.get("expected_z"))))
-                        .unwrap_or(0.0);
+                    let z_offset_mm = if is_parallels_z {
+                        parallels_part_h
+                    } else {
+                        z_kw
+                            .and_then(|kw| q_opt(kw.get("height")).or_else(|| q_opt(kw.get("z"))).or_else(|| q_opt(kw.get("expected_z"))))
+                            .unwrap_or(0.0)
+                    };
 
                     let build_datum_meta = |mode: &str,
                                             p_num_opt: Option<u64>,
@@ -524,6 +617,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         m.insert("datum_dia2".into(), json!(r2(dia_b)));
                         m.insert("rect_w".into(), json!(r2(rect_w)));
                         m.insert("rect_h".into(), json!(r2(rect_h)));
+                        m.insert("y_datum".into(), json!(y_datum));
+                        m.insert("end_side".into(), json!(end_side));
+                        m.insert("x_offset_mm".into(), json!(r2(x_offset_mm)));
+                        m.insert("y_offset_mm".into(), json!(r2(y_offset_mm)));
                         m.insert("slot_axis".into(), json!(slot_axis));
                         m.insert("start_deg".into(), json!(r2(start_deg)));
                         m.insert("sweep_deg".into(), json!(r2(sweep_deg)));
@@ -558,6 +655,66 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             checklist.push(format!(
                                 "4. Controller verifies span ({:.2}mm -> #3000=3), computes {} origin + #189=ATAN -> G10 L2 P{} ({}) + G68",
                                 nom_span, origin_mode, p_num, work_offset
+                            ));
+                        } else if is_two_slots {
+                            checklist.push(format!(
+                                "1. #3006=1 (x2): Touch outer X wall of {} (#111) & outer X wall of {} (#113) -> verify span {:.2}mm -> #101=(#111+#113)/2",
+                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum },
+                                if datum_b.is_empty() { "SLOT_B" } else { &datum_b },
+                                rect_w
+                            ));
+                            checklist.push(format!(
+                                "2. #3006=1 (x2): Touch +Y & -Y ends of {} (#112, #114) -> #102=(#112+#114)/2",
+                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum }
+                            ));
+                            checklist.push(format!(
+                                "3. #3006=1: Touch Z reference ({}) -> captures #103=#5023{}",
+                                z_kind.replace('_', " "),
+                                if z_offset_mm.abs() > 1e-4 { format!("+{:.2}", z_offset_mm) } else { String::new() }
+                            ));
+                            checklist.push(format!(
+                                "4. Controller verifies slot span & writes G10 L2 P{} X#101 Y#102 Z#103 ({})",
+                                p_num, work_offset
+                            ));
+                        } else if is_x_web {
+                            checklist.push(format!(
+                                "1. #3006=1 (x2): Touch full-depth Left (-X) & Right (+X) end walls (#111, #113, W={:.2}mm) -> #101=(#111+#113)/2",
+                                rect_w
+                            ));
+                            checklist.push(format!(
+                                "2. #3006=1: Touch fixed vise jaw / {} Y face -> captures #102=#5022{}",
+                                y_datum,
+                                if y_offset_mm.abs() > 1e-4 { format!("-{:.2}", y_offset_mm) } else { String::new() }
+                            ));
+                            checklist.push(format!(
+                                "3. #3006=1: Touch Z reference ({}) -> captures #103=#5023{}",
+                                z_kind.replace('_', " "),
+                                if z_offset_mm.abs() > 1e-4 { format!("+{:.2}", z_offset_mm) } else { String::new() }
+                            ));
+                            checklist.push(format!(
+                                "4. Controller verifies X-web width & writes G10 L2 P{} X#101 Y#102 Z#103 ({})",
+                                p_num, work_offset
+                            ));
+                        } else if is_end_wall {
+                            checklist.push(format!(
+                                "1. #3006=1: Touch full-depth {} end wall ({}) -> captures #101=#5021{:+.2}",
+                                end_side,
+                                if from_datum.is_empty() { "END_WALL" } else { &from_datum },
+                                -x_offset_mm
+                            ));
+                            checklist.push(format!(
+                                "2. #3006=1: Touch fixed vise jaw / {} Y face -> captures #102=#5022{:+.2}",
+                                y_datum,
+                                -y_offset_mm
+                            ));
+                            checklist.push(format!(
+                                "3. #3006=1: Touch Z reference ({}) -> captures #103=#5023{}",
+                                z_kind.replace('_', " "),
+                                if z_offset_mm.abs() > 1e-4 { format!("+{:.2}", z_offset_mm) } else { String::new() }
+                            ));
+                            checklist.push(format!(
+                                "4. Controller writes G10 L2 P{} X#101 Y#102 Z#103 ({})",
+                                p_num, work_offset
                             ));
                         } else {
                             checklist.push(format!(
@@ -640,6 +797,38 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             _ => None,
                         } {
                             checklist.push(preset_line);
+                        } else if is_two_slots {
+                            checklist.push(format!(
+                                "1. Edge-finder inside {} & {} (tip radius cancels): touch outer X walls (verify span {:.2}mm + tip dia) -> midpoint = {} X0; touch both Y ends of {} (verify {:.2}mm + tip dia) -> midpoint = {} Y0",
+                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum },
+                                if datum_b.is_empty() { "SLOT_B" } else { &datum_b },
+                                rect_w,
+                                work_offset,
+                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum },
+                                rect_h,
+                                work_offset
+                            ));
+                        } else if is_x_web {
+                            checklist.push(format!(
+                                "1. X0: edge-finder midpoint across full-depth Left & Right end walls ({}, W={:.2}mm) -> {} X0; Y0: touch fixed vise jaw ({}, shift {:+.2}mm) -> {} Y0",
+                                if from_datum.is_empty() { "END_WALLS" } else { &from_datum },
+                                rect_w,
+                                work_offset,
+                                y_datum,
+                                -y_offset_mm,
+                                work_offset
+                            ));
+                        } else if is_end_wall {
+                            checklist.push(format!(
+                                "1. X0: edge-finder on full-depth {} end wall ({}, shift {:+.2}mm) -> {} X0; Y0: fixed vise jaw ({}, shift {:+.2}mm) -> {} Y0",
+                                end_side,
+                                if from_datum.is_empty() { "END_WALL" } else { &from_datum },
+                                -x_offset_mm,
+                                work_offset,
+                                y_datum,
+                                -y_offset_mm,
+                                work_offset
+                            ));
                         } else if two_feature_mode {
                             checklist.push(format!(
                                 "1. Pick up {} ({}) and {} ({}) centers -> set {} XY origin ({})",
@@ -681,10 +870,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             _ => "2. Axisymmetric part — verify concentric alignment".to_string(),
                         };
                         checklist.push(rot_line);
-                        checklist.push(format!(
-                            "3. Set {work_offset} Z0 ({}) and verify {work_offset} active before Cycle Start",
-                            z_kind.replace('_', " ")
-                        ));
+                        if is_parallels_z && z_offset_mm > 1e-3 {
+                            checklist.push(format!(
+                                "3. Touch parallels top (under finished Op 1 face) -> set {work_offset} Z = -{z_offset_mm:.3}mm (so {work_offset} Z0 = exact finished top face, independent of raw carrier tab thickness)"
+                            ));
+                        } else {
+                            checklist.push(format!(
+                                "3. Set {work_offset} Z0 ({}) and verify {work_offset} active before Cycle Start",
+                                z_kind.replace('_', " ")
+                            ));
+                        }
                         let reason = format!(
                             "CONFIRM {} DATUM LOCATED BEFORE CUTTING OP {}",
                             work_offset, setup.index
@@ -1203,6 +1398,148 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
                                 ..pbase.clone()
                             });
+                        } else if is_two_slots {
+                            let half_sw = (slot_w_each / 2.0 - tip_rad).max(1.5);
+                            let p_num = wo_num.saturating_sub(53).clamp(1, 6);
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx + half_sw)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "two_slots_a",
+                                    "slot_w_mm": r2(slot_w_each),
+                                    "slot_len_mm": r2(rect_h),
+                                    "tol_mm": tol_dia,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx2)),
+                                y: Some(r2(cy2)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected_xy", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx2)),
+                                y: Some(r2(cy2)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx2 + half_sw)),
+                                y: Some(r2(cy2)),
+                                z: Some(r2(z_probe)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "two_slots_b",
+                                    "slot_w_mm": r2(slot_w_each),
+                                    "slot_len_mm": r2(rect_h),
+                                    "tol_mm": tol_dia,
+                                    "p_num": p_num,
+                                    "work_offset": work_offset,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx2)),
+                                y: Some(r2(cy2)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                        } else if is_x_web {
+                            let hx = rect_w / 2.0 + tip_rad;
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx + hx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "x_web",
+                                    "w_mm": r2(rect_w),
+                                    "y_edge_mm": r2(y_offset_mm),
+                                    "tol_mm": tol_dia,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
+                        } else if is_end_wall {
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(x_offset_mm)),
+                                y: Some(r2(y_offset_mm)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(600.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "probe_cycle": "end_wall",
+                                    "x_edge_mm": r2(x_offset_mm),
+                                    "y_edge_mm": r2(y_offset_mm),
+                                    "tol_mm": tol_dia,
+                                    "work_offset_num": wo_num,
+                                }),
+                                ..pbase.clone()
+                            });
+                            moves.push(Move {
+                                kind: "probe".into(),
+                                x: Some(r2(cx)),
+                                y: Some(r2(cy)),
+                                z: Some(r2(z_clear)),
+                                feed: Some(3000.0),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({ "probe_cycle": "protected", "work_offset_num": wo_num }),
+                                ..pbase.clone()
+                            });
                         } else if xy_kind == "arc_three_point" {
                             let r_arc = (nominal_dia / 2.0 - tip_rad).max(2.0);
                             let a1 = start_deg.to_radians();
@@ -1369,7 +1706,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 (0.0, 0.0)
                             }
                         });
-                        let z_cycle = if z_kind == "shelf" { "shelf_z" } else { "surface_z" };
+                        let z_cycle = if z_kind == "shelf" {
+                            "shelf_z"
+                        } else if is_parallels_z {
+                            "parallels_z"
+                        } else {
+                            "surface_z"
+                        };
                         moves.push(Move {
                             kind: "probe".into(),
                             x: Some(r2(sx_z)),
@@ -1807,9 +2150,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     if !chk_tool.is_empty() && !tools_used.contains(&chk_tool) {
                         tools_used.push(chk_tool.clone());
                     }
-                    moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                    moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                        }
+                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if last_spindle_rpm.is_some() {
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
+                    }
+                    last_spindle_rpm = None;
+                    last_coolant = None;
+                    at_z_home = true;
                     if has_probe {
                         if !chk_tool.is_empty() && active_tool.as_deref() != Some(chk_tool.as_str()) {
                             let tc_meta = if uses_phase3_ref {
@@ -1913,8 +2265,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
                 if !tool_name.is_empty() && active_tool.as_deref() != Some(tool_name.as_str()) {
                     if active_tool.is_some() {
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        } else if last_spindle_rpm.is_some() {
+                            moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        }
                     }
                     let tc_meta = if uses_phase3_ref {
                         build_mill_tool_ref_meta(setup, &tool_name, tool, cut_dir)
@@ -1923,76 +2284,128 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     };
                     moves.push(Move { kind: "tool_change".into(), tool_name: Some(tool_name.clone()), meta: tc_meta, ..base.clone() });
                     active_tool = Some(tool_name.clone());
+                    last_spindle_rpm = None;
+                    last_coolant = None;
                 }
 
-                // Spindle & coolant
+                // Spindle & coolant (deduplicated when modal state is unchanged on the same tool)
                 let resolved_rpm = resolve_mill3_rpm(op, tool);
                 if let Some(rpm) = resolved_rpm {
-                    moves.push(Move {
-                        kind: "spindle".into(),
-                        spindle_rpm: Some(rpm),
-                        spindle_dir: Some("cw".into()),
-                        ..base.clone()
-                    });
+                    if last_spindle_rpm.is_none_or(|prev| (prev - rpm).abs() > 0.5) {
+                        moves.push(Move {
+                            kind: "spindle".into(),
+                            spindle_rpm: Some(rpm),
+                            spindle_dir: Some("cw".into()),
+                            ..base.clone()
+                        });
+                        last_spindle_rpm = Some(rpm);
+                    }
                 }
                 if let Some(c) = op.fields.get("coolant").and_then(EvalVal::as_str) {
-                    moves.push(Move { kind: "coolant".into(), coolant: Some(c.into()), ..base.clone() });
+                    if last_coolant.as_deref() != Some(c) {
+                        moves.push(Move { kind: "coolant".into(), coolant: Some(c.into()), ..base.clone() });
+                        last_coolant = Some(c.to_string());
+                    }
                 }
 
                 let feed = mill_feed(op, tool);
                 let op_moves_start = moves.len();
+                at_z_home = false;
 
                 match op.kind.as_str() {
                     "face_mill" => {
                         let tdia = q_or(tool.get("dia"), 50.0);
+                        let tr = tdia * 0.5;
                         let from_z = q_or(op.fields.get("from_z"), 1.0);
                         let to_z = q_or(op.fields.get("to_z"), 0.0);
                         let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
-                        let step_y = (tdia * (q_or(op.fields.get("step_over"), 65.0) / 100.0)).max(1.0);
+                        let step_over_pct = q_or(op.fields.get("step_over"), 65.0).clamp(10.0, 95.0);
+                        let max_ae = (tdia * (step_over_pct / 100.0)).max(1.0);
                         let x_left = -sx / 2.0 - tdia * 0.6;
                         let x_right = sx / 2.0 + tdia * 0.6;
-                        let y_start = -sy / 2.0 + tdia * 0.25;
-                        let y_end = sy / 2.0 - tdia * 0.25;
+                        // Guarantee EVERY pass (including Pass 1!) obeys ae <= step_over * dia
+                        // while wiping full stock Y span [-sy/2, +sy/2] with 0.5mm exit overlap.
+                        let cover_y = sy + 0.5;
+                        let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
+                        let ae_each = cover_y / (n_passes as f64);
+                        let one_way_climb = cut_dir != "conventional";
+                        // For CW spindle (M03), moving +X with uncut stock on the -Y side
+                        // enters thick near 3 o'clock and exits thin near 6 o'clock (true climb milling).
+                        let pass_ys: Vec<f64> = if one_way_climb {
+                            (0..n_passes)
+                                .map(|k| (sy * 0.5 + tr) - ((k + 1) as f64) * ae_each)
+                                .collect()
+                        } else {
+                            (0..n_passes)
+                                .map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each)
+                                .collect()
+                        };
                         let mut z_cur = from_z;
                         while z_cur > to_z + 1e-6 {
                             let z_next = (z_cur - step_down).max(to_z);
-                            let mut y = y_start;
-                            let mut dir = 1.0;
+                            let safe_hop_z = (z_cur + clearance_z).min(retract_z);
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), x: Some(x_left), y: Some(y), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some(z_next + clearance_z), ..base.clone() });
-                            moves.push(Move {
-                                kind: "linear".into(),
-                                z: Some(z_next),
-                                feed: Some((feed * 4.0).round() / 10.0),
-                                feed_mode: Some("mm_min".into()),
-                                ..base.clone()
-                            });
-                            loop {
-                                let tx = if dir > 0.0 { x_right } else { x_left };
-                                moves.push(Move {
-                                    kind: "linear".into(),
-                                    x: Some(tx),
-                                    y: Some(y),
-                                    z: Some(z_next),
-                                    feed: Some(feed),
-                                    feed_mode: Some("mm_min".into()),
-                                    ..base.clone()
-                                });
-                                if y >= y_end - 1e-6 {
-                                    break;
+                            if one_way_climb {
+                                for (idx, &y) in pass_ys.iter().enumerate() {
+                                    if idx > 0 {
+                                        moves.push(Move { kind: "rapid".into(), z: Some(safe_hop_z), ..base.clone() });
+                                    }
+                                    moves.push(Move { kind: "rapid".into(), x: Some(x_left), y: Some(y), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), z: Some(z_next + clearance_z), ..base.clone() });
+                                    moves.push(Move {
+                                        kind: "linear".into(),
+                                        z: Some(z_next),
+                                        feed: Some((feed * 4.0).round() / 10.0),
+                                        feed_mode: Some("mm_min".into()),
+                                        ..base.clone()
+                                    });
+                                    moves.push(Move {
+                                        kind: "linear".into(),
+                                        x: Some(x_right),
+                                        y: Some(y),
+                                        z: Some(z_next),
+                                        feed: Some(feed),
+                                        feed_mode: Some("mm_min".into()),
+                                        ..base.clone()
+                                    });
                                 }
-                                y = (y + step_y).min(y_end);
-                                dir = -dir;
+                            } else {
+                                let mut dir = 1.0;
+                                let first_y = pass_ys[0];
+                                moves.push(Move { kind: "rapid".into(), x: Some(x_left), y: Some(first_y), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), z: Some(z_next + clearance_z), ..base.clone() });
                                 moves.push(Move {
                                     kind: "linear".into(),
-                                    x: Some(tx),
-                                    y: Some(y),
                                     z: Some(z_next),
-                                    feed: Some(feed),
+                                    feed: Some((feed * 4.0).round() / 10.0),
                                     feed_mode: Some("mm_min".into()),
                                     ..base.clone()
                                 });
+                                for (idx, &y) in pass_ys.iter().enumerate() {
+                                    if idx > 0 {
+                                        let prev_x = if dir > 0.0 { x_left } else { x_right };
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            x: Some(prev_x),
+                                            y: Some(y),
+                                            z: Some(z_next),
+                                            feed: Some(feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
+                                    }
+                                    let tx = if dir > 0.0 { x_right } else { x_left };
+                                    moves.push(Move {
+                                        kind: "linear".into(),
+                                        x: Some(tx),
+                                        y: Some(y),
+                                        z: Some(z_next),
+                                        feed: Some(feed),
+                                        feed_mode: Some("mm_min".into()),
+                                        ..base.clone()
+                                    });
+                                    dir = -dir;
+                                }
                             }
                             if let Some(last_mv) = moves.last_mut() {
                                 last_mv.meta = json!({
@@ -2047,9 +2460,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let wall_pts = contour_polyline(cont, -eff_inset, &op.transform, true, cut_dir);
                             if !wall_pts.is_empty() {
                                 let entry_strategy = parse_entry_strategy(op, tdia);
-                                let (use_helix, req_helix_r) = match entry_strategy {
-                                    EntryStrategy::Helix { req_r, .. } => (true, req_r),
-                                    _ => (false, 0.0),
+                                let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
+                                    EntryStrategy::Helix { req_r, ramp_deg } => (true, req_r, ramp_deg),
+                                    _ => (false, 0.0, 2.5),
                                 };
 
                                 let target_bot = z_bottom + leave_f;
@@ -2307,19 +2720,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                     }
                                                     if let Some(((cx, cy), hr)) = helix(ring) {
-                                                        moves.push(Move { kind: "rapid".into(), x: Some(cx + hr), y: Some(cy), ..base.clone() });
-                                                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                        moves.push(Move {
-                                                            kind: "arc_ccw".into(),
-                                                            x: Some(cx + hr),
-                                                            y: Some(cy),
-                                                            z: Some(z_next),
-                                                            i: Some(-hr),
-                                                            j: Some(0.0),
-                                                            feed: Some(plunge_feed),
-                                                            feed_mode: Some("mm_min".into()),
-                                                            ..base.clone()
-                                                        });
+                                                        emit_helix_entry(
+                                                            &mut moves,
+                                                            &base,
+                                                            (cx + hr, cy),
+                                                            (cx, cy),
+                                                            z_cur,
+                                                            z_next,
+                                                            clearance_z,
+                                                            helix_ramp_deg,
+                                                            plunge_feed,
+                                                        );
                                                         path = reach((cx + hr, cy));
                                                         if path.is_none() {
                                                             moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
@@ -2373,6 +2784,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     } else {
                                                         vec![rings.last().unwrap().clone()]
                                                     };
+                                                let lead_arc_r = parse_lead_arc_rad(op.fields.get("lead_in"));
                                                 let lead_d = if pocket_comp_mode == MillCompMode::Controller {
                                                     q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
                                                 } else {
@@ -2397,6 +2809,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         pocket_comp_mode,
                                                         lead_d,
                                                         lead_out_d,
+                                                        lead_arc_r,
+                                                        true,
+                                                        tr,
                                                         at.is_some(),
                                                         &base,
                                                     );
@@ -2623,19 +3038,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             let (wx, wy) = op.transform.apply_xy(ex, ey);
                                             if use_helix && hr > 0.25 {
                                                 let (hx, hy) = op.transform.apply_xy(ex + hr, ey);
-                                                moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move {
-                                                    kind: "arc_ccw".into(),
-                                                    x: Some(hx),
-                                                    y: Some(hy),
-                                                    z: Some(z_next),
-                                                    i: Some(wx - hx),
-                                                    j: Some(wy - hy),
-                                                    feed: Some(plunge_feed),
-                                                    feed_mode: Some("mm_min".into()),
-                                                    ..base.clone()
-                                                });
+                                                emit_helix_entry(
+                                                    &mut moves,
+                                                    &base,
+                                                    (hx, hy),
+                                                    (wx, wy),
+                                                    z_cur,
+                                                    z_next,
+                                                    clearance_z,
+                                                    helix_ramp_deg,
+                                                    plunge_feed,
+                                                );
                                                 cur_local = Some((ex + hr, ey));
                                             } else {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wx), y: Some(wy), ..base.clone() });
@@ -2715,6 +3128,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             };
                                         for wp in &wall_for_cut {
                                             if pocket_comp_mode != MillCompMode::Cam {
+                                                let lead_arc_r = parse_lead_arc_rad(op.fields.get("lead_in"));
                                                 let lead_d = if pocket_comp_mode == MillCompMode::Controller {
                                                     q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
                                                 } else {
@@ -2738,6 +3152,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     pocket_comp_mode,
                                                     lead_d,
                                                     lead_out_d,
+                                                    lead_arc_r,
+                                                    true,
+                                                    tr,
                                                     true,
                                                     &base,
                                                 );
@@ -2834,8 +3251,15 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 }
                             })
                             .and_then(EvalVal::as_str);
+                        let profile_sides = if op.kind == "profile_outside" {
+                            op.fields.get("sides").and_then(EvalVal::as_str).unwrap_or("all")
+                        } else {
+                            "all"
+                        };
+                        let is_non_jaw_sides = op.kind == "profile_outside"
+                            && matches!(profile_sides, "x_ends" | "left" | "right");
                         let mut slot_cad_boundary: Option<serde_json::Value> = None;
-                        let (passes, line_flat_info): (Vec<ContourPath2D>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
+                        let (passes, line_flat_info): (Vec<(ContourPath2D, bool)>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
@@ -2850,16 +3274,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 };
                                 let (a, b) = if op.transform.is_reflected() { (p2, p1) } else { (p1, p2) };
                                 (
-                                    vec![ContourPath2D {
-                                        start: a,
-                                        segs: vec![PathSeg2D::Line { to: b }],
-                                    }],
+                                    vec![(
+                                        ContourPath2D {
+                                            start: a,
+                                            segs: vec![PathSeg2D::Line { to: b }],
+                                        },
+                                        true,
+                                    )],
                                     flat_meta,
                                 )
                             }
                             _ => {
                                 let cont = contour_name.and_then(|n| prog.contours.get(n));
-                                let mut rings: Vec<ContourPath2D> = Vec::new();
+                                let mut rings: Vec<(ContourPath2D, bool)> = Vec::new();
                                 if let Some(c) = cont {
                                     if op.kind == "slot" {
                                         if !is_cyl_stock {
@@ -2872,28 +3299,134 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     let a = op.transform.apply_xy(p1.0, p1.1);
                                                     let b = op.transform.apply_xy(p2.0, p2.1);
                                                     let (a, b) = if op.transform.is_reflected() { (b, a) } else { (a, b) };
-                                                    rings.push(ContourPath2D {
-                                                        start: a,
-                                                        segs: vec![PathSeg2D::Line { to: b }],
-                                                    });
+                                                    rings.push((
+                                                        ContourPath2D {
+                                                            start: a,
+                                                            segs: vec![PathSeg2D::Line { to: b }],
+                                                        },
+                                                        true,
+                                                    ));
                                                 } else {
-                                                    rings.extend(contour_paths(c, -slot_inset, &op.transform, true, cut_dir));
+                                                    for r in contour_paths(c, -slot_inset, &op.transform, true, cut_dir) {
+                                                        rings.push((r, true));
+                                                    }
                                                 }
                                             }
                                         } else if pocket_local_bounds(c, slot_inset).is_some() {
-                                            rings.extend(contour_paths(c, -slot_inset, &op.transform, true, cut_dir));
+                                            for r in contour_paths(c, -slot_inset, &op.transform, true, cut_dir) {
+                                                rings.push((r, true));
+                                            }
+                                        }
+                                    } else if op.kind == "profile_outside" && profile_sides != "all" {
+                                        let poly = contour_polyline(c, 0.0, &op.transform, false, cut_dir);
+                                        if !poly.is_empty() {
+                                            let mut min_x = f64::INFINITY;
+                                            let mut max_x = f64::NEG_INFINITY;
+                                            let mut min_y = f64::INFINITY;
+                                            let mut max_y = f64::NEG_INFINITY;
+                                            for &(px, py) in &poly {
+                                                min_x = min_x.min(px);
+                                                max_x = max_x.max(px);
+                                                min_y = min_y.min(py);
+                                                max_y = max_y.max(py);
+                                            }
+                                            let stock_min_x = -sx * 0.5;
+                                            let stock_max_x = sx * 0.5;
+                                            let stock_min_y = -sy * 0.5;
+                                            let stock_max_y = sy * 0.5;
+                                            let y_lo = min_y.min(stock_min_y) - tr - 3.0;
+                                            let y_hi = max_y.max(stock_max_y) + tr + 3.0;
+                                            let x_lo = min_x.min(stock_min_x) - tr - 3.0;
+                                            let x_hi = max_x.max(stock_max_x) + tr + 3.0;
+                                            let step_r = (tdia * 0.65).max(1.0);
+                                            let fin_off = if contour_is_pre_offset(c) { 0.0 } else { offset };
+                                            let cam_fin_off = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
+                                            let flip_dir = (cut_dir == "conventional") ^ op.transform.is_reflected();
+                                            let make_seg = |a: (f64, f64), b: (f64, f64)| -> ContourPath2D {
+                                                let (s, e) = if flip_dir { (b, a) } else { (a, b) };
+                                                ContourPath2D {
+                                                    start: s,
+                                                    segs: vec![PathSeg2D::Line { to: e }],
+                                                }
+                                            };
+                                            let selected_sides: &[&str] = match profile_sides {
+                                                "x_ends" => &["left", "right"],
+                                                "left" => &["left"],
+                                                "right" => &["right"],
+                                                "y_ends" => &["front", "rear"],
+                                                "front" => &["front"],
+                                                "rear" => &["rear"],
+                                                _ => &[],
+                                            };
+                                            for &side in selected_sides {
+                                                let over = match side {
+                                                    "left" => (min_x - leave_w) - stock_min_x,
+                                                    "right" => stock_max_x - (max_x + leave_w),
+                                                    "front" => (min_y - leave_w) - stock_min_y,
+                                                    "rear" => stock_max_y - (max_y + leave_w),
+                                                    _ => 0.0,
+                                                };
+                                                if !contour_is_pre_offset(c) && over > tdia * 0.75 {
+                                                    let mut offs = Vec::new();
+                                                    let mut off = cam_fin_off + step_r;
+                                                    while off < cam_fin_off + over && offs.len() < 20 {
+                                                        offs.push(off);
+                                                        off += step_r;
+                                                    }
+                                                    offs.reverse();
+                                                    for roff in offs {
+                                                        let path = match side {
+                                                            "left" => make_seg((min_x - roff, y_lo), (min_x - roff, y_hi)),
+                                                            "right" => make_seg((max_x + roff, y_hi), (max_x + roff, y_lo)),
+                                                            "rear" => make_seg((x_lo, max_y + roff), (x_hi, max_y + roff)),
+                                                            "front" => make_seg((x_hi, min_y - roff), (x_lo, min_y - roff)),
+                                                            _ => continue,
+                                                        };
+                                                        rings.push((path, false));
+                                                    }
+                                                }
+                                                let fin_path = match side {
+                                                    "left" => make_seg((min_x - fin_off, y_lo), (min_x - fin_off, y_hi)),
+                                                    "right" => make_seg((max_x + fin_off, y_hi), (max_x + fin_off, y_lo)),
+                                                    "rear" => make_seg((x_lo, max_y + fin_off), (x_hi, max_y + fin_off)),
+                                                    "front" => make_seg((x_hi, min_y - fin_off), (x_lo, min_y - fin_off)),
+                                                    _ => continue,
+                                                };
+                                                rings.push((fin_path, true));
+                                            }
                                         }
                                     } else {
                                         let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
-                                        // For outer profile roughing on oversized stock, add radial step-in passes
-                                        // from stock perimeter inward so outer waste is completely removed.
-                                        if op.kind == "profile_outside" && leave_w > 0.0 && !contour_is_pre_offset(c) {
-                                            let extra = outer_stock_rough_offsets(c, sx, sy, tr, leave_w);
-                                            for off in extra {
-                                                rings.extend(contour_paths(c, off, &op.transform, false, cut_dir));
+                                        // For outer profile roughing on oversized stock (walls + raw corners),
+                                        // add radial step-in passes from stock perimeter inward so neither walls
+                                        // nor sharp stock corners overload radial engagement (ae).
+                                        if op.kind == "profile_outside" && !contour_is_pre_offset(c) {
+                                            let cname_str = contour_name.unwrap_or("");
+                                            let needs_stock_rough = leave_w > 0.0
+                                                || (!cname_str.is_empty() && !roughed_outer_contours.contains(cname_str));
+                                            if needs_stock_rough {
+                                                let extra = outer_stock_rough_offsets(
+                                                    c,
+                                                    sx,
+                                                    sy,
+                                                    tr,
+                                                    leave_w,
+                                                    &prog.material,
+                                                    tool,
+                                                );
+                                                for off in extra {
+                                                    for r in contour_paths(c, off, &op.transform, false, cut_dir) {
+                                                        rings.push((r, false));
+                                                    }
+                                                }
+                                                if !cname_str.is_empty() {
+                                                    roughed_outer_contours.insert(cname_str.to_string());
+                                                }
                                             }
                                         }
-                                        rings.extend(contour_paths(c, eff_offset, &op.transform, inside, cut_dir));
+                                        for r in contour_paths(c, eff_offset, &op.transform, inside, cut_dir) {
+                                            rings.push((r, true));
+                                        }
                                     }
                                 }
                                 (rings, None)
@@ -2901,18 +3434,34 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         };
 
                         if !passes.is_empty() {
+                            let op_moves_start = moves.len();
                             let slot_entry = if op.kind == "slot" {
                                 parse_entry_strategy(op, tdia)
                             } else {
                                 EntryStrategy::Plunge
                             };
+                            let lead_arc_r = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                                parse_lead_arc_rad(op.fields.get("lead_in"))
+                            } else {
+                                None
+                            };
+                            let safe_link_z = if setup_has_clamps {
+                                retract_z
+                            } else {
+                                (z_top + clearance_z).min(retract_z)
+                            };
                             let mut z_cur = z_top;
+                            let mut z_pass_idx = 0usize;
                             while z_cur > z_bot + 1e-6 {
                                 let z_next = (z_cur - step_down).max(z_bot);
-                                let last_pass_idx = passes.len().saturating_sub(1);
-                                for (p_idx, path) in passes.iter().enumerate() {
-                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                    if prof_comp_mode != MillCompMode::Cam && p_idx == last_pass_idx {
+                                for (p_idx, (path, is_finish_pass)) in passes.iter().enumerate() {
+                                    let hop_z = if z_pass_idx == 0 && p_idx == 0 {
+                                        retract_z
+                                    } else {
+                                        safe_link_z
+                                    };
+                                    moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                    if (prof_comp_mode != MillCompMode::Cam || lead_arc_r.is_some()) && *is_finish_pass {
                                         let lead_d = if prof_comp_mode == MillCompMode::Controller {
                                             q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
                                         } else {
@@ -2928,7 +3477,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             path,
                                             z_cur,
                                             z_next,
-                                            retract_z,
+                                            safe_link_z,
                                             clearance_z,
                                             plunge_feed,
                                             feed,
@@ -2936,6 +3485,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             prof_comp_mode,
                                             lead_d,
                                             lead_out_d,
+                                            lead_arc_r,
+                                            inside,
+                                            tr,
                                             false,
                                             &base,
                                         );
@@ -3042,7 +3594,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                         }
                                     }
-                                } else if op.kind == "profile_outside" {
+                                } else if op.kind == "profile_outside" && profile_sides == "all" {
                                     if let Some(cname) = contour_name {
                                         if let Some(parent_name) = island_parent.get(cname) {
                                             if let Some(pc) = prog.contours.get(parent_name) {
@@ -3088,8 +3640,21 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     }
                                 }
 
-                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                let end_z = if z_next <= z_bot + 1e-6 { retract_z } else { safe_link_z };
+                                moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
                                 z_cur = z_next;
+                                z_pass_idx += 1;
+                            }
+                            if is_non_jaw_sides {
+                                for mv in &mut moves[op_moves_start..] {
+                                    let mut obj = match std::mem::take(&mut mv.meta) {
+                                        serde_json::Value::Object(m) => m,
+                                        _ => serde_json::Map::new(),
+                                    };
+                                    obj.insert("non_jaw_sides".into(), json!(true));
+                                    obj.insert("profile_sides".into(), json!(profile_sides));
+                                    mv.meta = serde_json::Value::Object(obj);
+                                }
                             }
                         }
                     }
@@ -3153,10 +3718,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             } else {
                                 depth
                             };
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            let prev_was_same_hole_cycle = ckind != "cycle_tap"
+                                && moves.last().is_some_and(|m| {
+                                    matches!(m.kind.as_str(), "cycle_drill" | "cycle_peck")
+                                        && m.step_index == step.index
+                                        && m.step_title == step.title
+                                });
+                            if !prev_was_same_hole_cycle {
+                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            }
                             for (px, py) in pts {
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
                                 let mut hole_meta = json!({
+                                    "z_top_mm": z_top,
                                     "r_plane_mm": r_plane,
                                     "depth_mm": eff_depth,
                                     "peck_mm": peck,
@@ -3193,7 +3767,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     ..base.clone()
                                 });
                             }
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            let next_is_same_hole_tool = ckind != "cycle_tap"
+                                && step.ops.get(op_idx_in_step + 1).is_some_and(|nop| {
+                                    matches!(
+                                        nop.kind.as_str(),
+                                        "spot_drill" | "drill" | "countersink" | "ream" | "bore"
+                                    ) && nop.fields.get("tool").and_then(EvalVal::as_str)
+                                        == Some(tool_name.as_str())
+                                });
+                            if !next_is_same_hole_tool {
+                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            }
                         }
                     }
                     "sampled_surface" | "raw_toolpath" => {
@@ -4840,6 +5424,19 @@ fn contour_path_lead_points(
     )
 }
 
+fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
+    match v {
+        Some(EvalVal::Call { name, kwargs, args }) if name == "arc" => {
+            q_opt(kwargs.get("rad"))
+                .or_else(|| q_opt(kwargs.get("r")))
+                .or_else(|| q_opt(kwargs.get("radius")))
+                .or_else(|| args.first().and_then(|a| q_opt(Some(a))))
+                .filter(|&r| r > 0.05)
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_crc_contour_pass(
     moves: &mut Vec<Move>,
@@ -4854,10 +5451,185 @@ fn emit_crc_contour_pass(
     comp_mode: MillCompMode,
     lead_in_mm: f64,
     lead_out_mm: f64,
+    arc_rad_opt: Option<f64>,
+    inside_contour: bool,
+    tool_r: f64,
     lift_before_entry: bool,
     base: &Move,
 ) {
     let path = split_path_at_mid_straight(raw_path);
+    let elems = path.elements();
+    let t_start = elems
+        .iter()
+        .find_map(|(f, s)| seg_unit_tangent_at_start(*f, s))
+        .unwrap_or((1.0, 0.0));
+    let t_end = elems
+        .iter()
+        .rev()
+        .find_map(|(f, s)| seg_unit_tangent_at_end(*f, s))
+        .unwrap_or(t_start);
+    let normal = |t: (f64, f64)| -> (f64, f64) {
+        if crc_code == "G42" {
+            (t.1, -t.0)
+        } else {
+            (-t.1, t.0)
+        }
+    };
+    let n_in = normal(t_start);
+    let n_out = normal(t_end);
+    let end_pt = path.end();
+
+    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly
+    let eff_arc_r: Option<f64> = arc_rad_opt.and_then(|req_r| {
+        let clamped_r = if inside_contour {
+            let pts = path.outline();
+            let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for &(px, py) in &pts {
+                x0 = x0.min(px);
+                x1 = x1.max(px);
+                y0 = y0.min(py);
+                y1 = y1.max(py);
+            }
+            let min_half = if x1 > x0 && y1 > y0 {
+                0.5 * (x1 - x0).min(y1 - y0)
+            } else {
+                req_r
+            };
+            req_r.min((min_half * 0.80).max(0.0))
+        } else {
+            req_r
+        };
+        let min_req = if comp_mode == MillCompMode::Controller {
+            tool_r + 0.8
+        } else {
+            0.25
+        };
+        (clamped_r >= min_req).then_some(clamped_r)
+    });
+
+    if let Some(arc_r) = eff_arc_r {
+        let arc_kind = if crc_code == "G42" { "arc_cw" } else { "arc_ccw" };
+        let c_in = (path.start.0 + n_in.0 * arc_r, path.start.1 + n_in.1 * arc_r);
+        let a_in = (c_in.0 - t_start.0 * arc_r, c_in.1 - t_start.1 * arc_r);
+        let c_out = (end_pt.0 + n_out.0 * arc_r, end_pt.1 + n_out.1 * arc_r);
+        let a_out = (c_out.0 + t_end.0 * arc_r, c_out.1 + t_end.1 * arc_r);
+        let lin_d = if comp_mode == MillCompMode::Controller {
+            lead_in_mm.max(tool_r + 1.5)
+        } else if inside_contour {
+            (arc_r * 0.45).clamp(0.25, 1.0)
+        } else {
+            (arc_r * 0.35).clamp(0.5, 2.0)
+        };
+        let l_in = (a_in.0 + n_in.0 * lin_d, a_in.1 + n_in.1 * lin_d);
+        let l_out = (a_out.0 + n_out.0 * lin_d, a_out.1 + n_out.1 * lin_d);
+
+        if lift_before_entry {
+            moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+        }
+        let plunge_pt = if comp_mode != MillCompMode::Cam { l_in } else { a_in };
+        moves.push(Move {
+            kind: "rapid".into(),
+            x: Some(plunge_pt.0),
+            y: Some(plunge_pt.1),
+            ..base.clone()
+        });
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(z_cur + clearance_z),
+            ..base.clone()
+        });
+        moves.push(Move {
+            kind: "linear".into(),
+            z: Some(z_next),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+        if comp_mode != MillCompMode::Cam {
+            // Short tangential linear approach activating G41/G42 cleanly before the arc
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(a_in.0),
+                y: Some(a_in.1),
+                z: Some(z_next),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                meta: json!({
+                    "crc": crc_code,
+                    "comp_mode": comp_mode.as_str(),
+                    "crc_lead_in": true,
+                }),
+                ..base.clone()
+            });
+        }
+        // Tangential 90-degree arc lead-in rolling smoothly onto the contour wall
+        moves.push(Move {
+            kind: arc_kind.into(),
+            x: Some(path.start.0),
+            y: Some(path.start.1),
+            z: Some(z_next),
+            i: Some(c_in.0 - a_in.0),
+            j: Some(c_in.1 - a_in.1),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            meta: if comp_mode != MillCompMode::Cam {
+                json!({ "comp_mode": comp_mode.as_str(), "crc_active": crc_code, "arc_lead_in": true })
+            } else {
+                json!({ "arc_lead_in": true })
+            },
+            ..base.clone()
+        });
+        // Contour cutting moves
+        let cut_start = moves.len();
+        emit_contour_path_moves(moves, &path, z_next, feed, base);
+        if comp_mode != MillCompMode::Cam {
+            for mv in &mut moves[cut_start..] {
+                let mut obj = match std::mem::take(&mut mv.meta) {
+                    serde_json::Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                obj.insert("comp_mode".into(), json!(comp_mode.as_str()));
+                obj.insert("crc_active".into(), json!(crc_code));
+                mv.meta = serde_json::Value::Object(obj);
+            }
+        }
+        // Tangential 90-degree arc lead-out rolling smoothly off the contour wall
+        moves.push(Move {
+            kind: arc_kind.into(),
+            x: Some(a_out.0),
+            y: Some(a_out.1),
+            z: Some(z_next),
+            i: Some(c_out.0 - end_pt.0),
+            j: Some(c_out.1 - end_pt.1),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            meta: if comp_mode != MillCompMode::Cam {
+                json!({ "comp_mode": comp_mode.as_str(), "crc_active": crc_code, "arc_lead_out": true })
+            } else {
+                json!({ "arc_lead_out": true })
+            },
+            ..base.clone()
+        });
+        if comp_mode != MillCompMode::Cam {
+            // Tangential linear exit cancelling G40
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(l_out.0),
+                y: Some(l_out.1),
+                z: Some(z_next),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                meta: json!({
+                    "crc": "G40",
+                    "comp_mode": comp_mode.as_str(),
+                    "crc_lead_out": true,
+                }),
+                ..base.clone()
+            });
+        }
+        return;
+    }
+
     let (lead_start, lead_end) = contour_path_lead_points(&path, crc_code, lead_in_mm, lead_out_mm);
     if lift_before_entry {
         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
@@ -6270,15 +7042,98 @@ fn build_concentric_pocket_rings(
         .collect()
 }
 
+/// Multi-turn helical ramp entry respecting the programmed `ramp_deg` angle.
+/// Starts cleanly just above `z_cur` (`(z_cur + 0.5).min(z_cur + clearance_z)`) and steps down
+/// at `pitch <= 2 * pi * hr * tan(ramp_deg)`, ending with a flat cleanup circle at `z_next`.
+#[allow(clippy::too_many_arguments)]
+fn emit_helix_entry(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    start_pt: (f64, f64),
+    center: (f64, f64),
+    z_cur: f64,
+    z_next: f64,
+    clearance_z: f64,
+    ramp_deg: f64,
+    plunge_feed: f64,
+) {
+    let (hx, hy) = start_pt;
+    let (cx, cy) = center;
+    let hr = (hx - cx).hypot(hy - cy).max(0.25);
+    let z_clear = z_cur + clearance_z;
+    let z_ramp_start = (z_cur + 0.5).min(z_clear);
+    moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
+    if z_clear - z_ramp_start > 0.05 {
+        moves.push(Move { kind: "rapid".into(), z: Some(z_ramp_start), ..base.clone() });
+    }
+    let total_dz = (z_ramp_start - z_next).max(0.0);
+    let circ = 2.0 * std::f64::consts::PI * hr;
+    let max_pitch = (circ * ramp_deg.clamp(0.5, 15.0).to_radians().tan()).max(0.05);
+    let turns = ((total_dz / max_pitch).ceil() as usize).clamp(1, 40);
+    let step_z = total_dz / (turns as f64);
+    for t in 1..=turns {
+        let z_t = if t == turns {
+            z_next
+        } else {
+            ((z_ramp_start - step_z * (t as f64)) * 1000.0).round() / 1000.0
+        };
+        moves.push(Move {
+            kind: "arc_ccw".into(),
+            x: Some(hx),
+            y: Some(hy),
+            z: Some(z_t),
+            i: Some(cx - hx),
+            j: Some(cy - hy),
+            feed: Some(plunge_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+    // Flat floor cleanup circle at z_next
+    moves.push(Move {
+        kind: "arc_ccw".into(),
+        x: Some(hx),
+        y: Some(hy),
+        z: Some(z_next),
+        i: Some(cx - hx),
+        j: Some(cy - hy),
+        feed: Some(plunge_feed),
+        feed_mode: Some("mm_min".into()),
+        ..base.clone()
+    });
+}
+
 fn outer_stock_rough_offsets(
     cont: &EvaluatedContour,
     sx: f64,
     sy: f64,
     tr: f64,
     leave_w: f64,
+    material: &str,
+    tool: &HashMap<String, EvalVal>,
 ) -> Vec<f64> {
     let tdia = tr * 2.0;
-    let step = (tdia * 0.65).max(1.0);
+    let mech = crate::turning_geom::material_mechanics(material);
+    let mat_lower = mech.name.to_ascii_lowercase();
+    let default_ae_frac = if mat_lower.contains("stainless") || mat_lower.contains("titanium") {
+        0.25
+    } else if mat_lower.contains("steel") || mat_lower.contains("iron") {
+        0.35
+    } else {
+        0.45
+    };
+    let tool_ae_frac = tool
+        .get("max_step_over")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::Percent {
+                (q.value / 100.0).clamp(0.10, 0.80)
+            } else {
+                (q.value / tdia.max(0.5)).clamp(0.10, 0.80)
+            }
+        });
+    let max_ae = (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5);
     let final_off = tr + leave_w;
     for it in &cont.items {
         if it.kind == "rect" {
@@ -6287,17 +7142,25 @@ fn outer_stock_rough_offsets(
             if w < sx * 0.5 && h < sy * 0.5 {
                 return Vec::new();
             }
-            let over_x = (sx / 2.0) - (w / 2.0 + leave_w);
-            let over_y = (sy / 2.0) - (h / 2.0 + leave_w);
-            let max_over = over_x.max(over_y);
-            if max_over <= tdia * 0.75 {
+            let cr = q_or(it.fields.get("corner_rad"), 0.0).max(0.0);
+            let over_x = (sx / 2.0 - (w / 2.0 + leave_w)).max(0.0);
+            let over_y = (sy / 2.0 - (h / 2.0 + leave_w)).max(0.0);
+            let corner_over = if cr > 0.0 {
+                let dx_c = (sx / 2.0 - (w / 2.0 - cr)).max(0.0);
+                let dy_c = (sy / 2.0 - (h / 2.0 - cr)).max(0.0);
+                (dx_c.hypot(dy_c) - (cr + leave_w)).max(0.0)
+            } else {
+                0.0
+            };
+            let max_over = over_x.max(over_y).max(corner_over);
+            if max_over <= max_ae * 1.10 {
                 return Vec::new();
             }
             let mut offs = Vec::new();
-            let mut off = final_off + step;
-            while off < final_off + max_over && offs.len() < 20 {
+            let mut off = final_off + max_ae;
+            while off < final_off + max_over && offs.len() < 24 {
                 offs.push(off);
-                off += step;
+                off += max_ae;
             }
             offs.reverse();
             return offs;

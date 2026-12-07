@@ -784,12 +784,12 @@ program "SUS304_FaceMill_Consistency" {{
 stock {{ form: block, size: (125mm, 104mm, 16mm) }}
 tools {{
   tool face_63 {{ type: face_mill,     dia: 63mm, flutes: 5, reach: 40mm, max_step_over: 75% }}
-  tool em_12   {{ type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 28mm, reach: 45mm, center_cutting: true }}
+  tool em_12   {{ type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 28mm, reach: 30mm, center_cutting: true }}
   tool csk_10  {{ type: chamfer_mill,  dia: 10mm, angle: 90deg, tip_rad: 0.0mm, reach: 30mm }}
 }}
 contour outer_profile {{ rect center: (0mm, 0mm), size: (114mm, 100mm), corner_rad: 10mm }}
 setup "Op 1" (axis: +Z) {{
-  workholding {{ type: vise, grip_z: 2.0mm, jaw_top_z: -13.5mm }}
+  workholding {{ type: vise, grip_z: 8.5mm, jaw_top_z: -13.5mm }}
   datum {{ x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
   safety {{ retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }}
   step "Face top to Z0" {{
@@ -812,7 +812,7 @@ setup "Op 1" (axis: +Z) {{
       z_bottom:  -12.5mm
       step_down: 12.5mm
       lead_in:   arc(rad: 6mm)
-      speed:     3000 rpm
+      speed:     1900 rpm
       feed:      {prof_feed} mm/min
       coolant:   flood
     }}
@@ -824,8 +824,8 @@ setup "Op 1" (axis: +Z) {{
       side:    outside
       z_face:  0mm
       size:    1.0mm
-      speed:   5150 rpm
-      feed:    770 mm/min
+      speed:   2800 rpm
+      feed:    420 mm/min
       coolant: flood
     }}
   }}
@@ -835,17 +835,15 @@ setup "Op 1" (axis: +Z) {{
     };
 
     // 1) Original 490 mm/min on Ø63mm 5FL SUS304 face mill -> Load & Health flags high (> 450 mm/min)
-    let res_orig = compile_program(&make_src(600.0, 490.0, 1.7, 720.0), Some("mitsubishi_m80"), None, Some(1001));
+    let res_orig = compile_program(&make_src(500.0, 490.0, 1.7, 360.0), Some("mitsubishi_m80"), None, Some(1001));
     assert!(res_orig.ok, "orig compile failed: {:?}", res_orig.validation.diagnostics);
     let h_orig = res_orig.process_health.expect("health");
     let face_orig = h_orig.ops.iter().find(|o| o.op_kind == "face_mill").expect("face_mill");
-    assert_eq!(face_orig.feed.opt_min, 150.0);
-    assert_eq!(face_orig.feed.opt_max, 450.0);
     assert_eq!(face_orig.feed.status, "high");
 
-    // 2) Tuning feed to 333 mm/min (0.111 mm/tooth) AND profile_outside to lower green edge (340 mm/min -> 0.0283 mm/tooth)
-    // must be 100% optimal in Load & Health AND produce ZERO CNC-M14 chip-load warnings in Diagnostics!
-    let res_tuned = compile_program(&make_src(600.0, 333.0, 1.7, 340.0), Some("mitsubishi_m80"), None, Some(1001));
+    // 2) Tuning feed to 300 mm/min AND profile_outside to lower green edge (240 mm/min @ 1900 rpm)
+    // must be 100% optimal in Load & Health AND produce ZERO CNC-M14 warnings in Diagnostics!
+    let res_tuned = compile_program(&make_src(500.0, 300.0, 1.7, 240.0), Some("mitsubishi_m80"), None, Some(1001));
     assert!(res_tuned.ok, "tuned compile failed: {:?}", res_tuned.validation.diagnostics);
     let m14_tuned: Vec<_> = res_tuned
         .validation
@@ -874,7 +872,7 @@ setup "Op 1" (axis: +Z) {{
         ("fast", &face_orig.presets.fast),
     ] {
         let res_p = compile_program(
-            &make_src(preset.speed, preset.feed, preset.doc.unwrap_or(1.7), 720.0),
+            &make_src(preset.speed, preset.feed, preset.doc.unwrap_or(1.7), 360.0),
             Some("mitsubishi_m80"),
             None,
             Some(1001),

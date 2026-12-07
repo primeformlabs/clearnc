@@ -315,6 +315,7 @@ fn replay_and_verify_mill_setup(
     let mut motion_mode: Option<i32> = None;
     let mut m29_pending = false;
     let mut in_canned_cycle = false;
+    let mut active_iso_drill_cycle: Option<(i32, f64, f64, f64, f64)> = None; // (g_code, z_bot, r_plane, peck, return_z)
     let mut active_siemens_mcall: Option<SiemensMcallCycle> = None;
     let mut okuma_g71_z: Option<f64> = None;
     let mut z_at_home = false;
@@ -966,10 +967,11 @@ fn replay_and_verify_mill_setup(
                 54..=59 if !is_okuma => active_work_offset = Some(format!("G{g}")),
                 80 => {
                     in_canned_cycle = false;
+                    active_iso_drill_cycle = None;
                     okuma_g71_z = None;
                     motion_mode = Some(80);
                 }
-                0 | 1 | 2 | 3 | 84 | 77 | 78 | 284 | 274 => motion_mode = Some(g),
+                0 | 1 | 2 | 3 | 81 | 82 | 83 | 84 | 77 | 78 | 284 | 274 => motion_mode = Some(g),
                 _ => {}
             }
         }
@@ -1808,6 +1810,325 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
+        // ISO Canned Drilling / Peck Cycles (G81, G82, G83)
+        if pl.has_g(81) || pl.has_g(82) || pl.has_g(83) {
+            let cyc_g = if pl.has_g(83) { 83 } else if pl.has_g(82) { 82 } else { 81 };
+            in_canned_cycle = true;
+            if g05_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Drilling cycle G{cyc_g} executed while {smoothing_lbl} high-speed smoothing is active."),
+                    hint: Some("Cancel high-speed smoothing before canned cycles.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !abs_g90 || !metric_g21 || !plane_g17 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Drilling cycle G{cyc_g} executed without G21/G17/G90 safety modes active."),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !h_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Drilling cycle G{cyc_g} executed without active G43 H.. tool length offset."),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if !spindle_on {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Drilling cycle G{cyc_g} executed while spindle is stopped."),
+                    hint: Some("Start spindle (S.. M03) before drilling cycles.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            if feed.unwrap_or(0.0) <= 0.0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: format!("Drilling cycle G{cyc_g} has missing or zero feedrate F value."),
+                    hint: None,
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            let peck_q = pl.q.unwrap_or(0.0);
+            if cyc_g == 83 && peck_q <= 0.0 {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Peck drilling cycle G83 requires a strictly positive Q peck increment.".into(),
+                    hint: Some("Provide positive Q<peck_mm> in G83.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+            let tx = pl.x.unwrap_or(cur_x);
+            let ty = pl.y.unwrap_or(cur_y);
+            let tz = pl.z.unwrap_or(cur_z);
+            let r_plane = pl.r.unwrap_or(cur_z);
+            let return_z = if pl.has_g(99) {
+                r_plane
+            } else if is_okuma && pl.has_m(53) {
+                okuma_g71_z.unwrap_or(cur_z)
+            } else {
+                cur_z
+            };
+            z_at_home = false;
+            active_iso_drill_cycle = Some((cyc_g, tz, r_plane, peck_q.max(0.5), return_z));
+            events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+            sim_moves.push(Move {
+                kind: "rapid".into(),
+                x: Some(tx),
+                y: Some(ty),
+                z: Some(r_plane),
+                tool_name: active_tool_name.clone(),
+                setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
+                op_kind: "rapid".into(),
+                source_line: line_no,
+                ..Default::default()
+            });
+            if cyc_g == 83 {
+                let peck = peck_q.max(0.5);
+                let mut z_cur = r_plane;
+                while z_cur > tz + 1e-6 {
+                    let z_next = (z_cur - peck).max(tz);
+                    events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: z_next });
+                    events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                    sim_moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(tx),
+                        y: Some(ty),
+                        z: Some(z_next),
+                        feed,
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "drill".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                    sim_moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(tx),
+                        y: Some(ty),
+                        z: Some(r_plane),
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "rapid".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                    z_cur = z_next;
+                }
+            } else {
+                events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: tz });
+                events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                sim_moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(tz),
+                    feed,
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "drill".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(r_plane),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
+            if (return_z - r_plane).abs() > 1e-4 {
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(return_z),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+            }
+            cur_x = tx;
+            cur_y = ty;
+            cur_z = return_z;
+            continue;
+        }
+
+        // Modal XY continuation inside active ISO G81/G82/G83 cycle
+        if let Some((cyc_g, tz, r_plane, peck, return_z)) = active_iso_drill_cycle {
+            if pl.g_codes.is_empty() && pl.m_codes.is_empty() && (pl.x.is_some() || pl.y.is_some()) {
+                let tx = if abs_g90 { pl.x.unwrap_or(cur_x) } else { cur_x + pl.x.unwrap_or(0.0) };
+                let ty = if abs_g90 { pl.y.unwrap_or(cur_y) } else { cur_y + pl.y.unwrap_or(0.0) };
+                events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: cur_z });
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(cur_z),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+                events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                sim_moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(tx),
+                    y: Some(ty),
+                    z: Some(r_plane),
+                    tool_name: active_tool_name.clone(),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "rapid".into(),
+                    source_line: line_no,
+                    ..Default::default()
+                });
+                if cyc_g == 83 {
+                    let mut z_cur = r_plane;
+                    while z_cur > tz + 1e-6 {
+                        let z_next = (z_cur - peck).max(tz);
+                        events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: z_next });
+                        events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                        sim_moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(tx),
+                            y: Some(ty),
+                            z: Some(z_next),
+                            feed,
+                            tool_name: active_tool_name.clone(),
+                            setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                            step_index: cur_step_index,
+                            step_title: cur_step_title.clone(),
+                            op_kind: "drill".into(),
+                            source_line: line_no,
+                            ..Default::default()
+                        });
+                        sim_moves.push(Move {
+                            kind: "rapid".into(),
+                            x: Some(tx),
+                            y: Some(ty),
+                            z: Some(r_plane),
+                            tool_name: active_tool_name.clone(),
+                            setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                            step_index: cur_step_index,
+                            step_title: cur_step_title.clone(),
+                            op_kind: "rapid".into(),
+                            source_line: line_no,
+                            ..Default::default()
+                        });
+                        z_cur = z_next;
+                    }
+                } else {
+                    events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: tz });
+                    events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                    sim_moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(tx),
+                        y: Some(ty),
+                        z: Some(tz),
+                        feed,
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "drill".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                    sim_moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(tx),
+                        y: Some(ty),
+                        z: Some(r_plane),
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "rapid".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                }
+                if (return_z - r_plane).abs() > 1e-4 {
+                    sim_moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(tx),
+                        y: Some(ty),
+                        z: Some(return_z),
+                        tool_name: active_tool_name.clone(),
+                        setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
+                        op_kind: "rapid".into(),
+                        source_line: line_no,
+                        ..Default::default()
+                    });
+                }
+                cur_x = tx;
+                cur_y = ty;
+                cur_z = return_z;
+                continue;
+            }
+        }
+
         // Rigid tapping cycle (G84)
         if pl.has_g(84) {
             in_canned_cycle = true;
@@ -2362,6 +2683,14 @@ fn replay_and_verify_mill_setup(
 
             // Skip simulating probe-stylus retract rapids as cutter rapids
             let is_probe_tool = tool_type == "touch_probe" || tool_type == "probe";
+            let non_jaw_side_move = op_kind == "profile_outside"
+                && expected_setup.is_some_and(|s| {
+                    s.moves.iter().any(|m| {
+                        m.step_index == cur_step_index
+                            && m.meta["non_jaw_sides"].as_bool().unwrap_or(false)
+                            && m.x.is_some_and(|mx| (mx - next_x).abs() <= tool_r + 6.0)
+                    })
+                });
             if !is_probe_tool {
                 sim_moves.push(Move {
                     kind: sim_kind.into(),
@@ -2378,6 +2707,11 @@ fn replay_and_verify_mill_setup(
                     step_title: cur_step_title.clone(),
                     op_kind: op_kind.into(),
                     source_line: line_no,
+                    meta: if non_jaw_side_move {
+                        json!({ "non_jaw_sides": true })
+                    } else {
+                        serde_json::Value::Null
+                    },
                     ..Default::default()
                 });
             }
@@ -2814,7 +3148,23 @@ fn expand_expected_mill_events(
                         out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9843 });
                         out.push(MillReplayEvent::G68On { line: mv.source_line });
                     }
-                    "surface_z" | "shelf_z" => {
+                    "two_slots_a" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                    }
+                    "two_slots_b" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                        out.push(MillReplayEvent::GuidedDatum { line: mv.source_line });
+                    }
+                    "x_web" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9812 });
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9811 });
+                    }
+                    "end_wall" => {
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9811 });
+                        out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9811 });
+                    }
+                    "surface_z" | "shelf_z" | "parallels_z" => {
                         out.push(MillReplayEvent::ProbeCycle { line: mv.source_line, p_code: 9811 });
                     }
                     _ => {}
@@ -2938,17 +3288,19 @@ fn expand_expected_mill_events(
             }
             "cycle_drill" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let ret_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
                 let z_bot = mv.z.unwrap_or(-5.0);
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                 out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_bot });
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
-                cz = r_plane;
+                cz = if is_siemens { r_plane } else { ret_z };
                 mx = None;
                 my = None;
                 mz = None;
             }
             "cycle_peck" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let ret_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
                 let z_bot = mv.z.unwrap_or(-10.0);
                 let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
@@ -2959,7 +3311,7 @@ fn expand_expected_mill_events(
                     out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                     z_cur = z_next;
                 }
-                cz = r_plane;
+                cz = if is_siemens { r_plane } else { ret_z };
                 mx = None;
                 my = None;
                 mz = None;

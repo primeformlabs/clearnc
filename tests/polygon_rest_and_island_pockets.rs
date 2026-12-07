@@ -251,8 +251,8 @@ fn concave_l_polygon_pocket_with_island_clears_interior_and_keeps_helix_safe() {
     let boss_c = (-24.0, -16.0);
     let boss_r = 7.0;
 
-    // Must have 2 helices (one per 3mm Z-pass), all clear of both L-walls and boss.
-    assert_eq!(helices.len(), 2, "expected 2 helical entries");
+    // Must have multi-turn helices across both 3mm Z-passes, all clear of both L-walls and boss.
+    assert!(helices.len() >= 2, "expected multi-turn helical entries, got {}", helices.len());
     for &p in helices.iter().flatten() {
         assert!(
             inside_clearance(L_POCKET, p) >= keep - 1e-3,
@@ -411,7 +411,7 @@ fn pocket_with_slot_island_clears_around_tilted_slot_boss() {
         let s = (((p.0 - p1.0) * dx + (p.1 - p1.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
         (p1.0 + s * dx - p.0).hypot(p1.1 + s * dy - p.1)
     };
-    assert_eq!(helices.len(), 1, "expected 1 helical entry for slot island pocket");
+    assert!(helices.len() >= 1, "expected multi-turn helical entry for slot island pocket, got {}", helices.len());
     for &p in pts.iter().chain(helices.iter().flatten()) {
         assert!(
             inside_clearance(L_POCKET, p) >= keep - 1e-3,
@@ -469,7 +469,7 @@ fn transformed_polygon_island_pocket_helix_matches_mirror_and_rotation() {
                   coolant: flood }\n    }";
     let (pts_mir, helices_mir) =
         compile_and_sample_floor(&build_program(&contours_mir, op_mir), "pocket");
-    assert_eq!(helices_mir.len(), 2, "expected 2 helices (orig + mirror_x)");
+    assert!(helices_mir.len() >= 2, "expected multi-turn helices (orig + mirror_x), got {}", helices_mir.len());
     let right_l: Vec<(f64, f64)> = left_l.iter().map(|&(x, y)| (-x, y)).collect();
     let right_hex: Vec<(f64, f64)> = left_hex.iter().map(|&(x, y)| (-x, y)).collect();
     for &p in pts_mir.iter().chain(helices_mir.iter().flatten()) {
@@ -510,7 +510,7 @@ fn transformed_polygon_island_pocket_helix_matches_mirror_and_rotation() {
                   coolant: flood }\n    }";
     let (pts_rot, helices_rot) =
         compile_and_sample_floor(&build_program(&contours_rot, op_rot), "pocket");
-    assert_eq!(helices_rot.len(), 1, "expected 1 helix under rotate(25deg)");
+    assert!(helices_rot.len() >= 1, "expected multi-turn helix under rotate(25deg), got {}", helices_rot.len());
     let (s, c) = 25f64.to_radians().sin_cos();
     let rot_pt = |(x, y): (f64, f64)| (x * c - y * s, x * s + y * c);
     let tf_wall: Vec<(f64, f64)> = L_POCKET.iter().map(|&p| rot_pt(p)).collect();

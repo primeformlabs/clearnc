@@ -426,6 +426,7 @@ export const FALLBACK_SCHEMA = {
       params: [
         p('tool', 'tool', true, 'rough_12', 'rough_12', 'End mill for outside contour'),
         p('contour', 'contour', true, 'outer_profile', 'outer_profile', 'Closed contour name to machine outside'),
+        p('sides', 'enum', false, 'all', 'x_ends', 'Selected outer walls: all (closed loop), x_ends / left / right (non-jaw ±X ends), or y_ends / front / rear', ['all', 'x_ends', 'left', 'right', 'y_ends', 'front', 'rear']),
         p('z_top', 'mm', true, '0mm', '0mm', 'Top Z elevation'),
         p('z_bottom', 'mm', true, '-20mm', '-20mm', 'Bottom Z depth'),
         p('step_down', 'mm', true, '4.5mm', '4.5mm', 'Axial step-down per pass'),
@@ -582,9 +583,9 @@ export const FALLBACK_SCHEMA = {
       params: [
         p('work_offset', 'string', true, '"G55"', '"G55"', 'Work offset register (e.g. G55)'),
         p('seed', 'locator', false, 'known_rough', 'operator_seed(feature: "D_HOLE_A")', 'Bootstrap navigation mode (known_rough, operator_seed, coarse_outer_then_fine)', ['known_rough', 'operator_seed(feature: "D_HOLE_A")', 'coarse_outer_then_fine(contour: outer_profile)']),
-        p('xy', 'locator', true, 'bore(datum: "D_CENTER_BORE", dia: 32mm, tol: 0.05mm)', 'two_holes(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B", origin: midpoint)', 'XY origin locator (mill)'),
+        p('xy', 'locator', true, 'bore(datum: "D_CENTER_BORE", dia: 32mm, tol: 0.05mm)', 'two_slots(datum_a: "D_SLOT_L", datum_b: "D_SLOT_R", origin: midpoint)', 'XY origin locator (mill: bore, two_holes, two_slots, rect_web, x_web, end_wall, slot_center, corner, vise_stop)'),
         p('rotation', 'locator', true, 'fixed_jaw(datum: "D_REAR_WALL")', 'two_bores(datum_a: "D_HOLE_A", datum_b: "D_HOLE_B")', 'Z-axis angular alignment lock (mill)'),
-        p('z', 'locator', true, 'fresh_faced_top(z: 0mm)', 'front_face(expected_z: 0mm, tol: 0.5mm)', 'Z0 reference (mill: surface/shelf/fresh_faced_top/parallels_plus_height; lathe: front_face/shoulder)'),
+        p('z', 'locator', true, 'fresh_faced_top(z: 0mm)', 'parallels(height: part_h)', 'Z0 reference (mill: surface/shelf/fresh_faced_top/parallels/parallels_plus_height; lathe: front_face/shoulder)'),
         p('probe_tool', 'tool', false, 'probe_3d', 'probe_3d', 'Touch probe tool (type: touch_probe) used when probe mode is enabled'),
         p('tol', 'mm', false, '0.5mm', '0.5mm', 'Z-surface probing tolerance'),
         p('manual_method', 'ident', false, 'vise_stop_and_edge_finder', 'touch_face', 'Manual shop-floor datum pickup method'),

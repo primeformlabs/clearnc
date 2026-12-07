@@ -4,44 +4,44 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.9';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.10';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.18.9';
+} from './clearnc-schema.js?v=0.18.10';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.18.9';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.18.9';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.9';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.9';
+} from './clearnc-highlighter.js?v=0.18.10';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.18.10';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.10';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.10';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.18.9';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.9';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.9';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.9';
+} from './clearnc-workspace.js?v=0.18.10';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.10';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.10';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.10';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.18.9';
+} from './clearnc-tooling-ui.js?v=0.18.10';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.18.9';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.9';
+} from './clearnc-health.js?v=0.18.10';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.10';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.18.9';
+} from './clearnc-orienter.js?v=0.18.10';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -721,7 +721,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.9 Release Notes">v0.18.9</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.10 Release Notes">v0.18.10</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -3911,7 +3911,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.18.9';
+      : 'v0.18.10';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     openReviewSubmitModal(this.shadowRoot, {

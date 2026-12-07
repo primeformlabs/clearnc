@@ -168,14 +168,31 @@ impl ValidationReport {
         step: Option<&str>,
         hint: Option<&str>,
     ) {
+        let code_s = code.into();
+        let rule_s = rule.into();
+        let msg_s = message.into();
+        let setup_s = setup.map(str::to_owned);
+        let step_s = step.map(str::to_owned);
+        let span_line = span.map(|s| s.line);
+        // Deduplicate identical warnings emitted on the same source line (e.g., from bolt_circle expansion)
+        if self.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warning
+                && d.code == code_s
+                && d.rule == rule_s
+                && d.message == msg_s
+                && d.span.map(|s| s.line) == span_line
+                && d.setup == setup_s
+        }) {
+            return;
+        }
         self.diagnostics.push(Diagnostic {
-            code: code.into(),
+            code: code_s,
             severity: Severity::Warning,
-            rule: rule.into(),
-            message: message.into(),
+            rule: rule_s,
+            message: msg_s,
             span,
-            setup: setup.map(str::to_owned),
-            step: step.map(str::to_owned),
+            setup: setup_s,
+            step: step_s,
             hint: hint.map(str::to_owned),
             location: None,
         });

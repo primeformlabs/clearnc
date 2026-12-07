@@ -33,16 +33,15 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated in v0.18.8 (audited): 3-axis tool changes now position XY first at Z home and
-        // combine G43 H.. with the Z rapid (`G00 G43 H.. Z..`) to prevent M80/ISO +Z soft-overtravel.
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x114e040c40d4e9fc, 971),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc3bf32242c8a4282, 975),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x86c3d90b67fcdf31, 986),
-        // Updated in v0.18.7 (audited): tool numbers now follow top-level `tools { ... }` declaration
-        // order (e.g., manifold_5sided's 6th-declared `ch6` is T6 even when executed 3rd).
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xf5d72c2d87ad9922, 516),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xb3a6fd0644428991, 517),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x877bfc1a5d9e2f43, 373),
+        // Updated in v0.18.10 (audited): true climb one-way facing, native G98 G81/G83 canned
+        // drilling, multi-turn helical ramp entry, tangential arc lead-in/out, M05 before tool change,
+        // and material-aware multi-pass radial outer roughing.
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xcee616b31f2f4daa, 955),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x665ea10282e4716c, 959),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x98e6b5be08b8cb2f, 970),
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x12a47fdc4e0f561d, 590),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x914523c5f46ba672, 591),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x8feebec06c146948, 447),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),

@@ -9,7 +9,7 @@
 import {
   getOperationsForFlavor,
   findOperationSchema,
-} from './clearnc-schema.js?v=0.18.9';
+} from './clearnc-schema.js?v=0.18.10';
 
 const STRUCT_BLOCKS = new Set([
   'program', 'machine', 'params', 'stock', 'tools', 'tool',
@@ -247,9 +247,10 @@ function getToolFieldsForType(toolType, flavor) {
       { name: 'dia', defaultVal: '8mm', required: true, desc: 'Tool cutting diameter' },
       { name: 'flute_len', defaultVal: '36mm', required: false, desc: 'Fluted cutting length' },
       { name: 'reach', defaultVal: '48mm', required: false, desc: 'Total stickout below holder' },
-      { name: 'tip_angle', defaultVal: toolType === 'spot_drill' ? '90deg' : '118deg', required: false, desc: 'Drill point angle' },
+      { name: 'angle', defaultVal: toolType === 'spot_drill' ? '90deg' : '118deg', required: false, desc: 'Drill point angle (90deg / 118deg / 135deg / 140deg)' },
       ...(toolType === 'tap' ? [{ name: 'pitch', defaultVal: '1.25mm', required: true, desc: 'Thread pitch for rigid tapping' }] : []),
-      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
+      { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
+      { name: 'coolant_type', defaultVal: 'external', required: false, desc: 'Coolant delivery capability (external, tsc, mql, air, dry)', triggerValues: true },
     ];
   }
 
@@ -265,9 +266,10 @@ function getToolFieldsForType(toolType, flavor) {
     { name: 'gauge_len', defaultVal: '110mm', required: false, desc: 'Spindle gauge line to tool tip length' },
     { name: 'center_cutting', defaultVal: 'true', required: false, desc: 'Whether end mill supports plunge/helix entry', triggerValues: true },
     { name: 'corner_rad', defaultVal: '0mm', required: false, desc: 'Corner radius (bull/ball end mill)' },
-    { name: 'tip_angle', defaultVal: '90deg', required: false, desc: 'Included angle (chamfer mill)' },
+    { name: 'angle', defaultVal: '90deg', required: false, desc: 'Included angle (chamfer mill)' },
     { name: 'max_step_over', defaultVal: '75%', required: false, desc: 'Maximum radial engagement (% of cutter diameter)' },
-    { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material', triggerValues: true },
+    { name: 'material', defaultVal: 'carbide', required: false, desc: 'Tool substrate material (hss, hss_co, carbide, coated_carbide, indexable)', triggerValues: true },
+    { name: 'coolant_type', defaultVal: 'external', required: false, desc: 'Coolant delivery capability (external, tsc, mql, air, dry)', triggerValues: true },
   ];
 }
 
