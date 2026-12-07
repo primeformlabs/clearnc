@@ -231,11 +231,7 @@ pub fn post_millturn_for_machine(
     tooling_map: Option<&HashMap<String, usize>>,
     program_number: u32,
 ) -> (BTreeMap<String, String>, SourceMap) {
-    let mut pocket_map: HashMap<String, usize> = HashMap::new();
-    for (idx, t) in plan.tools_used.iter().enumerate() {
-        let pk = tooling_map.and_then(|m| m.get(t).copied()).unwrap_or(idx + 1);
-        pocket_map.insert(t.clone(), pk);
-    }
+    let pocket_map: HashMap<String, usize> = plan.resolve_pocket_map(tooling_map);
 
     if machine.dialect == crate::machines::ControllerDialect::OkumaOsp {
         return post_millturn_okuma_osp(

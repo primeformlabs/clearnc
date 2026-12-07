@@ -36,22 +36,21 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x4a14cd438a8addf1, 980),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xc9093ebe419a139f, 984),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x850d6dd564e5800e, 995),
-        // Updated in v0.13.0 (line-by-line audited): PR #17 G68.2 Euler Z-X-Z planes & ASCII comments,
-        // PR #12 helical pocket/slot entry, and Issue #18 Bug #1 rigid tap M29 S600 -> M29 S700
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd35ac7f88a1cc6c4, 516),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xd88f78f8b5b063e3, 517),
-        // Updated in v0.13.0 (line-by-line audited): PR #17 Siemens CYCLE800 _MODE 27, native
-        // CYCLE81/83/84 cycles & ASCII comments, plus PR #12 helical pocket/slot entry
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x72d5a27d41acf02b, 373),
+        // Updated in v0.18.7 (audited): tool numbers now follow top-level `tools { ... }` declaration
+        // order (e.g., manifold_5sided's 6th-declared `ch6` is T6 even when executed 3rd).
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xf5d72c2d87ad9922, 516),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xb3a6fd0644428991, 517),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x877bfc1a5d9e2f43, 373),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),
         ("drive_shaft_lathe.cnc", "fanuc_lathe", 0xe748531a847b3d15, 228),
-        // Updated in v0.13.0 (line-by-line audited): PR #17 G68.2 Euler Z-X-Z tilted work planes (4 lines only)
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0x97ec8e3f2382855d, 351),
+        // Updated in v0.18.7 (audited): tool numbers follow declaration order (`cutoff` declared 5th -> T05).
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xf83f0178d281d8bd, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut mismatches = Vec::new();
     for &(file, controller, expected_hash, expected_lines) in cases {
         let src = std::fs::read_to_string(ex_dir.join(file))
             .unwrap_or_else(|e| panic!("failed to read {file}: {e}"));
@@ -69,10 +68,15 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         let nc = canonical_gcode(res.gcode.as_ref().expect("gcode missing"));
         let lines = nc.split('\n').count();
         let hash = fnv1a_64(nc.as_bytes());
-        assert_eq!(
-            (hash, lines),
-            (expected_hash, expected_lines),
-            "Golden G-code drift detected for {file} on {controller}: got hash=0x{hash:016x} ({lines} lines), expected 0x{expected_hash:016x} ({expected_lines} lines)"
-        );
+        if (hash, lines) != (expected_hash, expected_lines) {
+            mismatches.push(format!(
+                "{file} on {controller}: got hash=0x{hash:016x} ({lines} lines), expected 0x{expected_hash:016x} ({expected_lines} lines)"
+            ));
+        }
     }
+    assert!(
+        mismatches.is_empty(),
+        "Golden G-code drift detected:\n{}",
+        mismatches.join("\n")
+    );
 }

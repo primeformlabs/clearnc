@@ -195,6 +195,10 @@ pub struct ExpandedProgram {
     pub machine: HashMap<String, EvalVal>,
     pub stock: HashMap<String, EvalVal>,
     pub tools: HashMap<String, HashMap<String, EvalVal>>,
+    /// Tool names in their exact declaration order inside `tools { ... }` (1-indexed fallback).
+    pub tools_declared: Vec<String>,
+    /// Explicit tool station/pocket & offset assignments declared directly on `tool { station/pocket/tool_number/index, offset/h_offset/d_offset }`.
+    pub tool_declared_slots: HashMap<String, crate::motion::ToolSlot>,
     pub profiles: HashMap<String, EvaluatedProfile>,
     pub contours: HashMap<String, EvaluatedContour>,
     pub points: HashMap<String, Vec<(f64, f64)>>,
@@ -245,8 +249,49 @@ impl Expander {
         let stock = self.eval_fields(&ast.stock, &self.global_env, None, None, report);
 
         let mut tools = HashMap::new();
+        let mut tools_declared = Vec::new();
+        let mut tool_declared_slots = HashMap::new();
         for t in &ast.tools {
             let tf = self.eval_fields(&t.fields, &self.global_env, None, None, report);
+            if !tools.contains_key(&t.name) {
+                tools_declared.push(t.name.clone());
+            }
+            let parse_pos_int = |key: &str| -> Option<usize> {
+                tf.get(key)
+                    .and_then(EvalVal::as_qty)
+                    .filter(|q| q.dimension == crate::units::Dimension::Count && q.value >= 1.0 && (q.value - q.value.round()).abs() < 1e-6)
+                    .map(|q| q.value.round() as usize)
+            };
+            let explicit_num = parse_pos_int("station")
+                .or_else(|| parse_pos_int("pocket"))
+                .or_else(|| parse_pos_int("tool_number"))
+                .or_else(|| parse_pos_int("index"));
+            let explicit_h = parse_pos_int("offset").or_else(|| parse_pos_int("h_offset"));
+            let explicit_d = parse_pos_int("d_offset");
+            if let Some(tnum) = explicit_num {
+                tool_declared_slots.insert(
+                    t.name.clone(),
+                    crate::motion::ToolSlot {
+                        tool_number: tnum,
+                        length_offset_number: explicit_h,
+                        diameter_offset_number: explicit_d,
+                    },
+                );
+            } else if explicit_h.is_some() || explicit_d.is_some() {
+                let fallback_num = tools_declared
+                    .iter()
+                    .position(|n| n == &t.name)
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                tool_declared_slots.insert(
+                    t.name.clone(),
+                    crate::motion::ToolSlot {
+                        tool_number: fallback_num,
+                        length_offset_number: explicit_h,
+                        diameter_offset_number: explicit_d,
+                    },
+                );
+            }
             tools.insert(t.name.clone(), tf);
         }
 
@@ -359,6 +404,8 @@ impl Expander {
             machine,
             stock,
             tools,
+            tools_declared,
+            tool_declared_slots,
             profiles,
             contours,
             points,

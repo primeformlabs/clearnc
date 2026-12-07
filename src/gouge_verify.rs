@@ -80,12 +80,10 @@ fn build_tool_number_lookup(
     plan: &MotionPlan,
     tooling_map: Option<&HashMap<String, usize>>,
 ) -> HashMap<usize, String> {
-    let mut out = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let num = tooling_map.and_then(|m| m.get(tname).copied()).unwrap_or(idx + 1);
-        out.insert(num, tname.clone());
-    }
-    out
+    plan.resolve_pocket_map(tooling_map)
+        .into_iter()
+        .map(|(tname, num)| (num, tname))
+        .collect()
 }
 
 fn parse_setup_comment_line(line: &str) -> Option<usize> {

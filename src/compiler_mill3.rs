@@ -3322,6 +3322,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         flavor: prog.flavor.clone(),
         material: prog.material.clone(),
         tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
 }

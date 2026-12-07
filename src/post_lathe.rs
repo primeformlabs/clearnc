@@ -304,14 +304,7 @@ fn build_station_map(
     plan: &MotionPlan,
     tooling_map: Option<&ToolingMap>,
 ) -> HashMap<String, ToolSlot> {
-    let mut map = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let slot = tooling_map
-            .and_then(|m| m.get(tname).copied())
-            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
-        map.insert(tname.clone(), slot);
-    }
-    map
+    plan.resolve_tool_slot_map(tooling_map)
 }
 
 /// Production v2 lathe post-processor emitting a single combined NC program (with `M00` chuck-flip
@@ -363,6 +356,8 @@ pub fn post_lathe_setups(
                 flavor: plan.flavor.clone(),
                 material: plan.material.clone(),
                 tools_used: plan.tools_used.clone(),
+                tools_declared: plan.tools_declared.clone(),
+                tool_declared_slots: plan.tool_declared_slots.clone(),
                 setups: vec![setup.clone()],
             };
             let (nc, smap) = post_lathe_with_options(

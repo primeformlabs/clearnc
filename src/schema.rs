@@ -1019,6 +1019,9 @@ pub fn build_schema() -> ClearncSchema {
                 p("wiper", "bool", false, Some("false"), "false", "Set true for wiper turning inserts rated for higher finishing feed per rev", &["false", "true"]),
                 p("high_feed", "bool", false, Some("false"), "false", "Set true for specialty high-feed cutters/inserts", &["false", "true"]),
                 p("referenced", "bool", false, Some("true"), "false", "Whether this tool is already referenced in the controller offset table; set false (per tool or at top of tools { referenced: false }) to auto-generate a companion one-time Tool Setup G-code program", &["false", "true"]),
+                p("station", "count", false, Some("1"), "5", "Explicit turret station number (lathe) matching the tool's loaded position in the machine (aliases: pocket, tool_number, index)", &[]),
+                p("pocket", "count", false, Some("1"), "5", "Explicit ATC magazine pocket number (mill) matching the tool's loaded position in the machine (aliases: station, tool_number, index)", &[]),
+                p("offset", "count", false, Some("1"), "12", "Optional explicit controller geometry/length offset register (defaults to the tool's station/pocket number; aliases: h_offset, d_offset)", &[]),
             ],
         ),
         op(

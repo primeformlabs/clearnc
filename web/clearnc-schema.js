@@ -66,7 +66,10 @@ export const FALLBACK_SCHEMA = {
       p('allowance', 'mm', false, '2mm', '2mm', 'Near-net-shape machining stock allowance'),
       p('stick_out', 'mm', false, '95mm', '95mm', 'Bar protrusion from chuck jaw face (lathe)'),
     ]},
-    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional mounting, sub_spindle_offset, ref_edge, length_ref, depth_ref, comp_mode, second_offset, and 5-axis holder geometry)', params: [
+    { name: 'tools', flavor: 'core', category: 'structure', summary: 'Logical cutting tool declarations (with optional station/pocket/index, offset, mounting, sub_spindle_offset, ref_edge, length_ref, depth_ref, comp_mode, second_offset, and 5-axis holder geometry)', params: [
+      p('station', 'count', false, '1', '5', 'Explicit turret station number matching the tool position loaded in the lathe (aliases: pocket, tool_number, index)'),
+      p('pocket', 'count', false, '1', '5', 'Explicit ATC magazine pocket number matching the tool position loaded in the mill (aliases: station, tool_number, index)'),
+      p('offset', 'count', false, '1', '12', 'Optional explicit controller geometry/length offset register (defaults to station/pocket number; aliases: h_offset, d_offset)'),
       p('mounting', 'enum', false, 'b_axis', 'b_axis', 'Tool mounting orientation (mill-turn: static_main, static_sub, axial, radial, sub_axial, b_axis; lathe: inverted, upright)', ['static_main', 'static_sub', 'axial', 'radial', 'sub_axial', 'b_axis', 'inverted', 'upright']),
       p('sub_spindle_offset', 'count', false, '12', '12', 'Secondary offset register for dual-spindle B-axis turning tools when flipped to sub-spindle (e.g. T0112 / Siemens D2)'),
       p('ref_edge', 'enum', false, 'front_edge', 'front_edge', 'Parting/grooving blade touch-off edge (front_edge, back_edge, or center)', ['front_edge', 'back_edge', 'center']),

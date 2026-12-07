@@ -97,7 +97,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
-    "referenced",
+    "referenced", "station", "pocket", "tool_number", "index", "offset", "h_offset", "d_offset",
 ];
 
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
@@ -1828,6 +1828,8 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
     // 3. Validate all tool declarations (unknown keys, tool type, dimensional units & bounds)
     let mut tool_names: Vec<&String> = prog.tools.keys().collect();
     tool_names.sort();
+    let max_station_num: usize = if prog.flavor == "lathe" { 99 } else { 999 };
+    let mut seen_explicit_stations: HashMap<(usize, usize), String> = HashMap::new();
     for tname in tool_names {
         let tf = &prog.tools[tname];
         check_unknown_keys(tf, TOOL_ALLOWED_KEYS, &format!("tool '{tname}'"), None, None, None, report);
@@ -1841,6 +1843,115 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                     None,
                     None,
                     Some("Set referenced: false to generate a one-time tool touch-off setup program, or referenced: true (default) if offsets are already set."),
+                );
+            }
+        }
+        // Validate explicit tool station/pocket/index and offset register assignments (CNC-T13)
+        let mut resolved_num: Option<(&str, usize)> = None;
+        for key in ["station", "pocket", "tool_number", "index"] {
+            if let Some(val) = tf.get(key) {
+                match val.as_qty() {
+                    Some(q)
+                        if q.dimension == Dimension::Count
+                            && q.value >= 1.0
+                            && q.value <= (max_station_num as f64)
+                            && (q.value - q.value.round()).abs() < 1e-6 =>
+                    {
+                        let n = q.value.round() as usize;
+                        if let Some((prev_k, prev_n)) = resolved_num {
+                            if prev_n != n {
+                                report.add_error(
+                                    "CNC-T13",
+                                    "conflicting_tool_number",
+                                    format!(
+                                        "Tool '{tname}' declares conflicting tool numbers: {prev_k}={prev_n} vs {key}={n}."
+                                    ),
+                                    None,
+                                    None,
+                                    None,
+                                    Some("Specify only one tool number key (e.g. `station: 5` on lathes or `pocket: 5` on mills)."),
+                                );
+                            }
+                        } else {
+                            resolved_num = Some((key, n));
+                        }
+                    }
+                    _ => {
+                        report.add_error(
+                            "CNC-T13",
+                            "invalid_tool_number",
+                            format!(
+                                "Tool '{tname}'.{key} must be a whole integer between 1 and {max_station_num}."
+                            ),
+                            None,
+                            None,
+                            None,
+                            Some("Use a positive integer station/pocket number matching the machine magazine or turret (e.g. `station: 5`)."),
+                        );
+                    }
+                }
+            }
+        }
+        let mut resolved_h: Option<(&str, usize)> = None;
+        for key in ["offset", "h_offset", "d_offset"] {
+            if let Some(val) = tf.get(key) {
+                match val.as_qty() {
+                    Some(q)
+                        if q.dimension == Dimension::Count
+                            && q.value >= 1.0
+                            && q.value <= (max_station_num as f64)
+                            && (q.value - q.value.round()).abs() < 1e-6 =>
+                    {
+                        let n = q.value.round() as usize;
+                        if key != "d_offset" {
+                            if let Some((prev_k, prev_n)) = resolved_h {
+                                if prev_n != n {
+                                    report.add_error(
+                                        "CNC-T13",
+                                        "conflicting_tool_offset",
+                                        format!(
+                                            "Tool '{tname}' declares conflicting offset registers: {prev_k}={prev_n} vs {key}={n}."
+                                        ),
+                                        None,
+                                        None,
+                                        None,
+                                        Some("Use a single offset key (`offset: N` or `h_offset: N`)."),
+                                    );
+                                }
+                            } else {
+                                resolved_h = Some((key, n));
+                            }
+                        }
+                    }
+                    _ => {
+                        report.add_error(
+                            "CNC-T13",
+                            "invalid_tool_offset",
+                            format!(
+                                "Tool '{tname}'.{key} must be a whole integer between 1 and {max_station_num}."
+                            ),
+                            None,
+                            None,
+                            None,
+                            Some("Use a positive integer offset register number (e.g. `offset: 12`)."),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((_, tnum)) = resolved_num {
+            let eff_off = resolved_h.map(|(_, h)| h).unwrap_or(tnum);
+            if let Some(prev_tool) = seen_explicit_stations.insert((tnum, eff_off), tname.clone()) {
+                report.add_error(
+                    "CNC-T13",
+                    "duplicate_tool_station",
+                    format!(
+                        "Tools '{prev_tool}' and '{tname}' both claim station/pocket T{tnum:02} with offset {eff_off:02}."
+                    ),
+                    None,
+                    None,
+                    None,
+                    Some("Assign each tool its unique physical turret station or ATC pocket number (or distinct `offset` registers for a twin holder)."),
                 );
             }
         }

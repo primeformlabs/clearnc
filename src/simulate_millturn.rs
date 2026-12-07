@@ -2712,6 +2712,8 @@ mod tests {
             machine,
             stock,
             tools: tools_map,
+            tools_declared: Vec::new(),
+            tool_declared_slots: HashMap::new(),
             profiles: HashMap::new(),
             contours: HashMap::new(),
             points: HashMap::new(),

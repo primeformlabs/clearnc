@@ -46,14 +46,7 @@ fn push_m00(lines: &mut Vec<String>, dialect: ControllerDialect, text: &str) {
 }
 
 fn build_slot_map(plan: &MotionPlan, tooling_map: Option<&ToolingMap>) -> HashMap<String, ToolSlot> {
-    let mut map = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let slot = tooling_map
-            .and_then(|m| m.get(tname).copied())
-            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
-        map.insert(tname.clone(), slot);
-    }
-    map
+    plan.resolve_tool_slot_map(tooling_map)
 }
 
 fn setup_program_number(main_program_number: u32) -> u32 {

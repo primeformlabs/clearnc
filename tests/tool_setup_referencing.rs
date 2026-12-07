@@ -252,12 +252,28 @@ setup "Op 1" {
     let setup_nc = res.tool_setup_gcode.as_deref().expect("syntec setup gcode");
 
     // 1. Smart sequencing: OD_R (1st) -> OD_F (2nd) -> D16 (3rd, before ID_B) -> ID_B (4th) -> THR (5th, last)
-    let p_od_r = setup_nc.find("TOOL 1/5: OD_R").expect("OD_R should be Tool 1");
-    let p_od_f = setup_nc.find("TOOL 2/5: OD_F").expect("OD_F should be Tool 2");
-    let p_d16 = setup_nc.find("TOOL 3/5: D16").expect("D16 should be Tool 3");
-    let p_id_b = setup_nc.find("TOOL 4/5: ID_B").expect("ID_B should be Tool 4");
-    let p_thr = setup_nc.find("TOOL 5/5: THR").expect("THR should be Tool 5");
+    //    AND every tool keeps its EXACT top-level declaration index:
+    //    thr=T01, id_b=T02, d16=T03, od_f=T04, od_r=T05 in BOTH setup AND production G-code!
+    let p_od_r = setup_nc.find("TOOL 1/5: OD_R [TYPE: OD_TURN, STATION T05, OFFSET 05]").expect("OD_R should be setup step 1 with station T05");
+    let p_od_f = setup_nc.find("TOOL 2/5: OD_F [TYPE: OD_TURN, STATION T04, OFFSET 04]").expect("OD_F should be setup step 2 with station T04");
+    let p_d16 = setup_nc.find("TOOL 3/5: D16 [TYPE: TWIST_DRILL, STATION T03, OFFSET 03]").expect("D16 should be setup step 3 with station T03");
+    let p_id_b = setup_nc.find("TOOL 4/5: ID_B [TYPE: ID_BORE, STATION T02, OFFSET 02]").expect("ID_B should be setup step 4 with station T02");
+    let p_thr = setup_nc.find("TOOL 5/5: THR [TYPE: OD_THREAD, STATION T01, OFFSET 01]").expect("THR should be setup step 5 with station T01");
     assert!(p_od_r < p_od_f && p_od_f < p_d16 && p_d16 < p_id_b && p_id_b < p_thr);
+    assert!(setup_nc.contains("T0500 (OD_R - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
+    assert!(setup_nc.contains("T0400 (OD_F - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
+    assert!(setup_nc.contains("T0300 (D16 - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
+    assert!(setup_nc.contains("T0200 (ID_B - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
+    assert!(setup_nc.contains("T0100 (THR - OFFSET 00 CANCELLED FOR SAFE SETUP)"));
+    let prod_nc = match res.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    assert!(prod_nc.contains("T0505 (OD_R)"), "production G-code must use T0505 for 5th-declared OD_R:\n{prod_nc}");
+    assert!(prod_nc.contains("T0404 (OD_F)"), "production G-code must use T0404 for 4th-declared OD_F:\n{prod_nc}");
+    assert!(prod_nc.contains("T0303 (D16)"), "production G-code must use T0303 for 3rd-declared D16:\n{prod_nc}");
+    assert!(prod_nc.contains("T0202 (ID_B)"), "production G-code must use T0202 for 2nd-declared ID_B:\n{prod_nc}");
+    assert!(prod_nc.contains("T0101 (THR)"), "production G-code must use T0101 for 1st-declared THR:\n{prod_nc}");
 
     // 2. 316L stainless uses conservative S600 F0.10 and 0.40mm radial DOC (0.80mm dia)
     assert!(setup_nc.contains("G50 S600") && setup_nc.contains("G97 S600 M03"), "expected 316L S600 M03:\n{setup_nc}");
@@ -390,4 +406,222 @@ setup "Op 1" {
     let nc_lh = res_lh.tool_setup_gcode.as_deref().expect("setup gcode");
     assert!(nc_lh.contains("AUTO-SKIM SKIPPED: LEFT-HAND OR NEUTRAL OD TOOL"), "left-hand tool must fall back to static:\n{nc_lh}");
     assert!(!nc_lh.contains("G01"), "left-hand fallback must emit zero G01 cutting motion:\n{nc_lh}");
+}
+
+#[test]
+fn declared_tool_order_governs_t_numbers_even_when_executed_out_of_order_or_with_unused_tools() {
+    // Declare 6 tools A..F, use E (5th) first, B (2nd) second, C (3rd) third; leave A, D, F unused!
+    // Must assign E=T05, B=T02, C=T03 in BOTH production G-code and companion setup G-code.
+    let lathe_src = r#"
+program "Declared_Order_Lathe" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: dia 40mm, length: 90mm, stick_out: 65mm }
+tools {
+  referenced: false
+  tool tool_a { type: od_groove,   width: 3.0mm, max_depth: 8mm }
+  tool tool_b { type: twist_drill, dia: 10mm, angle: 118deg, max_depth: 40mm }
+  tool tool_c { type: part_off,    width: 3.0mm, max_dia: 50mm }
+  tool tool_d { type: od_thread,   nose_rad: 0.2mm }
+  tool tool_e { type: od_turn,     insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+  tool tool_f { type: od_turn,     insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+}
+profile od_p (side: od) {
+  start dia 36mm, z 0mm
+  line dia 36mm, z -20mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 140mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Use E then B then C" {
+    face { tool: tool_e, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_rough { tool: tool_e, profile: od_p, doc: 1.5mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    drill { tool: tool_b, depth: 15mm, speed: 1500 rpm, feed: 0.15 mm/rev, coolant: flood }
+    part_off { tool: tool_c, at_z: -20mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(lathe_src, Some("syntec_22ta"), None, Some(5030), Some(false), Some("standard"));
+    assert!(res.ok, "lathe failed:\n{}", res.validation.format_human());
+    assert!(res.gcode_verification.as_ref().unwrap().ok);
+    let prod = match res.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    let setup = res.tool_setup_gcode.as_deref().expect("setup gcode");
+
+    assert!(prod.contains("T0505 (TOOL_E)"), "5th declared tool_e must be T0505:\n{prod}");
+    assert!(prod.contains("T0202 (TOOL_B)"), "2nd declared tool_b must be T0202:\n{prod}");
+    assert!(prod.contains("T0303 (TOOL_C)"), "3rd declared tool_c must be T0303:\n{prod}");
+    assert!(!prod.contains("T0101"), "unused 1st tool_a must not make tool_e become T0101:\n{prod}");
+
+    assert!(setup.contains("T0500 (TOOL_E") && setup.contains("STATION T05, OFFSET 05"), "setup must assign T05 to tool_e:\n{setup}");
+    assert!(setup.contains("T0200 (TOOL_B") && setup.contains("STATION T02, OFFSET 02"), "setup must assign T02 to tool_b:\n{setup}");
+    assert!(setup.contains("T0300 (TOOL_C") && setup.contains("STATION T03, OFFSET 03"), "setup must assign T03 to tool_c:\n{setup}");
+    assert!(!setup.contains("T0100"), "unused 1st tool_a must not appear as T0100 in setup:\n{setup}");
+
+    // Same contract on 3-Axis Mill: declare 5 tools, execute 5th first then 2nd then 3rd!
+    let mill_src = r#"
+program "Declared_Order_Mill3" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (80mm, 60mm, 20mm) }
+tools {
+  referenced: false
+  tool t_unused1 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 15mm, reach: 30mm, center_cutting: true }
+  tool t_em10    { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }
+  tool t_d6      { type: twist_drill,   dia: 6mm,  flute_len: 30mm, reach: 40mm, max_depth: 25mm }
+  tool t_unused4 { type: chamfer_mill,  dia: 8mm,  flute_len: 10mm, reach: 25mm }
+  tool t_fm      { type: face_mill,     dia: 40mm, flutes: 4, flute_len: 10mm, reach: 30mm }
+}
+contour outer { rect center: (0mm, 0mm), size: (60mm, 40mm), corner_rad: 5mm }
+points holes { (-15mm, 0mm), (15mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top }
+  safety { retract_z: 25mm, clearance_z: 5mm }
+  step "Use 5th then 2nd then 3rd" {
+    face_mill { tool: t_fm, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 70%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: t_em10, contour: outer, z_bottom: -6mm, step_down: 3mm, speed: 6000 rpm, feed: 800 mm/min, coolant: flood }
+    drill { tool: t_d6, at: holes, depth: 10mm, speed: 4000 rpm, feed: 400 mm/min, coolant: flood }
+  }
+}
+"#;
+    let mres = compile_program_full(mill_src, Some("mitsubishi_m80"), None, Some(1030), Some(false), Some("standard"));
+    assert!(mres.ok, "mill3 failed:\n{}", mres.validation.format_human());
+    assert!(mres.gcode_verification.as_ref().unwrap().ok);
+    let mprod = match mres.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    let msetup = mres.tool_setup_gcode.as_deref().expect("mill setup gcode");
+
+    assert!(mprod.contains("T05 M06") && mprod.contains("G43 H05"), "5th declared t_fm must be T05/H05:\n{mprod}");
+    assert!(mprod.contains("T02 M06") && mprod.contains("G43 H02"), "2nd declared t_em10 must be T02/H02:\n{mprod}");
+    assert!(mprod.contains("T03 M06") && mprod.contains("G43 H03"), "3rd declared t_d6 must be T03/H03:\n{mprod}");
+    assert!(!mprod.contains("T01 M06"), "unused 1st tool must not make t_fm become T01:\n{mprod}");
+
+    assert!(msetup.contains("T5 M06 (T_FM)") && msetup.contains("H05"), "mill setup must assign T5/H05 to t_fm:\n{msetup}");
+    assert!(msetup.contains("T2 M06 (T_EM10)") && msetup.contains("H02"), "mill setup must assign T2/H02 to t_em10:\n{msetup}");
+    assert!(msetup.contains("T3 M06 (T_D6)") && msetup.contains("H03"), "mill setup must assign T3/H03 to t_d6:\n{msetup}");
+}
+
+#[test]
+fn explicit_tool_station_pocket_index_and_offset_match_loaded_machine_locations_and_validate() {
+    // 1. Lathe: tools loaded on turret at stations 8, 3, and 11 (with decoupled offset 21 on T11),
+    //    plus an unnumbered tool that must skip claimed numbers without colliding!
+    let lathe_src = r#"
+program "Loaded_Turret_Stations" {
+  flavor: lathe
+  units: metric
+  material: "6061-T6"
+}
+stock { form: round_bar, dia: dia 40mm, length: 90mm, stick_out: 65mm }
+tools {
+  referenced: false
+  tool cutoff { station: 11, offset: 21, type: part_off,    width: 3.0mm, max_dia: 50mm }
+  tool d10    { index: 3,               type: twist_drill, dia: 10mm, angle: 118deg, max_depth: 40mm }
+  tool od_r   { station: 8,             type: od_turn,     insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+}
+profile od_p (side: od) {
+  start dia 36mm, z 0mm
+  line dia 36mm, z -20mm
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -65mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 140mm, z 40mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Machine" {
+    face { tool: od_r, from_z: 1.0mm, to_z: 0mm, doc: 1.0mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    turn_rough { tool: od_r, profile: od_p, doc: 1.5mm, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood }
+    drill { tool: d10, depth: 15mm, speed: 1500 rpm, feed: 0.15 mm/rev, coolant: flood }
+    part_off { tool: cutoff, at_z: -20mm, speed: 120 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(lathe_src, Some("syntec_22ta"), None, Some(5040), Some(false), Some("standard"));
+    assert!(res.ok, "explicit lathe stations failed:\n{}", res.validation.format_human());
+    assert!(res.gcode_verification.as_ref().unwrap().ok);
+    let prod = match res.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    let setup = res.tool_setup_gcode.as_deref().expect("setup gcode");
+
+    assert!(prod.contains("T0808 (OD_R)"), "expected T0808 for station: 8 od_r:\n{prod}");
+    assert!(prod.contains("T0303 (D10)"), "expected T0303 for index: 3 d10:\n{prod}");
+    assert!(prod.contains("T1121 (CUTOFF)"), "expected T1121 for station: 11 offset: 21 cutoff:\n{prod}");
+
+    // Syntec setup sequences OD_R first, yet MUST preserve station T08 / T03 / T11 (offset 21)!
+    assert!(setup.contains("TOOL 1/3: OD_R [TYPE: OD_TURN, STATION T08, OFFSET 08]") && setup.contains("T0800 (OD_R"), "setup OD_R must keep T08:\n{setup}");
+    assert!(setup.contains("TOOL 2/3: D10 [TYPE: TWIST_DRILL, STATION T03, OFFSET 03]") && setup.contains("T0300 (D10"), "setup D10 must keep T03:\n{setup}");
+    assert!(setup.contains("TOOL 3/3: CUTOFF [TYPE: PART_OFF, STATION T11, OFFSET 21]") && setup.contains("T1100 (CUTOFF"), "setup CUTOFF must keep T11/21:\n{setup}");
+
+    // 2. Mill: mix of explicit pocket/index and auto-numbered tool (auto skips claimed pocket 2!)
+    let mill_src = r#"
+program "Loaded_Mill_Pockets" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (80mm, 60mm, 20mm) }
+tools {
+  referenced: false
+  tool fm   { pocket: 2,  type: face_mill,     dia: 40mm, flutes: 4, flute_len: 10mm, reach: 30mm }
+  tool em10 {             type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, center_cutting: true }
+  tool d6   { tool_number: 14, h_offset: 24, type: twist_drill, dia: 6mm, flute_len: 30mm, reach: 40mm, max_depth: 25mm }
+}
+contour outer { rect center: (0mm, 0mm), size: (60mm, 40mm), corner_rad: 5mm }
+points holes { (-15mm, 0mm), (15mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -12mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top }
+  safety { retract_z: 25mm, clearance_z: 5mm }
+  step "Cut" {
+    face_mill { tool: fm, from_z: 1.0mm, to_z: 0mm, step_down: 1.0mm, step_over: 70%, speed: 3000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: em10, contour: outer, z_bottom: -6mm, step_down: 3mm, speed: 6000 rpm, feed: 800 mm/min, coolant: flood }
+    drill { tool: d6, at: holes, depth: 10mm, speed: 4000 rpm, feed: 400 mm/min, coolant: flood }
+  }
+}
+"#;
+    let mres = compile_program_full(mill_src, Some("mitsubishi_m80"), None, Some(1040), Some(false), Some("standard"));
+    assert!(mres.ok, "explicit mill pockets failed:\n{}", mres.validation.format_human());
+    assert!(mres.gcode_verification.as_ref().unwrap().ok);
+    let mprod = match mres.gcode.as_ref().unwrap() {
+        clearnc::CompiledGcode::Single(s) => s.clone(),
+        clearnc::CompiledGcode::Setups(m) => m.values().cloned().collect::<Vec<_>>().join("\n"),
+    };
+    let msetup = mres.tool_setup_gcode.as_deref().expect("mill setup gcode");
+    assert!(mprod.contains("T02 M06 (FM)") && mprod.contains("G43 H02"), "fm must be T02/H02:\n{mprod}");
+    // em10 is 2nd declared, but pocket 2 is already claimed by fm -> auto-assigns free pocket 1!
+    assert!(mprod.contains("T01 M06 (EM10)") && mprod.contains("G43 H01"), "auto em10 must avoid claimed T02 and take T01:\n{mprod}");
+    assert!(mprod.contains("T14 M06 (D6)") && mprod.contains("G43 H24"), "d6 must be T14/H24:\n{mprod}");
+    assert!(msetup.contains("T14 M06 (D6)") && msetup.contains("H24"), "mill setup must match T14/H24:\n{msetup}");
+
+    // 3. Validation CNC-T13 catches duplicate station, conflicting aliases, and invalid numbers
+    let bad_stations = r#"
+program "Bad_Tool_Stations" { flavor: lathe, units: metric, material: "6061-T6" }
+stock { form: round_bar, dia: dia 40mm, length: 80mm, stick_out: 50mm }
+tools {
+  tool a { station: 5, type: od_turn, nose_rad: 0.8mm }
+  tool b { station: 5, type: od_turn, nose_rad: 0.4mm }
+  tool c { station: 3, pocket: 4, type: twist_drill, dia: 10mm }
+  tool d { station: 0, type: part_off, width: 3mm }
+}
+setup "Op 1" {
+  workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -50mm }
+  datum { work_offset: "G54" }
+  safety { safe_index: (dia 140mm, z 40mm), max_spindle: 2500 rpm }
+  step "Face" { face { tool: a, from_z: 0.5mm, to_z: 0mm, doc: 0.5mm, speed: 200 m/min, feed: 0.15 mm/rev, coolant: flood } }
+}
+"#;
+    let (rep, _) = validate_source(bad_stations);
+    assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "duplicate_tool_station"), "missing duplicate_tool_station:\n{}", rep.format_human());
+    assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "conflicting_tool_number"), "missing conflicting_tool_number:\n{}", rep.format_human());
+    assert!(rep.diagnostics.iter().any(|d| d.code == "CNC-T13" && d.rule == "invalid_tool_number"), "missing invalid_tool_number:\n{}", rep.format_human());
 }

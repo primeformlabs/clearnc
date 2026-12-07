@@ -282,10 +282,92 @@ pub struct MotionPlan {
     pub flavor: String,
     pub material: String,
     pub tools_used: Vec<String>,
+    /// Tool names in exact top-level `tools { ... }` declaration order (1-based fallback numbering).
+    #[serde(default)]
+    pub tools_declared: Vec<String>,
+    /// Explicit station/pocket/offset slots declared directly inside `tool { station: N, ... }`.
+    #[serde(default)]
+    pub tool_declared_slots: HashMap<String, ToolSlot>,
     pub setups: Vec<SetupMotion>,
 }
 
 impl MotionPlan {
+    /// Resolve canonical tool station/pocket and H/D offsets with strict precedence:
+    /// 1. Explicit runtime `tooling_map` override (e.g., Studio Tool Crib / CLI `--tooling`),
+    /// 2. Explicit `station` / `pocket` / `tool_number` / `index` declared on the tool itself,
+    /// 3. 1-based top-level `tools { ... }` declaration order (automatically skipping numbers
+    ///    already claimed by explicit assignments so two tools never collide on the same station).
+    /// Falls back cleanly to `tools_used` order only for synthetic plans without `tools_declared`.
+    pub fn resolve_tool_slot_map(
+        &self,
+        tooling_map: Option<&ToolingMap>,
+    ) -> HashMap<String, ToolSlot> {
+        let mut map = HashMap::new();
+        let mut claimed_numbers = std::collections::HashSet::new();
+
+        // First pass: register all explicitly assigned tool numbers (tooling_map > tool_declared_slots).
+        for tname in self.tools_declared.iter().chain(self.tools_used.iter()) {
+            if map.contains_key(tname) {
+                continue;
+            }
+            if let Some(slot) = tooling_map.and_then(|m| m.get(tname).copied()) {
+                claimed_numbers.insert(slot.tool_number);
+                map.insert(tname.clone(), slot);
+            } else if let Some(slot) = self.tool_declared_slots.get(tname).copied() {
+                claimed_numbers.insert(slot.tool_number);
+                map.insert(tname.clone(), slot);
+            }
+        }
+
+        // Second pass: assign remaining tools by 1-based declaration order (skipping claimed numbers).
+        let mut next_free = 1usize;
+        for (idx, tname) in self.tools_declared.iter().enumerate() {
+            if map.contains_key(tname) {
+                continue;
+            }
+            let preferred = idx + 1;
+            let chosen = if !claimed_numbers.contains(&preferred) {
+                preferred
+            } else {
+                while claimed_numbers.contains(&next_free) {
+                    next_free += 1;
+                }
+                let n = next_free;
+                next_free += 1;
+                n
+            };
+            claimed_numbers.insert(chosen);
+            map.insert(tname.clone(), ToolSlot::simple(chosen));
+        }
+
+        // Third pass: synthetic plans that populated `tools_used` without `tools_declared`.
+        for tname in &self.tools_used {
+            if map.contains_key(tname) {
+                continue;
+            }
+            while claimed_numbers.contains(&next_free) {
+                next_free += 1;
+            }
+            let chosen = next_free;
+            next_free += 1;
+            claimed_numbers.insert(chosen);
+            map.insert(tname.clone(), ToolSlot::simple(chosen));
+        }
+        map
+    }
+
+    /// Resolve canonical 1-based tool pocket/station numbers using the exact same precedence as
+    /// [`Self::resolve_tool_slot_map`].
+    pub fn resolve_pocket_map(
+        &self,
+        tooling_map: Option<&HashMap<String, usize>>,
+    ) -> HashMap<String, usize> {
+        let tmap = tooling_map.map(tooling_map_from_pockets);
+        self.resolve_tool_slot_map(tmap.as_ref())
+            .into_iter()
+            .map(|(k, slot)| (k, slot.tool_number))
+            .collect()
+    }
     pub fn estimate_cycle_seconds(&self, rapid_mm_min: f64, tool_change_s: f64) -> f64 {
         let mut total_s = 0.0;
         for setup in &self.setups {

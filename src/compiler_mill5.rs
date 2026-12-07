@@ -1385,6 +1385,8 @@ pub fn compile_mill5_with_pickup_mode(
         flavor: prog.flavor.clone(),
         material: prog.material.clone(),
         tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
 }
@@ -1435,6 +1437,8 @@ fn lower_single_op_local(
         machine: HashMap::new(),
         stock: sub_stock,
         tools: prog.tools.clone(),
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
         profiles: HashMap::new(),
         contours: prog.contours.clone(),
         points: prog.points.clone(),

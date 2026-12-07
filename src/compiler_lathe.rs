@@ -1970,6 +1970,8 @@ pub fn compile_lathe_with_options(
         flavor: prog.flavor.clone(),
         material: prog.material.clone(),
         tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
 }

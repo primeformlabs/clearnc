@@ -378,15 +378,11 @@ pub fn post_mill5_with_tooling_map(
     let unclamp_c = machine.options.c_axis_unclamp_mcode.as_deref();
     let clamp_c = machine.options.c_axis_clamp_mcode.as_deref();
 
-    let mut slot_map: HashMap<String, ToolSlot> = HashMap::new();
-    let mut pocket_map: HashMap<String, usize> = HashMap::new();
-    for (idx, t) in plan.tools_used.iter().enumerate() {
-        let slot = tooling_map
-            .and_then(|m| m.get(t).copied())
-            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
-        slot_map.insert(t.clone(), slot);
-        pocket_map.insert(t.clone(), slot.tool_number);
-    }
+    let slot_map: HashMap<String, ToolSlot> = plan.resolve_tool_slot_map(tooling_map);
+    let pocket_map: HashMap<String, usize> = slot_map
+        .iter()
+        .map(|(t, slot)| (t.clone(), slot.tool_number))
+        .collect();
 
     let mut out_files = BTreeMap::new();
     let mut entries = Vec::new();

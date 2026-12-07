@@ -169,26 +169,14 @@ pub(crate) fn build_pocket_map(
     plan: &MotionPlan,
     tooling_map: Option<&HashMap<String, usize>>,
 ) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let pk = tooling_map.and_then(|m| m.get(tname).copied()).unwrap_or(idx + 1);
-        map.insert(tname.clone(), pk);
-    }
-    map
+    plan.resolve_pocket_map(tooling_map)
 }
 
 pub(crate) fn build_slot_map(
     plan: &MotionPlan,
     tooling_map: Option<&ToolingMap>,
 ) -> HashMap<String, ToolSlot> {
-    let mut map = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let slot = tooling_map
-            .and_then(|m| m.get(tname).copied())
-            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
-        map.insert(tname.clone(), slot);
-    }
-    map
+    plan.resolve_tool_slot_map(tooling_map)
 }
 
 pub(crate) fn resolve_tool_name_slot(

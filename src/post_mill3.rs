@@ -370,13 +370,7 @@ pub fn post_mill3_with_options(
         machine.options.safe_home_style
     };
 
-    let mut slot_map: HashMap<String, ToolSlot> = HashMap::new();
-    for (idx, tname) in plan.tools_used.iter().enumerate() {
-        let slot = tooling_map
-            .and_then(|m| m.get(tname).copied())
-            .unwrap_or_else(|| ToolSlot::simple(idx + 1));
-        slot_map.insert(tname.clone(), slot);
-    }
+    let slot_map: HashMap<String, ToolSlot> = plan.resolve_tool_slot_map(tooling_map);
 
     let mut setup_nc = BTreeMap::new();
     let mut entries = Vec::new();

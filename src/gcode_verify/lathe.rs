@@ -178,6 +178,8 @@ pub fn verify_lathe_gcode_with_options(
         flavor: plan.flavor.clone(),
         material: plan.material.clone(),
         tools_used: plan.tools_used.clone(),
+        tools_declared: plan.tools_declared.clone(),
+        tool_declared_slots: plan.tool_declared_slots.clone(),
         setups: replayed_setups,
     };
 

@@ -2076,6 +2076,8 @@ pub fn verify_mill5_gcode(
         flavor: prog.flavor.clone(),
         material: prog.material.clone(),
         tools_used: plan.tools_used.clone(),
+        tools_declared: plan.tools_declared.clone(),
+        tool_declared_slots: plan.tool_declared_slots.clone(),
         setups: replayed_setups,
     };
     let gc_sim = simulate_program_with_resolution(prog, &replay_plan, resolution);

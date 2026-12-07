@@ -528,6 +528,8 @@ fn operator_stop_emits_m00_and_resets_modal_state_across_all_four_dialects() {
         flavor: "lathe".into(),
         material: "4140".into(),
         tools_used: vec!["od_r".into()],
+        tools_declared: vec!["od_r".into()],
+        tool_declared_slots: Default::default(),
         setups: vec![SetupMotion {
             index: 1,
             title: "Op 1".into(),

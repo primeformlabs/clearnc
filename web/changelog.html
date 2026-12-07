@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.6" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.7" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.6</span>
+        <span class="brand-tag">v0.18.7</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.6
+            Release Notes &middot; ClearNC v0.18.7
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 28 of 28 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 29 of 29 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.18.6 (LATEST): Syntec Lathe Semi-Auto Skim-Cut Setup Cycle ===== -->
-          <article id="v0.18.6" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.7 (LATEST): Explicit Tool Station/Pocket & Declaration-Order Numbering ===== -->
+          <article id="v0.18.7" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.7" target="_blank" rel="noopener noreferrer">v0.18.7</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Tool Numbering</span>
+                  <h2>Explicit Tool Station/Pocket Numbers &amp; Declaration-Order Consistency</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Explicit Tool Numbers Directly in Declarations:</strong> Any tool declaration now accepts <code>station</code>, <code>pocket</code>, <code>tool_number</code>, or <code>index</code> (plus optional <code>offset</code> / <code>h_offset</code> / <code>d_offset</code>) so operators can match the exact turret stations and magazine pockets already loaded on the machine without physically moving tools.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Strict Declaration-Order Fallback &amp; Unified Setup/Production Numbering:</strong> Unnumbered tools now follow top-level declaration order (automatically skipping explicitly claimed stations) instead of operation execution order, and both main production G-code and companion tool setup programs always emit the exact same station and offset numbers across all lathe, mill, 5-axis, and mill-turn controllers.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Duplicate &amp; Conflict Protection (<code>CNC-T13</code>):</strong> Automatically flags invalid station/pocket numbers, conflicting aliases on the same tool, or two physical tools accidentally claiming the same station and offset register while cleanly supporting twin-holder dual-offset setups.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.6: Syntec Lathe Semi-Auto Skim-Cut Setup Cycle ===== -->
+          <article id="v0.18.6" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.6" target="_blank" rel="noopener noreferrer">v0.18.6</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
@@ -138,7 +166,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Semi-Automated Lathe Setup</span>
+                  <span class="release-kicker">Semi-Automated Lathe Setup</span>
                   <h2>Syntec Lathe Semi-Auto Skim-Cut Tool Setup Cycle</h2>
                 </div>
               </div>
