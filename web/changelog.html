@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.8" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.9" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.8</span>
+        <span class="brand-tag">v0.18.9</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.8
+            Release Notes &middot; ClearNC v0.18.9
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 30 of 30 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 31 of 31 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,35 @@
           </article>
           -->
 
-          <!-- ===== v0.18.8 (LATEST): Safe Combined G43 Z Approach & Resolved Duplicate-Tool Guard ===== -->
-          <article id="v0.18.8" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.9 (LATEST): Per-Step & Per-Setup Cycle Times in Steps Timeline ===== -->
+          <article id="v0.18.9" class="release-entry latest" data-categories="sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.9" target="_blank" rel="noopener noreferrer">v0.18.9</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Cycle-Time Breakdown</span>
+                  <h2>Per-Step &amp; Per-Setup Cycle Times in Steps Timeline</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Per-Step Estimated Duration Badges:</strong> Every step card in the Steps Timeline now displays its individual estimated machining time (including tool changes, rapids, cutting feeds, dwells, and drilling/threading cycles), with a hover tooltip showing its percentage share of the total cycle.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Per-Setup Cycle Totals:</strong> Multi-setup headers now display each setup&rsquo;s total estimated time alongside its orientation and work offset so bottleneck setups and steps stand out immediately.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.8: Safe Combined G43 Z Approach & Resolved Duplicate-Tool Guard ===== -->
+          <article id="v0.18.8" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.8" target="_blank" rel="noopener noreferrer">v0.18.8</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
@@ -138,7 +165,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; M80 Tool-Change &amp; Pocket Safety</span>
+                  <span class="release-kicker">M80 Tool-Change &amp; Pocket Safety</span>
                   <h2>Safe XY-First Combined G43 Z-Approach &amp; Final Tool-Pocket Conflict Guard</h2>
                 </div>
               </div>

@@ -17,15 +17,15 @@ import {
   validateTool,
   exportToolCribJson,
   importToolCribJson,
-} from './clearnc-tooling.js?v=0.18.8';
+} from './clearnc-tooling.js?v=0.18.9';
 import {
   downloadTextFile,
   DEFAULT_STEP_PROVIDER_URL,
   DESIGN2CNC_REPO_URL,
   DESIGN2CNC_SITE_URL,
-} from './clearnc-workspace.js?v=0.18.8';
-import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.18.8';
-import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.18.8';
+} from './clearnc-workspace.js?v=0.18.9';
+import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.18.9';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.18.9';
 
 function escapeHtml(str) {
   return String(str ?? '')

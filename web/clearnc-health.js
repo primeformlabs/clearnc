@@ -9,7 +9,7 @@
  *   Safe / Balanced / Fast presets, and an airtight brace-aware ClearNC source patcher.
  */
 
-import { escapeHtml } from './clearnc-highlighter.js?v=0.18.8';
+import { escapeHtml } from './clearnc-highlighter.js?v=0.18.9';
 
 /* ===== FORMATTING HELPERS ===== */
 

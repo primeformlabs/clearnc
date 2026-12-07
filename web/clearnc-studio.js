@@ -4,51 +4,132 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.8';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.18.9';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.18.8';
+} from './clearnc-schema.js?v=0.18.9';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.18.8';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.18.8';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.8';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.8';
+} from './clearnc-highlighter.js?v=0.18.9';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.18.9';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.18.9';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.18.9';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
   downloadTextFile,
-} from './clearnc-workspace.js?v=0.18.8';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.8';
-import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.8';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.8';
+} from './clearnc-workspace.js?v=0.18.9';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.9';
+import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.9';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.9';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.18.8';
+} from './clearnc-tooling-ui.js?v=0.18.9';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
   updateHealthTabBadge,
-} from './clearnc-health.js?v=0.18.8';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.8';
+} from './clearnc-health.js?v=0.18.9';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.18.9';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.18.8';
+} from './clearnc-orienter.js?v=0.18.9';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
+  if (seconds > 0 && seconds < 1) return '<1s';
   const s = Math.max(0, Math.round(seconds));
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return m > 0 ? `${m}m ${String(rem).padStart(2, '0')}s` : `${rem}s`;
+}
+
+/**
+ * Estimate per-step and per-setup cycle durations from a compiled `MotionPlan` setup,
+ * matching Rust `MotionPlan::estimate_cycle_seconds(15000.0, 6.0)` so step times reconcile
+ * cleanly with the top-level Est. Cycle KPI.
+ */
+function estimateSetupCycleBreakdown(mSetup, rapidMmMin = 15000.0, toolChangeS = 6.0) {
+  const byStepIdx = new Map();
+  const byStepTitle = new Map();
+  let setupTotalS = 0;
+  const moves = mSetup?.moves || [];
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  let curFeed = 300.0;
+  let curRpm = 1000.0;
+
+  const addTime = (mv, dt) => {
+    if (!Number.isFinite(dt) || dt <= 0) return;
+    setupTotalS += dt;
+    if (mv.op_kind === 'setup_end') return;
+    if (mv.step_index != null && mv.step_index > 0) {
+      byStepIdx.set(mv.step_index, (byStepIdx.get(mv.step_index) || 0) + dt);
+    }
+    if (mv.step_title) {
+      byStepTitle.set(mv.step_title, (byStepTitle.get(mv.step_title) || 0) + dt);
+    }
+  };
+
+  for (const mv of moves) {
+    if (mv.kind === 'tool_change') {
+      addTime(mv, toolChangeS);
+      continue;
+    }
+    if (mv.kind === 'dwell') {
+      const secs = Math.max(0, Number(mv.meta?.seconds) || 0);
+      addTime(mv, secs);
+      continue;
+    }
+    if (mv.kind === 'spindle') {
+      if (mv.spindle_rpm != null) {
+        curRpm = mv.spindle_rpm;
+      } else if (mv.surface_speed_m_min != null) {
+        curRpm = Math.min(mv.max_rpm ?? 2500.0, 1200.0);
+      }
+      continue;
+    }
+    if (mv.feed != null) {
+      curFeed = mv.feed_mode === 'mm_rev' ? mv.feed * curRpm : mv.feed;
+    }
+    const nx = mv.dia != null ? mv.dia / 2.0 : (mv.x ?? cx);
+    const ny = mv.y ?? cy;
+    const nz = mv.z ?? cz;
+    const dist = Math.hypot(nx - cx, ny - cy, nz - cz);
+
+    let dt = 0;
+    if (mv.kind === 'rapid') {
+      dt = (dist / Math.max(rapidMmMin, 1.0)) * 60.0;
+    } else if (mv.kind === 'linear' || mv.kind === 'arc_cw' || mv.kind === 'arc_ccw') {
+      dt = (dist / Math.max(curFeed, 1.0)) * 60.0;
+    } else if (mv.kind === 'probe') {
+      dt = (dist / 1500.0) * 60.0 + 0.5;
+    } else if (mv.kind === 'cycle_drill' || mv.kind === 'cycle_peck' || mv.kind === 'cycle_tap') {
+      const d = Math.abs(Number(mv.meta?.depth_mm) || 10.0);
+      dt = ((2.0 * d) / Math.max(curFeed, 1.0)) * 60.0;
+    } else if (mv.kind === 'cycle_thread') {
+      const passes = Number(mv.meta?.passes) || 6;
+      const len = Math.abs(Number(mv.meta?.length_mm) || 20.0);
+      const pitch = Number(mv.meta?.pitch_mm) || 1.5;
+      const tfeed = Math.max(curRpm * pitch, 1.0);
+      dt = passes * ((len / tfeed) * 60.0 + 0.4);
+    }
+    addTime(mv, dt);
+    cx = nx;
+    cy = ny;
+    cz = nz;
+  }
+
+  return { setupTotalS, byStepIdx, byStepTitle };
 }
 
 function formatRelativeTime(ts) {
@@ -640,7 +721,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.8 Release Notes">v0.18.8</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.18.9 Release Notes">v0.18.9</a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -2615,12 +2696,15 @@ export class ClearNCStudioElement extends HTMLElement {
       return;
     }
 
+    const totalCycleS = this.lastCompile?.estimated_cycle_seconds || 0;
+
     this.timelineListEl.innerHTML = setups
       .map((su, sIdx) => {
         const setupIndex = su.index || sIdx + 1;
         const mSetup = motionSetups.find((m) => m.index === setupIndex);
         const workOffset = mSetup?.work_offset || `G${53 + setupIndex}`;
         const orient = su.orientation || mSetup?.orientation || '';
+        const timing = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
 
         const stepsHtml = (su.steps || [])
           .map((st, stIdx) => {
@@ -2652,6 +2736,18 @@ export class ClearNCStudioElement extends HTMLElement {
                   : '';
             const srcLine = trace?.source_line || st.line || 0;
 
+            const stepSec = timing
+              ? (timing.byStepIdx.get(stepIndex) ?? timing.byStepTitle.get(st.title) ?? null)
+              : null;
+            const sharePct =
+              stepSec != null && totalCycleS > 0
+                ? Math.min(100, Math.round((stepSec / totalCycleS) * 100))
+                : null;
+            const durationBadge =
+              stepSec != null
+                ? `<span class="step-duration" title="Estimated step time: ${formatCycleTime(stepSec)}${sharePct != null ? ` (${sharePct}% of total cycle)` : ''}">${formatCycleTime(stepSec)}</span>`
+                : '';
+
             return `
               <div class="step-card ${isSelected ? 'selected' : ''}"
                    data-setup-idx="${setupIndex}"
@@ -2660,6 +2756,7 @@ export class ClearNCStudioElement extends HTMLElement {
                 <div class="step-card-top">
                   <span class="step-num">S${setupIndex}.${stepIndex}</span>
                   <span class="step-name">${escapeHtml(st.title)}</span>
+                  ${durationBadge}
                 </div>
                 <div class="step-card-meta">
                   <div class="tool-pills">
@@ -2675,11 +2772,17 @@ export class ClearNCStudioElement extends HTMLElement {
           })
           .join('');
 
+        const setupTimePill =
+          timing && timing.setupTotalS > 0
+            ? `<span class="setup-pill setup-duration" title="Estimated setup cycle time">${formatCycleTime(timing.setupTotalS)}</span>`
+            : '';
+
         return `
           <div class="setup-group">
             <div class="setup-header" data-setup-line="${su.line || 1}">
               <span class="setup-title">${escapeHtml(su.title)}</span>
               <div class="setup-meta">
+                ${setupTimePill}
                 ${orient ? `<span class="setup-pill">${escapeHtml(orient)}</span>` : ''}
                 <span class="setup-pill">${escapeHtml(workOffset)}</span>
               </div>
@@ -3808,7 +3911,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.18.8';
+      : 'v0.18.9';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     openReviewSubmitModal(this.shadowRoot, {

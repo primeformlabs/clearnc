@@ -1357,6 +1357,10 @@ export const STUDIO_CSS = /* css */ `
   border-radius: var(--radius-sm);
   border: 1px solid var(--chip-border);
 }
+.setup-pill.setup-duration {
+  color: var(--amber);
+  font-variant-numeric: tabular-nums;
+}
 
 .step-cards {
   display: flex;
@@ -1402,6 +1406,19 @@ export const STUDIO_CSS = /* css */ `
   letter-spacing: -0.005em;
   color: var(--text-primary);
   flex: 1;
+}
+.step-duration {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--amber);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--chip-border);
+  background: var(--bg-app);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .step-card-meta {
   display: flex;
@@ -3838,7 +3855,7 @@ export const STUDIO_CSS = /* css */ `
   transform: translateX(-50%) translateY(0);
 }
 
-/* ===== TOOL CRIB, WORKHOLDING, STEP IMPORT & PROVIDER MODALS (v0.18.8 / Issue #23) ===== */
+/* ===== TOOL CRIB, WORKHOLDING, STEP IMPORT & PROVIDER MODALS (v0.18.9 / Issue #23) ===== */
 .ws-step-btn {
   width: 100%;
   margin: 0 0 8px;
