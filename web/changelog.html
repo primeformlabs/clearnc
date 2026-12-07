@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.5" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.6" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.5</span>
+        <span class="brand-tag">v0.18.6</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.5
+            Release Notes &middot; ClearNC v0.18.6
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 27 of 27 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 28 of 28 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.18.5 (LATEST): Unified Milling Chip-Load Windows Across Load & Health and Diagnostics ===== -->
-          <article id="v0.18.5" class="release-entry latest" data-categories="gcode language">
+          <!-- ===== v0.18.6 (LATEST): Syntec Lathe Semi-Auto Skim-Cut Setup Cycle ===== -->
+          <article id="v0.18.6" class="release-entry latest" data-categories="gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.6" target="_blank" rel="noopener noreferrer">v0.18.6</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Semi-Automated Lathe Setup</span>
+                  <h2>Syntec Lathe Semi-Auto Skim-Cut Tool Setup Cycle</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Automated Incremental Skim-Cut Setup on Syntec Lathes:</strong> Unreferenced OD turning tools and ID boring bars on Syntec 22TA now run a controlled, bounded relative skim-cut cycle directly inside the companion setup program. Operators jog once to kiss the stock corner (spindle off) and press Cycle Start; the machine executes the face and/or OD/ID skim at a conservative fixed RPM, retracts only the non-measured axis while keeping the cut axis locked, and pauses for native Measure entry before automatically advancing to the next tool.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Smart Shop-Floor Tool Sequencing &amp; Datum Preservation:</strong> The Syntec setup program automatically sequences the primary OD turning tool first to establish the clean skimmed front face and reference diameter, keeps subsequent OD turning tools from re-facing Tool 1&rsquo;s Z-zero, orders pilot drills ahead of ID boring bars, and keeps fragile threading inserts, grooving/part-off blades, and centerline tools strictly on static touch-off.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Shop-Floor Safety Guardrails &amp; Fallbacks:</strong> Cancels stale tool offsets prior to indexing, enforces material-aware fixed RPM (never CSS), matches spindle direction to turret orientation and inverted/upright tool mounting, clamps skim length against chuck-jaw clearance, handles hex bar and jaw-stop datums, and automatically falls back to static touch-off for short stick-out or left-hand tools.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.5: Unified Milling Chip-Load Windows Across Load & Health and Diagnostics ===== -->
+          <article id="v0.18.5" class="release-entry" data-categories="gcode language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.5" target="_blank" rel="noopener noreferrer">v0.18.5</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 05, 2026</span>
@@ -138,7 +166,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Unified Chip-Load Physics</span>
+                  <span class="release-kicker">Unified Chip-Load Physics</span>
                   <h2>Unified Milling Chip-Load Windows Across Load &amp; Health and Diagnostics</h2>
                 </div>
               </div>

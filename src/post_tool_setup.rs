@@ -10,9 +10,12 @@ use std::collections::HashMap;
 
 use crate::compiler_mill3::PickupMode;
 use crate::expander::{EvalVal, ExpandedProgram};
-use crate::machines::{self, ControllerDialect, MachineProfile};
+use crate::machines::{self, ControllerDialect, HeadstockSide, MachineProfile, ToolMounting, TurretPosition};
 use crate::motion::{MotionPlan, ToolSlot, ToolingMap};
-use crate::turning_geom;
+use crate::turning_geom::{
+    self, required_spindle_dir, resolve_effective_tool_hand, resolve_lathe_machine_layout,
+    resolve_tool_mounting, TurningHand,
+};
 
 fn sanitize_comment(s: &str) -> String {
     s.chars()
@@ -126,7 +129,7 @@ fn tool_uses_controller_tnrc(prog: &ExpandedProgram, tname: &str) -> bool {
     false
 }
 
-fn infer_lathe_z_ref_label(prog: &ExpandedProgram) -> String {
+fn is_jaw_stop_z_zero(prog: &ExpandedProgram) -> bool {
     if let Some(first) = prog.setups.first() {
         let z0 = first
             .datum
@@ -135,11 +138,192 @@ fn infer_lathe_z_ref_label(prog: &ExpandedProgram) -> String {
             .and_then(EvalVal::as_str)
             .unwrap_or("finished_front_face")
             .to_ascii_lowercase();
-        if matches!(z0.as_str(), "jaw_stop" | "chuck_face" | "back_face" | "collet_face") {
-            return "CHUCK JAW STOP BACK FACE Z0".into();
-        }
+        return matches!(
+            z0.as_str(),
+            "jaw_stop" | "chuck_face" | "back_face" | "collet_face"
+        );
+    }
+    false
+}
+
+fn infer_lathe_z_ref_label(prog: &ExpandedProgram) -> String {
+    if is_jaw_stop_z_zero(prog) {
+        return "CHUCK JAW STOP BACK FACE Z0".into();
     }
     "SKIMMED FRONT FACE Z0".into()
+}
+
+/// Conservative material-aware fixed setup RPM, feed rates (mm/rev), and OD radial skim DOC (mm).
+fn compute_setup_skim_params(
+    prog: &ExpandedProgram,
+    machine: &MachineProfile,
+    is_hex_bar: bool,
+    stock_dia: f64,
+) -> (i64, f64, f64, f64) {
+    let mat = prog.material.to_ascii_lowercase();
+    let is_soft = [
+        "6061", "7075", "2024", "alum", "brass", "c360", "bronze", "copper", "delrin", "pom",
+        "acetal", "nylon", "ptfe", "plastic",
+    ]
+    .iter()
+    .any(|k| mat.contains(k));
+    let is_hard = [
+        "304", "316", "17-4", "stainless", "ss304", "ss316", "ti-", "ti6", "titan", "inconel",
+        "monel", "hastelloy", "d2", "h13", "m2", "4340",
+    ]
+    .iter()
+    .any(|k| mat.contains(k));
+
+    let (mut rpm, mut od_feed, mut od_rad_doc): (f64, f64, f64) = if is_soft {
+        (if stock_dia > 80.0 { 800.0 } else { 1000.0 }, 0.12, 0.50)
+    } else if is_hard {
+        (600.0, 0.10, 0.40)
+    } else {
+        (800.0, 0.12, 0.50)
+    };
+
+    if is_hex_bar {
+        rpm = rpm.min(600.0);
+        od_feed = od_feed.min(0.10);
+        od_rad_doc = od_rad_doc.min(0.40);
+    }
+
+    let job_max_rpm = prog
+        .setups
+        .first()
+        .and_then(|s| s.safety.get("max_spindle"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(2500.0);
+    let clamped_rpm = rpm
+        .min(job_max_rpm)
+        .min(machine.kinematics.max_spindle_rpm as f64)
+        .clamp(300.0, 1200.0)
+        .round() as i64;
+
+    let id_feed = 0.10_f64;
+    (clamped_rpm, od_feed, id_feed, od_rad_doc)
+}
+
+/// Compute available bar stick-out and setup jaw safety buffer (minimum 15 mm from jaws).
+fn compute_setup_jaw_bounds(prog: &ExpandedProgram) -> (f64, f64) {
+    let stock_stick_out = prog
+        .stock
+        .get("stick_out")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value);
+    let stock_len = prog
+        .stock
+        .get("length")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value);
+    let jaw_face_z = prog
+        .setups
+        .first()
+        .and_then(|s| s.workholding.get("jaw_face_z"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value);
+    let jaw_clearance_from_front = jaw_face_z.and_then(|jfz| {
+        if is_jaw_stop_z_zero(prog) || jfz > 0.0 {
+            stock_len.map(|len| (len - jfz).max(0.0))
+        } else {
+            Some(jfz.abs())
+        }
+    });
+    let avail_z = match (stock_stick_out, jaw_clearance_from_front) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => 50.0,
+    };
+    let job_jaw_margin = prog
+        .setups
+        .first()
+        .and_then(|s| s.safety.get("jaw_margin"))
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(2.0);
+    let setup_jaw_margin = job_jaw_margin.max(15.0);
+    (avail_z, setup_jaw_margin)
+}
+
+/// Safe bounded axial OD skim length (6..=10 mm), or `None` when stick-out leaves insufficient jaw clearance.
+fn compute_safe_od_skim_len(avail_z: f64, setup_jaw_margin: f64, face_doc: f64) -> Option<f64> {
+    let max_skim = avail_z - face_doc - setup_jaw_margin;
+    if max_skim >= 6.0 {
+        Some(max_skim.min(10.0))
+    } else {
+        None
+    }
+}
+
+/// Safe bounded axial ID skim length (6..=10 mm), bounded by both boring bar reach and jaw clearance.
+fn compute_safe_id_skim_len(
+    tf: &HashMap<String, EvalVal>,
+    avail_z: f64,
+    setup_jaw_margin: f64,
+) -> Option<f64> {
+    let max_reach = tf
+        .get("max_reach")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value)
+        .unwrap_or(30.0);
+    let reach_bound = (max_reach - 5.0).max(0.0);
+    let jaw_bound = (avail_z - setup_jaw_margin).max(0.0);
+    let max_id = reach_bound.min(jaw_bound);
+    if max_id >= 6.0 {
+        Some(max_id.min(10.0))
+    } else {
+        None
+    }
+}
+
+/// Smart shop-floor sequencing priority for Syntec lathe setup:
+/// 0: primary right-hand OD turn (establishes skimmed face Z0 + reference OD)
+/// 1: other OD turn (left-hand / neutral)
+/// 2: centerline tools (pilot drills before boring bars)
+/// 3: ID boring bars
+/// 4: fragile / thin-edge static tools (threading, grooving, part-off)
+/// 5: touch probes / other
+fn lathe_setup_tool_priority(
+    tf: &HashMap<String, EvalVal>,
+    turret: TurretPosition,
+    default_mounting: ToolMounting,
+) -> u8 {
+    let tt = tf.get("type").and_then(EvalVal::as_str).unwrap_or("od_turn");
+    match tt {
+        "od_turn" => {
+            if resolve_effective_tool_hand(tf, turret, default_mounting) == TurningHand::Right {
+                0
+            } else {
+                1
+            }
+        }
+        "center_drill" | "spot_drill" | "twist_drill" | "reamer" | "tap" | "rigid_tap"
+        | "bar_stop" => 2,
+        "id_bore" => 3,
+        "od_groove" | "part_off" | "od_thread" | "id_groove" | "id_thread" => 4,
+        _ => 5,
+    }
+}
+
+fn tool_spindle_mcode(
+    tf: &HashMap<String, EvalVal>,
+    headstock: HeadstockSide,
+    turret: TurretPosition,
+    default_mounting: ToolMounting,
+) -> &'static str {
+    let hand = tf
+        .get("hand")
+        .and_then(EvalVal::as_str)
+        .and_then(|h| TurningHand::parse(h).ok())
+        .unwrap_or(TurningHand::Right);
+    let mounting = resolve_tool_mounting(tf, default_mounting);
+    if required_spindle_dir(headstock, turret, hand, mounting) == "ccw" {
+        "M04"
+    } else {
+        "M03"
+    }
 }
 
 fn infer_mill_z_ref_label(prog: &ExpandedProgram) -> String {
@@ -195,6 +379,7 @@ fn emit_tool_select(
     lines: &mut Vec<String>,
     dialect: ControllerDialect,
     is_lathe_like: bool,
+    cancel_offset: bool,
     tname: &str,
     slot: ToolSlot,
 ) {
@@ -210,7 +395,13 @@ fn emit_tool_select(
                 lines.push(format!("T{off:02}{st:02}{off:02} ({label})"));
             }
             _ => {
-                lines.push(format!("T{st:02}{off:02} ({label})"));
+                if cancel_offset {
+                    lines.push(format!(
+                        "T{st:02}00 ({label} - OFFSET 00 CANCELLED FOR SAFE SETUP)"
+                    ));
+                } else {
+                    lines.push(format!("T{st:02}{off:02} ({label})"));
+                }
             }
         }
     } else {
@@ -238,7 +429,7 @@ pub fn generate_tool_setup_gcode(
     main_program_number: u32,
     pickup_mode: PickupMode,
 ) -> Option<String> {
-    let unreferenced: Vec<&String> = plan
+    let mut unreferenced: Vec<&String> = plan
         .tools_used
         .iter()
         .filter(|tname| {
@@ -270,10 +461,26 @@ pub fn generate_tool_setup_gcode(
     let is_lathe = prog.flavor == "lathe";
     let is_millturn = prog.flavor == "mill_turn";
     let is_lathe_like = is_lathe || is_millturn;
+    let (headstock, turret, default_mounting) =
+        resolve_lathe_machine_layout(&prog.machine, Some(&machine));
+    let is_syntec_auto_skim = is_lathe
+        && dialect == ControllerDialect::SyntecTurn
+        && pickup_mode != PickupMode::Probe
+        && headstock == HeadstockSide::Left;
+
+    if is_syntec_auto_skim {
+        unreferenced.sort_by_key(|tname| {
+            lathe_setup_tool_priority(&prog.tools[*tname], turret, default_mounting)
+        });
+    }
+
     let slot_map = build_slot_map(plan, tooling_map);
     let setup_num = setup_program_number(main_program_number);
     let mode_label = match pickup_mode {
         PickupMode::Probe => "AUTO TOOL-SETTER PRESET",
+        PickupMode::Manual | PickupMode::GuidedMacro if is_syntec_auto_skim => {
+            "SEMI-AUTO SKIM-CUT SETUP CYCLE - NATIVE MEASURE"
+        }
         PickupMode::Manual | PickupMode::GuidedMacro => "MANUAL SKIM-CUT & TOUCH-OFF - NO PROBE",
     };
 
@@ -419,12 +626,32 @@ pub fn generate_tool_setup_gcode(
     };
 
     let lathe_z_ref = infer_lathe_z_ref_label(prog);
+    let jaw_stop_z0 = is_jaw_stop_z_zero(prog);
     let mill_z_ref = infer_mill_z_ref_label(prog);
+    let (avail_z, setup_jaw_margin) = compute_setup_jaw_bounds(prog);
+    let mut face_datum_skimmed = false;
     push_comment(
         &mut lines,
         dialect,
         "SAFETY: NO RAPID APPROACH TO WORKPIECE - ALL INDEXING OCCURS AT MACHINE HOME",
     );
+    if is_syntec_auto_skim {
+        push_comment(
+            &mut lines,
+            dialect,
+            "CONVENTION: DIRECT TOOL GEOMETRY OFFSETS [KEEP G54 Z = 0.000]",
+        );
+        push_comment(
+            &mut lines,
+            dialect,
+            "PREREQUISITE: VERIFY SYNTEC MANUAL ABSOLUTE = ON BEFORE MID-PROGRAM MPG JOG",
+        );
+        push_comment(
+            &mut lines,
+            dialect,
+            "AUTO-SKIM SAFETY: RELATIVE INCREMENTAL U/W ONLY - FIXED RPM G97 - DRY CUT M09",
+        );
+    }
 
     // 3. Per-Tool Referencing Sequence
     for (idx, tname) in unreferenced.iter().enumerate() {
@@ -465,7 +692,14 @@ pub fn generate_tool_setup_gcode(
         );
 
         emit_safe_home(&mut lines, dialect, is_lathe_like);
-        emit_tool_select(&mut lines, dialect, is_lathe_like, tname, slot);
+        emit_tool_select(
+            &mut lines,
+            dialect,
+            is_lathe_like,
+            is_syntec_auto_skim,
+            tname,
+            slot,
+        );
 
         if pickup_mode == PickupMode::Probe && tt != "touch_probe" && tt != "bar_stop" {
             // Native controller tool-setter measurement cycle
@@ -524,6 +758,7 @@ pub fn generate_tool_setup_gcode(
                 .as_ref()
                 .map(|s| s.envelope_dia_mm)
                 .unwrap_or(50.0);
+            let is_hex_bar = turning_stock.as_ref().is_some_and(|s| s.is_hex_bar);
             let nose_rad = tf
                 .get("nose_rad")
                 .or_else(|| tf.get("tip_rad"))
@@ -545,6 +780,365 @@ pub fn generate_tool_setup_gcode(
                 .map(|q| q.value.round() as i64)
                 .unwrap_or(default_tip_dir);
             let uses_ctrl_tnrc = tool_uses_controller_tnrc(prog, tname);
+            let geom_msg = if uses_ctrl_tnrc {
+                format!(
+                    "GEOM: CONTROLLER G41/G42 -> SET R={nose_rad:.2}MM AND TIP T={tip_dir} IN OFFSET {h_off:02}"
+                )
+            } else {
+                format!(
+                    "GEOM: CAM G40 MODE -> SET R=0.00 IN OFFSET {h_off:02} [INSERT R={nose_rad:.2}MM, TIP T={tip_dir}]"
+                )
+            };
+            let sub_off = tf
+                .get("sub_spindle_offset")
+                .or_else(|| tf.get("second_offset"))
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value.round() as usize);
+
+            let mut handled_with_auto_skim = false;
+
+            if is_syntec_auto_skim && matches!(tt, "od_turn" | "id_bore") {
+                let eff_hand = resolve_effective_tool_hand(tf, turret, default_mounting);
+                let (setup_rpm, od_feed, id_feed, base_od_rad_doc) =
+                    compute_setup_skim_params(prog, &machine, is_hex_bar, stock_dia);
+                let m_dir = tool_spindle_mcode(tf, headstock, turret, default_mounting);
+                let face_doc = 0.50_f64;
+
+                if tt == "od_turn" {
+                    let safe_od_len = compute_safe_od_skim_len(
+                        avail_z,
+                        setup_jaw_margin,
+                        if !jaw_stop_z0 && !face_datum_skimmed {
+                            face_doc
+                        } else {
+                            0.0
+                        },
+                    );
+                    if eff_hand != TurningHand::Right {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "AUTO-SKIM SKIPPED: LEFT-HAND OR NEUTRAL OD TOOL - STATIC TOUCH-OFF ONLY",
+                        );
+                    } else if let Some(skim_len) = safe_od_len {
+                        handled_with_auto_skim = true;
+                        let do_face_skim = !jaw_stop_z0 && !face_datum_skimmed;
+                        let od_rad_doc = if do_face_skim {
+                            base_od_rad_doc
+                        } else {
+                            base_od_rad_doc.min(0.40)
+                        };
+                        let od_dia_doc = 2.0 * od_rad_doc;
+
+                        if is_hex_bar {
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "HEX BAR: ROTATE CHUCK BY HAND TO HIGH CORNER [AC DIA {stock_dia:.1}MM] BEFORE KISSING OD"
+                                ),
+                            );
+                        }
+
+                        if do_face_skim {
+                            face_datum_skimmed = true;
+                            let face_radial_cut = (stock_dia * 0.5).min(20.0);
+                            let face_in_u = 4.0 + 2.0 * face_radial_cut;
+                            let face_retract_u = 2.0 * face_radial_cut + 30.0;
+
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                "STEP 1 - POSITION: SPINDLE OFF - JOG/MPG TIP TO LIGHTLY KISS BAR FRONT FACE AND OD CORNER",
+                            );
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "STEP 2 - AUTO FACE SKIM: CONFIRM >={setup_jaw_margin:.0}MM JAW CLEARANCE -> SWITCH TO AUTO -> PRESS CYCLE START"
+                                ),
+                            );
+                            push_m00(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "KISS BAR CORNER WITH T{st:02} {tname} -> AUTO -> CYCLE START FOR FACE SKIM"
+                                ),
+                            );
+
+                            // Sub-step 1A: Controlled incremental face skim (Z locked at skimmed face)
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "AUTO FACE SKIM: {face_doc:.2}MM AXIAL DEPTH AT S{setup_rpm} {m_dir} F{od_feed:.2}"
+                                ),
+                            );
+                            lines.push("G98".into());
+                            lines.push(
+                                "G01 U4.000 W2.000 F200. (GENTLE BACK-OFF CLEAR OF CORNER)".into(),
+                            );
+                            lines.push(format!("G50 S{setup_rpm}"));
+                            lines.push(format!(
+                                "G97 S{setup_rpm} {m_dir} (FIXED SAFE SETUP RPM)"
+                            ));
+                            lines.push("G99".into());
+                            lines.push(format!(
+                                "G01 W-{:.3} F0.25 (FEED TO FACE SKIM DEPTH IN FREE AIR)",
+                                2.0 + face_doc
+                            ));
+                            lines.push(format!(
+                                "G01 U-{face_in_u:.3} F{od_feed:.2} (CONTROLLED FACE SKIM PASS)"
+                            ));
+                            lines.push(format!(
+                                "G01 U{face_retract_u:.3} F0.50 (RETRACT X ONLY +15MM RADIAL - Z LOCKED AT SKIMMED FACE)"
+                            ));
+                            lines.push("M05".into());
+                            push_m00(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "Z0 FACE SKIM DONE - Z LOCKED - PRESS Z0 MEASURE IN OFFSET {h_off:02} -> CYCLE START FOR OD SKIM"
+                                ),
+                            );
+
+                            // Sub-step 1B: Controlled incremental OD skim (X locked at cut diameter)
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "AUTO OD SKIM: {skim_len:.1}MM LENGTH, {od_rad_doc:.2}MM RADIAL DOC AT S{setup_rpm} {m_dir} F{od_feed:.2}"
+                                ),
+                            );
+                            lines.push("G98".into());
+                            lines.push(
+                                "G01 W2.000 F200. (CLEAR SKIMMED FACE BY 2MM)".into(),
+                            );
+                            lines.push(format!("G50 S{setup_rpm}"));
+                            lines.push(format!("G97 S{setup_rpm} {m_dir}"));
+                            lines.push("G99".into());
+                            lines.push(
+                                "G01 U-26.000 F0.50 (APPROACH TO 2MM RADIAL CLEAR OF OD)".into(),
+                            );
+                            lines.push(format!(
+                                "G01 U-{:.3} F0.25 (FEED TO OD SKIM DEPTH IN FREE AIR)",
+                                4.0 + od_dia_doc
+                            ));
+                            lines.push(format!(
+                                "G01 W-{:.3} F{od_feed:.2} (CONTROLLED {skim_len:.1}MM OD SKIM PASS)",
+                                2.0 + skim_len
+                            ));
+                            lines.push(format!(
+                                "G01 W{:.3} F0.50 (RETRACT Z ONLY +30MM CLEAR - X LOCKED AT SKIMMED OD)",
+                                skim_len + 30.0
+                            ));
+                            lines.push("M05".into());
+                        } else {
+                            // Tool 2+ OD turn OR jaw-stop Z0: preserve existing Z0 face, run OD skim only
+                            if jaw_stop_z0 {
+                                push_comment(
+                                    &mut lines,
+                                    dialect,
+                                    &format!(
+                                        "STEP 1 - Z0: SPINDLE OFF - TOUCH TIP TO {lathe_z_ref} -> Z0 MEASURE IN OFFSET {h_off:02}"
+                                    ),
+                                );
+                            } else {
+                                push_comment(
+                                    &mut lines,
+                                    dialect,
+                                    &format!(
+                                        "STEP 1 - Z0: SPINDLE OFF - DO NOT RE-FACE - TOUCH TIP TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
+                                    ),
+                                );
+                            }
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "STEP 2 - POSITION: KISS TIP TO OD AT FRONT EDGE - CONFIRM >={setup_jaw_margin:.0}MM JAW CLEARANCE -> AUTO -> PRESS CYCLE START"
+                                ),
+                            );
+                            push_m00(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "SET Z0 AND KISS OD WITH T{st:02} {tname} -> AUTO -> CYCLE START FOR OD SKIM"
+                                ),
+                            );
+
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "AUTO OD SKIM: {skim_len:.1}MM LENGTH, {od_rad_doc:.2}MM RADIAL DOC AT S{setup_rpm} {m_dir} F{od_feed:.2}"
+                                ),
+                            );
+                            lines.push("G98".into());
+                            lines.push(
+                                "G01 U4.000 W2.000 F200. (GENTLE BACK-OFF CLEAR OF OD AND FACE)"
+                                    .into(),
+                            );
+                            lines.push(format!("G50 S{setup_rpm}"));
+                            lines.push(format!(
+                                "G97 S{setup_rpm} {m_dir} (FIXED SAFE SETUP RPM)"
+                            ));
+                            lines.push("G99".into());
+                            lines.push(format!(
+                                "G01 U-{:.3} F0.25 (FEED TO OD SKIM DEPTH IN FREE AIR)",
+                                4.0 + od_dia_doc
+                            ));
+                            lines.push(format!(
+                                "G01 W-{:.3} F{od_feed:.2} (CONTROLLED {skim_len:.1}MM OD SKIM PASS)",
+                                2.0 + skim_len
+                            ));
+                            lines.push(format!(
+                                "G01 W{:.3} F0.50 (RETRACT Z ONLY +30MM CLEAR - X LOCKED AT SKIMMED OD)",
+                                skim_len + 30.0
+                            ));
+                            lines.push("M05".into());
+                        }
+
+                        push_comment(&mut lines, dialect, &geom_msg);
+                        if let Some(so) = sub_off {
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET {so:02} AGAINST SUB-SPINDLE FACE"
+                                ),
+                            );
+                        }
+                        push_m00(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "OD SKIM DONE - X LOCKED - MICROMETER -> X<DIA> MEASURE IN OFFSET {h_off:02} -> CYCLE START FOR NEXT TOOL"
+                            ),
+                        );
+                        lines.push("G98".into());
+                        lines.push("G01 U10.000 F200. (CLEAR OD BEFORE SAFE HOME)".into());
+                        lines.push("G99".into());
+                    } else {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "AUTO-SKIM SKIPPED: SHORT STICK-OUT [{avail_z:.1}MM] VS JAW MARGIN [{setup_jaw_margin:.0}MM] - STATIC TOUCH-OFF ONLY"
+                            ),
+                        );
+                    }
+                } else if tt == "id_bore" {
+                    let min_bore = tf
+                        .get("min_bore")
+                        .and_then(EvalVal::as_qty)
+                        .map(|q| q.value)
+                        .unwrap_or(14.0);
+                    let safe_id_len = compute_safe_id_skim_len(tf, avail_z, setup_jaw_margin);
+                    if eff_hand != TurningHand::Right {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "AUTO-SKIM SKIPPED: LEFT-HAND OR NEUTRAL BORING BAR - STATIC TOUCH-OFF ONLY",
+                        );
+                    } else if let Some(id_len) = safe_id_len {
+                        handled_with_auto_skim = true;
+                        let id_rad_doc = 0.30_f64;
+                        let id_dia_doc = 2.0 * id_rad_doc;
+
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "PRE-CONDITION: PILOT HOLE MUST ALREADY BE DRILLED [MIN DIA {min_bore:.1}MM]"
+                            ),
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "STEP 1 - Z0: SPINDLE OFF - TOUCH TIP TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
+                            ),
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "STEP 2 - POSITION: JOG BAR TIP JUST INSIDE PILOT BORE MOUTH KISSING INNER WALL -> AUTO -> PRESS CYCLE START",
+                        );
+                        push_m00(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "SET Z0 AND KISS PILOT BORE WALL WITH T{st:02} {tname} -> AUTO -> CYCLE START FOR ID SKIM"
+                            ),
+                        );
+
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "AUTO ID SKIM: {id_len:.1}MM DEPTH, {id_rad_doc:.2}MM RADIAL DOC AT S{setup_rpm} {m_dir} F{id_feed:.2}"
+                            ),
+                        );
+                        lines.push("G98".into());
+                        lines.push(
+                            "G01 U-1.000 W2.000 F200. (RELIEVE 0.5MM INWARD AND CLEAR BORE FACE BY 2MM)"
+                                .into(),
+                        );
+                        lines.push(format!("G50 S{setup_rpm}"));
+                        lines.push(format!(
+                            "G97 S{setup_rpm} {m_dir} (FIXED SAFE SETUP RPM)"
+                        ));
+                        lines.push("G99".into());
+                        lines.push(format!(
+                            "G01 U{:.3} F0.25 (FEED OUTWARD {id_rad_doc:.2}MM RADIAL DOC IN FREE AIR)",
+                            1.0 + id_dia_doc
+                        ));
+                        lines.push(format!(
+                            "G01 W-{:.3} F{id_feed:.2} (CONTROLLED {id_len:.1}MM ID BORE SKIM PASS)",
+                            2.0 + id_len
+                        ));
+                        lines.push(format!(
+                            "G01 W{:.3} F0.50 (RETRACT Z ONLY +30MM CLEAR OF BORE - X LOCKED AT SKIMMED ID)",
+                            id_len + 30.0
+                        ));
+                        lines.push("M05".into());
+
+                        push_comment(&mut lines, dialect, &geom_msg);
+                        if let Some(so) = sub_off {
+                            push_comment(
+                                &mut lines,
+                                dialect,
+                                &format!(
+                                    "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET {so:02} AGAINST SUB-SPINDLE FACE"
+                                ),
+                            );
+                        }
+                        push_m00(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "ID SKIM DONE - X LOCKED - BORE MIC -> X<DIA> MEASURE IN OFFSET {h_off:02} -> CYCLE START FOR NEXT TOOL"
+                            ),
+                        );
+                        lines.push("G98".into());
+                        lines.push(
+                            "G01 U-2.000 F200. (RELIEVE INWARD CLEAR BEFORE SAFE HOME)".into(),
+                        );
+                        lines.push("G99".into());
+                    } else {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "AUTO-SKIM SKIPPED: SHORT BORE REACH OR JAW CLEARANCE - STATIC TOUCH-OFF ONLY",
+                        );
+                    }
+                }
+            }
+
+            if handled_with_auto_skim {
+                continue;
+            }
 
             match tt {
                 "od_turn" => {
@@ -568,16 +1162,7 @@ pub fn generate_tool_setup_gcode(
                             "STEP 3 - X: SKIM OD ~10MM ON {stock_dia:.1}MM BAR -> RETRACT Z ONLY - DO NOT MOVE X -> STOP SPINDLE -> MICROMETER -> X<DIA> MEASURE IN OFFSET {h_off:02}"
                         ),
                     );
-                    let geom_msg = if uses_ctrl_tnrc {
-                        format!(
-                            "STEP 4 - GEOM: CONTROLLER G41/G42 -> SET R={nose_rad:.2}MM AND TIP T={tip_dir} IN OFFSET {h_off:02}"
-                        )
-                    } else {
-                        format!(
-                            "STEP 4 - GEOM: CAM G40 MODE -> SET R=0.00 IN OFFSET {h_off:02} [INSERT R={nose_rad:.2}MM, TIP T={tip_dir}]"
-                        )
-                    };
-                    push_comment(&mut lines, dialect, &geom_msg);
+                    push_comment(&mut lines, dialect, &format!("STEP 4 - {geom_msg}"));
                     push_comment(
                         &mut lines,
                         dialect,
@@ -647,16 +1232,7 @@ pub fn generate_tool_setup_gcode(
                             "STEP 3 - Z0: SPINDLE OFF -> TOUCH TIP TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
                         ),
                     );
-                    let geom_msg = if uses_ctrl_tnrc {
-                        format!(
-                            "STEP 4 - GEOM: CONTROLLER G41/G42 -> SET R={nose_rad:.2}MM AND TIP T={tip_dir} IN OFFSET {h_off:02}"
-                        )
-                    } else {
-                        format!(
-                            "STEP 4 - GEOM: CAM G40 MODE -> SET R=0.00 IN OFFSET {h_off:02} [INSERT R={nose_rad:.2}MM, TIP T={tip_dir}]"
-                        )
-                    };
-                    push_comment(&mut lines, dialect, &geom_msg);
+                    push_comment(&mut lines, dialect, &format!("STEP 4 - {geom_msg}"));
                     push_comment(
                         &mut lines,
                         dialect,
@@ -718,21 +1294,47 @@ pub fn generate_tool_setup_gcode(
                         .unwrap_or("front_edge")
                         .to_ascii_uppercase()
                         .replace('_', " ");
-                    push_comment(&mut lines, dialect, "STEP 1: SWITCH CONTROLLER TO JOG/MPG MODE");
-                    push_comment(
-                        &mut lines,
-                        dialect,
-                        &format!(
-                            "STEP 2 - X: SKIM OD [RETRACT Z ONLY] + MICROMETER, OR TOUCH SKIMMED KNOWN OD WITH 0.05MM FEELER -> X<DIA> MEASURE IN OFFSET {h_off:02}"
-                        ),
-                    );
-                    push_comment(
-                        &mut lines,
-                        dialect,
-                        &format!(
-                            "STEP 3 - Z0: SPINDLE OFF -> TOUCH {ref_edge} OF {width:.2}MM BLADE TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
-                        ),
-                    );
+                    if is_syntec_auto_skim {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "STEP 1: KEEP SPINDLE OFF - PROTECT THIN BLADE - SWITCH TO JOG/MPG MODE",
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "STEP 2 - X: TOUCH BLADE TIP TO SKIMMED KNOWN OD WITH 0.05MM FEELER -> X<OD+0.10> MEASURE IN OFFSET {h_off:02}"
+                            ),
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "STEP 3 - Z0: TOUCH {ref_edge} OF {width:.2}MM BLADE TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
+                            ),
+                        );
+                    } else {
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            "STEP 1: SWITCH CONTROLLER TO JOG/MPG MODE",
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "STEP 2 - X: SKIM OD [RETRACT Z ONLY] + MICROMETER, OR TOUCH SKIMMED KNOWN OD WITH 0.05MM FEELER -> X<DIA> MEASURE IN OFFSET {h_off:02}"
+                            ),
+                        );
+                        push_comment(
+                            &mut lines,
+                            dialect,
+                            &format!(
+                                "STEP 3 - Z0: SPINDLE OFF -> TOUCH {ref_edge} OF {width:.2}MM BLADE TO {lathe_z_ref} WITH 0.05MM FEELER -> Z0.05 MEASURE IN OFFSET {h_off:02}"
+                            ),
+                        );
+                    }
                     push_comment(
                         &mut lines,
                         dialect,
@@ -821,17 +1423,12 @@ pub fn generate_tool_setup_gcode(
                 }
             }
 
-            if let Some(sub_off) = tf
-                .get("sub_spindle_offset")
-                .or_else(|| tf.get("second_offset"))
-                .and_then(EvalVal::as_qty)
-                .map(|q| q.value.round() as usize)
-            {
+            if let Some(so) = sub_off {
                 push_comment(
                     &mut lines,
                     dialect,
                     &format!(
-                        "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET {sub_off:02} AGAINST SUB-SPINDLE FACE"
+                        "DUAL-SPINDLE: ALSO TOUCH OFF SUB-SPINDLE REGISTER OFFSET {so:02} AGAINST SUB-SPINDLE FACE"
                     ),
                 );
             }
