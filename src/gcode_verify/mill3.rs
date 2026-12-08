@@ -800,6 +800,18 @@ fn replay_and_verify_mill_setup(
             if cname == "CYCLE982" || cname == "CYCLE971" {
                 continue;
             }
+            if cname == "CYCLE977" {
+                let mvar = cargs
+                    .first()
+                    .and_then(|a| a.parse::<i32>().ok())
+                    .unwrap_or(101);
+                let p_code = if mvar == 101 || mvar == 102 { 9814 } else { 9812 };
+                events.push(MillReplayEvent::ProbeCycle {
+                    line: line_no,
+                    p_code,
+                });
+                continue;
+            }
         }
         if is_siemens
             && (pl.has_siemens_keyword("CYCLE982") || pl.has_siemens_keyword("CYCLE971"))
@@ -807,9 +819,30 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // Okuma CALL OO30 tool-setter check
-        if is_okuma && raw.trim_start().to_ascii_uppercase().starts_with("CALL OO30") {
-            continue;
+        // Okuma CALL OO30 tool-setter check / CALL OO10 in-process probing cycle
+        if is_okuma {
+            let up = raw.trim_start().to_ascii_uppercase();
+            if up.starts_with("CALL OO30") {
+                continue;
+            }
+            if up.starts_with("CALL OO10") {
+                let pmod = pl
+                    .okuma_call
+                    .as_ref()
+                    .and_then(|(_, params)| {
+                        params
+                            .iter()
+                            .find(|(k, _)| k == "PMOD")
+                            .map(|(_, v)| v.round() as i32)
+                    })
+                    .unwrap_or(1);
+                let p_code = if pmod == 1 || pmod == 2 { 9814 } else { 9812 };
+                events.push(MillReplayEvent::ProbeCycle {
+                    line: line_no,
+                    p_code,
+                });
+                continue;
+            }
         }
 
         // Optional stop M01 (manual tool verification)
@@ -2693,6 +2726,8 @@ fn replay_and_verify_mill_setup(
                 }
             } else if matches!(tool_type, "twist_drill" | "spot_drill") {
                 "drill"
+            } else if tool_type == "thread_mill" {
+                "thread_mill"
             } else if tool_type == "face_mill" {
                 "face_mill"
             } else {
@@ -2893,6 +2928,7 @@ fn replay_and_verify_mill_setup(
             retract_z,
             slot_map,
             is_siemens,
+            is_okuma,
             !is_siemens && !is_okuma,
             flip_arcs,
         );
@@ -3053,6 +3089,7 @@ fn expand_expected_mill_events(
     retract_z: f64,
     slot_map: &HashMap<String, ToolSlot>,
     is_siemens: bool,
+    is_okuma: bool,
     defer_g43_xy_first: bool,
     flip_arcs: bool,
 ) -> Vec<MillReplayEvent> {
@@ -3200,6 +3237,111 @@ fn expand_expected_mill_events(
                 mx = None;
                 my = None;
                 mz = None;
+            }
+            "inprocess_probe" => {
+                mx = None;
+                my = None;
+                mz = None;
+                let mode = mv.meta["mode"].as_str().unwrap_or("manual");
+                if mode != "probe" {
+                    cz = retract_z;
+                    out.push(MillReplayEvent::Pause { line: mv.source_line });
+                } else {
+                    let feat = crate::inprocess_probe::ProbeFeatureKind::parse(
+                        mv.meta["feature"].as_str().unwrap_or("bore"),
+                    )
+                    .unwrap_or(crate::inprocess_probe::ProbeFeatureKind::Bore);
+                    let is_internal = mv.meta["internal"]
+                        .as_bool()
+                        .unwrap_or_else(|| feat.is_internal());
+                    let p_code = feat.renishaw_p_code();
+                    let px = mv.x.unwrap_or(cx);
+                    let py = mv.y.unwrap_or(cy);
+                    let z_depth = mv.meta["z_depth_mm"].as_f64().or(mv.z).unwrap_or(-4.0);
+                    let z_safe = mv.meta["z_safe_mm"].as_f64().unwrap_or(2.0);
+                    let rz = mv.meta["retract_z_mm"].as_f64().unwrap_or(retract_z);
+
+                    if is_siemens || is_okuma {
+                        cx = px;
+                        cy = py;
+                        out.push(MillReplayEvent::Rapid {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                        cz = if is_siemens && is_internal { z_depth } else { z_safe };
+                        out.push(MillReplayEvent::Rapid {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                        out.push(MillReplayEvent::ProbeCycle {
+                            line: mv.source_line,
+                            p_code,
+                        });
+                        cz = rz;
+                        out.push(MillReplayEvent::Rapid {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                    } else {
+                        if pending_g43 {
+                            pending_g43 = false;
+                            cz = rz;
+                            out.push(MillReplayEvent::Rapid {
+                                line: mv.source_line,
+                                x: cx,
+                                y: cy,
+                                z: cz,
+                            });
+                        }
+                        out.push(MillReplayEvent::ProbeOn { line: mv.source_line });
+                        cx = px;
+                        cy = py;
+                        out.push(MillReplayEvent::ProbeMove {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                        cz = if is_internal { z_depth } else { z_safe };
+                        out.push(MillReplayEvent::ProbeMove {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                        out.push(MillReplayEvent::ProbeCycle {
+                            line: mv.source_line,
+                            p_code,
+                        });
+                        cz = rz;
+                        out.push(MillReplayEvent::ProbeMove {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                        out.push(MillReplayEvent::ProbeOff { line: mv.source_line });
+                        out.push(MillReplayEvent::Rapid {
+                            line: mv.source_line,
+                            x: cx,
+                            y: cy,
+                            z: cz,
+                        });
+                    }
+                    cz = retract_z;
+                }
+            }
+            "inprocess_probe_end" => {
+                mx = None;
+                my = None;
+                mz = None;
+                cz = retract_z;
             }
             "g69_cancel" => {
                 mx = None;

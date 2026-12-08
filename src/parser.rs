@@ -990,6 +990,24 @@ impl Parser {
             return Ok(Expr::Str(st.value, st.span));
         }
 
+        if tok.kind == TokenKind::LBrace {
+            let lb = self.advance();
+            let mut kwargs = Vec::new();
+            while self.match_kind(TokenKind::RBrace).is_none() {
+                let k = self.expect(TokenKind::Ident)?.value;
+                self.expect(TokenKind::Colon)?;
+                let v = self.parse_expr()?;
+                kwargs.push((k, v));
+                self.match_kind(TokenKind::Comma);
+            }
+            return Ok(Expr::Call {
+                name: "__record__".into(),
+                args: Vec::new(),
+                kwargs,
+                span: lb.span,
+            });
+        }
+
         if tok.kind == TokenKind::LBracket {
             let lb = self.advance();
             let mut items = Vec::new();

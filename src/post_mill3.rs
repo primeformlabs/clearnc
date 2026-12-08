@@ -313,7 +313,7 @@ pub(crate) fn emit_mill_tool_referencing_summary(
         let ttype = mv.meta["tool_type"].as_str().unwrap_or("");
         if matches!(
             ttype,
-            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill"
+            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill" | "thread_mill"
         ) || cm != "cam"
         {
             let comp_lbl = match cm {
@@ -906,6 +906,15 @@ pub fn post_mill3_with_options(
                 lines.push("G80".into());
                 active_iso_cycle = None;
                 modal.reset();
+            }
+
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(if is_siemens {
+                    format!("; AUTO: {}", comment(&body))
+                } else {
+                    format!("(AUTO: {})", comment(&body))
+                });
             }
 
             // Siemens native MCALL hole grouping: arm MCALL CYCLE81/83/84 before the hole XY rapid
@@ -1864,6 +1873,37 @@ pub fn post_mill3_with_options(
                     }
                     modal.reset();
                 }
+                "inprocess_probe" => {
+                    if smoothing_active {
+                        if let Some(off) = smooth_off {
+                            lines.push(off.into());
+                        }
+                        smoothing_active = false;
+                    }
+                    crate::inprocess_probe::emit_inprocess_probe_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        &slot_map,
+                        active_slot,
+                        has_active_tool,
+                        &mut pending_g43_h,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
+                    modal.reset();
+                }
+                "inprocess_probe_end" => {
+                    crate::inprocess_probe::emit_inprocess_probe_end_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        has_active_tool,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
+                    modal.reset();
+                }
                 "g69_cancel" => {
                     lines.push(fmt_inline_comment(is_siemens, "G69", "CANCEL COORD ROTATION"));
                     modal.reset();
@@ -2077,8 +2117,10 @@ pub fn post_mill3_with_options(
                     let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
                     let y_changed = fy.as_ref().is_some_and(|s| modal.y.as_deref() != Some(s.as_str()));
                     let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
-                    // On full 360-deg planar circles with unchanged X/Y/Z, emit X/Y explicitly
-                    let force_xy = !x_changed && !y_changed && !z_changed;
+                    // On full 360-deg planar circles (or explicit helical thread turns), emit X/Y explicitly
+                    let force_xy = !x_changed
+                        && !y_changed
+                        && (!z_changed || mv.meta["force_xy"].as_bool() == Some(true));
                     if let Some(s) = fx {
                         if x_changed || force_xy {
                             w.push(format!("X{s}"));

@@ -133,7 +133,7 @@ fn count_tool_changes(ops: &[FlatOp]) -> usize {
         if matches!(
             fop.op.kind.as_str(),
             "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
-                | "bar_stop" | "check_tool"
+                | "bar_stop" | "check_tool" | "probe_adjust"
         ) {
             continue;
         }
@@ -158,11 +158,12 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
             | "locate_datum"
             | "bar_stop"
             | "check_tool"
+            | "probe_adjust"
             | "face"
             | "face_mill"
             | "part_off"
             | "sampled_5axis"
-    )
+    ) || crate::inprocess_probe::has_inline_probe(op)
 }
 
 enum Chunk {
@@ -221,7 +222,7 @@ fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
                     if !matches!(
                         fop.op.kind.as_str(),
                         "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
-                | "bar_stop" | "check_tool"
+                | "bar_stop" | "check_tool" | "probe_adjust"
                     ) {
                         if let Some(t) = op_tool(&fop.op) {
                             current_tool = Some(t.to_string());
@@ -257,7 +258,7 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
     if matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis" | "mill_turn")
         && matches!(
             op.kind.as_str(),
-            "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+            "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
         )
     {
         for (px, py) in resolve_op_points(op, prog) {

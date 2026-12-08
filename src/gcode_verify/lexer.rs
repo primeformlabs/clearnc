@@ -259,6 +259,15 @@ pub fn parse_gcode_line_with_syntax(
         pl.is_okuma_header = true;
         return pl;
     }
+    // Siemens SINUMERIK NC control / system-variable statements (`$TC_DP12[...]=...`, `IF ABS(_OVR[16])... SETAL(...)`)
+    // use parentheses for math/function calls rather than illegal parenthetical comments.
+    if syntax == DialectSyntax::SiemensSinumerik {
+        let up = trimmed.to_ascii_uppercase();
+        if trimmed.starts_with('$') || up.starts_with("IF ") || up.starts_with("IF(") {
+            pl.is_macro_b = true;
+            return pl;
+        }
+    }
 
     // Separate comments (...) and ;... from active NC code, while preserving Siemens CYCLExxx(...) / TRAORI(...) calls.
     let mut code = String::with_capacity(trimmed.len());
