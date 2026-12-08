@@ -9058,12 +9058,17 @@ fn bulged_polygon_offset_path(raw: &[(f64, f64, f64)], offset: f64) -> Option<Co
             let cur = prims[k];
             let ep = prev.end();
             let sc = cur.start();
-            if (ep.0 - sc.0).hypot(ep.1 - sc.1) < 1e-4 {
-                continue; // Tangent join
-            }
             let tp = prev.end_tan();
             let tc = cur.start_tan();
             let turn = tp.0 * tc.1 - tp.1 * tc.0;
+            // Tangent join: the offsets already meet. Judge it by direction as well as distance:
+            // filleted vertices are stored to 4 decimals, and offsetting a small fillet arc
+            // scales that rounding by (r + offset) / r, so a true tangent join can land just
+            // over 1e-4 mm apart. A corner arc there has no sweep and posts as a full circle.
+            let tangent = turn.abs() < 1e-3 && tp.0 * tc.0 + tp.1 * tc.1 > 0.0;
+            if tangent || (ep.0 - sc.0).hypot(ep.1 - sc.1) < 1e-4 {
+                continue;
+            }
             let v = (ccw_raw[k].0, ccw_raw[k].1);
             if (offset > 0.0 && turn > 1e-6) || (offset < 0.0 && turn < -1e-6) {
                 // Offset diverges around vertex `v`: connect with exact tangent corner arc about `v`.

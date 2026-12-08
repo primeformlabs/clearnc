@@ -1646,11 +1646,9 @@ fn blend_path_contour_if_needed(
                 let b = if let Some(bulge_v) = eval_num_opt(it.fields.get("bulge")) {
                     Some(bulge_v)
                 } else if let Some(r) = eval_num_opt(it.fields.get("rad")) {
-                    let cw = it
-                        .fields
-                        .get("direction")
-                        .and_then(EvalVal::as_str)
-                        .is_none_or(|d| d != "ccw");
+                    // Same default as `geom2d::contour_to_polygon` (counter-clockwise, the DXF
+                    // bulge convention): adding a fillet elsewhere must not flip this arc.
+                    let cw = it.fields.get("direction").and_then(EvalVal::as_str) == Some("cw");
                     arc_rad_to_bulge((prev.0, prev.1), (x, y), r, cw)
                 } else {
                     None
@@ -1746,6 +1744,45 @@ fn obround_slot_points(p1: (f64, f64), p2: (f64, f64), width: f64) -> Vec<(f64, 
     pts
 }
 
+/// Contour sizes are read as plain numbers further on, so a value tagged with the wrong kind of
+/// length would be used as-is: `corner_rad: dia 10mm` became a 10 mm radius. Reject those here.
+fn check_contour_item_units(
+    contour_name: &str,
+    kind: &str,
+    fields: &HashMap<String, EvalVal>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) {
+    const RADII: &[&str] = &["rad", "corner_rad", "fillet"];
+    const DIAMETERS: &[&str] = &["dia"];
+    const LENGTHS: &[&str] = &["across_flats", "corner_chamfer", "chamfer", "width"];
+    let mut keys: Vec<&String> = fields.keys().collect();
+    keys.sort();
+    for key in keys {
+        let Some(q) = fields[key].as_qty() else { continue };
+        let (allowed, expected): (&[Dimension], &str) = if RADII.contains(&key.as_str()) {
+            (&[Dimension::Length, Dimension::Radius], "a radius (e.g. 5mm or rad 5mm)")
+        } else if DIAMETERS.contains(&key.as_str()) {
+            (&[Dimension::Length, Dimension::Diameter], "a diameter (e.g. 10mm or dia 10mm)")
+        } else if LENGTHS.contains(&key.as_str()) {
+            (&[Dimension::Length], "a plain length in mm")
+        } else {
+            continue;
+        };
+        if !allowed.contains(&q.dimension) {
+            report.add_error(
+                "CNC-U01",
+                "unit_mismatch",
+                format!("Contour '{contour_name}' {kind} '{key}' is {q}, but it must be {expected}."),
+                Some(span),
+                None,
+                None,
+                Some("A dia value given for a radius is not halved: write the radius itself."),
+            );
+        }
+    }
+}
+
 fn normalize_contour_item(
     contour_name: &str,
     kind: &str,
@@ -1753,6 +1790,7 @@ fn normalize_contour_item(
     span: SourceSpan,
     report: &mut ValidationReport,
 ) -> EvaluatedContourItem {
+    check_contour_item_units(contour_name, kind, &fields, span, report);
     match kind {
         "circle" => {
             if let (Some((x1, y1)), Some((x2, y2)), Some((x3, y3))) = (
