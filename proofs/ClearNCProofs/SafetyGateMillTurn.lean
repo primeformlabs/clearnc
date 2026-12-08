@@ -90,7 +90,7 @@ structure MillTurnBlock where
 /-- Fail-closed whitelist of recognized Mill-Turn G-codes across Mazak INTEGREX & Okuma MULTUS. -/
 def allowedMillTurnG : List Int :=
   [0, 1, 2, 3, 4, 10, 15, 17, 18, 19, 20, 21, 22, 28, 30, 32, 33, 40, 41, 42, 43, 49, 50, 52, 53,
-   54, 55, 56, 57, 58, 59, 65, 68, 69, 70, 71, 74, 76, 77, 80, 81, 82, 83, 84, 90, 91, 92,
+   54, 55, 56, 57, 58, 59, 65, 68, 69, 70, 71, 73, 74, 76, 77, 80, 81, 82, 83, 84, 90, 91, 92,
    94, 95, 96, 97, 98, 99, 100, 112, 113, 130, 131, 140, 141, 274, 284]
 
 def allowedMillTurnGSub : List (Int × Int) :=
@@ -158,8 +158,17 @@ def MillTurnBlock.isProgramEnd (d : MillTurnDialect) (blk : MillTurnBlock) : Boo
 def MillTurnBlock.isTurretToolCall (blk : MillTurnBlock) : Bool :=
   blk.t.isSome && !blk.hasM 6 && !blk.hasG 65
 
+def MillTurnBlock.isDrillCycle (blk : MillTurnBlock) : Bool :=
+  blk.hasG 81 || blk.hasG 82 || blk.hasG 83 || blk.hasG 73
+
+def MillTurnBlock.isCAxisTapCycle (blk : MillTurnBlock) : Bool :=
+  blk.hasG 84 || blk.hasG 74 || blk.hasG 284 || blk.hasG 274
+
+def MillTurnBlock.isTurnTapCycle (blk : MillTurnBlock) : Bool :=
+  blk.hasG 84 || blk.hasG 284 || blk.hasG 274
+
 def MillTurnBlock.isCannedCycle (blk : MillTurnBlock) : Bool :=
-  blk.hasG 81 || blk.hasG 82 || blk.hasG 83 || blk.hasG 84 || blk.hasG 284 || blk.hasG 274
+  blk.isDrillCycle || blk.hasG 84 || blk.hasG 284 || blk.hasG 274
 
 def MillTurnBlock.isThreadCycle (d : MillTurnDialect) (blk : MillTurnBlock) : Bool :=
   blk.hasG 92 || blk.hasG 76 || (d == .okumaMultus && blk.hasG 71 && blk.h.isSome)
@@ -215,6 +224,8 @@ inductive MillTurnViolationKind where
   | missingProgramEnd
   | unrecognizedCommand (cmd : String)
   | arcGeometryInconsistent
+  | degenerateFullCircleArc
+  | tapWithoutPriorDrill
   deriving Repr, DecidableEq
 
 structure MillTurnViolation where
@@ -254,26 +265,33 @@ structure MillTurnConfig where
 def defaultMillTurnConfig : MillTurnConfig := {}
 
 structure MillTurnState where
-  mode          : MillTurnMode := .turning
-  workSpindle   : WorkSpindle := .main
-  motion        : MotionMode := .none
-  planeMode     : PlaneMode := .g18XZ
-  turnSpindleOn : Bool := false
-  liveSpindleOn : Bool := false
-  cssG96Active  : Bool := false
-  g50Clamped    : Bool := false
-  g50MaxRpm     : Rpm := 0
-  twpActive     : Bool := false
-  polarActive   : Bool := false
-  cannedActive  : Bool := false
-  tnrc          : CompMode := .offG40
-  atSafeHome    : Bool := true
-  curX          : Micron := 150000
-  curY          : Micron := 0
-  curZ          : Micron := 50000
-  curB          : MilliDeg := 0
-  curC          : MilliDeg := 0
-  programEnded  : Bool := false
+  mode           : MillTurnMode := .turning
+  workSpindle    : WorkSpindle := .main
+  motion         : MotionMode := .none
+  planeMode      : PlaneMode := .g18XZ
+  turnSpindleOn  : Bool := false
+  liveSpindleOn  : Bool := false
+  cssG96Active   : Bool := false
+  g50Clamped     : Bool := false
+  g50MaxRpm      : Rpm := 0
+  twpActive      : Bool := false
+  polarActive    : Bool := false
+  cannedActive   : Bool := false
+  cannedKind     : CannedKind := .none
+  cannedZ        : Micron := 0
+  tnrc           : CompMode := .offG40
+  atSafeHome     : Bool := true
+  curX           : Micron := 150000
+  curY           : Micron := 0
+  curZ           : Micron := 50000
+  curB           : MilliDeg := 0
+  curC           : MilliDeg := 0
+  planeA         : MilliDeg := 0
+  planeB         : MilliDeg := 0
+  planeC         : MilliDeg := 0
+  hasCenterPilot : Bool := false
+  drilledHoles   : List (Micron × Micron × Micron × MilliDeg × MilliDeg × MilliDeg) := []
+  programEnded   : Bool := false
   deriving Repr, DecidableEq
 
 def initMillTurnState : MillTurnState := {}
@@ -346,8 +364,17 @@ def stepMillTurn (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBloc
 
   let nextCanned :=
     if blk.hasG 80 || blk.hasM 6 then false
-    else if blk.isCannedCycle then true
+    else if blk.isCannedCycle || (nextMode == .cAxisMill && blk.hasG 74) then true
     else st.cannedActive
+  let nextCannedKind :=
+    if blk.hasG 80 || blk.hasM 6 || blk.isEnterMillMode d || blk.isEnterTurnMode d then CannedKind.none
+    else if blk.isDrillCycle then CannedKind.drill
+    else if (nextMode == .cAxisMill && blk.isCAxisTapCycle) ||
+            (nextMode == .turning && blk.isTurnTapCycle) then CannedKind.tap
+    else st.cannedKind
+  let nextCannedZ :=
+    if blk.isCannedCycle || (nextMode == .cAxisMill && blk.hasG 74) then blk.z.getD st.curZ
+    else st.cannedZ
 
   let nextTnrc := updateMtTnrc st.tnrc blk
   let nextPlane := (lastPlaneMode blk.gCodes).getD st.planeMode
@@ -375,26 +402,63 @@ def stepMillTurn (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBloc
     else
       (st.curX, st.curY, st.curZ, st.curB, st.curC, st.atSafeHome)
 
-  { mode          := nextMode
-    workSpindle   := nextWorkSpindle
-    motion        := nextMotion
-    planeMode     := nextPlane
-    turnSpindleOn := nextTurnSpindle
-    liveSpindleOn := nextLiveSpindle
-    cssG96Active  := nextCss
-    g50Clamped    := nextG50Clamped
-    g50MaxRpm     := nextG50Rpm
-    twpActive     := nextTwp
-    polarActive   := nextPolar
-    cannedActive  := nextCanned
-    tnrc          := nextTnrc
-    atSafeHome    := nextHome
-    curX          := nextX
-    curY          := nextY
-    curZ          := nextZ
-    curB          := nextB
-    curC          := nextC
-    programEnded  := nextEnded }
+  let (nextPlaneA, nextPlaneB, nextPlaneC) :=
+    if blk.isTwpOff || blk.isEnterTurnMode d then (0, 0, 0)
+    else if blk.hasGSub 68 2 then (blk.i.getD 0, blk.j.getD 0, blk.k.getD 0)
+    else if blk.oo88On then (0, blk.b.getD st.curB, blk.c.getD st.curC)
+    else if blk.isMotionBlock d && blk.hasRotary then (0, blk.b.getD st.curB, blk.c.getD st.curC)
+    else (st.planeA, st.planeB, st.planeC)
+
+  let isTurnPilotDrill :=
+    st.mode == .turning && blk.isMotionBlock d &&
+    ((blk.hasG 74 && blk.z.isSome) || (updateMtMotion d st.motion blk == .linear && !blk.isTurnTapCycle && !blk.isThreadCycle d)) &&
+    decide (blk.x.getD st.curX == 0) && decide (blk.z.getD st.curZ < cfg.stockFrontZ)
+  let nextHasCenterPilot := st.hasCenterPilot || isTurnPilotDrill
+
+  let nextDrilledHoles :=
+    if st.mode == .cAxisMill && !blk.isSafeHomeMove d && !blk.isTwpOn && !blk.isTwpOff &&
+       !blk.hasM 6 && !blk.isProgramEnd d && blk.isDrillCycle then
+      let hx := blk.x.getD st.curX
+      let hy := blk.y.getD st.curY
+      let hz := blk.z.getD st.curZ
+      st.drilledHoles ++ [(hx, hy, hz, st.planeA, st.planeB, st.planeC)]
+    else if st.mode == .cAxisMill && !blk.isSafeHomeMove d && !blk.isTwpOn && !blk.isTwpOff &&
+            !blk.hasM 6 && !blk.isProgramEnd d && !blk.isCannedCycle && !blk.hasG 74 &&
+            st.cannedActive && !blk.hasG 80 && (blk.x.isSome || blk.y.isSome) &&
+            st.cannedKind == .drill then
+      let hx := blk.x.getD st.curX
+      let hy := blk.y.getD st.curY
+      st.drilledHoles ++ [(hx, hy, st.cannedZ, st.planeA, st.planeB, st.planeC)]
+    else
+      st.drilledHoles
+
+  { mode           := nextMode
+    workSpindle    := nextWorkSpindle
+    motion         := nextMotion
+    planeMode      := nextPlane
+    turnSpindleOn  := nextTurnSpindle
+    liveSpindleOn  := nextLiveSpindle
+    cssG96Active   := nextCss
+    g50Clamped     := nextG50Clamped
+    g50MaxRpm      := nextG50Rpm
+    twpActive      := nextTwp
+    polarActive    := nextPolar
+    cannedActive   := nextCanned
+    cannedKind     := nextCannedKind
+    cannedZ        := nextCannedZ
+    tnrc           := nextTnrc
+    atSafeHome     := nextHome
+    curX           := nextX
+    curY           := nextY
+    curZ           := nextZ
+    curB           := nextB
+    curC           := nextC
+    planeA         := nextPlaneA
+    planeB         := nextPlaneB
+    planeC         := nextPlaneC
+    hasCenterPilot := nextHasCenterPilot
+    drilledHoles   := nextDrilledHoles
+    programEnded   := nextEnded }
 
 structure MillTurnStepRecord where
   block : MillTurnBlock
@@ -537,13 +601,40 @@ def isMtCAxisArcIJ (d : MillTurnDialect) (st : MillTurnState) (blk : MillTurnBlo
   st.mode == .cAxisMill && !st.polarActive &&
   (mot == .arcCW || mot == .arcCCW) && plane' == .g17XY && blk.hasIJ
 
-/-- Specification 7 (Mill-Turn C-Axis Milling `G17` Arc Consistency):
-    Every `G17` XY `I`/`J` arc in C-axis milling mode satisfies exact radial consistency within 50 um. -/
+/-- Specification 7 (Mill-Turn C-Axis Milling `G17` Arc Consistency & Degenerate-Chord Rejection):
+    Every `G17` XY `I`/`J` arc in C-axis milling mode satisfies exact radial consistency within 50 um,
+    and every non-helical arc is NOT a degenerate near-zero-chord (`0 < chord <= 20 um`, `R >= 100 um`) sweep. -/
 def MillTurnArcSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   isMtCAxisArcIJ cfg.dialect r.pre r.block = true →
-    ArcConsistentProp r.pre.curX r.pre.curY
-      (r.block.x.getD r.pre.curX) (r.block.y.getD r.pre.curY)
-      (r.block.i.getD 0) (r.block.j.getD 0) arcConsistencyTol
+    let nextX := r.block.x.getD r.pre.curX
+    let nextY := r.block.y.getD r.pre.curY
+    let nextZ := r.block.z.getD r.pre.curZ
+    let iOff := r.block.i.getD 0
+    let jOff := r.block.j.getD 0
+    ArcConsistentProp r.pre.curX r.pre.curY nextX nextY iOff jOff arcConsistencyTol ∧
+    (nextZ = r.pre.curZ → DegenerateArcSafeProp r.pre.curX r.pre.curY nextX nextY iOff jOff)
+
+/-- Specification 8 (Mill-Turn Tap-Before-Drill Prerequisite):
+    1. In `turning` mode, centerline tapping (`G84`/`G284`/`G274`) requires `hasCenterPilot = true`.
+    2. In `cAxisMill` mode, live-tool tapping (`G84`/`G74`/`G284`/`G274` or modal tap continuation)
+       requires a previously drilled matching hole on the SAME active `(planeA, planeB, planeC)` plane. -/
+def MillTurnTapBeforeDrillSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
+  let blk := r.block
+  let pre := r.pre
+  let d := cfg.dialect
+  let tx := blk.x.getD pre.curX
+  let ty := blk.y.getD pre.curY
+  let tz := blk.z.getD pre.curZ
+  (pre.mode = .turning → blk.isMotionBlock d = true → blk.isTurnTapCycle = true →
+    pre.hasCenterPilot = true) ∧
+  (pre.mode = .cAxisMill → blk.isSafeHomeMove d = false → blk.isTwpOn = false → blk.isTwpOff = false →
+    blk.hasM 6 = false → blk.isProgramEnd d = false → blk.isCAxisTapCycle = true →
+    hasPriorMill5Hole pre.drilledHoles tx ty tz pre.planeA pre.planeB pre.planeC) ∧
+  (pre.mode = .cAxisMill → blk.isSafeHomeMove d = false → blk.isTwpOn = false → blk.isTwpOff = false →
+    blk.hasM 6 = false → blk.isProgramEnd d = false → blk.isCannedCycle = false → blk.hasG 74 = false →
+    pre.cannedActive = true → blk.hasG 80 = false → (blk.x.isSome || blk.y.isSome) = true →
+    pre.cannedKind = .tap →
+    hasPriorMill5Hole pre.drilledHoles tx ty pre.cannedZ pre.planeA pre.planeB pre.planeC)
 
 /-- Combined per-step Mill-Turn safety invariant (including preserved `MillTurnStateInv`). -/
 def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
@@ -554,6 +645,7 @@ def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   MillTurnTravelBoundsSafe cfg r ∧
   MillTurnFailClosed r ∧
   MillTurnArcSafe cfg r ∧
+  MillTurnTapBeforeDrillSafe cfg r ∧
   MillTurnStateInv cfg r.post
 
 /-! ## 5. Executable Mill-Turn Safety Checker -/
@@ -805,11 +897,37 @@ def guardMtArc (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock)
   if isMtCAxisArcIJ cfg.dialect st blk then
     let nextX := blk.x.getD st.curX
     let nextY := blk.y.getD st.curY
+    let nextZ := blk.z.getD st.curZ
     let iOff := blk.i.getD 0
     let jOff := blk.j.getD 0
     requireMT (arcConsistentIntB st.curX st.curY nextX nextY iOff jOff arcConsistencyTol)
       { lineNo := blk.lineNo, kind := .arcGeometryInconsistent
         detail := s!"Mill-turn C-axis G17 arc geometry inconsistent: ({st.curX},{st.curY}) -> ({nextX},{nextY}) with I={iOff}, J={jOff} exceeds {arcConsistencyTol}um radial tolerance." }
+    requireMT (!(nextZ == st.curZ) || !degenerateArcIntB st.curX st.curY nextX nextY iOff jOff)
+      { lineNo := blk.lineNo, kind := .degenerateFullCircleArc
+        detail := s!"Mill-turn C-axis degenerate near-zero-chord non-helical G02/G03 arc ({st.curX},{st.curY}) -> ({nextX},{nextY}) with I={iOff}, J={jOff} risks unintended 360-deg sweep." }
+
+def guardMtTapBeforeDrill (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
+    Except MillTurnViolation Unit := do
+  let d := cfg.dialect
+  let tx := blk.x.getD st.curX
+  let ty := blk.y.getD st.curY
+  let tz := blk.z.getD st.curZ
+  requireMT (!(st.mode == .turning && blk.isMotionBlock d && blk.isTurnTapCycle) || st.hasCenterPilot)
+    { lineNo := blk.lineNo, kind := .tapWithoutPriorDrill
+      detail := "Mill-turn centerline tapping cycle (G84/G284/G274) commanded in turning mode without a prior drilled center pilot hole." }
+  requireMT (!(st.mode == .cAxisMill && !blk.isSafeHomeMove d && !blk.isTwpOn && !blk.isTwpOff &&
+               !blk.hasM 6 && !blk.isProgramEnd d && blk.isCAxisTapCycle) ||
+    hasPriorMill5HoleB st.drilledHoles tx ty tz st.planeA st.planeB st.planeC)
+    { lineNo := blk.lineNo, kind := .tapWithoutPriorDrill
+      detail := s!"Mill-turn C-axis tapping cycle at ({tx}um,{ty}um,Z={tz}um) on plane ({st.planeA},{st.planeB},{st.planeC}) has no matching prior drilled hole." }
+  requireMT (!(st.mode == .cAxisMill && !blk.isSafeHomeMove d && !blk.isTwpOn && !blk.isTwpOff &&
+               !blk.hasM 6 && !blk.isProgramEnd d && !blk.isCannedCycle && !blk.hasG 74 &&
+               st.cannedActive && !blk.hasG 80 && (blk.x.isSome || blk.y.isSome) &&
+               st.cannedKind == .tap) ||
+    hasPriorMill5HoleB st.drilledHoles tx ty st.cannedZ st.planeA st.planeB st.planeC)
+    { lineNo := blk.lineNo, kind := .tapWithoutPriorDrill
+      detail := s!"Mill-turn C-axis modal tapping hole at ({tx}um,{ty}um,Z={st.cannedZ}um) has no matching prior drilled hole." }
 
 /-- Check one Mill-Turn block against all safety invariants using sequential non-shadowed guards. -/
 def checkMillTurnBlock (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
@@ -832,6 +950,7 @@ def checkMillTurnBlock (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTu
   guardMtProgramEnd cfg st blk
   guardMtTravel cfg st blk
   guardMtArc cfg st blk
+  guardMtTapBeforeDrill cfg st blk
   pure (stepMillTurn cfg st blk)
 
 def checkMillTurnBlocks (cfg : MillTurnConfig) (st : MillTurnState) :
@@ -1280,8 +1399,43 @@ private theorem guardMtArc_sound (cfg : MillTurnConfig) (st : MillTurnState) (bl
   intro harc
   unfold guardMtArc at hok
   simp only [harc, ↓reduceIte] at hok
-  have hcons := requireMT_eq_ok hok
-  exact arcConsistentIntB_eq_true_implies_consistent _ _ _ _ _ _ _ (by unfold arcConsistencyTol; omega) hcons
+  have ⟨hcons, hrest⟩ := bind_requireMT_ok hok
+  have hdeg := requireMT_eq_ok hrest
+  refine ⟨arcConsistentIntB_eq_true_implies_consistent _ _ _ _ _ _ _ (by unfold arcConsistencyTol; omega) hcons, ?_⟩
+  intro hzeq
+  have hzb : (blk.z.getD st.curZ == st.curZ) = true := beq_iff_eq.mpr hzeq
+  simp only [hzb, Bool.not_true, Bool.false_or, Bool.not_eq_true'] at hdeg
+  exact degenerateArcIntB_eq_false_implies_safe _ _ _ _ _ _ hdeg
+
+private theorem guardMtTapBeforeDrill_sound (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock)
+    (hok : guardMtTapBeforeDrill cfg st blk = .ok ()) :
+    MillTurnTapBeforeDrillSafe cfg { block := blk, pre := st, post := stepMillTurn cfg st blk } := by
+  unfold guardMtTapBeforeDrill at hok
+  dsimp only at hok
+  have ⟨h1, r1⟩ := bind_requireMT_ok hok
+  have ⟨h2, r2⟩ := bind_requireMT_ok r1
+  have h3 := requireMT_eq_ok r2
+  dsimp only [MillTurnTapBeforeDrillSafe]
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmode hmot htap
+    have hc : ((st.mode == .turning) && blk.isMotionBlock cfg.dialect && blk.isTurnTapCycle) = true := by
+      simp [hmode, hmot, htap]
+    simp only [hc, Bool.not_true, Bool.false_or] at h1
+    exact h1
+  · intro hmode hnh hnt1 hnt2 hnm6 hne htap
+    have hc : ((st.mode == .cAxisMill) && !blk.isSafeHomeMove cfg.dialect && !blk.isTwpOn &&
+               !blk.isTwpOff && !blk.hasM 6 && !blk.isProgramEnd cfg.dialect && blk.isCAxisTapCycle) = true := by
+      simp [hmode, hnh, hnt1, hnt2, hnm6, hne, htap]
+    simp only [hc, Bool.not_true, Bool.false_or] at h2
+    exact (hasPriorMill5HoleB_eq_true_iff _ _ _ _ _ _ _).mp h2
+  · intro hmode hnh hnt1 hnt2 hnm6 hne hnc hn74 hca hn80 hxy hkind
+    have hc : ((st.mode == .cAxisMill) && !blk.isSafeHomeMove cfg.dialect && !blk.isTwpOn &&
+               !blk.isTwpOff && !blk.hasM 6 && !blk.isProgramEnd cfg.dialect &&
+               !blk.isCannedCycle && !blk.hasG 74 && st.cannedActive && !blk.hasG 80 &&
+               (blk.x.isSome || blk.y.isSome) && (st.cannedKind == .tap)) = true := by
+      simp [hmode, hnh, hnt1, hnt2, hnm6, hne, hnc, hn74, hca, hn80, hxy, hkind]
+    simp only [hc, Bool.not_true, Bool.false_or] at h3
+    exact (hasPriorMill5HoleB_eq_true_iff _ _ _ _ _ _ _).mp h3
 
 private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTurnState) (blk : MillTurnBlock)
     (hinv : MillTurnStateInv cfg st)
@@ -1306,8 +1460,9 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
   have ⟨h15, r15⟩ := bind_unitMT_ok r14
   have ⟨h16, r16⟩ := bind_unitMT_ok r15
   have ⟨h17, r17⟩ := bind_unitMT_ok r16
-  simp only [Pure.pure, Except.pure, Except.ok.injEq] at r17
-  subst r17
+  have ⟨h18, r18⟩ := bind_unitMT_ok r17
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at r18
+  subst r18
   have hMutex : MillTurnSpindleMutexSafe cfg { block := blk, pre := st, post := stepMillTurn cfg st blk } :=
     ⟨guardMtEnterMill_sound cfg st blk h1,
      guardMtEnterTurn_sound cfg st blk h2,
@@ -1328,6 +1483,7 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
          guardMtTravel_sound cfg st blk h16,
          guardMtFailClosed_sound cfg st blk h0,
          guardMtArc_sound cfg st blk h17,
+         guardMtTapBeforeDrill_sound cfg st blk h18,
          hPostInv⟩
 
 theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnState)
@@ -1349,7 +1505,7 @@ theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnS
     | ok st1 =>
       rw [hstep] at hok
       have ⟨hst1, hsafe⟩ := checkMillTurnBlock_sound cfg st st1 b hinv hstep
-      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2.2.2
+      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2.2.2.2
       have ⟨hfin, hfinInv, hrest⟩ := ih st1 hinv1 hok
       subst hst1
       refine ⟨hfin, hfinInv, ?_⟩
@@ -1395,7 +1551,7 @@ theorem millturn_soundness_spindle_caxis_mutex (cfg : MillTurnConfig) (prog : Li
       (r.post.mode = .turning → r.post.liveSpindleOn = false) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.1, hs.2.2.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.2.2.1 h).1⟩
+  exact ⟨hs.1, hs.2.2.2.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.2.2.2.1 h).1⟩
 
 /-- Corollary 2: Turning `G96` CSS is ALWAYS clamped by a valid `G50 S` within machine RPM
     limits, is NEVER active in C-axis / live-tool mode, and is NEVER active during threading. -/
@@ -1408,7 +1564,7 @@ theorem millturn_soundness_css_clamped_and_exclusive (cfg : MillTurnConfig) (pro
         r.post.g50Clamped = true ∧ 0 < r.post.g50MaxRpm ∧ r.post.g50MaxRpm ≤ cfg.maxMachineRpm) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2.2.2⟩
+  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2.2.2.2⟩
 
 /-- Corollary 3: Safe turret indexing (`Txxoo`), clean `M06`, and swept-path chuck/stock rapid clearance. -/
 theorem millturn_soundness_safe_turret_and_chuck (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
@@ -1435,12 +1591,24 @@ theorem millturn_soundness_fail_closed (cfg : MillTurnConfig) (prog : List MillT
     ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnFailClosed r :=
   fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.1
 
-/-- Corollary 7 (C-Axis Milling `G17` Arc Consistency): Every `G17` XY `I`/`J` arc in C-axis
-    milling mode satisfies exact radial consistency within 50 um. -/
+/-- Corollary 7 (C-Axis Milling `G17` Arc Consistency & Degenerate-Chord Rejection):
+    Every `G17` XY `I`/`J` arc in C-axis milling mode satisfies exact radial consistency within 50 um
+    and rejects non-helical near-zero-chord degenerate sweeps. -/
 theorem millturn_soundness_arc_safety (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
     (hacc : checkMillTurnProgram cfg prog = .accept n) :
     ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnArcSafe cfg r :=
   fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2.1
+
+/-- Corollary 8 (Mill-Turn PR #26-#31 Live Guards — Tap-Before-Drill & Degenerate Arc Safety):
+    Every turning centerline tap requires a prior pilot hole, every C-axis live-tool tap requires
+    a prior drilled hole on the same plane, and every C-axis non-helical arc avoids degenerate sweeps. -/
+theorem millturn_soundness_pr26_31_guards (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
+    (hacc : checkMillTurnProgram cfg prog = .accept n) :
+    ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog,
+      MillTurnTapBeforeDrillSafe cfg r ∧ MillTurnArcSafe cfg r :=
+  fun r hr =>
+    let hs := (millturn_soundness_master cfg prog n hacc).1 r hr
+    ⟨hs.2.2.2.2.2.2.2.1, hs.2.2.2.2.2.2.1⟩
 
 /-! ## 7. Kernel-Verified Non-Vacuity & Crash-Rejection Witnesses -/
 
@@ -1609,6 +1777,54 @@ def crashMtBadCAxisArc : List MillTurnBlock :=
 theorem crashMtBadCAxisArc_rejected :
     ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtBadCAxisArc = .reject v ∧
          v.lineNo = 5 ∧ v.kind = .arcGeometryInconsistent := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 10: C-axis milling non-helical near-zero-chord arc (`5 um` gap, `R=10mm`) is REJECTED! -/
+def crashMtDegenerateCAxisArc : List MillTurnBlock :=
+  [ { lineNo := 1, mCodes := [200] }
+  , { lineNo := 2, gCodes := [17, 90] }
+  , { lineNo := 3, mCodes := [203], s := some 4000 }
+  , { lineNo := 4, gCodes := [0], x := some 10000, y := some 0, z := some 10000 }
+  , { lineNo := 5, gCodes := [2], x := some 10005, y := some 0, i := some (-10000), j := some 0 }
+  , { lineNo := 6, mCodes := [205] }
+  , { lineNo := 7, mCodes := [30] }
+  ]
+
+theorem crashMtDegenerateCAxisArc_rejected :
+    ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtDegenerateCAxisArc = .reject v ∧
+         v.lineNo = 5 ∧ v.kind = .degenerateFullCircleArc := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 11: C-axis milling `G84` live-tool tap without prior drill on same plane is REJECTED! -/
+def crashMtCAxisTapWithoutDrill : List MillTurnBlock :=
+  [ { lineNo := 1, mCodes := [200] }
+  , { lineNo := 2, gCodes := [17, 90] }
+  , { lineNo := 3, mCodes := [203], s := some 600 }
+  , { lineNo := 4, gCodes := [99, 84], x := some 8000, y := some 0, z := some (-10000), r := some 2000, f := some 750 }
+  , { lineNo := 5, gCodes := [80] }
+  , { lineNo := 6, mCodes := [205] }
+  , { lineNo := 7, mCodes := [30] }
+  ]
+
+theorem crashMtCAxisTapWithoutDrill_rejected :
+    ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtCAxisTapWithoutDrill = .reject v ∧
+         v.lineNo = 4 ∧ v.kind = .tapWithoutPriorDrill := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 12: Turning-mode centerline `G84` tap without prior center pilot drill is REJECTED! -/
+def crashMtTurnTapWithoutPilot : List MillTurnBlock :=
+  [ { lineNo := 1, mCodes := [202] }
+  , { lineNo := 2, gCodes := [97], s := some 500, mCodes := [3] }
+  , { lineNo := 3, gCodes := [0], x := some 0, z := some 2000 }
+  , { lineNo := 4, gCodes := [84], z := some (-15000), f := some 1250 }
+  , { lineNo := 5, gCodes := [80] }
+  , { lineNo := 6, mCodes := [5] }
+  , { lineNo := 7, mCodes := [30] }
+  ]
+
+theorem crashMtTurnTapWithoutPilot_rejected :
+    ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtTurnTapWithoutPilot = .reject v ∧
+         v.lineNo = 4 ∧ v.kind = .tapWithoutPriorDrill := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGateMillTurn
