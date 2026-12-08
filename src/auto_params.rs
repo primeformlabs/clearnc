@@ -153,7 +153,6 @@ pub fn apply_milling_auto_params(
                         | "slot"
                         | "keyway"
                         | "level_rough"
-                        | "surface_finish"
                         | "mill_flat"
                         | "polygon"
                 );
