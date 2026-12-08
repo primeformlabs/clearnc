@@ -68,6 +68,9 @@ structure MillTurnBlock where
   x         : Option Micron := none
   y         : Option Micron := none
   z         : Option Micron := none
+  i         : Option Micron := none
+  j         : Option Micron := none
+  k         : Option Micron := none
   u         : Option Micron := none
   w         : Option Micron := none
   b         : Option MilliDeg := none
@@ -164,6 +167,9 @@ def MillTurnBlock.isThreadCycle (d : MillTurnDialect) (blk : MillTurnBlock) : Bo
 def MillTurnBlock.hasXyz (blk : MillTurnBlock) : Bool :=
   blk.x.isSome || blk.y.isSome || blk.z.isSome
 
+def MillTurnBlock.hasIJ (blk : MillTurnBlock) : Bool :=
+  blk.i.isSome || blk.j.isSome
+
 def MillTurnBlock.hasRotary (blk : MillTurnBlock) : Bool :=
   blk.b.isSome || blk.c.isSome
 
@@ -208,6 +214,7 @@ inductive MillTurnViolationKind where
   | spindleRunningAtProgramEnd
   | missingProgramEnd
   | unrecognizedCommand (cmd : String)
+  | arcGeometryInconsistent
   deriving Repr, DecidableEq
 
 structure MillTurnViolation where
@@ -250,6 +257,7 @@ structure MillTurnState where
   mode          : MillTurnMode := .turning
   workSpindle   : WorkSpindle := .main
   motion        : MotionMode := .none
+  planeMode     : PlaneMode := .g18XZ
   turnSpindleOn : Bool := false
   liveSpindleOn : Bool := false
   cssG96Active  : Bool := false
@@ -342,6 +350,7 @@ def stepMillTurn (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBloc
     else st.cannedActive
 
   let nextTnrc := updateMtTnrc st.tnrc blk
+  let nextPlane := (lastPlaneMode blk.gCodes).getD st.planeMode
   let nextEnded := st.programEnded || blk.isProgramEnd d
 
   let nextMotion :=
@@ -369,6 +378,7 @@ def stepMillTurn (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBloc
   { mode          := nextMode
     workSpindle   := nextWorkSpindle
     motion        := nextMotion
+    planeMode     := nextPlane
     turnSpindleOn := nextTurnSpindle
     liveSpindleOn := nextLiveSpindle
     cssG96Active  := nextCss
@@ -516,6 +526,25 @@ def MillTurnFailClosed (r : MillTurnStepRecord) : Prop :=
   BlockFailClosed allowedMillTurnG allowedMillTurnGSub allowedMillTurnM
     r.block.unknownCmds r.block.gCodes r.block.gSubCodes r.block.mCodes r.block.p
 
+/-- Whether a mill-turn block is a `G17` XY circular/helical milling arc in C-axis mode
+    (non-polar, so `X`/`Y`/`I`/`J` are Cartesian XY without lathe diameter-vs-radius ambiguity). -/
+def isMtCAxisArcIJ (d : MillTurnDialect) (st : MillTurnState) (blk : MillTurnBlock) : Bool :=
+  let mot := updateMtMotion d st.motion blk
+  let plane' := (lastPlaneMode blk.gCodes).getD st.planeMode
+  !blk.isSafeHomeMove d && !blk.isTwpOn && !blk.isTwpOff &&
+  !blk.hasM 6 && !blk.isProgramEnd d && !blk.hasGSub 53 1 &&
+  !blk.hasG 65 && !blk.isSubWOnly && !blk.hasG 50 &&
+  st.mode == .cAxisMill && !st.polarActive &&
+  (mot == .arcCW || mot == .arcCCW) && plane' == .g17XY && blk.hasIJ
+
+/-- Specification 7 (Mill-Turn C-Axis Milling `G17` Arc Consistency):
+    Every `G17` XY `I`/`J` arc in C-axis milling mode satisfies exact radial consistency within 50 um. -/
+def MillTurnArcSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
+  isMtCAxisArcIJ cfg.dialect r.pre r.block = true →
+    ArcConsistentProp r.pre.curX r.pre.curY
+      (r.block.x.getD r.pre.curX) (r.block.y.getD r.pre.curY)
+      (r.block.i.getD 0) (r.block.j.getD 0) arcConsistencyTol
+
 /-- Combined per-step Mill-Turn safety invariant (including preserved `MillTurnStateInv`). -/
 def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   MillTurnSpindleMutexSafe cfg r ∧
@@ -524,6 +553,7 @@ def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   MillTurnProgramEndClean cfg r ∧
   MillTurnTravelBoundsSafe cfg r ∧
   MillTurnFailClosed r ∧
+  MillTurnArcSafe cfg r ∧
   MillTurnStateInv cfg r.post
 
 /-! ## 5. Executable Mill-Turn Safety Checker -/
@@ -770,6 +800,17 @@ def guardMtRapidStockPlunge (cfg : MillTurnConfig) (st : MillTurnState) (blk : M
       { lineNo := blk.lineNo, kind := .rapidAxialPlungeIntoStock
         detail := s!"Turning rapid G00 plunges axially into uncut bar stock (X={nextX}um <= OD {cfg.stockOdDia}um, Z={nextZ}um)." }
 
+def guardMtArc (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
+    Except MillTurnViolation Unit := do
+  if isMtCAxisArcIJ cfg.dialect st blk then
+    let nextX := blk.x.getD st.curX
+    let nextY := blk.y.getD st.curY
+    let iOff := blk.i.getD 0
+    let jOff := blk.j.getD 0
+    requireMT (arcConsistentIntB st.curX st.curY nextX nextY iOff jOff arcConsistencyTol)
+      { lineNo := blk.lineNo, kind := .arcGeometryInconsistent
+        detail := s!"Mill-turn C-axis G17 arc geometry inconsistent: ({st.curX},{st.curY}) -> ({nextX},{nextY}) with I={iOff}, J={jOff} exceeds {arcConsistencyTol}um radial tolerance." }
+
 /-- Check one Mill-Turn block against all safety invariants using sequential non-shadowed guards. -/
 def checkMillTurnBlock (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
     Except MillTurnViolation MillTurnState := do
@@ -790,6 +831,7 @@ def checkMillTurnBlock (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTu
   guardMtRapidStockPlunge cfg st blk
   guardMtProgramEnd cfg st blk
   guardMtTravel cfg st blk
+  guardMtArc cfg st blk
   pure (stepMillTurn cfg st blk)
 
 def checkMillTurnBlocks (cfg : MillTurnConfig) (st : MillTurnState) :
@@ -1231,6 +1273,16 @@ private theorem stepMillTurn_preserves_inv (cfg : MillTurnConfig) (st : MillTurn
         · simp only [stepMillTurn, h50, Bool.false_eq_true, ↓reduceIte]
           exact hInvCss hcss
 
+private theorem guardMtArc_sound (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock)
+    (hok : guardMtArc cfg st blk = .ok ()) :
+    MillTurnArcSafe cfg { block := blk, pre := st, post := stepMillTurn cfg st blk } := by
+  dsimp only [MillTurnArcSafe]
+  intro harc
+  unfold guardMtArc at hok
+  simp only [harc, ↓reduceIte] at hok
+  have hcons := requireMT_eq_ok hok
+  exact arcConsistentIntB_eq_true_implies_consistent _ _ _ _ _ _ _ (by unfold arcConsistencyTol; omega) hcons
+
 private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTurnState) (blk : MillTurnBlock)
     (hinv : MillTurnStateInv cfg st)
     (hok : checkMillTurnBlock cfg st blk = .ok st') :
@@ -1253,8 +1305,9 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
   have ⟨h14, r14⟩ := bind_unitMT_ok r13
   have ⟨h15, r15⟩ := bind_unitMT_ok r14
   have ⟨h16, r16⟩ := bind_unitMT_ok r15
-  simp only [Pure.pure, Except.pure, Except.ok.injEq] at r16
-  subst r16
+  have ⟨h17, r17⟩ := bind_unitMT_ok r16
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at r17
+  subst r17
   have hMutex : MillTurnSpindleMutexSafe cfg { block := blk, pre := st, post := stepMillTurn cfg st blk } :=
     ⟨guardMtEnterMill_sound cfg st blk h1,
      guardMtEnterTurn_sound cfg st blk h2,
@@ -1274,6 +1327,7 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
          guardMtProgramEnd_sound cfg st blk h15,
          guardMtTravel_sound cfg st blk h16,
          guardMtFailClosed_sound cfg st blk h0,
+         guardMtArc_sound cfg st blk h17,
          hPostInv⟩
 
 theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnState)
@@ -1295,7 +1349,7 @@ theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnS
     | ok st1 =>
       rw [hstep] at hok
       have ⟨hst1, hsafe⟩ := checkMillTurnBlock_sound cfg st st1 b hinv hstep
-      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2.2
+      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2.2.2
       have ⟨hfin, hfinInv, hrest⟩ := ih st1 hinv1 hok
       subst hst1
       refine ⟨hfin, hfinInv, ?_⟩
@@ -1341,7 +1395,7 @@ theorem millturn_soundness_spindle_caxis_mutex (cfg : MillTurnConfig) (prog : Li
       (r.post.mode = .turning → r.post.liveSpindleOn = false) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.1, hs.2.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).1⟩
+  exact ⟨hs.1, hs.2.2.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.2.2.1 h).1⟩
 
 /-- Corollary 2: Turning `G96` CSS is ALWAYS clamped by a valid `G50 S` within machine RPM
     limits, is NEVER active in C-axis / live-tool mode, and is NEVER active during threading. -/
@@ -1354,7 +1408,7 @@ theorem millturn_soundness_css_clamped_and_exclusive (cfg : MillTurnConfig) (pro
         r.post.g50Clamped = true ∧ 0 < r.post.g50MaxRpm ∧ r.post.g50MaxRpm ≤ cfg.maxMachineRpm) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2.2⟩
+  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2.2.2⟩
 
 /-- Corollary 3: Safe turret indexing (`Txxoo`), clean `M06`, and swept-path chuck/stock rapid clearance. -/
 theorem millturn_soundness_safe_turret_and_chuck (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
@@ -1380,6 +1434,13 @@ theorem millturn_soundness_fail_closed (cfg : MillTurnConfig) (prog : List MillT
     (hacc : checkMillTurnProgram cfg prog = .accept n) :
     ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnFailClosed r :=
   fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.1
+
+/-- Corollary 7 (C-Axis Milling `G17` Arc Consistency): Every `G17` XY `I`/`J` arc in C-axis
+    milling mode satisfies exact radial consistency within 50 um. -/
+theorem millturn_soundness_arc_safety (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
+    (hacc : checkMillTurnProgram cfg prog = .accept n) :
+    ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnArcSafe cfg r :=
+  fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2.1
 
 /-! ## 7. Kernel-Verified Non-Vacuity & Crash-Rejection Witnesses -/
 
@@ -1532,6 +1593,22 @@ def crashMtUnknownG06 : List MillTurnBlock :=
 theorem crashMtUnknownG06_rejected :
     ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtUnknownG06 = .reject v ∧
          v.lineNo = 2 ∧ v.kind = .unrecognizedCommand "G6" := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 9: Corrupted C-axis milling `G17` `G02` arc (`rStart=10mm`, `rEnd=15mm`) is REJECTED! -/
+def crashMtBadCAxisArc : List MillTurnBlock :=
+  [ { lineNo := 1, mCodes := [200] }
+  , { lineNo := 2, gCodes := [17, 90] }
+  , { lineNo := 3, mCodes := [203], s := some 4000 }
+  , { lineNo := 4, gCodes := [0], x := some 10000, y := some 0, z := some 10000 }
+  , { lineNo := 5, gCodes := [2], x := some 0, y := some 15000, i := some (-10000), j := some 0 }
+  , { lineNo := 6, mCodes := [205] }
+  , { lineNo := 7, mCodes := [30] }
+  ]
+
+theorem crashMtBadCAxisArc_rejected :
+    ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtBadCAxisArc = .reject v ∧
+         v.lineNo = 5 ∧ v.kind = .arcGeometryInconsistent := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGateMillTurn

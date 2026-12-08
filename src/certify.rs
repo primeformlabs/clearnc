@@ -153,6 +153,53 @@ fn axis_slab_int(p0: i64, p1: i64, b_min: i64, b_max: i64) -> Option<(i128, i128
     }
 }
 
+const ARC_CONSISTENCY_TOL_UM: i64 = 50;
+
+fn clamp_i128(v: i128, lo: i128, hi: i128) -> i128 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn arc_consistent_int(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    i_off: i64,
+    j_off: i64,
+    tol: i64,
+) -> bool {
+    let i_off = i_off as i128;
+    let j_off = j_off as i128;
+    let r_start_sq = i_off * i_off + j_off * j_off;
+    let dx_end = (x1 as i128) - ((x0 as i128) + i_off);
+    let dy_end = (y1 as i128) - ((y0 as i128) + j_off);
+    let r_end_sq = dx_end * dx_end + dy_end * dy_end;
+    let diff = if r_start_sq >= r_end_sq {
+        r_start_sq - r_end_sq
+    } else {
+        r_end_sq - r_start_sq
+    };
+    let min_sq = r_start_sq.min(r_end_sq);
+    let tol_sq = (tol as i128) * (tol as i128);
+    if r_start_sq <= 0 {
+        return false;
+    }
+    if diff <= tol_sq {
+        return true;
+    }
+    let delta = diff - tol_sq;
+    match (delta.checked_mul(delta), (4 * tol_sq).checked_mul(min_sq)) {
+        (Some(lhs), Some(rhs)) => lhs <= rhs,
+        _ => false,
+    }
+}
+
 impl KeepOutBoxUm {
     #[allow(dead_code)]
     fn contains(&self, x: i64, y: i64, z: i64) -> bool {
@@ -162,6 +209,14 @@ impl KeepOutBoxUm {
             && y <= self.y_max
             && self.z_min <= z
             && z <= self.z_max
+    }
+
+    fn closest_xy_dist_sq(&self, tx: i64, ty: i64) -> i128 {
+        let tx = tx as i128;
+        let ty = ty as i128;
+        let px = clamp_i128(tx, self.x_min as i128, self.x_max as i128);
+        let py = clamp_i128(ty, self.y_min as i128, self.y_max as i128);
+        (px - tx) * (px - tx) + (py - ty) * (py - ty)
     }
 
     fn segment_intersects(&self, x0: i64, y0: i64, z0: i64, x1: i64, y1: i64, z1: i64) -> bool {
@@ -180,6 +235,55 @@ impl KeepOutBoxUm {
             }
             _ => false,
         }
+    }
+
+    fn arc_intersects(
+        &self,
+        x0: i64,
+        y0: i64,
+        z0: i64,
+        _x1: i64,
+        _y1: i64,
+        z1: i64,
+        i_off: i64,
+        j_off: i64,
+    ) -> bool {
+        if !(self.x_min <= self.x_max && self.y_min <= self.y_max && self.z_min <= self.z_max) {
+            return false;
+        }
+        let z_lo = z0.min(z1);
+        let z_hi = z0.max(z1);
+        if z_hi < self.z_min || self.z_max < z_lo {
+            return false;
+        }
+        let cx = (x0 as i128) + (i_off as i128);
+        let cy = (y0 as i128) + (j_off as i128);
+        let r_sq = (i_off as i128) * (i_off as i128) + (j_off as i128) * (j_off as i128);
+        let px = clamp_i128(cx, self.x_min as i128, self.x_max as i128);
+        let py = clamp_i128(cy, self.y_min as i128, self.y_max as i128);
+        let closest_dist_sq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+        let dx_min = (self.x_min as i128) - cx;
+        let dx_max = (self.x_max as i128) - cx;
+        let dy_min = (self.y_min as i128) - cy;
+        let dy_max = (self.y_max as i128) - cy;
+        let far_dist_sq =
+            (dx_min * dx_min).max(dx_max * dx_max) + (dy_min * dy_min).max(dy_max * dy_max);
+        closest_dist_sq <= r_sq && r_sq <= far_dist_sq
+    }
+
+    fn holder_intersects(
+        &self,
+        tx: i64,
+        ty: i64,
+        tip_z: i64,
+        holder_rad: i64,
+        flute_len: i64,
+    ) -> bool {
+        if !(self.x_min <= self.x_max && self.y_min <= self.y_max && self.z_min <= self.z_max) {
+            return false;
+        }
+        (tip_z as i128) + (flute_len as i128) <= (self.z_max as i128)
+            && self.closest_xy_dist_sq(tx, ty) <= (holder_rad as i128) * (holder_rad as i128)
     }
 
     fn to_cli_spec(&self) -> String {
@@ -292,6 +396,8 @@ struct Mill3Envelope {
     plunge_margin_z_um: i64,
     vise_z_um: i64,
     keep_outs: Vec<KeepOutBoxUm>,
+    holder_rad_um: i64,
+    flute_len_um: i64,
 }
 
 impl Mill3Envelope {
@@ -304,6 +410,14 @@ impl Mill3Envelope {
             "--vise-z".into(),
             fmt_um_mm(self.vise_z_um),
         ];
+        if self.holder_rad_um > 0 {
+            args.push("--holder-dia".into());
+            args.push(fmt_um_mm(self.holder_rad_um * 2));
+        }
+        if self.flute_len_um > 0 {
+            args.push("--flute-len".into());
+            args.push(fmt_um_mm(self.flute_len_um));
+        }
         for ko in &self.keep_outs {
             args.push("--keep-out".into());
             args.push(ko.to_cli_spec());
@@ -312,12 +426,22 @@ impl Mill3Envelope {
     }
 
     fn summary(&self) -> String {
+        let holder_str = if self.holder_rad_um > 0 && self.flute_len_um > 0 {
+            format!(
+                ", holder_dia={}mm, flute_len={}mm",
+                fmt_um_mm(self.holder_rad_um * 2),
+                fmt_um_mm(self.flute_len_um)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "retract_z={}mm, clearance_z={}mm, vise_z={}mm, keep_outs={}",
+            "retract_z={}mm, clearance_z={}mm, vise_z={}mm, keep_outs={}{}",
             fmt_um_mm(self.retract_z_um),
             fmt_um_mm(self.clearance_z_um),
             fmt_um_mm(self.vise_z_um),
-            self.keep_outs.len()
+            self.keep_outs.len(),
+            holder_str
         )
     }
 }
@@ -356,6 +480,8 @@ struct Mill5Envelope {
     singularity_pole_band_mdeg: i64,
     max_pole_c_step_mdeg: i64,
     clearance_sphere_rad_um: i64,
+    holder_rad_um: i64,
+    flute_len_um: i64,
 }
 
 impl Mill5Envelope {
@@ -393,6 +519,14 @@ impl Mill5Envelope {
         if self.clearance_sphere_rad_um > 0 {
             args.push("--clearance-sphere".into());
             args.push(fmt_um_mm(self.clearance_sphere_rad_um));
+        }
+        if self.holder_rad_um > 0 {
+            args.push("--holder-dia".into());
+            args.push(fmt_um_mm(self.holder_rad_um * 2));
+        }
+        if self.flute_len_um > 0 {
+            args.push("--flute-len".into());
+            args.push(fmt_um_mm(self.flute_len_um));
         }
         for ko in &self.keep_outs {
             args.push("--keep-out".into());
@@ -649,6 +783,8 @@ fn build_mill3_envelope(setup_opt: Option<&ExpandedSetup>) -> Mill3Envelope {
         plunge_margin_z_um: 500,
         vise_z_um: -50_000,
         keep_outs,
+        holder_rad_um: 0,
+        flute_len_um: 0,
     }
 }
 
@@ -728,6 +864,8 @@ fn build_mill5_envelope(
         singularity_pole_band_mdeg: 5_000,
         max_pole_c_step_mdeg: 15_000,
         clearance_sphere_rad_um: mm_to_um(clearance_sphere_rad.max(0.0)),
+        holder_rad_um: 0,
+        flute_len_um: 0,
     }
 }
 
@@ -863,6 +1001,21 @@ pub fn invariants_for_flavor(flavor: &str) -> Vec<VerifiedInvariant> {
                 summary: "All cuts enforce G90 absolute mode, active G43 TLC, and running spindle".into(),
             },
             VerifiedInvariant {
+                theorem: "mill3_soundness_arc_safety".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Every G17 I/J circular/helical arc is radially consistent (<=50um) and clears all 3D keep-out boxes".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_comp_and_tap_safety".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "G41/G42 cutter comp never changes on arcs or leaks at M06/M30; rigid tapping excludes smoothing & comp".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_holder_clearance".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Stepped tool-holder cylindrical volume clears every configured 3D keep-out box".into(),
+            },
+            VerifiedInvariant {
                 theorem: "mill3_soundness_fail_closed".into(),
                 module: "ClearNCProofs.SafetyGate".into(),
                 summary: "Fail-closed gatekeeper: every G/M/macro command belongs strictly to the verified 3-axis whitelist".into(),
@@ -910,6 +1063,21 @@ pub fn invariants_for_flavor(flavor: &str) -> Vec<VerifiedInvariant> {
                 summary: "Simultaneous RTCP rotary steps & gimbal-lock pole whip bounded; re-orientations clear part/fixture sphere".into(),
             },
             VerifiedInvariant {
+                theorem: "mill5_soundness_arc_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "Every G17 I/J circular/helical arc is radially consistent (<=50um) and clears all global 3D keep-out boxes".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_comp_and_tap_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "G41/G42 cutter comp never changes on arcs or leaks at M06/M30; rigid tapping excludes smoothing & comp".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_holder_clearance".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "Stepped tool-holder cylindrical volume clears every configured 3D keep-out box".into(),
+            },
+            VerifiedInvariant {
                 theorem: "mill5_soundness_fail_closed".into(),
                 module: "ClearNCProofs.SafetyGateMill5".into(),
                 summary: "Fail-closed gatekeeper: every G/M/macro command belongs strictly to the verified 5-axis whitelist".into(),
@@ -940,6 +1108,11 @@ pub fn invariants_for_flavor(flavor: &str) -> Vec<VerifiedInvariant> {
                 theorem: "millturn_soundness_travel_bounds".into(),
                 module: "ClearNCProofs.SafetyGateMillTurn".into(),
                 summary: "Every linear (X/Y/Z) & rotary (B/C) move stays within machine limits".into(),
+            },
+            VerifiedInvariant {
+                theorem: "millturn_soundness_arc_safety".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "Every C-axis milling G17 I/J arc satisfies exact radial consistency within 50um".into(),
             },
             VerifiedInvariant {
                 theorem: "millturn_soundness_fail_closed".into(),
@@ -1131,6 +1304,9 @@ struct ParsedBlock {
     x: Option<i64>,
     y: Option<i64>,
     z: Option<i64>,
+    i: Option<i64>,
+    j: Option<i64>,
+    k: Option<i64>,
     u: Option<i64>,
     w: Option<i64>,
     a: Option<i64>,
@@ -1144,14 +1320,18 @@ struct ParsedBlock {
     r: Option<i64>,
     p: Option<i64>,
     q: Option<i64>,
+    e: Option<i64>,
     cycle800_on: bool,
     cycle800_off: bool,
+    cycle832_on: bool,
+    cycle832_off: bool,
     traori_on: bool,
     trafoof: bool,
     supa: bool,
     oo88_on: bool,
     oo88_off: bool,
     siemens_cycle: bool,
+    siemens_tap_cycle: bool,
     unknown_cmds: Vec<String>,
 }
 
@@ -1170,6 +1350,15 @@ impl ParsedBlock {
     }
     fn has_xy(&self) -> bool {
         self.x.is_some() || self.y.is_some()
+    }
+    fn has_ij(&self) -> bool {
+        self.i.is_some() || self.j.is_some()
+    }
+    fn has_comp_g(&self) -> bool {
+        self.has_g(40) || self.has_g(41) || self.has_g(42)
+    }
+    fn has_motion_g(&self) -> bool {
+        self.has_g(0) || self.has_g(1) || self.has_g(2) || self.has_g(3)
     }
     fn has_rot_abc(&self) -> bool {
         self.a.is_some() || self.b.is_some() || self.c.is_some()
@@ -1200,6 +1389,13 @@ impl ParsedBlock {
             || self.has_g(84)
             || self.has_g(284)
             || self.has_g(274)
+    }
+    fn is_tap_cycle(&self) -> bool {
+        self.has_g(84)
+            || self.has_g(74)
+            || self.has_g(284)
+            || self.has_g(274)
+            || self.siemens_tap_cycle
     }
 }
 
@@ -1402,7 +1598,11 @@ fn parse_words_into(text: &str, blk: &mut ParsedBlock) {
                     'R' => blk.r = parse_scaled_3(&num_str),
                     'P' => blk.p = parse_int_word(&num_str),
                     'Q' => blk.q = parse_int_word(&num_str),
-                    'I' | 'J' | 'K' | 'N' | 'L' | 'E' => {}
+                    'I' => blk.i = parse_scaled_3(&num_str),
+                    'J' => blk.j = parse_scaled_3(&num_str),
+                    'K' => blk.k = parse_scaled_3(&num_str),
+                    'E' => blk.e = parse_scaled_3(&num_str),
+                    'N' | 'L' => {}
                     other => blk.unknown_cmds.push(format!("{other}{num_str}")),
                 }
             } else {
@@ -1456,19 +1656,42 @@ fn parse_gcode_blocks(gcode: &str) -> Vec<ParsedBlock> {
             blocks.push(blk);
             continue;
         }
+        if semi_upper.starts_with("CYCLE84(") || semi_upper.starts_with("MCALL CYCLE84(") {
+            blk.siemens_cycle = true;
+            blk.siemens_tap_cycle = true;
+            blocks.push(blk);
+            continue;
+        }
         if semi_upper.starts_with("CYCLE81(")
             || semi_upper.starts_with("CYCLE83(")
-            || semi_upper.starts_with("CYCLE84(")
             || semi_upper.starts_with("MCALL CYCLE81(")
             || semi_upper.starts_with("MCALL CYCLE83(")
-            || semi_upper.starts_with("MCALL CYCLE84(")
         {
             blk.siemens_cycle = true;
             blocks.push(blk);
             continue;
         }
-        if semi_upper.starts_with("CYCLE832(")
-            || semi_upper.starts_with("CYCLE971(")
+        if semi_upper.starts_with("CYCLE832(") {
+            let inner = semi_clean
+                .split_once('(')
+                .map(|(_, rest)| rest.split(')').next().unwrap_or("").trim())
+                .unwrap_or("");
+            let is_off = inner.is_empty()
+                || inner.to_ascii_uppercase().contains("_OFF")
+                || inner
+                    .split(',')
+                    .next()
+                    .and_then(parse_scaled_3)
+                    .is_some_and(|v| v <= 0);
+            if is_off {
+                blk.cycle832_off = true;
+            } else {
+                blk.cycle832_on = true;
+            }
+            blocks.push(blk);
+            continue;
+        }
+        if semi_upper.starts_with("CYCLE971(")
             || semi_upper.starts_with("CYCLE977(")
             || semi_upper.starts_with("CYCLE978(")
             || semi_upper.starts_with("CYCLE982(")
@@ -1632,6 +1855,102 @@ fn find_segment_keep_out_collision<'a>(
         .iter()
         .find(|b| b.segment_intersects(x0, y0, z0, x1, y1, z1))
         .map(|b| b.name.as_str())
+}
+
+fn find_arc_keep_out_collision<'a>(
+    boxes: &'a [KeepOutBoxUm],
+    x0: i64,
+    y0: i64,
+    z0: i64,
+    x1: i64,
+    y1: i64,
+    z1: i64,
+    i_off: i64,
+    j_off: i64,
+) -> Option<&'a str> {
+    boxes
+        .iter()
+        .find(|b| b.arc_intersects(x0, y0, z0, x1, y1, z1, i_off, j_off))
+        .map(|b| b.name.as_str())
+}
+
+fn find_holder_keep_out_collision<'a>(
+    boxes: &'a [KeepOutBoxUm],
+    tx: i64,
+    ty: i64,
+    tip_z: i64,
+    holder_rad: i64,
+    flute_len: i64,
+) -> Option<&'a str> {
+    boxes
+        .iter()
+        .find(|b| b.holder_intersects(tx, ty, tip_z, holder_rad, flute_len))
+        .map(|b| b.name.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneMode {
+    G17XY,
+    G18XZ,
+    G19YZ,
+}
+
+fn last_plane_mode(g_codes: &[i64]) -> Option<PlaneMode> {
+    for &g in g_codes.iter().rev() {
+        match g {
+            17 => return Some(PlaneMode::G17XY),
+            18 => return Some(PlaneMode::G18XZ),
+            19 => return Some(PlaneMode::G19YZ),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn last_comp_mode(g_codes: &[i64]) -> Option<CompMode> {
+    for &g in g_codes.iter().rev() {
+        match g {
+            40 => return Some(CompMode::OffG40),
+            41 => return Some(CompMode::LeftG41),
+            42 => return Some(CompMode::RightG42),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn last_motion_mode(g_codes: &[i64]) -> Option<MotionMode> {
+    for &g in g_codes.iter().rev() {
+        match g {
+            0 => return Some(MotionMode::Rapid),
+            1 => return Some(MotionMode::Linear),
+            2 => return Some(MotionMode::ArcCw),
+            3 => return Some(MotionMode::ArcCcw),
+            80 => return Some(MotionMode::CannedOff),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn update_smoothing(cur: bool, b: &ParsedBlock) -> bool {
+    if b.cycle832_off {
+        false
+    } else if b.cycle832_on {
+        true
+    } else if b.has_g_sub(5, 1) {
+        b.q.unwrap_or(0) > 0
+    } else if b.has_g(5) {
+        b.p.unwrap_or(0) > 0
+    } else if b.has_g(130) {
+        false
+    } else if b.has_g(131) {
+        true
+    } else if b.has_g(187) {
+        b.p.is_some() || b.e.is_some()
+    } else {
+        cur
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1870,17 +2189,24 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
     let blocks = parse_gcode_blocks(gcode);
     let mut motion = MotionMode::None;
     let mut is_abs = true;
+    let mut plane_mode = PlaneMode::G17XY;
+    let mut comp_mode = CompMode::OffG40;
+    let mut smoothing_active = false;
     let mut spindle_on = false;
     let mut tlc_active = false;
     let mut g68_active = false;
     let mut canned_active = false;
+    let mut canned_z: i64 = 0;
+    let mut canned_retract_z: i64 = env.retract_z_um;
     let mut z_at_home = false;
     let mut cur_x: i64 = 0;
     let mut cur_y: i64 = 0;
     let mut cur_z: i64 = env.retract_z_um;
+    let mut deepest_cut_z: i64 = 0;
     let mut ended = false;
 
     for b in &blocks {
+        // 0. Fail-closed gatekeeper
         if let Some(bad_cmd) =
             find_disallowed_command(ALLOWED_MILL3_G, ALLOWED_MILL3_G_SUB, ALLOWED_MILL3_M, b)
         {
@@ -1892,209 +2218,450 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                 ),
             });
         }
-        let next_abs = if b.has_g(90) {
-            true
-        } else if b.has_g(91) {
+
+        // Compute post-step modal state (exact match to Lean `stepMill3`)
+        let next_abs = if b.has_g(91) {
             false
+        } else if b.has_g(90) {
+            true
         } else {
             is_abs
         };
-        let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30);
+        let next_plane = last_plane_mode(&b.g_codes).unwrap_or(plane_mode);
+        let next_comp = last_comp_mode(&b.g_codes).unwrap_or(comp_mode);
+        let next_smoothing = update_smoothing(smoothing_active, b);
+        let next_g68 = if b.has_g(69) {
+            false
+        } else if b.has_g(68) {
+            true
+        } else {
+            g68_active
+        };
+        let next_spindle = if b.has_m(5) {
+            false
+        } else if b.has_m(3) || b.has_m(4) || b.has_m(29) {
+            true
+        } else {
+            spindle_on
+        };
+        let next_tlc_base = if b.has_m(6) || b.has_g(49) {
+            false
+        } else if b.has_g(43) && b.h.unwrap_or(0) > 0 {
+            true
+        } else {
+            tlc_active
+        };
+        let next_canned_base = if b.has_g(80) {
+            false
+        } else if b.has_g(81) || b.has_g(82) || b.has_g(83) || b.has_g(84) {
+            true
+        } else {
+            canned_active
+        };
 
+        let is_end = b.has_m(30) || b.has_m(2);
+        let is_home = b.has_g(28) || b.has_g(53);
+        let is_non_motion = is_end
+            || is_home
+            || b.has_g(4)
+            || b.has_g(5)
+            || b.has_g(10)
+            || (b.has_g(43) && !b.has_xyz())
+            || b.has_g(52)
+            || b.has_g(65)
+            || b.has_g(68)
+            || b.has_g(69)
+            || b.has_m(0)
+            || b.has_m(1)
+            || b.has_m(6);
+
+        let is_canned_start =
+            !is_non_motion && (b.has_g(81) || b.has_g(82) || b.has_g(83) || b.has_g(84));
+        let is_canned_cont = !is_non_motion
+            && !is_canned_start
+            && !b.has_g(80)
+            && !b.has_motion_g()
+            && canned_active
+            && b.has_xyz();
+        let eff_motion = last_motion_mode(&b.g_codes).unwrap_or(motion);
+        let is_std_motion = !is_non_motion
+            && !is_canned_start
+            && !is_canned_cont
+            && b.has_xyz()
+            && matches!(
+                eff_motion,
+                MotionMode::Rapid | MotionMode::Linear | MotionMode::ArcCw | MotionMode::ArcCcw
+            );
+        let is_rapid = is_std_motion && eff_motion == MotionMode::Rapid;
+        let is_cut = is_std_motion
+            && matches!(
+                eff_motion,
+                MotionMode::Linear | MotionMode::ArcCw | MotionMode::ArcCcw
+            );
+        let is_tap_block = !is_non_motion && b.is_tap_cycle();
+        let is_arc_ij = !is_non_motion
+            && !is_canned_start
+            && !is_canned_cont
+            && matches!(eff_motion, MotionMode::ArcCw | MotionMode::ArcCcw)
+            && next_plane == PlaneMode::G17XY
+            && b.has_ij();
+        let is_arc_for_comp = b.has_g(2)
+            || b.has_g(3)
+            || (matches!(eff_motion, MotionMode::ArcCw | MotionMode::ArcCcw)
+                && (b.has_xyz() || b.has_ij()));
+
+        let (tx, ty, tz) = if next_abs {
+            (
+                b.x.unwrap_or(cur_x),
+                b.y.unwrap_or(cur_y),
+                b.z.unwrap_or(cur_z),
+            )
+        } else {
+            (
+                cur_x + b.x.unwrap_or(0),
+                cur_y + b.y.unwrap_or(0),
+                cur_z + b.z.unwrap_or(0),
+            )
+        };
+
+        // Compute post-step position & flags matching `stepMill3`
+        let (post_motion, post_tlc, post_canned, post_canned_z, post_canned_ret_z, post_z_home, post_x, post_y, post_z, post_deepest, post_ended) =
+            if is_end {
+                (eff_motion, next_tlc_base, next_canned_base, canned_z, canned_retract_z, z_at_home, cur_x, cur_y, cur_z, deepest_cut_z, true)
+            } else if is_home {
+                let z_home_p = if b.z.is_some() { true } else { z_at_home };
+                let cur_z_p = if b.z.is_some() { env.retract_z_um } else { cur_z };
+                (eff_motion, next_tlc_base, next_canned_base, canned_z, canned_retract_z, z_home_p, cur_x, cur_y, cur_z_p, deepest_cut_z, ended)
+            } else if b.has_m(6) {
+                (MotionMode::None, false, next_canned_base, canned_z, canned_retract_z, z_at_home, cur_x, cur_y, cur_z, deepest_cut_z, ended)
+            } else if is_canned_start {
+                let ret_z = if b.has_g(98) { cur_z } else { b.r.unwrap_or(cur_z) };
+                (eff_motion, next_tlc_base, true, tz, ret_z, false, tx, ty, ret_z, deepest_cut_z.min(tz), ended)
+            } else if is_canned_cont {
+                (eff_motion, next_tlc_base, true, canned_z, canned_retract_z, false, tx, ty, canned_retract_z, deepest_cut_z.min(canned_z), ended)
+            } else if is_std_motion {
+                let z_home_p = if b.z.is_some() { false } else { z_at_home };
+                let deepest_p = if is_cut { deepest_cut_z.min(tz) } else { deepest_cut_z };
+                (eff_motion, next_tlc_base, next_canned_base, canned_z, canned_retract_z, z_home_p, tx, ty, tz, deepest_p, ended)
+            } else {
+                (eff_motion, next_tlc_base, next_canned_base, canned_z, canned_retract_z, z_at_home, cur_x, cur_y, cur_z, deepest_cut_z, ended)
+            };
+
+        // 0b. Cutter comp, rigid tapping / smoothing exclusion, arc consistency/keep-out, holder clearance
+        if b.has_comp_g() && is_arc_for_comp {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ON_ARC_MOVE".into(),
+                message: "Cutter compensation G40/G41/G42 cannot be activated or cancelled on a circular arc (G02/G03).".into(),
+            });
+        }
+        if b.has_m(6) && (comp_mode != CompMode::OffG40 || next_comp != CompMode::OffG40) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                message: "Cutter compensation G41/G42 still active at tool change M06 (cancel with G40 first).".into(),
+            });
+        }
+        if is_end && next_comp != CompMode::OffG40 {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                message: "Cutter compensation G41/G42 still active at program end (cancel with G40 first).".into(),
+            });
+        }
+        if is_tap_block
+            && (smoothing_active
+                || next_smoothing
+                || comp_mode != CompMode::OffG40
+                || next_comp != CompMode::OffG40)
+        {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "TAPPING_MODAL_CONFLICT".into(),
+                message: "Rigid tapping (G84/G74/G284/G274) commanded while high-speed smoothing or G41/G42 cutter comp is active.".into(),
+            });
+        }
+
+        if is_arc_ij {
+            let i_off = b.i.unwrap_or(0);
+            let j_off = b.j.unwrap_or(0);
+            if !arc_consistent_int(cur_x, cur_y, tx, ty, i_off, j_off, ARC_CONSISTENCY_TOL_UM) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ARC_GEOMETRY_INCONSISTENT".into(),
+                    message: format!(
+                        "Arc G02/G03 geometry inconsistent: start ({cur_x},{cur_y}) -> end ({tx},{ty}) with I={i_off}, J={j_off} exceeds {ARC_CONSISTENCY_TOL_UM}um radial tolerance."
+                    ),
+                });
+            }
+            if let Some(ko) = find_arc_keep_out_collision(
+                &env.keep_outs,
+                cur_x,
+                cur_y,
+                cur_z,
+                tx,
+                ty,
+                tz,
+                i_off,
+                j_off,
+            ) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: format!("ARC_INTO_KEEPOUT_BOX({ko})"),
+                    message: format!(
+                        "Swept arc G02/G03 from ({cur_x}um,{cur_y}um,{cur_z}um) to ({tx}um,{ty}um,{tz}um) intersects keep-out box '{ko}'."
+                    ),
+                });
+            }
+        }
+
+        if env.holder_rad_um > 0 && env.flute_len_um > 0 {
+            if is_std_motion {
+                if let Some(ko) = find_holder_keep_out_collision(
+                    &env.keep_outs,
+                    post_x,
+                    post_y,
+                    post_z,
+                    env.holder_rad_um,
+                    env.flute_len_um,
+                ) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("HOLDER_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!(
+                            "Tool holder (R={}um above flute_len={}um) at motion ({post_x}um,{post_y}um,{post_z}um) clips keep-out box '{ko}'.",
+                            env.holder_rad_um, env.flute_len_um
+                        ),
+                    });
+                }
+            }
+            if is_canned_start {
+                if let Some(ko) = find_holder_keep_out_collision(
+                    &env.keep_outs,
+                    tx,
+                    ty,
+                    tz,
+                    env.holder_rad_um,
+                    env.flute_len_um,
+                ) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("HOLDER_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!(
+                            "Tool holder (R={}um above flute_len={}um) at canned cycle ({tx}um,{ty}um,{tz}um) clips keep-out box '{ko}'.",
+                            env.holder_rad_um, env.flute_len_um
+                        ),
+                    });
+                }
+            }
+            if is_canned_cont {
+                if let Some(ko) = find_holder_keep_out_collision(
+                    &env.keep_outs,
+                    post_x,
+                    post_y,
+                    canned_z,
+                    env.holder_rad_um,
+                    env.flute_len_um,
+                ) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("HOLDER_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!(
+                            "Tool holder (R={}um above flute_len={}um) at modal hole ({post_x}um,{post_y}um,{canned_z}um) clips keep-out box '{ko}'.",
+                            env.holder_rad_um, env.flute_len_um
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 1. Tool change M06 safety
         if b.has_m(6) {
-            if g68_active {
+            if g68_active || next_g68 {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "G68_ROTATION_LEAKED_ACROSS_M06".into(),
-                    message: "Tool change M06 commanded while G68 coordinate rotation is still active (missing G69)!".into(),
+                    message: "Coordinate rotation G68 active during tool change M06 (cancel with G69 before M06).".into(),
                 });
             }
             if !z_at_home {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "TOOL_CHANGE_WITHOUT_Z_HOME".into(),
-                    message: "Tool change M06 commanded without prior machine Z-home retract.".into(),
+                    message: "Tool change M06 commanded without preceding safe Z home retract (G91 G28 Z0 / G53 Z0).".into(),
                 });
             }
-            tlc_active = false;
-            spindle_on = false;
-            canned_active = false;
-            motion = MotionMode::None;
-            is_abs = next_abs;
-            continue;
         }
 
-        if b.has_m(30) || b.has_m(2) {
-            if g68_active {
+        // 2. Program end safety (M30 / M02)
+        if is_end {
+            if next_g68 {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "G68_ROTATION_ACTIVE_AT_M30".into(),
-                    message: "Program ended with G68 coordinate rotation still active (missing G69)!".into(),
+                    message: "Active G68 coordinate rotation was not cancelled with G69 before program end.".into(),
                 });
             }
-            if canned_active {
-                return Err(GateReject {
-                    line: b.line_no,
-                    code: "CANNED_CYCLE_ACTIVE_AT_END".into(),
-                    message: "Program ended with canned cycle still active (missing G80).".into(),
-                });
-            }
-            if spindle_on {
+            if next_spindle {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "SPINDLE_RUNNING_AT_PROGRAM_END".into(),
-                    message: "Program ended with spindle still running (missing M05).".into(),
+                    message: "Spindle was not stopped with M05 before program end.".into(),
                 });
             }
-            ended = true;
-            is_abs = next_abs;
-            continue;
-        }
-
-        if b.has_g(69) {
-            g68_active = false;
-        } else if b.has_g(68) {
-            g68_active = true;
-        }
-
-        if b.has_m(5) {
-            spindle_on = false;
-        } else if b.has_m(3) || b.has_m(4) {
-            spindle_on = true;
-        }
-
-        if b.has_g(49) {
-            tlc_active = false;
-        } else if b.has_g(43) {
-            tlc_active = true;
-        }
-
-        if is_home {
-            if b.z.is_some() || b.has_g(30) {
-                z_at_home = true;
-                cur_z = env.retract_z_um;
+            if post_canned {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_END".into(),
+                    message: "Canned cycle G81/G82/G83/G84 was not cancelled with G80 before program end.".into(),
+                });
             }
-            is_abs = next_abs;
-            continue;
         }
 
-        let next_motion = if b.has_g(80) {
-            MotionMode::CannedOff
-        } else if b.has_g(0) {
-            MotionMode::Rapid
-        } else if b.has_g(1) {
-            MotionMode::Linear
-        } else if b.has_g(2) {
-            MotionMode::ArcCw
-        } else if b.has_g(3) {
-            MotionMode::ArcCcw
-        } else {
-            motion
-        };
+        // 3. Canned cycle start & modal hole continuation checks
+        let is_any_canned = is_canned_start || is_canned_cont;
+        if is_any_canned {
+            if !next_abs {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "MOTION_IN_INCREMENTAL_G91".into(),
+                    message: "Canned cycle G81/G82/G83/G84 executed in incremental G91 mode (restore G90).".into(),
+                });
+            }
+            if !post_tlc {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CUTTING_WITHOUT_G43_TLC".into(),
+                    message: "Canned cycle G81/G82/G83/G84 executed without active G43 H.. tool length compensation.".into(),
+                });
+            }
+            if !next_spindle {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CUTTING_WITH_SPINDLE_STOPPED".into(),
+                    message: "Canned cycle G81/G82/G83/G84 executed while spindle is stopped.".into(),
+                });
+            }
+        }
+        if is_canned_start && (!env.bounds.contains(tx, ty, tz) || !env.bounds.contains(post_x, post_y, post_z)) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "AXIS_TRAVEL_LIMIT_EXCEEDED".into(),
+                message: format!("Canned cycle target ({tx}um, {ty}um, {tz}um) exceeds VMC axis travel limits."),
+            });
+        }
+        if is_canned_cont && (!env.bounds.contains(post_x, post_y, canned_z) || !env.bounds.contains(post_x, post_y, post_z)) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "AXIS_TRAVEL_LIMIT_EXCEEDED".into(),
+                message: format!("Modal canned hole target ({post_x}um, {post_y}um, {canned_z}um) exceeds VMC axis travel limits."),
+            });
+        }
 
-        let is_modal_canned_cont = canned_active && !b.has_g(80) && b.has_xy();
-        let is_canned = b.is_canned_cycle() || is_modal_canned_cont;
-
-        if !b.has_g(68) && !b.has_g(69) && !b.has_g(65) && (b.has_xyz() || is_canned) {
-            let nx = b.x.unwrap_or(cur_x);
-            let ny = b.y.unwrap_or(cur_y);
-            let nz = if is_canned {
-                b.r.unwrap_or(cur_z)
-            } else {
-                b.z.unwrap_or(cur_z)
-            };
-
-            if !env.bounds.contains(nx, ny, nz) {
+        // 4. Standard motion (G00 / G01 / G02 / G03)
+        if is_std_motion {
+            if !next_abs {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "MOTION_IN_INCREMENTAL_G91".into(),
+                    message: "Motion executed in incremental G91 mode (restore G90 after G28).".into(),
+                });
+            }
+            if !env.bounds.contains(post_x, post_y, post_z) {
                 return Err(GateReject {
                     line: b.line_no,
                     code: "AXIS_TRAVEL_LIMIT_EXCEEDED".into(),
-                    message: format!("Mill3 target (X={nx}um, Y={ny}um, Z={nz}um) exceeds machine travel bounds."),
+                    message: format!("Motion target ({post_x}um, {post_y}um, {post_z}um) exceeds VMC axis travel limits."),
                 });
             }
-
-            let is_cut = is_canned
-                || matches!(
-                    next_motion,
-                    MotionMode::Linear | MotionMode::ArcCw | MotionMode::ArcCcw
-                );
-
             if is_cut {
-                if !next_abs {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: "MOTION_IN_INCREMENTAL_G91".into(),
-                        message: "Cutting move commanded in G91 incremental mode instead of G90 absolute.".into(),
-                    });
-                }
-                if !tlc_active {
+                if !post_tlc {
                     return Err(GateReject {
                         line: b.line_no,
                         code: "CUTTING_WITHOUT_G43_TLC".into(),
-                        message: "Cutting move commanded without active G43 tool-length compensation.".into(),
+                        message: "Cutting move executed without active G43 H.. tool length compensation.".into(),
                     });
                 }
-                if !spindle_on {
+                if !next_spindle {
                     return Err(GateReject {
                         line: b.line_no,
                         code: "CUTTING_WITH_SPINDLE_STOPPED".into(),
-                        message: "Cutting move commanded while spindle is stopped.".into(),
-                    });
-                }
-            } else if next_motion == MotionMode::Rapid && b.has_xyz() {
-                if cur_z <= env.vise_z_um || nz <= env.vise_z_um {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: "RAPID_INTO_VISE_FLOOR".into(),
-                        message: format!(
-                            "Rapid G00 segment Z={cur_z}->{nz}um enters vise/table floor (Z <= {}um).",
-                            env.vise_z_um
-                        ),
-                    });
-                }
-                if let Some(ko) = find_segment_keep_out_collision(
-                    &env.keep_outs,
-                    cur_x,
-                    cur_y,
-                    cur_z,
-                    nx,
-                    ny,
-                    nz,
-                ) {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
-                        message: format!(
-                            "Rapid G00 3D segment ({cur_x}um, {cur_y}um, {cur_z}um) -> ({nx}um, {ny}um, {nz}um) intersects keep-out box '{ko}'."
-                        ),
-                    });
-                }
-                if b.has_xy() && !z_at_home && cur_z < env.clearance_z_um - env.plunge_margin_z_um && nz < env.clearance_z_um {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: "RAPID_LATERAL_BELOW_CLEARANCE".into(),
-                        message: format!(
-                            "Lateral rapid G00 at curZ={cur_z}um -> nextZ={nz}um below clearance ({}um).",
-                            env.clearance_z_um
-                        ),
+                        message: "Cutting move executed while spindle is stopped.".into(),
                     });
                 }
             }
+        }
 
-            cur_x = nx;
-            cur_y = ny;
-            cur_z = nz;
-            if is_canned || b.z.is_some() {
-                z_at_home = false;
+        // 5. Swept-path 3D rapid G00 safety
+        if is_rapid {
+            if cur_z <= env.vise_z_um || post_z <= env.vise_z_um {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "RAPID_INTO_VISE_FLOOR".into(),
+                    message: format!(
+                        "Rapid G00 segment Z={cur_z}->{post_z}um enters vise/table keep-out floor (Z <= {}um).",
+                        env.vise_z_um
+                    ),
+                });
+            }
+            if let Some(ko) = find_segment_keep_out_collision(
+                &env.keep_outs,
+                cur_x,
+                cur_y,
+                cur_z,
+                post_x,
+                post_y,
+                post_z,
+            ) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                    message: format!(
+                        "Rapid G00 3D segment ({cur_x}um, {cur_y}um, {cur_z}um) -> ({post_x}um, {post_y}um, {post_z}um) intersects keep-out box '{ko}'."
+                    ),
+                });
+            }
+            let lateral_move = post_x != cur_x || post_y != cur_y;
+            if lateral_move && (cur_z < env.clearance_z_um || post_z < env.clearance_z_um) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "RAPID_LATERAL_BELOW_CLEARANCE".into(),
+                    message: format!(
+                        "Lateral rapid G00 XY traverse below clearance plane Z={}um (Z={cur_z}->{post_z}um).",
+                        env.clearance_z_um
+                    ),
+                });
+            }
+            if post_z < cur_z && post_z < deepest_cut_z + env.plunge_margin_z_um {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                    message: format!(
+                        "Rapid G00 plunges to Z={post_z}um below cleared depth + margin ({}um).",
+                        deepest_cut_z + env.plunge_margin_z_um
+                    ),
+                });
             }
         }
 
-        if b.has_g(80) {
-            canned_active = false;
-        } else if b.is_canned_cycle() {
-            canned_active = true;
-        }
-        motion = next_motion;
+        // Commit state transition
+        motion = post_motion;
         is_abs = next_abs;
+        plane_mode = next_plane;
+        comp_mode = next_comp;
+        smoothing_active = next_smoothing;
+        spindle_on = next_spindle;
+        tlc_active = post_tlc;
+        g68_active = next_g68;
+        canned_active = post_canned;
+        canned_z = post_canned_z;
+        canned_retract_z = post_canned_ret_z;
+        z_at_home = post_z_home;
+        cur_x = post_x;
+        cur_y = post_y;
+        cur_z = post_z;
+        deepest_cut_z = post_deepest;
+        ended = post_ended;
     }
 
     if !ended {
@@ -2112,6 +2679,9 @@ fn check_mill5_wasm(env: &Mill5Envelope, gcode: &str) -> Result<usize, GateRejec
     let d = env.dialect;
     let mut motion = MotionMode::None;
     let mut is_abs = true;
+    let mut plane_mode = PlaneMode::G17XY;
+    let mut comp_mode = CompMode::OffG40;
+    let mut smoothing_active = false;
     let mut spindle_on = false;
     let mut tlc_active = false;
     let mut twp_active = false;
@@ -2176,6 +2746,9 @@ fn check_mill5_wasm(env: &Mill5Envelope, gcode: &str) -> Result<usize, GateRejec
         } else {
             is_abs
         };
+        let next_plane = last_plane_mode(&b.g_codes).unwrap_or(plane_mode);
+        let next_comp = last_comp_mode(&b.g_codes).unwrap_or(comp_mode);
+        let next_smoothing = update_smoothing(smoothing_active, b);
         let nx = b.x.unwrap_or(cur_x);
         let ny = b.y.unwrap_or(cur_y);
         let nz = b.z.unwrap_or(cur_z);
@@ -2528,8 +3101,123 @@ fn check_mill5_wasm(env: &Mill5Envelope, gcode: &str) -> Result<usize, GateRejec
             }
         }
 
+        // 6d. 5-axis G17 I/J arc consistency & swept-arc keep-out guard
+        let is_arc_ij = !is_home
+            && !b.is_twp_on_m5()
+            && !b.is_twp_off_m5()
+            && !b.has_m(6)
+            && !is_prog_end
+            && !b.has_g_sub(53, 1)
+            && !b.is_canned_cycle()
+            && !b.siemens_cycle
+            && matches!(next_motion, MotionMode::ArcCw | MotionMode::ArcCcw)
+            && next_plane == PlaneMode::G17XY
+            && b.has_ij();
+        if is_arc_ij {
+            let i_off = b.i.unwrap_or(0);
+            let j_off = b.j.unwrap_or(0);
+            if !arc_consistent_int(cur_x, cur_y, nx, ny, i_off, j_off, ARC_CONSISTENCY_TOL_UM) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ARC_GEOMETRY_INCONSISTENT".into(),
+                    message: format!(
+                        "5-axis G02/G03 arc geometry inconsistent: ({cur_x},{cur_y}) -> ({nx},{ny}) with I={i_off}, J={j_off} exceeds {ARC_CONSISTENCY_TOL_UM}um radial tolerance."
+                    ),
+                });
+            }
+            if !twp_active {
+                if let Some(ko) = find_arc_keep_out_collision(
+                    &env.keep_outs,
+                    cur_x,
+                    cur_y,
+                    cur_z,
+                    nx,
+                    ny,
+                    nz,
+                    i_off,
+                    j_off,
+                ) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("ARC_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!(
+                            "5-axis swept arc G02/G03 ({cur_x}um,{cur_y}um,{cur_z}um) -> ({nx}um,{ny}um,{nz}um) intersects keep-out box '{ko}'."
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 6e. 5-axis cutter comp & rigid tapping / smoothing exclusion guard
+        let is_arc_for_comp = b.has_g(2)
+            || b.has_g(3)
+            || (matches!(next_motion, MotionMode::ArcCw | MotionMode::ArcCcw)
+                && (b.has_xyz() || b.has_ij()));
+        if b.has_comp_g() && is_arc_for_comp {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ON_ARC_MOVE".into(),
+                message: "Cutter compensation G40/G41/G42 cannot be activated or cancelled on a circular arc (G02/G03).".into(),
+            });
+        }
+        if b.has_m(6) && (comp_mode != CompMode::OffG40 || next_comp != CompMode::OffG40) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                message: "Cutter compensation G41/G42 still active at 5-axis tool change M06 (cancel with G40 first).".into(),
+            });
+        }
+        if is_prog_end && (comp_mode != CompMode::OffG40 || next_comp != CompMode::OffG40) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                message: "Cutter compensation G41/G42 still active at 5-axis program end (cancel with G40 first).".into(),
+            });
+        }
+        if b.is_tap_cycle()
+            && (smoothing_active
+                || next_smoothing
+                || comp_mode != CompMode::OffG40
+                || next_comp != CompMode::OffG40)
+        {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "TAPPING_MODAL_CONFLICT".into(),
+                message: "5-axis rigid tapping (G84/G74/G284/G274/CYCLE84) commanded while high-speed smoothing or G41/G42 cutter comp is active.".into(),
+            });
+        }
+
+        // 6f. 5-axis stepped tool-assembly holder keep-out guard
+        if env.holder_rad_um > 0
+            && env.flute_len_um > 0
+            && !twp_active
+            && is_motion
+            && (b.has_xyz() || b.is_canned_cycle())
+        {
+            if let Some(ko) = find_holder_keep_out_collision(
+                &env.keep_outs,
+                nx,
+                ny,
+                nz,
+                env.holder_rad_um,
+                env.flute_len_um,
+            ) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: format!("HOLDER_INTO_KEEPOUT_BOX({ko})"),
+                    message: format!(
+                        "5-axis tool holder (R={}um above flute_len={}um) at ({nx}um,{ny}um,{nz}um) clips keep-out box '{ko}'.",
+                        env.holder_rad_um, env.flute_len_um
+                    ),
+                });
+            }
+        }
+
         // State transitions (exact match to Lean `stepMill5`)
         is_abs = next_abs;
+        plane_mode = next_plane;
+        comp_mode = next_comp;
+        smoothing_active = next_smoothing;
         if b.has_g(93) {
             g93_active = true;
         } else if b.has_g(94) {
@@ -2617,6 +3305,7 @@ fn check_millturn_wasm(env: &MillTurnEnvelope, gcode: &str) -> Result<usize, Gat
     let mut mode = MtMode::Turning;
     let mut work_spindle = SpindleSide::Main;
     let mut motion = MotionMode::None;
+    let mut plane_mode = PlaneMode::G18XZ;
     let mut turn_spindle_on = false;
     let mut live_spindle_on = false;
     let mut css_active = false;
@@ -2996,8 +3685,42 @@ fn check_millturn_wasm(env: &MillTurnEnvelope, gcode: &str) -> Result<usize, Gat
             }
         }
 
+        let next_plane = last_plane_mode(&b.g_codes).unwrap_or(plane_mode);
+
+        // 6. Mill-turn C-axis milling G17 I/J arc consistency guard
+        let is_caxis_arc_ij = !is_home
+            && !twp_on
+            && !twp_off
+            && !b.has_m(6)
+            && !is_prog_end
+            && !b.has_g_sub(53, 1)
+            && !b.has_g(65)
+            && !is_sub_w_only
+            && !b.has_g(50)
+            && mode == MtMode::CAxisMill
+            && !polar_active
+            && matches!(next_motion, MotionMode::ArcCw | MotionMode::ArcCcw)
+            && next_plane == PlaneMode::G17XY
+            && b.has_ij();
+        if is_caxis_arc_ij {
+            let nx = b.x.unwrap_or(cur_x);
+            let ny = b.y.unwrap_or(cur_y);
+            let i_off = b.i.unwrap_or(0);
+            let j_off = b.j.unwrap_or(0);
+            if !arc_consistent_int(cur_x, cur_y, nx, ny, i_off, j_off, ARC_CONSISTENCY_TOL_UM) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ARC_GEOMETRY_INCONSISTENT".into(),
+                    message: format!(
+                        "Mill-turn C-axis G17 arc geometry inconsistent: ({cur_x},{cur_y}) -> ({nx},{ny}) with I={i_off}, J={j_off} exceeds {ARC_CONSISTENCY_TOL_UM}um radial tolerance."
+                    ),
+                });
+            }
+        }
+
         // State updates (exact match to Lean `stepMillTurn`)
         mode = next_mode;
+        plane_mode = next_plane;
         work_spindle = match d {
             MillTurnDialectKind::OkumaMultus => {
                 if b.has_g(141) {
@@ -3831,6 +4554,263 @@ mod tests {
                 assert!(!lean_report.ok, "Lean kernel should reject {expected_code}");
                 assert_eq!(lean_report.failures[0].code, expected_code);
             }
+        }
+    }
+
+    #[test]
+    fn new_six_safety_gates_parity_between_wasm_and_lean4() {
+        let mill3_src = load_example("examples/large_plate_strap_g68_mill3.cnc");
+        let mill5_src = load_example("examples/impeller_hub_tube_mill5.cnc");
+        let millturn_src = load_example("examples/drive_hub_integrex_i200st.cnc");
+
+        // 1. ARC_GEOMETRY_INCONSISTENT (Mill3: rStart=10mm, rEnd=15mm)
+        let mill3_bad_arc = concat!(
+            "%\nO4001\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS6000 M03\n",
+            "G00 X10. Y0.\nG43 H1 Z5.\n",
+            "G01 Z-2. F200.\n",
+            "G02 X0. Y15. I-10. J0. F400.\n",
+            "G00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        )
+        .to_string();
+
+        // 2. ARC_INTO_KEEPOUT_BOX(left_strap) (Mill3: left_strap is X=[-132,-104], Y=[-22,22], Z=[0,16])
+        // Arc centered at (-118, 0) with R=20mm at Z=10mm sweeps right through left_strap!
+        let mill3_arc_clamp = concat!(
+            "%\nO4002\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS6000 M03\n",
+            "G00 X-138. Y0.\nG43 H1 Z10.\n",
+            "G02 X-98. Y0. I20. J0. F400.\n",
+            "G00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        )
+        .to_string();
+
+        // 3. COMP_ON_ARC_MOVE (Mill3: activating G41 directly on G02 arc)
+        let mill3_comp_on_arc = concat!(
+            "%\nO4003\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS6000 M03\n",
+            "G00 X10. Y0.\nG43 H1 Z5.\n",
+            "G01 Z-2. F200.\n",
+            "G41 D1 G02 X0. Y10. I-10. J0. F400.\n",
+            "G40\nG00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        )
+        .to_string();
+
+        // 4. COMP_ACTIVE_AT_TOOL_CHANGE_OR_END (Mill3: G41 active at M30 without G40)
+        let mill3_comp_leak_end = concat!(
+            "%\nO4004\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS6000 M03\n",
+            "G00 X10. Y0.\nG43 H1 Z5.\n",
+            "G41 D1 G01 X20. Y0. F400.\n",
+            "G00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        )
+        .to_string();
+
+        // 5. TAPPING_MODAL_CONFLICT (Mill3: G84 rigid tap while G05.1 Q1 smoothing is active)
+        let mill3_tap_smooth = concat!(
+            "%\nO4005\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS600 M03\n",
+            "G05.1 Q1\n",
+            "G00 X10. Y10.\nG43 H1 Z10.\n",
+            "M29 S600\n",
+            "G84 X10. Y10. Z-15. R3. F600.\n",
+            "G80\nG05.1 Q0\nG00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        )
+        .to_string();
+
+        // 5b. TAPPING_MODAL_CONFLICT (Mill5 Siemens 840D: CYCLE84 under CYCLE832)
+        let mill5_siemens_tap = concat!(
+            "%_N_TEST_MPF\n",
+            "G90 G17 G71 G40 G80\n",
+            "SUPA G00 Z0.\n",
+            "T=\"TAP_M6\"\nM06\nD1\nG54\nS600 M03\n",
+            "CYCLE832(0.01,11211)\n",
+            "G00 X10. Y10. Z10.\n",
+            "CYCLE84(10.,0.,2.,-15.,0.,0.,3,,1.,0.,600.,600.)\n",
+            "CYCLE832()\n",
+            "M05\nSUPA G00 Z0.\nM30\n"
+        )
+        .to_string();
+
+        // 1b. ARC_GEOMETRY_INCONSISTENT (MillTurn C-axis G17 I/J arc)
+        let millturn_bad_arc = concat!(
+            "%\nO6009\n",
+            "M200\n",
+            "G17 G90\n",
+            "M203 S4000\n",
+            "G00 X10. Y0. Z10.\n",
+            "G02 X0. Y15. I-10. J0. F300.\n",
+            "M205\n",
+            "M202\n",
+            "M30\n%\n"
+        )
+        .to_string();
+
+        let cases = [
+            (&mill3_src, None, mill3_bad_arc, "ARC_GEOMETRY_INCONSISTENT"),
+            (&mill3_src, None, mill3_arc_clamp, "ARC_INTO_KEEPOUT_BOX(left_strap)"),
+            (&mill3_src, None, mill3_comp_on_arc, "COMP_ON_ARC_MOVE"),
+            (&mill3_src, None, mill3_comp_leak_end, "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END"),
+            (&mill3_src, None, mill3_tap_smooth, "TAPPING_MODAL_CONFLICT"),
+            (&mill5_src, Some("siemens_840d"), mill5_siemens_tap, "TAPPING_MODAL_CONFLICT"),
+            (&millturn_src, None, millturn_bad_arc, "ARC_GEOMETRY_INCONSISTENT"),
+        ];
+
+        for (src, ctrl, gcode, expected_code) in cases {
+            let req = CertifyRequest {
+                source: src.clone(),
+                controller: ctrl.map(str::to_string),
+                tooling_map: None,
+                tool_offsets: None,
+                program_number: None,
+                optimize_tool_changes: None,
+                resolution: None,
+                mill3_post: None,
+                lathe_post: None,
+                has_probe: None,
+                pickup_mode: None,
+                gcode_override: Some(GcodeOverride::Single(gcode)),
+            };
+            let wasm_report = certify_program(
+                &req,
+                &CertifyExecOptions {
+                    force_wasm_engine: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !wasm_report.ok,
+                "WASM gate should reject {expected_code}, got certified"
+            );
+            assert_eq!(
+                wasm_report.failures[0].code, expected_code,
+                "WASM mismatch for {expected_code}"
+            );
+
+            if resolve_certifier_bin(None).is_some() {
+                let lean_report = certify_program(&req, &CertifyExecOptions::default());
+                assert_eq!(lean_report.engine, ENGINE_LEAN4);
+                assert!(
+                    !lean_report.ok,
+                    "Lean kernel should reject {expected_code}, got certified"
+                );
+                assert_eq!(
+                    lean_report.failures[0].code, expected_code,
+                    "Lean mismatch for {expected_code}"
+                );
+                assert_eq!(
+                    wasm_report.failures[0].line, lean_report.failures[0].line,
+                    "Line number parity mismatch for {expected_code}"
+                );
+            }
+        }
+
+        // 6. HOLDER_INTO_KEEPOUT_BOX(clamp) — direct Mill3 & Mill5 parity test with holder_dia=40mm, flute_len=20mm
+        // Clamp box: X=[20,40], Y=[-10,10], Z=[0,25].
+        // Tool tip at (8, 0, -5): flute clears clamp laterally (8 < 20),
+        // but holder bottom = -5 + 20 = 15 <= 25 AND closest XY distance = 12mm <= holderRad 20mm -> CLIPS!
+        let holder_crash_mill3 = concat!(
+            "%\nO4006\n",
+            "G90 G17 G21 G40 G49 G80\n",
+            "G91 G28 Z0.\nG90\n",
+            "T1 M06\nG54\nS6000 M03\n",
+            "G00 X8. Y0.\nG43 H1 Z10.\n",
+            "G01 Z-5. F200.\n",
+            "G00 Z35.\nM05\nG91 G28 Z0.\nG90\nM30\n%\n"
+        );
+        let mill3_env = Mill3Envelope {
+            bounds: AxisBoundsUm {
+                x_min: -400_000,
+                x_max: 400_000,
+                y_min: -250_000,
+                y_max: 250_000,
+                z_min: -300_000,
+                z_max: 300_000,
+            },
+            retract_z_um: 35_000,
+            clearance_z_um: 2_000,
+            plunge_margin_z_um: 500,
+            vise_z_um: -50_000,
+            keep_outs: vec![KeepOutBoxUm {
+                name: "clamp".into(),
+                x_min: 20_000,
+                x_max: 40_000,
+                y_min: -10_000,
+                y_max: 10_000,
+                z_min: 0,
+                z_max: 25_000,
+            }],
+            holder_rad_um: 20_000,
+            flute_len_um: 20_000,
+        };
+        let wasm_holder_err = check_mill3_wasm(&mill3_env, holder_crash_mill3).unwrap_err();
+        assert_eq!(wasm_holder_err.code, "HOLDER_INTO_KEEPOUT_BOX(clamp)");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bin) = resolve_certifier_bin(None) {
+            let (ok, stdout, stderr) =
+                invoke_lean4_raw(&bin, "mill3", &mill3_env.to_cli_args(), holder_crash_mill3)
+                    .unwrap();
+            assert!(!ok, "Lean kernel should reject holder collision");
+            let lean_fail = parse_lean4_failure("setup_1", &stdout, &stderr, holder_crash_mill3);
+            assert_eq!(lean_fail.code, "HOLDER_INTO_KEEPOUT_BOX(clamp)");
+            assert_eq!(lean_fail.line, wasm_holder_err.line);
+        }
+
+        // Mill5 holder collision parity test
+        let mill5_env = Mill5Envelope {
+            dialect: Mill5DialectKind::FanucIso,
+            bounds: AxisBoundsUm {
+                x_min: -2_000_000,
+                x_max: 2_000_000,
+                y_min: -2_000_000,
+                y_max: 2_000_000,
+                z_min: -1_000_000,
+                z_max: 1_000_000,
+            },
+            rot_bounds: RotaryBoundsMdeg {
+                a_min: -120_000,
+                a_max: 120_000,
+                b_min: -120_000,
+                b_max: 120_000,
+                c_min: -360_000,
+                c_max: 360_000,
+            },
+            retract_z_um: 35_000,
+            clearance_z_um: 2_000,
+            safe_rotary_z_um: 15_000,
+            plunge_margin_z_um: 500,
+            vise_floor_z_um: -100_000,
+            keep_outs: mill3_env.keep_outs.clone(),
+            max_simul_rotary_step_mdeg: 45_000,
+            singularity_pole_band_mdeg: 5_000,
+            max_pole_c_step_mdeg: 15_000,
+            clearance_sphere_rad_um: 0,
+            holder_rad_um: 20_000,
+            flute_len_um: 20_000,
+        };
+        let wasm_m5_holder_err = check_mill5_wasm(&mill5_env, holder_crash_mill3).unwrap_err();
+        assert_eq!(wasm_m5_holder_err.code, "HOLDER_INTO_KEEPOUT_BOX(clamp)");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bin) = resolve_certifier_bin(None) {
+            let (ok, stdout, stderr) =
+                invoke_lean4_raw(&bin, "mill5", &mill5_env.to_cli_args(), holder_crash_mill3)
+                    .unwrap();
+            assert!(!ok, "Lean kernel should reject mill5 holder collision");
+            let lean_fail = parse_lean4_failure("setup_1", &stdout, &stderr, holder_crash_mill3);
+            assert_eq!(lean_fail.code, "HOLDER_INTO_KEEPOUT_BOX(clamp)");
+            assert_eq!(lean_fail.line, wasm_m5_holder_err.line);
         }
     }
 }
