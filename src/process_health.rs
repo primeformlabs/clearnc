@@ -905,7 +905,9 @@ fn evaluate_lathe_op(
         let mut rmax = (1000.0 * vc_opt_max) / (PI * ref_dia.max(1.0));
         rmax = rmax.min(max_rpm);
         if rmin > rmax * 0.85 {
-            rmin = (rmax * 0.55).max(80.0);
+            // Never above rmax: a low `max_spindle` (e.g. 250 rpm) would otherwise invert the
+            // window and make the preset builder's `clamp(min, max)` panic.
+            rmin = (rmax * 0.55).max(80.0).min(rmax);
         }
         (round_rpm(rmin), round_rpm(rmax))
     } else {
@@ -1413,7 +1415,9 @@ fn evaluate_milling_op(
         rmax = rmax.min(max_rpm);
         if rmin > rmax * 0.80 {
             // Small cutter on standard VMC spindle ceiling — don't falsely mark "too slow"
-            rmin = (rmax * 0.55).max(300.0);
+            // Never above rmax: a low `max_spindle` (e.g. 250 rpm) would otherwise invert the
+            // window and make the preset builder's `clamp(min, max)` panic.
+            rmin = (rmax * 0.55).max(300.0).min(rmax);
         }
         (round_rpm(rmin), round_rpm(rmax))
     } else {

@@ -244,6 +244,9 @@ fn optimize_setup_ops(ops: &[FlatOp], prog: &ExpandedProgram) -> Vec<FlatOp> {
 struct OpMeta {
     tool: Option<String>,
     hole_pts: HashSet<(i64, i64)>,
+    /// Work plane the hole points are expressed in (rounded A/B/C and origin), so that two
+    /// tilted faces with the same local XY are not treated as the same hole.
+    plane: Option<[i64; 6]>,
     contours: HashSet<String>,
     profile: Option<String>,
     side: Option<String>,
@@ -254,6 +257,8 @@ struct OpMeta {
 fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
     let tool = op_tool(op).map(str::to_string);
 
+    // Holes are tracked for every flavor that mills: a 5-axis or mill-turn work plane needs
+    // spot_drill -> drill -> tap kept in order just like a 3-axis setup.
     let mut hole_pts = HashSet::new();
     if matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis" | "mill_turn")
         && matches!(
@@ -311,15 +316,36 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
         .and_then(EvalVal::as_qty)
         .map(|q| q.value);
 
+    let plane = op.work_plane.as_ref().map(|wp| {
+        [
+            wp.tilt_a_deg,
+            wp.tilt_b_deg,
+            wp.rotate_c_deg,
+            wp.origin_mm[0],
+            wp.origin_mm[1],
+            wp.origin_mm[2],
+        ]
+        .map(|v| (v * 100.0).round() as i64)
+    });
+
     OpMeta {
         tool,
         hole_pts,
+        plane,
         contours,
         profile,
         side,
         line_path_key,
         z_top_mm,
     }
+}
+
+/// True when both ops touch at least one common hole on the same work plane.
+fn shares_hole(ma: &OpMeta, mb: &OpMeta) -> bool {
+    ma.plane == mb.plane
+        && !ma.hole_pts.is_empty()
+        && !mb.hole_pts.is_empty()
+        && !ma.hole_pts.is_disjoint(&mb.hole_pts)
 }
 
 fn has_dependency(
@@ -340,7 +366,7 @@ fn has_dependency(
         }
         // Within the same un-macroed step & same transform instance (e.g. apply grid { drill; tap }
         // or step { rest_pocket; profile_inside; profile_outside }), preserve order if same feature or hole.
-        if !ma.hole_pts.is_empty() && !mb.hole_pts.is_empty() && !ma.hole_pts.is_disjoint(&mb.hole_pts) {
+        if shares_hole(ma, mb) {
             return true;
         }
         if !ma.contours.is_empty() && !mb.contours.is_empty() && !ma.contours.is_disjoint(&mb.contours) {
@@ -352,12 +378,15 @@ fn has_dependency(
         }
     }
 
+    // Milling rules apply to every flavor with a milling spindle (3-axis, 5-axis work planes and
+    // mill-turn live tooling); turning rules apply to lathe and mill-turn. Mill-turn needs both.
     let is_mill_flavor = matches!(flavor, "mill_3axis" | "mill_5axis" | "mill_turn");
     let is_lathe_flavor = matches!(flavor, "lathe" | "mill_turn");
 
     if is_mill_flavor {
-        // 2a. Shared hole XY coordinate (e.g. spot_drill -> drill -> countersink/ream/bore/tap)
-        if !ma.hole_pts.is_empty() && !mb.hole_pts.is_empty() && !ma.hole_pts.is_disjoint(&mb.hole_pts) {
+        // 2a. Shared hole XY coordinate on the same work plane
+        //     (e.g. spot_drill -> drill -> countersink/ream/bore/tap/thread_mill)
+        if shares_hole(ma, mb) {
             return true;
         }
         // 2b. Shared named contour/boundary/island (e.g. pocket -> rest_pocket -> profile_* -> edge_break)
@@ -393,7 +422,6 @@ fn has_dependency(
             }
         }
     }
-
     if is_lathe_flavor {
         // 3a. Shared lathe profile (turn_rough -> turn_finish, bore_rough -> bore_finish)
         if let (Some(pa), Some(pb)) = (&ma.profile, &mb.profile) {

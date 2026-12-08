@@ -492,6 +492,30 @@ pub fn post_lathe_setups(
 }
 
 /// Legacy golden-locked Syntec 22TA & Fanuc ISO lathe post-processor.
+/// The line written before every lathe setup after the first: an `M00` (or the `M01` / no stop
+/// the setup asked for with `pause:`) that tells the operator what to do with the part.
+/// Every controller gets one; a re-chucked part must never run on without a stop.
+fn inter_setup_stop(setup: &crate::motion::SetupMotion, semicolon_comments: bool) -> String {
+    let action = if setup.g52_shift.is_some() {
+        "CONTINUE ON REMAINING STOCK"
+    } else if setup.flipped {
+        "FLIP WORKPIECE"
+    } else {
+        "RELOAD WORKPIECE"
+    };
+    let text = format!("{action} FOR SETUP {}: {}", setup.index, comment(&setup.title));
+    let (stop, text) = match setup.setup_pause.as_deref() {
+        Some("none") => ("", text),
+        Some("m01") => ("M01 ", format!("OPTIONAL STOP - {text}")),
+        _ => ("M00 ", text),
+    };
+    if semicolon_comments {
+        format!("{stop}; {text}")
+    } else {
+        format!("{stop}({text})")
+    }
+}
+
 fn post_lathe_iso(
     plan: &MotionPlan,
     controller: &str,
@@ -526,37 +550,7 @@ fn post_lathe_iso(
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
             }
-            if setup.g52_shift.is_some() || setup.setup_pause.is_some() {
-                match setup.setup_pause.as_deref() {
-                    Some("none") => {
-                        lines.push(format!(
-                            "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                    Some("m01") => {
-                        lines.push(format!(
-                            "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                    _ => {
-                        lines.push(format!(
-                            "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                }
-            } else {
-                lines.push(format!(
-                    "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
-                    setup.index,
-                    comment(&setup.title)
-                ));
-            }
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -999,30 +993,8 @@ fn post_lathe_haas(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -1420,30 +1392,8 @@ fn post_lathe_siemens(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 ; OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 ; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, true));
         }
         lines.push(format!("; SETUP {}: {}", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -1806,30 +1756,8 @@ fn post_lathe_okuma(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
