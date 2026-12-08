@@ -1022,11 +1022,28 @@ pub fn emit_od_rough_cleanup_pass(
             return false;
         }
 
-        // Collect all critical Z samples (vertices + offset shifts + 0.5mm interior grid).
-        let mut zs: Vec<f64> = Vec::with_capacity(poly.len() * 3 + 64);
+        // Right/neutral-hand Tip-3 circular insert nose trailing edge extends `2 * nose_rad` in +Z
+        // (symmetrically in -Z for left-hand tools); include it in both Z sampling and window lift.
+        let nose_z_right = p
+            .tool_env
+            .filter(|e| e.hand != TurningHand::Left)
+            .map_or(0.0, |e| 2.0 * e.nose_rad_mm);
+        let nose_z_left = p
+            .tool_env
+            .filter(|e| e.hand == TurningHand::Left)
+            .map_or(0.0, |e| 2.0 * e.nose_rad_mm);
+
+        // Collect all critical Z samples (vertices + offset/nose shifts + 0.5mm interior grid).
+        let mut zs: Vec<f64> = Vec::with_capacity(poly.len() * 5 + 64);
         for pt in &poly {
-            for cand in [pt.z + eff_z_off, pt.z, pt.z - eff_z_off] {
-                if cand >= z_min - 1e-5 && cand <= z_max + eff_z_off + 1e-5 {
+            for cand in [
+                pt.z + eff_z_off + nose_z_left,
+                pt.z + eff_z_off,
+                pt.z,
+                pt.z - eff_z_off,
+                pt.z - eff_z_off - nose_z_right,
+            ] {
+                if cand >= z_min - 1e-5 && cand <= z_max + eff_z_off + nose_z_left + 1e-5 {
                     zs.push(cand.max(z_min));
                 }
             }
@@ -1039,10 +1056,15 @@ pub fn emit_od_rough_cleanup_pass(
         zs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         zs.dedup_by(|a, b| (*a - *b).abs() < 0.02);
 
+        let dense_pts: Vec<P> = segs.iter().flat_map(sample_seg_pts).collect();
         let mut pts: Vec<(f64, f64)> = Vec::with_capacity(zs.len());
         for &z in &zs {
-            let Some(base_r) = poly_extreme_r_in_z_window(&poly, z - eff_z_off, z + eff_z_off, true)
-            else {
+            let Some(base_r) = poly_extreme_r_in_z_window(
+                &poly,
+                z - eff_z_off - nose_z_left,
+                z + eff_z_off + nose_z_right,
+                true,
+            ) else {
                 continue;
             };
             let mut r = base_r + eff_r_off;
@@ -1052,7 +1074,7 @@ pub fn emit_od_rough_cleanup_pass(
                 if env.hand != TurningHand::Left {
                     let trail_tan = env.trailing_clearance_deg.clamp(1.0, 89.0).to_radians().tan();
                     let nose_z = 2.0 * env.nose_rad_mm;
-                    for up in &poly {
+                    for up in &dense_pts {
                         if up.z >= z - 1e-3 && up.r > r + 1e-4 {
                             let dz_up = up.z - z;
                             if dz_up < eff_z_off + nose_z {
