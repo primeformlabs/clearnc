@@ -124,7 +124,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut at_z_home = true;
         let mut last_spindle_rpm: Option<f64> = None;
         let mut last_coolant: Option<String> = None;
-        let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Tracks `(leave_w_mm, z_bot_mm)` of completed `profile_outside` passes per contour
+        // so sequential radial roughing passes step strictly monotonically inward and never
+        // jump back outside an already-cleared allowance.
+        let mut outer_profile_cleared: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
@@ -4477,30 +4480,42 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     } else {
                                         let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                         // For outer profile roughing on oversized stock (walls + raw corners),
-                                        // add radial step-in passes from stock perimeter inward so neither walls
-                                        // nor sharp stock corners overload radial engagement (ae).
+                                        // add radial step-in passes from the current remaining stock inward
+                                        // (strictly monotonic: never jumping back outside a wall allowance
+                                        // already cleared to this depth, and clipping corner-only outer
+                                        // excess to short corner arcs instead of full-perimeter air laps).
                                         if op.kind == "profile_outside" && !contour_is_pre_offset(c) {
                                             let cname_str = contour_name.unwrap_or("");
-                                            let needs_stock_rough = leave_w > 0.0
-                                                || (!cname_str.is_empty() && !roughed_outer_contours.contains(cname_str));
-                                            if needs_stock_rough {
-                                                let extra = outer_stock_rough_offsets(
-                                                    c,
-                                                    sx,
-                                                    sy,
-                                                    tr,
-                                                    leave_w,
-                                                    &prog.material,
-                                                    tool,
-                                                );
-                                                for off in extra {
-                                                    for r in contour_paths(c, off, &op.transform, false, cut_dir) {
-                                                        rings.push((r, false));
-                                                    }
-                                                }
-                                                if !cname_str.is_empty() {
-                                                    roughed_outer_contours.insert(cname_str.to_string());
-                                                }
+                                            let prev_cleared_lw = if !cname_str.is_empty() {
+                                                outer_profile_cleared.get(cname_str).and_then(|hist| {
+                                                    hist.iter()
+                                                        .filter(|&&(_, zb)| zb <= z_bot + 1e-6)
+                                                        .map(|&(lw, _)| lw)
+                                                        .reduce(f64::min)
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let extra_paths = outer_stock_rough_passes(
+                                                c,
+                                                sx,
+                                                sy,
+                                                tr,
+                                                leave_w,
+                                                prev_cleared_lw,
+                                                &op.transform,
+                                                cut_dir,
+                                                &prog.material,
+                                                tool,
+                                            );
+                                            for r in extra_paths {
+                                                rings.push((r, false));
+                                            }
+                                            if !cname_str.is_empty() {
+                                                outer_profile_cleared
+                                                    .entry(cname_str.to_string())
+                                                    .or_default()
+                                                    .push((leave_w, z_bot));
                                             }
                                         }
                                         for r in contour_paths(c, eff_offset, &op.transform, inside, cut_dir) {
@@ -4660,8 +4675,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 }
                             };
 
-                            let use_helical_profile = helix_mode.enabled
-                                && passes.iter().all(|(p, _)| {
+                            let has_helical_profile = helix_mode.enabled
+                                && passes.iter().any(|(p, _)| {
                                     crate::profile_opt::is_closed_path(p)
                                         && crate::profile_opt::path_total_length(p) >= 1.0
                                 });
@@ -4671,35 +4686,77 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     crate::profile_opt::path_total_length(p) >= min_len
                                 });
 
-                            if use_helical_profile {
+                            if has_helical_profile {
                                 for (p_idx, (path, is_finish_pass)) in passes.iter().enumerate() {
                                     let hop_z = if p_idx == 0 { retract_z } else { safe_link_z };
                                     let is_last_pass = p_idx + 1 == passes.len();
-                                    let hparams = crate::profile_opt::HelicalProfileParams {
-                                        z_top,
-                                        z_bot,
-                                        step_down,
-                                        max_ramp_deg: helix_mode.max_ramp_deg,
-                                        hop_z,
-                                        clearance_z,
-                                        plunge_feed,
-                                        feed,
-                                        crc_code,
-                                        comp_mode: if *is_finish_pass { prof_comp_mode } else { MillCompMode::Cam },
-                                        lead_in_mm: lead_d,
-                                        lead_out_mm: lead_out_d,
-                                        arc_rad_opt: if *is_finish_pass { lead_arc_r } else { None },
-                                        use_lead: *is_finish_pass,
-                                        inside_contour: inside,
-                                        tool_r: tr,
-                                        base: &base,
-                                    };
-                                    crate::profile_opt::emit_helical_contour_profile(
-                                        &mut moves,
-                                        path,
-                                        &hparams,
-                                        |z_lvl| if is_last_pass { build_cad_event(z_lvl) } else { None },
-                                    );
+                                    let pass_is_closed = crate::profile_opt::is_closed_path(path)
+                                        && crate::profile_opt::path_total_length(path) >= 1.0;
+                                    if pass_is_closed {
+                                        let hparams = crate::profile_opt::HelicalProfileParams {
+                                            z_top,
+                                            z_bot,
+                                            step_down,
+                                            max_ramp_deg: helix_mode.max_ramp_deg,
+                                            hop_z,
+                                            clearance_z,
+                                            plunge_feed,
+                                            feed,
+                                            crc_code,
+                                            comp_mode: if *is_finish_pass { prof_comp_mode } else { MillCompMode::Cam },
+                                            lead_in_mm: lead_d,
+                                            lead_out_mm: lead_out_d,
+                                            arc_rad_opt: if *is_finish_pass { lead_arc_r } else { None },
+                                            use_lead: *is_finish_pass,
+                                            inside_contour: inside,
+                                            tool_r: tr,
+                                            base: &base,
+                                        };
+                                        crate::profile_opt::emit_helical_contour_profile(
+                                            &mut moves,
+                                            path,
+                                            &hparams,
+                                            |z_lvl| if is_last_pass { build_cad_event(z_lvl) } else { None },
+                                        );
+                                    } else {
+                                        // Open roughing corner-clip arc: both endpoints lie strictly
+                                        // in open air (>= 1.5mm outside raw stock), so step down
+                                        // continuously in open air using bidirectional zigzag arcs
+                                        // with ZERO mid-depth Z retracts!
+                                        let rev_path = path.reversed();
+                                        moves.push(Move { kind: "rapid".into(), z: Some(hop_z), ..base.clone() });
+                                        moves.push(Move {
+                                            kind: "rapid".into(),
+                                            x: Some(path.start.0),
+                                            y: Some(path.start.1),
+                                            ..base.clone()
+                                        });
+                                        let approach_z = crate::cycle_opt::live_z_approach(z_top, z_top, clearance_z, hop_z);
+                                        moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                        let mut z_cur = z_top;
+                                        let mut z_idx = 0usize;
+                                        while z_cur > z_bot + 1e-6 {
+                                            let z_next = (z_cur - step_down).max(z_bot);
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                z: Some(z_next),
+                                                feed: Some(plunge_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                            let leg = if z_idx % 2 == 0 { path } else { &rev_path };
+                                            emit_contour_path_moves_scaled(
+                                                &mut moves,
+                                                leg,
+                                                z_next,
+                                                feed,
+                                                None,
+                                                &base,
+                                            );
+                                            z_idx += 1;
+                                            z_cur = z_next;
+                                        }
+                                    }
                                     let end_z = if is_last_pass { retract_z } else { safe_link_z };
                                     moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
                                 }
@@ -9071,15 +9128,19 @@ pub(crate) fn emit_helix_entry(
     });
 }
 
-fn outer_stock_rough_offsets(
+#[allow(clippy::too_many_arguments)]
+fn outer_stock_rough_passes(
     cont: &EvaluatedContour,
     sx: f64,
     sy: f64,
     tr: f64,
     leave_w: f64,
+    prev_cleared_lw: Option<f64>,
+    transform: &Transform2D,
+    cut_dir: &str,
     material: &str,
     tool: &HashMap<String, EvalVal>,
-) -> Vec<f64> {
+) -> Vec<ContourPath2D> {
     let tdia = tr * 2.0;
     let mech = crate::turning_geom::material_mechanics(material);
     let mat_lower = mech.name.to_ascii_lowercase();
@@ -9102,16 +9163,44 @@ fn outer_stock_rough_offsets(
         });
     let max_ae = (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5);
     let final_off = tr + leave_w;
+
+    // Case 1: A prior `profile_outside` already cleared this contour down to `prev_lw` at this
+    // (or deeper) Z. Never jump back outside `prev_lw` — only emit intermediate radial step-ins
+    // strictly between `prev_lw` and `leave_w` if the gap exceeds `max_ae`.
+    if let Some(prev_lw) = prev_cleared_lw {
+        let rem_over = (prev_lw - leave_w).max(0.0);
+        if rem_over <= max_ae * 1.10 {
+            return Vec::new();
+        }
+        let mut offs = Vec::new();
+        let mut off = final_off + max_ae;
+        let max_off = tr + prev_lw - 1e-3;
+        while off < max_off && offs.len() < 24 {
+            offs.push(off);
+            off += max_ae;
+        }
+        offs.reverse();
+        let mut out = Vec::new();
+        for off in offs {
+            out.extend(contour_paths(cont, off, transform, false, cut_dir));
+        }
+        return out;
+    }
+
+    // Case 2: First `profile_outside` at this depth — step inward from the raw stock perimeter.
     for it in &cont.items {
         if it.kind == "rect" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
             // Only add stock-clearing passes if contour is an outer part profile (not a small internal boss)
             if w < sx * 0.5 && h < sy * 0.5 {
                 return Vec::new();
             }
             let cr = q_or(it.fields.get("corner_rad"), 0.0).max(0.0);
-            let over_x = (sx / 2.0 - (w / 2.0 + leave_w)).max(0.0);
-            let over_y = (sy / 2.0 - (h / 2.0 + leave_w)).max(0.0);
+            let wall_over_x = (sx / 2.0 - w / 2.0).max(0.0);
+            let wall_over_y = (sy / 2.0 - h / 2.0).max(0.0);
+            let over_x = (wall_over_x - leave_w).max(0.0);
+            let over_y = (wall_over_y - leave_w).max(0.0);
             let corner_over = if cr > 0.0 {
                 let dx_c = (sx / 2.0 - (w / 2.0 - cr)).max(0.0);
                 let dy_c = (sy / 2.0 - (h / 2.0 - cr)).max(0.0);
@@ -9130,10 +9219,144 @@ fn outer_stock_rough_offsets(
                 off += max_ae;
             }
             offs.reverse();
-            return offs;
+
+            let mut out = Vec::new();
+            for off in offs {
+                let extra_lw = off - tr;
+                // When ALL FOUR straight walls of this offset ring sit completely outside the raw
+                // stock block (only the 4 raw corner triangles protrude), emit short corner-only
+                // peeling arcs instead of full-perimeter empty-air laps!
+                let straight_walls_in_air = cr > 0.5
+                    && cx.abs() < 1e-3
+                    && cy.abs() < 1e-3
+                    && extra_lw >= wall_over_x - 0.05
+                    && extra_lw >= wall_over_y - 0.05;
+                if straight_walls_in_air {
+                    let clips = rect_corner_clip_paths(
+                        cx,
+                        cy,
+                        w,
+                        h,
+                        cr,
+                        off,
+                        tr,
+                        sx,
+                        sy,
+                        transform,
+                        cut_dir,
+                    );
+                    out.extend(clips);
+                } else {
+                    out.extend(contour_paths(cont, off, transform, false, cut_dir));
+                }
+            }
+            return out;
         }
     }
     Vec::new()
+}
+
+/// Emit short open circular corner-clipping arcs for a rounded-rectangle outer roughing offset
+/// whose straight walls lie completely outside the raw stock block `[-sx/2, +sx/2] x [-sy/2, +sy/2]`.
+/// Each corner arc starts and ends strictly in open air (`>= 1.5mm` outside the raw stock edge)
+/// and cuts only the protruding raw corner triangle.
+#[allow(clippy::too_many_arguments)]
+fn rect_corner_clip_paths(
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    cr: f64,
+    off: f64,
+    tr: f64,
+    sx: f64,
+    sy: f64,
+    transform: &Transform2D,
+    cut_dir: &str,
+) -> Vec<ContourPath2D> {
+    let r_path = cr + off;
+    if r_path <= 0.5 {
+        return Vec::new();
+    }
+    let hx_in = w * 0.5 - cr;
+    let hy_in = h * 0.5 - cr;
+    let stock_hx = sx * 0.5;
+    let stock_hy = sy * 0.5;
+    let air_pad = 1.5;
+
+    // For outside contour: climb is CW (decreasing angle in local CCW corner frame);
+    // conventional is CCW (increasing angle). `place_path` flips on reflection.
+    let want_ccw = (cut_dir == "conventional") ^ transform.is_reflected();
+
+    // 4 corners in CW traversal order (NE, SE, SW, NW) matching standard outside climb order
+    let corners = [
+        (cx + hx_in, cy + hy_in, 0.0_f64, 0.5 * PI),
+        (cx + hx_in, cy - hy_in, 1.5 * PI, 2.0 * PI),
+        (cx - hx_in, cy - hy_in, PI, 1.5 * PI),
+        (cx - hx_in, cy + hy_in, 0.5 * PI, PI),
+    ];
+
+    let dist_to_stock = |px: f64, py: f64| -> f64 {
+        let dx = (px.abs() - stock_hx).max(0.0);
+        let dy = (py.abs() - stock_hy).max(0.0);
+        dx.hypot(dy)
+    };
+
+    let mut out = Vec::new();
+    let samples = 180usize;
+    for (acx, acy, a_lo, a_hi) in corners {
+        // Check whether this corner arc actually engages raw stock at all
+        let mut touches_stock = false;
+        let mut first_in: Option<usize> = None;
+        let mut last_in: Option<usize> = None;
+        for s in 0..=samples {
+            let a = a_lo + (a_hi - a_lo) * (s as f64) / (samples as f64);
+            let px = acx + r_path * a.cos();
+            let py = acy + r_path * a.sin();
+            let d = dist_to_stock(px, py);
+            if d < tr - 0.05 {
+                touches_stock = true;
+            }
+            if d <= tr + air_pad {
+                if first_in.is_none() {
+                    first_in = Some(s);
+                }
+                last_in = Some(s);
+            }
+        }
+        if !touches_stock {
+            continue;
+        }
+        let (Some(s0), Some(s1)) = (first_in, last_in) else {
+            continue;
+        };
+        // Extend slightly in air past the stock engagement band (clamped within quadrant + 10 deg)
+        let pad_ang = (2.0 / r_path).clamp(0.03, 0.25);
+        let ang_lo = (a_lo + (a_hi - a_lo) * (s0 as f64) / (samples as f64) - pad_ang)
+            .max(a_lo - 0.20);
+        let ang_hi = (a_lo + (a_hi - a_lo) * (s1 as f64) / (samples as f64) + pad_ang)
+            .min(a_hi + 0.20);
+        if (ang_hi - ang_lo).abs() < 0.02 {
+            continue;
+        }
+        let (a_start, a_end, ccw) = if want_ccw {
+            (ang_lo, ang_hi, true)
+        } else {
+            (ang_hi, ang_lo, false)
+        };
+        let p_start = transform.apply_xy(acx + r_path * a_start.cos(), acy + r_path * a_start.sin());
+        let p_end = transform.apply_xy(acx + r_path * a_end.cos(), acy + r_path * a_end.sin());
+        let p_ctr = transform.apply_xy(acx, acy);
+        out.push(ContourPath2D {
+            start: p_start,
+            segs: vec![PathSeg2D::Arc {
+                to: p_end,
+                center: p_ctr,
+                ccw,
+            }],
+        });
+    }
+    out
 }
 
 fn contour_polyline(

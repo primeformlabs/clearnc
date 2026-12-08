@@ -756,3 +756,94 @@ setup "Op 1" (axis: +Z) {
         bad_res.validation.diagnostics
     );
 }
+
+#[test]
+fn sequential_outer_profiles_are_strictly_monotonic_inward_with_corner_clipping() {
+    // Reproduces shop-floor report on 114x100 R10 SUS304 plate inside 125x104 stock with
+    // sequential `leave_wall: 4.2 -> 2.8 -> 1.4 -> 0.25 -> 0.0` outer profiles:
+    // 1. After Pass 1 (`leave_wall: 4.2mm`) clears to Y=60.2, subsequent passes MUST step
+    //    strictly monotonically inward (`60.2 -> 58.8 -> 57.4 -> 56.25 -> 56.0`) and NEVER
+    //    jump back outside to Y=64.8 / 63.4 / 62.25!
+    // 2. Corner-only raw-stock protrusion on Pass 1 emits short corner-clipping arcs instead
+    //    of full-perimeter empty-air laps at Y=63.2.
+    let src = r#"clearnc v1
+program "Monotonic_Outer_Profile_SUS304" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (125mm, 104mm, 16mm) }
+tools {
+  tool em_12 { pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 28mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+}
+contour outer_profile {
+  rect center: (0mm, 0mm), size: (114mm, 100mm), corner_rad: 10mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -8mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Sequential radial step-in outer profile" {
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 4.8mm, leave_wall: 4.2mm,  comp_mode: wear, lead_in: arc(rad: 3mm), speed: 2150 rpm, feed: 520 mm/min, coolant: flood }
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 4.8mm, leave_wall: 2.8mm,  comp_mode: wear, lead_in: arc(rad: 3mm), speed: 2150 rpm, feed: 520 mm/min, coolant: flood }
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 4.8mm, leave_wall: 1.4mm,  comp_mode: wear, lead_in: arc(rad: 3mm), speed: 2150 rpm, feed: 520 mm/min, coolant: flood }
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 4.8mm, leave_wall: 0.25mm, comp_mode: wear, lead_in: arc(rad: 3mm), speed: 2150 rpm, feed: 520 mm/min, coolant: flood }
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 6.0mm,                     comp_mode: wear, lead_in: arc(rad: 3mm), speed: 1950 rpm, feed: 420 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+    assert!(res.ok, "Compile failed:\n{}", res.validation.format_human());
+    let sim = res.simulation.as_ref().expect("simulation");
+    assert_eq!(sim.collision_count, 0, "Expected 0 collisions: {:?}", sim.collisions);
+    let gcv = res.gcode_verification.as_ref().expect("gcode_verify");
+    assert!(
+        gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+        "Expected clean gcode_verify: {:?}",
+        gcv.issues
+    );
+
+    // Inspect the top-edge Y coordinates of every full-perimeter straight cut at X=47 (top edge).
+    // They MUST be strictly non-increasing: 60.2 -> 58.8 -> 57.4 -> 56.25 -> 56.0 (never jumping
+    // back out to 64.8 / 63.4 / 62.25, and never running a full-perimeter air cut at Y=63.2!).
+    let plan = res.motion_plan.as_ref().expect("motion_plan");
+    let mut top_edge_ys: Vec<f64> = Vec::new();
+    let (mut cx, mut cy) = (0.0_f64, 0.0_f64);
+    for mv in &plan.setups[0].moves {
+        let nx = mv.x.unwrap_or(cx);
+        let ny = mv.y.unwrap_or(cy);
+        if mv.kind == "linear" && (nx - 47.0).abs() < 0.05 && ny > 50.0 && (cx - 0.0).abs() < 0.05 {
+            if top_edge_ys.last().is_none_or(|&prev| (prev - ny).abs() > 1e-3) {
+                top_edge_ys.push(ny);
+            }
+        }
+        cx = nx;
+        cy = ny;
+    }
+
+    assert_eq!(
+        top_edge_ys.len(),
+        5,
+        "Expected exactly 5 monotonic full-perimeter radial passes (60.2, 58.8, 57.4, 56.25, 56.0), got {top_edge_ys:?}"
+    );
+    let expected = [60.2, 58.8, 57.4, 56.25, 56.0];
+    for (got, exp) in top_edge_ys.iter().zip(expected.iter()) {
+        assert!(
+            (got - exp).abs() < 0.02,
+            "Expected top-edge pass at Y={exp}, got Y={got} (full sequence: {top_edge_ys:?})"
+        );
+    }
+
+    // Verify Pass 1's corner-only raw-stock excess used short corner-clipping arcs (not Y=63.2 straight air cuts)
+    let corner_arcs = plan.setups[0]
+        .moves
+        .iter()
+        .filter(|m| m.kind == "arc_cw" && m.z.is_some_and(|z| z < -0.1) && m.x.is_some_and(|x| x.abs() > 55.0))
+        .count();
+    assert!(corner_arcs >= 4, "Expected corner-clipping arcs on Pass 1, got {corner_arcs}");
+
+    certify_with_lean4_if_available(src, "mitsubishi_m80");
+    certify_with_lean4_if_available(src, "fanuc_mill");
+}

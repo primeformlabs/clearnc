@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.0</span>
+        <span class="brand-tag">v0.20.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.0
+            Release Notes &middot; ClearNC v0.20.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 40 of 40 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 41 of 41 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.20.0 (LATEST): 8 Compiler-Level Toolpath & Cycle-Time Optimizations ===== -->
-          <article id="v0.20.0" class="release-entry latest" data-categories="gcode sim 5axis language">
+          <!-- ===== v0.20.1 (LATEST): Monotonic Outer-Profile Radial Tracking & Corner-Only Raw-Stock Clipping ===== -->
+          <article id="v0.20.1" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.1" target="_blank" rel="noopener noreferrer">v0.20.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Outer-Profile Air-Cut Elimination</span>
+                  <h2>Strictly Monotonic Outer-Profile Radial Tracking &amp; Corner-Only Raw-Stock Clipping</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Strictly Monotonic Sequential Outer Profiles:</strong> ClearNC now tracks the exact radial wall allowance and depth already cleared by prior outer-profile passes on the same contour, ensuring sequential roughing passes step strictly inward without ever jumping back outside into previously cleared space.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Open-Air Bidirectional Corner-Only Raw-Stock Clipping:</strong> When only the four raw rectangular stock corners protrude beyond the radial engagement limit (while all four straight walls are already clear), ClearNC clips only those protruding corner triangles with short bidirectional open-air arcs instead of running full-perimeter empty-air laps around the part.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Verified Across All 55 Machines, 18 Examples &amp; Lean 4:</strong> Zero collisions, zero gouges, zero mid-depth retracts, and full Lean 4 proof-kernel certification.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.0: 8 Compiler-Level Toolpath & Cycle-Time Optimizations ===== -->
+          <article id="v0.20.0" class="release-entry" data-categories="gcode sim 5axis language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">v0.20.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -139,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Zero-Syntax Compiler Toolpath Optimization</span>
+                  <span class="release-kicker">Zero-Syntax Compiler Toolpath Optimization</span>
                   <h2>Smart Face Milling, Helical Profiling, Shortest-Path Holes, Wide Lathe Grooving, Path Smoothing, 3D/5-Axis Linking &amp; Stock-Aware Op 2</h2>
                 </div>
               </div>
@@ -1695,7 +1723,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.20.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.20.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1710,6 +1738,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.20.0"></script>
+  <script src="./landing.js?v=0.20.1"></script>
 </body>
 </html>
