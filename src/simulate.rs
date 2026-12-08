@@ -3460,6 +3460,53 @@ fn simulate_mill_setup(
             continue;
         }
 
+        if mv.kind == "inprocess_probe" {
+            let is_probe = mv.meta["mode"].as_str() == Some("probe");
+            let feat = mv.meta["feature"].as_str().unwrap_or("feature").to_ascii_uppercase();
+            let contour = mv.meta["contour"].as_str().unwrap_or("").to_ascii_uppercase();
+            let nom = mv.meta["nominal_mm"].as_f64().unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.015);
+            let reason = if is_probe {
+                None
+            } else {
+                Some(format!(
+                    "IN-PROCESS GAUGE CHECK: {feat} '{contour}' NOM {nom:.3}MM +/-{tol:.3}MM"
+                ))
+            };
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: if is_probe { "probe".into() } else { "pause".into() },
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                to: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: reason,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some(if is_probe { "probe".into() } else { "manual".into() }),
+                controller_code: Some(if is_probe { "INPROCESS_PROBE".into() } else { "M00".into() }),
+                is_checkpoint: if is_probe { None } else { Some(true) },
+            });
+            continue;
+        }
+
+        if mv.kind == "inprocess_probe_end" {
+            continue;
+        }
+
         let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
         let tool_dia = tool_fields
             .and_then(|tf| {

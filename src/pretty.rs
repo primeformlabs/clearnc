@@ -371,6 +371,13 @@ pub fn fmt_expr(expr: &Expr) -> String {
             if name == "__rad__" && args.len() == 1 {
                 return format!("rad {}", fmt_expr(&args[0]));
             }
+            if name == "__record__" && args.is_empty() {
+                let parts: Vec<String> = kwargs
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", fmt_expr(v)))
+                    .collect();
+                return format!("{{ {} }}", parts.join(", "));
+            }
             let mut parts: Vec<String> = args.iter().map(fmt_expr).collect();
             for (k, v) in kwargs {
                 parts.push(format!("{k}: {}", fmt_expr(v)));
