@@ -4250,9 +4250,19 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         let (z_top, z_bot, step_down, inside, offset, leave_w) = if op.kind == "edge_break" {
                             let zf = q_or(op.fields.get("z_face"), 0.0);
                             let sz = q_or(op.fields.get("size"), 0.5);
-                            let tip_r = q_or(tool.get("tip_rad"), 0.2);
+                            // Same cone model the validator checks the tip against: the tip runs
+                            // `tip_offset` below the chamfer, the flank meets the wall at `z_face - size`.
+                            let tip_r = tool
+                                .get("tip_dia")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value * 0.5)
+                                .unwrap_or_else(|| q_or(tool.get("tip_rad"), 0.2))
+                                .max(0.0);
+                            let tip_off = q_or(op.fields.get("tip_offset"), 0.5).max(0.0);
+                            let half_tan = (q_or(tool.get("angle"), 90.0).clamp(10.0, 170.0) * 0.5).to_radians().tan();
+                            let center_off = tip_r + tip_off * half_tan;
                             let ins = op.fields.get("side").and_then(EvalVal::as_str) == Some("inside");
-                            (zf, zf - (sz + 0.5), sz + 0.5, ins, if ins { -(tip_r + 0.5) } else { tip_r + 0.5 }, 0.0)
+                            (zf, zf - (sz + tip_off), (sz + tip_off).max(0.1), ins, if ins { -center_off } else { center_off }, 0.0)
                         } else {
                             let zt = q_or(op.fields.get("z_top"), 0.0);
                             let zb = q_opt(op.fields.get("z_bottom"))
