@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.19.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.19.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.19.0</span>
+        <span class="brand-tag">v0.19.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.19.0
+            Release Notes &middot; ClearNC v0.19.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 38 of 38 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 39 of 39 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.19.0 (LATEST): Adaptive Clearing, Stock-Aware Rest, Helical Thread Milling, Closed-Loop Probing & Intent-Only Auto-Parameters ===== -->
-          <article id="v0.19.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.19.1 (LATEST): Shop-Floor Safety Hardening Across 5-Axis, Lathe, Side Setups, Contours & Dialects (PRs #26-#31) ===== -->
+          <article id="v0.19.1" class="release-entry latest" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.19.1" target="_blank" rel="noopener noreferrer">v0.19.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Safety &amp; Controller Dialect Hardening</span>
+                  <h2>25 Cross-Flavor Safety Fixes Across 5-Axis, Lathe Carryover, Side Setups, Contours &amp; Controller Dialects</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>5-Axis &amp; Multi-Setup Safety (PR #26 &amp; #31):</strong> Enforced work-plane-keyed hole ordering on 5-axis and mill-turn setups, added mandatory inter-setup flip stops across all lathe controllers (Fanuc, Haas, Siemens, Okuma), converted mill-turn live-tool surface speeds (m/min) to RPM, fixed low <code>max_spindle</code> panics, removed phantom B-axis rotary homes on A/C trunnions, kept Fanuc pickup macros off Siemens/Okuma 3-axis mills, added Siemens local work shifts (<code>TRANS</code>), and honored <code>--controller</code> in CLI validation.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Contour Arcs, Units &amp; 6-Sided Setups (PR #27 &amp; #28):</strong> Eliminated full 360&deg; zero-length corner arcs on filleted regular polygons, unified undirected arc direction regardless of adjacent fillets, rejected diameter values passed for radii, used rotated setup-local stock extents on side setups, sized spec-only taps from thread nominal diameter in simulation, and aligned <code>&plusmn;90deg_about_x</code> flip aliases with the right-hand rule.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Lathe Carryover &amp; Validator Physics (PR #29 &amp; #30):</strong> Enforced Op 2 lathe jaw checks without an explicit jaw face, carried Op 1 through-bores and parted lengths into Op 2, preserved profile fillets/chamfers on lathe finish passes, checked hex-bar bore clearance across flats, fixed tailstock beam-deflection normalization and single-station groove/thread spans, caught stepped holders wider than the cutter along pocket walls, aligned chamfer tip geometry, compared mixed-unit feeds, and extended bounding-box checks to polygons, polylines, and slots.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Full Regression &amp; Lean 4 Certified:</strong> All 6 new PR test suites, 151 core tests, 55 machines, 18 Studio examples, and Lean 4 formal G-code certification verified green with zero errors, collisions, or gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.19.0: Adaptive Clearing, Stock-Aware Rest, Helical Thread Milling, Closed-Loop Probing & Intent-Only Auto-Parameters ===== -->
+          <article id="v0.19.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.19.0" target="_blank" rel="noopener noreferrer">v0.19.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Mature CAM Capabilities &amp; Intent-Only Programming</span>
+                  <span class="release-kicker">Mature CAM Capabilities &amp; Intent-Only Programming</span>
                   <h2>2D Adaptive Clearing, Stock-Aware Rest Machining, Helical Thread Milling, Closed-Loop Probing &amp; Intent-Only Auto-Parameters</h2>
                 </div>
               </div>
@@ -1632,7 +1662,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.19.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.19.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1647,6 +1677,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.19.0"></script>
+  <script src="./landing.js?v=0.19.1"></script>
 </body>
 </html>
