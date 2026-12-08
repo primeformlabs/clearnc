@@ -33,12 +33,12 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after Smart Face Milling Optimization (bidirectional symmetric zigzag facing,
-        // tight R+2.5mm X clearance, and open-air multi-level Z chaining — 30 fewer lines on
-        // sensor_bracket_mill3.cnc Op 1 + Op 2 facing, audited: 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xa60073867d6a12a9, 885),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x5ba077e5a90a32eb, 889),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x47626179c3bc598a, 900),
+        // Updated after Compiler-Level Path Smoothing (smooth corner-approach feed decel on sharp
+        // 90° roughing pocket corners + 0.75mm overlap-free finish lead-out on closed finish
+        // profiles of sensor_bracket_mill3.cnc; audited: 0 collisions / 0 gouges / Lean 4 certified).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xa6e7372b5c47b96d, 967),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xa00fcd047760c407, 971),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x9dad00baac5bba38, 982),
         // Updated after PR #31 A/C trunnion rotary home fix (`G00 A0. B0. C0.` -> `G00 A0. C0.`,
         // same line counts 630/631, audited: 0 collisions / 0 gouges).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xbbf85ce69514dcba, 630),

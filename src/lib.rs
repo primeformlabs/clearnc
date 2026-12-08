@@ -25,6 +25,7 @@ pub mod machines;
 pub mod motion;
 pub mod optimizer;
 pub mod parser;
+pub mod path_smoothing;
 pub mod post_lathe;
 pub mod post_mill3;
 pub mod post_mill5;
@@ -205,7 +206,7 @@ pub fn simulate_ast(
         return (report, None, expanded, None);
     }
     let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
-    let plan = if optimized.flavor == "lathe" {
+    let mut plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
     } else if optimized.flavor == "mill_5axis" {
         compiler_mill5::compile_mill5(&optimized)
@@ -214,6 +215,9 @@ pub fn simulate_ast(
     } else {
         compiler_mill3::compile_mill3(&optimized)
     };
+    if optimized.flavor == "mill_3axis" {
+        path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
+    }
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
     (report, Some(sim), optimized, Some(opt_summary))
@@ -285,7 +289,7 @@ pub fn simulate_source_with_pickup_mode(
         return (report, None, Some(expanded), None);
     }
     let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
-    let plan = if optimized.flavor == "lathe" {
+    let mut plan = if optimized.flavor == "lathe" {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_lathe::compile_lathe_with_options(&optimized, None, mode)
     } else if optimized.flavor == "mill_5axis" {
@@ -298,6 +302,9 @@ pub fn simulate_source_with_pickup_mode(
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
     };
+    if optimized.flavor == "mill_3axis" {
+        path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
+    }
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
     (report, Some(sim), Some(optimized), Some(opt_summary))
@@ -648,6 +655,7 @@ fn compile_expanded(
                 plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, m);
             }
             auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
+            path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
             let mut health_report = process_health::evaluate_process_health(
