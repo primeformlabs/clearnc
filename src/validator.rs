@@ -4381,6 +4381,7 @@ fn validate_turning_cutting_load(
 #[allow(clippy::too_many_arguments)]
 fn validate_milling_cutting_load(
     op: &ExpandedOp,
+    setup: &ExpandedSetup,
     prog: &ExpandedProgram,
     tool_name: &str,
     tool: &HashMap<String, EvalVal>,
@@ -4720,6 +4721,8 @@ fn validate_milling_cutting_load(
         }
     }
 
+    let troch_peel_ae = crate::process_health::pocket_trochoidal_peel_ae_mm(prog, op, tdia);
+    let prior_inside_ae = crate::process_health::prior_internal_rough_ae_mm(prog, setup, op);
     let nominal_ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
         Some(q) if q.dimension == Dimension::Length => q.value,
@@ -4728,13 +4731,16 @@ fn validate_milling_cutting_load(
         } else if op.kind == "profile_outside" {
             let (eff_ae, _) = crate::process_health::profile_outside_radial_engagement_mm(prog, op, tdia, Some(tool));
             eff_ae
+        } else if op.kind == "profile_inside" {
+            prior_inside_ae.unwrap_or(tdia * 0.45)
         } else {
             tdia * 0.45
         },
     };
-    // Closed pockets incur 100% full-width engagement on their opening pass unless trochoidally peeled.
+    // Closed pockets incur 100% full-width engagement on their opening pass EXCEPT narrow
+    // work-hardening slots automatically cleared with low-engagement trochoidal peeling.
     let ae_v = if op.kind == "pocket" {
-        tdia.max(nominal_ae_v)
+        troch_peel_ae.unwrap_or_else(|| tdia.max(nominal_ae_v))
     } else {
         nominal_ae_v
     };
@@ -8206,7 +8212,7 @@ fn validate_mill3(
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
-                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
                 if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
                 }
@@ -9989,7 +9995,7 @@ fn validate_mill5(
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
-                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
                 if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
                 }
@@ -10958,7 +10964,7 @@ fn validate_millturn(
                 if MILLTURN_TURN_OPS.contains(&op.kind.as_str()) {
                     validate_turning_cutting_load(op, prog, tool_name, tool, stock_dia, machine, s_title, st_title, report);
                 } else {
-                    validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                    validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
                 }
 
                 // CNC-MT02: Turning CSS requires max_spindle; threading requires fixed RPM (G97)

@@ -1625,6 +1625,8 @@ fn evaluate_milling_op(
         note: feed_note,
     };
 
+    let troch_peel_ae = pocket_trochoidal_peel_ae_mm(prog, op, tdia);
+    let prior_inside_ae = prior_internal_rough_ae_mm(prog, setup, op);
     // Nominal radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
     let nominal_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
@@ -1636,19 +1638,19 @@ fn evaluate_milling_op(
                 let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
                 eff_ae
             }
-            "profile_inside" | "surface_finish" => {
+            "profile_inside" | "surface_finish" => prior_inside_ae.unwrap_or_else(|| {
                 q_val(op.fields.get("leave_wall"), &[Dimension::Length])
                     .filter(|&w| w > 0.05)
                     .unwrap_or((tdia * 0.08).clamp(0.25, 1.0))
-            }
+            }),
             "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
             _ => tdia * 0.45,
         },
     };
     // Peak worst-case radial engagement: closed pockets experience 100% full-width slotting
-    // on their opening pass (not just the nominal step-over).
+    // on their opening pass EXCEPT narrow work-hardening slots cleared with trochoidal peeling.
     let ae_mm = if kind == "pocket" {
-        tdia.max(nominal_ae_mm)
+        troch_peel_ae.unwrap_or_else(|| tdia.max(nominal_ae_mm))
     } else {
         nominal_ae_mm
     };
@@ -1710,8 +1712,18 @@ fn evaluate_milling_op(
                 fam.mill_ap_window(kind, tdia)
             };
             // Couple allowable ap_max with actual peak radial engagement ae (including
-            // closed-pocket 100% full-slot opening passes) and L/D stickout!
-            if dk == "step_down"
+            // closed-pocket 100% full-slot opening passes, low-engagement HEM trochoidal
+            // peeling, post-pocket light wall finishing) and L/D stickout!
+            let is_low_ae_hem = dk == "step_down"
+                && (troch_peel_ae.is_some_and(|ae| ae <= tdia * 0.18)
+                    || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15));
+            if is_low_ae_hem {
+                let flute_len = tool
+                    .and_then(|t| q_val(t.get("flute_len"), &[Dimension::Length]))
+                    .unwrap_or(tdia * 2.0);
+                let hem_cap = (flute_len * 0.92).min(tdia * 2.2);
+                ap_max = ap_max.max(hem_cap);
+            } else if dk == "step_down"
                 && matches!(kind, "profile_outside" | "pocket" | "slot" | "keyway")
                 && ae_mm > tdia * 0.18
             {
@@ -2461,6 +2473,195 @@ pub(crate) fn mill_peck_window_for(
 }
 
 /// Computes `(effective_pass_ae_mm, raw_corner_overhang_mm)` for `profile_outside` against raw stock.
+/// Detect whether a `pocket` will be cleared with center-out low-engagement trochoidal
+/// peeling in `compiler_mill3` (matching its exact geometric & material eligibility criteria),
+/// returning the true peak radial peel engagement `ae` in mm.
+pub(crate) fn pocket_trochoidal_peel_ae_mm(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> Option<f64> {
+    if op.kind != "pocket" || tdia <= 0.5 {
+        return None;
+    }
+    let has_islands = match op.fields.get("islands") {
+        Some(EvalVal::List(l)) => !l.is_empty(),
+        Some(_) => true,
+        None => false,
+    };
+    if has_islands {
+        return None;
+    }
+    if !turning_geom::material_cutting_envelope(&prog.material).work_hardening {
+        return None;
+    }
+    let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+    if (det.abs() - 1.0).abs() >= 0.02 {
+        return None;
+    }
+    let bname = op.fields.get("boundary").and_then(EvalVal::as_str)?;
+    let cont = prog.contours.get(bname)?;
+    let leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+    let eff_inset = tdia * 0.5 + leave_w;
+
+    let eligible = cont.items.iter().rev().any(|it| match it.kind.as_str() {
+        "rect" => {
+            let Some(EvalVal::Tuple(sz)) = it.fields.get("size") else {
+                return false;
+            };
+            if sz.len() < 2 {
+                return false;
+            }
+            let w = sz[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+            let h = sz[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+            let (hx, hy) = (w * 0.5, h * 0.5);
+            let short_h = hx.min(hy);
+            let long_h = hx.max(hy);
+            let cr = q_val(it.fields.get("corner_rad"), &[Dimension::Length])
+                .unwrap_or(0.0)
+                .clamp(0.0, short_h);
+            let r_peel = short_h - eff_inset;
+            let half_c = (long_h - short_h).max(0.0);
+            cr >= short_h * 0.85
+                && short_h * 2.0 <= tdia * 3.0
+                && long_h >= short_h * 2.0
+                && r_peel >= 0.4
+                && half_c > 0.5
+        }
+        "polygon" => {
+            let p1 = match it.fields.get("from") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => return false,
+            };
+            let p2 = match it.fields.get("to") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => return false,
+            };
+            let Some(width) = q_val(it.fields.get("width"), &[Dimension::Length]) else {
+                return false;
+            };
+            let rad = width * 0.5;
+            let len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+            let r_peel = rad - eff_inset;
+            width <= tdia * 3.0 && len >= width && r_peel >= 0.4 && len > 1.0
+        }
+        _ => false,
+    });
+    if !eligible {
+        return None;
+    }
+    let step_over_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => (tdia * q.value.clamp(10.0, 90.0) / 100.0).max(0.1),
+        Some(q) if q.dimension == Dimension::Length => q.value.max(0.1),
+        _ => (tdia * 0.50).max(0.1),
+    };
+    Some(step_over_mm.min(tdia * 0.25).max(0.1))
+}
+
+/// Resolve the actual radial finishing stock remaining on an internal contour (`profile_inside`)
+/// when a prior `pocket`, `rest_pocket`, `profile_inside`, or concentric `drill` in the same setup
+/// already cleared the interior to at least the same Z bottom.
+pub(crate) fn prior_internal_rough_ae_mm(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+) -> Option<f64> {
+    if op.kind != "profile_inside" {
+        return None;
+    }
+    let cname = op.fields.get("contour").and_then(EvalVal::as_str)?;
+    let op_z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
+    let cur_leave_w = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+
+    // Optional circle geometry for matching prior concentric pilot drills
+    let circle_geom: Option<((f64, f64), f64)> = prog.contours.get(cname).and_then(|c| {
+        c.items.iter().rev().find_map(|it| {
+            if it.kind != "circle" {
+                return None;
+            }
+            let (cx, cy) = match it.fields.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => (
+                    t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+                    t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            let dia = q_val(it.fields.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                .or_else(|| q_val(it.fields.get("rad"), &[Dimension::Length]).map(|r| r * 2.0))?;
+            Some((op.transform.apply_xy(cx, cy), dia))
+        })
+    });
+
+    let mut remaining_wall: Option<f64> = None;
+    'scan: for st in &setup.steps {
+        for cand in &st.ops {
+            if std::ptr::eq(cand, op) {
+                break 'scan;
+            }
+            let z_covers = |cand_bot: Option<f64>| -> bool {
+                match (cand_bot, op_z_bot) {
+                    (Some(cb), Some(ob)) => cb <= ob + 0.5,
+                    _ => true,
+                }
+            };
+            if matches!(cand.kind.as_str(), "pocket" | "rest_pocket")
+                && cand.fields.get("boundary").and_then(EvalVal::as_str) == Some(cname)
+                && z_covers(q_val(cand.fields.get("z_bottom"), &[Dimension::Length]))
+            {
+                let pw = q_val(cand.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                remaining_wall = Some(pw);
+            } else if cand.kind == "profile_inside"
+                && cand.fields.get("contour").and_then(EvalVal::as_str) == Some(cname)
+                && z_covers(q_val(cand.fields.get("z_bottom"), &[Dimension::Length]))
+            {
+                let pw = q_val(cand.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                remaining_wall = Some(pw);
+            } else if cand.kind == "drill" {
+                if let Some(((ccx, ccy), cdia)) = circle_geom {
+                    let cz_top = q_val(cand.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                    let cdepth = q_val(cand.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
+                    if z_covers(Some(cz_top - cdepth)) {
+                        let d_tool = cand
+                            .fields
+                            .get("tool")
+                            .and_then(EvalVal::as_str)
+                            .and_then(|tn| prog.tools.get(tn));
+                        let ddia = d_tool
+                            .and_then(|t| q_val(t.get("dia"), &[Dimension::Length, Dimension::Diameter]))
+                            .unwrap_or(0.0);
+                        if ddia > 0.1 && ddia < cdia {
+                            let matched_pt = match cand.fields.get("at") {
+                                Some(EvalVal::List(pts)) => pts.iter().any(|pv| match pv {
+                                    EvalVal::Tuple(t) if t.len() >= 2 => {
+                                        let lx = t[0].as_qty().map(|q| q.value).unwrap_or(0.0);
+                                        let ly = t[1].as_qty().map(|q| q.value).unwrap_or(0.0);
+                                        let (wx, wy) = cand.transform.apply_xy(lx, ly);
+                                        (wx - ccx).hypot(wy - ccy) <= 0.15
+                                    }
+                                    _ => false,
+                                }),
+                                _ => false,
+                            };
+                            if matched_pt {
+                                let rem = ((cdia - ddia) * 0.5).max(0.05);
+                                remaining_wall = Some(remaining_wall.map_or(rem, |p| p.min(rem)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    remaining_wall.map(|pw| (pw - cur_leave_w).max(0.05))
+}
+
 pub(crate) fn profile_outside_radial_engagement_mm(
     prog: &ExpandedProgram,
     op: &ExpandedOp,
