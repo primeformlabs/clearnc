@@ -67,6 +67,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
     let mut setups = Vec::new();
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
     let mut published_datum_bounds: HashMap<String, (crate::motion::Mat3i, f64, f64, f64, f64)> = HashMap::new();
+    let mut prev_mill3_stock: HashMap<usize, crate::op2_stock_clip::Mill3SetupStockState> = HashMap::new();
     let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
@@ -91,7 +92,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let cur_rot_inv = crate::motion::mat3i_transpose(cur_rot);
         // Stock extents along this setup's own X/Y (face_mill passes, datum pickup positions, stock
         // roughing offsets): on a side setup they are not the Op 1 X/Y.
-        let (sx, sy, _) = crate::motion::setup_local_extents(cur_rot, stock_dims);
+        let (sx, sy, sz_local) = crate::motion::setup_local_extents(cur_rot, stock_dims);
+        let op2_stock_clip = crate::op2_stock_clip::clip_mill3_op2_stock(
+            &prev_mill3_stock,
+            setup,
+            resolved_ori,
+            sz_local,
+        );
 
         let mut setup_work_offset = setup
             .datum
@@ -122,6 +129,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
         let mut rest_stock = crate::rest_stock2d::RestStock2D::new();
+        let mut op2_extra_cleared: Vec<crate::rest_stock2d::ClearedRecord> = Vec::new();
+        let mut setup_face_from_max: Option<f64> = None;
+        let mut setup_face_to_min: Option<f64> = None;
+        let mut deepest_emitted_cut_z: f64 = 0.0;
         let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
@@ -2674,6 +2685,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
                 match op.kind.as_str() {
                     "face_mill" => {
+                        let raw_fz = q_or(op.fields.get("from_z"), 1.0);
+                        let tz = q_or(op.fields.get("to_z"), 0.0);
+                        let eff_fz = op2_stock_clip
+                            .as_ref()
+                            .map_or(raw_fz, |c| c.clip_face_mill_from_z(raw_fz, tz));
+                        if eff_fz > tz + 1e-6 {
+                            setup_face_from_max =
+                                Some(setup_face_from_max.map_or(eff_fz, |p| p.max(eff_fz)));
+                            setup_face_to_min =
+                                Some(setup_face_to_min.map_or(tz, |p| p.min(tz)));
+                        }
                         compile_face_mill_op(
                             op,
                             tool,
@@ -2683,6 +2705,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             clearance_z,
                             cut_dir,
                             feed,
+                            op2_stock_clip.as_ref(),
                             &base,
                             &mut moves,
                         );
@@ -3361,9 +3384,25 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         } else {
                                             Vec::new()
                                         };
+                                    let ring_outlines: Vec<Vec<(f64, f64)>> = if op2_stock_clip.is_some() {
+                                        rings.iter().map(ContourPath2D::outline).collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
+                                        if let Some(ref clip) = op2_stock_clip {
+                                            if clip.is_pocket_level_cleared(&ring_outlines, tr, z_next, z_cur) {
+                                                z_cur = z_next;
+                                                continue;
+                                            }
+                                        }
+                                        let entry_z_top = if op2_stock_clip.is_some() {
+                                            z_cur.max(deepest_emitted_cut_z)
+                                        } else {
+                                            z_cur
+                                        };
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                         if let Some(ref ts) = troch_slot {
                                             // Center-out trochoidal peeling for narrow work-hardening slots:
@@ -3426,7 +3465,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         &base,
                                                         (entry_c.0 + hr, entry_c.1),
                                                         entry_c,
-                                                        z_cur,
+                                                        entry_z_top,
                                                         z_next,
                                                         clearance_z,
                                                         helix_ramp_deg,
@@ -3435,12 +3474,12 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     opened_r = hr;
                                                 } else {
                                                     moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 }
                                             } else if pilot_clears_tool || !use_helix {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                             }
 
@@ -3555,7 +3594,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     emit_crc_contour_pass(
                                                         &mut moves,
                                                         fp,
-                                                        z_cur,
+                                                        entry_z_top,
                                                         z_next,
                                                         safe_link_z,
                                                         clearance_z,
@@ -3598,6 +3637,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 rings.len()
                                             };
                                             for (ring_idx, ring) in rings[..rough_end].iter().enumerate() {
+                                                if let Some(ref clip) = op2_stock_clip {
+                                                    if let Some(outline) = ring_outlines.get(ring_idx) {
+                                                        if clip.is_polyline_cleared(outline, tr, z_next, z_cur) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
                                                 // Along the floor from `p` to the ring's start, or to
                                                 // its point nearest `p` where the start is much further,
                                                 // when that keeps clear of the walls.
@@ -3638,14 +3684,14 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     if at.is_some() {
                                                         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                     }
-                                                    if let Some(((cx, cy), hr)) = helix(ring, z_cur, z_next) {
+                                                    if let Some(((cx, cy), hr)) = helix(ring, entry_z_top, z_next) {
                                                         entered_helix_r = hr;
                                                         emit_helix_entry(
                                                             &mut moves,
                                                             &base,
                                                             (cx + hr, cy),
                                                             (cx, cy),
-                                                            z_cur,
+                                                            entry_z_top,
                                                             z_next,
                                                             clearance_z,
                                                             helix_ramp_deg,
@@ -3695,7 +3741,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                                 &mut moves,
                                                                 &base,
                                                                 ring,
-                                                                z_cur,
+                                                                entry_z_top,
                                                                 z_next,
                                                                 clearance_z,
                                                                 angle_deg,
@@ -3705,7 +3751,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         }
                                                         _ => {
                                                             moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
-                                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                             ring.clone()
                                                         }
@@ -3745,7 +3791,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     emit_crc_contour_pass(
                                                         &mut moves,
                                                         fp,
-                                                        z_cur,
+                                                        entry_z_top,
                                                         z_next,
                                                         safe_link_z,
                                                         clearance_z,
@@ -3780,6 +3826,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             }
                                         }
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
                                         z_cur = z_next;
                                     }
                                 } else if let Some((acx, acy, r_in, r_out)) =
@@ -3803,9 +3850,35 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     let climb = cut_dir == "climb";
                                     let (wcx, wcy) = op.transform.apply_xy(acx, acy);
 
+                                    let annulus_polys: Vec<Vec<(f64, f64)>> = if op2_stock_clip.is_some() {
+                                        ring_radii
+                                            .iter()
+                                            .map(|&rad| {
+                                                (0..=32)
+                                                    .map(|k| {
+                                                        let a = (k as f64) * (2.0 * PI / 32.0);
+                                                        op.transform.apply_xy(acx + rad * a.cos(), acy + rad * a.sin())
+                                                    })
+                                                    .collect()
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let mut z_cur = z_top;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
+                                        if let Some(ref clip) = op2_stock_clip {
+                                            if clip.is_pocket_level_cleared(&annulus_polys, tr, z_next, z_cur) {
+                                                z_cur = z_next;
+                                                continue;
+                                            }
+                                        }
+                                        let entry_z_top = if op2_stock_clip.is_some() {
+                                            z_cur.max(deepest_emitted_cut_z)
+                                        } else {
+                                            z_cur
+                                        };
                                         let first_r = ring_radii[0];
                                         let (sx0, sy0) = op.transform.apply_xy(acx + first_r, acy);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
@@ -3823,7 +3896,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 &mut moves,
                                                 &base,
                                                 &ramp_ring,
-                                                z_cur,
+                                                entry_z_top,
                                                 z_next,
                                                 clearance_z,
                                                 angle_deg,
@@ -3832,7 +3905,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             );
                                         } else {
                                             moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                             moves.push(Move {
                                                 kind: "linear".into(),
                                                 z: Some(z_next),
@@ -3904,6 +3977,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         }
 
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
                                         z_cur = z_next;
                                     }
                                 } else {
@@ -3969,9 +4043,46 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         || !raster_segs.is_empty()
                                         || !wall_paths.is_empty()
                                         || !island_paths.is_empty();
+                                    let (world_raster_segs, island_loop_polys): (
+                                        Vec<((f64, f64), (f64, f64))>,
+                                        Vec<Vec<(f64, f64)>>,
+                                    ) = if op2_stock_clip.is_some() {
+                                        let rsegs = raster_segs
+                                            .iter()
+                                            .map(|&(a, b)| {
+                                                (
+                                                    op.transform.apply_xy(a.0, a.1),
+                                                    op.transform.apply_xy(b.0, b.1),
+                                                )
+                                            })
+                                            .collect();
+                                        let mut lps: Vec<Vec<(f64, f64)>> =
+                                            wall_paths.iter().map(ContourPath2D::outline).collect();
+                                        lps.extend(island_paths.iter().map(ContourPath2D::outline));
+                                        (rsegs, lps)
+                                    } else {
+                                        (Vec::new(), Vec::new())
+                                    };
                                     let mut z_cur = z_top;
                                     while has_island_pocket_work && z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
+                                        if let Some(ref clip) = op2_stock_clip {
+                                            if clip.is_raster_and_loops_cleared(
+                                                &world_raster_segs,
+                                                &island_loop_polys,
+                                                tr,
+                                                z_next,
+                                                z_cur,
+                                            ) {
+                                                z_cur = z_next;
+                                                continue;
+                                            }
+                                        }
+                                        let entry_z_top = if op2_stock_clip.is_some() {
+                                            z_cur.max(deepest_emitted_cut_z)
+                                        } else {
+                                            z_cur
+                                        };
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 
                                         // 1. Island-safe entry plunge (helical or vertical; ramp enters along raster segments below)
@@ -3990,7 +4101,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     &base,
                                                     (hx, hy),
                                                     (wx, wy),
-                                                    z_cur,
+                                                    entry_z_top,
                                                     z_next,
                                                     clearance_z,
                                                     helix_ramp_deg,
@@ -3999,7 +4110,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 cur_local = Some((ex + hr, ey));
                                             } else {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wx), y: Some(wy), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 cur_local = Some((ex, ey));
                                             }
@@ -4038,7 +4149,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         &base,
                                                         (w0x, w0y),
                                                         (w1x, w1y),
-                                                        z_cur,
+                                                        entry_z_top,
                                                         z_next,
                                                         clearance_z,
                                                         angle_deg,
@@ -4047,7 +4158,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     );
                                                 } else {
                                                     moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 }
                                             }
@@ -4089,7 +4200,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 emit_crc_contour_pass(
                                                     &mut moves,
                                                     wp,
-                                                    z_cur,
+                                                    entry_z_top,
                                                     z_next,
                                                     safe_link_z,
                                                     clearance_z,
@@ -4108,7 +4219,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             } else {
                                                 moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 emit_contour_path_moves_scaled(
                                                     &mut moves,
@@ -4125,7 +4236,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         for ipath in &island_paths {
                                             moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), x: Some(ipath.start.0), y: Some(ipath.start.1), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(entry_z_top + clearance_z), ..base.clone() });
                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                             emit_contour_path_moves(&mut moves, ipath, z_next, feed, &base);
                                         }
@@ -4146,6 +4257,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         }
 
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
                                         z_cur = z_next;
                                     }
                                 }
@@ -4944,6 +5056,27 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     _ => {}
                 }
 
+                // Track deepest emitted cutting Z in this setup (for Lean 4 SafetyGate plunge safety)
+                if op_moves_start < moves.len() {
+                    for mv in &moves[op_moves_start..] {
+                        if matches!(
+                            mv.kind.as_str(),
+                            "linear"
+                                | "arc_cw"
+                                | "arc_ccw"
+                                | "cycle_drill"
+                                | "cycle_peck"
+                                | "cycle_bore"
+                                | "cycle_ream"
+                                | "cycle_tap"
+                        ) {
+                            if let Some(z) = mv.z {
+                                deepest_emitted_cut_z = deepest_emitted_cut_z.min(z);
+                            }
+                        }
+                    }
+                }
+
                 // Update per-setup 2D remaining-stock tracker from actual emitted toolpath moves
                 if matches!(
                     op.kind.as_str(),
@@ -4976,6 +5109,31 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         is_twist,
                         &moves[op_moves_start..],
                         (init_x, init_y, init_z),
+                    );
+                } else if op.kind == "profile_outside" && op_moves_start < moves.len() {
+                    let init_x = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.x)
+                        .unwrap_or(0.0);
+                    let init_y = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.y)
+                        .unwrap_or(0.0);
+                    let init_z = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.z)
+                        .unwrap_or(retract_z);
+                    let op_tdia = q_or(tool.get("dia"), 0.0);
+                    let op_zt = q_or(op.fields.get("z_top"), 0.0);
+                    crate::op2_stock_clip::record_mill3_outer_profile_moves(
+                        op_tdia,
+                        op_zt,
+                        &moves[op_moves_start..],
+                        (init_x, init_y, init_z),
+                        &mut op2_extra_cleared,
                     );
                 }
 
@@ -5106,6 +5264,34 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         for (k, (x0, x1, y0, y1)) in cur_setup_datum_bounds {
             published_datum_bounds.insert(k, (cur_rot, x0, x1, y0, y1));
         }
+
+        let removed_top_alw = match (setup_face_from_max, setup_face_to_min) {
+            (Some(fz), Some(tz)) if fz > tz => fz - tz,
+            _ => 0.0,
+        };
+        let setup_z_zero_mode = setup
+            .datum
+            .get("z_zero")
+            .or_else(|| setup.datum.get("z0"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut setup_cleared = rest_stock.records;
+        setup_cleared.extend(op2_extra_cleared);
+        prev_mill3_stock.insert(
+            setup.index,
+            crate::op2_stock_clip::Mill3SetupStockState {
+                setup_index: setup.index,
+                orientation: setup.orientation.clone(),
+                rot: cur_rot,
+                local_stock_z: sz_local,
+                z_zero_mode: setup_z_zero_mode,
+                removed_top_alw,
+                faced_to_z: setup_face_to_min,
+                cleared_records: setup_cleared,
+            },
+        );
 
         setups.push(SetupMotion {
             index: setup.index,
@@ -9539,13 +9725,15 @@ fn compile_face_mill_op(
     clearance_z: f64,
     cut_dir: &str,
     feed: f64,
+    op2_clip: Option<&crate::op2_stock_clip::Mill3Op2StockClip>,
     base: &Move,
     moves: &mut Vec<Move>,
 ) {
     let tdia = q_or(tool.get("dia"), 50.0);
     let tr = tdia * 0.5;
-    let from_z = q_or(op.fields.get("from_z"), 1.0);
+    let raw_from_z = q_or(op.fields.get("from_z"), 1.0);
     let to_z = q_or(op.fields.get("to_z"), 0.0);
+    let from_z = op2_clip.map_or(raw_from_z, |c| c.clip_face_mill_from_z(raw_from_z, to_z));
     let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
     let default_so_pct = tool
         .get("max_step_over")

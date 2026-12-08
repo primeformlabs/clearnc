@@ -25,6 +25,7 @@ pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
 pub mod motion;
+pub mod op2_stock_clip;
 pub mod optimizer;
 pub mod parser;
 pub mod post_lathe;
