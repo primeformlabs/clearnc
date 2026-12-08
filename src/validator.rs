@@ -155,7 +155,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "ream" | "bore" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -9058,6 +9058,19 @@ fn validate_mill3(
                                 Some(s_title),
                                 Some(st_title),
                                 Some("Use 'order: auto' (shortest-path routing) or 'order: strict' (preserve exact written order)."),
+                            );
+                        }
+                    }
+                    if op.kind == "drill" {
+                        if let Err(msg) = crate::cycle_opt::parse_peck_mode_val(op.fields.get("peck_mode")) {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_peck_mode",
+                                format!("Operation 'drill' has invalid peck_mode: {msg}"),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'peck_mode: chip_break' (G73) or 'peck_mode: full_retract' (G83), or omit for automatic selection."),
                             );
                         }
                     }

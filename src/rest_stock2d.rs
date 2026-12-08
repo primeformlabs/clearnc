@@ -1282,13 +1282,16 @@ pub fn plan_and_emit_rest_pocket(
             for (run_idx, run) in z_runs.iter().enumerate() {
                 let entry = run.entry_point();
                 let need_full_retract = !emitted_any_move;
+                let need_xy_move = need_full_retract
+                    || run_idx > 0
+                    || last_xy.is_none_or(|p| dist(p, entry) > 1e-3);
                 if need_full_retract {
                     moves.push(Move {
                         kind: "rapid".into(),
                         z: Some(params.retract_z),
                         ..params.base_move.clone()
                     });
-                } else if run_idx > 0 || last_xy.is_some_and(|p| dist(p, entry) > 1e-3) {
+                } else if need_xy_move {
                     moves.push(Move {
                         kind: "rapid".into(),
                         z: Some(link_z),
@@ -1296,21 +1299,28 @@ pub fn plan_and_emit_rest_pocket(
                     });
                 }
 
-                // Rapid XY to entry point (always at >= link_z >= clearance_z: Lean-4 certified!)
-                moves.push(Move {
-                    kind: "rapid".into(),
-                    x: Some(entry.0),
-                    y: Some(entry.1),
-                    ..params.base_move.clone()
-                });
+                if need_xy_move {
+                    // Rapid XY to entry point (always at >= link_z >= clearance_z: Lean-4 certified!)
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(entry.0),
+                        y: Some(entry.1),
+                        ..params.base_move.clone()
+                    });
 
-                // Pure vertical Z rapid down to local approach clearance above z_cur
-                let approach_z = (z_cur + params.clearance_z).min(link_z);
-                moves.push(Move {
-                    kind: "rapid".into(),
-                    z: Some(approach_z),
-                    ..params.base_move.clone()
-                });
+                    // Pure vertical Z rapid down to live-Z approach clearance above z_cur over cleared cavity
+                    let approach_z = crate::cycle_opt::live_z_approach(
+                        z_cur,
+                        params.z_top,
+                        params.clearance_z,
+                        link_z,
+                    );
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(approach_z),
+                        ..params.base_move.clone()
+                    });
+                }
 
                 // Plunge to cutting Z (into cleared air when lead-in arc is present)
                 moves.push(Move {

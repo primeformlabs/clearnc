@@ -768,7 +768,7 @@ pub fn can_coalesce_hole_ops(a: &ExpandedOp, b: &ExpandedOp) -> bool {
         _ => false,
     };
 
-    let common_keys_str = ["tool", "coolant", "depth_ref", "order", "spec", "side", "hand", "direction", "comp_mode"];
+    let common_keys_str = ["tool", "coolant", "depth_ref", "order", "peck_mode", "spec", "side", "hand", "direction", "comp_mode"];
     let common_keys_qty = ["z_top", "z_bottom", "depth", "peck", "dwell", "speed", "feed", "passes"];
     let common_keys_bool = ["through", "spring_pass"];
 

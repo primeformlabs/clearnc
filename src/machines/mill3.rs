@@ -143,6 +143,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05 P2 (MAZAK HIGH-SPEED SMOOTHING ON)".into()),
                 smoothing_off: Some("G05 P0 (CANCEL HIGH-SPEED SMOOTHING)".into()),
                 tsc_on_mcode: Some("M51".into()),
@@ -195,6 +196,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G187 P2 (HAAS SMOOTHING MEDIUM)".into()),
                 smoothing_off: Some("G187 (RESET HAAS SMOOTHING)".into()),
                 tsc_on_mcode: Some("M88".into()),
@@ -299,6 +301,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05.1 Q1 (AICC CONTOUR CONTROL)".into()),
                 smoothing_off: Some("G05.1 Q0 (CANCEL AICC CONTOUR CONTROL)".into()),
                 tsc_on_mcode: Some("M07".into()),
@@ -351,6 +354,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05.1 Q1 (SGI.5 HIGH-SPEED SMOOTHING)".into()),
                 smoothing_off: Some("G05.1 Q0 (CANCEL SGI.5 SMOOTHING)".into()),
                 tsc_on_mcode: Some("M07".into()),
@@ -403,6 +407,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G187 P2 (HAAS SMOOTHING MEDIUM)".into()),
                 smoothing_off: Some("G187 (RESET HAAS SMOOTHING)".into()),
                 tsc_on_mcode: Some("M88".into()),
@@ -455,6 +460,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05.1 Q1 (AICC CONTOUR CONTROL)".into()),
                 smoothing_off: Some("G05.1 Q0 (CANCEL AICC CONTOUR CONTROL)".into()),
                 tsc_on_mcode: None,
@@ -507,6 +513,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: false,
+                has_double_arm_atc: true,
                 smoothing_on: Some("CYCLE832(0.01, _FINISH, 1)".into()),
                 smoothing_off: Some("CYCLE832()".into()),
                 tsc_on_mcode: None,
@@ -767,6 +774,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: false,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05.1 Q1 (AICC CONTOUR CONTROL)".into()),
                 smoothing_off: Some("G05.1 Q0 (CANCEL AICC CONTOUR CONTROL)".into()),
                 tsc_on_mcode: None,
@@ -975,6 +983,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G131 F5000. E0.01 J1 (OKUMA SUPER-NURBS ON)".into()),
                 smoothing_off: Some("G130 (CANCEL OKUMA SUPER-NURBS)".into()),
                 tsc_on_mcode: Some("M51".into()),
@@ -1027,6 +1036,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: true,
+                has_double_arm_atc: true,
                 smoothing_on: Some("G05.1 Q1 (SGI.5 HIGH-SPEED SMOOTHING)".into()),
                 smoothing_off: Some("G05.1 Q0 (CANCEL SGI.5 SMOOTHING)".into()),
                 tsc_on_mcode: Some("M07".into()),

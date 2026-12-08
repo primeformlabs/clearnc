@@ -774,12 +774,22 @@ pub fn apply_milling_auto_params(
                             }
                             op.fields
                                 .insert("peck".into(), EvalVal::Qty(Quantity::mm(peck_mm)));
+                            let peck_mode = crate::cycle_opt::resolve_peck_mode(
+                                crate::cycle_opt::parse_peck_mode_val(op.fields.get("peck_mode"))
+                                    .ok()
+                                    .flatten(),
+                                &material,
+                                hole_depth,
+                                tdia,
+                            );
                             fields_log.push(AutoDerivedField {
                                 field: "peck".into(),
                                 value: format!("{}mm", fmt_trim(peck_mm)),
                                 reason: format!(
-                                    "{:.2}xD safe chip-breaking peck for {substrate} in {}",
+                                    "{:.2}xD safe {} ({}) peck for {substrate} in {}",
                                     peck_mm / tdia,
+                                    peck_mode.as_str(),
+                                    peck_mode.iso_gcode(),
                                     mech.name
                                 ),
                             });

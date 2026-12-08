@@ -13,6 +13,7 @@ pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
 pub mod compiler_millturn;
+pub mod cycle_opt;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;

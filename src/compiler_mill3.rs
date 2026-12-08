@@ -3031,7 +3031,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 for wp in paths {
                                                     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                                     moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                     emit_contour_path_moves_scaled(
                                                         &mut moves,
@@ -3435,12 +3435,12 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     opened_r = hr;
                                                 } else {
                                                     moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 }
                                             } else if pilot_clears_tool || !use_helix {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                             }
 
@@ -3705,7 +3705,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         }
                                                         _ => {
                                                             moves.push(Move { kind: "rapid".into(), x: Some(ring.start.0), y: Some(ring.start.1), ..base.clone() });
-                                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                             ring.clone()
                                                         }
@@ -3832,7 +3832,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             );
                                         } else {
                                             moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                             moves.push(Move {
                                                 kind: "linear".into(),
                                                 z: Some(z_next),
@@ -3999,7 +3999,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 cur_local = Some((ex + hr, ey));
                                             } else {
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wx), y: Some(wy), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 cur_local = Some((ex, ey));
                                             }
@@ -4047,7 +4047,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                     );
                                                 } else {
                                                     moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, safe_link_z)), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 }
                                             }
@@ -4108,7 +4108,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             } else {
                                                 moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, safe_link_z)), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                 emit_contour_path_moves_scaled(
                                                     &mut moves,
@@ -4125,7 +4125,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         for ipath in &island_paths {
                                             moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                             moves.push(Move { kind: "rapid".into(), x: Some(ipath.start.0), y: Some(ipath.start.1), ..base.clone() });
-                                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, safe_link_z)), ..base.clone() });
                                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                             emit_contour_path_moves(&mut moves, ipath, z_next, feed, &base);
                                         }
@@ -4672,7 +4672,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 }
                                                 EntryStrategy::Plunge => {
                                                     moves.push(Move { kind: "rapid".into(), x: Some(opt_path.start.0), y: Some(opt_path.start.1), ..base.clone() });
-                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, hop_z)), ..base.clone() });
                                                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                                                     opt_path
                                                 }
@@ -4771,7 +4771,6 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let depth = q_or(op.fields.get("depth"), 10.0);
                             let peck = q_or(op.fields.get("peck"), 0.0);
                             let dwell_s = q_or(op.fields.get("dwell"), 0.0);
-                            let r_plane = z_top + clearance_z;
                             let rpm = resolved_rpm.unwrap_or(800.0);
                             let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
                                 let spec = tool.get("spec").and_then(EvalVal::as_str).unwrap_or("M6x1.0");
@@ -4824,6 +4823,39 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             } else {
                                 depth
                             };
+                            let z_bot_hole = z_top - eff_depth;
+                            // Live-Z stepped drilling: when drilling inside an already-cleared pocket cavity,
+                            // drop R-plane vertically to `cleared_floor + min(clearance_z, 1.5mm)` instead of
+                            // slow-feeding through empty air from original `z_top`.
+                            let live_z_top = if op.kind == "drill" {
+                                crate::cycle_opt::cleared_drill_surface_z(
+                                    &rest_stock,
+                                    &pts,
+                                    hole_dia,
+                                    z_top,
+                                    z_bot_hole,
+                                )
+                                .unwrap_or(z_top)
+                            } else {
+                                z_top
+                            };
+                            let r_plane = crate::cycle_opt::live_z_drill_r_plane(live_z_top, clearance_z);
+                            let live_cycle_depth = (live_z_top - z_bot_hole).max(0.1);
+                            let peck_mode = if ckind == "cycle_peck" {
+                                let explicit_pm = crate::cycle_opt::parse_peck_mode_val(
+                                    op.fields.get("peck_mode"),
+                                )
+                                .ok()
+                                .flatten();
+                                Some(crate::cycle_opt::resolve_peck_mode(
+                                    explicit_pm,
+                                    &prog.material,
+                                    live_cycle_depth,
+                                    hole_dia,
+                                ))
+                            } else {
+                                None
+                            };
                             let hole_ctx = crate::hole_opt::HoleClearanceContext::for_setup_at(
                                 prog,
                                 setup,
@@ -4856,9 +4888,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 }
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
                                 let mut hole_meta = json!({
-                                    "z_top_mm": z_top,
+                                    "z_top_mm": live_z_top,
                                     "r_plane_mm": r_plane,
-                                    "depth_mm": eff_depth,
+                                    "depth_mm": live_cycle_depth,
                                     "peck_mm": peck,
                                     "retract_z_mm": retract_z,
                                     "return_plane": hop.return_mode.as_gcode(),
@@ -4875,6 +4907,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         "tip_angle_deg": tip_angle_deg,
                                     }
                                 });
+                                if let Some(pm) = peck_mode {
+                                    hole_meta["peck_mode"] = json!(pm.as_str());
+                                }
                                 if hop.next_hop_obstructed {
                                     hole_meta["next_hop_obstructed"] = json!(true);
                                 }
@@ -5509,6 +5544,13 @@ fn emit_level_rough_or_surface_finish(
         for (slice_idx, slice) in slices.iter().enumerate() {
             let z_cur = slice.z_stock_top;
             let z_next = slice.z;
+            // Ball/bull-nose cutters leave spherical corner/wall cusps above `z_cur` on prior Z slices;
+            // pad vertical rapid entry height conservatively so Live-Z approach never grazes a ball cusp.
+            let z_entry_stock = if corner_rad > 0.1 && z_cur < z_top - 1e-4 {
+                (z_cur + (corner_rad * 0.5).max(clearance_z)).min(z_top)
+            } else {
+                z_cur
+            };
             let mut slice_base = base.clone();
             if slice.is_adaptive_intermediate {
                 slice_base.meta = json!({
@@ -5556,7 +5598,7 @@ fn emit_level_rough_or_surface_finish(
                                 &slice_base,
                                 (w0x, w0y),
                                 (w1x, w1y),
-                                z_cur,
+                                z_entry_stock,
                                 z_next,
                                 clearance_z,
                                 angle_deg,
@@ -5565,8 +5607,9 @@ fn emit_level_rough_or_surface_finish(
                             );
                         }
                         EntryStrategy::Plunge => {
+                            let approach_z = crate::cycle_opt::live_z_approach(z_entry_stock, z_top, clearance_z, safe_link_z);
                             moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..slice_base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..slice_base.clone() });
                             moves.push(Move {
                                 kind: "linear".into(),
                                 z: Some(z_next),
@@ -5601,7 +5644,7 @@ fn emit_level_rough_or_surface_finish(
                             moves,
                             &slice_base,
                             wpath,
-                            z_cur,
+                            z_entry_stock,
                             z_next,
                             clearance_z,
                             angle_deg,
@@ -5609,15 +5652,17 @@ fn emit_level_rough_or_surface_finish(
                             feed,
                         ),
                         EntryStrategy::Plunge => {
+                            let approach_z = crate::cycle_opt::live_z_approach(z_entry_stock, z_top, clearance_z, safe_link_z);
                             moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..slice_base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..slice_base.clone() });
                             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..slice_base.clone() });
                             wpath.clone()
                         }
                     }
                 } else {
+                    let approach_z = crate::cycle_opt::live_z_approach(z_entry_stock, z_top, clearance_z, safe_link_z);
                     moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..slice_base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..slice_base.clone() });
                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..slice_base.clone() });
                     wpath.clone()
                 };
@@ -5753,6 +5798,11 @@ fn emit_level_rough_or_surface_finish(
     for (slice_idx, slice) in slices.iter().enumerate() {
         let z_cur = slice.z_stock_top;
         let z_next = slice.z;
+        let z_entry_stock = if corner_rad > 0.1 && z_cur < z_top - 1e-4 {
+            (z_cur + (corner_rad * 0.5).max(clearance_z)).min(z_top)
+        } else {
+            z_cur
+        };
         let mut slice_base = base.clone();
         if slice.is_adaptive_intermediate {
             slice_base.meta = json!({
@@ -5774,7 +5824,7 @@ fn emit_level_rough_or_surface_finish(
                     &slice_base,
                     a0,
                     b0,
-                    z_cur,
+                    z_entry_stock,
                     z_next,
                     clearance_z,
                     angle_deg,
@@ -5783,8 +5833,9 @@ fn emit_level_rough_or_surface_finish(
                 );
             }
             EntryStrategy::Plunge => {
+                let approach_z = crate::cycle_opt::live_z_approach(z_entry_stock, z_top, clearance_z, retract_z);
                 moves.push(Move { kind: "rapid".into(), x: Some(a0.0), y: Some(a0.1), ..slice_base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..slice_base.clone() });
                 moves.push(Move {
                     kind: "linear".into(),
                     z: Some(z_next),
@@ -6085,7 +6136,7 @@ fn emit_zigzag_ramp(
     feed: f64,
 ) {
     let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
-    let z_clear = z_cur + clearance_z;
+    let z_clear = crate::cycle_opt::live_z_approach(z_cur, 0.0, clearance_z, z_cur + clearance_z);
     let z_ramp_top = z_cur + clearance_z.min(0.5);
     let dz = (z_ramp_top - z_next).max(0.0);
     moves.push(Move { kind: "rapid".into(), x: Some(a.0), y: Some(a.1), ..base.clone() });
@@ -6157,7 +6208,7 @@ pub(crate) fn emit_path_ramp_entry(
     plunge_feed: f64,
     feed: f64,
 ) -> ContourPath2D {
-    let z_clear = z_cur + clearance_z;
+    let z_clear = crate::cycle_opt::live_z_approach(z_cur, 0.0, clearance_z, z_cur + clearance_z);
     let z_ramp_top = z_cur + clearance_z.min(0.5);
     let elements = path.elements();
     let is_closed = !elements.is_empty()
@@ -6282,7 +6333,7 @@ fn emit_closed_loop(
     }
     moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
     moves.push(Move { kind: "rapid".into(), x: Some(pts[0].0), y: Some(pts[0].1), ..base.clone() });
-    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, 0.0, clearance_z, retract_z)), ..base.clone() });
     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
     for &(px, py) in &pts[1..] {
         moves.push(Move { kind: "linear".into(), x: Some(px), y: Some(py), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
@@ -7192,7 +7243,7 @@ pub(crate) fn emit_crc_contour_pass(
         });
         moves.push(Move {
             kind: "rapid".into(),
-            z: Some(z_cur + clearance_z),
+            z: Some(crate::cycle_opt::live_z_approach(z_cur, 0.0, clearance_z, safe_link_z)),
             ..base.clone()
         });
         moves.push(Move {
@@ -7334,7 +7385,7 @@ pub(crate) fn emit_crc_contour_pass(
     });
     moves.push(Move {
         kind: "rapid".into(),
-        z: Some(z_cur + clearance_z),
+        z: Some(crate::cycle_opt::live_z_approach(z_cur, 0.0, clearance_z, safe_link_z)),
         ..base.clone()
     });
     moves.push(Move {

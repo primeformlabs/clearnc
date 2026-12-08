@@ -710,6 +710,7 @@ pub fn build_schema() -> ClearncSchema {
                 p("z_top", "mm", true, Some("0mm"), "0mm", "Surface Z coordinate at hole top", &[]),
                 p("depth", "mm", true, Some("15mm"), "15mm", "Total drill depth below z_top", &[]),
                 p("peck", "mm", false, Some("5mm"), "5mm", "Peck increment for chip evacuation", &[]),
+                p("peck_mode", "enum", false, None, "chip_break", "Peck retract strategy ('chip_break' G73 / CYCLE83 VARI=0 or 'full_retract' G83 / CYCLE83 VARI=1; auto-selected from depth/D and material when omitted)", &["chip_break", "full_retract"]),
                 p("order", "enum", false, Some("auto"), "auto", "Hole visit order policy ('auto' shortest-path routing or 'strict' user-written order)", &["auto", "strict"]),
                 p("speed", "rpm | m/min", true, Some("5000 rpm"), "5000 rpm", "Spindle speed", &[]),
                 p("feed", "mm/min", true, Some("500 mm/min"), "500 mm/min", "Axial drilling feed rate", &[]),
