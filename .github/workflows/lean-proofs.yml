@@ -37,13 +37,14 @@ jobs:
 
       - name: Install Lean 4 via elan (matching proofs/lean-toolchain)
         run: |
+          export PATH="$HOME/.elan/bin:$PATH"
           if ! command -v elan >/dev/null 2>&1; then
             curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.elan/bin:$PATH"
           TOOLCHAIN=$(tr -d '\r\n' < proofs/lean-toolchain)
           elan toolchain install "$TOOLCHAIN"
+          elan default "$TOOLCHAIN"
           lean --version
           lake --version
 
