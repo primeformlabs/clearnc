@@ -29,6 +29,7 @@ pub mod post_millturn;
 pub mod post_tool_setup;
 pub mod pretty;
 pub mod process_health;
+pub mod rest_stock2d;
 pub mod schema;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;

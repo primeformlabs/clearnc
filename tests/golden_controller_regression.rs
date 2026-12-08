@@ -33,11 +33,11 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after pocket centering, nearest-point linking, full-slot opening feed derating,
-        // and internal concave-arc inverse-radius feed scaling (audited, 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xcbd6277d634f74aa, 955),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xacdf23489d0348ac, 959),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x713049eceac23dc7, 970),
+        // Updated after stock-aware 2D rest machining (eliminates straight-wall air-cutting on
+        // main_pocket rest_pocket with tangential R1.95 lead-in/out arcs, audited: 0 collisions / 0 gouges).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xe982fbdc26f32f9f, 915),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xf085d0171322844d, 919),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x942da2008f03ec2e, 930),
         // Updated after pocket nearest-point linking & concave-arc feed scaling (audited, 0 collisions).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x1534297f5a941b1e, 630),
         ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x2fdd4ef65bdaf7f7, 631),

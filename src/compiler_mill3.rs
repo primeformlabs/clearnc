@@ -117,6 +117,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
+        let mut rest_stock = crate::rest_stock2d::RestStock2D::new();
         let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
@@ -2826,85 +2828,282 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     .collect();
 
                                 if op.kind == "rest_pocket" {
-                                    // Rest-pocket traces the tight rounded wall contour, using exact
-                                    // polygon insets where corner-offsetting would self-intersect,
-                                    // and clipping around any tight-clearance islands.
-                                    let keep = tr + leave_w;
-                                    let raw_poly = plain_polygon(cont);
-                                    let needs_exact_poly = raw_poly.as_ref().is_some_and(|raw| {
-                                        polygon_offset_path(raw, -keep).is_none_or(|p| {
-                                            !keeps_clear(&p, raw, keep, true)
-                                                || !offset_edges_keep_direction(raw, -keep)
-                                        })
-                                    });
-                                    let island_keepouts: Vec<IslandKeepout2D> = island_contours
+                                    // True Stock-Aware Rest Machining:
+                                    // - When prior clearing ops exist in `rest_stock` near this pocket,
+                                    //   clip progressive wall & island peel layers against the exact
+                                    //   2D swept-circle remaining stock (eliminating air-cutting along
+                                    //   already-cleared walls, peeling deep corner cusps in multi-pass
+                                    //   steps <= step_over, with gouge-checked tangential lead-in/out
+                                    //   arcs and concave-arc inverse-radius feed scaling).
+                                    // - When no prior clearing exists (standalone rest_pocket), preserve
+                                    //   exact wall-loop behavior.
+                                    let keep = eff_inset;
+                                    let bname = op
+                                        .fields
+                                        .get("boundary")
+                                        .or_else(|| op.fields.get("contour"))
+                                        .and_then(EvalVal::as_str)
+                                        .unwrap_or("");
+                                    let rest_step_over_pct = q_or(op.fields.get("step_over"), 40.0).clamp(10.0, 90.0);
+                                    let rest_step_over_mm = (tdia * rest_step_over_pct / 100.0).max(0.1);
+                                    let peel_step = (rest_step_over_mm * 0.70).clamp(0.15, rest_step_over_mm);
+
+                                    let island_keepouts_opt: Vec<Option<IslandKeepout2D>> = island_contours
                                         .iter()
-                                        .filter_map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
+                                        .map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
                                         .collect();
-                                    let clipped_paths: Option<Vec<ContourPath2D>> = if needs_exact_poly {
-                                        Some(
-                                            contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                    let all_island_keepouts: Vec<&IslandKeepout2D> = island_keepouts_opt
+                                        .iter()
+                                        .filter_map(|k| k.as_ref())
+                                        .collect();
+
+                                    let to_rest_path = |cp: ContourPath2D| -> crate::rest_stock2d::RestPath2D {
+                                        crate::rest_stock2d::RestPath2D {
+                                            start: cp.start,
+                                            segs: cp
+                                                .segs
                                                 .into_iter()
-                                                .flat_map(|wp| {
-                                                    wall_loop_outside_islands(&wp, &island_keepouts)
-                                                        .unwrap_or_else(|| vec![wp])
+                                                .map(|s| match s {
+                                                    PathSeg2D::Line { to } => crate::rest_stock2d::RestSeg2D::Line { to },
+                                                    PathSeg2D::Arc { to, center, ccw } => {
+                                                        crate::rest_stock2d::RestSeg2D::Arc { to, center, ccw }
+                                                    }
                                                 })
                                                 .collect(),
-                                        )
-                                    } else if !island_keepouts.is_empty() {
-                                        contour_path(cont, -keep, &op.transform, true, cut_dir)
-                                            .and_then(|wp| wall_loop_outside_islands(&wp, &island_keepouts))
-                                    } else {
-                                        None
+                                        }
                                     };
 
-                                    let mut z_cur = z_top;
-                                    while z_cur > target_bot + 1e-6 {
-                                        let z_next = (z_cur - step_down).max(target_bot);
-                                        if let Some(ref paths) = clipped_paths {
-                                            for wp in paths {
-                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
-                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                emit_contour_path_moves_scaled(
-                                                    &mut moves,
-                                                    wp,
-                                                    z_next,
-                                                    feed,
-                                                    if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None },
-                                                    &base,
-                                                );
-                                                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                    let wall0_raw: Vec<ContourPath2D> =
+                                        contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                            .into_iter()
+                                            .flat_map(|wp| {
+                                                wall_loop_outside_island_refs(&wp, &all_island_keepouts)
+                                                    .unwrap_or_else(|| vec![wp])
+                                            })
+                                            .collect();
+                                    let wall0_rest: Vec<crate::rest_stock2d::RestPath2D> =
+                                        wall0_raw.iter().cloned().map(&to_rest_path).collect();
+
+                                    let mut w_bbox = (
+                                        f64::INFINITY,
+                                        f64::NEG_INFINITY,
+                                        f64::INFINITY,
+                                        f64::NEG_INFINITY,
+                                    );
+                                    for p in &wall0_rest {
+                                        let b = p.bbox();
+                                        w_bbox.0 = w_bbox.0.min(b.0);
+                                        w_bbox.1 = w_bbox.1.max(b.1);
+                                        w_bbox.2 = w_bbox.2.min(b.2);
+                                        w_bbox.3 = w_bbox.3.max(b.3);
+                                    }
+
+                                    let has_prior_stock = w_bbox.0.is_finite()
+                                        && rest_stock.has_records_near(w_bbox, tr + 2.0);
+
+                                    if has_prior_stock && !wall0_rest.is_empty() {
+                                        let eff_from_dia = op
+                                            .fields
+                                            .get("from_tool")
+                                            .and_then(EvalVal::as_str)
+                                            .and_then(|ft| prog.tools.get(ft))
+                                            .and_then(|t| q_opt(t.get("dia")))
+                                            .or_else(|| {
+                                                let sig = crate::rest_stock2d::transform_signature(&op.transform);
+                                                rest_stock
+                                                    .infer_from_tool(bname, tdia, sig)
+                                                    .map(|p| p.tool_dia)
+                                            })
+                                            .unwrap_or(tdia * 2.0);
+
+                                        let oracle_check = crate::rest_stock2d::RestCavityOracle {
+                                            boundary: cont,
+                                            islands: &island_contours,
+                                            transform: &op.transform,
+                                            keep,
+                                        };
+                                        let mut wall_layers: Vec<Vec<crate::rest_stock2d::RestPath2D>> =
+                                            vec![wall0_rest];
+                                        for k in 1..=20usize {
+                                            let inset_k = keep + (k as f64) * peel_step;
+                                            let layer_k: Vec<crate::rest_stock2d::RestPath2D> =
+                                                contour_paths(cont, -inset_k, &op.transform, true, cut_dir)
+                                                    .into_iter()
+                                                    .flat_map(|wp| {
+                                                        wall_loop_outside_island_refs(&wp, &all_island_keepouts)
+                                                            .unwrap_or_else(|| vec![wp])
+                                                    })
+                                                    .map(&to_rest_path)
+                                                    .filter(|rp| oracle_check.path_stays_at_inset(rp, inset_k))
+                                                    .collect();
+                                            if layer_k.is_empty() {
+                                                break;
                                             }
+                                            wall_layers.push(layer_k);
+                                        }
+
+                                        let mut island_layers: Vec<Vec<crate::rest_stock2d::RestPath2D>> =
+                                            Vec::new();
+                                        if !island_contours.is_empty() {
+                                            let world_wall_poly: Option<Vec<(f64, f64)>> =
+                                                plain_polygon(cont).map(|raw| {
+                                                    raw.iter()
+                                                        .map(|&(x, y)| op.transform.apply_xy(x, y))
+                                                        .collect()
+                                                });
+                                            let max_isl_k = (((eff_from_dia * 0.5 - tr).max(0.0) / peel_step)
+                                                .ceil() as usize)
+                                                .clamp(0, 6);
+                                            for k in 0..=max_isl_k {
+                                                let extra = (k as f64) * peel_step;
+                                                let mut layer_paths = Vec::new();
+                                                for (idx, ic) in island_contours.iter().enumerate() {
+                                                    let exp = if contour_is_pre_offset(ic) {
+                                                        extra
+                                                    } else {
+                                                        keep + extra
+                                                    };
+                                                    let others: Vec<&IslandKeepout2D> = island_keepouts_opt
+                                                        .iter()
+                                                        .enumerate()
+                                                        .filter(|&(j, _)| j != idx)
+                                                        .filter_map(|(_, ko)| ko.as_ref())
+                                                        .collect();
+                                                    for ip in contour_paths(ic, exp, &op.transform, false, cut_dir) {
+                                                        let in_wall = if let Some(ref wp) = world_wall_poly {
+                                                            path_inside_polygon_clearance(&ip, wp, keep)
+                                                                .unwrap_or_else(|| vec![ip])
+                                                        } else {
+                                                            island_loop_inside_wall(&ip, &wall_pts)
+                                                                .unwrap_or_else(|| vec![ip])
+                                                        };
+                                                        for ip2 in in_wall {
+                                                            let clear_isl =
+                                                                wall_loop_outside_island_refs(&ip2, &others)
+                                                                    .unwrap_or_else(|| vec![ip2]);
+                                                            layer_paths.extend(
+                                                                clear_isl
+                                                                    .into_iter()
+                                                                    .map(&to_rest_path)
+                                                                    .filter(|rp| oracle_check.path_stays_at_inset(rp, keep)),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                if layer_paths.is_empty() {
+                                                    break;
+                                                }
+                                                island_layers.push(layer_paths);
+                                            }
+                                        }
+
+                                        let rest_safe_link_z = if setup_has_clamps {
+                                            retract_z
                                         } else {
-                                            emit_closed_loop(
-                                                &mut moves,
-                                                &base,
-                                                &wall_pts,
-                                                z_cur,
-                                                z_next,
-                                                retract_z,
-                                                clearance_z,
-                                                feed,
-                                                plunge_feed,
-                                            );
+                                            safe_link_z
+                                        };
+                                        let candidates = crate::rest_stock2d::RestCandidateLayers {
+                                            wall_layers,
+                                            island_layers,
+                                        };
+                                        let params = crate::rest_stock2d::RestPlanParams {
+                                            tool_r: tr,
+                                            leave_wall: leave_w,
+                                            step_over_mm: rest_step_over_mm,
+                                            z_top,
+                                            target_bot,
+                                            step_down,
+                                            retract_z,
+                                            safe_link_z: rest_safe_link_z,
+                                            clearance_z,
+                                            feed,
+                                            plunge_feed,
+                                            climb: cut_dir != "conventional",
+                                            oracle: crate::rest_stock2d::RestCavityOracle {
+                                                boundary: cont,
+                                                islands: &island_contours,
+                                                transform: &op.transform,
+                                                keep,
+                                            },
+                                            base_move: base.clone(),
+                                            cad_event_template: cad_boundary.clone(),
+                                            cad_islands: cad_islands.clone(),
+                                            leave_floor: leave_f,
+                                        };
+                                        crate::rest_stock2d::plan_and_emit_rest_pocket(
+                                            &rest_stock,
+                                            &candidates,
+                                            &params,
+                                            &mut moves,
+                                        );
+                                    } else {
+                                        // Standalone rest_pocket with no prior clearing in this setup:
+                                        // preserve exact wall-loop path behavior.
+                                        let raw_poly = plain_polygon(cont);
+                                        let needs_exact_poly = raw_poly.as_ref().is_some_and(|raw| {
+                                            polygon_offset_path(raw, -keep).is_none_or(|p| {
+                                                !keeps_clear(&p, raw, keep, true)
+                                                    || !offset_edges_keep_direction(raw, -keep)
+                                            })
+                                        });
+                                        let clipped_paths: Option<Vec<ContourPath2D>> = if needs_exact_poly {
+                                            Some(wall0_raw)
+                                        } else if !all_island_keepouts.is_empty() {
+                                            contour_path(cont, -keep, &op.transform, true, cut_dir).and_then(
+                                                |wp| wall_loop_outside_island_refs(&wp, &all_island_keepouts),
+                                            )
+                                        } else {
+                                            None
+                                        };
+
+                                        let mut z_cur = z_top;
+                                        while z_cur > target_bot + 1e-6 {
+                                            let z_next = (z_cur - step_down).max(target_bot);
+                                            if let Some(ref paths) = clipped_paths {
+                                                for wp in paths {
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                    emit_contour_path_moves_scaled(
+                                                        &mut moves,
+                                                        wp,
+                                                        z_next,
+                                                        feed,
+                                                        if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None },
+                                                        &base,
+                                                    );
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                                }
+                                            } else {
+                                                emit_closed_loop(
+                                                    &mut moves,
+                                                    &base,
+                                                    &wall_pts,
+                                                    z_cur,
+                                                    z_next,
+                                                    retract_z,
+                                                    clearance_z,
+                                                    feed,
+                                                    plunge_feed,
+                                                );
+                                            }
+                                            if let Some(ref cb) = cad_boundary {
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "pocket",
+                                                        "boundary": cb,
+                                                        "islands": cad_islands,
+                                                        "z_top": r2(z_top),
+                                                        "z_bottom": r2(z_next),
+                                                        "wall_alw": r2(leave_w),
+                                                        "floor_alw": r2(leave_f),
+                                                    }),
+                                                );
+                                            }
+                                            z_cur = z_next;
                                         }
-                                        if let Some(ref cb) = cad_boundary {
-                                            attach_cad_to_last_cut(
-                                                &mut moves,
-                                                json!({
-                                                    "kind": "pocket",
-                                                    "boundary": cb,
-                                                    "islands": cad_islands,
-                                                    "z_top": r2(z_top),
-                                                    "z_bottom": r2(z_next),
-                                                    "wall_alw": r2(leave_w),
-                                                    "floor_alw": r2(leave_f),
-                                                }),
-                                            );
-                                        }
-                                        z_cur = z_next;
                                     }
                                 } else if island_zones.is_empty() {
                                     // No islands: concentric climb-milled offset rings with true G02/G03 corner & circle arcs
@@ -4606,6 +4805,41 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         }
                     }
                     _ => {}
+                }
+
+                // Update per-setup 2D remaining-stock tracker from actual emitted toolpath moves
+                if matches!(
+                    op.kind.as_str(),
+                    "pocket" | "rest_pocket" | "profile_inside" | "slot" | "level_rough" | "drill" | "bore" | "ream"
+                ) && op_moves_start < moves.len()
+                {
+                    let init_x = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.x)
+                        .unwrap_or(0.0);
+                    let init_y = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.y)
+                        .unwrap_or(0.0);
+                    let init_z = moves[..op_moves_start]
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.z)
+                        .unwrap_or(retract_z);
+                    let op_tdia = q_or(tool.get("dia"), 0.0);
+                    let tip_ang = q_opt(tool.get("angle"));
+                    let is_twist = tool.get("type").and_then(EvalVal::as_str) == Some("twist_drill");
+                    rest_stock.record_op_moves(
+                        op,
+                        &tool_name,
+                        op_tdia,
+                        tip_ang,
+                        is_twist,
+                        &moves[op_moves_start..],
+                        (init_x, init_y, init_z),
+                    );
                 }
 
                 // Phase 3 ball-end / bull-nose length_ref: ball_center Z shift (+R in programmed Z)
@@ -7421,6 +7655,7 @@ impl IslandKeepout2D {
 /// Mirror of `island_loop_inside_wall`: clips the pocket's outer wall cleanup loop so it never
 /// slices through any island whose offset zone overlaps the pocket wall. Returns `None` when the
 /// entire wall loop stays outside all islands (preserving byte-identical paths on open pockets).
+#[allow(dead_code)]
 fn wall_loop_outside_islands(
     path: &ContourPath2D,
     islands: &[IslandKeepout2D],
