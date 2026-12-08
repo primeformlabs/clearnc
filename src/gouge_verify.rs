@@ -2716,10 +2716,15 @@ fn select_plane_ops<'a>(
             score(a).total_cmp(&score(b))
         });
     }
-    let chosen_name = aligned[0].name.as_str();
+    let chosen_wp = aligned[0];
     tilted
         .into_iter()
-        .filter(|op| op.work_plane.as_ref().map(|w| w.name.as_str()) == Some(chosen_name))
+        .filter(|op| {
+            op.work_plane.as_ref().is_some_and(|w| {
+                w.name == chosen_wp.name
+                    || crate::surf3d_opt::work_planes_geometrically_same(Some(chosen_wp), Some(w))
+            })
+        })
         .collect()
 }
 

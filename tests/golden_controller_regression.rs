@@ -39,10 +39,10 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xa7bfe66b294e45e6, 943),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x39744893e195ed60, 947),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0xbdcdd168a484b9f1, 958),
-        // Updated after midpoint-of-longest-straight-edge entry on top_cavity edge_break (+1 split-edge line
-        // eliminating corner plunge witness mark: 630->631, 631->632, 474->475; audited: 0 collisions / 0 gouges).
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xe36d79cbe562c8ed, 631),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x6c25d1f7ee103da8, 632),
+        // Updated after midpoint-of-longest-straight-edge entry (+1) + 5-axis direct plane-to-plane indexing (-6 on Fanuc/M80):
+        // 630->625 (fanuc_5axis), 631->626 (mitsubishi_m80_5axis), 474->475 (siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd9567ba7676ddc91, 625),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xbb39941ca0884690, 626),
         ("manifold_5sided_mill5.cnc", "siemens_840d", 0x1561e897b5c5cf4b, 475),
         // Updated after G71-style profile-following rough cleanup pass on chamfered/filleted `od_shaft`
         // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).

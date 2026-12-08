@@ -5149,6 +5149,17 @@ fn emit_level_rough_or_surface_finish(
     let is_finish = op.kind == "surface_finish";
     let tdia = q_or(tool.get("dia"), 10.0).max(0.5);
     let tr = tdia * 0.5;
+    let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    let ball_r = q_opt(tool.get("ball_rad"))
+        .or_else(|| q_opt(tool.get("tip_rad")))
+        .or_else(|| q_opt(tool.get("corner_rad")))
+        .unwrap_or(tr)
+        .max(0.25);
+    let corner_rad = q_opt(tool.get("ball_rad"))
+        .or_else(|| q_opt(tool.get("tip_rad")))
+        .or_else(|| q_opt(tool.get("corner_rad")))
+        .unwrap_or_else(|| if tool_type == "ball_end_mill" { tr } else { 0.0 });
+
     let z_top = q_or(op.fields.get("z_top"), 0.0);
     let z_bottom = q_opt(op.fields.get("z_bottom"))
         .or_else(|| q_opt(op.fields.get("depth")).map(|d| z_top - d.abs()))
@@ -5161,6 +5172,12 @@ fn emit_level_rough_or_surface_finish(
         return;
     }
 
+    let explicit_step_over_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => Some((tdia * (q.value / 100.0)).max(0.25)),
+        Some(q) if q.dimension == Dimension::Length => Some(q.value.max(0.25)),
+        _ => None,
+    };
+
     let step_down = if is_finish {
         q_opt(op.fields.get("step_down"))
             .map(|v| v.max(0.1))
@@ -5169,23 +5186,25 @@ fn emit_level_rough_or_surface_finish(
         q_or(op.fields.get("step_down"), (tdia * 0.25).clamp(0.5, 4.0)).max(0.1)
     };
 
-    let step_over_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
-        Some(q) if q.dimension == Dimension::Percent => (tdia * (q.value / 100.0)).max(0.25),
-        Some(q) if q.dimension == Dimension::Length => q.value.max(0.25),
-        _ if is_finish => {
-            if let Some(h_raw) = q_opt(op.fields.get("scallop")) {
-                let h = h_raw.max(0.001);
-                let ball_r = q_opt(tool.get("ball_rad"))
-                    .or_else(|| q_opt(tool.get("corner_rad")))
-                    .unwrap_or(tr)
-                    .max(0.25);
-                let so = 2.0 * (2.0 * ball_r * h - h * h).max(0.0).sqrt();
-                so.clamp(0.25, (tdia * 0.4).max(0.25))
-            } else {
-                (tdia * 0.15).max(0.5)
-            }
-        }
-        _ => (tdia * 0.45).max(0.5),
+    let finish_plan = if is_finish {
+        Some(crate::surf3d_opt::plan_steep_and_shallow_finish(
+            z_top,
+            target_bot,
+            tdia,
+            ball_r,
+            q_opt(op.fields.get("step_down")),
+            explicit_step_over_mm,
+            q_opt(op.fields.get("scallop")),
+            crate::surf3d_opt::DEFAULT_STEEP_ANGLE_DEG,
+        ))
+    } else {
+        None
+    };
+
+    let step_over_mm = if let Some(ref fp) = finish_plan {
+        fp.shallow_step_over_mm
+    } else {
+        explicit_step_over_mm.unwrap_or_else(|| (tdia * 0.45).max(0.5))
     };
 
     let plunge_feed = (feed * 4.0).round() / 10.0;
@@ -5236,6 +5255,13 @@ fn emit_level_rough_or_surface_finish(
                         .unwrap_or_else(|| vec![wp])
                 })
                 .collect();
+        let island_wall_paths: Vec<ContourPath2D> = island_contours
+            .iter()
+            .flat_map(|ic| {
+                let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+                contour_paths(ic, exp, &op.transform, false, cut_dir)
+            })
+            .collect();
 
         if raster_segs.is_empty() && wall_paths.is_empty() {
             return;
@@ -5247,10 +5273,254 @@ fn emit_level_rough_or_surface_finish(
             .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
             .collect();
 
-        let mut z_cur = z_top;
-        while z_cur > target_bot + 1e-6 {
-            let z_next = (z_cur - step_down).max(target_bot);
+        // ------------------------------------------------------------------
+        // Steep-and-Shallow 3D Finishing (`surface_finish`)
+        // ------------------------------------------------------------------
+        if let Some(ref fp) = finish_plan {
+            let mut steep_base = base.clone();
+            steep_base.meta = json!({
+                "surf3d_zone": "steep_contour",
+                "steep_angle_deg": fp.steep_angle_deg,
+            });
+            let mut shallow_base = base.clone();
+            shallow_base.meta = json!({
+                "surf3d_zone": "shallow_raster",
+                "steep_angle_deg": fp.steep_angle_deg,
+                "shallow_step_over_mm": r2(fp.shallow_step_over_mm),
+            });
+
             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+
+            let mut cur_world: Option<(f64, f64)> = None;
+            let mut cur_z_level: Option<f64> = None;
+
+            // Phase 1: Constant-Z contour-hugging passes on steep boundary & island walls
+            // with smooth in-place Z transitions (zero mid-surface full retracts!).
+            for wpath in wall_paths.iter().chain(island_wall_paths.iter()) {
+                if fp.steep_z_levels.is_empty() {
+                    break;
+                }
+                if cur_world.is_some() {
+                    moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..steep_base.clone() });
+                    cur_z_level = Some(safe_link_z);
+                }
+                let is_closed =
+                    (wpath.start.0 - wpath.end().0).hypot(wpath.start.1 - wpath.end().1) < 1e-2;
+                let mut active_wp = wpath.clone();
+                let mut prev_z = z_top;
+
+                for (z_idx, &z_next) in fp.steep_z_levels.iter().enumerate() {
+                    if z_idx == 0 {
+                        active_wp = match entry_strategy {
+                            EntryStrategy::Ramp { angle_deg }
+                            | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                                emit_path_ramp_entry(
+                                    moves,
+                                    &steep_base,
+                                    wpath,
+                                    prev_z,
+                                    z_next,
+                                    clearance_z,
+                                    angle_deg,
+                                    plunge_feed,
+                                    feed,
+                                )
+                            }
+                            EntryStrategy::Plunge => {
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    x: Some(wpath.start.0),
+                                    y: Some(wpath.start.1),
+                                    ..steep_base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    z: Some((prev_z + clearance_z).min(retract_z)),
+                                    ..steep_base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    z: Some(z_next),
+                                    feed: Some(plunge_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..steep_base.clone()
+                                });
+                                wpath.clone()
+                            }
+                        };
+                    } else if is_closed {
+                        // Stay engaged on closed steep contour: smooth linear Z step-down in-place
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            z: Some(z_next),
+                            feed: Some(plunge_feed),
+                            feed_mode: Some("mm_min".into()),
+                            ..steep_base.clone()
+                        });
+                    } else {
+                        // Open steep wall segment: bidirectional zigzag down the wall (zero retract!)
+                        active_wp = active_wp.reversed();
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            z: Some(z_next),
+                            feed: Some(plunge_feed),
+                            feed_mode: Some("mm_min".into()),
+                            ..steep_base.clone()
+                        });
+                    }
+                    emit_contour_path_moves(moves, &active_wp, z_next, feed, &steep_base);
+                    cur_world = Some(active_wp.end());
+                    cur_z_level = Some(z_next);
+                    prev_z = z_next;
+                }
+            }
+
+            // Phase 2: Constant-scallop bidirectional zigzag passes on shallow floor zone
+            // with smooth in-plane linking (zero mid-surface full retracts where safe!).
+            let mut cur_local: Option<(f64, f64)> = None;
+            let mut at_shallow_z = cur_z_level.is_some_and(|z| (z - target_bot).abs() <= 1e-4);
+
+            for &(p0, p1) in &raster_segs {
+                let (w0x, w0y) = op.transform.apply_xy(p0.0, p0.1);
+                let (w1x, w1y) = op.transform.apply_xy(p1.0, p1.1);
+                let can_link = at_shallow_z
+                    && cur_local.is_some_and(|prev| {
+                        let d = (p0.0 - prev.0).hypot(p0.1 - prev.1);
+                        d <= fp.max_smooth_link_mm
+                            && segment_clear_of_islands(prev, p0, &island_zones)
+                            && local_wall_poly
+                                .as_deref()
+                                .is_none_or(|w| link_keeps_clear(prev, p0, w, eff_inset))
+                    });
+
+                if can_link {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(w0x),
+                        y: Some(w0y),
+                        z: Some(target_bot),
+                        feed: Some(feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..shallow_base.clone()
+                    });
+                } else {
+                    if cur_world.is_some() && cur_z_level.is_none_or(|z| z < safe_link_z - 1e-4) {
+                        moves.push(Move {
+                            kind: "rapid".into(),
+                            z: Some(safe_link_z),
+                            ..shallow_base.clone()
+                        });
+                    }
+                    match entry_strategy {
+                        EntryStrategy::Ramp { angle_deg }
+                        | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
+                            emit_zigzag_ramp(
+                                moves,
+                                &shallow_base,
+                                (w0x, w0y),
+                                (w1x, w1y),
+                                z_top,
+                                target_bot,
+                                clearance_z,
+                                angle_deg,
+                                plunge_feed,
+                                feed,
+                            );
+                        }
+                        EntryStrategy::Plunge => {
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(w0x),
+                                y: Some(w0y),
+                                ..shallow_base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                z: Some(safe_link_z),
+                                ..shallow_base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                z: Some(target_bot),
+                                feed: Some(plunge_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..shallow_base.clone()
+                            });
+                        }
+                    }
+                    at_shallow_z = true;
+                }
+
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(w1x),
+                    y: Some(w1y),
+                    z: Some(target_bot),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..shallow_base.clone()
+                });
+                cur_local = Some(p1);
+                cur_world = Some((w1x, w1y));
+                cur_z_level = Some(target_bot);
+            }
+
+            if let Some(ref cb) = cad_boundary {
+                attach_cad_to_last_cut(
+                    moves,
+                    json!({
+                        "kind": "pocket",
+                        "boundary": cb,
+                        "islands": cad_islands,
+                        "z_top": r2(z_top),
+                        "z_bottom": r2(target_bot),
+                        "wall_alw": r2(leave_w),
+                        "floor_alw": r2(leave_f),
+                    }),
+                );
+            }
+
+            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+            return;
+        }
+
+        // ------------------------------------------------------------------
+        // Adaptive Z-Level Roughing (`level_rough`) with Step-Up Slices
+        // ------------------------------------------------------------------
+        let surf_model = if corner_rad > 0.1 {
+            crate::surf3d_opt::SurfaceModel3D::FloorFillet {
+                z_top,
+                z_bottom: target_bot,
+                corner_rad,
+            }
+        } else {
+            crate::surf3d_opt::SurfaceModel3D::VerticalWall
+        };
+        let slices = crate::surf3d_opt::plan_adaptive_z_slices(
+            z_top,
+            target_bot,
+            step_down,
+            step_over_mm,
+            &surf_model,
+            crate::surf3d_opt::DEFAULT_ADAPTIVE_GAP_RATIO,
+        );
+
+        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+        for (slice_idx, slice) in slices.iter().enumerate() {
+            let z_cur = slice.z_stock_top;
+            let z_next = slice.z;
+            let mut slice_base = base.clone();
+            if slice.is_adaptive_intermediate {
+                slice_base.meta = json!({
+                    "adaptive_step_up": true,
+                    "surf3d_zone": "shallow_terrace",
+                    "slope_deg": r2(slice.slope_deg),
+                    "horizontal_gap_mm": r2(slice.horizontal_gap_mm),
+                });
+            }
+            if slice_idx > 0 {
+                moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..slice_base.clone() });
+            }
 
             let mut cur_local: Option<(f64, f64)> = None;
             for &(p0, p1) in &raster_segs {
@@ -5272,18 +5542,18 @@ fn emit_level_rough_or_surface_finish(
                         z: Some(z_next),
                         feed: Some(feed),
                         feed_mode: Some("mm_min".into()),
-                        ..base.clone()
+                        ..slice_base.clone()
                     });
                 } else {
                     if cur_local.is_some() {
-                        moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..slice_base.clone() });
                     }
                     match entry_strategy {
                         EntryStrategy::Ramp { angle_deg }
                         | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
                             emit_zigzag_ramp(
                                 moves,
-                                base,
+                                &slice_base,
                                 (w0x, w0y),
                                 (w1x, w1y),
                                 z_cur,
@@ -5295,14 +5565,14 @@ fn emit_level_rough_or_surface_finish(
                             );
                         }
                         EntryStrategy::Plunge => {
-                            moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), x: Some(w0x), y: Some(w0y), ..slice_base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
                             moves.push(Move {
                                 kind: "linear".into(),
                                 z: Some(z_next),
                                 feed: Some(plunge_feed),
                                 feed_mode: Some("mm_min".into()),
-                                ..base.clone()
+                                ..slice_base.clone()
                             });
                         }
                     }
@@ -5314,7 +5584,7 @@ fn emit_level_rough_or_surface_finish(
                     z: Some(z_next),
                     feed: Some(feed),
                     feed_mode: Some("mm_min".into()),
-                    ..base.clone()
+                    ..slice_base.clone()
                 });
                 cur_local = Some(p1);
             }
@@ -5322,14 +5592,14 @@ fn emit_level_rough_or_surface_finish(
             // Finish/clean perimeter wall at this Z level
             for wpath in &wall_paths {
                 if cur_local.is_some() {
-                    moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..slice_base.clone() });
                 }
                 let cut_wp = if cur_local.is_none() {
                     match entry_strategy {
                         EntryStrategy::Ramp { angle_deg }
                         | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => emit_path_ramp_entry(
                             moves,
-                            base,
+                            &slice_base,
                             wpath,
                             z_cur,
                             z_next,
@@ -5339,19 +5609,19 @@ fn emit_level_rough_or_surface_finish(
                             feed,
                         ),
                         EntryStrategy::Plunge => {
-                            moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..base.clone() });
-                            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                            moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..slice_base.clone() });
+                            moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..slice_base.clone() });
                             wpath.clone()
                         }
                     }
                 } else {
-                    moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
-                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), x: Some(wpath.start.0), y: Some(wpath.start.1), ..slice_base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
+                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..slice_base.clone() });
                     wpath.clone()
                 };
-                emit_contour_path_moves(moves, &cut_wp, z_next, feed, base);
+                emit_contour_path_moves(moves, &cut_wp, z_next, feed, &slice_base);
                 cur_local = Some(cut_wp.end());
             }
 
@@ -5369,10 +5639,8 @@ fn emit_level_rough_or_surface_finish(
                     }),
                 );
             }
-
-            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-            z_cur = z_next;
         }
+        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
         return;
     }
 
@@ -5392,17 +5660,118 @@ fn emit_level_rough_or_surface_finish(
         rows.push((op.transform.apply_xy(p0.0, p0.1), op.transform.apply_xy(p1.0, p1.1)));
     }
 
-    let mut z_cur = z_top;
-    while z_cur > target_bot + 1e-6 {
-        let z_next = (z_cur - step_down).max(target_bot);
+    if let Some(ref fp) = finish_plan {
+        let mut steep_base = base.clone();
+        steep_base.meta = json!({
+            "surf3d_zone": "steep_contour",
+            "steep_angle_deg": fp.steep_angle_deg,
+        });
+        let mut shallow_base = base.clone();
+        shallow_base.meta = json!({
+            "surf3d_zone": "shallow_raster",
+            "steep_angle_deg": fp.steep_angle_deg,
+            "shallow_step_over_mm": r2(fp.shallow_step_over_mm),
+        });
+        let perim = [
+            op.transform.apply_xy(-hx, -hy),
+            op.transform.apply_xy(hx, -hy),
+            op.transform.apply_xy(hx, hy),
+            op.transform.apply_xy(-hx, hy),
+            op.transform.apply_xy(-hx, -hy),
+        ];
+
         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+        // Phase 1: Constant-Z perimeter steep passes with zero mid-surface retracts
+        for (z_idx, &z_next) in fp.steep_z_levels.iter().enumerate() {
+            if z_idx == 0 {
+                moves.push(Move { kind: "rapid".into(), x: Some(perim[0].0), y: Some(perim[0].1), ..steep_base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..steep_base.clone() });
+            }
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_next),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..steep_base.clone()
+            });
+            for pt in &perim[1..] {
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(pt.0),
+                    y: Some(pt.1),
+                    z: Some(z_next),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..steep_base.clone()
+                });
+            }
+        }
+        // Phase 2: Shallow constant-scallop bidirectional zigzag raster at target_bot (already at (-hx, -hy, target_bot)!)
+        for &(ai, bi) in &rows {
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(ai.0),
+                y: Some(ai.1),
+                z: Some(target_bot),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                ..shallow_base.clone()
+            });
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(bi.0),
+                y: Some(bi.1),
+                z: Some(target_bot),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                ..shallow_base.clone()
+            });
+        }
+        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+        return;
+    }
+
+    let surf_model = if corner_rad > 0.1 {
+        crate::surf3d_opt::SurfaceModel3D::FloorFillet {
+            z_top,
+            z_bottom: target_bot,
+            corner_rad,
+        }
+    } else {
+        crate::surf3d_opt::SurfaceModel3D::VerticalWall
+    };
+    let slices = crate::surf3d_opt::plan_adaptive_z_slices(
+        z_top,
+        target_bot,
+        step_down,
+        step_over_mm,
+        &surf_model,
+        crate::surf3d_opt::DEFAULT_ADAPTIVE_GAP_RATIO,
+    );
+
+    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+    for (slice_idx, slice) in slices.iter().enumerate() {
+        let z_cur = slice.z_stock_top;
+        let z_next = slice.z;
+        let mut slice_base = base.clone();
+        if slice.is_adaptive_intermediate {
+            slice_base.meta = json!({
+                "adaptive_step_up": true,
+                "surf3d_zone": "shallow_terrace",
+                "slope_deg": r2(slice.slope_deg),
+                "horizontal_gap_mm": r2(slice.horizontal_gap_mm),
+            });
+        }
+        if slice_idx > 0 {
+            moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..slice_base.clone() });
+        }
         let (a0, b0) = rows[0];
         match entry_strategy {
             EntryStrategy::Ramp { angle_deg }
             | EntryStrategy::Helix { ramp_deg: angle_deg, .. } => {
                 emit_zigzag_ramp(
                     moves,
-                    base,
+                    &slice_base,
                     a0,
                     b0,
                     z_cur,
@@ -5414,14 +5783,14 @@ fn emit_level_rough_or_surface_finish(
                 );
             }
             EntryStrategy::Plunge => {
-                moves.push(Move { kind: "rapid".into(), x: Some(a0.0), y: Some(a0.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), x: Some(a0.0), y: Some(a0.1), ..slice_base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some((z_cur + clearance_z).min(retract_z)), ..slice_base.clone() });
                 moves.push(Move {
                     kind: "linear".into(),
                     z: Some(z_next),
                     feed: Some(plunge_feed),
                     feed_mode: Some("mm_min".into()),
-                    ..base.clone()
+                    ..slice_base.clone()
                 });
             }
         }
@@ -5432,7 +5801,7 @@ fn emit_level_rough_or_surface_finish(
             z: Some(z_next),
             feed: Some(feed),
             feed_mode: Some("mm_min".into()),
-            ..base.clone()
+            ..slice_base.clone()
         });
         for &(ai, bi) in &rows[1..] {
             moves.push(Move {
@@ -5442,7 +5811,7 @@ fn emit_level_rough_or_surface_finish(
                 z: Some(z_next),
                 feed: Some(feed),
                 feed_mode: Some("mm_min".into()),
-                ..base.clone()
+                ..slice_base.clone()
             });
             moves.push(Move {
                 kind: "linear".into(),
@@ -5451,12 +5820,11 @@ fn emit_level_rough_or_surface_finish(
                 z: Some(z_next),
                 feed: Some(feed),
                 feed_mode: Some("mm_min".into()),
-                ..base.clone()
+                ..slice_base.clone()
             });
         }
-        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-        z_cur = z_next;
     }
+    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 }
 
 fn emit_raw_toolpath_moves(
