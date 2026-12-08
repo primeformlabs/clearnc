@@ -88,42 +88,20 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn normalize_deg(deg: f64) -> f64 {
-    let mut d = deg % 360.0;
-    if d > 180.0 {
-        d -= 360.0;
-    } else if d <= -180.0 {
-        d += 360.0;
-    }
-    if d.abs() < 1e-9 { 0.0 } else { d }
+fn best_c_in_limits(c_raw: f64, prev_c: Option<f64>, c_lim: [f64; 2]) -> f64 {
+    crate::surf3d_opt::shortest_rotary_angle_in_limits(c_raw, prev_c.unwrap_or(0.0), c_lim)
 }
 
-fn best_c_in_limits(c_raw: f64, prev_c: Option<f64>, c_lim: [f64; 2]) -> f64 {
-    let c0 = normalize_deg(c_raw);
-    let ref_c = prev_c.unwrap_or(0.0);
-    let mut best: Option<f64> = None;
-    let mut best_dist = f64::INFINITY;
-    for k in -2..=2 {
-        let cand = c0 + (k as f64) * 360.0;
-        if cand >= c_lim[0] - 1e-4 && cand <= c_lim[1] + 1e-4 {
-            let d = (cand - ref_c).abs();
-            let better = match best {
-                None => true,
-                Some(prev_best) => {
-                    d < best_dist - 1e-6
-                        || ((d - best_dist).abs() <= 1e-6 && cand.abs() < prev_best.abs() - 1e-6)
-                        || ((d - best_dist).abs() <= 1e-6
-                            && (cand.abs() - prev_best.abs()).abs() <= 1e-6
-                            && cand > prev_best)
-                }
-            };
-            if better {
-                best = Some(cand);
-                best_dist = d;
+fn effective_c_limits(mv: &crate::motion::Move, machine: &MachineProfile) -> [f64; 2] {
+    let mach_lim = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
+    if let Some(arr) = mv.meta["c_limits_deg"].as_array() {
+        if arr.len() == 2 {
+            if let (Some(lo), Some(hi)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                return crate::surf3d_opt::intersect_rotary_limits(mach_lim, [lo, hi]);
             }
         }
     }
-    best.unwrap_or_else(|| c0.clamp(c_lim[0], c_lim[1]))
+    mach_lim
 }
 
 /// Solved machine rotary angles `(a_deg, b_deg, c_deg)` and exact in-plane 2D rotation
@@ -146,6 +124,7 @@ pub(crate) struct SolvedRotaryPlane {
 /// **Golden Lock Contract:** Callers MUST gate this strictly behind
 /// `machine.kinematics.archetype == "trunnion_bc" || machine.options.remap_rotary_to_limits`
 /// so legacy `trunnion_ac` machines remain 100% byte-for-byte identical.
+#[cfg(test)]
 pub(crate) fn solve_rotary_for_machine(
     machine: &MachineProfile,
     a_deg: f64,
@@ -153,8 +132,19 @@ pub(crate) fn solve_rotary_for_machine(
     c_deg: f64,
     prev_c: Option<f64>,
 ) -> SolvedRotaryPlane {
-    let (u_wp, _v_wp, w_wp) = work_plane_basis(a_deg, b_deg, c_deg);
     let c_lim = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
+    solve_rotary_for_machine_with_c_limits(machine, a_deg, b_deg, c_deg, prev_c, c_lim)
+}
+
+pub(crate) fn solve_rotary_for_machine_with_c_limits(
+    machine: &MachineProfile,
+    a_deg: f64,
+    b_deg: f64,
+    c_deg: f64,
+    prev_c: Option<f64>,
+    c_lim: [f64; 2],
+) -> SolvedRotaryPlane {
+    let (u_wp, _v_wp, w_wp) = work_plane_basis(a_deg, b_deg, c_deg);
 
     let (a_raw, b_raw, c_raw) = match machine.kinematics.archetype.as_str() {
         "trunnion_bc" | "head_table_bc" => {
@@ -500,7 +490,9 @@ pub fn post_mill5_with_tooling_map(
         let mut active_spindle_dir: &'static str = "M03";
         let mut spindle_running = false;
         let mut active_xform = ActivePlaneTransform::identity();
+        let mut cur_c_deg: Option<f64> = Some(0.0);
         let mut rtcp_prev_c: Option<f64> = None;
+        let mut rtcp_c_lim: [f64; 2] = machine.kinematics.c_limits_deg.unwrap_or([-360.0, 360.0]);
         let mut modal = Mill5ModalState::default();
 
         let mut cur_step_idx: Option<usize> = None;
@@ -781,8 +773,11 @@ pub fn post_mill5_with_tooling_map(
 
                     cancel_smoothing(&mut lines, &mut smoothing_active);
 
+                    let c_lim = effective_c_limits(mv, &machine);
                     let (a_m, b_m, c_m, cos_t, sin_t, basis_m) = if use_rotary_solver {
-                        let solved = solve_rotary_for_machine(&machine, a, b, c, None);
+                        let solved = solve_rotary_for_machine_with_c_limits(
+                            &machine, a, b, c, cur_c_deg, c_lim,
+                        );
                         (
                             solved.a_deg,
                             solved.b_deg,
@@ -792,8 +787,14 @@ pub fn post_mill5_with_tooling_map(
                             solved.basis,
                         )
                     } else {
-                        (a, b, c, 1.0, 0.0, work_plane_basis(a, b, c))
+                        let c_opt = round3(crate::surf3d_opt::shortest_rotary_angle_in_limits(
+                            c,
+                            cur_c_deg.unwrap_or(0.0),
+                            c_lim,
+                        ));
+                        (a, b, c_opt, 1.0, 0.0, work_plane_basis(a, b, c_opt))
                     };
+                    cur_c_deg = Some(c_m);
 
                     if is_siemens {
                         lines.push("SUPA G00 Z0.".into());
@@ -950,9 +951,21 @@ pub fn post_mill5_with_tooling_map(
                 "work_plane_off" => {
                     if twp_active {
                         cancel_smoothing(&mut lines, &mut smoothing_active);
+                        // When switching directly to another tilted work plane with the same tool
+                        // (no tool change / RTCP / setup end in between), skip redundant rotary
+                        // return-to-zero (`A0. C0.` / `B0. C0.`) while STILL enforcing full safe
+                        // machine Z-home retract & TWP cancellation so the next `work_plane_on`
+                        // indexes along the shortest angular rotary delta!
+                        let next_is_wp_on = setup
+                            .moves
+                            .get(mv_idx + 1)
+                            .is_some_and(|nxt| nxt.kind == "work_plane_on");
                         if is_siemens {
                             lines.push("SUPA G00 Z0.".into());
                             lines.push("CYCLE800()".into());
+                            if !next_is_wp_on {
+                                cur_c_deg = Some(0.0);
+                            }
                         } else if is_haas {
                             // Ensure the tool has retracted to safe local clearance along the
                             // active tilted tool axis BEFORE cancelling G49 / G255 (Haas forbids
@@ -980,18 +993,21 @@ pub fn post_mill5_with_tooling_map(
                             }
                             lines.push("G255 (CANCEL HAAS DWO)".into());
                             lines.push("G53 G00 Z0.".into());
-                            lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
-                            if let Some(uc) = unclamp_c {
-                                lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
-                            }
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
-                            } else {
-                                lines.push("G00 A0. C0.".into());
-                            }
-                            lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
-                            if let Some(cc) = clamp_c {
-                                lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                            if !next_is_wp_on {
+                                lines.push(format!("{unclamp_b} (UNCLAMP B-AXIS BRAKE)"));
+                                if let Some(uc) = unclamp_c {
+                                    lines.push(format!("{uc} (UNCLAMP C-AXIS BRAKE)"));
+                                }
+                                if is_trunnion_bc {
+                                    lines.push("G00 B0. C0.".into());
+                                } else {
+                                    lines.push("G00 A0. C0.".into());
+                                }
+                                lines.push(format!("{clamp_b} (CLAMP B-AXIS BRAKE)"));
+                                if let Some(cc) = clamp_c {
+                                    lines.push(format!("{cc} (CLAMP C-AXIS BRAKE)"));
+                                }
+                                cur_c_deg = Some(0.0);
                             }
                         } else if is_okuma {
                             if h_active {
@@ -1000,22 +1016,30 @@ pub fn post_mill5_with_tooling_map(
                             }
                             lines.push("G30 P1".into());
                             lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)".into());
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
-                            } else {
-                                lines.push("G00 A0. C0.".into());
+                            if !next_is_wp_on {
+                                if is_trunnion_bc {
+                                    lines.push("G00 B0. C0.".into());
+                                } else {
+                                    lines.push("G00 A0. C0.".into());
+                                }
+                                cur_c_deg = Some(0.0);
                             }
                         } else {
                             lines.push("G91 G28 Z0.".into());
                             lines.push("G90".into());
-                            lines.push(unclamp_b.into());
-                            lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
-                            if is_trunnion_bc {
-                                lines.push("G00 B0. C0.".into());
+                            if next_is_wp_on {
+                                lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
                             } else {
-                                lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
+                                lines.push(unclamp_b.into());
+                                lines.push("G69 (CANCEL TILTED WORK PLANE)".into());
+                                if is_trunnion_bc {
+                                    lines.push("G00 B0. C0.".into());
+                                } else {
+                                    lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
+                                }
+                                lines.push(clamp_b.into());
+                                cur_c_deg = Some(0.0);
                             }
-                            lines.push(clamp_b.into());
                         }
                         twp_active = false;
                         active_xform = ActivePlaneTransform::identity();
@@ -1026,6 +1050,8 @@ pub fn post_mill5_with_tooling_map(
                     cancel_smoothing(&mut lines, &mut smoothing_active);
                     active_xform = ActivePlaneTransform::identity();
                     rtcp_prev_c = Some(0.0);
+                    rtcp_c_lim = effective_c_limits(mv, &machine);
+                    cur_c_deg = Some(0.0);
                     if mv.meta["length_ref"].as_str() == Some("ball_center") {
                         if is_siemens {
                             lines.push("; BALL CENTER LENGTH REF (+R) - TOUCH OFF AT BALL CENTER".into());
@@ -1134,6 +1160,7 @@ pub fn post_mill5_with_tooling_map(
                         rtcp_active = false;
                     }
                     rtcp_prev_c = None;
+                    cur_c_deg = Some(0.0);
                     modal.reset();
                 }
                 "rapid" => {
@@ -1178,12 +1205,13 @@ pub fn post_mill5_with_tooling_map(
                     let fz = pz.map(fmt_num);
                     let (fa, fb, fc) = if rtcp_active {
                         if use_rotary_solver {
-                            let solved = solve_rotary_for_machine(
+                            let solved = solve_rotary_for_machine_with_c_limits(
                                 &machine,
                                 mv.a.unwrap_or(0.0),
                                 mv.b.unwrap_or(0.0),
                                 mv.c.unwrap_or(0.0),
                                 rtcp_prev_c,
+                                rtcp_c_lim,
                             );
                             rtcp_prev_c = Some(solved.c_deg);
                             if is_trunnion_bc {
@@ -1196,7 +1224,15 @@ pub fn post_mill5_with_tooling_map(
                                 .map(fmt_num);
                             let fb = mv.b.filter(|&b| b.abs() > 1e-4 || modal.b.is_some())
                                 .map(fmt_num);
-                            let fc = mv.c.map(fmt_num);
+                            let fc = mv.c.map(|c_raw| {
+                                let c_opt = round3(crate::surf3d_opt::shortest_rotary_angle_in_limits(
+                                    c_raw,
+                                    rtcp_prev_c.unwrap_or(0.0),
+                                    rtcp_c_lim,
+                                ));
+                                rtcp_prev_c = Some(c_opt);
+                                fmt_num(c_opt)
+                            });
                             (fa, fb, fc)
                         }
                     } else {
@@ -1275,12 +1311,13 @@ pub fn post_mill5_with_tooling_map(
                     let fz = pz.map(fmt_num);
                     let (fa, fb, fc) = if rtcp_active {
                         if use_rotary_solver {
-                            let solved = solve_rotary_for_machine(
+                            let solved = solve_rotary_for_machine_with_c_limits(
                                 &machine,
                                 mv.a.unwrap_or(0.0),
                                 mv.b.unwrap_or(0.0),
                                 mv.c.unwrap_or(0.0),
                                 rtcp_prev_c,
+                                rtcp_c_lim,
                             );
                             rtcp_prev_c = Some(solved.c_deg);
                             if is_trunnion_bc {
@@ -1293,7 +1330,15 @@ pub fn post_mill5_with_tooling_map(
                                 .map(fmt_num);
                             let fb = mv.b.filter(|&b| b.abs() > 1e-4 || modal.b.is_some())
                                 .map(fmt_num);
-                            let fc = mv.c.map(fmt_num);
+                            let fc = mv.c.map(|c_raw| {
+                                let c_opt = round3(crate::surf3d_opt::shortest_rotary_angle_in_limits(
+                                    c_raw,
+                                    rtcp_prev_c.unwrap_or(0.0),
+                                    rtcp_c_lim,
+                                ));
+                                rtcp_prev_c = Some(c_opt);
+                                fmt_num(c_opt)
+                            });
                             (fa, fb, fc)
                         }
                     } else {

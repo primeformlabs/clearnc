@@ -39,6 +39,7 @@ pub mod serve;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
+pub mod surf3d_opt;
 pub mod thread_mill;
 pub mod turning_geom;
 pub mod units;

@@ -233,19 +233,143 @@ fn wp_is_tilted(wp: &Option<WorkPlaneSpec>) -> bool {
 }
 
 fn wp_same(a: &Option<WorkPlaneSpec>, b: &Option<WorkPlaneSpec>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.name == y.name
-                && (x.tilt_a_deg - y.tilt_a_deg).abs() < 1e-4
-                && (x.tilt_b_deg - y.tilt_b_deg).abs() < 1e-4
-                && (x.rotate_c_deg - y.rotate_c_deg).abs() < 1e-4
-                && (x.origin_mm[0] - y.origin_mm[0]).abs() < 1e-4
-                && (x.origin_mm[1] - y.origin_mm[1]).abs() < 1e-4
-                && (x.origin_mm[2] - y.origin_mm[2]).abs() < 1e-4
+    crate::surf3d_opt::work_planes_geometrically_same(a.as_ref(), b.as_ref())
+}
+
+fn op_z_top(op: &ExpandedOp) -> f64 {
+    q_or(
+        op.fields
+            .get("z_top")
+            .or_else(|| op.fields.get("z_face"))
+            .or_else(|| op.fields.get("from_z")),
+        0.0,
+    )
+}
+
+fn is_standard_3plus2_op(op: &ExpandedOp) -> bool {
+    !matches!(
+        op.kind.as_str(),
+        "check_tool"
+            | "locate_datum"
+            | "sampled_5axis"
+            | "clamp_swap"
+            | "reclamp"
+            | "datum_pickup"
+            | "dwell"
+    ) && op_tool_name(op).is_some()
+}
+
+fn extract_stock_aabb_3d(prog: &ExpandedProgram) -> Option<crate::surf3d_opt::Aabb3D> {
+    let form = prog
+        .stock
+        .get("form")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("block");
+    match form {
+        "tube" => {
+            let r = q_or(prog.stock.get("od"), 80.0) * 0.5;
+            let h = q_or(prog.stock.get("length").or(prog.stock.get("height")), 60.0);
+            Some(crate::surf3d_opt::Aabb3D {
+                min: [-r, -r, -h],
+                max: [r, r, 0.0],
+            })
         }
-        _ => false,
+        "cylinder" => {
+            let r = q_or(prog.stock.get("dia"), 80.0) * 0.5;
+            let h = q_or(prog.stock.get("height").or(prog.stock.get("length")), 60.0);
+            Some(crate::surf3d_opt::Aabb3D {
+                min: [-r, -r, -h],
+                max: [r, r, 0.0],
+            })
+        }
+        _ => {
+            if let Some(EvalVal::Tuple(items)) = prog.stock.get("size") {
+                if items.len() == 3 {
+                    let sx = items[0].as_qty().map(|q| q.value)?;
+                    let sy = items[1].as_qty().map(|q| q.value)?;
+                    let sz = items[2].as_qty().map(|q| q.value)?;
+                    return Some(crate::surf3d_opt::Aabb3D {
+                        min: [-sx * 0.5, -sy * 0.5, -sz],
+                        max: [sx * 0.5, sy * 0.5, 0.0],
+                    });
+                }
+            }
+            None
+        }
     }
+}
+
+fn extract_setup_keepouts_3d(setup: &ExpandedSetup) -> Vec<crate::surf3d_opt::Aabb3D> {
+    let mut out = Vec::new();
+    let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") else {
+        return out;
+    };
+    let as_xyz = |v: Option<&EvalVal>| -> Option<[f64; 3]> {
+        let EvalVal::Tuple(t) = v? else { return None; };
+        if t.len() != 3 {
+            return None;
+        }
+        Some([
+            t[0].as_qty()?.value,
+            t[1].as_qty()?.value,
+            t[2].as_qty()?.value,
+        ])
+    };
+    for it in items {
+        let EvalVal::Call { kwargs, .. } = it else { continue; };
+        if let (Some(a), Some(b)) = (as_xyz(kwargs.get("from")), as_xyz(kwargs.get("to"))) {
+            out.push(crate::surf3d_opt::Aabb3D {
+                min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+            });
+        } else if let (Some(c), Some(s)) = (as_xyz(kwargs.get("center")), as_xyz(kwargs.get("size"))) {
+            out.push(crate::surf3d_opt::Aabb3D {
+                min: [c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, c[2] - s[2] * 0.5],
+                max: [c[0] + s[0] * 0.5, c[1] + s[1] * 0.5, c[2] + s[2] * 0.5],
+            });
+        }
+    }
+    out
+}
+
+fn extract_prog_c_limits(prog: &ExpandedProgram) -> Option<[f64; 2]> {
+    match prog.machine.get("c_limits") {
+        Some(EvalVal::Range(lo, hi)) => {
+            let a = lo.as_qty()?.value;
+            let b = hi.as_qty()?.value;
+            Some([a.min(b), a.max(b)])
+        }
+        _ => None,
+    }
+}
+
+fn op_local_start_xy(local_moves: &[Move]) -> Option<(f64, f64)> {
+    for m in local_moves {
+        if matches!(m.kind.as_str(), "tool_change" | "spindle" | "coolant") {
+            continue;
+        }
+        if m.x.is_some() || m.y.is_some() {
+            return Some((m.x.unwrap_or(0.0), m.y.unwrap_or(0.0)));
+        }
+    }
+    None
+}
+
+fn op_local_end_xy(local_moves: &[Move]) -> (f64, f64) {
+    let mut lx = 0.0;
+    let mut ly = 0.0;
+    for m in local_moves {
+        if matches!(m.kind.as_str(), "tool_change" | "spindle" | "coolant") {
+            continue;
+        }
+        if let Some(x) = m.x {
+            lx = x;
+        }
+        if let Some(y) = m.y {
+            ly = y;
+        }
+    }
+    (lx, ly)
 }
 
 fn normalize_vec3(x: f64, y: f64, z: f64) -> [f64; 3] {
@@ -269,11 +393,14 @@ pub fn compile_mill5_with_pickup_mode(
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
     let clr_sphere_default = q_or(prog.machine.get("clearance_sphere_rad"), 120.0);
+    let stock_aabb = extract_stock_aabb_3d(prog);
+    let prog_c_limits = extract_prog_c_limits(prog);
 
     for setup in &prog.setups {
         let retract_z = q_or(setup.safety.get("retract_z"), 30.0);
         let clearance_z = q_or(setup.safety.get("clearance_z"), 2.0);
         let clr_sphere = q_or(setup.safety.get("clearance_sphere_rad"), clr_sphere_default);
+        let setup_keepouts = extract_setup_keepouts_3d(setup);
         let cut_dir = setup
             .safety
             .get("cut_direction")
@@ -474,9 +601,17 @@ pub fn compile_mill5_with_pickup_mode(
             }
         };
 
-        for step in &setup.steps {
-            for op in &step.ops {
+        let flat_ops: Vec<(&ExpandedStep, &ExpandedOp)> = setup
+            .steps
+            .iter()
+            .flat_map(|st| st.ops.iter().map(move |op| (st, op)))
+            .collect();
+        let mut prev_short_link: Option<(f64, f64, f64)> = None;
+        let mut cached_next_local: Option<(usize, Vec<Move>)> = None;
+
+        for (flat_idx, &(step, op)) in flat_ops.iter().enumerate() {
                 if op.kind == "check_tool" {
+                    prev_short_link = None;
                     let chk_tool = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("").to_string();
                     let mode = op.fields.get("mode").and_then(EvalVal::as_str).unwrap_or("breakage");
                     let tol = q_or(op.fields.get("tol"), 0.1);
@@ -589,6 +724,7 @@ pub fn compile_mill5_with_pickup_mode(
                 }
 
                 if op.kind == "locate_datum" {
+                    prev_short_link = None;
                     let op_wp = op.work_plane.clone();
                     let tilted = wp_is_tilted(&op_wp);
                     let wo = op
@@ -715,6 +851,22 @@ pub fn compile_mill5_with_pickup_mode(
                     if tilted && !wp_same(&active_wp, &op_wp) {
                         active_wp_idx += 1;
                         let wname = wp_label.clone().unwrap_or_else(|| format!("Plane_{active_wp_idx}"));
+                        let mut wp_meta = json!({
+                            "index": active_wp_idx,
+                            "name": wname,
+                            "tilt_a_deg": r4(a_deg),
+                            "tilt_b_deg": r4(b_deg),
+                            "rotate_c_deg": r4(c_deg),
+                            "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
+                            "axis": [r4(w[0]), r4(w[1]), r4(w[2])],
+                            "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
+                            "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
+                            "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
+                            "euler_zyx": [r4(c_deg), r4(b_deg), r4(a_deg)],
+                        });
+                        if let Some(cl) = prog_c_limits {
+                            wp_meta["c_limits_deg"] = json!([r4(cl[0]), r4(cl[1])]);
+                        }
                         moves.push(Move {
                             kind: "work_plane_on".into(),
                             x: Some(origin[0]),
@@ -728,19 +880,7 @@ pub fn compile_mill5_with_pickup_mode(
                             tz: Some(r4(w[2])),
                             work_plane: Some(wname.clone()),
                             tool_name: active_tool.clone(),
-                            meta: json!({
-                                "index": active_wp_idx,
-                                "name": wname,
-                                "tilt_a_deg": r4(a_deg),
-                                "tilt_b_deg": r4(b_deg),
-                                "rotate_c_deg": r4(c_deg),
-                                "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
-                                "axis": [r4(w[0]), r4(w[1]), r4(w[2])],
-                                "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
-                                "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
-                                "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
-                                "euler_zyx": [r4(c_deg), r4(b_deg), r4(a_deg)],
-                            }),
+                            meta: wp_meta,
                             setup_title: setup.title.clone(),
                             step_index: step.index,
                             step_title: step.title.clone(),
@@ -940,6 +1080,7 @@ pub fn compile_mill5_with_pickup_mode(
                 }
 
                 if op.kind == "sampled_5axis" {
+                    prev_short_link = None;
                     let Some(tname) = op_tool_name(op) else { continue; };
                     let rpm = op_spindle_rpm(prog, op, &tname);
                     let cool = op_coolant(op);
@@ -1002,6 +1143,9 @@ pub fn compile_mill5_with_pickup_mode(
                         "rtcp": true,
                         "feed_mode": feed_mode,
                     });
+                    if let Some(cl) = prog_c_limits {
+                        rtcp_meta["c_limits_deg"] = json!([r4(cl[0]), r4(cl[1])]);
+                    }
                     if ball_center_shift > 1e-6 {
                         rtcp_meta["length_ref"] = json!("ball_center");
                         rtcp_meta["ball_center_shift_mm"] = json!(ball_center_shift);
@@ -1218,6 +1362,9 @@ pub fn compile_mill5_with_pickup_mode(
 
                 // Check if work_plane needs to change
                 let wp_changed = !wp_same(&active_wp, &op_wp);
+                if wp_changed || active_tool.as_deref() != Some(tname.as_str()) {
+                    prev_short_link = None;
+                }
                 if wp_changed {
                     emit_wp_cancel(
                         &mut moves,
@@ -1263,6 +1410,22 @@ pub fn compile_mill5_with_pickup_mode(
                 if tilted && !wp_same(&active_wp, &op_wp) {
                     active_wp_idx += 1;
                     let wname = wp_label.clone().unwrap_or_else(|| format!("Plane_{active_wp_idx}"));
+                    let mut wp_meta = json!({
+                        "index": active_wp_idx,
+                        "name": wname,
+                        "tilt_a_deg": r4(a_deg),
+                        "tilt_b_deg": r4(b_deg),
+                        "rotate_c_deg": r4(c_deg),
+                        "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
+                        "axis": [r4(w[0]), r4(w[1]), r4(w[2])],
+                        "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
+                        "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
+                        "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
+                        "euler_zyx": [r4(c_deg), r4(b_deg), r4(a_deg)],
+                    });
+                    if let Some(cl) = prog_c_limits {
+                        wp_meta["c_limits_deg"] = json!([r4(cl[0]), r4(cl[1])]);
+                    }
                     moves.push(Move {
                         kind: "work_plane_on".into(),
                         x: Some(origin[0]),
@@ -1276,19 +1439,7 @@ pub fn compile_mill5_with_pickup_mode(
                         tz: Some(r4(w[2])),
                         work_plane: Some(wname.clone()),
                         tool_name: Some(tname.clone()),
-                        meta: json!({
-                            "index": active_wp_idx,
-                            "name": wname,
-                            "tilt_a_deg": r4(a_deg),
-                            "tilt_b_deg": r4(b_deg),
-                            "rotate_c_deg": r4(c_deg),
-                            "origin": [r4(origin[0]), r4(origin[1]), r4(origin[2])],
-                            "axis": [r4(w[0]), r4(w[1]), r4(w[2])],
-                            "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
-                            "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
-                            "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
-                            "euler_zyx": [r4(c_deg), r4(b_deg), r4(a_deg)],
-                        }),
+                        meta: wp_meta,
                         setup_title: setup.title.clone(),
                         step_index: step.index,
                         step_title: step.title.clone(),
@@ -1301,13 +1452,122 @@ pub fn compile_mill5_with_pickup_mode(
                     cur_rotary = [r4(a_deg), r4(b_deg), r4(c_deg)];
                 }
 
-                // Lower single op in local work-plane coords via compiler_mill3
-                let local_moves = lower_single_op_local(prog, setup, step, op);
-                let (mut lx, mut ly, mut lz) = (0.0, 0.0, retract_z);
-                for mut lm in local_moves {
-                    if matches!(lm.kind.as_str(), "tool_change" | "spindle" | "coolant") {
-                        continue;
+                // Lower single op in local work-plane coords via compiler_mill3 (reusing lookahead cache if available)
+                let raw_local = match cached_next_local.take() {
+                    Some((ci, mv)) if ci == flat_idx => mv,
+                    _ => lower_single_op_local(prog, setup, step, op),
+                };
+                let mut local_moves: Vec<Move> = raw_local
+                    .into_iter()
+                    .filter(|m| !matches!(m.kind.as_str(), "tool_change" | "spindle" | "coolant"))
+                    .collect();
+
+                // Check whether the immediately following op stays on the EXACT same work plane
+                // with the EXACT same tool, zero rotary change, and an obstacle-free in-plane link path.
+                let next_short_link_z: Option<f64> = if let Some(&(next_step, next_op)) = flat_ops.get(flat_idx + 1) {
+                    if is_standard_3plus2_op(next_op)
+                        && op_tool_name(next_op).as_deref() == Some(tname.as_str())
+                        && wp_same(&op_wp, &next_op.work_plane)
+                        && (op_spindle_rpm(prog, next_op, &tname) - rpm).abs() <= 0.5
+                        && op_coolant(next_op) == cool
+                    {
+                        let next_raw = lower_single_op_local(prog, setup, next_step, next_op);
+                        let next_start = op_local_start_xy(&next_raw);
+                        cached_next_local = Some((flat_idx + 1, next_raw));
+                        if let Some(next_lxy) = next_start {
+                            let cur_end_lxy = op_local_end_xy(&local_moves);
+                            let tool_rad = prog
+                                .tools
+                                .get(&tname)
+                                .and_then(|tf| tf.get("dia"))
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value * 0.5)
+                                .unwrap_or(5.0);
+                            crate::surf3d_opt::compute_safe_in_plane_link_z(
+                                origin,
+                                u,
+                                v,
+                                w,
+                                cur_end_lxy,
+                                next_lxy,
+                                op_z_top(op),
+                                op_z_top(next_op),
+                                clearance_z,
+                                retract_z,
+                                tool_rad,
+                                stock_aabb.as_ref(),
+                                &setup_keepouts,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+
+                // Apply incoming in-plane short link from previous same-plane same-tool op:
+                // skip redundant leading retract_z rapid and traverse directly at local clearance height.
+                let (mut lx, mut ly, mut lz) = if let Some((plx, ply, in_link_z)) = prev_short_link.take() {
+                    while let Some(first) = local_moves.first() {
+                        if first.kind == "rapid"
+                            && first.x.is_none()
+                            && first.y.is_none()
+                            && first.z.is_some_and(|zv| zv >= in_link_z - 1e-4)
+                        {
+                            local_moves.remove(0);
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(first) = local_moves.first_mut() {
+                        if first.kind == "rapid" && (first.x.is_some() || first.y.is_some()) {
+                            if first.z.is_some_and(|zv| zv > in_link_z + 1e-3) {
+                                first.z = Some(in_link_z);
+                            }
+                            if let serde_json::Value::Object(ref mut m) = first.meta {
+                                m.insert("in_plane_short_link".into(), json!(true));
+                            } else {
+                                first.meta = json!({ "in_plane_short_link": true });
+                            }
+                        }
+                    }
+                    (plx, ply, in_link_z)
+                } else {
+                    (0.0, 0.0, retract_z)
+                };
+
+                // Apply outgoing in-plane short link to the next same-plane same-tool op:
+                // replace trailing full retract_z rapids with a clean lift to local_link_z.
+                if let Some(out_link_z) = next_short_link_z {
+                    while let Some(last) = local_moves.last() {
+                        let is_trailing_retract = last.kind == "rapid"
+                            && last.x.is_none()
+                            && last.y.is_none()
+                            && (last.op_kind == "setup_end"
+                                || last.z.is_some_and(|zv| zv >= out_link_z - 1e-4));
+                        if is_trailing_retract {
+                            local_moves.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    local_moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(out_link_z),
+                        meta: json!({
+                            "retract": true,
+                            "in_plane_short_link": true,
+                        }),
+                        op_kind: op.kind.clone(),
+                        source_line: op.span.line,
+                        ..Default::default()
+                    });
+                }
+
+                for mut lm in local_moves {
                     let nlx = lm.x.unwrap_or(lx);
                     let nly = lm.y.unwrap_or(ly);
                     let nlz = lm.z.unwrap_or(lz);
@@ -1401,7 +1661,8 @@ pub fn compile_mill5_with_pickup_mode(
                     lz = post_lz;
                     cur_global = transform_pt(origin, u, v, w, lx, ly, lz);
                 }
-            }
+
+                prev_short_link = next_short_link_z.map(|out_z| (lx, ly, out_z));
         }
 
         // Always cancel any active tilted work plane at end of setup!
