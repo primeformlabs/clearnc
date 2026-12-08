@@ -33,11 +33,12 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after stock-aware 2D rest machining (eliminates straight-wall air-cutting on
-        // main_pocket rest_pocket with tangential R1.95 lead-in/out arcs, audited: 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xe982fbdc26f32f9f, 915),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xf085d0171322844d, 919),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x942da2008f03ec2e, 930),
+        // Updated after shortest-path hole ordering & clamp-aware G99 low-plane hopping
+        // (eliminates diagonal flange-hole crossing, seeds bolt circle from closest prior XY,
+        // uses G99 R2. hopping with full G00 Z30. end retract; -6 lines each, audited: 0 collisions / 0 gouges).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x35b5549deacf852f, 909),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x960c54c9f4a0926b, 913),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0xafd7df0bf2763776, 924),
         // Updated after PR #31 A/C trunnion rotary home fix (`G00 A0. B0. C0.` -> `G00 A0. C0.`,
         // same line counts 630/631, audited: 0 collisions / 0 gouges).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xbbf85ce69514dcba, 630),

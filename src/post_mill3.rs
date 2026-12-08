@@ -369,7 +369,7 @@ fn emit_safe_home(lines: &mut Vec<String>, style: SafeHomeStyle, cancel_siemens_
 }
 
 /// Build a canonical ISO canned drill/peck cycle signature for grouping consecutive holes
-/// (e.g. `apply bolt_circle`) into a single modal `G98 G81/G82/G83 ... G80` block.
+/// (e.g. `apply bolt_circle`) into a single modal `G98`/`G99 G81/G82/G83 ... G80` block.
 fn build_iso_drill_cycle_sig(
     mv: &Move,
     is_okuma: bool,
@@ -377,6 +377,8 @@ fn build_iso_drill_cycle_sig(
 ) -> Option<String> {
     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+    let ret_code = if use_g99 { "G99" } else { "G98" };
     let z_bot = mv.z?;
     let f = mv.feed.unwrap_or(300.0);
     match mv.kind.as_str() {
@@ -386,7 +388,7 @@ fn build_iso_drill_cycle_sig(
                 .map(|d| format_cycle_dwell_p(dialect, d))
                 .unwrap_or_default();
             Some(format!(
-                "{}:G81:Z{}:R{}:RET{}:P{p}:F{}",
+                "{}:{ret_code}:G81:Z{}:R{}:RET{}:P{p}:F{}",
                 if is_okuma { "OK" } else { "ISO" },
                 fmt_num(z_bot),
                 fmt_num(r_plane),
@@ -397,7 +399,7 @@ fn build_iso_drill_cycle_sig(
         "cycle_peck" => {
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
             Some(format!(
-                "{}:G83:Z{}:R{}:RET{}:Q{}:F{}",
+                "{}:{ret_code}:G83:Z{}:R{}:RET{}:Q{}:F{}",
                 if is_okuma { "OK" } else { "ISO" },
                 fmt_num(z_bot),
                 fmt_num(r_plane),
@@ -436,6 +438,14 @@ pub(crate) fn siemens_drill_cycle(
     active_rpm: i64,
 ) -> Option<(String, Option<f64>, f64)> {
     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+    let rtp = if mv.meta["next_hop_obstructed"].as_bool() == Some(true) {
+        mv.meta["retract_z_mm"]
+            .as_f64()
+            .unwrap_or(r_plane)
+            .max(r_plane)
+    } else {
+        r_plane
+    };
     let z_top = mv.meta["depth_mm"]
         .as_f64()
         .map(|d| z_bot + d)
@@ -447,25 +457,25 @@ pub(crate) fn siemens_drill_cycle(
             let f = mv.feed.unwrap_or(300.0);
             let cmd = format!(
                 "CYCLE81({}, {}, {}, {}, )",
-                fmt_num(r_plane),
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
             );
-            Some((cmd, Some(f), r_plane))
+            Some((cmd, Some(f), rtp))
         }
         "cycle_peck" => {
             let f = mv.feed.unwrap_or(300.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
             let cmd = format!(
                 "CYCLE83({}, {}, {}, {}, , , {}, 0., 0., 0., 1., 1)",
-                fmt_num(r_plane),
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
                 fmt_num(peck),
             );
-            Some((cmd, Some(f), r_plane))
+            Some((cmd, Some(f), rtp))
         }
         "cycle_tap" => {
             let rpm = mv.spindle_rpm.map(|r| r.round() as i64).unwrap_or(active_rpm);
@@ -474,13 +484,13 @@ pub(crate) fn siemens_drill_cycle(
                 .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
             let cmd = format!(
                 "CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
-                fmt_num(r_plane),
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
                 fmt_num(pitch),
             );
-            Some((cmd, None, r_plane))
+            Some((cmd, None, rtp))
         }
         _ => None,
     }
@@ -854,7 +864,12 @@ pub fn post_mill3_with_options(
             {
                 mcall_consumed_next_cycle = false;
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
-                modal.z = Some(fmt_num(r_plane));
+                let rtp = if mv.meta["next_hop_obstructed"].as_bool() == Some(true) {
+                    mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane).max(r_plane)
+                } else {
+                    r_plane
+                };
+                modal.z = Some(fmt_num(rtp));
                 z_at_home = false;
                 continue;
             }
@@ -2191,6 +2206,9 @@ pub fn post_mill3_with_options(
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z };
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" };
                     let z_bot = mv.z.unwrap_or(-5.0);
                     let f = mv.feed.unwrap_or(300.0);
                     let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
@@ -2198,7 +2216,7 @@ pub fn post_mill3_with_options(
                     let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
                     if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
                         if is_okuma {
-                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            lines.push(format!("G71 Z{}", fmt_num(cycle_ret_z)));
                             let gcode = if dwell.is_some() { "G82" } else { "G81" };
                             let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
                             lines.push(format!(
@@ -2211,16 +2229,16 @@ pub fn post_mill3_with_options(
                             let gcode = if dwell.is_some() { "G82" } else { "G81" };
                             let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
                             lines.push(format!(
-                                "G98 {gcode} X{gx} Y{gy} Z{} R{}{p_str} F{}",
+                                "{ret_gcode} {gcode} X{gx} Y{gy} Z{} R{}{p_str} F{}",
                                 fmt_num(z_bot),
                                 fmt_num(r_plane),
                                 fmt_num(f)
                             ));
                         }
-                        active_iso_cycle = Some((sig, retract_z));
+                        active_iso_cycle = Some((sig, cycle_ret_z));
                         modal.x = Some(gx);
                         modal.y = Some(gy);
-                        modal.z = Some(fmt_num(retract_z));
+                        modal.z = Some(fmt_num(cycle_ret_z));
                         modal.f = Some(fmt_num(f));
                         z_at_home = false;
                     } else {
@@ -2266,6 +2284,9 @@ pub fn post_mill3_with_options(
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z };
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" };
                     let z_bot = mv.z.unwrap_or(-10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                     let f = mv.feed.unwrap_or(300.0);
@@ -2273,7 +2294,7 @@ pub fn post_mill3_with_options(
                     let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
                     if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
                         if is_okuma {
-                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            lines.push(format!("G71 Z{}", fmt_num(cycle_ret_z)));
                             lines.push(format!(
                                 "G83 X{gx} Y{gy} Z{} R{} Q{} F{} M53",
                                 fmt_num(z_bot),
@@ -2283,17 +2304,17 @@ pub fn post_mill3_with_options(
                             ));
                         } else {
                             lines.push(format!(
-                                "G98 G83 X{gx} Y{gy} Z{} R{} Q{} F{}",
+                                "{ret_gcode} G83 X{gx} Y{gy} Z{} R{} Q{} F{}",
                                 fmt_num(z_bot),
                                 fmt_num(r_plane),
                                 fmt_num(peck),
                                 fmt_num(f)
                             ));
                         }
-                        active_iso_cycle = Some((sig, retract_z));
+                        active_iso_cycle = Some((sig, cycle_ret_z));
                         modal.x = Some(gx);
                         modal.y = Some(gy);
-                        modal.z = Some(fmt_num(retract_z));
+                        modal.z = Some(fmt_num(cycle_ret_z));
                         modal.f = Some(fmt_num(f));
                         z_at_home = false;
                     } else {

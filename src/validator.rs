@@ -152,21 +152,21 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
         "dwell" => Some(&["seconds", "dwell"]),
         "center_drill" | "spot_drill" | "countersink" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "ream" | "bore" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "tap" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "speed", "feed", "coolant",
+            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
             "datum_tag", "datum_tags",
         ]),
         "thread_mill" => Some(&[
             "tool", "at", "spec", "z_top", "z_bottom", "depth", "side", "hand", "direction",
-            "passes", "spring_pass", "comp_mode", "speed", "feed", "coolant",
+            "passes", "spring_pass", "comp_mode", "order", "speed", "feed", "coolant",
             "datum_tag", "datum_tags",
         ]),
         "face_mill" => Some(&[
@@ -9003,6 +9003,26 @@ fn validate_mill3(
                 }
 
                 if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill") {
+                    if let Some(ov) = op.fields.get("order") {
+                        let valid_order = ov.as_str().is_some_and(|s| {
+                            matches!(s.to_ascii_lowercase().as_str(), "auto" | "shortest" | "strict")
+                        });
+                        if !valid_order {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_hole_order",
+                                format!(
+                                    "Operation '{}' has unknown order '{}'. Expected 'auto' or 'strict'.",
+                                    op.kind,
+                                    ov.as_str().unwrap_or("<non-string>")
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'order: auto' (shortest-path routing) or 'order: strict' (preserve exact written order)."),
+                            );
+                        }
+                    }
                     let pts = resolve_op_points(op, prog);
                     for (px, py) in &pts {
                         for (cname, czone) in &active_clamps {
