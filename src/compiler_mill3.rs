@@ -1268,6 +1268,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         if !tools_used.contains(&probe_tool) {
                             tools_used.push(probe_tool.clone());
                         }
+                        if setup_uses_g68 {
+                            moves.push(Move { kind: "g69_cancel".into(), ..base.clone() });
+                            setup_uses_g68 = false;
+                        }
                         moves.push(Move {
                             kind: "tool_change".into(),
                             tool_name: Some(probe_tool.clone()),
@@ -2236,6 +2240,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         if !tools_used.contains(&probe_tool) {
                             tools_used.push(probe_tool.clone());
                         }
+                        if setup_uses_g68 {
+                            moves.push(Move { kind: "g69_cancel".into(), ..base.clone() });
+                            setup_uses_g68 = false;
+                        }
                         moves.push(Move {
                             kind: "tool_change".into(),
                             tool_name: Some(probe_tool.clone()),
@@ -2464,12 +2472,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             } else {
                                 serde_json::Value::Null
                             };
+                            if setup_uses_g68 {
+                                moves.push(Move { kind: "g69_cancel".into(), ..base.clone() });
+                            }
                             moves.push(Move {
                                 kind: "tool_change".into(),
                                 tool_name: Some(chk_tool.clone()),
                                 meta: tc_meta,
                                 ..base.clone()
                             });
+                            if setup_uses_g68 {
+                                moves.push(Move { kind: "g68_restore".into(), ..base.clone() });
+                            }
                             active_tool = Some(chk_tool.clone());
                         }
                         moves.push(Move {
@@ -2587,7 +2601,13 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     } else {
                         serde_json::Value::Null
                     };
+                    if setup_uses_g68 {
+                        moves.push(Move { kind: "g69_cancel".into(), ..base.clone() });
+                    }
                     moves.push(Move { kind: "tool_change".into(), tool_name: Some(tool_name.clone()), meta: tc_meta, ..base.clone() });
+                    if setup_uses_g68 {
+                        moves.push(Move { kind: "g68_restore".into(), ..base.clone() });
+                    }
                     active_tool = Some(tool_name.clone());
                     last_spindle_rpm = None;
                     last_coolant = None;

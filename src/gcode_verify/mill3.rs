@@ -1316,6 +1316,19 @@ fn replay_and_verify_mill_setup(
 
         // Brother Speedio G100 concurrent ATC block
         if is_brother && pl.has_g(100) {
+            if g68_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change G100 issued while G68 coordinate rotation is still active (missing G69).".into(),
+                    hint: Some("Cancel coordinate rotation with G69 before tool change, then restore G68 after tool change.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
             let disallowed_m = pl
                 .m_codes
                 .iter()
@@ -1424,6 +1437,19 @@ fn replay_and_verify_mill_setup(
 
         // M06 tool change
         if pl.has_m(6) {
+            if g68_active {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Tool change M06 issued while G68 coordinate rotation is still active (missing G69).".into(),
+                    hint: Some("Cancel coordinate rotation with G69 before M06, then re-apply G68 X0. Y0. R#189 after M06.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
             if active_siemens_mcall.is_some() {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
@@ -3181,6 +3207,12 @@ fn expand_expected_mill_events(
                 mz = None;
                 out.push(MillReplayEvent::G69Cancel { line: mv.source_line });
             }
+            "g68_restore" => {
+                mx = None;
+                my = None;
+                mz = None;
+                out.push(MillReplayEvent::G68On { line: mv.source_line });
+            }
             "rapid" => {
                 if pending_g43 && mv.z.is_some() && mv.x.is_none() && mv.y.is_none() {
                     if let Some(next_mv) = setup.moves.get(mv_idx + 1) {
@@ -4383,6 +4415,72 @@ mod tests {
                     "{file} on {ctrl} failed gcode_verify: {:?}",
                     gcv.issues
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn g68_bracketed_around_m06_in_probe_and_guided_modes_and_leak_rejected() {
+        for file in ["curved_arm_two_hole_g68_mill3.cnc", "large_plate_strap_g68_mill3.cnc"] {
+            let src = read_example(file);
+            let (vrep, exp_opt) = crate::validate_source(&src);
+            assert!(vrep.ok(), "{file} validation failed: {}", vrep.format_human());
+            let exp = exp_opt.unwrap();
+            let (opt_prog, _) = crate::optimizer::optimize_program(&exp, Some(true));
+
+            for (pickup_label, pickup_mode) in [
+                ("probe", crate::compiler_mill3::PickupMode::Probe),
+                ("guided_macro", crate::compiler_mill3::PickupMode::GuidedMacro),
+            ] {
+                let plan = crate::compiler_mill3::compile_mill3_with_pickup_mode(
+                    &opt_prog,
+                    pickup_mode,
+                );
+                for ctrl in ["mitsubishi_m80", "fanuc_mill"] {
+                    let (nc_map, _) =
+                        crate::post_mill3::post_mill3(&plan, ctrl, None, 1001).unwrap();
+                    let s2 = nc_map.get("setup_2").expect("setup_2");
+                    assert!(
+                        s2.contains("G68 X0. Y0. R#189 (RESTORE COORD ROTATION)"),
+                        "{file} ({pickup_label}/{ctrl}) missing G68 restore after M06:\n{s2}"
+                    );
+                    let clean = verify_mill_gcode(
+                        &opt_prog,
+                        &plan,
+                        &CompiledGcode::Setups(nc_map.clone()),
+                        ctrl,
+                        None,
+                        SimResolution::Standard,
+                    );
+                    assert!(
+                        clean.ok,
+                        "{file} ({pickup_label}/{ctrl}) failed verify_mill_gcode: {:?}",
+                        clean.issues
+                    );
+
+                    // Removing first G69 (before M06) must trigger M06-with-active-G68 error
+                    let mut leaked = nc_map.clone();
+                    leaked.insert(
+                        "setup_2".into(),
+                        s2.replacen("G69 (CANCEL COORD ROTATION)\n", "", 1),
+                    );
+                    let rep = verify_mill_gcode(
+                        &opt_prog,
+                        &plan,
+                        &CompiledGcode::Setups(leaked),
+                        ctrl,
+                        None,
+                        SimResolution::Standard,
+                    );
+                    assert!(!rep.ok, "{file} ({pickup_label}/{ctrl}) should reject leaked G68 across M06");
+                    assert!(
+                        rep.issues
+                            .iter()
+                            .any(|i| i.code == "CNC-GC02" && i.message.contains("M06") && i.message.contains("G68")),
+                        "{file} ({pickup_label}/{ctrl}) expected M06+G68 error, got: {:?}",
+                        rep.issues
+                    );
+                }
             }
         }
     }

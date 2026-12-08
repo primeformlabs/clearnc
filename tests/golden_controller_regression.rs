@@ -39,9 +39,13 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xcee616b31f2f4daa, 955),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x665ea10282e4716c, 959),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x98e6b5be08b8cb2f, 970),
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x12a47fdc4e0f561d, 590),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x914523c5f46ba672, 591),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x8feebec06c146948, 447),
+        // Updated after Lean 4 optimizer verification (audited): previously `mill_5axis` skipped
+        // `hole_pts` / `has_dependency`, illegally hoisting `drill(d6_8, front_flange_holes)` BEFORE
+        // `spot_drill(spot8, front_flange_holes)` (lines 137-140 of `manifold_5sided_mill5.cnc`).
+        // The updated hashes enforce the safe `spot_drill -> drill -> tap` sequence with 0 collisions.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x78e6be3eaab7d8e2, 620),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x50b1a444dd0e0f9d, 621),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x047e48402a460806, 464),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),

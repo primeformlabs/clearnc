@@ -1,0 +1,1632 @@
+/-
+  ClearNC Formally Verified CNC Safety Gatekeeper ("Proof-Carrying G-Code")
+  =========================================================================
+  Pure Lean 4 (no Mathlib, zero `sorry`, zero custom axioms, zero `partial`)
+  formalization of:
+  1. Exact integer micron (1 unit = 1 um = 0.001 mm) CNC geometry, axis travel
+     limits, and chuck / vise / clamp keep-out zones.
+  2. Independent operational semantics (`stepLathe`, `execLatheTrace`, `stepMill3`,
+     `execMill3Trace`) for 2-axis CNC turning (Syntec 22TA / Fanuc ISO) and
+     3-axis VMC milling (Mitsubishi M80 / Fanuc ISO) modal controllers.
+  3. Executable safety gatekeepers (`checkLatheProgram`, `checkMill3Program`)
+     returning either `.accept n` or a pinpoint `SafetyViolation`.
+  4. Machine-checked soundness theorems (by induction over arbitrary-length
+     G-code programs) proving that whenever the gatekeeper returns `.accept`:
+     - No rapid (`G00`) move ever enters chuck/vise/clamp keep-out zones or
+       plunges below clearance into uncut stock/envelope.
+     - Turning CSS (`G96`) is NEVER active without a valid prior max-RPM clamp
+       (`G50 S...`) within machine RPM limits.
+     - Lathe turret tool change (`Txxoo`) NEVER happens inside the unsafe
+       envelope or while TNRC (`G41`/`G42`) is active.
+     - Coordinate rotation (`G68`) is NEVER leaked across a tool change (`M06`)
+       or left active at program end (`M30`/`M02`).
+     - Every commanded motion stays within configured machine axis travel limits.
+     - Milling cuts (`G01`/`G02`/`G03`/`G84`) always have active `G43` tool-length
+       compensation, running spindle, and `G90` absolute mode.
+  5. Concrete non-vacuity & crash-rejection witness theorems verified by the kernel.
+-/
+
+namespace ClearNCProofs.SafetyGate
+
+/-! ## 1. Exact Micron Units, Axis Travel Bounds & Keep-Out Volumes -/
+
+/-- Coordinate unit: 1 Micron = 0.001 mm (standard Fanuc/Mitsubishi/Syntec IS-B resolution). -/
+abbrev Micron := Int
+
+/-- Spindle speed in revolutions per minute (RPM). -/
+abbrev Rpm := Int
+
+/-- Machine axis travel envelope in microns. -/
+structure AxisBounds where
+  xMin : Micron
+  xMax : Micron
+  yMin : Micron
+  yMax : Micron
+  zMin : Micron
+  zMax : Micron
+  deriving Repr, DecidableEq
+
+/-- Mathematical predicate: point `(x, y, z)` lies within machine travel bounds. -/
+def AxisBounds.contains (b : AxisBounds) (x y z : Micron) : Prop :=
+  b.xMin ≤ x ∧ x ≤ b.xMax ∧
+  b.yMin ≤ y ∧ y ≤ b.yMax ∧
+  b.zMin ≤ z ∧ z ≤ b.zMax
+
+/-- Executable boolean check for axis travel bounds. -/
+def AxisBounds.containsB (b : AxisBounds) (x y z : Micron) : Bool :=
+  decide (b.xMin ≤ x) && decide (x ≤ b.xMax) &&
+  decide (b.yMin ≤ y) && decide (y ≤ b.yMax) &&
+  decide (b.zMin ≤ z) && decide (z ≤ b.zMax)
+
+theorem AxisBounds.containsB_eq_true_iff (b : AxisBounds) (x y z : Micron) :
+    b.containsB x y z = true ↔ b.contains x y z := by
+  simp only [AxisBounds.containsB, AxisBounds.contains, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- Axis-aligned 3D keep-out box (strap clamp, vise jaw, chuck body, fixture obstacle). -/
+structure KeepOutBox where
+  name : String
+  xMin : Micron
+  xMax : Micron
+  yMin : Micron
+  yMax : Micron
+  zMin : Micron
+  zMax : Micron
+  deriving Repr, DecidableEq
+
+/-- Mathematical predicate: point `(x, y, z)` lies inside a keep-out box. -/
+def KeepOutBox.contains (box : KeepOutBox) (x y z : Micron) : Prop :=
+  box.xMin ≤ x ∧ x ≤ box.xMax ∧
+  box.yMin ≤ y ∧ y ≤ box.yMax ∧
+  box.zMin ≤ z ∧ z ≤ box.zMax
+
+/-- Executable boolean test for keep-out box membership. -/
+def KeepOutBox.containsB (box : KeepOutBox) (x y z : Micron) : Bool :=
+  decide (box.xMin ≤ x) && decide (x ≤ box.xMax) &&
+  decide (box.yMin ≤ y) && decide (y ≤ box.yMax) &&
+  decide (box.zMin ≤ z) && decide (z ≤ box.zMax)
+
+theorem KeepOutBox.containsB_eq_true_iff (box : KeepOutBox) (x y z : Micron) :
+    box.containsB x y z = true ↔ box.contains x y z := by
+  simp only [KeepOutBox.containsB, KeepOutBox.contains, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- Mathematical predicate: point `(x, y, z)` avoids every keep-out box in `boxes`. -/
+def outsideAllKeepOuts (boxes : List KeepOutBox) (x y z : Micron) : Prop :=
+  ∀ box ∈ boxes, ¬ box.contains x y z
+
+/-- Find the first keep-out box colliding with `(x, y, z)`, if any. -/
+def findKeepOutCollision (boxes : List KeepOutBox) (x y z : Micron) : Option String :=
+  match boxes with
+  | [] => none
+  | box :: rest =>
+    if box.containsB x y z then some box.name
+    else findKeepOutCollision rest x y z
+
+theorem findKeepOutCollision_eq_none_iff (boxes : List KeepOutBox) (x y z : Micron) :
+    findKeepOutCollision boxes x y z = none ↔ outsideAllKeepOuts boxes x y z := by
+  induction boxes with
+  | nil =>
+    simp [findKeepOutCollision, outsideAllKeepOuts]
+  | cons box rest ih =>
+    simp only [findKeepOutCollision, outsideAllKeepOuts, List.mem_cons]
+    constructor
+    · intro h b hb
+      cases hbox : box.containsB x y z with
+      | true =>
+        rw [hbox] at h
+        simp at h
+      | false =>
+        rw [hbox] at h
+        simp at h
+        rcases hb with rfl | hmem
+        · intro hcont
+          have htrue := (KeepOutBox.containsB_eq_true_iff b x y z).mpr hcont
+          rw [hbox] at htrue
+          cases htrue
+        · exact (ih.mp h) b hmem
+    · intro hall
+      have hnot : ¬ box.contains x y z := hall box (Or.inl rfl)
+      have hfalse : box.containsB x y z = false := by
+        cases hc : box.containsB x y z with
+        | false => rfl
+        | true =>
+          exfalso
+          exact hnot ((KeepOutBox.containsB_eq_true_iff box x y z).mp hc)
+      rw [hfalse]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      apply ih.mpr
+      intro b hmem
+      exact hall b (Or.inr hmem)
+
+/-! ## 2. CNC G-Code Block AST & Modal Controller Enums -/
+
+/-- Active G-code motion group (Modal Group 1). -/
+inductive MotionMode where
+  | none
+  | rapid      -- G00
+  | linear     -- G01
+  | arcCW      -- G02
+  | arcCCW     -- G03
+  | cannedOff  -- G80
+  deriving Repr, DecidableEq
+
+/-- Lathe spindle speed control mode (Modal Group 13). -/
+inductive SpindleMode where
+  | stopped
+  | cssG96     -- Constant Surface Speed (requires prior G50 max-RPM clamp)
+  | rpmG97     -- Fixed RPM
+  deriving Repr, DecidableEq
+
+/-- Active work coordinate offset (Modal Group 14). -/
+inductive WorkOffset where
+  | none
+  | g54
+  | g55
+  | g56
+  | g57
+  | g58
+  | g59
+  deriving Repr, DecidableEq
+
+/-- Tool nose / cutter radius compensation mode (Modal Group 7). -/
+inductive CompMode where
+  | offG40
+  | leftG41
+  | rightG42
+  deriving Repr, DecidableEq
+
+/-- Parsed NC block in exact integer/micron units. -/
+structure Block where
+  lineNo : Nat
+  gCodes : List Int := []
+  mCodes : List Int := []
+  x      : Option Micron := none
+  y      : Option Micron := none
+  z      : Option Micron := none
+  u      : Option Micron := none
+  w      : Option Micron := none
+  s      : Option Rpm := none
+  f      : Option Int := none
+  t      : Option Int := none
+  h      : Option Int := none
+  r      : Option Micron := none
+  p      : Option Int := none
+  q      : Option Int := none
+  deriving Repr, DecidableEq
+
+def Block.hasG (b : Block) (code : Int) : Bool :=
+  b.gCodes.contains code
+
+def Block.hasM (b : Block) (code : Int) : Bool :=
+  b.mCodes.contains code
+
+def Block.hasAxisWord (b : Block) : Bool :=
+  b.x.isSome || b.y.isSome || b.z.isSome
+
+def Block.hasMotionG (b : Block) : Bool :=
+  b.hasG 0 || b.hasG 1 || b.hasG 2 || b.hasG 3
+
+/-- Last motion-group G-code (`G00`/`G01`/`G02`/`G03`/`G80`) present in `gs`, if any. -/
+def lastMotionG : List Int → Option MotionMode
+  | [] => none
+  | g :: gs =>
+    match lastMotionG gs with
+    | some m => some m
+    | none =>
+      if g == 0 then some .rapid
+      else if g == 1 then some .linear
+      else if g == 2 then some .arcCW
+      else if g == 3 then some .arcCCW
+      else if g == 80 then some .cannedOff
+      else none
+
+/-- Effective motion mode on a block (explicit motion G-code overrides modal state). -/
+def effectiveMotionMode (cur : MotionMode) (b : Block) : MotionMode :=
+  match lastMotionG b.gCodes with
+  | some m => m
+  | none => cur
+
+/-- Last work offset (`G54`..`G59`) present in `gs`, if any. -/
+def lastWorkOffset : List Int → Option WorkOffset
+  | [] => none
+  | g :: gs =>
+    match lastWorkOffset gs with
+    | some w => some w
+    | none =>
+      if g == 54 then some .g54
+      else if g == 55 then some .g55
+      else if g == 56 then some .g56
+      else if g == 57 then some .g57
+      else if g == 58 then some .g58
+      else if g == 59 then some .g59
+      else none
+
+/-- Last cutter/tool-nose compensation mode (`G40`/`G41`/`G42`) in `gs`, if any. -/
+def lastCompMode : List Int → Option CompMode
+  | [] => none
+  | g :: gs =>
+    match lastCompMode gs with
+    | some c => some c
+    | none =>
+      if g == 40 then some .offG40
+      else if g == 41 then some .leftG41
+      else if g == 42 then some .rightG42
+      else none
+
+/-- Check whether `MotionMode` is an interpolated motion command (`G00`/`G01`/`G02`/`G03`). -/
+def MotionMode.isMove : MotionMode → Bool
+  | .rapid | .linear | .arcCW | .arcCCW => true
+  | .none | .cannedOff => false
+
+/-- Check whether `MotionMode` is a feed/arc cutting move (`G01`/`G02`/`G03`). -/
+def MotionMode.isCut : MotionMode → Bool
+  | .linear | .arcCW | .arcCCW => true
+  | .none | .rapid | .cannedOff => false
+
+/-! ## 3. Safety Violations & Checker Result Types -/
+
+inductive ViolationKind where
+  | rapidIntoChuck
+  | rapidIntoViseFloor
+  | rapidIntoKeepOut (boxName : String)
+  | rapidPlungeIntoStock
+  | rapidLateralBelowClearance
+  | cssWithoutG50Clamp
+  | invalidG50Rpm
+  | unsafeTurretIndex
+  | toolChangeWithTnrc
+  | toolChangeWithoutZHome
+  | g68LeakedAcrossToolChange
+  | g68ActiveAtProgramEnd
+  | axisTravelExceeded
+  | cuttingWithoutToolLengthComp
+  | cuttingWithSpindleStopped
+  | motionInIncrementalG91
+  | spindleRunningAtProgramEnd
+  | cannedCycleActiveAtEnd
+  | missingProgramEnd
+  | threadingInCssG96
+  deriving Repr, DecidableEq
+
+structure SafetyViolation where
+  lineNo : Nat
+  kind   : ViolationKind
+  detail : String
+  deriving Repr, DecidableEq
+
+inductive CheckResult where
+  | accept (blocksChecked : Nat)
+  | reject (violation : SafetyViolation)
+  deriving Repr, DecidableEq
+
+/-- Helper guard for clean compositional safety checks in `Except`. -/
+def requireBool (cond : Bool) (err : SafetyViolation) : Except SafetyViolation Unit :=
+  if cond then .ok () else .error err
+
+theorem requireBool_eq_ok_iff (cond : Bool) (err : SafetyViolation) :
+    requireBool cond err = .ok () ↔ cond = true := by
+  unfold requireBool
+  cases cond <;> simp
+
+theorem bind_requireBool_ok {α : Type} {cond : Bool} {err : SafetyViolation}
+    {k : Unit → Except SafetyViolation α} {res : α}
+    (h : (requireBool cond err >>= k) = .ok res) :
+    cond = true ∧ k () = .ok res := by
+  unfold requireBool at h
+  cases cond with
+  | false => simp [Bind.bind, Except.bind] at h
+  | true => simp [Bind.bind, Except.bind] at h; exact ⟨rfl, h⟩
+
+/-! ## 4. 2-Axis CNC Lathe Modal State Machine & Soundness Proofs -/
+
+/-- Safety configuration for a 2-axis turning center (Syntec 22TA / Fanuc ISO). -/
+structure LatheConfig where
+  bounds        : AxisBounds
+  chuckJawFaceZ : Micron            -- Z <= chuckJawFaceZ is chuck jaw keep-out zone
+  stockOdDia    : Micron            -- Raw bar OD diameter (um)
+  stockFrontZ   : Micron            -- Front Z boundary of stock envelope (um, typically 0)
+  safeIndexMinX : Micron            -- Safe turret index X diameter threshold (um)
+  safeIndexMinZ : Micron            -- Safe turret index Z threshold (um)
+  maxMachineRpm : Rpm               -- Machine spindle maximum RPM limit
+  keepOuts      : List KeepOutBox := []
+  deriving Repr, DecidableEq
+
+/-- Default Syntec 22TA turning center profile matching `src/machines/lathe.rs`. -/
+def defaultLatheConfig : LatheConfig := {
+  bounds        := { xMin := -10000, xMax := 210000, yMin := -1000, yMax := 1000, zMin := -520000, zMax := 200000 }
+  chuckJawFaceZ := -95000     -- -95.000 mm (matches `drive_shaft_lathe.cnc` jaw_face_z)
+  stockOdDia    := 45000      --  45.000 mm raw bar OD
+  stockFrontZ   := 0          --   0.000 mm finished front face
+  safeIndexMinX := 100000     -- 100.000 mm diameter clear of bar & chuck
+  safeIndexMinZ := 20000      --  20.000 mm in front of part face
+  maxMachineRpm := 4000       -- Syntec 22TA 4000 RPM limit
+  keepOuts      := []
+}
+
+/-- Operational modal state of a 2-axis CNC lathe controller. -/
+structure LatheState where
+  motionMode  : MotionMode
+  spindleMode : SpindleMode
+  spindleOn   : Bool
+  g50Clamp    : Option Rpm
+  workOffset  : WorkOffset
+  compMode    : CompMode
+  inTapCycle  : Bool
+  curX        : Micron
+  curZ        : Micron
+  atSafeHome  : Bool
+  hasEnded    : Bool
+  deriving Repr, DecidableEq
+
+def LatheState.initial (cfg : LatheConfig) : LatheState := {
+  motionMode  := .none
+  spindleMode := .stopped
+  spindleOn   := false
+  g50Clamp    := none
+  workOffset  := .none
+  compMode    := .offG40
+  inTapCycle  := false
+  curX        := cfg.safeIndexMinX
+  curZ        := cfg.safeIndexMinZ
+  atSafeHome  := true
+  hasEnded    := false
+}
+
+/-- Program-end block (`M30` or `M02`). -/
+def isLatheEndBlock (b : Block) : Bool :=
+  b.hasM 30 || b.hasM 2
+
+/-- Machine-home return (`G28` or `G53`). -/
+def isLatheHomeBlock (b : Block) : Bool :=
+  b.hasG 28 || b.hasG 53
+
+/-- Non-motion control block (end/home/dwell/shift/macro/pause/tool-change). -/
+def isLatheNonMotionBlock (b : Block) : Bool :=
+  isLatheEndBlock b || isLatheHomeBlock b ||
+  b.hasG 4 || b.hasG 52 || b.hasG 65 || b.hasG 10 ||
+  b.hasM 0 || b.hasM 1 || b.t.isSome
+
+/-- G92 single-point threading cycle block. -/
+def isLatheThreadG92 (b : Block) : Bool :=
+  !isLatheNonMotionBlock b && b.hasG 92
+
+/-- G74 peck-drill cutting block (second block with Z depth). -/
+def isLathePeckG74Cut (b : Block) : Bool :=
+  !isLatheNonMotionBlock b && b.hasG 74 && b.z.isSome
+
+/-- G84 tapping cycle block. -/
+def isLatheTapG84 (b : Block) : Bool :=
+  !isLatheNonMotionBlock b && b.hasG 84
+
+/-- Standard interpolated motion (`G00`/`G01`/`G02`/`G03`) with axis coordinates. -/
+def isLatheStdMotion (st : LatheState) (b : Block) : Bool :=
+  !isLatheNonMotionBlock b && !b.hasG 92 && !b.hasG 74 && !b.hasG 84 &&
+  b.hasAxisWord && (effectiveMotionMode st.motionMode b).isMove
+
+/-- `G00` rapid motion block. -/
+def isLatheRapidMotion (st : LatheState) (b : Block) : Bool :=
+  isLatheStdMotion st b && effectiveMotionMode st.motionMode b == .rapid
+
+/-- Target `(nextX, nextZ)` of a lathe block relative to current state `st`. -/
+def latheTargetXZ (st : LatheState) (b : Block) : Micron × Micron :=
+  (b.x.getD st.curX, b.z.getD st.curZ)
+
+/-- Next G50 clamp value produced by block `b`. -/
+def nextLatheG50 (st : LatheState) (b : Block) : Option Rpm :=
+  if b.hasG 50 then
+    match b.s with
+    | some s => some s
+    | none   => st.g50Clamp
+  else st.g50Clamp
+
+/-- Next spindle mode produced by block `b`. -/
+def nextLatheSpindleMode (st : LatheState) (b : Block) : SpindleMode :=
+  if b.hasG 96 then .cssG96
+  else if b.hasG 97 then .rpmG97
+  else if b.hasM 5 then .stopped
+  else st.spindleMode
+
+/-- Independent operational semantics of a 2-axis CNC lathe executing one block. -/
+def stepLathe (cfg : LatheConfig) (st : LatheState) (b : Block) : LatheState :=
+  let workOffset'  := (lastWorkOffset b.gCodes).getD st.workOffset
+  let compMode'    := (lastCompMode b.gCodes).getD st.compMode
+  let g50Clamp'    := nextLatheG50 st b
+  let spindleMode' := nextLatheSpindleMode st b
+  let spindleOn'   :=
+    if b.hasM 5 then false
+    else if b.hasM 3 || b.hasM 4 then true
+    else st.spindleOn
+  let inTapCycle'  :=
+    if b.hasG 80 then false
+    else if b.hasG 84 then true
+    else st.inTapCycle
+  let motionMode0  := effectiveMotionMode st.motionMode b
+
+  if isLatheEndBlock b then
+    { st with
+      motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
+      g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
+      inTapCycle := inTapCycle', hasEnded := true }
+  else if isLatheHomeBlock b then
+    let nx := if b.u.isSome || b.x.isSome then cfg.safeIndexMinX else st.curX
+    let nz := if b.w.isSome || b.z.isSome then cfg.safeIndexMinZ else st.curZ
+    { st with
+      motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
+      g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := true }
+  else if b.t.isSome then
+    { st with
+      motionMode := .none, spindleMode := spindleMode', spindleOn := spindleOn',
+      g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
+      inTapCycle := inTapCycle' }
+  else if isLatheStdMotion st b then
+    let (nx, nz) := latheTargetXZ st b
+    { st with
+      motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
+      g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := false }
+  else
+    { st with
+      motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
+      g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
+      inTapCycle := inTapCycle' }
+
+private theorem stepLathe_g50Clamp (cfg : LatheConfig) (st : LatheState) (b : Block) :
+    (stepLathe cfg st b).g50Clamp = nextLatheG50 st b := by
+  unfold stepLathe
+  repeat (split <;> try rfl)
+
+private theorem stepLathe_spindleMode (cfg : LatheConfig) (st : LatheState) (b : Block) :
+    (stepLathe cfg st b).spindleMode = nextLatheSpindleMode st b := by
+  unfold stepLathe
+  repeat (split <;> try rfl)
+
+/-- Single step record in a lathe controller execution trace. -/
+structure LatheStepRecord where
+  lineNo : Nat
+  pre    : LatheState
+  blk    : Block
+  post   : LatheState
+  deriving Repr, DecidableEq
+
+/-- Full step-by-step execution trace of a lathe G-code program. -/
+def execLatheTrace (cfg : LatheConfig) (st : LatheState) : List Block → List LatheStepRecord
+  | [] => []
+  | b :: bs =>
+    let st' := stepLathe cfg st b
+    { lineNo := b.lineNo, pre := st, blk := b, post := st' } :: execLatheTrace cfg st' bs
+
+/-- Final controller state after executing a lathe program. -/
+def execLatheState (cfg : LatheConfig) (st : LatheState) : List Block → LatheState
+  | [] => st
+  | b :: bs => execLatheState cfg (stepLathe cfg st b) bs
+
+/-! ### Lathe Mathematical Safety Specifications (`Prop`) -/
+
+/-- Invariant 1 (Lathe): No rapid (`G00`) move enters the chuck jaw keep-out zone,
+    any keep-out box, or plunges axially below `stockFrontZ` inside raw stock OD. -/
+def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
+  isLatheRapidMotion rec.pre rec.blk = true →
+    rec.post.curZ > cfg.chuckJawFaceZ ∧
+    outsideAllKeepOuts cfg.keepOuts rec.post.curX 0 rec.post.curZ ∧
+    ((rec.post.curZ < rec.pre.curZ ∧ rec.post.curZ < cfg.stockFrontZ) →
+      (rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia))
+
+/-- Invariant 2 (Lathe): Constant Surface Speed (`G96`) is NEVER active without
+    a valid prior `G50 S<max>` clamp within `(0, maxMachineRpm]`. -/
+def LatheCssClamped (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
+  rec.post.spindleMode = .cssG96 →
+    ∃ s : Rpm, rec.post.g50Clamp = some s ∧ 0 < s ∧ s ≤ cfg.maxMachineRpm
+
+/-- Invariant 3 (Lathe): Turret tool change (`Txxoo`) never indexes inside the
+    unsafe envelope and never indexes while TNRC (`G41`/`G42`) is active. -/
+def LatheSafeToolIndex (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
+  rec.blk.t.isSome = true →
+    (rec.pre.atSafeHome = true ∨
+     rec.pre.curX ≥ cfg.safeIndexMinX ∨
+     rec.pre.curZ ≥ cfg.safeIndexMinZ) ∧
+    rec.pre.compMode = .offG40
+
+/-- Invariant 4 (Lathe): Every commanded motion stays within configured machine
+    axis travel limits and outside the chuck jaw keep-out zone. -/
+def LatheWithinTravel (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
+  (isLatheStdMotion rec.pre rec.blk = true →
+    cfg.bounds.contains rec.post.curX 0 rec.post.curZ ∧
+    rec.post.curZ > cfg.chuckJawFaceZ) ∧
+  ((isLatheThreadG92 rec.blk = true ∨ isLathePeckG74Cut rec.blk = true ∨ isLatheTapG84 rec.blk = true) →
+    let (tx, tz) := latheTargetXZ rec.pre rec.blk
+    cfg.bounds.contains tx 0 tz ∧ tz > cfg.chuckJawFaceZ)
+
+/-- Invariant 5 (Lathe): Synchronized threading (`G92`) and tapping (`G84`) never run in `G96` CSS. -/
+def LatheSafeSyncCycles (rec : LatheStepRecord) : Prop :=
+  (isLatheThreadG92 rec.blk = true ∨ isLatheTapG84 rec.blk = true) →
+    rec.post.spindleMode ≠ .cssG96
+
+/-- Invariant 6 (Lathe): Program end (`M30`/`M02`) requires spindle off, TNRC off, and no open tap cycle. -/
+def LatheSafeEnd (rec : LatheStepRecord) : Prop :=
+  isLatheEndBlock rec.blk = true →
+    rec.post.spindleOn = false ∧
+    rec.post.compMode = .offG40 ∧
+    rec.post.inTapCycle = false
+
+/-- Inductive state invariant maintained across every step of an accepted lathe program. -/
+def LatheStateInv (cfg : LatheConfig) (st : LatheState) : Prop :=
+  (∀ s : Rpm, st.g50Clamp = some s → 0 < s ∧ s ≤ cfg.maxMachineRpm) ∧
+  (st.spindleMode = .cssG96 → ∃ s : Rpm, st.g50Clamp = some s ∧ 0 < s ∧ s ≤ cfg.maxMachineRpm)
+
+/-! ### Executable Lathe Safety Gatekeeper -/
+
+/-- Validate one lathe block against every safety rule sequentially (no rule can shadow another). -/
+def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except SafetyViolation LatheState := do
+  let st' := stepLathe cfg st b
+  -- 1. G50 spindle speed clamp range check
+  requireBool
+    (!b.hasG 50 || match b.s with
+      | some s => decide (0 < s) && decide (s ≤ cfg.maxMachineRpm)
+      | none   => false)
+    { lineNo := b.lineNo, kind := .invalidG50Rpm,
+      detail := s!"G50 spindle clamp missing or outside valid range (1..={cfg.maxMachineRpm} RPM)." }
+  -- 2. G96 CSS requires an active G50 max-RPM clamp
+  requireBool
+    (!(b.hasG 96 && st'.g50Clamp.isNone))
+    { lineNo := b.lineNo, kind := .cssWithoutG50Clamp,
+      detail := "Constant surface speed G96 activated without prior G50 S<max_rpm> spindle clamp." }
+  -- 3. Turret tool change safe-envelope & TNRC checks
+  requireBool
+    (!b.t.isSome || (st.atSafeHome || decide (st.curX ≥ cfg.safeIndexMinX) || decide (st.curZ ≥ cfg.safeIndexMinZ)))
+    { lineNo := b.lineNo, kind := .unsafeTurretIndex,
+      detail := s!"Turret index T commanded inside unsafe envelope at X={st.curX}um, Z={st.curZ}um." }
+  requireBool
+    (!b.t.isSome || st.compMode == .offG40)
+    { lineNo := b.lineNo, kind := .toolChangeWithTnrc,
+      detail := "Turret index commanded while TNRC G41/G42 is active (cancel with G40)." }
+  -- 4. Program end checks (M30 / M02)
+  requireBool
+    (!isLatheEndBlock b || !st'.spindleOn)
+    { lineNo := b.lineNo, kind := .spindleRunningAtProgramEnd,
+      detail := "Lathe spindle still running at program end (missing M05)." }
+  requireBool
+    (!isLatheEndBlock b || st'.compMode == .offG40)
+    { lineNo := b.lineNo, kind := .toolChangeWithTnrc,
+      detail := "TNRC G41/G42 still active at program end (missing G40)." }
+  requireBool
+    (!isLatheEndBlock b || !st'.inTapCycle)
+    { lineNo := b.lineNo, kind := .cannedCycleActiveAtEnd,
+      detail := "Lathe tapping cycle G84 still active at program end (missing G80)." }
+  -- 5. Threading G92 / Peck G74 / Tap G84 checks
+  let isSyncCycle := isLatheThreadG92 b || isLatheTapG84 b
+  let isAnyCycle  := isSyncCycle || isLathePeckG74Cut b
+  let (tx, tz)    := latheTargetXZ st b
+  requireBool
+    (!isSyncCycle || st'.spindleMode != .cssG96)
+    { lineNo := b.lineNo, kind := .threadingInCssG96,
+      detail := "Synchronized threading/tapping cycle executed in G96 CSS mode (switch to G97)." }
+  requireBool
+    (!isAnyCycle || decide (tz > cfg.chuckJawFaceZ))
+    { lineNo := b.lineNo, kind := .rapidIntoChuck,
+      detail := s!"Cycle target Z={tz}um breaches chuck jaw keep-out face Z={cfg.chuckJawFaceZ}um." }
+  requireBool
+    (!isAnyCycle || cfg.bounds.containsB tx 0 tz)
+    { lineNo := b.lineNo, kind := .axisTravelExceeded,
+      detail := s!"Cycle target (X={tx}um, Z={tz}um) exceeds lathe axis travel limits." }
+  -- 6. Standard interpolated motion checks (G00 / G01 / G02 / G03)
+  let isStd := isLatheStdMotion st b
+  let isRap := isLatheRapidMotion st b
+  requireBool
+    (!isStd || decide (st'.curZ > cfg.chuckJawFaceZ))
+    { lineNo := b.lineNo, kind := .rapidIntoChuck,
+      detail := s!"Motion target Z={st'.curZ}um enters chuck jaw keep-out zone (Z <= {cfg.chuckJawFaceZ}um)." }
+  requireBool
+    (!isStd || cfg.bounds.containsB st'.curX 0 st'.curZ)
+    { lineNo := b.lineNo, kind := .axisTravelExceeded,
+      detail := s!"Motion target (X={st'.curX}um, Z={st'.curZ}um) exceeds lathe axis travel limits." }
+  -- 7. Rapid keep-out boxes & axial plunge into uncut bar stock
+  if isRap then
+    match findKeepOutCollision cfg.keepOuts st'.curX 0 st'.curZ with
+    | some boxName =>
+      .error { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName,
+               detail := s!"Rapid G00 enters keep-out zone '{boxName}' at X={st'.curX}um, Z={st'.curZ}um." }
+    | none =>
+      requireBool
+        (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
+           !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia))))
+        { lineNo := b.lineNo, kind := .rapidPlungeIntoStock,
+          detail := s!"Rapid G00 plunges axially into bar stock envelope (X={st.curX}->{st'.curX}um < OD {cfg.stockOdDia}um, Z={st.curZ}->{st'.curZ}um)." }
+      pure st'
+  else
+    pure st'
+
+/-- Structural recursion checking every block of a lathe program. -/
+def checkLatheLoop (cfg : LatheConfig) (st : LatheState) (count : Nat) : List Block → CheckResult
+  | [] =>
+    if st.hasEnded then .accept count
+    else .reject { lineNo := count, kind := .missingProgramEnd,
+                   detail := "Lathe program reached EOF without M30/M02 program end." }
+  | b :: bs =>
+    match checkLatheBlock cfg st b with
+    | .error v => .reject v
+    | .ok st'  => checkLatheLoop cfg st' (count + 1) bs
+
+/-- Top-level executable safety gatekeeper for 2-axis lathe G-code programs. -/
+def checkLatheProgram (cfg : LatheConfig) (prog : List Block) : CheckResult :=
+  checkLatheLoop cfg (LatheState.initial cfg) 0 prog
+
+/-! ### Lathe Soundness Lemmas & Machine-Checked Induction Theorems -/
+
+private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState} {b : Block}
+    (hok : checkLatheBlock cfg st b = .ok st') :
+    st' = stepLathe cfg st b ∧
+    (!b.hasG 50 || match b.s with
+      | some s => decide (0 < s) && decide (s ≤ cfg.maxMachineRpm)
+      | none   => false) = true ∧
+    (!(b.hasG 96 && st'.g50Clamp.isNone)) = true ∧
+    (!b.t.isSome || (st.atSafeHome || decide (st.curX ≥ cfg.safeIndexMinX) || decide (st.curZ ≥ cfg.safeIndexMinZ))) = true ∧
+    (!b.t.isSome || st.compMode == .offG40) = true ∧
+    (!isLatheEndBlock b || !st'.spindleOn) = true ∧
+    (!isLatheEndBlock b || st'.compMode == .offG40) = true ∧
+    (!isLatheEndBlock b || !st'.inTapCycle) = true ∧
+    (!(isLatheThreadG92 b || isLatheTapG84 b) || st'.spindleMode != .cssG96) = true ∧
+    (!((isLatheThreadG92 b || isLatheTapG84 b) || isLathePeckG74Cut b) || decide ((latheTargetXZ st b).2 > cfg.chuckJawFaceZ)) = true ∧
+    (!((isLatheThreadG92 b || isLatheTapG84 b) || isLathePeckG74Cut b) || cfg.bounds.containsB (latheTargetXZ st b).1 0 (latheTargetXZ st b).2) = true ∧
+    (!isLatheStdMotion st b || decide (st'.curZ > cfg.chuckJawFaceZ)) = true ∧
+    (!isLatheStdMotion st b || cfg.bounds.containsB st'.curX 0 st'.curZ) = true ∧
+    (isLatheRapidMotion st b = true →
+      findKeepOutCollision cfg.keepOuts st'.curX 0 st'.curZ = none ∧
+      (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
+         !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)))) = true) := by
+  unfold checkLatheBlock at hok
+  dsimp only at hok
+  obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h3, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h4, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h5, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h6, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h7, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h8, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h9, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h10, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h11, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h12, hok⟩ := bind_requireBool_ok hok
+  by_cases hrap : isLatheRapidMotion st b = true
+  · simp only [hrap, ↓reduceIte] at hok
+    cases hko : findKeepOutCollision cfg.keepOuts (stepLathe cfg st b).curX 0 (stepLathe cfg st b).curZ with
+    | some _ => rw [hko] at hok; cases hok
+    | none =>
+      rw [hko] at hok
+      obtain ⟨h13, hok⟩ := bind_requireBool_ok hok
+      simp only [pure, Except.pure, Except.ok.injEq] at hok
+      subst hok
+      exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun _ => ⟨hko, h13⟩⟩
+  · have hrapF : isLatheRapidMotion st b = false := Bool.eq_false_iff.mpr hrap
+    simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
+    subst hok
+    exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun h => absurd h hrap⟩
+
+private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheState} {b : Block}
+    (hinv : LatheStateInv cfg st)
+    (hok : checkLatheBlock cfg st b = .ok st') :
+    let stepRec : LatheStepRecord := { lineNo := b.lineNo, pre := st, blk := b, post := st' }
+    LatheStateInv cfg st' ∧
+    LatheSafeRapid cfg stepRec ∧
+    LatheCssClamped cfg stepRec ∧
+    LatheSafeToolIndex cfg stepRec ∧
+    LatheWithinTravel cfg stepRec ∧
+    LatheSafeSyncCycles stepRec ∧
+    LatheSafeEnd stepRec := by
+  obtain ⟨hst', h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hrap⟩ :=
+    checkLatheBlock_extract hok
+  -- Prove LatheStateInv cfg st'
+  have hg50_valid : ∀ s, st'.g50Clamp = some s → 0 < s ∧ s ≤ cfg.maxMachineRpm := by
+    intro s hs
+    rw [hst', stepLathe_g50Clamp] at hs
+    unfold nextLatheG50 at hs
+    by_cases hg50 : b.hasG 50 = true
+    · simp only [hg50, ↓reduceIte] at hs
+      simp only [hg50, Bool.not_true, Bool.false_or] at h1
+      cases hbs : b.s with
+      | none => rw [hbs] at h1; cases h1
+      | some sv =>
+        rw [hbs] at hs h1
+        simp only [Option.some.injEq] at hs
+        subst hs
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
+        exact h1
+    · simp only [hg50] at hs
+      exact hinv.1 s hs
+  have hcss_inv : st'.spindleMode = .cssG96 →
+      ∃ s : Rpm, st'.g50Clamp = some s ∧ 0 < s ∧ s ≤ cfg.maxMachineRpm := by
+    intro hcss
+    rw [hst', stepLathe_spindleMode] at hcss
+    unfold nextLatheSpindleMode at hcss
+    by_cases hg96 : b.hasG 96 = true
+    · cases hc : st'.g50Clamp with
+      | none =>
+        simp only [hg96, hc, Option.isNone_none, Bool.and_self, Bool.not_true] at h2
+        cases h2
+      | some sv =>
+        exact ⟨sv, rfl, hg50_valid sv hc⟩
+    · simp only [hg96] at hcss
+      by_cases hg97 : b.hasG 97 = true
+      · simp only [hg97, ↓reduceIte] at hcss; cases hcss
+      · simp only [hg97] at hcss
+        by_cases hm5 : b.hasM 5 = true
+        · simp only [hm5, ↓reduceIte] at hcss; cases hcss
+        · simp only [hm5] at hcss
+          obtain ⟨s0, hs0, _⟩ := hinv.2 hcss
+          cases hc : st'.g50Clamp with
+          | none =>
+            exfalso
+            rw [hst', stepLathe_g50Clamp] at hc
+            unfold nextLatheG50 at hc
+            by_cases hg50 : b.hasG 50 = true
+            · simp only [hg50, ↓reduceIte] at hc
+              cases hbs : b.s with
+              | none => rw [hbs, hs0] at hc; cases hc
+              | some sv => rw [hbs] at hc; cases hc
+            · simp only [hg50, hs0] at hc; cases hc
+          | some sv =>
+            exact ⟨sv, rfl, hg50_valid sv hc⟩
+  have hinv' : LatheStateInv cfg st' := ⟨hg50_valid, hcss_inv⟩
+  dsimp only
+  refine ⟨hinv', ?_, hcss_inv, ?_, ?_, ?_, ?_⟩
+  · -- LatheSafeRapid
+    intro hr
+    have hstd : isLatheStdMotion st b = true := by
+      unfold isLatheRapidMotion at hr
+      simp only [Bool.and_eq_true] at hr
+      exact hr.1
+    obtain ⟨hko, hplunge⟩ := hrap hr
+    simp only [hstd, Bool.not_true, Bool.false_or, decide_eq_true_eq] at h11
+    refine ⟨h11, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko, ?_⟩
+    intro ⟨hlt1, hlt2⟩
+    have hd1 : decide (st'.curZ < st.curZ) = true := decide_eq_true hlt1
+    have hd2 : decide (st'.curZ < cfg.stockFrontZ) = true := decide_eq_true hlt2
+    simp only [hd1, hd2, Bool.true_and, Bool.not_not, Bool.and_eq_true, decide_eq_true_eq] at hplunge
+    exact hplunge
+  · -- LatheSafeToolIndex
+    intro ht
+    simp only [ht, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h3 h4
+    constructor
+    · rcases h3 with (hhome | hx) | hz
+      · exact Or.inl hhome
+      · exact Or.inr (Or.inl hx)
+      · exact Or.inr (Or.inr hz)
+    · exact h4
+  · -- LatheWithinTravel
+    constructor
+    · intro hstd
+      simp only [hstd, Bool.not_true, Bool.false_or, decide_eq_true_eq] at h11 h12
+      exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp h12, h11⟩
+    · intro hcyc
+      have hcycB : ((isLatheThreadG92 b || isLatheTapG84 b) || isLathePeckG74Cut b) = true := by
+        rcases hcyc with h | h | h <;> simp [h]
+      simp only [hcycB, Bool.not_true, Bool.false_or, decide_eq_true_eq] at h9 h10
+      exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp h10, h9⟩
+  · -- LatheSafeSyncCycles
+    intro hsync
+    have hsyncB : (isLatheThreadG92 b || isLatheTapG84 b) = true := by
+      rcases hsync with h | h <;> simp [h]
+    simp only [hsyncB, Bool.not_true, Bool.false_or, bne_iff_ne] at h8
+    exact h8
+  · -- LatheSafeEnd
+    intro hend
+    simp only [hend, Bool.not_true, Bool.false_or, Bool.not_eq_true', beq_iff_eq] at h5 h6 h7
+    exact ⟨h5, h6, h7⟩
+
+/-- Inductive loop soundness for arbitrary-length lathe programs. -/
+private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
+    (st : LatheState) (count n : Nat)
+    (hinv : LatheStateInv cfg st)
+    (hacc : checkLatheLoop cfg st count prog = .accept n) :
+    (∀ rec ∈ execLatheTrace cfg st prog,
+      LatheSafeRapid cfg rec ∧
+      LatheCssClamped cfg rec ∧
+      LatheSafeToolIndex cfg rec ∧
+      LatheWithinTravel cfg rec ∧
+      LatheSafeSyncCycles rec ∧
+      LatheSafeEnd rec) ∧
+    (execLatheState cfg st prog).hasEnded = true := by
+  induction prog generalizing st count with
+  | nil =>
+    simp only [checkLatheLoop] at hacc
+    split at hacc
+    · rename_i hend
+      exact ⟨(fun _ h => nomatch h), hend⟩
+    · cases hacc
+  | cons b bs ih =>
+    simp only [checkLatheLoop] at hacc
+    cases hchk : checkLatheBlock cfg st b with
+    | error _ => rw [hchk] at hacc; cases hacc
+    | ok st' =>
+      rw [hchk] at hacc
+      have hst' := (checkLatheBlock_extract hchk).1
+      obtain ⟨hinv', hs1, hs2, hs3, hs4, hs5, hs6⟩ := checkLatheBlock_step_sound hinv hchk
+      obtain ⟨hrest, hend⟩ := ih st' (count + 1) hinv' hacc
+      subst hst'
+      constructor
+      · intro rec hmem
+        simp only [execLatheTrace, List.mem_cons] at hmem
+        rcases hmem with rfl | htail
+        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩
+        · exact hrest rec htail
+      · simpa [execLatheState] using hend
+
+private theorem latheState_initial_inv (cfg : LatheConfig) :
+    LatheStateInv cfg (LatheState.initial cfg) := by
+  constructor
+  · intro s hs; cases hs
+  · intro hcss; cases hcss
+
+/-- **Master Soundness Theorem (Lathe)**:
+    For EVERY lathe configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
+    if `checkLatheProgram cfg prog = .accept n`, then EVERY step in the full execution trace
+    satisfies rapid safety, CSS G50 clamping, safe turret indexing, machine travel limits,
+    synchronized cycle safety, and clean program termination. -/
+theorem lathe_soundness_master (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    (∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog,
+      LatheSafeRapid cfg rec ∧
+      LatheCssClamped cfg rec ∧
+      LatheSafeToolIndex cfg rec ∧
+      LatheWithinTravel cfg rec ∧
+      LatheSafeSyncCycles rec ∧
+      LatheSafeEnd rec) ∧
+    (execLatheState cfg (LatheState.initial cfg) prog).hasEnded = true :=
+  checkLatheLoop_sound cfg prog (LatheState.initial cfg) 0 n (latheState_initial_inv cfg) h
+
+/-- Soundness Theorem L1: No rapid (`G00`) move ever enters the chuck keep-out zone,
+    any keep-out box, or plunges axially into uncut bar stock. -/
+theorem lathe_soundness_rapid_safety (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheSafeRapid cfg rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).1
+
+/-- Soundness Theorem L2: Turning CSS (`G96`) is NEVER active without a valid prior
+    max-RPM clamp (`G50 S...` within `(0, maxMachineRpm]`). -/
+theorem lathe_soundness_css_clamped (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheCssClamped cfg rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.1
+
+/-- Soundness Theorem L3: Turret tool change (`Txxoo`) NEVER indexes inside the unsafe
+    workpiece/chuck envelope or while TNRC (`G41`/`G42`) is active. -/
+theorem lathe_soundness_safe_turret_index (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheSafeToolIndex cfg rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.1
+
+/-- Soundness Theorem L4: Every commanded lathe move stays strictly within machine
+    axis travel limits and clear of the chuck jaw face. -/
+theorem lathe_soundness_travel_bounds (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheWithinTravel cfg rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.1
+
+/-! ## 5. 3-Axis VMC Milling Modal State Machine & Soundness Proofs -/
+
+/-- Safety configuration for a 3-axis vertical machining center (Mitsubishi M80 / Fanuc ISO). -/
+structure Mill3Config where
+  bounds        : AxisBounds
+  retractZ      : Micron             -- Safe Z retract height (um)
+  clearanceZ    : Micron             -- Minimum clearance height for lateral XY rapid traverses (um)
+  plungeMarginZ : Micron := 500      -- Minimum air gap above uncut/cleared Z on vertical Z rapids (um)
+  stockTopZ     : Micron             -- Initial uncut stock top Z (um, typically 0)
+  viseJawTopZ   : Micron             -- Global vise/table keep-out Z ceiling (rapids must stay > viseJawTopZ)
+  keepOuts      : List KeepOutBox := []
+  deriving Repr, DecidableEq
+
+/-- Default Mitsubishi M80 3-axis VMC profile matching `src/machines/mill3.rs`. -/
+def defaultMill3Config : Mill3Config := {
+  bounds        := { xMin := -400000, xMax := 400000, yMin := -250000, yMax := 250000, zMin := -300000, zMax := 300000 }
+  retractZ      := 35000       --  35.000 mm safe retract
+  clearanceZ    := 2000        --   2.000 mm lateral rapid clearance plane
+  plungeMarginZ := 500         --   0.500 mm vertical rapid approach margin above uncut stock / cleared floor
+  stockTopZ     := 0           --   0.000 mm datum top face
+  viseJawTopZ   := -50000      -- -50.000 mm table / vise floor keep-out
+  keepOuts      := []
+}
+
+/-- Operational modal state of a 3-axis VMC controller. -/
+structure Mill3State where
+  motionMode     : MotionMode
+  absMode        : Bool          -- true = G90 absolute, false = G91 incremental
+  metricMode     : Bool          -- G21
+  planeG17       : Bool          -- G17
+  spindleOn      : Bool
+  tlcActive      : Bool          -- G43 H>0 active, cancelled by G49 or M06
+  g68Active      : Bool          -- G68 coordinate rotation active, cancelled by G69
+  workOffset     : WorkOffset
+  inCannedCycle  : Bool          -- G81/G82/G83/G84 active, cancelled by G80
+  cannedZ        : Micron        -- Modal canned cycle bottom Z depth
+  cannedRetractZ : Micron        -- Modal canned cycle return Z height (G98 initial Z or G99 R-plane)
+  zAtHome        : Bool          -- Z retracted to machine home via G28/G53
+  curX           : Micron
+  curY           : Micron
+  curZ           : Micron
+  deepestCutZ    : Micron        -- Deepest Z already machined (initialized to stockTopZ)
+  hasEnded       : Bool
+  deriving Repr, DecidableEq
+
+def Mill3State.initial (cfg : Mill3Config) : Mill3State := {
+  motionMode     := .none
+  absMode        := true
+  metricMode     := false
+  planeG17       := false
+  spindleOn      := false
+  tlcActive      := false
+  g68Active      := false
+  workOffset     := .none
+  inCannedCycle  := false
+  cannedZ        := cfg.stockTopZ
+  cannedRetractZ := cfg.retractZ
+  zAtHome        := false
+  curX           := 0
+  curY           := 0
+  curZ           := cfg.retractZ
+  deepestCutZ    := cfg.stockTopZ
+  hasEnded       := false
+}
+
+/-- Program-end block (`M30` or `M02`). -/
+def isMill3EndBlock (b : Block) : Bool :=
+  b.hasM 30 || b.hasM 2
+
+/-- Machine-home return (`G28` or `G53`). -/
+def isMill3HomeBlock (b : Block) : Bool :=
+  b.hasG 28 || b.hasG 53
+
+/-- Non-motion control block (end/home/dwell/G52/G10/G65/G68/G69/standalone G43/M06/M00/M01/G05).
+    Combined `G00 G43 H.. Z..` blocks carry an axis word and are verified as real rapid moves. -/
+def isMill3NonMotionBlock (b : Block) : Bool :=
+  isMill3EndBlock b || isMill3HomeBlock b ||
+  b.hasG 4 || b.hasG 5 || b.hasG 10 || (b.hasG 43 && !b.hasAxisWord) || b.hasG 52 ||
+  b.hasG 65 || b.hasG 68 || b.hasG 69 ||
+  b.hasM 0 || b.hasM 1 || b.hasM 6
+
+/-- ISO canned drilling / peck / rigid-tapping cycle start (`G81`/`G82`/`G83`/`G84`). -/
+def isMill3CannedStart (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && (b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 84)
+
+/-- Modal hole XY continuation inside an active `G81`/`G82`/`G83`/`G84` canned cycle. -/
+def isMill3CannedCont (st : Mill3State) (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && !isMill3CannedStart b && !b.hasG 80 && !b.hasMotionG &&
+  st.inCannedCycle && b.hasAxisWord
+
+/-- Standard interpolated motion (`G00`/`G01`/`G02`/`G03`) with axis target. -/
+def isMill3StdMotion (st : Mill3State) (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && !isMill3CannedStart b && !isMill3CannedCont st b &&
+  b.hasAxisWord && (effectiveMotionMode st.motionMode b).isMove
+
+/-- `G00` rapid motion block (including combined `G00 G43 H.. Z..` safe Z-approach blocks). -/
+def isMill3RapidMotion (st : Mill3State) (b : Block) : Bool :=
+  isMill3StdMotion st b && effectiveMotionMode st.motionMode b == .rapid
+
+/-- Feed or arc cutting motion (`G01`/`G02`/`G03`). -/
+def isMill3CutMotion (st : Mill3State) (b : Block) : Bool :=
+  isMill3StdMotion st b && (effectiveMotionMode st.motionMode b).isCut
+
+/-- Absolute/incremental target coordinates `(nx, ny, nz)` of a mill3 block. -/
+def mill3TargetXYZ (st : Mill3State) (absMode' : Bool) (b : Block) : Micron × Micron × Micron :=
+  if absMode' then
+    (b.x.getD st.curX, b.y.getD st.curY, b.z.getD st.curZ)
+  else
+    (st.curX + b.x.getD 0, st.curY + b.y.getD 0, st.curZ + b.z.getD 0)
+
+/-- Independent operational semantics of a 3-axis VMC executing one block. -/
+def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
+  let absMode' :=
+    if b.hasG 91 then false
+    else if b.hasG 90 then true
+    else st.absMode
+  let metricMode' := if b.hasG 21 then true else st.metricMode
+  let planeG17'   := if b.hasG 17 then true else st.planeG17
+  let workOffset' := (lastWorkOffset b.gCodes).getD st.workOffset
+  let g68Active'  :=
+    if b.hasG 69 then false
+    else if b.hasG 68 then true
+    else st.g68Active
+  let spindleOn'  :=
+    if b.hasM 5 then false
+    else if b.hasM 3 || b.hasM 4 || b.hasM 29 then true
+    else st.spindleOn
+  let tlcActive'  :=
+    if b.hasM 6 || b.hasG 49 then false
+    else if b.hasG 43 && (b.h.getD 0 > 0) then true
+    else st.tlcActive
+  let inCanned'   :=
+    if b.hasG 80 then false
+    else if b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 84 then true
+    else st.inCannedCycle
+  let motionMode0 := effectiveMotionMode st.motionMode b
+
+  if isMill3EndBlock b then
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      hasEnded := true }
+  else if isMill3HomeBlock b then
+    let zHome' := if b.z.isSome then true else st.zAtHome
+    let curZ'  := if b.z.isSome then cfg.retractZ else st.curZ
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      zAtHome := zHome', curZ := curZ' }
+  else if b.hasM 6 then
+    { st with
+      motionMode := .none, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := false,
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned' }
+  else if isMill3CannedStart b then
+    let (tx, ty, tz) := mill3TargetXYZ st absMode' b
+    let retZ := if b.hasG 98 then st.curZ else b.r.getD st.curZ
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := true,
+      cannedZ := tz, cannedRetractZ := retZ,
+      zAtHome := false, curX := tx, curY := ty, curZ := retZ,
+      deepestCutZ := min st.deepestCutZ tz }
+  else if isMill3CannedCont st b then
+    let (tx, ty, _) := mill3TargetXYZ st absMode' b
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := true,
+      zAtHome := false, curX := tx, curY := ty, curZ := st.cannedRetractZ,
+      deepestCutZ := min st.deepestCutZ st.cannedZ }
+  else if isMill3StdMotion st b then
+    let (nx, ny, nz) := mill3TargetXYZ st absMode' b
+    let zHome' := if b.z.isSome then false else st.zAtHome
+    let deepest' :=
+      if (effectiveMotionMode st.motionMode b).isCut then min st.deepestCutZ nz
+      else st.deepestCutZ
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      zAtHome := zHome', curX := nx, curY := ny, curZ := nz, deepestCutZ := deepest' }
+  else
+    { st with
+      motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
+      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned' }
+
+/-- Single step record in a 3-axis mill execution trace. -/
+structure Mill3StepRecord where
+  lineNo : Nat
+  pre    : Mill3State
+  blk    : Block
+  post   : Mill3State
+  deriving Repr, DecidableEq
+
+/-- Full step-by-step execution trace of a 3-axis milling G-code program. -/
+def execMill3Trace (cfg : Mill3Config) (st : Mill3State) : List Block → List Mill3StepRecord
+  | [] => []
+  | b :: bs =>
+    let st' := stepMill3 cfg st b
+    { lineNo := b.lineNo, pre := st, blk := b, post := st' } :: execMill3Trace cfg st' bs
+
+/-- Final controller state after executing a 3-axis milling program. -/
+def execMill3State (cfg : Mill3Config) (st : Mill3State) : List Block → Mill3State
+  | [] => st
+  | b :: bs => execMill3State cfg (stepMill3 cfg st b) bs
+
+/-! ### Mill3 Mathematical Safety Specifications (`Prop`) -/
+
+/-- Invariant 1 (Mill3): No `G00` rapid move enters the vise floor keep-out,
+    any strap-clamp/fixture keep-out box, traverses laterally in XY below `clearanceZ`,
+    or plunges vertically in Z below `deepestCutZ + plungeMarginZ` (into uncut stock). -/
+def Mill3SafeRapid (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
+  isMill3RapidMotion rec.pre rec.blk = true →
+    rec.post.curZ > cfg.viseJawTopZ ∧
+    outsideAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.post.curZ ∧
+    ((rec.post.curX ≠ rec.pre.curX ∨ rec.post.curY ≠ rec.pre.curY) →
+      rec.pre.curZ ≥ cfg.clearanceZ ∧ rec.post.curZ ≥ cfg.clearanceZ) ∧
+    (rec.post.curZ < rec.pre.curZ →
+      rec.post.curZ ≥ rec.pre.deepestCutZ + cfg.plungeMarginZ)
+
+/-- Invariant 2 (Mill3): Coordinate rotation (`G68`) is NEVER leaked across a tool
+    change (`M06`), and tool change NEVER occurs unless Z is retracted to machine home. -/
+def Mill3NoG68LeakToolChange (rec : Mill3StepRecord) : Prop :=
+  rec.blk.hasM 6 = true →
+    rec.pre.g68Active = false ∧
+    rec.post.g68Active = false ∧
+    rec.pre.zAtHome = true
+
+/-- Invariant 3 (Mill3): Coordinate rotation (`G68`) is NEVER left active at program end
+    (`M30`/`M02`), spindle is stopped, and no canned cycle remains open. -/
+def Mill3NoG68AtProgramEnd (rec : Mill3StepRecord) : Prop :=
+  isMill3EndBlock rec.blk = true →
+    rec.post.g68Active = false ∧
+    rec.post.spindleOn = false ∧
+    rec.post.inCannedCycle = false
+
+/-- Invariant 4 (Mill3): Every commanded motion (`G00`/`G01`/`G02`/`G03`/`G81`..`G84` + modal holes)
+    stays within configured machine axis travel limits. -/
+def Mill3WithinTravel (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
+  (isMill3StdMotion rec.pre rec.blk = true →
+    cfg.bounds.contains rec.post.curX rec.post.curY rec.post.curZ) ∧
+  (isMill3CannedStart rec.blk = true →
+    let (tx, ty, tz) := mill3TargetXYZ rec.pre rec.post.absMode rec.blk
+    cfg.bounds.contains tx ty tz ∧
+    cfg.bounds.contains rec.post.curX rec.post.curY rec.post.curZ) ∧
+  (isMill3CannedCont rec.pre rec.blk = true →
+    cfg.bounds.contains rec.post.curX rec.post.curY rec.pre.cannedZ ∧
+    cfg.bounds.contains rec.post.curX rec.post.curY rec.post.curZ)
+
+/-- Invariant 5 (Mill3): Cutting moves (`G01`/`G02`/`G03`/`G81`..`G84` + modal holes) always have
+    active `G43` tool-length compensation, running spindle, and `G90` absolute coordinates. -/
+def Mill3CuttingModalSafety (rec : Mill3StepRecord) : Prop :=
+  (isMill3CutMotion rec.pre rec.blk = true ∨
+   isMill3CannedStart rec.blk = true ∨
+   isMill3CannedCont rec.pre rec.blk = true) →
+    rec.post.tlcActive = true ∧
+    rec.post.spindleOn = true ∧
+    rec.post.absMode = true
+
+/-! ### Executable 3-Axis Mill Safety Gatekeeper -/
+
+/-- Validate one 3-axis milling block against every safety rule sequentially. -/
+def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except SafetyViolation Mill3State := do
+  let st' := stepMill3 cfg st b
+  -- 1. Tool change M06 safety: no leaked G68 rotation & Z must be at machine home
+  requireBool
+    (!b.hasM 6 || (!st.g68Active && !st'.g68Active))
+    { lineNo := b.lineNo, kind := .g68LeakedAcrossToolChange,
+      detail := "Coordinate rotation G68 active during tool change M06 (cancel with G69 before M06)." }
+  requireBool
+    (!b.hasM 6 || st.zAtHome)
+    { lineNo := b.lineNo, kind := .toolChangeWithoutZHome,
+      detail := "Tool change M06 commanded without preceding safe Z home retract (G91 G28 Z0 / G53 Z0)." }
+  -- 2. Program end safety (M30 / M02): G68 cancelled, spindle stopped, canned cycle cancelled
+  requireBool
+    (!isMill3EndBlock b || !st'.g68Active)
+    { lineNo := b.lineNo, kind := .g68ActiveAtProgramEnd,
+      detail := "Active G68 coordinate rotation was not cancelled with G69 before program end." }
+  requireBool
+    (!isMill3EndBlock b || !st'.spindleOn)
+    { lineNo := b.lineNo, kind := .spindleRunningAtProgramEnd,
+      detail := "Spindle was not stopped with M05 before program end." }
+  requireBool
+    (!isMill3EndBlock b || !st'.inCannedCycle)
+    { lineNo := b.lineNo, kind := .cannedCycleActiveAtEnd,
+      detail := "Canned cycle G81/G82/G83/G84 was not cancelled with G80 before program end." }
+  -- 3. Canned cycle start (G81/G82/G83/G84) & modal hole continuation checks
+  let isCannedStart := isMill3CannedStart b
+  let isCannedCont  := isMill3CannedCont st b
+  let isAnyCanned   := isCannedStart || isCannedCont
+  let (tx, ty, tz)  := mill3TargetXYZ st st'.absMode b
+  requireBool
+    (!isAnyCanned || st'.absMode)
+    { lineNo := b.lineNo, kind := .motionInIncrementalG91,
+      detail := "Canned cycle G81/G82/G83/G84 executed in incremental G91 mode (restore G90)." }
+  requireBool
+    (!isAnyCanned || st'.tlcActive)
+    { lineNo := b.lineNo, kind := .cuttingWithoutToolLengthComp,
+      detail := "Canned cycle G81/G82/G83/G84 executed without active G43 H.. tool length compensation." }
+  requireBool
+    (!isAnyCanned || st'.spindleOn)
+    { lineNo := b.lineNo, kind := .cuttingWithSpindleStopped,
+      detail := "Canned cycle G81/G82/G83/G84 executed while spindle is stopped." }
+  requireBool
+    (!isCannedStart || (cfg.bounds.containsB tx ty tz && cfg.bounds.containsB st'.curX st'.curY st'.curZ))
+    { lineNo := b.lineNo, kind := .axisTravelExceeded,
+      detail := s!"Canned cycle target ({tx}um, {ty}um, {tz}um) exceeds VMC axis travel limits." }
+  requireBool
+    (!isCannedCont || (cfg.bounds.containsB st'.curX st'.curY st.cannedZ && cfg.bounds.containsB st'.curX st'.curY st'.curZ))
+    { lineNo := b.lineNo, kind := .axisTravelExceeded,
+      detail := s!"Modal canned hole target ({st'.curX}um, {st'.curY}um, {st.cannedZ}um) exceeds VMC axis travel limits." }
+  -- 4. Standard motion (G00 / G01 / G02 / G03, including combined G00 G43 H.. Z..)
+  let isStd := isMill3StdMotion st b
+  let isCut := isMill3CutMotion st b
+  let isRap := isMill3RapidMotion st b
+  requireBool
+    (!isStd || st'.absMode)
+    { lineNo := b.lineNo, kind := .motionInIncrementalG91,
+      detail := "Motion executed in incremental G91 mode (restore G90 after G28)." }
+  requireBool
+    (!isStd || cfg.bounds.containsB st'.curX st'.curY st'.curZ)
+    { lineNo := b.lineNo, kind := .axisTravelExceeded,
+      detail := s!"Motion target ({st'.curX}um, {st'.curY}um, {st'.curZ}um) exceeds VMC axis travel limits." }
+  requireBool
+    (!isCut || st'.tlcActive)
+    { lineNo := b.lineNo, kind := .cuttingWithoutToolLengthComp,
+      detail := "Cutting move executed without active G43 H.. tool length compensation." }
+  requireBool
+    (!isCut || st'.spindleOn)
+    { lineNo := b.lineNo, kind := .cuttingWithSpindleStopped,
+      detail := "Cutting move executed while spindle is stopped." }
+  -- 5. Rapid G00 safety: vise floor, clamp keep-out boxes, lateral clearance, vertical plunge depth
+  if isRap then
+    requireBool
+      (decide (st'.curZ > cfg.viseJawTopZ))
+      { lineNo := b.lineNo, kind := .rapidIntoViseFloor,
+        detail := s!"Rapid G00 target Z={st'.curZ}um enters vise/table keep-out floor (Z <= {cfg.viseJawTopZ}um)." }
+    match findKeepOutCollision cfg.keepOuts st'.curX st'.curY st'.curZ with
+    | some boxName =>
+      .error { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName,
+               detail := s!"Rapid G00 enters keep-out zone '{boxName}' at ({st'.curX}um, {st'.curY}um, {st'.curZ}um)." }
+    | none =>
+      let lateralMove := (st'.curX != st.curX) || (st'.curY != st.curY)
+      requireBool
+        (!lateralMove || (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ)))
+        { lineNo := b.lineNo, kind := .rapidLateralBelowClearance,
+          detail := s!"Lateral rapid G00 XY traverse below clearance plane Z={cfg.clearanceZ}um (Z={st.curZ}->{st'.curZ}um)." }
+      requireBool
+        (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ))
+        { lineNo := b.lineNo, kind := .rapidPlungeIntoStock,
+          detail := s!"Rapid G00 plunges to Z={st'.curZ}um below cleared depth + margin ({st.deepestCutZ + cfg.plungeMarginZ}um)." }
+      pure st'
+  else
+    pure st'
+
+/-- Structural recursion checking every block of a 3-axis milling program. -/
+def checkMill3Loop (cfg : Mill3Config) (st : Mill3State) (count : Nat) : List Block → CheckResult
+  | [] =>
+    if st.hasEnded then .accept count
+    else .reject { lineNo := count, kind := .missingProgramEnd,
+                   detail := "Mill3 program reached EOF without M30/M02 program end." }
+  | b :: bs =>
+    match checkMill3Block cfg st b with
+    | .error v => .reject v
+    | .ok st'  => checkMill3Loop cfg st' (count + 1) bs
+
+/-- Top-level executable safety gatekeeper for 3-axis VMC G-code programs. -/
+def checkMill3Program (cfg : Mill3Config) (prog : List Block) : CheckResult :=
+  checkMill3Loop cfg (Mill3State.initial cfg) 0 prog
+
+/-! ### Mill3 Soundness Lemmas & Machine-Checked Induction Theorems -/
+
+private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
+    (hok : checkMill3Block cfg st b = .ok st') :
+    st' = stepMill3 cfg st b ∧
+    (!b.hasM 6 || (!st.g68Active && !st'.g68Active)) = true ∧
+    (!b.hasM 6 || st.zAtHome) = true ∧
+    (!isMill3EndBlock b || !st'.g68Active) = true ∧
+    (!isMill3EndBlock b || !st'.spindleOn) = true ∧
+    (!isMill3EndBlock b || !st'.inCannedCycle) = true ∧
+    (!(isMill3CannedStart b || isMill3CannedCont st b) || st'.absMode) = true ∧
+    (!(isMill3CannedStart b || isMill3CannedCont st b) || st'.tlcActive) = true ∧
+    (!(isMill3CannedStart b || isMill3CannedCont st b) || st'.spindleOn) = true ∧
+    (!isMill3CannedStart b ||
+      (cfg.bounds.containsB (mill3TargetXYZ st st'.absMode b).1
+         (mill3TargetXYZ st st'.absMode b).2.1
+         (mill3TargetXYZ st st'.absMode b).2.2 &&
+       cfg.bounds.containsB st'.curX st'.curY st'.curZ)) = true ∧
+    (!isMill3CannedCont st b ||
+      (cfg.bounds.containsB st'.curX st'.curY st.cannedZ &&
+       cfg.bounds.containsB st'.curX st'.curY st'.curZ)) = true ∧
+    (!isMill3StdMotion st b || st'.absMode) = true ∧
+    (!isMill3StdMotion st b || cfg.bounds.containsB st'.curX st'.curY st'.curZ) = true ∧
+    (!isMill3CutMotion st b || st'.tlcActive) = true ∧
+    (!isMill3CutMotion st b || st'.spindleOn) = true ∧
+    (isMill3RapidMotion st b = true →
+      decide (st'.curZ > cfg.viseJawTopZ) = true ∧
+      findKeepOutCollision cfg.keepOuts st'.curX st'.curY st'.curZ = none ∧
+      (!((st'.curX != st.curX) || (st'.curY != st.curY)) ||
+        (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ))) = true ∧
+      (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ)) = true) := by
+  unfold checkMill3Block at hok
+  dsimp only at hok
+  obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h3, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h4, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h5, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h6, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h7, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h8, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h9, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h9b, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h10, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h11, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h12, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h13, hok⟩ := bind_requireBool_ok hok
+  by_cases hrap : isMill3RapidMotion st b = true
+  · simp only [hrap, ↓reduceIte] at hok
+    obtain ⟨hr1, hok⟩ := bind_requireBool_ok hok
+    cases hko : findKeepOutCollision cfg.keepOuts (stepMill3 cfg st b).curX (stepMill3 cfg st b).curY (stepMill3 cfg st b).curZ with
+    | some _ => rw [hko] at hok; cases hok
+    | none =>
+      rw [hko] at hok
+      obtain ⟨hr2, hok⟩ := bind_requireBool_ok hok
+      obtain ⟨hr3, hok⟩ := bind_requireBool_ok hok
+      simp only [pure, Except.pure, Except.ok.injEq] at hok
+      subst hok
+      exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+        fun _ => ⟨hr1, hko, hr2, hr3⟩⟩
+  · have hrapF : isMill3RapidMotion st b = false := Bool.eq_false_iff.mpr hrap
+    simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
+    subst hok
+    exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+      fun h => absurd h hrap⟩
+
+private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
+    (hok : checkMill3Block cfg st b = .ok st') :
+    let stepRec : Mill3StepRecord := { lineNo := b.lineNo, pre := st, blk := b, post := st' }
+    Mill3SafeRapid cfg stepRec ∧
+    Mill3NoG68LeakToolChange stepRec ∧
+    Mill3NoG68AtProgramEnd stepRec ∧
+    Mill3WithinTravel cfg stepRec ∧
+    Mill3CuttingModalSafety stepRec := by
+  obtain ⟨_, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13, hrap⟩ :=
+    checkMill3Block_extract hok
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · -- Mill3SafeRapid
+    intro hr
+    obtain ⟨hv, hko, hlat, hplunge⟩ := hrap hr
+    simp only [decide_eq_true_eq] at hv
+    refine ⟨hv, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko, ?_, ?_⟩
+    · intro hxy
+      have hlatB : ((st'.curX != st.curX) || (st'.curY != st.curY)) = true := by
+        rcases hxy with hx | hy
+        · simp [bne_iff_ne, hx]
+        · simp [bne_iff_ne, hy]
+      simp only [hlatB, Bool.not_true, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at hlat
+      exact hlat
+    · intro hlt
+      have hd : decide (st'.curZ < st.curZ) = true := decide_eq_true hlt
+      simp only [hd, Bool.not_true, Bool.false_or, decide_eq_true_eq] at hplunge
+      exact hplunge
+  · -- Mill3NoG68LeakToolChange
+    intro hm6
+    simp only [hm6, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true'] at h1 h2
+    exact ⟨h1.1, h1.2, h2⟩
+  · -- Mill3NoG68AtProgramEnd
+    intro hend
+    simp only [hend, Bool.not_true, Bool.false_or, Bool.not_eq_true'] at h3 h4 h5
+    exact ⟨h3, h4, h5⟩
+  · -- Mill3WithinTravel
+    refine ⟨?_, ?_, ?_⟩
+    · intro hstd
+      simp only [hstd, Bool.not_true, Bool.false_or] at h11
+      exact (AxisBounds.containsB_eq_true_iff _ _ _ _).mp h11
+    · intro hcstart
+      simp only [hcstart, Bool.not_true, Bool.false_or, Bool.and_eq_true] at h9
+      exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp h9.1,
+             (AxisBounds.containsB_eq_true_iff _ _ _ _).mp h9.2⟩
+    · intro hccont
+      simp only [hccont, Bool.not_true, Bool.false_or, Bool.and_eq_true] at h9b
+      exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp h9b.1,
+             (AxisBounds.containsB_eq_true_iff _ _ _ _).mp h9b.2⟩
+  · -- Mill3CuttingModalSafety
+    intro hcutOrCanned
+    rcases hcutOrCanned with hcut | hcstart | hccont
+    · have hstd : isMill3StdMotion st b = true := by
+        unfold isMill3CutMotion at hcut
+        simp only [Bool.and_eq_true] at hcut
+        exact hcut.1
+      simp only [hstd, Bool.not_true, Bool.false_or] at h10
+      simp only [hcut, Bool.not_true, Bool.false_or] at h12 h13
+      exact ⟨h12, h13, h10⟩
+    · simp only [hcstart, Bool.true_or, Bool.not_true, Bool.false_or] at h6 h7 h8
+      exact ⟨h7, h8, h6⟩
+    · simp only [hccont, Bool.or_true, Bool.not_true, Bool.false_or] at h6 h7 h8
+      exact ⟨h7, h8, h6⟩
+
+/-- Inductive loop soundness for arbitrary-length 3-axis milling programs. -/
+private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
+    (st : Mill3State) (count n : Nat)
+    (hacc : checkMill3Loop cfg st count prog = .accept n) :
+    (∀ rec ∈ execMill3Trace cfg st prog,
+      Mill3SafeRapid cfg rec ∧
+      Mill3NoG68LeakToolChange rec ∧
+      Mill3NoG68AtProgramEnd rec ∧
+      Mill3WithinTravel cfg rec ∧
+      Mill3CuttingModalSafety rec) ∧
+    (execMill3State cfg st prog).hasEnded = true := by
+  induction prog generalizing st count with
+  | nil =>
+    simp only [checkMill3Loop] at hacc
+    split at hacc
+    · rename_i hend
+      exact ⟨(fun _ h => nomatch h), hend⟩
+    · cases hacc
+  | cons b bs ih =>
+    simp only [checkMill3Loop] at hacc
+    cases hchk : checkMill3Block cfg st b with
+    | error _ => rw [hchk] at hacc; cases hacc
+    | ok st' =>
+      rw [hchk] at hacc
+      have hst' := (checkMill3Block_extract hchk).1
+      obtain ⟨hs1, hs2, hs3, hs4, hs5⟩ := checkMill3Block_step_sound hchk
+      obtain ⟨hrest, hend⟩ := ih st' (count + 1) hacc
+      subst hst'
+      constructor
+      · intro rec hmem
+        simp only [execMill3Trace, List.mem_cons] at hmem
+        rcases hmem with rfl | htail
+        · exact ⟨hs1, hs2, hs3, hs4, hs5⟩
+        · exact hrest rec htail
+      · simpa [execMill3State] using hend
+
+/-- **Master Soundness Theorem (Mill3)**:
+    For EVERY 3-axis VMC configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
+    if `checkMill3Program cfg prog = .accept n`, then EVERY step in the full execution trace
+    satisfies rapid safety, zero G68 rotation leaks across tool changes or at program end,
+    machine axis travel limits, cutting modal safety, and clean program termination. -/
+theorem mill3_soundness_master (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    (∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
+      Mill3SafeRapid cfg rec ∧
+      Mill3NoG68LeakToolChange rec ∧
+      Mill3NoG68AtProgramEnd rec ∧
+      Mill3WithinTravel cfg rec ∧
+      Mill3CuttingModalSafety rec) ∧
+    (execMill3State cfg (Mill3State.initial cfg) prog).hasEnded = true :=
+  checkMill3Loop_sound cfg prog (Mill3State.initial cfg) 0 n h
+
+/-- Soundness Theorem M1: No `G00` rapid move ever enters the vise floor, any keep-out box,
+    traverses laterally below clearance, or plunges into uncut stock. -/
+theorem mill3_soundness_rapid_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3SafeRapid cfg rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).1
+
+/-- Soundness Theorem M2: Coordinate rotation (`G68`) is NEVER leaked across a tool change (`M06`),
+    and Z is always at machine home before `M06`. -/
+theorem mill3_soundness_no_g68_leak_tool_change (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3NoG68LeakToolChange rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.1
+
+/-- Soundness Theorem M3: Coordinate rotation (`G68`) is NEVER left active at program end (`M30`/`M02`). -/
+theorem mill3_soundness_no_g68_at_program_end (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3NoG68AtProgramEnd rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.1
+
+/-- Soundness Theorem M4: Every commanded 3-axis VMC move stays within machine travel limits. -/
+theorem mill3_soundness_travel_bounds (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3WithinTravel cfg rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.1
+
+/-- Soundness Theorem M5: Cutting moves (`G01`/`G02`/`G03`/`G84`) always execute with
+    active `G43` tool-length compensation, running spindle, and `G90` absolute coordinates. -/
+theorem mill3_soundness_cutting_modal_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3CuttingModalSafety rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2
+
+/-! ## 6. Non-Vacuity & Crash-Rejection Witness Theorems (Kernel-Verified) -/
+
+/-- Witness safe lathe program (mirroring `drive_shaft_lathe.cnc` facing + turning). -/
+def safeLatheWitness : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, gCodes := [54] },
+  { lineNo := 3, gCodes := [0], x := some 180000, z := some 50000 },
+  { lineNo := 4, t := some 101 },
+  { lineNo := 5, gCodes := [50], s := some 2500 },
+  { lineNo := 6, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 7, gCodes := [0], x := some 49000, z := some 2000 },
+  { lineNo := 8, gCodes := [1], x := some (-1000), f := some 220 },
+  { lineNo := 9, gCodes := [0], x := some 180000, z := some 50000 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [30] }
+]
+
+theorem lathe_accepts_valid_witness :
+    checkLatheProgram defaultLatheConfig safeLatheWitness = .accept 11 := by
+  decide
+
+/-- Crash witness: G96 CSS activated without prior G50 spindle clamp. -/
+def unsafeLatheNoG50 : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 3, mCodes := [5] },
+  { lineNo := 4, mCodes := [30] }
+]
+
+theorem lathe_rejects_unclamped_g96 :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheNoG50 = .reject v ∧
+         v.kind = .cssWithoutG50Clamp ∧ v.lineNo = 2 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash witness: Rapid G00 crashes into chuck jaw face (Z = -100 mm <= -95 mm). -/
+def unsafeLatheChuckCrash : List Block := [
+  { lineNo := 1, gCodes := [50], s := some 2500 },
+  { lineNo := 2, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 3, gCodes := [0], x := some 49000, z := some (-100000) },
+  { lineNo := 4, mCodes := [5] },
+  { lineNo := 5, mCodes := [30] }
+]
+
+theorem lathe_rejects_chuck_crash :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheChuckCrash = .reject v ∧
+         v.kind = .rapidIntoChuck ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash witness: Turret index T0202 commanded inside unsafe envelope (X=30mm, Z=-20mm). -/
+def unsafeLatheTurretIndex : List Block := [
+  { lineNo := 1, gCodes := [0], x := some 49000, z := some 2000 },
+  { lineNo := 2, gCodes := [1], x := some 30000, z := some (-20000), f := some 200 },
+  { lineNo := 3, t := some 202 },
+  { lineNo := 4, mCodes := [30] }
+]
+
+theorem lathe_rejects_unsafe_index :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheTurretIndex = .reject v ∧
+         v.kind = .unsafeTurretIndex ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Witness safe 3-axis mill program using G68 -> cut -> G69 -> M06 -> cut -> M30. -/
+def safeMill3G68Witness : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [55] },
+  { lineNo := 3, gCodes := [91, 28], z := some 0 },
+  { lineNo := 4, gCodes := [90] },
+  { lineNo := 5, mCodes := [6], t := some 1 },
+  { lineNo := 6, gCodes := [43], h := some 1 },
+  { lineNo := 7, mCodes := [3], s := some 8000 },
+  { lineNo := 8, gCodes := [68], x := some 0, y := some 0, r := some 1500 },
+  { lineNo := 9, gCodes := [0], z := some 35000 },
+  { lineNo := 10, gCodes := [0], x := some 20000, y := some 10000 },
+  { lineNo := 11, gCodes := [0], z := some 2000 },
+  { lineNo := 12, gCodes := [1], z := some (-5000), f := some 500000 },
+  { lineNo := 13, gCodes := [0], z := some 35000 },
+  { lineNo := 14, gCodes := [69] },
+  { lineNo := 15, gCodes := [91, 28], z := some 0 },
+  { lineNo := 16, gCodes := [90] },
+  { lineNo := 17, mCodes := [6], t := some 2 },
+  { lineNo := 18, mCodes := [5] },
+  { lineNo := 19, mCodes := [30] }
+]
+
+theorem mill3_accepts_valid_g68_witness :
+    checkMill3Program defaultMill3Config safeMill3G68Witness = .accept 19 := by
+  decide
+
+/-- Crash witness: G68 coordinate rotation leaked across tool change M06. -/
+def unsafeMill3G68ToolChange : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [68], x := some 0, y := some 0, r := some 1500 },
+  { lineNo := 3, gCodes := [91, 28], z := some 0 },
+  { lineNo := 4, gCodes := [90] },
+  { lineNo := 5, mCodes := [6], t := some 2 },
+  { lineNo := 6, mCodes := [30] }
+]
+
+theorem mill3_rejects_leaked_g68_tool_change :
+    ∃ v, checkMill3Program defaultMill3Config unsafeMill3G68ToolChange = .reject v ∧
+         v.kind = .g68LeakedAcrossToolChange ∧ v.lineNo = 5 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash witness: G68 coordinate rotation left active at M30 program end. -/
+def unsafeMill3G68End : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [68], x := some 0, y := some 0, r := some 1500 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem mill3_rejects_unclosed_g68_end :
+    ∃ v, checkMill3Program defaultMill3Config unsafeMill3G68End = .reject v ∧
+         v.kind = .g68ActiveAtProgramEnd ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash witness: Rapid G00 enters a configured strap-clamp keep-out box. -/
+def mill3StrapClampConfig : Mill3Config := {
+  defaultMill3Config with
+  keepOuts := [
+    { name := "left_strap", xMin := -132000, xMax := -104000,
+      yMin := -22000, yMax := 22000, zMin := 0, zMax := 16000 }
+  ]
+}
+
+def unsafeMill3ClampCrash : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [0], z := some 35000 },
+  { lineNo := 3, gCodes := [0], x := some (-118000), y := some 0 },
+  { lineNo := 4, gCodes := [0], z := some 10000 },
+  { lineNo := 5, mCodes := [30] }
+]
+
+theorem mill3_rejects_rapid_into_clamp :
+    ∃ v, checkMill3Program mill3StrapClampConfig unsafeMill3ClampCrash = .reject v ∧
+         v.kind = .rapidIntoKeepOut "left_strap" ∧ v.lineNo = 4 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+end ClearNCProofs.SafetyGate

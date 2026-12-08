@@ -1,24 +1,324 @@
-//! Standalone ClearNC v1 CLI (`clearnc validate|compile|inspect|trace|schema|serve`).
+//! Standalone ClearNC v1 CLI (`clearnc validate|compile|certify|inspect|trace|schema|serve`).
 
 use std::env;
 use std::fs;
-#[cfg(feature = "serve")]
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
+use clearnc::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use clearnc::schema::build_schema;
 #[cfg(feature = "serve")]
 use clearnc::serve::{load_examples, resolve_examples_dir, serve, ServerConfig};
-use clearnc::{compile_program_full, simulate_source_full, validate_source, CompiledGcode};
+use clearnc::{
+    compile_program_full, resolve_machine, simulate_source_full, validate_source,
+    validate_source_for_controller, CompiledGcode,
+};
 
 fn print_usage() {
     eprintln!(
         "Usage:\n\
-         \x20 clearnc <validate|compile|inspect|trace|simulate> <file.cnc> [--controller NAME] [--line N] [--strict] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller NAME] [--certifier PATH] [--line N] [--strict] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
          \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]"
     );
+}
+
+fn resolve_certifier_bin(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(PathBuf::from(p));
+    }
+    if let Ok(env_bin) = env::var("CLEARNC_CERTIFY_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "clearnc-certify.exe"
+    } else {
+        "clearnc-certify"
+    };
+    let rel_candidates = [
+        PathBuf::from("proofs")
+            .join(".lake")
+            .join("build")
+            .join("bin")
+            .join(exe_name),
+        PathBuf::from("..").join("proofs").join(".lake").join("build").join("bin").join(exe_name),
+    ];
+    for c in &rel_candidates {
+        if c.is_file() {
+            return Some(c.clone());
+        }
+    }
+    if let Ok(cur_exe) = env::current_exe() {
+        for anc in cur_exe.ancestors().skip(1).take(5) {
+            let cand = anc
+                .join("proofs")
+                .join(".lake")
+                .join("build")
+                .join("bin")
+                .join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // Fallback to PATH lookup
+    if Command::new(exe_name)
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
+        return Some(PathBuf::from(exe_name));
+    }
+    None
+}
+
+fn eval_qty_mm(val: Option<&EvalVal>) -> Option<f64> {
+    val.and_then(|v| v.as_qty().map(|q| q.value))
+}
+
+fn extract_keep_out_flags(setup: &ExpandedSetup) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") else {
+        return out;
+    };
+    for it in items {
+        if let EvalVal::Call { name, kwargs, .. } = it {
+            if name != "clamp" {
+                continue;
+            }
+            let cname = kwargs
+                .get("name")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("clamp");
+            let center = match kwargs.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_qty_mm(t.first()), eval_qty_mm(t.get(1))) {
+                        (Some(cx), Some(cy)) => Some((cx, cy)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let size = match kwargs.get("size") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_qty_mm(t.first()), eval_qty_mm(t.get(1))) {
+                        (Some(sx), Some(sy)) => Some((sx, sy)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let z_top = eval_qty_mm(kwargs.get("z_top")).unwrap_or(16.0);
+            if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
+                out.push(format!(
+                    "{}:{:.3},{:.3},{:.3},{:.3},0.000,{:.3}",
+                    cname,
+                    cx - sx * 0.5,
+                    cx + sx * 0.5,
+                    cy - sy * 0.5,
+                    cy + sy * 0.5,
+                    z_top
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn invoke_certifier(
+    certifier: &Path,
+    mode: &str,
+    extra_args: &[String],
+    gcode: &str,
+) -> Result<(bool, String, String), String> {
+    let mut child = Command::new(certifier)
+        .arg("--mode")
+        .arg(mode)
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch '{}': {e}", certifier.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(gcode.as_bytes())
+            .map_err(|e| format!("Failed to write G-code to certifier stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for certifier: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+fn run_certify(
+    source: &str,
+    controller: Option<&str>,
+    certifier_opt: Option<&str>,
+    optimize_override: Option<bool>,
+    resolution: Option<&str>,
+) -> ExitCode {
+    let res = compile_program_full(source, controller, None, None, optimize_override, resolution);
+    if !res.ok {
+        eprintln!("{}", res.validation.format_human());
+        return ExitCode::FAILURE;
+    }
+    let flavor = res.flavor.as_deref().unwrap_or("");
+    if !matches!(flavor, "lathe" | "mill_3axis") {
+        eprintln!(
+            "Formal Lean 4 G-code certification (`clearnc certify`) currently supports 'lathe' and 'mill_3axis' programs (got '{flavor}')."
+        );
+        return ExitCode::FAILURE;
+    }
+    let Some(certifier) = resolve_certifier_bin(certifier_opt) else {
+        eprintln!(
+            "Could not locate the Lean 4 `clearnc-certify` binary.\n\
+             Build it with `cd proofs && lake build clearnc-certify`, or pass `--certifier <path>` / set `CLEARNC_CERTIFY_BIN`."
+        );
+        return ExitCode::FAILURE;
+    };
+    let (_, exp_opt) = validate_source_for_controller(source, controller);
+    let Some(exp) = exp_opt else {
+        eprintln!("Failed to expand ClearNC program for safety envelope extraction.");
+        return ExitCode::FAILURE;
+    };
+    let ctrl_name = res.controller.as_deref().or(controller).unwrap_or("");
+    let machine_opt = resolve_machine(ctrl_name);
+
+    match flavor {
+        "lathe" => {
+            let gcode_text = match res.gcode {
+                Some(CompiledGcode::Single(nc)) => nc,
+                Some(CompiledGcode::Setups(map)) => map
+                    .into_iter()
+                    .map(|(k, v)| format!("=== {k} ===\n{v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None => {
+                    eprintln!("Compiler produced no G-code to certify.");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let args = build_lathe_certify_args(&exp, machine_opt.as_ref());
+            match invoke_certifier(&certifier, "lathe", &args, &gcode_text) {
+                Ok((ok, stdout, stderr)) => {
+                    if !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    if !stderr.is_empty() {
+                        eprint!("{stderr}");
+                    }
+                    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "mill_3axis" => {
+            let setups_map: Vec<(String, String)> = match res.gcode {
+                Some(CompiledGcode::Setups(map)) => map.into_iter().collect(),
+                Some(CompiledGcode::Single(nc)) => vec![("setup_1".into(), nc)],
+                None => {
+                    eprintln!("Compiler produced no G-code to certify.");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut all_ok = true;
+            for (key, nc) in setups_map {
+                let setup_idx: Option<usize> = key
+                    .strip_prefix("setup_")
+                    .and_then(|s| s.split('_').next())
+                    .and_then(|n| n.parse::<usize>().ok());
+                let exp_setup = setup_idx
+                    .and_then(|idx| exp.setups.get(idx.saturating_sub(1)))
+                    .or_else(|| exp.setups.first());
+                let args = build_mill3_certify_args(exp_setup);
+                println!(">> Certifying {key} ({})...", res.program_name.as_deref().unwrap_or("program"));
+                match invoke_certifier(&certifier, "mill3", &args, &nc) {
+                    Ok((ok, stdout, stderr)) => {
+                        if !stdout.is_empty() {
+                            print!("{stdout}");
+                        }
+                        if !stderr.is_empty() {
+                            eprint!("{stderr}");
+                        }
+                        if !ok {
+                            all_ok = false;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn build_lathe_certify_args(
+    exp: &ExpandedProgram,
+    machine: Option<&clearnc::MachineProfile>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let stock_dia = clearnc::turning_geom::resolve_turning_stock(&exp.stock, 45.0).envelope_dia_mm;
+    args.push("--stock-dia".into());
+    args.push(format!("{stock_dia:.3}"));
+
+    if let Some(setup) = exp.setups.first() {
+        if let Some(jfz) = eval_qty_mm(setup.workholding.get("jaw_face_z")) {
+            args.push("--chuck-z".into());
+            args.push(format!("{jfz:.3}"));
+        }
+        if let Some(EvalVal::Tuple(t)) = setup.safety.get("safe_index") {
+            if let Some(sx) = eval_qty_mm(t.first()) {
+                let clear_x = (stock_dia + 20.0).min(sx);
+                args.push("--safe-x".into());
+                args.push(format!("{clear_x:.3}"));
+            }
+            if let Some(sz) = eval_qty_mm(t.get(1)) {
+                args.push("--safe-z".into());
+                args.push(format!("{sz:.3}"));
+            }
+        }
+    }
+    if let Some(m) = machine {
+        args.push("--max-rpm".into());
+        args.push(m.kinematics.max_spindle_rpm.to_string());
+    }
+    args
+}
+
+fn build_mill3_certify_args(setup_opt: Option<&ExpandedSetup>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(setup) = setup_opt {
+        if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
+            args.push("--retract-z".into());
+            args.push(format!("{rz:.3}"));
+        }
+        if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
+            args.push("--clearance-z".into());
+            args.push(format!("{cz:.3}"));
+        }
+        for ko in extract_keep_out_flags(setup) {
+            args.push("--keep-out".into());
+            args.push(ko);
+        }
+    }
+    args
 }
 
 fn main() -> ExitCode {
@@ -140,6 +440,7 @@ fn main() -> ExitCode {
     };
 
     let mut controller: Option<&str> = None;
+    let mut certifier: Option<&str> = None;
     let mut trace_line: Option<usize> = None;
     let mut as_json = false;
     let mut optimize_override: Option<bool> = None;
@@ -148,6 +449,9 @@ fn main() -> ExitCode {
     while i < args.len() {
         if args[i] == "--controller" && i + 1 < args.len() {
             controller = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--certifier" && i + 1 < args.len() {
+            certifier = Some(args[i + 1].as_str());
             i += 2;
         } else if args[i] == "--line" && i + 1 < args.len() {
             trace_line = args[i + 1].parse().ok();
@@ -259,6 +563,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "certify" => run_certify(&source, controller, certifier, optimize_override, resolution),
         "inspect" => {
             let res = compile_program_full(&source, controller, None, None, optimize_override, resolution);
             if !res.ok {

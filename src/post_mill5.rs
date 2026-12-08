@@ -945,6 +945,26 @@ pub fn post_mill5_with_tooling_map(
                             lines.push("SUPA G00 Z0.".into());
                             lines.push("CYCLE800()".into());
                         } else if is_haas {
+                            // Ensure the tool has retracted to safe local clearance along the
+                            // active tilted tool axis BEFORE cancelling G49 / G255 (Haas forbids
+                            // G53 machine-home while G254 DWO is still active, so we retract in
+                            // local plane Z first, cancel G49/G255, then command G53 G00 Z0.).
+                            let safe_local_z = mv.meta["retract_z"].as_f64().unwrap_or(30.0).max(20.0);
+                            let mapped_safe_z = active_xform
+                                .map_xyz(None, None, Some(safe_local_z))
+                                .2
+                                .unwrap_or(safe_local_z);
+                            let cur_modal_z = modal
+                                .z
+                                .as_deref()
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(f64::NEG_INFINITY);
+                            if h_active && cur_modal_z < mapped_safe_z - 1e-3 {
+                                let fz = fmt_num(mapped_safe_z);
+                                lines.push(format!("G00 Z{fz}"));
+                                modal.g_mode = Some(0);
+                                modal.z = Some(fz);
+                            }
                             if h_active {
                                 lines.push("G49".into());
                                 h_active = false;

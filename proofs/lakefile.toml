@@ -1,0 +1,10 @@
+name = "clearnc_proofs"
+version = "0.1.0"
+defaultTargets = ["ClearNCProofs", "clearnc-certify"]
+
+[[lean_lib]]
+name = "ClearNCProofs"
+
+[[lean_exe]]
+name = "clearnc-certify"
+root = "Main"

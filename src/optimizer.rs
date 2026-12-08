@@ -2,7 +2,7 @@
 //!
 //! Runs on `ExpandedProgram` after static validation and before lowering/simulation.
 //! Within each setup:
-//! 1. Splits ops at hard barriers (`clamp_swap`, `face`, `face_mill`, `part_off`, and steps marked `(order: strict)`).
+//! 1. Splits ops at hard barriers (`clamp_swap`, `dwell`, `face`, `face_mill`, `part_off`, and steps marked `(order: strict)`).
 //! 2. Builds a strict precedence DAG inside each barrier-free region preserving:
 //!    - Intra-instance macro / feature order (`spot_drill -> drill -> tap`, `bore_rough -> bore_finish`, etc.)
 //!    - Shared `(x, y)` hole coordinates
@@ -152,6 +152,7 @@ fn is_hard_barrier(op: &ExpandedOp) -> bool {
         op.kind.as_str(),
         "clamp_swap"
             | "tailstock"
+            | "dwell"
             | "datum_pickup"
             | "reclamp"
             | "locate_datum"
@@ -253,7 +254,7 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
     let tool = op_tool(op).map(str::to_string);
 
     let mut hole_pts = HashSet::new();
-    if prog.flavor == "mill_3axis"
+    if matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis" | "mill_turn")
         && matches!(
             op.kind.as_str(),
             "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
@@ -345,12 +346,15 @@ fn has_dependency(
             return true;
         }
         // Preserve intra-step sequence for sequential ops with same transform (e.g. bore_rough -> bore_finish)
-        if flavor == "lathe" {
+        if matches!(flavor, "lathe" | "mill_turn") {
             return true;
         }
     }
 
-    if flavor == "mill_3axis" {
+    let is_mill_flavor = matches!(flavor, "mill_3axis" | "mill_5axis" | "mill_turn");
+    let is_lathe_flavor = matches!(flavor, "lathe" | "mill_turn");
+
+    if is_mill_flavor {
         // 2a. Shared hole XY coordinate (e.g. spot_drill -> drill -> countersink/ream/bore/tap)
         if !ma.hole_pts.is_empty() && !mb.hole_pts.is_empty() && !ma.hole_pts.is_disjoint(&mb.hole_pts) {
             return true;
@@ -378,15 +382,18 @@ fn has_dependency(
         {
             return true;
         }
-        // 2f. `rest_pocket` referencing `from_tool` must wait for ops using `from_tool` on same boundary
+        // 2f. `rest_pocket` referencing `from_tool` must wait for earlier ops using `from_tool`
+        //     even when boundary/contour names do not already overlap.
         if b.op.kind == "rest_pocket" {
             if let Some(ft) = b.op.fields.get("from_tool").and_then(EvalVal::as_str) {
-                if ma.tool.as_deref() == Some(ft) && !ma.contours.is_disjoint(&mb.contours) {
+                if ma.tool.as_deref() == Some(ft) {
                     return true;
                 }
             }
         }
-    } else if flavor == "lathe" {
+    }
+
+    if is_lathe_flavor {
         // 3a. Shared lathe profile (turn_rough -> turn_finish, bore_rough -> bore_finish)
         if let (Some(pa), Some(pb)) = (&ma.profile, &mb.profile) {
             if pa == pb {
@@ -719,5 +726,324 @@ mod tests {
         );
         assert_eq!(opt.tool_changes_before, 4);
         assert_eq!(opt.tool_changes_after, 4);
+    }
+
+    #[test]
+    fn mill5_cross_step_hole_chain_never_hoists_drill_before_spot_drill() {
+        let src = r#"
+            clearnc v1
+            program "Mill5_Hole_Chain_Guard" {
+              flavor:   mill_5axis
+              units:    metric
+              material: "6061-T6"
+              author:   engineer
+            }
+            machine {
+              kinematics: trunnion_ac
+              a_limits: -120deg..120deg
+              b_limits: -30deg..30deg
+              c_limits: -360deg..360deg
+              clearance_sphere_rad: 130mm
+            }
+            stock { form: block, size: (100mm, 100mm, 30mm) }
+            tools {
+              tool spot8 { type: spot_drill,  dia: 8mm, flute_len: 16mm, reach: 34mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 40mm }
+              tool d6    { type: twist_drill, dia: 6mm, flute_len: 30mm, reach: 45mm, max_depth: 35mm, shank_dia: 6mm, holder_dia: 32mm, holder_len: 42mm }
+            }
+            setup "Top" (axis: +Z) {
+              datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+              safety { retract_z: 30mm, clearance_z: 2mm, clearance_sphere_rad: 130mm, cut_direction: climb }
+              step "S1 - Pilot Hole A" {
+                drill { tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 4000 rpm, feed: 350 mm/min, coolant: flood }
+              }
+              step "S2 - Spot Hole B" {
+                spot_drill { tool: spot8, at: [(20mm, 0mm)], z_top: 0mm, depth: 2.5mm, speed: 5000 rpm, feed: 350 mm/min, coolant: flood }
+              }
+              step "S3 - Drill Hole B" {
+                drill { tool: d6, at: [(20mm, 0mm)], z_top: 0mm, depth: 12mm, speed: 4000 rpm, feed: 350 mm/min, coolant: flood }
+              }
+            }
+        "#;
+        let res = compile_program_with_options(src, None, None, None, Some(true));
+        assert!(res.ok, "{}", res.validation.format_human());
+        let opt = res.optimization.as_ref().expect("optimization summary");
+        assert_eq!(
+            opt.reordered_ops, 0,
+            "mill_5axis MUST NOT hoist S3 drill(20,0) ahead of S2 spot_drill(20,0)!"
+        );
+        assert_eq!(opt.tool_changes_before, 3);
+        assert_eq!(opt.tool_changes_after, 3);
+    }
+
+    #[test]
+    fn mill_turn_enforces_both_lathe_od_and_live_tool_mill_dependencies() {
+        let src = r#"
+            clearnc v1
+            program "MillTurn_Dep_Guard" {
+              flavor:   mill_turn
+              units:    metric
+              material: "4140 Alloy Steel"
+              author:   engineer
+            }
+            machine {
+              kinematics: integrex_mill_turn_bc
+              b_limits: -30deg..210deg
+              c_limits: -360deg..360deg
+              has_sub_spindle: false
+              clearance_sphere_rad: 150mm
+            }
+            stock { form: round_bar, dia: 40mm, stick_out: 90mm }
+            tools {
+              tool od_rough  { type: od_turn,     insert: "VNMG160408", nose_rad: 0.8mm, hand: right, approach: 93deg }
+              tool od_finish { type: od_turn,     insert: "VNMG160404", nose_rad: 0.4mm, hand: right, approach: 93deg }
+              tool od_groove { type: od_groove,   width: 3mm, max_depth: 10mm }
+              tool spot6     { type: spot_drill,  dia: 6mm, flute_len: 14mm, reach: 30mm, shank_dia: 6mm, holder_dia: 28mm, holder_len: 36mm }
+              tool d5        { type: twist_drill, dia: 5mm, flute_len: 25mm, reach: 38mm, max_depth: 28mm, shank_dia: 5mm, holder_dia: 26mm, holder_len: 36mm }
+            }
+            profile od_front (side: od) {
+              start dia 32mm, z 0mm
+              line  dia 32mm, z -30mm
+              line  dia 40mm, z -30mm
+              line  dia 40mm, z -65mm
+            }
+            profile od_rear (side: od) {
+              start dia 34mm, z -45mm
+              line  dia 34mm, z -65mm
+            }
+            setup "Op 1" {
+              workholding { main_chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -75mm }
+              datum { work_offset: G54 }
+              safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, retract_z: 25mm, max_spindle: 3000 rpm, cut_direction: climb }
+              step "S1 - Rough front" {
+                turn_rough { tool: od_rough, profile: od_front, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 160 m/min, feed: 0.22 mm/rev, coolant: flood }
+              }
+              step "S2 - Finish front" {
+                turn_finish { tool: od_finish, profile: od_front, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood }
+              }
+              step "S3 - Relief groove" {
+                groove { tool: od_groove, side: od, z_start: -40mm, width: 6mm, to_dia: dia 34mm, peck: 1mm, speed: 100 m/min, feed: 0.06 mm/rev, coolant: flood }
+              }
+              step "S4 - Rough rear" {
+                turn_rough { tool: od_rough, profile: od_rear, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 160 m/min, feed: 0.22 mm/rev, coolant: flood }
+              }
+              step "S5 - Live-tool Drill A" {
+                work_plane "Front_Face" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+                  drill { tool: d5, at: [(8mm, 0mm)], z_top: 0mm, depth: 8mm, speed: 3500 rpm, feed: 250 mm/min, coolant: flood }
+                }
+              }
+              step "S6 - Live-tool Spot B" {
+                work_plane "Front_Face" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+                  spot_drill { tool: spot6, at: [(-8mm, 0mm)], z_top: 0mm, depth: 2mm, speed: 4000 rpm, feed: 250 mm/min, coolant: flood }
+                }
+              }
+              step "S7 - Live-tool Drill B" {
+                work_plane "Front_Face" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+                  drill { tool: d5, at: [(-8mm, 0mm)], z_top: 0mm, depth: 8mm, speed: 3500 rpm, feed: 250 mm/min, coolant: flood }
+                }
+              }
+            }
+        "#;
+        let res = compile_program_with_options(src, None, None, None, Some(true));
+        assert!(res.ok, "{}", res.validation.format_human());
+        let opt = res.optimization.as_ref().expect("optimization summary");
+        assert_eq!(
+            opt.reordered_ops, 0,
+            "mill_turn MUST preserve both OD turning order (S1..S4) and live-tool spot_drill -> drill order (S5..S7)!"
+        );
+    }
+
+    #[test]
+    fn dwell_acts_as_hard_barrier_and_blocks_hoisting_across_pause() {
+        use super::{optimize_program, FlatOp};
+        use crate::diagnostics::SourceSpan;
+        use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, Transform2D};
+        use crate::units::{Dimension, Quantity};
+
+        let mk_op = |kind: &str, tool: Option<&str>, step_index: usize, op_index: usize, x: Option<f64>| {
+            let mut fields = HashMap::new();
+            if let Some(t) = tool {
+                fields.insert("tool".to_string(), EvalVal::Ident(t.to_string()));
+            }
+            if let Some(xv) = x {
+                fields.insert(
+                    "at".to_string(),
+                    EvalVal::List(vec![EvalVal::Tuple(vec![
+                        EvalVal::Qty(Quantity::new(xv, Dimension::Length)),
+                        EvalVal::Qty(Quantity::new(0.0, Dimension::Length)),
+                    ])]),
+                );
+            }
+            ExpandedOp {
+                kind: kind.to_string(),
+                fields,
+                setup_title: "S1".to_string(),
+                step_title: format!("Step {step_index}"),
+                step_index,
+                op_index,
+                transform: Transform2D::default(),
+                work_plane: None,
+                macro_trace: Vec::new(),
+                span: SourceSpan::default(),
+            }
+        };
+
+        let prog = ExpandedProgram {
+            spec_version: "1".to_string(),
+            name: "DwellBarrierTest".to_string(),
+            flavor: "mill_3axis".to_string(),
+            units: "metric".to_string(),
+            material: "6061-T6".to_string(),
+            hardness_hb: None,
+            author: "test".to_string(),
+            tool_order: None,
+            params: HashMap::new(),
+            machine: HashMap::new(),
+            stock: HashMap::new(),
+            tools: HashMap::new(),
+            tools_declared: Vec::new(),
+            tool_declared_slots: HashMap::new(),
+            profiles: HashMap::new(),
+            contours: HashMap::new(),
+            points: HashMap::new(),
+            setups: vec![ExpandedSetup {
+                index: 0,
+                title: "S1".to_string(),
+                orientation: "+Z".to_string(),
+                workholding: HashMap::new(),
+                datum: HashMap::new(),
+                safety: HashMap::new(),
+                steps: vec![
+                    ExpandedStep {
+                        index: 0,
+                        title: "Step 0".to_string(),
+                        order: None,
+                        ops: vec![mk_op("drill", Some("d5"), 0, 0, Some(0.0))],
+                        span: SourceSpan::default(),
+                    },
+                    ExpandedStep {
+                        index: 1,
+                        title: "Step 1".to_string(),
+                        order: None,
+                        ops: vec![mk_op("dwell", None, 1, 1, None)],
+                        span: SourceSpan::default(),
+                    },
+                    ExpandedStep {
+                        index: 2,
+                        title: "Step 2".to_string(),
+                        order: None,
+                        ops: vec![mk_op("drill", Some("d5"), 2, 2, Some(20.0))],
+                        span: SourceSpan::default(),
+                    },
+                ],
+                span: SourceSpan::default(),
+            }],
+        };
+
+        let (out, summary) = optimize_program(&prog, Some(true));
+        let kinds: Vec<&str> = out.setups[0]
+            .steps
+            .iter()
+            .flat_map(|s| s.ops.iter().map(|o| o.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, vec!["drill", "dwell", "drill"]);
+        assert_eq!(summary.reordered_ops, 0);
+        let _ = std::marker::PhantomData::<FlatOp>;
+    }
+
+    #[test]
+    fn rest_pocket_from_tool_waits_for_prior_tool_op_across_distinct_boundaries() {
+        use super::optimize_program;
+        use crate::diagnostics::SourceSpan;
+        use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, Transform2D};
+
+        let mk_op = |kind: &str, tool: &str, boundary: &str, from_tool: Option<&str>, step_index: usize, op_index: usize| {
+            let mut fields = HashMap::new();
+            fields.insert("tool".to_string(), EvalVal::Ident(tool.to_string()));
+            fields.insert("boundary".to_string(), EvalVal::Ident(boundary.to_string()));
+            if let Some(ft) = from_tool {
+                fields.insert("from_tool".to_string(), EvalVal::Ident(ft.to_string()));
+            }
+            ExpandedOp {
+                kind: kind.to_string(),
+                fields,
+                setup_title: "S1".to_string(),
+                step_title: format!("Step {step_index}"),
+                step_index,
+                op_index,
+                transform: Transform2D::default(),
+                work_plane: None,
+                macro_trace: Vec::new(),
+                span: SourceSpan::default(),
+            }
+        };
+
+        // Op 0 uses em6 (unrelated pocket_a); Op 1 roughs outer_cav with em12;
+        // Op 2 is rest_pocket on sub_corner referencing from_tool: em12 using tool: em6.
+        // Without Rule 2f, greedy batching would hoist Op 2 (em6) right after Op 0 (em6),
+        // executing rest_pocket BEFORE Op 1 (em12) even roughed the stock!
+        let prog = ExpandedProgram {
+            spec_version: "1".to_string(),
+            name: "RestPocketFromToolTest".to_string(),
+            flavor: "mill_3axis".to_string(),
+            units: "metric".to_string(),
+            material: "6061-T6".to_string(),
+            hardness_hb: None,
+            author: "test".to_string(),
+            tool_order: None,
+            params: HashMap::new(),
+            machine: HashMap::new(),
+            stock: HashMap::new(),
+            tools: HashMap::new(),
+            tools_declared: Vec::new(),
+            tool_declared_slots: HashMap::new(),
+            profiles: HashMap::new(),
+            contours: HashMap::new(),
+            points: HashMap::new(),
+            setups: vec![ExpandedSetup {
+                index: 0,
+                title: "S1".to_string(),
+                orientation: "+Z".to_string(),
+                workholding: HashMap::new(),
+                datum: HashMap::new(),
+                safety: HashMap::new(),
+                steps: vec![
+                    ExpandedStep {
+                        index: 0,
+                        title: "Step 0".to_string(),
+                        order: None,
+                        ops: vec![mk_op("pocket", "em6", "pocket_a", None, 0, 0)],
+                        span: SourceSpan::default(),
+                    },
+                    ExpandedStep {
+                        index: 1,
+                        title: "Step 1".to_string(),
+                        order: None,
+                        ops: vec![mk_op("pocket", "em12", "outer_cav", None, 1, 1)],
+                        span: SourceSpan::default(),
+                    },
+                    ExpandedStep {
+                        index: 2,
+                        title: "Step 2".to_string(),
+                        order: None,
+                        ops: vec![mk_op("rest_pocket", "em6", "sub_corner", Some("em12"), 2, 2)],
+                        span: SourceSpan::default(),
+                    },
+                ],
+                span: SourceSpan::default(),
+            }],
+        };
+
+        let (out, summary) = optimize_program(&prog, Some(true));
+        let op_indices: Vec<usize> = out.setups[0]
+            .steps
+            .iter()
+            .flat_map(|s| s.ops.iter().map(|o| o.op_index))
+            .collect();
+        assert_eq!(
+            op_indices,
+            vec![0, 1, 2],
+            "rest_pocket (op 2) with from_tool: em12 MUST NOT be hoisted ahead of op 1 (em12)!"
+        );
+        assert_eq!(summary.reordered_ops, 0);
     }
 }

@@ -339,6 +339,7 @@ fn replay_and_verify_lathe_program(
     let first_setup_idx = expected_setups.first().map(|s| s.index).unwrap_or(1);
     let mut cur_setup_idx = first_setup_idx;
     let (mut cur_dia, mut cur_z) = default_safe_index(cur_setup_idx);
+    let mut at_safe_home = true;
     let mut active_tool_name: Option<String> = None;
     let mut cur_step_index = 1usize;
     let mut cur_step_title = String::from("G-code Replay");
@@ -385,6 +386,7 @@ fn replay_and_verify_lathe_program(
                 let (sd, sz) = default_safe_index(cur_setup_idx);
                 cur_dia = sd;
                 cur_z = sz;
+                at_safe_home = true;
                 cur_step_index = 1;
             }
         }
@@ -671,7 +673,7 @@ fn replay_and_verify_lathe_program(
                                 "G50 spindle clamp is missing a positive S<max_rpm> limit.",
                                 None,
                             );
-                        } else if (is_haas || is_okuma) && sv > max_machine_rpm + 1e-6 {
+                        } else if sv > max_machine_rpm + 1e-6 {
                             push_issue(
                                 &mut issues,
                                 "CNC-GC02",
@@ -683,7 +685,7 @@ fn replay_and_verify_lathe_program(
                                     "G50 S{:.0} exceeds lathe max_spindle_rpm ({:.0} RPM).",
                                     sv, max_machine_rpm
                                 ),
-                                None,
+                                Some("Clamp G50 S<max_rpm> to or below the machine's max_spindle_rpm."),
                             );
                         } else {
                             g50_clamp_set = true;
@@ -1005,6 +1007,7 @@ fn replay_and_verify_lathe_program(
             if pl.w.is_some() || pl.z.is_some() {
                 cur_z = sz;
             }
+            at_safe_home = true;
             continue;
         }
 
@@ -1055,6 +1058,7 @@ fn replay_and_verify_lathe_program(
                     None,
                 );
             }
+            at_safe_home = true;
             continue;
         }
 
@@ -1072,6 +1076,7 @@ fn replay_and_verify_lathe_program(
                     None,
                 );
             }
+            at_safe_home = true;
             continue;
         }
 
@@ -1212,6 +1217,23 @@ fn replay_and_verify_lathe_program(
 
         // Tool call handling
         if let Some(t_raw) = pl.t {
+            let (safe_d, safe_z) = default_safe_index(cur_setup_idx);
+            let clear_x_min = (stock_dia + 20.0).min(safe_d) - 1e-3;
+            let clear_z_min = safe_z - 1e-3;
+            if !at_safe_home && cur_dia < clear_x_min && cur_z < clear_z_min {
+                push_issue(
+                    &mut issues,
+                    "CNC-GC02",
+                    "gcode_unsafe_modal_state",
+                    program_key,
+                    line_no,
+                    cur_setup_idx,
+                    format!(
+                        "Turret tool change T{t_raw} commanded inside unsafe workpiece envelope (X{cur_dia:.3}, Z{cur_z:.3}; retract to safe_index X>={clear_x_min:.1} or Z>={safe_z:.1} or G28/G53 first)."
+                    ),
+                    Some("Retract turret to safe_index (or G28/G53/SUPA machine home) before indexing."),
+                );
+            }
             if let Some(gc) = tnrc_active {
                 push_issue(
                     &mut issues,
@@ -2424,6 +2446,7 @@ fn replay_and_verify_lathe_program(
 
             cur_dia = next_dia;
             cur_z = next_z;
+            at_safe_home = false;
         }
     }
 
@@ -3819,5 +3842,65 @@ mod tests {
         let rep = verify_lathe_gcode(&opt, &plan, &CompiledGcode::Single(no_hdr), "okuma_lb3000_ex2", None, SimResolution::Standard);
         assert!(!rep.ok);
         assert!(rep.issues.iter().any(|i| i.code == "CNC-GC01" && i.message.contains(".MIN%")));
+    }
+
+    #[test]
+    fn syntec_and_fanuc_reject_g50_above_max_rpm_and_unsafe_turret_index() {
+        let src = read_lathe_example();
+        for ctrl in ["syntec_22ta", "fanuc_lathe"] {
+            let (opt, plan, nc) = compile_lathe_fixture(&src, ctrl);
+            let clean = verify_lathe_gcode(
+                &opt,
+                &plan,
+                &CompiledGcode::Single(nc.clone()),
+                ctrl,
+                None,
+                SimResolution::Standard,
+            );
+            assert!(clean.ok, "{ctrl}: clean lathe program failed: {:?}", clean.issues);
+
+            // 1. G50 S9000 exceeds Syntec 22TA (4000 RPM) & Fanuc ISO (4500 RPM) max_spindle_rpm
+            let overspeed = nc.replacen("G50 S2500", "G50 S9000", 1);
+            let rep = verify_lathe_gcode(
+                &opt,
+                &plan,
+                &CompiledGcode::Single(overspeed),
+                ctrl,
+                None,
+                SimResolution::Standard,
+            );
+            assert!(!rep.ok, "{ctrl}: expected G50 overspeed failure");
+            assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == "CNC-GC02" && i.message.contains("max_spindle_rpm")),
+                "{ctrl}: expected max_spindle_rpm issue, got: {:?}",
+                rep.issues
+            );
+
+            // 2. Turret index T0202 without retracting out of workpiece envelope -> MUST REJECT
+            let unsafe_idx = nc.replacen(
+                "M09\nX180. Z50.\nT0202",
+                "M09\nG01 X30. Z-20.\nT0202",
+                1,
+            );
+            assert_ne!(unsafe_idx, nc, "{ctrl}: expected retract pattern before T0202");
+            let rep = verify_lathe_gcode(
+                &opt,
+                &plan,
+                &CompiledGcode::Single(unsafe_idx),
+                ctrl,
+                None,
+                SimResolution::Standard,
+            );
+            assert!(!rep.ok, "{ctrl}: expected unsafe turret index failure");
+            assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == "CNC-GC02" && i.message.contains("unsafe workpiece envelope")),
+                "{ctrl}: expected unsafe workpiece envelope issue, got: {:?}",
+                rep.issues
+            );
+        }
     }
 }

@@ -124,6 +124,38 @@ fn r4(v: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
 }
 
+/// Compute a pure `+w` tool-axis retract target `(safe_global, local_x, local_y, target_local_z, delta)`
+/// for cancelling a tilted work plane from `cur_global` to at least `retract_z` along the plane's unit
+/// tool axis `w`. Returns `None` when the tool is already at or above `retract_z`.
+pub fn compute_wp_cancel_retract(
+    origin: [f64; 3],
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+    cur_global: [f64; 3],
+    retract_z: f64,
+) -> Option<([f64; 3], f64, f64, f64, f64)> {
+    let (u, v, w) = work_plane_basis(tilt_a_deg, tilt_b_deg, rotate_c_deg);
+    let rel = [
+        cur_global[0] - origin[0],
+        cur_global[1] - origin[1],
+        cur_global[2] - origin[2],
+    ];
+    let cur_lx = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2];
+    let cur_ly = rel[0] * v[0] + rel[1] * v[1] + rel[2] * v[2];
+    let cur_lz = rel[0] * w[0] + rel[1] * w[1] + rel[2] * w[2];
+    let delta = retract_z - cur_lz;
+    if delta <= 1e-4 {
+        return None;
+    }
+    let safe_pt = [
+        r4(cur_global[0] + w[0] * delta),
+        r4(cur_global[1] + w[1] * delta),
+        r4(cur_global[2] + w[2] * delta),
+    ];
+    Some((safe_pt, r4(cur_lx), r4(cur_ly), r4(retract_z), delta))
+}
+
 #[inline]
 fn transform_pt(origin: [f64; 3], u: [f64; 3], v: [f64; 3], w: [f64; 3], lx: f64, ly: f64, lz: f64) -> [f64; 3] {
     [
@@ -267,6 +299,7 @@ pub fn compile_mill5_with_pickup_mode(
 
         let emit_wp_cancel = |moves: &mut Vec<Move>,
                               active_wp: &mut Option<WorkPlaneSpec>,
+                              active_tool_name: Option<&str>,
                               cur_global: &mut [f64; 3],
                               cur_axis: &mut [f64; 3],
                               cur_rotary: &mut [f64; 3],
@@ -275,15 +308,55 @@ pub fn compile_mill5_with_pickup_mode(
                               source_line: usize,
                               setup_title: &str| {
             if let Some(prev_wp) = active_wp.take() {
-                // Retract along current tool axis to clear air before cancelling G68.2
-                let (_u, _v, w) = work_plane_basis(prev_wp.tilt_a_deg, prev_wp.tilt_b_deg, prev_wp.rotate_c_deg);
-                let retract_dist = retract_z.max(20.0);
-                let safe_pt = [
-                    r4(cur_global[0] + w[0] * retract_dist * 0.25),
-                    r4(cur_global[1] + w[1] * retract_dist * 0.25),
-                    r4((cur_global[2] + w[2] * retract_dist * 0.25).max(retract_z)),
-                ];
-                let _ = safe_pt;
+                // Retract strictly along the current tool axis (+w) to `retract_z` whenever
+                // the tool is still below `retract_z` before cancelling G68.2 / CYCLE800 / G254
+                // (zero lateral drift in local u/v; avoids redundant motion when already retracted).
+                let (u, v, w) = work_plane_basis(prev_wp.tilt_a_deg, prev_wp.tilt_b_deg, prev_wp.rotate_c_deg);
+                if active_tool_name.is_some() {
+                    if let Some((safe_pt, cur_lx, cur_ly, target_lz, _delta)) =
+                        compute_wp_cancel_retract(
+                            prev_wp.origin_mm,
+                            prev_wp.tilt_a_deg,
+                            prev_wp.tilt_b_deg,
+                            prev_wp.rotate_c_deg,
+                            *cur_global,
+                            retract_z,
+                        )
+                    {
+                        moves.push(Move {
+                            kind: "rapid".into(),
+                            x: Some(safe_pt[0]),
+                            y: Some(safe_pt[1]),
+                            z: Some(safe_pt[2]),
+                            a: Some(r4(prev_wp.tilt_a_deg)),
+                            b: Some(r4(prev_wp.tilt_b_deg)),
+                            c: Some(r4(prev_wp.rotate_c_deg)),
+                            tx: Some(r4(w[0])),
+                            ty: Some(r4(w[1])),
+                            tz: Some(r4(w[2])),
+                            work_plane: Some(prev_wp.name.clone()),
+                            tool_name: active_tool_name.map(str::to_string),
+                            meta: json!({
+                                "retract": true,
+                                "wp_cancel_retract": true,
+                                "local_x": cur_lx,
+                                "local_y": cur_ly,
+                                "local_z": target_lz,
+                                "plane_u": [r4(u[0]), r4(u[1]), r4(u[2])],
+                                "plane_v": [r4(v[0]), r4(v[1]), r4(v[2])],
+                                "plane_w": [r4(w[0]), r4(w[1]), r4(w[2])],
+                                "work_plane": prev_wp.name,
+                            }),
+                            setup_title: setup_title.to_string(),
+                            step_index,
+                            step_title: step_title.to_string(),
+                            op_kind: "work_plane".into(),
+                            source_line,
+                            ..Default::default()
+                        });
+                        *cur_global = safe_pt;
+                    }
+                }
                 moves.push(Move {
                     kind: "work_plane_off".into(),
                     x: Some(cur_global[0]),
@@ -299,6 +372,7 @@ pub fn compile_mill5_with_pickup_mode(
                     meta: json!({
                         "plane_name": prev_wp.name,
                         "clearance_sphere_rad": clr_sphere,
+                        "retract_z": r4(retract_z),
                     }),
                     setup_title: setup_title.to_string(),
                     step_index,
@@ -335,6 +409,7 @@ pub fn compile_mill5_with_pickup_mode(
                 emit_wp_cancel(
                     moves,
                     active_wp,
+                    active_tool.as_deref(),
                     cur_global,
                     cur_axis,
                     cur_rotary,
@@ -412,6 +487,7 @@ pub fn compile_mill5_with_pickup_mode(
                     emit_wp_cancel(
                         &mut moves,
                         &mut active_wp,
+                        active_tool.as_deref(),
                         &mut cur_global,
                         &mut cur_axis,
                         &mut cur_rotary,
@@ -554,6 +630,7 @@ pub fn compile_mill5_with_pickup_mode(
                         emit_wp_cancel(
                             &mut moves,
                             &mut active_wp,
+                            active_tool.as_deref(),
                             &mut cur_global,
                             &mut cur_axis,
                             &mut cur_rotary,
@@ -573,6 +650,7 @@ pub fn compile_mill5_with_pickup_mode(
                             emit_wp_cancel(
                                 &mut moves,
                                 &mut active_wp,
+                                active_tool.as_deref(),
                                 &mut cur_global,
                                 &mut cur_axis,
                                 &mut cur_rotary,
@@ -888,6 +966,7 @@ pub fn compile_mill5_with_pickup_mode(
                     emit_wp_cancel(
                         &mut moves,
                         &mut active_wp,
+                        active_tool.as_deref(),
                         &mut cur_global,
                         &mut cur_axis,
                         &mut cur_rotary,
@@ -1143,6 +1222,7 @@ pub fn compile_mill5_with_pickup_mode(
                     emit_wp_cancel(
                         &mut moves,
                         &mut active_wp,
+                        active_tool.as_deref(),
                         &mut cur_global,
                         &mut cur_axis,
                         &mut cur_rotary,
@@ -1328,6 +1408,7 @@ pub fn compile_mill5_with_pickup_mode(
         emit_wp_cancel(
             &mut moves,
             &mut active_wp,
+            active_tool.as_deref(),
             &mut cur_global,
             &mut cur_axis,
             &mut cur_rotary,

@@ -1,0 +1,169 @@
+name: Lean 4 Formal Proofs & G-Code Safety Certification
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: "lean-proofs-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  lean-verify-and-certify:
+    name: Build Lean 4 Proofs, Axiom Audit & Certify Real G-Code
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache elan & Lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            proofs/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.toml') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+
+      - name: Install Lean 4 via elan (matching proofs/lean-toolchain)
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          TOOLCHAIN=$(tr -d '\r\n' < proofs/lean-toolchain)
+          elan toolchain install "$TOOLCHAIN"
+          lean --version
+          lake --version
+
+      - name: Build Lean 4 proof library & clearnc-certify binary
+        working-directory: proofs
+        run: |
+          lake build
+
+      - name: Audit zero sorry / cheats and verify standard axioms only
+        working-directory: proofs
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          forbidden = re.compile(r'\b(sorry|admit|axiom|unsafe|implemented_by|native_decide|partial)\b')
+          errors = []
+          for path in sorted(pathlib.Path('.').rglob('*.lean')):
+              if '.lake' in path.parts:
+                  continue
+              text = path.read_text(encoding='utf-8')
+              # Strip block comments /- ... -/ and line comments -- ... and string literals "..."
+              stripped = re.sub(r'/-.*?-/', '', text, flags=re.S)
+              for lineno, line in enumerate(stripped.splitlines(), 1):
+                  code = line.split('--', 1)[0]
+                  code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+                  m = forbidden.search(code)
+                  if m:
+                      errors.append(f"{path}:{lineno}: forbidden token '{m.group(1)}' in `{line.strip()}`")
+          if errors:
+              print("CHEAT AUDIT FAILED:")
+              for e in errors:
+                  print(" ", e)
+              sys.exit(1)
+          print("Zero-cheat scan PASSED (0 sorry/admit/axiom/unsafe/implemented_by/native_decide/partial).")
+          PY
+
+          cat <<'EOF' > /tmp/check_axioms.lean
+          import ClearNCProofs
+          #print axioms ClearNCProofs.Optimizer.optimizeProgram_perm
+          #print axioms ClearNCProofs.Optimizer.optimizeProgram_toolChanges_le
+          #print axioms ClearNCProofs.Optimizer.optimizeSetup_preserves_dep
+          #print axioms ClearNCProofs.Optimizer.barrier_exact_index
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_master
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_rapid_safety
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_css_clamped
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_safe_turret_index
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_travel_bounds
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_master
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_rapid_safety
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_leak_tool_change
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_at_program_end
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_travel_bounds
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.Transforms.signedArea2_reverse_mirrorX
+          #print axioms ClearNCProofs.Transforms.placeContour_preserves_cut_direction
+          #print axioms ClearNCProofs.Transforms.reclamp_requires_datum_lock_before_cut
+          #print axioms ClearNCProofs.Transforms.retract_strictly_increases_clearance
+          EOF
+          OUT=$(lake env lean /tmp/check_axioms.lean)
+          echo "$OUT"
+          if echo "$OUT" | grep -Eq 'sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler'; then
+            echo "ERROR: Non-standard axiom detected!"
+            exit 1
+          fi
+
+      - name: Build ClearNC CLI
+        run: cargo build --bin clearnc
+
+      - name: Certify real ClearNC lathe & 3-axis examples end-to-end
+        run: |
+          ./target/debug/clearnc certify examples/drive_shaft_lathe.cnc
+          ./target/debug/clearnc certify examples/large_plate_strap_g68_mill3.cnc
+          ./target/debug/clearnc certify examples/bearing_plate_two_sided_mill3.cnc
+          ./target/debug/clearnc certify examples/curved_arm_two_hole_g68_mill3.cnc
+
+      - name: Verify crash-injected G-code mutations are rejected
+        run: |
+          set -euo pipefail
+          CERT=./proofs/.lake/build/bin/clearnc-certify
+          ./target/debug/clearnc compile examples/drive_shaft_lathe.cnc > /tmp/lathe.nc
+          ./target/debug/clearnc compile examples/large_plate_strap_g68_mill3.cnc > /tmp/mill3.nc
+
+          # 1. Missing G50 spindle clamp
+          grep -v '^G50 ' /tmp/lathe.nc > /tmp/m1_no_g50.nc
+          if "$CERT" --mode lathe /tmp/m1_no_g50.nc > /tmp/m1.out 2>&1; then
+            cat /tmp/m1.out
+            echo "ERROR: missing G50 mutation was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m1.out
+          grep -q "CSS_G96_WITHOUT_G50_CLAMP" /tmp/m1.out
+
+          # 2. Rapid into chuck jaw face (Z-100. <= -95.)
+          sed 's/G00 X49\. Z2\.5/G00 X49. Z-100./' /tmp/lathe.nc > /tmp/m2_chuck.nc
+          if "$CERT" --mode lathe /tmp/m2_chuck.nc > /tmp/m2.out 2>&1; then
+            cat /tmp/m2.out
+            echo "ERROR: chuck crash mutation was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m2.out
+          grep -q "RAPID_INTO_CHUCK_KEEPOUT" /tmp/m2.out
+
+          # 3. G68 leaked across M06 tool change
+          sed 's/^G54$/G54\nG68 X0. Y0. R#189/' /tmp/mill3.nc > /tmp/m3_g68_m06.nc
+          if "$CERT" --mode mill3 /tmp/m3_g68_m06.nc > /tmp/m3.out 2>&1; then
+            cat /tmp/m3.out
+            echo "ERROR: G68 leaked across M06 was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m3.out
+          grep -q "G68_ROTATION_LEAKED_ACROSS_M06" /tmp/m3.out
+
+          # 4. Rapid into strap clamp keep-out box
+          sed 's/G00 X5\.983 Y0\./G00 X-118. Y0.\nZ10.\nG00 X5.983 Y0./' /tmp/mill3.nc > /tmp/m4_clamp.nc
+          if "$CERT" --mode mill3 /tmp/m4_clamp.nc --keep-out "left_strap:-132,-104,-22,22,0,16" > /tmp/m4.out 2>&1; then
+            cat /tmp/m4.out
+            echo "ERROR: strap clamp crash mutation was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m4.out
+          grep -q "RAPID_INTO_KEEPOUT_BOX(left_strap)" /tmp/m4.out
+
+          echo "All 4 crash-mutation rejections verified."

@@ -6929,6 +6929,178 @@ fn contour_is_centered_circle(cont: &EvaluatedContour, tr: &crate::expander::Tra
     false
 }
 
+fn workholding_has_rotational_lock(wh_type: &str) -> bool {
+    wh_type.is_empty()
+        || matches!(
+            wh_type,
+            "vise"
+                | "hard_vise"
+                | "soft_jaws"
+                | "stepped_soft_jaws"
+                | "five_axis_vise"
+                | "dovetail_vise"
+                | "dowel_subplate"
+                | "zero_point_chuck"
+                | "pyramid"
+        )
+}
+
+/// Determine whether a `locate_datum` operation leaves Z-rotation unlocked (`CNC-M14`).
+/// Returns `Some(reason)` when unlocked:
+/// - Explicit `rotation: none_axisymmetric`, OR
+/// - Omitted `rotation` on a non-vise / non-self-locating fixture (e.g. `strap_clamps`,
+///   `toe_clamps`, `fixture_plate`, `3_jaw_chuck`) when `xy` does not itself lock Z-rotation
+///   (e.g. single `bore`, `boss`, `single_edge`, etc. — unlike `two_holes`/`two_bosses`/`two_slots`/`dowel_pins`).
+fn locate_datum_unlocked_rotation_reason(
+    xy_call: Option<(&str, Option<&HashMap<String, EvalVal>>)>,
+    rot_call: Option<(&str, Option<&HashMap<String, EvalVal>>)>,
+    wh_type: &str,
+) -> Option<&'static str> {
+    match rot_call {
+        Some(("none_axisymmetric", _)) => Some("explicit_none_axisymmetric"),
+        Some(_) => None,
+        None => {
+            let xy_locks_rot = xy_call.is_some_and(|(n, _)| {
+                matches!(
+                    n,
+                    "two_holes"
+                        | "two_bosses"
+                        | "two_slots"
+                        | "two_features"
+                        | "dowel_pins"
+                        | "soft_jaw_pocket"
+                )
+            });
+            if xy_locks_rot || workholding_has_rotational_lock(wh_type) {
+                None
+            } else {
+                Some("omitted_rotation_on_non_vise")
+            }
+        }
+    }
+}
+
+/// Check whether a pre-`locate_datum` `face_mill` cut down to `min_faced_z` machined away
+/// the entire Z-span of a published datum feature referenced by `locate_datum` or `reclamp`.
+#[allow(clippy::too_many_arguments)]
+fn check_datum_machined_away_by_face_mill(
+    tag: &str,
+    info: &DatumFeatureInfo,
+    min_faced_z: Option<f64>,
+    same_axis: bool,
+    opp_axis: bool,
+    part_thickness: Option<f64>,
+    op: &ExpandedOp,
+    s_title: &str,
+    st_title: &str,
+    report: &mut ValidationReport,
+) {
+    let Some(fz) = min_faced_z else {
+        return;
+    };
+    if (info.z_top - info.z_bottom).abs() <= 1e-4 {
+        return;
+    }
+    let feat_z_lo = if same_axis {
+        Some(info.z_bottom.min(info.z_top))
+    } else if opp_axis {
+        part_thickness.map(|pt| -pt - info.z_top.max(info.z_bottom))
+    } else {
+        None
+    };
+    if let Some(z_lo) = feat_z_lo {
+        if fz <= z_lo + 0.05 {
+            report.add_error(
+                "CNC-M10",
+                "datum_feature_machined_away",
+                format!(
+                    "Datum feature '{tag}' was machined away by an earlier 'face_mill' (faced down to Z={fz:.2}mm, below feature floor Z={z_lo:.2}mm) and can no longer be probed or seated against."
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Reduce face_mill depth, machine the datum feature deeper in the earlier setup, or locate off a surviving datum feature."),
+            );
+        }
+    }
+}
+
+fn collect_published_datum_entries(
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool: &HashMap<String, EvalVal>,
+    setup_index: usize,
+    cut_depth: f64,
+    z_top: Option<f64>,
+    z_bot: Option<f64>,
+) -> Vec<(String, DatumFeatureInfo)> {
+    let mut pub_tags: Vec<String> = Vec::new();
+    if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
+        if !dtag.is_empty() {
+            pub_tags.push(dtag.to_string());
+        }
+    }
+    if let Some(EvalVal::List(tags)) = op.fields.get("datum_tags") {
+        for tv in tags {
+            if let Some(ts) = tv.as_str() {
+                if !ts.is_empty() {
+                    pub_tags.push(ts.to_string());
+                }
+            }
+        }
+    }
+    if pub_tags.is_empty() {
+        return Vec::new();
+    }
+    let (cx, cy, dia_opt) = if let Some(cname) = op
+        .fields
+        .get("boundary")
+        .or_else(|| op.fields.get("contour"))
+        .and_then(EvalVal::as_str)
+    {
+        if let Some(cont) = prog.contours.get(cname) {
+            let bb = contour_xy_bbox(cont, &op.transform);
+            let dia = cont.items.iter().find_map(|it| {
+                if it.kind == "circle" {
+                    it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
+                } else {
+                    None
+                }
+            });
+            bb.map(|(x0, x1, y0, y1)| ((x0 + x1) / 2.0, (y0 + y1) / 2.0, dia))
+                .unwrap_or((0.0, 0.0, dia))
+        } else {
+            (0.0, 0.0, None)
+        }
+    } else if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+        let p1 = op.transform.apply_xy(start.0, start.1);
+        let p2 = op.transform.apply_xy(end.0, end.1);
+        ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0, None)
+    } else {
+        let pts = resolve_op_points(op, prog);
+        let td = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+        pts.first().map(|&(x, y)| (x, y, td)).unwrap_or((0.0, 0.0, td))
+    };
+    let zt = z_top.unwrap_or(0.0);
+    let zb = z_bot.unwrap_or(zt - cut_depth);
+    pub_tags
+        .into_iter()
+        .map(|dtag| {
+            (
+                dtag,
+                DatumFeatureInfo {
+                    setup_index,
+                    cx,
+                    cy,
+                    dia: dia_opt,
+                    z_top: zt,
+                    z_bottom: zb,
+                },
+            )
+        })
+        .collect()
+}
+
 fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> bool {
     match op.kind.as_str() {
         "face_mill" | "clamp_swap" | "reclamp" | "locate_datum" | "datum_pickup" => true,
@@ -7380,8 +7552,10 @@ fn validate_mill3(
         let mut warned_vise_overhang = false;
         let mut seen_cutting_op = false;
         let mut seen_precision_op = false;
+        let mut needs_datum_relocate = false;
         let mut decked_to_zero = false;
-        let mut rotation_none_axisymmetric = false;
+        let mut min_faced_z: Option<f64> = None;
+        let mut unlocked_rotation_reason: Option<&'static str> = None;
         let mut cur_setup_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
         let mut cur_setup_pockets: Vec<SetupPocketBBox> = Vec::new();
         let mut cur_outer_info: Option<(f64, f64, f64)> = None;
@@ -7446,7 +7620,26 @@ fn validate_mill3(
                             let mut refs = Vec::new();
                             collect_datum_refs_from_val(Some(sv), &mut refs);
                             for tag in refs {
-                                if !published_datums.contains_key(&tag) {
+                                if let Some(info) = published_datums.get(&tag) {
+                                    let same_ax = setup_axes
+                                        .get(&info.setup_index)
+                                        .is_some_and(|&ax| crate::motion::is_same_axis(ax, &setup.orientation));
+                                    let opp_ax = setup_axes
+                                        .get(&info.setup_index)
+                                        .is_some_and(|&ax| crate::motion::is_opposite_axis(ax, &setup.orientation));
+                                    check_datum_machined_away_by_face_mill(
+                                        &tag,
+                                        info,
+                                        min_faced_z,
+                                        same_ax,
+                                        opp_ax,
+                                        part_thickness,
+                                        op,
+                                        s_title,
+                                        st_title,
+                                        report,
+                                    );
+                                } else {
                                     report.add_error(
                                         "CNC-M10",
                                         "missing_datum_reference",
@@ -7472,6 +7665,14 @@ fn validate_mill3(
                             Some(st_title),
                             Some("Add a 'face_mill' step to deck the carrier tab to Z0 before re-seating on Op 1 finished walls."),
                         );
+                    }
+                    // Moving/reseating the workpiece invalidates prior datum locks until a subsequent
+                    // `locate_datum` re-establishes X, Y, Z, and Z-rotation. In-place `action: clamp_swap`
+                    // releases/relocates strap clamps without moving the part and keeps the active datum.
+                    if action != "clamp_swap" {
+                        needs_datum_relocate = true;
+                        seen_precision_op = false;
+                        unlocked_rotation_reason = None;
                     }
                     continue;
                 }
@@ -7529,7 +7730,26 @@ fn validate_mill3(
                     collect_datum_refs_from_val(op.fields.get("z"), &mut datum_refs);
                     collect_datum_refs_from_val(op.fields.get("seed"), &mut datum_refs);
                     for tag in &datum_refs {
-                        if !published_datums.contains_key(tag) {
+                        if let Some(info) = published_datums.get(tag) {
+                            let same_ax = setup_axes
+                                .get(&info.setup_index)
+                                .is_some_and(|&ax| crate::motion::is_same_axis(ax, &setup.orientation));
+                            let opp_ax = setup_axes
+                                .get(&info.setup_index)
+                                .is_some_and(|&ax| crate::motion::is_opposite_axis(ax, &setup.orientation));
+                            check_datum_machined_away_by_face_mill(
+                                tag,
+                                info,
+                                min_faced_z,
+                                same_ax,
+                                opp_ax,
+                                part_thickness,
+                                op,
+                                s_title,
+                                st_title,
+                                report,
+                            );
+                        } else {
                             report.add_error(
                                 "CNC-M10",
                                 "missing_datum_reference",
@@ -7679,15 +7899,15 @@ fn validate_mill3(
                         }
                     }
 
-                    if rot_call.is_some_and(|(n, _)| n == "none_axisymmetric") {
-                        rotation_none_axisymmetric = true;
-                    }
+                    needs_datum_relocate = false;
+                    unlocked_rotation_reason =
+                        locate_datum_unlocked_rotation_reason(xy_call, rot_call, wh_type);
                     continue;
                 }
 
                 if op.kind == "datum_pickup" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
-                    if seen_cutting_op {
+                    if seen_cutting_op && !needs_datum_relocate {
                         report.add_error(
                             "CNC-M12",
                             "datum_pickup_order_or_probe",
@@ -7698,6 +7918,7 @@ fn validate_mill3(
                             Some("Move the 'datum_pickup' step to the beginning of the setup before facing or milling."),
                         );
                     }
+                    needs_datum_relocate = false;
                     if let Some(dtag) = op.fields.get("from_datum").and_then(EvalVal::as_str) {
                         if !published_datums.contains_key(dtag) {
                             report.add_error(
@@ -7756,22 +7977,47 @@ fn validate_mill3(
                     if to_z <= 0.05 {
                         decked_to_zero = true;
                     }
+                    min_faced_z = Some(min_faced_z.map_or(to_z, |prev| prev.min(to_z)));
                     cur_removed_top_alw = cur_removed_top_alw.max((from_z - to_z).max(0.0));
                 } else {
-                    seen_precision_op = true;
-                    if rotation_none_axisymmetric && !op_is_axisymmetric_about_origin(op, prog) {
+                    if needs_datum_relocate {
                         report.add_error(
-                            "CNC-M14",
-                            "rotation_not_locked",
+                            "CNC-M12",
+                            "reclamp_requires_locate_datum",
                             format!(
-                                "Operation '{}' cuts a non-axisymmetric or off-center feature while locate_datum declared 'rotation: none_axisymmetric' (Z-rotation is unlocked!).",
+                                "Operation '{}' cannot execute after 'reclamp' until a 'locate_datum' step re-establishes X, Y, Z, and Z-rotation.",
                                 op.kind
                             ),
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
-                            Some("Lock Z-rotation via fixed_jaw(...), edge_two_point(...), two_bores(...), dowel_pins(...), or soft_jaw_pocket(...)."),
+                            Some("Insert a 'locate_datum' step after 'reclamp' before precision cutting operations (use 'clamp_swap' or 'reclamp { action: clamp_swap }' when swapping clamps in place)."),
                         );
+                    }
+                    seen_precision_op = true;
+                    if let Some(reason) = unlocked_rotation_reason {
+                        if !op_is_axisymmetric_about_origin(op, prog) {
+                            let msg = if reason == "omitted_rotation_on_non_vise" {
+                                format!(
+                                    "Operation '{}' cuts a non-axisymmetric or off-center feature, but 'locate_datum' omitted 'rotation' on non-vise workholding ('{wh_type}') — Z-rotation is unlocked!",
+                                    op.kind
+                                )
+                            } else {
+                                format!(
+                                    "Operation '{}' cuts a non-axisymmetric or off-center feature while locate_datum declared 'rotation: none_axisymmetric' (Z-rotation is unlocked!).",
+                                    op.kind
+                                )
+                            };
+                            report.add_error(
+                                "CNC-M14",
+                                "rotation_not_locked",
+                                msg,
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Lock Z-rotation via fixed_jaw(...), edge_two_point(...), two_bores(...), dowel_pins(...), or soft_jaw_pocket(...)."),
+                            );
+                        }
                     }
                 }
 
@@ -7899,66 +8145,16 @@ fn validate_mill3(
                 }
 
                 // Track published cross-setup datum_tag / datum_tags features
-                let mut pub_tags: Vec<String> = Vec::new();
-                if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
-                    if !dtag.is_empty() {
-                        pub_tags.push(dtag.to_string());
-                    }
-                }
-                if let Some(EvalVal::List(tags)) = op.fields.get("datum_tags") {
-                    for tv in tags {
-                        if let Some(ts) = tv.as_str() {
-                            if !ts.is_empty() {
-                                pub_tags.push(ts.to_string());
-                            }
-                        }
-                    }
-                }
-                if !pub_tags.is_empty() {
-                    let (cx, cy, dia_opt) = if let Some(cname) = op
-                        .fields
-                        .get("boundary")
-                        .or_else(|| op.fields.get("contour"))
-                        .and_then(EvalVal::as_str)
-                    {
-                        if let Some(cont) = prog.contours.get(cname) {
-                            let bb = contour_xy_bbox(cont, &op.transform);
-                            let dia = cont.items.iter().find_map(|it| {
-                                if it.kind == "circle" {
-                                    it.fields.get("dia").and_then(EvalVal::as_qty).map(|q| q.value)
-                                } else {
-                                    None
-                                }
-                            });
-                            bb.map(|(x0, x1, y0, y1)| ((x0 + x1) / 2.0, (y0 + y1) / 2.0, dia))
-                                .unwrap_or((0.0, 0.0, dia))
-                        } else {
-                            (0.0, 0.0, None)
-                        }
-                    } else if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
-                        let p1 = op.transform.apply_xy(start.0, start.1);
-                        let p2 = op.transform.apply_xy(end.0, end.1);
-                        ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0, None)
-                    } else {
-                        let pts = resolve_op_points(op, prog);
-                        let td = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
-                        pts.first().map(|&(x, y)| (x, y, td)).unwrap_or((0.0, 0.0, td))
-                    };
-                    let zt = z_top.unwrap_or(0.0);
-                    let zb = z_bot.unwrap_or(zt - cut_depth);
-                    for dtag in pub_tags {
-                        cur_setup_datums.insert(
-                            dtag,
-                            DatumFeatureInfo {
-                                setup_index: setup.index,
-                                cx,
-                                cy,
-                                dia: dia_opt,
-                                z_top: zt,
-                                z_bottom: zb,
-                            },
-                        );
-                    }
+                for (dtag, info) in collect_published_datum_entries(
+                    op,
+                    prog,
+                    tool,
+                    setup.index,
+                    cut_depth,
+                    z_top,
+                    z_bot,
+                ) {
+                    cur_setup_datums.insert(dtag, info);
                 }
 
                 // Track pockets for cross-setup breakthrough detection (CNC-M11)
@@ -9169,9 +9365,46 @@ fn validate_mill5(
         }
     };
 
+    let mut published_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
+    let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
+    let setup_axes: HashMap<usize, &'static str> = setup_orientations
+        .iter()
+        .map(|o| (o.setup_index, o.declared_axis))
+        .collect();
+
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
         check_xy_datum(setup, &prog.stock, report);
+
+        // Rule M10 parity: verify setup.datum.xy_from_datum references an earlier published datum_tag
+        if let Some(dtag) = setup.datum.get("xy_from_datum").and_then(EvalVal::as_str) {
+            if !published_datums.contains_key(dtag) {
+                report.add_error(
+                    "CNC-M10",
+                    "missing_datum_reference",
+                    format!(
+                        "Setup datum references xy_from_datum '{dtag}', which was not published by any earlier setup via 'datum_tag'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Add datum_tag: \"...\" on the machined feature in an earlier setup."),
+                );
+            }
+        }
+
+        let wh_type = setup
+            .workholding
+            .get("type")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("");
+        let part_thickness = q_val(setup.datum.get("part_thickness"), &[Dimension::Length])
+            .or_else(|| {
+                q_val(setup.workholding.get("parallels_top_z"), &[Dimension::Length])
+                    .filter(|&z| z < 0.0)
+                    .map(f64::abs)
+            });
+
         let retract_z = q_val(setup.safety.get("retract_z"), &[Dimension::Length]);
         let clearance_z = q_val(setup.safety.get("clearance_z"), &[Dimension::Length]).unwrap_or(2.0);
         if retract_z.map_or(true, |r| r <= 0.0 || r < clearance_z) {
@@ -9204,6 +9437,12 @@ fn validate_mill5(
 
         // Per-work-plane drilled hole map: (plane_name, rx, ry) -> (dia, depth, tip_angle_deg)
         let mut drilled_holes: HashMap<(String, i64, i64), (f64, f64, f64)> = HashMap::new();
+        let mut seen_cutting_op = false;
+        let mut seen_precision_by_plane: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut needs_datum_relocate = false;
+        let mut min_faced_z_by_plane: HashMap<String, f64> = HashMap::new();
+        let mut unlocked_rotation_by_plane: HashMap<String, &'static str> = HashMap::new();
+        let mut cur_setup_datums: HashMap<String, DatumFeatureInfo> = HashMap::new();
 
         for step in &setup.steps {
             let st_title = step.title.as_str();
@@ -9275,6 +9514,22 @@ fn validate_mill5(
 
                 if op.kind == "locate_datum" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
+                    let wp_key = op
+                        .work_plane
+                        .as_ref()
+                        .map(|w| w.name.clone())
+                        .unwrap_or_default();
+                    if seen_precision_by_plane.contains(&wp_key) {
+                        report.add_error(
+                            "CNC-M12",
+                            "datum_pickup_order_or_probe",
+                            "Operation 'locate_datum' must appear before precision cutting operations on the same work plane (only pre-decking 'face_mill' and 'reclamp' may precede it).",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Move 'locate_datum' before pockets, profiles, holes, or edge breaks on this plane."),
+                        );
+                    }
                     if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
                         if !pt_name.is_empty() {
                             match prog.tools.get(pt_name) {
@@ -9311,12 +9566,242 @@ fn validate_mill5(
                     if let Some(tv) = op.fields.get("tol") {
                         check_qty_unit_and_sign(tv, &[Dimension::Length], SignRule::Positive, "locate_datum.tol", Some(op.span), Some(s_title), Some(st_title), report);
                     }
+
+                    let mut datum_refs = Vec::new();
+                    collect_datum_refs_from_val(op.fields.get("xy"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("rotation"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("z"), &mut datum_refs);
+                    collect_datum_refs_from_val(op.fields.get("seed"), &mut datum_refs);
+                    let plane_faced_z = min_faced_z_by_plane.get(&wp_key).copied();
+                    for tag in &datum_refs {
+                        if let Some(info) = published_datums.get(tag) {
+                            let same_ax = op.work_plane.is_none()
+                                && setup_axes
+                                    .get(&info.setup_index)
+                                    .is_some_and(|&ax| crate::motion::is_same_axis(ax, &setup.orientation));
+                            let opp_ax = op.work_plane.is_none()
+                                && setup_axes
+                                    .get(&info.setup_index)
+                                    .is_some_and(|&ax| crate::motion::is_opposite_axis(ax, &setup.orientation));
+                            check_datum_machined_away_by_face_mill(
+                                tag,
+                                info,
+                                plane_faced_z,
+                                same_ax,
+                                opp_ax,
+                                part_thickness,
+                                op,
+                                s_title,
+                                st_title,
+                                report,
+                            );
+                        } else {
+                            report.add_error(
+                                "CNC-M10",
+                                "missing_datum_reference",
+                                format!(
+                                    "locate_datum references datum '{tag}', which was not published by any earlier setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add datum_tag or datum_tags on the reference feature in an earlier setup."),
+                            );
+                        }
+                    }
+
+                    let xy_call = call_name_and_kwargs(op.fields.get("xy"));
+                    let rot_call = call_name_and_kwargs(op.fields.get("rotation"));
+                    needs_datum_relocate = false;
+                    if let Some(reason) = locate_datum_unlocked_rotation_reason(xy_call, rot_call, wh_type) {
+                        unlocked_rotation_by_plane.insert(wp_key, reason);
+                    } else {
+                        unlocked_rotation_by_plane.remove(&wp_key);
+                    }
                     continue;
                 }
 
-                if matches!(op.kind.as_str(), "clamp_swap" | "datum_pickup" | "reclamp" | "dwell") {
+                if op.kind == "reclamp" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    let action = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("");
+                    let wp_key = op
+                        .work_plane
+                        .as_ref()
+                        .map(|w| w.name.clone())
+                        .unwrap_or_default();
+                    let plane_faced_z = min_faced_z_by_plane.get(&wp_key).copied();
+                    if let Some(EvalVal::List(seats)) = op.fields.get("seats") {
+                        for sv in seats {
+                            let mut refs = Vec::new();
+                            collect_datum_refs_from_val(Some(sv), &mut refs);
+                            for tag in refs {
+                                if let Some(info) = published_datums.get(&tag) {
+                                    let same_ax = op.work_plane.is_none()
+                                        && setup_axes
+                                            .get(&info.setup_index)
+                                            .is_some_and(|&ax| crate::motion::is_same_axis(ax, &setup.orientation));
+                                    let opp_ax = op.work_plane.is_none()
+                                        && setup_axes
+                                            .get(&info.setup_index)
+                                            .is_some_and(|&ax| crate::motion::is_opposite_axis(ax, &setup.orientation));
+                                    check_datum_machined_away_by_face_mill(
+                                        &tag,
+                                        info,
+                                        plane_faced_z,
+                                        same_ax,
+                                        opp_ax,
+                                        part_thickness,
+                                        op,
+                                        s_title,
+                                        st_title,
+                                        report,
+                                    );
+                                } else {
+                                    report.add_error(
+                                        "CNC-M10",
+                                        "missing_datum_reference",
+                                        format!(
+                                            "reclamp seat references feature '{tag}', which was not published by any earlier setup."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add datum_tag or datum_tags on the earlier setup feature."),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if action != "clamp_swap" {
+                        needs_datum_relocate = true;
+                        seen_precision_by_plane.clear();
+                        unlocked_rotation_by_plane.clear();
+                    }
+                    continue;
+                }
+
+                if op.kind == "datum_pickup" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    if seen_cutting_op && !needs_datum_relocate {
+                        report.add_error(
+                            "CNC-M12",
+                            "datum_pickup_order_or_probe",
+                            "Operation 'datum_pickup' must appear before any cutting operations in the setup.",
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Move the 'datum_pickup' step to the beginning of the setup before facing or milling."),
+                        );
+                    }
+                    if let Some(dtag) = op.fields.get("from_datum").and_then(EvalVal::as_str) {
+                        if !published_datums.contains_key(dtag) {
+                            report.add_error(
+                                "CNC-M10",
+                                "missing_datum_reference",
+                                format!(
+                                    "datum_pickup references from_datum '{dtag}', which was not published by any earlier setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Add datum_tag: \"...\" to the reference feature in an earlier setup."),
+                            );
+                        }
+                    }
+                    if let Some(pt_name) = op.fields.get("probe_tool").and_then(EvalVal::as_str) {
+                        if !pt_name.is_empty() {
+                            match prog.tools.get(pt_name) {
+                                None => {
+                                    report.add_error(
+                                        "CNC-M12",
+                                        "datum_pickup_order_or_probe",
+                                        format!("datum_pickup probe_tool '{pt_name}' is not declared in 'tools'."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Declare a tool with `type: touch_probe` in the tools block."),
+                                    );
+                                }
+                                Some(pt_fields) => {
+                                    let ttype = pt_fields.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                    if ttype != "touch_probe" {
+                                        report.add_error(
+                                            "CNC-M12",
+                                            "datum_pickup_order_or_probe",
+                                            format!(
+                                                "datum_pickup probe_tool '{pt_name}' has type '{ttype}', expected 'touch_probe'."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Assign a tool declared with `type: touch_probe`."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    needs_datum_relocate = false;
+                    continue;
+                }
+
+                if matches!(op.kind.as_str(), "clamp_swap" | "dwell") {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     continue;
+                }
+
+                seen_cutting_op = true;
+                let op_wp_key = op
+                    .work_plane
+                    .as_ref()
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
+                if op.kind == "face_mill" {
+                    let to_z = q_val(op.fields.get("to_z"), &[Dimension::Length]).unwrap_or(0.0);
+                    min_faced_z_by_plane
+                        .entry(op_wp_key.clone())
+                        .and_modify(|prev| *prev = prev.min(to_z))
+                        .or_insert(to_z);
+                } else {
+                    if needs_datum_relocate {
+                        report.add_error(
+                            "CNC-M12",
+                            "reclamp_requires_locate_datum",
+                            format!(
+                                "Operation '{}' cannot execute after 'reclamp' until a 'locate_datum' step re-establishes X, Y, Z, and Z-rotation.",
+                                op.kind
+                            ),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Insert a 'locate_datum' step after 'reclamp' before precision cutting operations."),
+                        );
+                    }
+                    seen_precision_by_plane.insert(op_wp_key.clone());
+                    if let Some(&reason) = unlocked_rotation_by_plane.get(&op_wp_key) {
+                        if !op_is_axisymmetric_about_origin(op, prog) {
+                            let msg = if reason == "omitted_rotation_on_non_vise" {
+                                format!(
+                                    "Operation '{}' cuts a non-axisymmetric or off-center feature, but 'locate_datum' omitted 'rotation' on non-vise workholding ('{wh_type}') — Z-rotation is unlocked!",
+                                    op.kind
+                                )
+                            } else {
+                                format!(
+                                    "Operation '{}' cuts a non-axisymmetric or off-center feature while locate_datum declared 'rotation: none_axisymmetric' (Z-rotation is unlocked!).",
+                                    op.kind
+                                )
+                            };
+                            report.add_error(
+                                "CNC-M14",
+                                "rotation_not_locked",
+                                msg,
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Lock Z-rotation via fixed_jaw(...), edge_two_point(...), two_bores(...), dowel_pins(...), or soft_jaw_pocket(...)."),
+                            );
+                        }
+                    }
                 }
 
                 let tool_name = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
@@ -9420,8 +9905,21 @@ fn validate_mill5(
                 }
 
                 // CNC-5X03: Tool max_depth, reach (incl. recessed pocket immersion), and flute_len checks
+                let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]);
+                let z_bot = q_val(op.fields.get("z_bottom"), &[Dimension::Length]);
                 let (cut_depth, eff_z_top, eff_z_bot, total_immersion) =
                     compute_op_depth_and_immersion(op, 10.0);
+                for (dtag, info) in collect_published_datum_entries(
+                    op,
+                    prog,
+                    tool,
+                    setup.index,
+                    cut_depth,
+                    z_top,
+                    z_bot,
+                ) {
+                    cur_setup_datums.insert(dtag, info);
+                }
                 if let Some(md) = q_val(tool.get("max_depth"), &[Dimension::Length]) {
                     if cut_depth > md + 1e-6 {
                         report.add_error(
@@ -9586,6 +10084,9 @@ fn validate_mill5(
                     }
                 }
             }
+        }
+        for (k, v) in cur_setup_datums {
+            published_datums.insert(k, v);
         }
     }
 }

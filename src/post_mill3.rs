@@ -1868,6 +1868,14 @@ pub fn post_mill3_with_options(
                     lines.push(fmt_inline_comment(is_siemens, "G69", "CANCEL COORD ROTATION"));
                     modal.reset();
                 }
+                "g68_restore" => {
+                    lines.push(fmt_inline_comment(
+                        is_siemens,
+                        "G68 X0. Y0. R#189",
+                        "RESTORE COORD ROTATION",
+                    ));
+                    modal.reset();
+                }
                 "rapid" => {
                     if mv.z.is_some() {
                         z_at_home = false;
