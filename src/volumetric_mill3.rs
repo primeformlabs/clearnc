@@ -835,7 +835,7 @@ pub fn move_cut_tag(move_kind: &str, op_kind: &str, tool_type: &str) -> u8 {
     } else if matches!(move_kind, "cycle_drill" | "cycle_peck" | "cycle_tap")
         || matches!(
             tool_type,
-            "twist_drill" | "spot_drill" | "center_drill" | "tap" | "reamer" | "boring_bar"
+            "twist_drill" | "spot_drill" | "center_drill" | "tap" | "thread_mill" | "reamer" | "boring_bar"
         )
     {
         TAG_HOLE

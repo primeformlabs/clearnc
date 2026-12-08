@@ -429,6 +429,15 @@ impl MaterialFamily {
     /// tool substrate (`hss`, `hss_co`, `carbide`, `coated_carbide`, `indexable_carbide`)
     /// and coolant delivery (`external` vs `tsc`).
     fn mill_vc_window(self, op_kind: &str, substrate: &str, is_tsc: bool) -> (f64, f64) {
+        if op_kind == "thread_mill" {
+            let base = crate::thread_mill::thread_mill_vc_window(self.mechanics_name(), is_tsc);
+            return match substrate {
+                "hss" => (base.0 * 0.28, base.1 * 0.34),
+                "hss_co" => (base.0 * 0.35, base.1 * 0.42),
+                "superhard" => (base.0 * 1.4, base.1 * 1.8),
+                _ => base,
+            };
+        }
         let base = match (self, op_kind) {
             // Aluminum Alloy
             (Self::Aluminum, "face_mill") => (220.0, 750.0),
@@ -1627,6 +1636,8 @@ fn evaluate_milling_op(
 
     let troch_peel_ae = pocket_trochoidal_peel_ae_mm(prog, op, tdia);
     let prior_inside_ae = prior_internal_rough_ae_mm(prog, setup, op);
+    let tm_phys = (kind == "thread_mill")
+        .then(|| crate::thread_mill::evaluate_thread_mill_physics(op, tool, &prog.material));
     // Nominal radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
     let nominal_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
@@ -1634,6 +1645,7 @@ fn evaluate_milling_op(
         _ => match kind {
             "slot" | "keyway" => tdia,
             "face_mill" => tdia * 0.65,
+            "thread_mill" => tm_phys.map_or((tdia * 0.12).max(0.3), |p| p.ae_mm),
             "profile_outside" => {
                 let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
                 eff_ae
@@ -1692,10 +1704,14 @@ fn evaluate_milling_op(
     };
 
     let mut doc_gauge: Option<ParamGauge> = None;
-    let mut ap_mm = q_val(op.fields.get("step_down"), &[Dimension::Length])
-        .map(|sd| cut_span_z.map_or(sd, |span| sd.min(span)))
-        .or_else(|| q_val(op.fields.get("size"), &[Dimension::Length]))
-        .unwrap_or_else(|| if is_hole_op { tdia * 0.5 } else { (tdia * 0.25).min(2.0) });
+    let mut ap_mm = if let Some(p) = tm_phys {
+        p.ap_mm
+    } else {
+        q_val(op.fields.get("step_down"), &[Dimension::Length])
+            .map(|sd| cut_span_z.map_or(sd, |span| sd.min(span)))
+            .or_else(|| q_val(op.fields.get("size"), &[Dimension::Length]))
+            .unwrap_or_else(|| if is_hole_op { tdia * 0.5 } else { (tdia * 0.25).min(2.0) })
+    };
 
     if let Some(dk) = doc_key {
         if let Some(raw_val) = q_val(op.fields.get(dk), &[Dimension::Length]) {
@@ -1816,6 +1832,9 @@ fn evaluate_milling_op(
         let (d_eff, l_eff) = if kind == "face_mill" {
             // Rigid shell arbor
             ((tdia * 0.55).max(22.0), (stickout_mm * 0.65).min(35.0))
+        } else if let Some(p) = tm_phys {
+            // Thread mill relieved neck core diameter
+            (p.effective_neck_dia_mm, stickout_mm)
         } else {
             // Fluted endmill core is ~0.80 * D
             (tdia * 0.80, stickout_mm)

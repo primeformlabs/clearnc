@@ -1786,8 +1786,11 @@ pub fn milling_chip_load_bounds_for_envelope(
 ) -> MillingChipLoadBounds {
     let d = tdia_mm.max(1.0);
     let is_face_mill = op_kind == "face_mill" || tool_type == "face_mill";
+    let is_thread_mill = op_kind == "thread_mill" || tool_type == "thread_mill";
 
-    let (opt_min, opt_max) = if is_face_mill {
+    let (opt_min, opt_max) = if is_thread_mill {
+        crate::thread_mill::thread_mill_fz_window(env.name, d)
+    } else if is_face_mill {
         // Indexable face mills are governed by insert edge geometry, not cutter body diameter.
         match env.name {
             "Aluminum Alloy"

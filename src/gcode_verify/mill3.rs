@@ -2693,6 +2693,8 @@ fn replay_and_verify_mill_setup(
                 }
             } else if matches!(tool_type, "twist_drill" | "spot_drill") {
                 "drill"
+            } else if tool_type == "thread_mill" {
+                "thread_mill"
             } else if tool_type == "face_mill" {
                 "face_mill"
             } else {
