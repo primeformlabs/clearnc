@@ -346,30 +346,146 @@ pub fn open_pocket_signed_dist(
     }
 
     // General contour (rounded rect, rotated rect, polygon, circle):
-    // Build open-extended world polygon by shifting boundary vertices that sit on/beyond an open face.
+    // Classify edges as open ONLY when BOTH endpoints lie on/beyond the same open stock face,
+    // and extrude ONLY open edges outward into open air so every closed or sloped wall edge
+    // remains 100% geometrically intact (never distorting diagonal walls).
     let raw_poly = contour_to_polygon(cont)?;
-    if raw_poly.len() < 3 {
+    let mut world_poly: Vec<(f64, f64)> = raw_poly
+        .into_iter()
+        .map(|(lx, ly)| tf.apply_xy(lx, ly))
+        .collect();
+    if world_poly.len() > 2 {
+        let first = world_poly[0];
+        if let Some(&last) = world_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                world_poly.pop();
+            }
+        }
+    }
+    let n = world_poly.len();
+    if n < 3 {
         return signed_dist_contour(world_pt, cont, tf);
     }
-    let ext_poly: Vec<(f64, f64)> = raw_poly
-        .into_iter()
-        .map(|(lx, ly)| {
-            let (mut wx, mut wy) = tf.apply_xy(lx, ly);
-            if open.neg_x && wx <= stock.x_min + OPEN_FACE_TOL_MM {
-                wx = stock.x_min - ext;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OpenFace {
+        None,
+        NegX,
+        PosX,
+        NegY,
+        PosY,
+    }
+
+    let mut edge_faces = Vec::with_capacity(n);
+    let mut any_open_edge = false;
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let face = if open.neg_x
+            && a.0 <= stock.x_min + OPEN_FACE_TOL_MM
+            && b.0 <= stock.x_min + OPEN_FACE_TOL_MM
+        {
+            OpenFace::NegX
+        } else if open.pos_x
+            && a.0 >= stock.x_max - OPEN_FACE_TOL_MM
+            && b.0 >= stock.x_max - OPEN_FACE_TOL_MM
+        {
+            OpenFace::PosX
+        } else if open.neg_y
+            && a.1 <= stock.y_min + OPEN_FACE_TOL_MM
+            && b.1 <= stock.y_min + OPEN_FACE_TOL_MM
+        {
+            OpenFace::NegY
+        } else if open.pos_y
+            && a.1 >= stock.y_max - OPEN_FACE_TOL_MM
+            && b.1 >= stock.y_max - OPEN_FACE_TOL_MM
+        {
+            OpenFace::PosY
+        } else {
+            OpenFace::None
+        };
+        if face != OpenFace::None {
+            any_open_edge = true;
+        }
+        edge_faces.push(face);
+    }
+    if !any_open_edge {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
+
+    let project_face = |p: (f64, f64), f: OpenFace| -> (f64, f64) {
+        match f {
+            OpenFace::NegX => (p.0.min(stock.x_min) - ext, p.1),
+            OpenFace::PosX => (p.0.max(stock.x_max) + ext, p.1),
+            OpenFace::NegY => (p.0, p.1.min(stock.y_min) - ext),
+            OpenFace::PosY => (p.0, p.1.max(stock.y_max) + ext),
+            OpenFace::None => p,
+        }
+    };
+
+    let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    let mut push_dedup = |p: (f64, f64)| {
+        if ext_poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6)
+        {
+            ext_poly.push(p);
+        }
+    };
+
+    for i in 0..n {
+        let v = world_poly[i];
+        let prev_f = edge_faces[(i + n - 1) % n];
+        let next_f = edge_faces[i];
+        match (prev_f, next_f) {
+            (OpenFace::None, OpenFace::None) => {
+                push_dedup(v);
             }
-            if open.pos_x && wx >= stock.x_max - OPEN_FACE_TOL_MM {
-                wx = stock.x_max + ext;
+            (OpenFace::None, f) => {
+                // Closed edge ends at exact `v`, then steps outward into air on face `f`
+                push_dedup(v);
+                push_dedup(project_face(v, f));
             }
-            if open.neg_y && wy <= stock.y_min + OPEN_FACE_TOL_MM {
-                wy = stock.y_min - ext;
+            (f, OpenFace::None) => {
+                // Open edge on face `f` returns to exact `v` where closed edge starts
+                push_dedup(project_face(v, f));
+                push_dedup(v);
             }
-            if open.pos_y && wy >= stock.y_max - OPEN_FACE_TOL_MM {
-                wy = stock.y_max + ext;
+            (f1, f2) if f1 == f2 => {
+                push_dedup(project_face(v, f1));
             }
-            (wx, wy)
-        })
-        .collect();
+            (f1, f2) => {
+                let p1 = project_face(v, f1);
+                let corner = project_face(p1, f2);
+                // If orthogonal faces (e.g. NegY + PosX), collapse cleanly to extruded corner;
+                // if opposite faces on a degenerate sliver, emit both endpoints.
+                let is_opposite = matches!(
+                    (f1, f2),
+                    (OpenFace::NegX, OpenFace::PosX)
+                        | (OpenFace::PosX, OpenFace::NegX)
+                        | (OpenFace::NegY, OpenFace::PosY)
+                        | (OpenFace::PosY, OpenFace::NegY)
+                );
+                if is_opposite {
+                    push_dedup(p1);
+                    push_dedup(project_face(v, f2));
+                } else {
+                    push_dedup(corner);
+                }
+            }
+        }
+    }
+    if ext_poly.len() > 2 {
+        let first = ext_poly[0];
+        if let Some(&last) = ext_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                ext_poly.pop();
+            }
+        }
+    }
+    if ext_poly.len() < 3 {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
     Some(signed_dist_poly_world(world_pt, &ext_poly))
 }
 
@@ -1793,7 +1909,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     // =========================================================================
     if open_edges.any() {
         if let Some(st) = stock {
-            compile_open_pocket_levels(
+            if compile_open_pocket_levels(
                 op,
                 cont,
                 island_contours,
@@ -1818,8 +1934,9 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
                 &cad_islands,
                 base,
                 moves,
-            );
-            return true;
+            ) {
+                return true;
+            }
         }
     }
 
@@ -1926,15 +2043,17 @@ fn compile_open_pocket_levels(
     cad_islands: &[serde_json::Value],
     base: &Move,
     moves: &mut Vec<Move>,
-) {
+) -> bool {
     let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, &op.transform) else {
-        return;
+        return false;
     };
     let lead_out_margin = tr + 2.0;
 
-    // Pick primary open entry face (prefer ±X over ±Y so vise jaws on ±Y stay clear)
-    let (n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_air_pt) = if open.pos_x {
-        let s0 = 0.0; // at stock.x_max + tr -> cutter edge just kisses stock.x_max
+    // Build candidate entry-face configurations (prefer ±X over ±Y so vise jaws on ±Y stay clear)
+    // and select the first face with a strictly valid outside-stock open-air entry point
+    // (critical for non-rectangular / sloped-wall open polygons where a bbox corner may cross a wall).
+    let mut candidates: Vec<((f64, f64), (f64, f64), f64, f64, f64, f64, (f64, f64))> = Vec::new();
+    if open.pos_x {
         let x_wall_min = if open.neg_x {
             stock.x_min - tr - 1.0
         } else {
@@ -1951,19 +2070,18 @@ fn compile_open_pocket_levels(
         } else {
             by1 - region.keep
         };
-        // n_dir = (-1, 0); for climb, t_dir = (0, -1), so t runs from -y_hi to -y_lo
         let (t0, t1) = if climb { (-y_hi, -y_lo) } else { (y_lo, y_hi) };
-        let entry_y = if climb { y_hi } else { y_lo };
-        (
+        candidates.push((
             (-1.0, 0.0),
             (stock.x_max + tr, 0.0),
-            s0,
+            0.0,
             s_end,
             t0,
             t1,
-            (stock.x_max + lead_out_margin, entry_y),
-        )
-    } else if open.neg_x {
+            (stock.x_max + lead_out_margin, 0.0),
+        ));
+    }
+    if open.neg_x {
         let x_wall_max = if open.pos_x {
             stock.x_max + tr + 1.0
         } else {
@@ -1980,19 +2098,18 @@ fn compile_open_pocket_levels(
         } else {
             by1 - region.keep
         };
-        // n_dir = (+1, 0); for climb, t_dir = (0, +1), so t runs from y_lo to y_hi
         let (t0, t1) = if climb { (y_lo, y_hi) } else { (-y_hi, -y_lo) };
-        let entry_y = if climb { y_lo } else { y_hi };
-        (
+        candidates.push((
             (1.0, 0.0),
             (stock.x_min - tr, 0.0),
             0.0,
             s_end,
             t0,
             t1,
-            (stock.x_min - lead_out_margin, entry_y),
-        )
-    } else if open.pos_y {
+            (stock.x_min - lead_out_margin, 0.0),
+        ));
+    }
+    if open.pos_y {
         let y_wall_min = if open.neg_y {
             stock.y_min - tr - 1.0
         } else {
@@ -2009,20 +2126,18 @@ fn compile_open_pocket_levels(
         } else {
             bx1 - region.keep
         };
-        // n_dir = (0, -1); for climb, t_dir = (+1, 0), so t runs from x_lo to x_hi
         let (t0, t1) = if climb { (x_lo, x_hi) } else { (-x_hi, -x_lo) };
-        let entry_x = if climb { x_lo } else { x_hi };
-        (
+        candidates.push((
             (0.0, -1.0),
             (0.0, stock.y_max + tr),
             0.0,
             s_end,
             t0,
             t1,
-            (entry_x, stock.y_max + lead_out_margin),
-        )
-    } else {
-        // open.neg_y
+            (0.0, stock.y_max + lead_out_margin),
+        ));
+    }
+    if open.neg_y {
         let y_wall_max = if open.pos_y {
             stock.y_max + tr + 1.0
         } else {
@@ -2039,18 +2154,40 @@ fn compile_open_pocket_levels(
         } else {
             bx1 - region.keep
         };
-        // n_dir = (0, +1); for climb, t_dir = (-1, 0), so t runs from -x_hi to -x_lo
         let (t0, t1) = if climb { (-x_hi, -x_lo) } else { (x_lo, x_hi) };
-        let entry_x = if climb { x_hi } else { x_lo };
-        (
+        candidates.push((
             (0.0, 1.0),
             (0.0, stock.y_min - tr),
             0.0,
             s_end,
             t0,
             t1,
-            (entry_x, stock.y_min - lead_out_margin),
-        )
+            (0.0, stock.y_min - lead_out_margin),
+        ));
+    }
+
+    let mut chosen = None;
+    for (n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_origin) in candidates {
+        let t_dir = if climb {
+            (-n_dir.1, n_dir.0)
+        } else {
+            (n_dir.1, -n_dir.0)
+        };
+        let spans = valid_scan_intervals(region, entry_origin, t_dir, t_min, t_max, 0.5);
+        if let Some(&(ta, tb)) = spans.first() {
+            let t_pick = (ta + 0.25).min(0.5 * (ta + tb));
+            let cand_pt = (
+                entry_origin.0 + t_dir.0 * t_pick,
+                entry_origin.1 + t_dir.1 * t_pick,
+            );
+            if region.is_valid(cand_pt) {
+                chosen = Some((n_dir, origin_ref, s_start, s_end, t_min, t_max, cand_pt));
+                break;
+            }
+        }
+    }
+    let Some((n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_air_pt)) = chosen else {
+        return false;
     };
 
     // Precompute island finish loops if islands exist
@@ -2191,6 +2328,7 @@ fn compile_open_pocket_levels(
         });
         z_cur = z_next;
     }
+    true
 }
 
 /// Compile a narrow straight slot using fast center-out trochoidal peeling with floor micro-lift
