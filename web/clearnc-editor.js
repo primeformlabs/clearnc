@@ -11,17 +11,17 @@ import {
   escapeHtml,
   renderHighlightedClearNC,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.18.12';
+} from './clearnc-highlighter.js?v=0.18.13';
 import {
   findOperationSchema,
-} from './clearnc-schema.js?v=0.18.12';
+} from './clearnc-schema.js?v=0.18.13';
 import {
   analyzeCursorScope,
   getCompletionsAtCaret,
   extractDefinitions,
   resolveDefinitionAtOffset,
   resolveHoverInfo,
-} from './clearnc-context.js?v=0.18.12';
+} from './clearnc-context.js?v=0.18.13';
 
 const LINE_HEIGHT = 21;
 const PAD_TOP = 12;

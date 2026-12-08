@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.12" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.13" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.12</span>
+        <span class="brand-tag">v0.18.13</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.12
+            Release Notes &middot; ClearNC v0.18.13
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 34 of 34 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 35 of 35 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.18.12 (LATEST): Lean 4 Formal Proofs, Safety Fixes & Studio 3D Referencing Polish ===== -->
-          <article id="v0.18.12" class="release-entry latest" data-categories="gcode sim 5axis">
+          <!-- ===== v0.18.13 (LATEST): Shop-Floor Slot Safety, Trochoidal Peeling, Concave-Arc Feed Scaling & Studio -Z Arc Fix ===== -->
+          <article id="v0.18.13" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.13" target="_blank" rel="noopener noreferrer">v0.18.13</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Milling Safety &amp; Studio Export Fix</span>
+                  <h2>Trochoidal Slot Peeling, Pilot-Hole Snapping, Concave-Arc Feed Scaling &amp; Studio <code>-Z</code> Arc Fix</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Studio Flipped-Setup (<code>-Z</code>) Arc Direction Safety:</strong> Aligned Studio WebAssembly post-processor defaults with the CLI so flipped <code>-Z</code> setups never invert 90&deg; exterior corner and lead-in arcs into 270&deg; workpiece-crashing sweeps.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Exact Pocket Entry Centering, Pilot-Hole Snapping &amp; Nearest-Point Linking:</strong> Fixed closed-contour centroid double-counting that shifted helical pocket entries off-center, snapped pocket entry directly onto pre-drilled pilot holes, and linked exits to the nearest ring point instead of plowing straight across uncut stock.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Center-Out Trochoidal Slot Peeling &amp; Concave-Arc Feed Scaling:</strong> Added automatic low-engagement (&le;25% D) center-out climb trochoidal peeling for narrow slots in work-hardening alloys (stainless steel and titanium), automatic full-slot opening-pass feed derating on general pockets, and inverse-radius feedrate scaling on tight internal concave arcs.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Peak Full-Slot Load &amp; Health + Slender-Tool Validation:</strong> Load &amp; Health now evaluates closed pockets at their true 100% opening-pass engagement, couples step-down limits with full-slotting and L/D stickout across pockets and slots, and flags slender high-L/D and small 4-flute chip-packing risks in stainless steel and titanium.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.12: Lean 4 Formal Proofs, Safety Fixes & Studio 3D Referencing Polish ===== -->
+          <article id="v0.18.12" class="release-entry" data-categories="gcode sim 5axis">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.12" target="_blank" rel="noopener noreferrer">v0.18.12</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -139,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Formal Verification &amp; Studio Referencing Polish</span>
+                  <span class="release-kicker">Formal Verification &amp; Studio Referencing Polish</span>
                   <h2>Lean 4 Machining Proofs, Formal-Audit Safety Fixes &amp; 3D Referencing Polish</h2>
                 </div>
               </div>
@@ -1513,7 +1542,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.12 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.13 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1528,6 +1557,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.12"></script>
+  <script src="./landing.js?v=0.18.13"></script>
 </body>
 </html>
