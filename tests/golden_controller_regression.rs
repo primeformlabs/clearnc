@@ -38,9 +38,10 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xe982fbdc26f32f9f, 915),
         ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xf085d0171322844d, 919),
         ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x942da2008f03ec2e, 930),
-        // Updated after pocket nearest-point linking & concave-arc feed scaling (audited, 0 collisions).
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x1534297f5a941b1e, 630),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x2fdd4ef65bdaf7f7, 631),
+        // Updated after PR #31 A/C trunnion rotary home fix (`G00 A0. B0. C0.` -> `G00 A0. C0.`,
+        // same line counts 630/631, audited: 0 collisions / 0 gouges).
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xbbf85ce69514dcba, 630),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xcfc64ea9d7800063, 631),
         ("manifold_5sided_mill5.cnc", "siemens_840d", 0x82ba945e3a7f6b48, 474),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
