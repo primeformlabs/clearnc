@@ -2111,6 +2111,14 @@ pub fn simulate_mill5_setup(
         });
     }
 
+    let referencing = Some(crate::simulate::build_mill5_referencing_plan(
+        exp_setup,
+        sm,
+        spec.stock_min,
+        spec.stock_max,
+        &fixture.fixture_type,
+    ));
+
     SetupSimulation {
         setup_index: sm.index,
         title: sm.title.clone(),
@@ -2141,6 +2149,7 @@ pub fn simulate_mill5_setup(
                 final_mesh: final_cad_mesh,
             }),
         }),
+        referencing,
     }
 }
 

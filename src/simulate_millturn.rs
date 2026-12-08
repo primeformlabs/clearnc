@@ -2578,6 +2578,15 @@ pub fn simulate_millturn_setup(
         clearance_sphere_rad_mm: r2(clearance_sphere_rad),
     };
 
+    let referencing = Some(crate::simulate::build_millturn_referencing_plan(
+        exp_setup,
+        sm,
+        stock_dia,
+        stock_min[2],
+        stock_max[2],
+        jaw_face_z,
+    ));
+
     SetupSimulation {
         setup_index: sm.index,
         title: sm.title.clone(),
@@ -2612,6 +2621,7 @@ pub fn simulate_millturn_setup(
                 final_mesh: final_cad_mesh,
             }),
         }),
+        referencing,
     }
 }
 

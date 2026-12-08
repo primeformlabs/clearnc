@@ -580,6 +580,60 @@ pub struct SimProfileOverlay {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TouchPointRef {
+    pub index: u8,
+    pub label: String,
+    pub xyz: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxisReference {
+    pub axis: String,
+    pub label: String,
+    pub chip: String,
+    pub phase: String,
+    pub method: String,
+    pub owner: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_span_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_tol_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_note: Option<String>,
+    #[serde(default)]
+    pub datum_tags: Vec<String>,
+    #[serde(default)]
+    pub touch_points: Vec<TouchPointRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_line: Option<[[f64; 3]; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub midpoint: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight_edge: Option<[[f64; 3]; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight_plane_z: Option<f64>,
+    pub active_from_segment: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupReferencingPlan {
+    pub work_offset: String,
+    pub pickup_mode: String,
+    pub has_preliminary_cut: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preliminary_cut_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locate_at_segment: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_cut_xy_note: Option<String>,
+    pub axes: Vec<AxisReference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupSimulation {
     pub setup_index: usize,
     pub title: String,
@@ -594,6 +648,8 @@ pub struct SetupSimulation {
     pub mill: Option<MillSimData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mill5: Option<crate::simulate_mill5::Mill5SimData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referencing: Option<SetupReferencingPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -951,6 +1007,7 @@ pub fn simulate_program_with_lathe_context(
     let mut all_collisions = Vec::new();
     let mut setups = Vec::new();
     let mut finished_mill: HashMap<usize, FinishedMillSetupGeom> = HashMap::new();
+    let mut published_mill_datums: HashMap<String, PublishedDatumGeom> = HashMap::new();
     let mut finished_lathe: HashMap<usize, (usize, FinishedLatheSetupState)> = HashMap::new();
     let lathe_machine = if prog.flavor == "lathe" {
         let ctrl_id = controller.unwrap_or("syntec_22ta");
@@ -1030,6 +1087,9 @@ pub fn simulate_program_with_lathe_context(
             setups.push(s);
         } else if prog.flavor == "mill_3axis" {
             let resolved_ori = mill_orientations.get(idx);
+            let setup_rot = resolved_ori
+                .map(|o| o.rot)
+                .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
             let (s, fin) = simulate_mill_setup(
                 prog,
                 exp_setup,
@@ -1037,11 +1097,13 @@ pub fn simulate_program_with_lathe_context(
                 &tools,
                 res,
                 &finished_mill,
+                &published_mill_datums,
                 resolved_ori,
                 vol_block.as_mut(),
                 &mut faced_by_face,
                 &mut all_collisions,
             );
+            collect_setup_published_datums(prog, exp_setup, setup_rot, &mut published_mill_datums);
             finished_mill.insert(sm.index, fin);
             setups.push(s);
         } else if prog.flavor == "mill_5axis" {
@@ -2413,6 +2475,19 @@ fn simulate_lathe_setup(
         Some(wp_mode.as_str().to_string())
     };
 
+    let referencing = Some(build_lathe_referencing_plan(
+        exp_setup,
+        sm,
+        &segments,
+        z_zero_mode,
+        stock_dia,
+        z_min,
+        z_max,
+        eff_jaw_face_z_opt,
+        eff_stick_out,
+        setup_face_alw,
+    ));
+
     (
         SetupSimulation {
             setup_index: sm.index,
@@ -2461,6 +2536,7 @@ fn simulate_lathe_setup(
             }),
             mill: None,
             mill5: None,
+            referencing,
         },
         finished_state,
     )
@@ -2489,6 +2565,7 @@ fn simulate_mill_setup(
     tools: &BTreeMap<String, SimToolInfo>,
     res: SimResolution,
     prev_finished: &HashMap<usize, FinishedMillSetupGeom>,
+    published_datums: &HashMap<String, PublishedDatumGeom>,
     resolved_ori: Option<&crate::motion::ResolvedSetupOrientation>,
     mut vol_block: Option<&mut crate::volumetric_mill3::VolumetricBlock3D>,
     faced_by_face: &mut [f64; 6],
@@ -2969,6 +3046,7 @@ fn simulate_mill_setup(
     let mut step_snapshots: Vec<MillStepSnapshot> = Vec::new();
     let mut cad_events: Vec<CadMillEvent> = Vec::new();
     let mut handoff_info: Option<SetupHandoffInfo> = None;
+    let mut locate_mv_meta: Option<serde_json::Value> = None;
     let mut reseat_at_segment: Option<usize> = None;
     let mut uses_vise_stop = false;
     let mut datum_markers: Vec<SimDatumMarker> = Vec::new();
@@ -3017,6 +3095,7 @@ fn simulate_mill_setup(
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
 
             if matches!(mv.op_kind.as_str(), "datum_pickup" | "locate_datum") && handoff_info.is_none() {
+                locate_mv_meta = Some(mv.meta.clone());
                 let checklist = mv
                     .meta
                     .get("checklist")
@@ -4088,6 +4167,27 @@ fn simulate_mill_setup(
         (None, None)
     };
 
+    let referencing = Some(build_mill_referencing_plan(
+        prog,
+        exp_setup,
+        sm,
+        &segments,
+        stock_min,
+        stock_max,
+        jaw_top_z,
+        parallels_top_z,
+        workholding_type.as_deref(),
+        inherited_outer.as_ref(),
+        vise_stop_x_mm,
+        subplate.as_ref(),
+        soft_jaw_contour.as_ref(),
+        soft_jaw_depth_mm,
+        handoff_info.as_ref(),
+        locate_mv_meta.as_ref(),
+        published_datums,
+        setup_rot,
+    ));
+
     let cad_model = CadMillModel {
         stock_form: cad_stock_form,
         stock_dia_mm: cad_stock_dia,
@@ -4143,6 +4243,7 @@ fn simulate_mill_setup(
             volumetric_mesh,
         }),
         mill5: None,
+        referencing,
     };
     (sim_out, fin_geom)
 }
@@ -4897,6 +4998,2744 @@ fn carve_shaped_capsule(
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// 4-AXIS SETUP REFERENCING PLAN BUILDERS (MILL3 / MILL5 / MILL-TURN / LATHE)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct PublishedDatumGeom {
+    src_rot: crate::motion::Mat3i,
+    cx: f64,
+    cy: f64,
+    bounds: Option<(f64, f64, f64, f64)>, // (min_x, max_x, min_y, max_y)
+}
+
+#[inline]
+fn r3(v: f64) -> f64 {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn fmt_signed3(v: f64) -> String {
+    let v = r3(v);
+    if v >= 0.0 {
+        format!("+{v:.3}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+fn fmt_compact_num(v: f64) -> String {
+    let v = r3(v);
+    if (v - v.round()).abs() < 1e-4 {
+        format!("{}", v.round() as i64)
+    } else if ((v * 10.0) - (v * 10.0).round()).abs() < 1e-4 {
+        format!("{v:.1}")
+    } else if ((v * 100.0) - (v * 100.0).round()).abs() < 1e-4 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+fn short_datum_chip(tag: &str, fallback: &str) -> String {
+    let clean = tag.trim();
+    if clean.is_empty() {
+        return fallback.to_string();
+    }
+    let stripped = clean
+        .strip_prefix("D_")
+        .or_else(|| clean.strip_prefix("d_"))
+        .or_else(|| clean.strip_prefix("DATUM_"))
+        .or_else(|| clean.strip_prefix("datum_"))
+        .unwrap_or(clean);
+    let parts: Vec<&str> = stripped.split('_').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return fallback.to_string();
+    }
+    let title = |w: &str| -> String {
+        let mut ch = w.chars();
+        match ch.next() {
+            Some(c) => {
+                let mut s = c.to_uppercase().to_string();
+                s.push_str(&ch.as_str().to_ascii_lowercase());
+                s
+            }
+            None => String::new(),
+        }
+    };
+    if parts.len() == 2 && parts[1].len() == 1 {
+        format!("{}-{}", title(parts[0]), parts[1].to_ascii_uppercase())
+    } else {
+        parts.into_iter().map(title).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn eval_tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
+    match v {
+        Some(EvalVal::Tuple(t)) if t.len() == 2 => Some((
+            t[0].as_qty().map(|q| q.value).unwrap_or(0.0),
+            t[1].as_qty().map(|q| q.value).unwrap_or(0.0),
+        )),
+        _ => None,
+    }
+}
+
+fn contour_center_and_bounds_xy(
+    cont: &crate::expander::EvaluatedContour,
+    tr: &crate::expander::Transform2D,
+) -> (Option<(f64, f64)>, Option<(f64, f64, f64, f64)>) {
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = eval_tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let center = tr.apply_xy(cx, cy);
+            if let Some((w, h)) = eval_tuple_xy(it.fields.get("size")) {
+                let hw = w.abs() * 0.5;
+                let hh = h.abs() * 0.5;
+                let pts = [
+                    tr.apply_xy(cx - hw, cy - hh),
+                    tr.apply_xy(cx + hw, cy - hh),
+                    tr.apply_xy(cx + hw, cy + hh),
+                    tr.apply_xy(cx - hw, cy + hh),
+                ];
+                let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                return (Some(center), Some((min_x, max_x, min_y, max_y)));
+            }
+            return (Some(center), None);
+        } else if it.kind == "circle" {
+            let (cx, cy) = eval_tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (tx, ty) = tr.apply_xy(cx, cy);
+            let r_opt = q_val(it.fields.get("dia"), &[Dimension::Length, Dimension::Diameter])
+                .map(|d| d.abs() * 0.5)
+                .or_else(|| q_val(it.fields.get("rad"), &[Dimension::Length]).map(f64::abs));
+            let bnds = r_opt.map(|r| (tx - r, tx + r, ty - r, ty + r));
+            return (Some((tx, ty)), bnds);
+        } else if it.kind == "polygon" {
+            if let Some(v) = it.fields.get("points") {
+                let verts = parse_eval_vertices(Some(v), it.fields.get("bulges"));
+                if !verts.is_empty() {
+                    let poly = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                    if !poly.is_empty() {
+                        let tpoly: Vec<(f64, f64)> =
+                            poly.into_iter().map(|p| tr.apply_xy(p.0, p.1)).collect();
+                        if let Some((min_x, min_y, max_x, max_y)) = polygon_bounds(&tpoly) {
+                            let cx = (min_x + max_x) * 0.5;
+                            let cy = (min_y + max_y) * 0.5;
+                            return (Some((cx, cy)), Some((min_x, max_x, min_y, max_y)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn collect_setup_published_datums(
+    prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+    setup_rot: crate::motion::Mat3i,
+    published: &mut HashMap<String, PublishedDatumGeom>,
+) {
+    for st in &exp_setup.steps {
+        for op in &st.ops {
+            let mut pub_tags: Vec<String> = Vec::new();
+            if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
+                if !dtag.is_empty() {
+                    pub_tags.push(dtag.to_string());
+                }
+            }
+            if let Some(EvalVal::List(tags)) = op.fields.get("datum_tags") {
+                for tv in tags {
+                    if let Some(ts) = tv.as_str() {
+                        if !ts.is_empty() {
+                            pub_tags.push(ts.to_string());
+                        }
+                    }
+                }
+            }
+            if pub_tags.is_empty() {
+                continue;
+            }
+            let (xy, bounds) = if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+                let p1 = op.transform.apply_xy(start.0, start.1);
+                let p2 = op.transform.apply_xy(end.0, end.1);
+                (
+                    ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5),
+                    Some((p1.0.min(p2.0), p1.0.max(p2.0), p1.1.min(p2.1), p1.1.max(p2.1))),
+                )
+            } else {
+                let cont_opt = op
+                    .fields
+                    .get("boundary")
+                    .or_else(|| op.fields.get("contour"))
+                    .and_then(EvalVal::as_str)
+                    .and_then(|n| prog.contours.get(n));
+                let (cxy, bnds) = cont_opt
+                    .map(|c| contour_center_and_bounds_xy(c, &op.transform))
+                    .unwrap_or((None, None));
+                let pt_xy = cxy.or_else(|| {
+                    if let Some(EvalVal::List(pts)) = op.fields.get("at") {
+                        pts.first().and_then(|v| eval_tuple_xy(Some(v))).map(|(x, y)| op.transform.apply_xy(x, y))
+                    } else {
+                        eval_tuple_xy(op.fields.get("at")).map(|(x, y)| op.transform.apply_xy(x, y))
+                    }
+                });
+                (pt_xy.unwrap_or((0.0, 0.0)), bnds)
+            };
+            for tag in pub_tags {
+                published.insert(
+                    tag,
+                    PublishedDatumGeom {
+                        src_rot: setup_rot,
+                        cx: xy.0,
+                        cy: xy.1,
+                        bounds,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn cad_contour_bounds(c: &CadContour2D) -> Option<(f64, f64, f64, f64)> {
+    match c {
+        CadContour2D::Rect { cx, cy, w, h, .. } => {
+            Some((cx - w * 0.5, cx + w * 0.5, cy - h * 0.5, cy + h * 0.5))
+        }
+        CadContour2D::Circle { cx, cy, dia } => {
+            let r = dia * 0.5;
+            Some((cx - r, cx + r, cy - r, cy + r))
+        }
+        CadContour2D::Polygon { pts } => {
+            if pts.is_empty() {
+                return None;
+            }
+            let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            Some((min_x, max_x, min_y, max_y))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mill_referencing_plan(
+    _prog: &ExpandedProgram,
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    segments: &[SimSegment],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    jaw_top_z: Option<f64>,
+    parallels_top_z: Option<f64>,
+    workholding_type: Option<&str>,
+    inherited_outer: Option<&CadContour2D>,
+    vise_stop_x_mm: Option<f64>,
+    subplate: Option<&SimSubplate>,
+    soft_jaw_contour: Option<&CadContour2D>,
+    soft_jaw_depth_mm: Option<f64>,
+    handoff_info: Option<&SetupHandoffInfo>,
+    locate_mv_meta: Option<&serde_json::Value>,
+    published_datums: &HashMap<String, PublishedDatumGeom>,
+    setup_rot: crate::motion::Mat3i,
+) -> SetupReferencingPlan {
+    // Check if setup declares locate_datum / datum_pickup
+    let locate_op = exp_setup.steps.iter().find_map(|st| {
+        st.ops
+            .iter()
+            .find(|op| matches!(op.kind.as_str(), "locate_datum" | "datum_pickup"))
+    });
+
+    let work_offset = locate_mv_meta
+        .and_then(|m| m["work_offset"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            locate_op.and_then(|op| {
+                op.fields
+                    .get("work_offset")
+                    .and_then(EvalVal::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .or_else(|| handoff_info.map(|h| h.work_offset.as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or(&sm.work_offset)
+        .to_string();
+
+    let stock_w = r3(stock_max[0] - stock_min[0]);
+    let stock_d = r3(stock_max[1] - stock_min[1]);
+    let stock_h = r3(stock_max[2] - stock_min[2]);
+    let z_top = r3(stock_max[2]);
+    let outer_bnds = soft_jaw_contour
+        .and_then(cad_contour_bounds)
+        .or_else(|| inherited_outer.and_then(cad_contour_bounds));
+
+    // =========================================================================
+    // PATH 1: No locate_datum / datum_pickup (Op 1 or pure fixture setup)
+    // =========================================================================
+    if locate_op.is_none() && locate_mv_meta.is_none() {
+        let is_fixture_wh = matches!(workholding_type, Some("soft_jaws" | "dowel_subplate"));
+        let pickup_mode = if is_fixture_wh {
+            "fixture".to_string()
+        } else {
+            "setup_datum".to_string()
+        };
+        let x_zero = exp_setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_ascii_lowercase();
+        let y_zero = exp_setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_ascii_lowercase();
+        let z_zero = exp_setup
+            .datum
+            .get("z_zero")
+            .or_else(|| exp_setup.datum.get("z0"))
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_top")
+            .to_ascii_lowercase();
+
+        let z_ref = if z_zero.contains("finished") || z_zero == "top_of_part" {
+            0.0
+        } else {
+            z_top
+        };
+
+        let mut axes = Vec::with_capacity(4);
+
+        // 1. ROT axis
+        let rot_axis = match workholding_type {
+            Some("soft_jaws") => {
+                let (rx0, rx1, _, ry1) =
+                    outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+                AxisReference {
+                    axis: "rot".into(),
+                    label: "Rotation (θ)".into(),
+                    chip: "Soft Jaws".into(),
+                    phase: "pre_cut".into(),
+                    method: "soft_jaw_pocket".into(),
+                    owner: "fixture".into(),
+                    summary: "Workpiece seated in machined soft-jaw pocket (θ locked)".into(),
+                    formula: Some(format!("Machined soft-jaw pocket · Y = {} rear wall", fmt_signed3(ry1))),
+                    check_span_mm: Some(r3(rx1 - rx0)),
+                    check_tol_mm: None,
+                    check_note: None,
+                    datum_tags: Vec::new(),
+                    touch_points: Vec::new(),
+                    span_line: None,
+                    midpoint: None,
+                    highlight_edge: Some([[r3(rx0), r3(ry1), 0.0], [r3(rx1), r3(ry1), 0.0]]),
+                    highlight_plane_z: None,
+                    active_from_segment: 0,
+                }
+            }
+            Some("dowel_subplate") => {
+                let (edge, span, formula, summary, tps) = if let Some(sp) = subplate {
+                    if sp.pins.len() >= 2 {
+                        let p0 = &sp.pins[0];
+                        let p1 = &sp.pins[1];
+                        let d = r3((p1.x - p0.x).hypot(p1.y - p0.y));
+                        let e = [[r3(p0.x), r3(p0.y), r3(p0.z_top)], [r3(p1.x), r3(p1.y), r3(p1.z_top)]];
+                        (
+                            Some(e),
+                            Some(d),
+                            Some(format!(
+                                "{} ({:.3}, {:.3}) -> {} ({:.3}, {:.3}) · span {:.3}mm",
+                                p0.name, r3(p0.x), r3(p0.y), p1.name, r3(p1.x), r3(p1.y), d
+                            )),
+                            format!(
+                                "Subplate dowel pins {} & {} lock rotation (span {:.3}mm)",
+                                p0.name, p1.name, d
+                            ),
+                            vec![
+                                TouchPointRef {
+                                    index: 1,
+                                    label: format!("{} ({:.2}, {:.2})", p0.name, p0.x, p0.y),
+                                    xyz: [r3(p0.x), r3(p0.y), r3(p0.z_top)],
+                                    normal: [0.0, 0.0, 1.0],
+                                },
+                                TouchPointRef {
+                                    index: 2,
+                                    label: format!("{} ({:.2}, {:.2})", p1.name, p1.x, p1.y),
+                                    xyz: [r3(p1.x), r3(p1.y), r3(p1.z_top)],
+                                    normal: [0.0, 0.0, 1.0],
+                                },
+                            ],
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            None,
+                            "Subplate dowel pins lock part rotation (θ)".to_string(),
+                            Vec::new(),
+                        )
+                    }
+                } else {
+                    (
+                        None,
+                        None,
+                        None,
+                        "Subplate dowel pins lock part rotation (θ)".to_string(),
+                        Vec::new(),
+                    )
+                };
+                AxisReference {
+                    axis: "rot".into(),
+                    label: "Rotation (θ)".into(),
+                    chip: "Dowel Pins".into(),
+                    phase: "pre_cut".into(),
+                    method: "dowel_pins".into(),
+                    owner: "fixture".into(),
+                    summary,
+                    formula,
+                    check_span_mm: span,
+                    check_tol_mm: None,
+                    check_note: None,
+                    datum_tags: Vec::new(),
+                    touch_points: tps,
+                    span_line: edge,
+                    midpoint: None,
+                    highlight_edge: edge,
+                    highlight_plane_z: None,
+                    active_from_segment: 0,
+                }
+            }
+            Some("vise") | None => {
+                let (rx0, rx1, _, ry1) =
+                    outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+                let edge_z = if stock_min[2] <= 0.0 && stock_max[2] >= 0.0 {
+                    0.0
+                } else {
+                    z_top
+                };
+                AxisReference {
+                    axis: "rot".into(),
+                    label: "Rotation (θ)".into(),
+                    chip: "Fixed Jaw".into(),
+                    phase: "pre_cut".into(),
+                    method: "fixed_jaw".into(),
+                    owner: "fixture".into(),
+                    summary: "Stock +Y rear face seated flat against fixed vise jaw".into(),
+                    formula: Some(format!("Y = {} rear wall ∥ machine X-axis", fmt_signed3(ry1))),
+                    check_span_mm: Some(r3(rx1 - rx0)),
+                    check_tol_mm: None,
+                    check_note: None,
+                    datum_tags: Vec::new(),
+                    touch_points: Vec::new(),
+                    span_line: None,
+                    midpoint: None,
+                    highlight_edge: Some([[r3(rx0), r3(ry1), edge_z], [r3(rx1), r3(ry1), edge_z]]),
+                    highlight_plane_z: None,
+                    active_from_segment: 0,
+                }
+            }
+            _ => {
+                let edge_z = if stock_min[2] <= 0.0 && stock_max[2] >= 0.0 {
+                    0.0
+                } else {
+                    z_top
+                };
+                AxisReference {
+                    axis: "rot".into(),
+                    label: "Rotation (θ)".into(),
+                    chip: "Parallel Align".into(),
+                    phase: "pre_cut".into(),
+                    method: "fixture_alignment".into(),
+                    owner: "operator".into(),
+                    summary: "Tram rear stock edge parallel to machine X-axis before clamping".into(),
+                    formula: Some(format!("Indicate Y = {} wall ∥ X-axis", fmt_signed3(stock_max[1]))),
+                    check_span_mm: Some(stock_w),
+                    check_tol_mm: None,
+                    check_note: None,
+                    datum_tags: Vec::new(),
+                    touch_points: Vec::new(),
+                    span_line: None,
+                    midpoint: None,
+                    highlight_edge: Some([
+                        [r3(stock_min[0]), r3(stock_max[1]), edge_z],
+                        [r3(stock_max[0]), r3(stock_max[1]), edge_z],
+                    ]),
+                    highlight_plane_z: None,
+                    active_from_segment: 0,
+                }
+            }
+        };
+        axes.push(rot_axis);
+
+        // 2. Z axis
+        let z_axis = if let Some(pz) = parallels_top_z.filter(|z| *z < -1e-3) {
+            let h = r3(pz.abs());
+            let dim_x = r3(stock_max[0] + 4.0);
+            AxisReference {
+                axis: "z".into(),
+                label: "Z0 (Height)".into(),
+                chip: format!("Parallels +{}", fmt_compact_num(h)),
+                phase: "pre_cut".into(),
+                method: "parallels".into(),
+                owner: "operator".into(),
+                summary: format!(
+                    "Touch vise parallels top (-{h:.3}mm) and offset +{h:.3}mm -> {work_offset} Z0"
+                ),
+                formula: Some(format!("Parallels (-{h:.3}) + {h:.3}mm = {work_offset} Z0")),
+                check_span_mm: Some(h),
+                check_tol_mm: None,
+                check_note: Some(format!("Parallels plane at Z = -{h:.3} mm")),
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: Some([[dim_x, 0.0, r3(-h)], [dim_x, 0.0, 0.0]]),
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: Some(r3(-h)),
+                active_from_segment: 0,
+            }
+        } else if workholding_type == Some("soft_jaws") {
+            let step_z = r3(stock_min[2]);
+            let step_h = r3(step_z.abs());
+            let dim_x = r3(stock_max[0] + 4.0);
+            let depth_note = soft_jaw_depth_mm.map(|d| format!("Soft-jaw pocket depth {d:.2} mm"));
+            AxisReference {
+                axis: "z".into(),
+                label: "Z0 (Height)".into(),
+                chip: "Soft Jaw Floor".into(),
+                phase: "pre_cut".into(),
+                method: "soft_jaw_pocket".into(),
+                owner: "fixture".into(),
+                summary: format!(
+                    "Workpiece seated on machined soft-jaw floor (Z={step_z:.3}); {work_offset} Z0 = top face"
+                ),
+                formula: Some(format!("Jaw step ({step_z:.3}) + {step_h:.3}mm = {work_offset} Z0")),
+                check_span_mm: (step_h > 1e-3).then_some(step_h),
+                check_tol_mm: None,
+                check_note: depth_note,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: (step_z < -1e-3).then_some([[dim_x, 0.0, step_z], [dim_x, 0.0, 0.0]]),
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: Some(z_ref),
+                active_from_segment: 0,
+            }
+        } else if workholding_type == Some("dowel_subplate") {
+            let sp_z = subplate.map(|s| r3(s.z_top)).unwrap_or(r3(stock_min[2]));
+            let sp_h = r3(sp_z.abs());
+            let dim_x = r3(stock_max[0] + 4.0);
+            AxisReference {
+                axis: "z".into(),
+                label: "Z0 (Height)".into(),
+                chip: "Subplate Z".into(),
+                phase: "pre_cut".into(),
+                method: "dowel_pins".into(),
+                owner: "fixture".into(),
+                summary: format!(
+                    "Workpiece seated on dowel subplate top (Z={sp_z:.3}); {work_offset} Z0 = top face"
+                ),
+                formula: Some(format!("Subplate ({sp_z:.3}) + {sp_h:.3}mm = {work_offset} Z0")),
+                check_span_mm: (sp_h > 1e-3).then_some(sp_h),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: (sp_z < -1e-3).then_some([[dim_x, 0.0, sp_z], [dim_x, 0.0, 0.0]]),
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: Some(sp_z),
+                active_from_segment: 0,
+            }
+        } else {
+            let (method, chip, plane_z, summary) = if z_zero.contains("finished") {
+                (
+                    "finished_top_face",
+                    "Finished Top",
+                    0.0,
+                    format!("Touch finished top face (Z=0.000) to set {work_offset} Z0"),
+                )
+            } else if z_zero.contains("bottom") {
+                let zb = r3(stock_min[2]);
+                (
+                    "stock_bottom",
+                    "Stock Bottom",
+                    zb,
+                    format!("Reference stock bottom face (Z={zb:.3}) for {work_offset} Z0"),
+                )
+            } else {
+                (
+                    "stock_top",
+                    "Stock Top",
+                    z_top,
+                    format!("Touch top of raw stock (Z={z_top:.3}) to set {work_offset} Z0"),
+                )
+            };
+            AxisReference {
+                axis: "z".into(),
+                label: "Z0 (Height)".into(),
+                chip: chip.into(),
+                phase: "pre_cut".into(),
+                method: method.into(),
+                owner: "operator".into(),
+                summary,
+                formula: Some(format!("{work_offset} Z0 = {plane_z:.3} mm (stock H = {stock_h:.3} mm)")),
+                check_span_mm: Some(stock_h),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: Some(plane_z),
+                active_from_segment: 0,
+            }
+        };
+        axes.push(z_axis);
+
+        // 3. X axis
+        let mut next_tp: u8 = 1;
+        let x_axis = if workholding_type == Some("soft_jaws") {
+            let (x0, x1, _, _) =
+                outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+            let cx = r3((x0 + x1) * 0.5);
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Soft Jaws".into(),
+                phase: "pre_cut".into(),
+                method: "soft_jaw_pocket".into(),
+                owner: "fixture".into(),
+                summary: format!("Machined soft-jaw pocket locks {work_offset} X0 = {cx:.3}"),
+                formula: Some(format!("Soft-jaw X center = {cx:.3} mm (W = {:.3} mm)", r3(x1 - x0))),
+                check_span_mm: Some(r3(x1 - x0)),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: Some([[r3(x0), 0.0, z_ref], [r3(x1), 0.0, z_ref]]),
+                midpoint: Some([cx, 0.0, z_ref]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if workholding_type == Some("dowel_subplate") {
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Dowel Pins".into(),
+                phase: "pre_cut".into(),
+                method: "dowel_pins".into(),
+                owner: "fixture".into(),
+                summary: format!("Subplate dowel pins establish {work_offset} X0 = 0.000"),
+                formula: Some(format!("Fixture pin datum -> {work_offset} X0 = 0.000")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: Some([0.0, 0.0, z_ref]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if let Some(vsx) = vise_stop_x_mm {
+            let vsx = r3(vsx);
+            let tp_idx = next_tp;
+            next_tp += 1;
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Vise Stop".into(),
+                phase: "pre_cut".into(),
+                method: "vise_stop".into(),
+                owner: "fixture".into(),
+                summary: format!("Seat left wall against vise stop (X={vsx:.3}) -> {work_offset} X0"),
+                formula: Some(format!("Vise stop ({vsx:.3}) -> {work_offset} X0 = 0.000")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: tp_idx,
+                    label: format!("X = {vsx:.3}"),
+                    xyz: [vsx, 0.0, z_ref],
+                    normal: [1.0, 0.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: Some([0.0, 0.0, z_ref]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if matches!(x_zero.as_str(), "left_edge" | "left" | "min_x") {
+            let x_min = r3(stock_min[0]);
+            let tp_idx = next_tp;
+            next_tp += 1;
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Left Edge".into(),
+                phase: "pre_cut".into(),
+                method: "left_edge".into(),
+                owner: "operator".into(),
+                summary: format!("Edge-find -X left stock wall ({x_min:.3}) -> {work_offset} X0"),
+                formula: Some(format!("Left stock wall ({x_min:.3}) -> {work_offset} X0")),
+                check_span_mm: Some(stock_w),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: tp_idx,
+                    label: format!("X = {x_min:.3}"),
+                    xyz: [x_min, 0.0, z_top],
+                    normal: [1.0, 0.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if matches!(x_zero.as_str(), "right_edge" | "right" | "max_x") {
+            let x_max = r3(stock_max[0]);
+            let tp_idx = next_tp;
+            next_tp += 1;
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Right Edge".into(),
+                phase: "pre_cut".into(),
+                method: "right_edge".into(),
+                owner: "operator".into(),
+                summary: format!("Edge-find +X right stock wall ({}) -> {work_offset} X0", fmt_signed3(x_max)),
+                formula: Some(format!("Right stock wall ({}) -> {work_offset} X0", fmt_signed3(x_max))),
+                check_span_mm: Some(stock_w),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: tp_idx,
+                    label: format!("X = {}", fmt_signed3(x_max)),
+                    xyz: [x_max, 0.0, z_top],
+                    normal: [-1.0, 0.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else {
+            let x_min = r3(stock_min[0]);
+            let x_max = r3(stock_max[0]);
+            let x_mid = r3((x_min + x_max) * 0.5);
+            let tp1 = next_tp;
+            let tp2 = next_tp + 1;
+            next_tp += 2;
+            AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Stock Center".into(),
+                phase: "pre_cut".into(),
+                method: "stock_center".into(),
+                owner: "operator".into(),
+                summary: format!(
+                    "Edge-find -X ({x_min:.3}) & +X ({}) stock walls -> midpoint {work_offset} X0",
+                    fmt_signed3(x_max)
+                ),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {x_mid:.3}",
+                    fmt_signed3(x_min),
+                    fmt_signed3(x_max)
+                )),
+                check_span_mm: Some(stock_w),
+                check_tol_mm: None,
+                check_note: Some(format!("Raw stock X length = {stock_w:.3} mm (tip radius cancels)")),
+                datum_tags: Vec::new(),
+                touch_points: vec![
+                    TouchPointRef {
+                        index: tp1,
+                        label: format!("X = {x_min:.3}"),
+                        xyz: [x_min, 0.0, z_top],
+                        normal: [1.0, 0.0, 0.0],
+                    },
+                    TouchPointRef {
+                        index: tp2,
+                        label: format!("X = {}", fmt_signed3(x_max)),
+                        xyz: [x_max, 0.0, z_top],
+                        normal: [-1.0, 0.0, 0.0],
+                    },
+                ],
+                span_line: Some([[x_min, 0.0, z_top], [x_max, 0.0, z_top]]),
+                midpoint: Some([x_mid, 0.0, z_top]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        };
+        axes.push(x_axis);
+
+        // 4. Y axis
+        let y_axis = if workholding_type == Some("soft_jaws") {
+            let (_, _, y0, y1) =
+                outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+            let cy = r3((y0 + y1) * 0.5);
+            AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Soft Jaws".into(),
+                phase: "pre_cut".into(),
+                method: "soft_jaw_pocket".into(),
+                owner: "fixture".into(),
+                summary: format!("Machined soft-jaw pocket locks {work_offset} Y0 = {cy:.3}"),
+                formula: Some(format!("Soft-jaw Y center = {cy:.3} mm (D = {:.3} mm)", r3(y1 - y0))),
+                check_span_mm: Some(r3(y1 - y0)),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: Some([[0.0, r3(y1), z_ref], [0.0, r3(y0), z_ref]]),
+                midpoint: Some([0.0, cy, z_ref]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if workholding_type == Some("dowel_subplate") {
+            AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Dowel Pins".into(),
+                phase: "pre_cut".into(),
+                method: "dowel_pins".into(),
+                owner: "fixture".into(),
+                summary: format!("Subplate dowel pins establish {work_offset} Y0 = 0.000"),
+                formula: Some(format!("Fixture pin datum -> {work_offset} Y0 = 0.000")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: Some([0.0, 0.0, z_ref]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if matches!(y_zero.as_str(), "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y") {
+            let y_max = r3(stock_max[1]);
+            AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Rear Jaw".into(),
+                phase: "pre_cut".into(),
+                method: "fixed_jaw".into(),
+                owner: "operator".into(),
+                summary: format!("Edge-find +Y rear wall / fixed jaw ({}) -> {work_offset} Y0", fmt_signed3(y_max)),
+                formula: Some(format!("Fixed jaw (+Y wall {}) -> {work_offset} Y0", fmt_signed3(y_max))),
+                check_span_mm: Some(stock_d),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: next_tp,
+                    label: format!("Y = {}", fmt_signed3(y_max)),
+                    xyz: [0.0, y_max, z_top],
+                    normal: [0.0, -1.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else if matches!(y_zero.as_str(), "front_edge" | "front" | "min_y") {
+            let y_min = r3(stock_min[1]);
+            AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Front Edge".into(),
+                phase: "pre_cut".into(),
+                method: "front_edge".into(),
+                owner: "operator".into(),
+                summary: format!("Edge-find -Y front stock wall ({y_min:.3}) -> {work_offset} Y0"),
+                formula: Some(format!("Front stock wall ({y_min:.3}) -> {work_offset} Y0")),
+                check_span_mm: Some(stock_d),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: next_tp,
+                    label: format!("Y = {y_min:.3}"),
+                    xyz: [0.0, y_min, z_top],
+                    normal: [0.0, 1.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: None,
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        } else {
+            let y_min = r3(stock_min[1]);
+            let y_max = r3(stock_max[1]);
+            let y_mid = r3((y_min + y_max) * 0.5);
+            let tp3 = next_tp;
+            let tp4 = next_tp + 1;
+            AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Stock Center".into(),
+                phase: "pre_cut".into(),
+                method: "stock_center".into(),
+                owner: "operator".into(),
+                summary: format!(
+                    "Edge-find +Y ({}) & -Y ({y_min:.3}) stock walls -> midpoint {work_offset} Y0",
+                    fmt_signed3(y_max)
+                ),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {y_mid:.3}",
+                    fmt_signed3(y_max),
+                    fmt_signed3(y_min)
+                )),
+                check_span_mm: Some(stock_d),
+                check_tol_mm: None,
+                check_note: Some(format!("Raw stock Y width = {stock_d:.3} mm (tip radius cancels)")),
+                datum_tags: Vec::new(),
+                touch_points: vec![
+                    TouchPointRef {
+                        index: tp3,
+                        label: format!("Y = {}", fmt_signed3(y_max)),
+                        xyz: [0.0, y_max, z_top],
+                        normal: [0.0, -1.0, 0.0],
+                    },
+                    TouchPointRef {
+                        index: tp4,
+                        label: format!("Y = {y_min:.3}"),
+                        xyz: [0.0, y_min, z_top],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                ],
+                span_line: Some([[0.0, y_max, z_top], [0.0, y_min, z_top]]),
+                midpoint: Some([0.0, y_mid, z_top]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: 0,
+            }
+        };
+        axes.push(y_axis);
+
+        return SetupReferencingPlan {
+            work_offset,
+            pickup_mode,
+            has_preliminary_cut: false,
+            preliminary_cut_label: None,
+            locate_at_segment: None,
+            pre_cut_xy_note: None,
+            axes,
+        };
+    }
+
+    // =========================================================================
+    // PATH 2: Setup WITH locate_datum / datum_pickup
+    // =========================================================================
+    let locate_at_segment = segments.iter().position(|s| {
+        matches!(s.op_kind.as_str(), "locate_datum" | "datum_pickup")
+            && matches!(s.kind.as_str(), "pause" | "probe")
+    });
+    let prelim_seg = locate_at_segment.and_then(|loc_idx| {
+        segments[..loc_idx].iter().find(|s| {
+            matches!(
+                s.kind.as_str(),
+                "cut" | "arc_cw" | "arc_ccw" | "drill" | "helix"
+            ) || s.op_kind == "face_mill"
+        })
+    });
+    let has_preliminary_cut = prelim_seg.is_some();
+    let preliminary_cut_label = prelim_seg.map(|s| s.step_title.clone());
+    let pre_cut_xy_note = if has_preliminary_cut {
+        Some("Rough-centered on stock for preliminary cut; precision XY locked after facing.".to_string())
+    } else {
+        None
+    };
+
+    let pickup_mode = locate_mv_meta
+        .and_then(|m| m["mode"].as_str())
+        .or_else(|| handoff_info.map(|h| h.mode.as_str()))
+        .unwrap_or("manual")
+        .to_string();
+
+    let mode_owner = match pickup_mode.as_str() {
+        "probe" => "machine_probe",
+        "guided_macro" => "guided_macro",
+        "fixture" => "fixture",
+        _ => "operator",
+    };
+    let owner_for = |method: &str| -> String {
+        if matches!(
+            method,
+            "fixed_jaw" | "soft_jaw_pocket" | "dowel_pins" | "vise_stop"
+        ) {
+            "fixture".to_string()
+        } else {
+            mode_owner.to_string()
+        }
+    };
+
+    // Coordinate transform from previous setups' datum frames into this setup's frame
+    let cur_rot_inv = crate::motion::mat3i_transpose(setup_rot);
+    let map_datum_pt = |src_rot: crate::motion::Mat3i, px: f64, py: f64| -> (f64, f64) {
+        let rel = crate::motion::mat3i_mul(cur_rot_inv, src_rot);
+        let v = crate::motion::mat3i_apply_f64(rel, [px, py, 0.0]);
+        (v[0], v[1])
+    };
+    let map_datum_center = |tag: &str| -> Option<(f64, f64)> {
+        if tag.is_empty() {
+            return None;
+        }
+        let d = published_datums.get(tag)?;
+        Some(map_datum_pt(d.src_rot, d.cx, d.cy))
+    };
+    let map_datum_bounds = |tag: &str| -> Option<(f64, f64, f64, f64)> {
+        if tag.is_empty() {
+            return None;
+        }
+        let d = published_datums.get(tag)?;
+        let (x0, x1, y0, y1) = d.bounds?;
+        let corners = [
+            map_datum_pt(d.src_rot, x0, y0),
+            map_datum_pt(d.src_rot, x1, y0),
+            map_datum_pt(d.src_rot, x1, y1),
+            map_datum_pt(d.src_rot, x0, y1),
+        ];
+        let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        Some((min_x, max_x, min_y, max_y))
+    };
+
+    // Extract structured kwargs from locate_op (if locate_datum) or fallback to locate_mv_meta
+    let is_locate_datum = locate_op.is_some_and(|op| op.kind == "locate_datum");
+    let (xy_kind, xy_kw) = if is_locate_datum {
+        match locate_op.and_then(|op| op.fields.get("xy")) {
+            Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str().to_string(), Some(kwargs)),
+            Some(v) => (v.as_str().unwrap_or("bore").to_string(), None),
+            None => (
+                locate_mv_meta
+                    .and_then(|m| m["xy_kind"].as_str())
+                    .unwrap_or("bore")
+                    .to_string(),
+                None,
+            ),
+        }
+    } else {
+        let fk = locate_op
+            .and_then(|op| op.fields.get("feature").and_then(EvalVal::as_str))
+            .or_else(|| locate_mv_meta.and_then(|m| m["xy_kind"].as_str()))
+            .unwrap_or("bore");
+        (fk.to_string(), None)
+    };
+
+    let (rot_kind, rot_kw) = if is_locate_datum {
+        match locate_op.and_then(|op| op.fields.get("rotation")) {
+            Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str().to_string(), Some(kwargs)),
+            Some(v) => (v.as_str().unwrap_or("fixed_jaw").to_string(), None),
+            None => (
+                locate_mv_meta
+                    .and_then(|m| m["rot_kind"].as_str())
+                    .unwrap_or("fixed_jaw")
+                    .to_string(),
+                None,
+            ),
+        }
+    } else {
+        let rk = locate_mv_meta
+            .and_then(|m| m["rot_kind"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match workholding_type {
+                Some("soft_jaws") => "soft_jaw_pocket",
+                Some("dowel_subplate") => "dowel_pins",
+                _ => "fixed_jaw",
+            });
+        (rk.to_string(), None)
+    };
+
+    let (z_kind, z_kw) = if is_locate_datum {
+        match locate_op.and_then(|op| op.fields.get("z")) {
+            Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str().to_string(), Some(kwargs)),
+            Some(v) => (v.as_str().unwrap_or("fresh_faced_top").to_string(), None),
+            None => (
+                locate_mv_meta
+                    .and_then(|m| m["z_kind"].as_str())
+                    .unwrap_or("fresh_faced_top")
+                    .to_string(),
+                None,
+            ),
+        }
+    } else {
+        let zk = locate_mv_meta
+            .and_then(|m| m["z_kind"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if parallels_top_z.is_some() {
+                "parallels"
+            } else {
+                "top_face"
+            });
+        (zk.to_string(), None)
+    };
+
+    let xy_datum = xy_kw
+        .and_then(|kw| {
+            kw.get("datum")
+                .or_else(|| kw.get("x_datum"))
+                .or_else(|| kw.get("datum_a"))
+                .or_else(|| kw.get("contour"))
+                .and_then(EvalVal::as_str)
+        })
+        .or_else(|| locate_op.and_then(|op| op.fields.get("from_datum").and_then(EvalVal::as_str)))
+        .or_else(|| locate_mv_meta.and_then(|m| m["from_datum"].as_str()))
+        .unwrap_or("")
+        .to_string();
+    let datum_b = xy_kw
+        .and_then(|kw| kw.get("datum_b").and_then(EvalVal::as_str))
+        .or_else(|| rot_kw.and_then(|kw| kw.get("datum_b").and_then(EvalVal::as_str)))
+        .or_else(|| locate_mv_meta.and_then(|m| m["datum_b"].as_str()))
+        .unwrap_or("")
+        .to_string();
+    let rot_datum = rot_kw
+        .and_then(|kw| {
+            kw.get("datum")
+                .or_else(|| kw.get("datum_a"))
+                .or_else(|| kw.get("contour"))
+                .and_then(EvalVal::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let y_datum = xy_kw
+        .and_then(|kw| kw.get("y_datum").and_then(EvalVal::as_str))
+        .filter(|s| !s.is_empty())
+        .or_else(|| locate_mv_meta.and_then(|m| m["y_datum"].as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or(if !rot_datum.is_empty() {
+            rot_datum.as_str()
+        } else {
+            "fixed_jaw"
+        })
+        .to_string();
+
+    let xy_tol = xy_kw
+        .and_then(|kw| q_val(kw.get("tol"), &[Dimension::Length]))
+        .map(r3);
+    let g68_active = locate_mv_meta
+        .and_then(|m| m["g68_active"].as_bool())
+        .unwrap_or(false);
+    let origin_mode = xy_kw
+        .and_then(|kw| kw.get("origin").and_then(EvalVal::as_str))
+        .or_else(|| locate_mv_meta.and_then(|m| m["origin_mode"].as_str()))
+        .unwrap_or("midpoint")
+        .to_string();
+    let end_side = xy_kw
+        .and_then(|kw| kw.get("side").and_then(EvalVal::as_str))
+        .or_else(|| locate_mv_meta.and_then(|m| m["end_side"].as_str()))
+        .unwrap_or(if xy_kind == "right_wall" { "right" } else { "left" })
+        .to_string();
+
+    let meta_f = |k: &str, def: f64| -> f64 {
+        locate_mv_meta
+            .and_then(|m| m[k].as_f64())
+            .unwrap_or(def)
+    };
+    let bounds_a = map_datum_bounds(&xy_datum);
+    let bounds_b = map_datum_bounds(&datum_b);
+    let center_a = map_datum_center(&xy_datum);
+    let center_b = map_datum_center(&datum_b);
+
+    let xy_phase = if has_preliminary_cut {
+        "post_cut".to_string()
+    } else {
+        "pre_cut".to_string()
+    };
+    let xy_active_seg = if has_preliminary_cut {
+        locate_at_segment.unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut axes = Vec::with_capacity(4);
+
+    // -------------------------------------------------------------------------
+    // 1. ROT axis
+    // -------------------------------------------------------------------------
+    let rot_is_fixture = matches!(
+        rot_kind.as_str(),
+        "fixed_jaw" | "soft_jaw_pocket" | "dowel_pins"
+    );
+    let rot_phase = if rot_is_fixture {
+        if has_preliminary_cut { "both" } else { "pre_cut" }
+    } else if has_preliminary_cut {
+        "post_cut"
+    } else {
+        "pre_cut"
+    };
+    let rot_active_seg = if rot_phase == "post_cut" {
+        locate_at_segment.unwrap_or(0)
+    } else {
+        0
+    };
+    let mut rot_tags = Vec::new();
+    if !rot_datum.is_empty() {
+        rot_tags.push(rot_datum.clone());
+    }
+
+    let rot_axis = match rot_kind.as_str() {
+        "fixed_jaw" => {
+            let (rx0, rx1, _, ry1) = map_datum_bounds(&rot_datum)
+                .or(outer_bnds)
+                .unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+            let edge_z = r3(jaw_top_z.unwrap_or(0.0));
+            let wall_lbl = if !rot_datum.is_empty() {
+                rot_datum.as_str()
+            } else {
+                "Finished rear wall"
+            };
+            AxisReference {
+                axis: "rot".into(),
+                label: "Rotation (θ)".into(),
+                chip: "Fixed Jaw".into(),
+                phase: rot_phase.into(),
+                method: "fixed_jaw".into(),
+                owner: "fixture".into(),
+                summary: format!("{wall_lbl} seated flat against fixed vise jaw (Z-rotation locked)"),
+                formula: Some(format!("Y = {} wall ∥ machine X-axis", fmt_signed3(ry1))),
+                check_span_mm: Some(r3(rx1 - rx0)),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: rot_tags,
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: None,
+                highlight_edge: Some([[r3(rx0), r3(ry1), edge_z], [r3(rx1), r3(ry1), edge_z]]),
+                highlight_plane_z: None,
+                active_from_segment: rot_active_seg,
+            }
+        }
+        "soft_jaw_pocket" => {
+            let (rx0, rx1, _, ry1) =
+                outer_bnds.unwrap_or((stock_min[0], stock_max[0], stock_min[1], stock_max[1]));
+            AxisReference {
+                axis: "rot".into(),
+                label: "Rotation (θ)".into(),
+                chip: "Soft Jaws".into(),
+                phase: rot_phase.into(),
+                method: "soft_jaw_pocket".into(),
+                owner: "fixture".into(),
+                summary: "Workpiece seated flush inside machined soft-jaw pocket (θ locked)".into(),
+                formula: Some(format!("Machined soft-jaw pocket · Y = {} wall", fmt_signed3(ry1))),
+                check_span_mm: Some(r3(rx1 - rx0)),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: rot_tags,
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: None,
+                highlight_edge: Some([[r3(rx0), r3(ry1), 0.0], [r3(rx1), r3(ry1), 0.0]]),
+                highlight_plane_z: None,
+                active_from_segment: rot_active_seg,
+            }
+        }
+        "dowel_pins" => {
+            let (edge, span) = if let Some(sp) = subplate {
+                if sp.pins.len() >= 2 {
+                    let p0 = &sp.pins[0];
+                    let p1 = &sp.pins[1];
+                    (
+                        Some([[r3(p0.x), r3(p0.y), r3(p0.z_top)], [r3(p1.x), r3(p1.y), r3(p1.z_top)]]),
+                        Some(r3((p1.x - p0.x).hypot(p1.y - p0.y))),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            AxisReference {
+                axis: "rot".into(),
+                label: "Rotation (θ)".into(),
+                chip: "Dowel Pins".into(),
+                phase: rot_phase.into(),
+                method: "dowel_pins".into(),
+                owner: "fixture".into(),
+                summary: "Workpiece located flush on subplate dowel pins (θ locked)".into(),
+                formula: span.map(|s| format!("Subplate dowel pin span = {s:.3} mm")),
+                check_span_mm: span,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: rot_tags,
+                touch_points: Vec::new(),
+                span_line: edge,
+                midpoint: None,
+                highlight_edge: edge,
+                highlight_plane_z: None,
+                active_from_segment: rot_active_seg,
+            }
+        }
+        "two_bores" | "two_bosses" | "two_features" => {
+            let (ax, ay) = center_a.unwrap_or((meta_f("datum_x", -stock_w * 0.25), meta_f("datum_y", 0.0)));
+            let (bx, by) = center_b.unwrap_or((meta_f("datum_x2", stock_w * 0.25), meta_f("datum_y2", 0.0)));
+            let span = r3((bx - ax).hypot(by - ay));
+            let mut tags = Vec::new();
+            if !xy_datum.is_empty() {
+                tags.push(xy_datum.clone());
+            }
+            if !datum_b.is_empty() && datum_b != xy_datum {
+                tags.push(datum_b.clone());
+            }
+            let edge = [[r3(ax), r3(ay), 0.0], [r3(bx), r3(by), 0.0]];
+            AxisReference {
+                axis: "rot".into(),
+                label: "Rotation (θ)".into(),
+                chip: if g68_active { "G68 2-Feat".into() } else { "2-Feature θ".into() },
+                phase: rot_phase.into(),
+                method: rot_kind.clone(),
+                owner: owner_for(&rot_kind),
+                summary: format!(
+                    "Align X-axis angle across {} -> {} (span {span:.3}mm){}",
+                    if xy_datum.is_empty() { "Feature A" } else { &xy_datum },
+                    if datum_b.is_empty() { "Feature B" } else { &datum_b },
+                    if g68_active { " via G68" } else { "" }
+                ),
+                formula: Some(format!(
+                    "ATAN2(dY, dX) across {span:.3} mm{}",
+                    if g68_active { " -> G68" } else { "" }
+                )),
+                check_span_mm: Some(span),
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: tags,
+                touch_points: Vec::new(),
+                span_line: Some(edge),
+                midpoint: None,
+                highlight_edge: Some(edge),
+                highlight_plane_z: None,
+                active_from_segment: rot_active_seg,
+            }
+        }
+        "edge_two_point" | "slot_angle" => {
+            let (x0, x1, ey) = if let Some((bx0, bx1, by0, by1)) = map_datum_bounds(&rot_datum) {
+                let y = if rot_kind == "slot_angle" {
+                    (by0 + by1) * 0.5
+                } else if by1.abs() >= by0.abs() {
+                    by1
+                } else {
+                    by0
+                };
+                (bx0, bx1, y)
+            } else {
+                let half_s = meta_f("edge_span", (stock_w * 0.6).max(60.0)) * 0.5;
+                let y = if rot_kind == "slot_angle" {
+                    meta_f("datum_y", 0.0)
+                } else {
+                    meta_f("edge_y", stock_min[1])
+                };
+                (-half_s, half_s, y)
+            };
+            let span = r3((x1 - x0).abs());
+            let edge = [[r3(x0), r3(ey), 0.0], [r3(x1), r3(ey), 0.0]];
+            AxisReference {
+                axis: "rot".into(),
+                label: "Rotation (θ)".into(),
+                chip: if g68_active {
+                    "G68 2-Pt".into()
+                } else if rot_kind == "slot_angle" {
+                    "Slot Wall".into()
+                } else {
+                    "Tram Edge".into()
+                },
+                phase: rot_phase.into(),
+                method: rot_kind.clone(),
+                owner: owner_for(&rot_kind),
+                summary: format!(
+                    "{} {} parallel to X-axis (span {span:.1}mm){}",
+                    if g68_active { "2-point probe" } else { "Tram" },
+                    if rot_datum.is_empty() { "datum wall" } else { &rot_datum },
+                    if g68_active { " -> G68" } else { "" }
+                ),
+                formula: Some(format!(
+                    "2-pt angle at Y={} over {span:.1}mm{}",
+                    fmt_signed3(ey),
+                    if g68_active { " -> G68" } else { "" }
+                )),
+                check_span_mm: Some(span),
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: rot_tags,
+                touch_points: Vec::new(),
+                span_line: Some(edge),
+                midpoint: None,
+                highlight_edge: Some(edge),
+                highlight_plane_z: None,
+                active_from_segment: rot_active_seg,
+            }
+        }
+        _ => AxisReference {
+            axis: "rot".into(),
+            label: "Rotation (θ)".into(),
+            chip: "Axisymmetric".into(),
+            phase: rot_phase.into(),
+            method: rot_kind.clone(),
+            owner: "fixture".into(),
+            summary: "Axisymmetric part — concentric alignment, no angular lock required".into(),
+            formula: None,
+            check_span_mm: None,
+            check_tol_mm: None,
+            check_note: None,
+            datum_tags: rot_tags,
+            touch_points: Vec::new(),
+            span_line: None,
+            midpoint: None,
+            highlight_edge: None,
+            highlight_plane_z: None,
+            active_from_segment: rot_active_seg,
+        },
+    };
+    axes.push(rot_axis);
+
+    // -------------------------------------------------------------------------
+    // 2. Z axis
+    // -------------------------------------------------------------------------
+    let is_parallels_z = matches!(
+        z_kind.as_str(),
+        "parallels" | "parallels_top" | "parallels_z" | "parallels_plus_height"
+    );
+    let z_axis = if is_parallels_z {
+        let h = z_kw
+            .and_then(|kw| {
+                q_val(kw.get("height"), &[Dimension::Length])
+                    .or_else(|| q_val(kw.get("part_thickness"), &[Dimension::Length]))
+                    .or_else(|| q_val(kw.get("top_z"), &[Dimension::Length]).map(f64::abs))
+                    .or_else(|| q_val(kw.get("z"), &[Dimension::Length]).map(f64::abs))
+            })
+            .or_else(|| q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]))
+            .or_else(|| parallels_top_z.map(f64::abs))
+            .or_else(|| locate_mv_meta.and_then(|m| m["z_offset_mm"].as_f64()).filter(|v| *v > 1e-3))
+            .unwrap_or_else(|| stock_min[2].abs());
+        let h = r3(h.abs());
+        let dim_x = r3(stock_max[0] + 4.0);
+        let z_phase = if has_preliminary_cut { "both" } else { "pre_cut" };
+        AxisReference {
+            axis: "z".into(),
+            label: "Z0 (Height)".into(),
+            chip: format!("Parallels +{}", fmt_compact_num(h)),
+            phase: z_phase.into(),
+            method: "parallels".into(),
+            owner: owner_for("parallels"),
+            summary: format!(
+                "Touch vise parallels top (-{h:.3}mm) and offset +{h:.3}mm -> {work_offset} Z0"
+            ),
+            formula: Some(format!("Parallels (-{h:.3}) + {h:.3}mm = {work_offset} Z0")),
+            check_span_mm: Some(h),
+            check_tol_mm: z_kw.and_then(|kw| q_val(kw.get("tol"), &[Dimension::Length])).map(r3),
+            check_note: Some(if has_preliminary_cut {
+                format!("Set before facing; verify freshly faced top = Z0.000 ({h:.3} mm part height)")
+            } else {
+                format!("Part seated flush on parallels -> {work_offset} Z0 = finished top face")
+            }),
+            datum_tags: Vec::new(),
+            touch_points: Vec::new(),
+            span_line: Some([[dim_x, 0.0, r3(-h)], [dim_x, 0.0, 0.0]]),
+            midpoint: None,
+            highlight_edge: None,
+            highlight_plane_z: Some(r3(-h)),
+            active_from_segment: 0,
+        }
+    } else {
+        let z_val = z_kw
+            .and_then(|kw| {
+                q_val(kw.get("z"), &[Dimension::Length])
+                    .or_else(|| q_val(kw.get("expected_z"), &[Dimension::Length]))
+            })
+            .unwrap_or(0.0);
+        let z_val = r3(z_val);
+        let z_phase = if has_preliminary_cut && z_kind.contains("faced") {
+            "post_cut"
+        } else if has_preliminary_cut && parallels_top_z.is_some() {
+            "both"
+        } else {
+            "pre_cut"
+        };
+        let z_active = if z_phase == "post_cut" {
+            locate_at_segment.unwrap_or(0)
+        } else {
+            0
+        };
+        let chip = if z_kind.contains("faced") {
+            "Faced Top"
+        } else if z_kind.contains("bottom") {
+            "Bottom Face"
+        } else {
+            "Top Face"
+        };
+        AxisReference {
+            axis: "z".into(),
+            label: "Z0 (Height)".into(),
+            chip: chip.into(),
+            phase: z_phase.into(),
+            method: z_kind.clone(),
+            owner: owner_for(&z_kind),
+            summary: format!(
+                "Touch {} at Z={z_val:.3} to set {work_offset} Z0",
+                z_kind.replace('_', " ")
+            ),
+            formula: Some(format!("{work_offset} Z0 = Z{z_val:.3} ({})", z_kind.replace('_', " "))),
+            check_span_mm: None,
+            check_tol_mm: z_kw.and_then(|kw| q_val(kw.get("tol"), &[Dimension::Length])).map(r3),
+            check_note: None,
+            datum_tags: Vec::new(),
+            touch_points: Vec::new(),
+            span_line: None,
+            midpoint: None,
+            highlight_edge: None,
+            highlight_plane_z: Some(z_val),
+            active_from_segment: z_active,
+        }
+    };
+    axes.push(z_axis);
+
+    // -------------------------------------------------------------------------
+    // 3 & 4. X and Y axes
+    // -------------------------------------------------------------------------
+    let (x_axis, y_axis) = match xy_kind.as_str() {
+        "two_slots" => {
+            let (x_min_outer, x_max_outer, cy_min_slot, cy_max_slot, cx_a, y_min_a, y_max_a) =
+                match (bounds_a, bounds_b) {
+                    (Some((ax0, ax1, ay0, ay1)), Some((bx0, bx1, by0, by1))) => {
+                        let cxa = r3((ax0 + ax1) * 0.5);
+                        let cya = r3((ay0 + ay1) * 0.5);
+                        let cyb = r3((by0 + by1) * 0.5);
+                        let cy_min = if ax0 <= bx0 { cya } else { cyb };
+                        let cy_max = if ax1 >= bx1 { cya } else { cyb };
+                        (
+                            r3(ax0.min(bx0)),
+                            r3(ax1.max(bx1)),
+                            cy_min,
+                            cy_max,
+                            cxa,
+                            r3(ay0),
+                            r3(ay1),
+                        )
+                    }
+                    _ => {
+                        let rw = meta_f("rect_w", (stock_w * 0.8).max(40.0));
+                        let rh = meta_f("rect_h", 40.0);
+                        let (cxa, cya) = center_a.unwrap_or((meta_f("datum_x", -rw * 0.45), meta_f("datum_y", 0.0)));
+                        let (_, cyb) = center_b.unwrap_or((meta_f("datum_x2", rw * 0.45), meta_f("datum_y2", 0.0)));
+                        (
+                            r3(-rw * 0.5),
+                            r3(rw * 0.5),
+                            r3(cya),
+                            r3(cyb),
+                            r3(cxa),
+                            r3(cya - rh * 0.5),
+                            r3(cya + rh * 0.5),
+                        )
+                    }
+                };
+            let x_span = r3(x_max_outer - x_min_outer);
+            let x_mid = r3((x_min_outer + x_max_outer) * 0.5);
+            let x_mid_y = r3((cy_min_slot + cy_max_slot) * 0.5);
+            let y_span = r3(y_max_a - y_min_a);
+            let y_mid = r3((y_min_a + y_max_a) * 0.5);
+
+            let tag_a_lbl = if xy_datum.is_empty() { "SLOT_A" } else { &xy_datum };
+            let tag_b_lbl = if datum_b.is_empty() { "SLOT_B" } else { &datum_b };
+            let mut x_tags = Vec::new();
+            if !xy_datum.is_empty() {
+                x_tags.push(xy_datum.clone());
+            }
+            if !datum_b.is_empty() {
+                x_tags.push(datum_b.clone());
+            }
+            let mut y_tags = Vec::new();
+            if !xy_datum.is_empty() {
+                y_tags.push(xy_datum.clone());
+            }
+
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Two Slots".into(),
+                phase: xy_phase.clone(),
+                method: "two_slots".into(),
+                owner: owner_for("two_slots"),
+                summary: format!(
+                    "Midpoint of outer left wall of {tag_a_lbl} ({}) & outer right wall of {tag_b_lbl} ({}) -> {work_offset} X0",
+                    fmt_signed3(x_min_outer),
+                    fmt_signed3(x_max_outer)
+                ),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {x_mid:.3}",
+                    fmt_signed3(x_min_outer),
+                    fmt_signed3(x_max_outer)
+                )),
+                check_span_mm: Some(x_span),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Span + tip dia = {x_span:.3} mm (tip radius cancels)")),
+                datum_tags: x_tags,
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 1,
+                        label: format!("X = {x_min_outer:.3}"),
+                        xyz: [x_min_outer, cy_min_slot, 0.0],
+                        normal: [1.0, 0.0, 0.0],
+                    },
+                    TouchPointRef {
+                        index: 2,
+                        label: format!("X = {}", fmt_signed3(x_max_outer)),
+                        xyz: [x_max_outer, cy_max_slot, 0.0],
+                        normal: [-1.0, 0.0, 0.0],
+                    },
+                ],
+                span_line: Some([[x_min_outer, cy_min_slot, 0.0], [x_max_outer, cy_max_slot, 0.0]]),
+                midpoint: Some([x_mid, x_mid_y, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: short_datum_chip(&xy_datum, "Slot-A"),
+                phase: xy_phase.clone(),
+                method: "slot_center".into(),
+                owner: owner_for("two_slots"),
+                summary: format!(
+                    "Midpoint of +Y ({}) & -Y ({}) ends of {tag_a_lbl} at X={cx_a:.3} -> {work_offset} Y0",
+                    fmt_signed3(y_max_a),
+                    fmt_signed3(y_min_a)
+                ),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {y_mid:.3}",
+                    fmt_signed3(y_max_a),
+                    fmt_signed3(y_min_a)
+                )),
+                check_span_mm: Some(y_span),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!(
+                    "At X={cx_a:.3}: span + tip dia = {y_span:.3} mm (tip radius cancels)"
+                )),
+                datum_tags: y_tags,
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 3,
+                        label: format!("Y = {}", fmt_signed3(y_max_a)),
+                        xyz: [cx_a, y_max_a, 0.0],
+                        normal: [0.0, -1.0, 0.0],
+                    },
+                    TouchPointRef {
+                        index: 4,
+                        label: format!("Y = {y_min_a:.3}"),
+                        xyz: [cx_a, y_min_a, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                ],
+                span_line: Some([[cx_a, y_max_a, 0.0], [cx_a, y_min_a, 0.0]]),
+                midpoint: Some([cx_a, y_mid, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "x_web" => {
+            let (x0, x1) = bounds_a
+                .or(outer_bnds)
+                .map(|(bx0, bx1, _, _)| (r3(bx0), r3(bx1)))
+                .unwrap_or_else(|| {
+                    let rw = meta_f("rect_w", stock_w);
+                    (r3(-rw * 0.5), r3(rw * 0.5))
+                });
+            let x_span = r3(x1 - x0);
+            let x_mid = r3((x0 + x1) * 0.5);
+            let y_wall = map_datum_bounds(&y_datum)
+                .or(outer_bnds)
+                .map(|(_, _, _, by1)| r3(by1))
+                .unwrap_or_else(|| r3(meta_f("y_offset_mm", stock_max[1])));
+            let mut x_tags = Vec::new();
+            if !xy_datum.is_empty() {
+                x_tags.push(xy_datum.clone());
+            }
+            let mut y_tags = Vec::new();
+            if !y_datum.is_empty() && y_datum != "fixed_jaw" {
+                y_tags.push(y_datum.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "X-Web".into(),
+                phase: xy_phase.clone(),
+                method: "x_web".into(),
+                owner: owner_for("x_web"),
+                summary: format!(
+                    "Touch left ({x0:.3}) & right ({}) outer X walls -> midpoint {work_offset} X0",
+                    fmt_signed3(x1)
+                ),
+                formula: Some(format!("({} + {}) / 2 = {x_mid:.3}", fmt_signed3(x0), fmt_signed3(x1))),
+                check_span_mm: Some(x_span),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Outer X web width = {x_span:.3} mm (tip radius cancels)")),
+                datum_tags: x_tags,
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 1,
+                        label: format!("X = {x0:.3}"),
+                        xyz: [x0, 0.0, 0.0],
+                        normal: [-1.0, 0.0, 0.0],
+                    },
+                    TouchPointRef {
+                        index: 2,
+                        label: format!("X = {}", fmt_signed3(x1)),
+                        xyz: [x1, 0.0, 0.0],
+                        normal: [1.0, 0.0, 0.0],
+                    },
+                ],
+                span_line: Some([[x0, 0.0, 0.0], [x1, 0.0, 0.0]]),
+                midpoint: Some([x_mid, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: if y_datum == "fixed_jaw" {
+                    "Fixed Jaw".into()
+                } else {
+                    short_datum_chip(&y_datum, "Rear Wall")
+                },
+                phase: xy_phase.clone(),
+                method: "fixed_jaw".into(),
+                owner: owner_for("x_web"),
+                summary: format!(
+                    "Touch +Y wall / {} (Y={}) and offset -{:.3}mm -> {work_offset} Y0",
+                    y_datum,
+                    fmt_signed3(y_wall),
+                    r3(y_wall.abs())
+                ),
+                formula: Some(format!("Y wall ({}) - {:.3} = 0.000", fmt_signed3(y_wall), r3(y_wall.abs()))),
+                check_span_mm: Some(r3(y_wall.abs())),
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: y_tags,
+                touch_points: vec![TouchPointRef {
+                    index: 3,
+                    label: format!("Y = {}", fmt_signed3(y_wall)),
+                    xyz: [0.0, y_wall, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                }],
+                span_line: Some([[0.0, y_wall, 0.0], [0.0, 0.0, 0.0]]),
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "end_wall" | "fixed_jaw_and_end_wall" | "left_wall" | "right_wall" => {
+            let is_right = end_side.eq_ignore_ascii_case("right");
+            let x_wall = bounds_a
+                .or(outer_bnds)
+                .map(|(bx0, bx1, _, _)| if is_right { r3(bx1) } else { r3(bx0) })
+                .unwrap_or_else(|| r3(meta_f("x_offset_mm", if is_right { stock_max[0] } else { stock_min[0] })));
+            let y_wall = map_datum_bounds(&y_datum)
+                .or(outer_bnds)
+                .map(|(_, _, _, by1)| r3(by1))
+                .unwrap_or_else(|| r3(meta_f("y_offset_mm", stock_max[1])));
+            let mut x_tags = Vec::new();
+            if !xy_datum.is_empty() {
+                x_tags.push(xy_datum.clone());
+            }
+            let mut y_tags = Vec::new();
+            if !y_datum.is_empty() && y_datum != "fixed_jaw" {
+                y_tags.push(y_datum.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: if is_right { "Right Wall".into() } else { "Left Wall".into() },
+                phase: xy_phase.clone(),
+                method: "end_wall".into(),
+                owner: owner_for("end_wall"),
+                summary: format!(
+                    "Touch {} end wall (X={}) and shift {:+.3}mm -> {work_offset} X0",
+                    end_side,
+                    fmt_signed3(x_wall),
+                    r3(-x_wall)
+                ),
+                formula: Some(format!("Wall ({}) {:+.3} = 0.000", fmt_signed3(x_wall), r3(-x_wall))),
+                check_span_mm: Some(r3(x_wall.abs())),
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: x_tags,
+                touch_points: vec![TouchPointRef {
+                    index: 1,
+                    label: format!("X = {}", fmt_signed3(x_wall)),
+                    xyz: [x_wall, 0.0, 0.0],
+                    normal: if is_right { [1.0, 0.0, 0.0] } else { [-1.0, 0.0, 0.0] },
+                }],
+                span_line: Some([[x_wall, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Fixed Jaw".into(),
+                phase: xy_phase.clone(),
+                method: "fixed_jaw".into(),
+                owner: owner_for("end_wall"),
+                summary: format!(
+                    "Touch +Y rear wall / {} (Y={}) and shift {:+.3}mm -> {work_offset} Y0",
+                    y_datum,
+                    fmt_signed3(y_wall),
+                    r3(-y_wall)
+                ),
+                formula: Some(format!("Wall ({}) {:+.3} = 0.000", fmt_signed3(y_wall), r3(-y_wall))),
+                check_span_mm: Some(r3(y_wall.abs())),
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: y_tags,
+                touch_points: vec![TouchPointRef {
+                    index: 2,
+                    label: format!("Y = {}", fmt_signed3(y_wall)),
+                    xyz: [0.0, y_wall, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                }],
+                span_line: Some([[0.0, y_wall, 0.0], [0.0, 0.0, 0.0]]),
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "two_holes" | "two_bosses" => {
+            let (ax_p, ay_p) = center_a.unwrap_or((meta_f("datum_x", -stock_w * 0.25), meta_f("datum_y", 0.0)));
+            let (bx_p, by_p) = center_b.unwrap_or((meta_f("datum_x2", stock_w * 0.25), meta_f("datum_y2", 0.0)));
+            let (ax_p, ay_p, bx_p, by_p) = (r3(ax_p), r3(ay_p), r3(bx_p), r3(by_p));
+            let span = r3((bx_p - ax_p).hypot(by_p - ay_p));
+            let mx = r3((ax_p + bx_p) * 0.5);
+            let my = r3((ay_p + by_p) * 0.5);
+            let is_boss = xy_kind == "two_bosses";
+            let method = if is_boss { "two_bosses" } else { "two_bores" };
+            let chip = if is_boss { "Two Bosses" } else { "Two Bores" };
+            let mut tags = Vec::new();
+            if !xy_datum.is_empty() {
+                tags.push(xy_datum.clone());
+            }
+            if !datum_b.is_empty() {
+                tags.push(datum_b.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: method.into(),
+                owner: owner_for(method),
+                summary: format!(
+                    "Pick up {} & {} centers (span {span:.3}mm) -> {work_offset} X0 ({origin_mode})",
+                    if xy_datum.is_empty() { "Feat A" } else { &xy_datum },
+                    if datum_b.is_empty() { "Feat B" } else { &datum_b }
+                ),
+                formula: Some(format!("({} + {}) / 2 = {mx:.3}", fmt_signed3(ax_p), fmt_signed3(bx_p))),
+                check_span_mm: Some(span),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Center-to-center span = {span:.3} mm")),
+                datum_tags: tags.clone(),
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 1,
+                        label: format!("A ({ax_p:.2}, {ay_p:.2})"),
+                        xyz: [ax_p, ay_p, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                    },
+                    TouchPointRef {
+                        index: 2,
+                        label: format!("B ({bx_p:.2}, {by_p:.2})"),
+                        xyz: [bx_p, by_p, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                    },
+                ],
+                span_line: Some([[ax_p, ay_p, 0.0], [bx_p, by_p, 0.0]]),
+                midpoint: Some([mx, my, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: method.into(),
+                owner: owner_for(method),
+                summary: format!("Y0 derived from {chip} {origin_mode} ({my:.3}) -> {work_offset} Y0"),
+                formula: Some(format!("({} + {}) / 2 = {my:.3}", fmt_signed3(ay_p), fmt_signed3(by_p))),
+                check_span_mm: Some(span),
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: tags,
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: Some([mx, my, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "rect_web" | "rect_pocket" | "slot_center" => {
+            let (x0, x1, y0, y1) = bounds_a.unwrap_or_else(|| {
+                let (cx, cy) = center_a.unwrap_or((meta_f("datum_x", 0.0), meta_f("datum_y", 0.0)));
+                let rw = meta_f("rect_w", 40.0);
+                let rh = meta_f("rect_h", 30.0);
+                (cx - rw * 0.5, cx + rw * 0.5, cy - rh * 0.5, cy + rh * 0.5)
+            });
+            let (x0, x1, y0, y1) = (r3(x0), r3(x1), r3(y0), r3(y1));
+            let cx = r3((x0 + x1) * 0.5);
+            let cy = r3((y0 + y1) * 0.5);
+            let sx_f = r3(x1 - x0);
+            let sy_f = r3(y1 - y0);
+            let is_outer = xy_kind == "rect_web";
+            let chip = match xy_kind.as_str() {
+                "rect_web" => "Rect Web",
+                "rect_pocket" => "Rect Pocket",
+                _ => "Slot Center",
+            };
+            let mut tags = Vec::new();
+            if !xy_datum.is_empty() {
+                tags.push(xy_datum.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: xy_kind.clone(),
+                owner: owner_for(&xy_kind),
+                summary: format!("Center {chip} X walls ({x0:.3} & {}) -> {work_offset} X0", fmt_signed3(x1)),
+                formula: Some(format!("({} + {}) / 2 = {cx:.3}", fmt_signed3(x0), fmt_signed3(x1))),
+                check_span_mm: Some(sx_f),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("X span = {sx_f:.3} mm (tip radius cancels)")),
+                datum_tags: tags.clone(),
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 1,
+                        label: format!("X = {x0:.3}"),
+                        xyz: [x0, cy, 0.0],
+                        normal: if is_outer { [-1.0, 0.0, 0.0] } else { [1.0, 0.0, 0.0] },
+                    },
+                    TouchPointRef {
+                        index: 2,
+                        label: format!("X = {}", fmt_signed3(x1)),
+                        xyz: [x1, cy, 0.0],
+                        normal: if is_outer { [1.0, 0.0, 0.0] } else { [-1.0, 0.0, 0.0] },
+                    },
+                ],
+                span_line: Some([[x0, cy, 0.0], [x1, cy, 0.0]]),
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: xy_kind.clone(),
+                owner: owner_for(&xy_kind),
+                summary: format!("Center {chip} Y walls ({} & {y0:.3}) -> {work_offset} Y0", fmt_signed3(y1)),
+                formula: Some(format!("({} + {}) / 2 = {cy:.3}", fmt_signed3(y1), fmt_signed3(y0))),
+                check_span_mm: Some(sy_f),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Y span = {sy_f:.3} mm (tip radius cancels)")),
+                datum_tags: tags,
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 3,
+                        label: format!("Y = {}", fmt_signed3(y1)),
+                        xyz: [cx, y1, 0.0],
+                        normal: if is_outer { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] },
+                    },
+                    TouchPointRef {
+                        index: 4,
+                        label: format!("Y = {y0:.3}"),
+                        xyz: [cx, y0, 0.0],
+                        normal: if is_outer { [0.0, -1.0, 0.0] } else { [0.0, 1.0, 0.0] },
+                    },
+                ],
+                span_line: Some([[cx, y1, 0.0], [cx, y0, 0.0]]),
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "corner" => {
+            let (cx, cy) = center_a.unwrap_or((meta_f("datum_x", stock_min[0]), meta_f("datum_y", stock_max[1])));
+            let (cx, cy) = (r3(cx), r3(cy));
+            let mut tags = Vec::new();
+            if !xy_datum.is_empty() {
+                tags.push(xy_datum.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Corner X".into(),
+                phase: xy_phase.clone(),
+                method: "corner".into(),
+                owner: owner_for("corner"),
+                summary: format!("Touch corner X edge at X={cx:.3} -> {work_offset} X0"),
+                formula: Some(format!("Corner X = {cx:.3}")),
+                check_span_mm: None,
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: tags.clone(),
+                touch_points: vec![TouchPointRef {
+                    index: 1,
+                    label: format!("X = {cx:.3}"),
+                    xyz: [cx, cy, 0.0],
+                    normal: [-1.0, 0.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Corner Y".into(),
+                phase: xy_phase.clone(),
+                method: "corner".into(),
+                owner: owner_for("corner"),
+                summary: format!("Touch corner Y edge at Y={cy:.3} -> {work_offset} Y0"),
+                formula: Some(format!("Corner Y = {cy:.3}")),
+                check_span_mm: None,
+                check_tol_mm: xy_tol,
+                check_note: None,
+                datum_tags: tags,
+                touch_points: vec![TouchPointRef {
+                    index: 2,
+                    label: format!("Y = {cy:.3}"),
+                    xyz: [cx, cy, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "vise_stop" => {
+            let vsx = r3(vise_stop_x_mm.unwrap_or(stock_min[0]));
+            let y_rear = outer_bnds.map(|(_, _, _, y1)| r3(y1)).unwrap_or(r3(stock_max[1]));
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: "Vise Stop".into(),
+                phase: xy_phase.clone(),
+                method: "vise_stop".into(),
+                owner: "fixture".into(),
+                summary: format!("Seat workpiece firmly against vise stop (X={vsx:.3}) -> {work_offset} X0"),
+                formula: Some(format!("Vise stop at X={vsx:.3} -> {work_offset} X0")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: 1,
+                    label: format!("X = {vsx:.3}"),
+                    xyz: [vsx, 0.0, 0.0],
+                    normal: [1.0, 0.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: "Fixed Jaw".into(),
+                phase: xy_phase.clone(),
+                method: "fixed_jaw".into(),
+                owner: "fixture".into(),
+                summary: format!("Rear face seated against fixed vise jaw (Y={}) -> {work_offset} Y0", fmt_signed3(y_rear)),
+                formula: Some(format!("Fixed jaw Y={} -> {work_offset} Y0", fmt_signed3(y_rear))),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: vec![TouchPointRef {
+                    index: 2,
+                    label: format!("Y = {}", fmt_signed3(y_rear)),
+                    xyz: [0.0, y_rear, 0.0],
+                    normal: [0.0, -1.0, 0.0],
+                }],
+                span_line: None,
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        "soft_jaw_pocket" | "dowel_pins" => {
+            let chip = if xy_kind == "soft_jaw_pocket" { "Soft Jaws" } else { "Dowel Pins" };
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: xy_kind.clone(),
+                owner: "fixture".into(),
+                summary: format!("{chip} fixture locks {work_offset} X0 = 0.000"),
+                formula: Some(format!("{chip} -> {work_offset} X0 = 0.000")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: xy_kind.clone(),
+                owner: "fixture".into(),
+                summary: format!("{chip} fixture locks {work_offset} Y0 = 0.000"),
+                formula: Some(format!("{chip} -> {work_offset} Y0 = 0.000")),
+                check_span_mm: None,
+                check_tol_mm: None,
+                check_note: None,
+                datum_tags: Vec::new(),
+                touch_points: Vec::new(),
+                span_line: None,
+                midpoint: Some([0.0, 0.0, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+        _ => {
+            // bore | boss | arc_three_point | fallback
+            let (cx, cy) = center_a.unwrap_or((meta_f("datum_x", 0.0), meta_f("datum_y", 0.0)));
+            let (cx, cy) = (r3(cx), r3(cy));
+            let dia = bounds_a
+                .map(|(x0, x1, _, _)| r3(x1 - x0))
+                .filter(|d| *d > 0.5)
+                .unwrap_or_else(|| r3(meta_f("datum_dia", 32.0)));
+            let rad = r3(dia * 0.5);
+            let is_outer = xy_kind == "boss";
+            let method = match xy_kind.as_str() {
+                "boss" => "boss",
+                "arc_three_point" => "arc_three_point",
+                _ => "bore",
+            };
+            let chip = match method {
+                "boss" => "Datum Boss",
+                "arc_three_point" => "3-Pt Arc",
+                _ => "Datum Bore",
+            };
+            let tag_lbl = if xy_datum.is_empty() { chip } else { &xy_datum };
+            let mut tags = Vec::new();
+            if !xy_datum.is_empty() {
+                tags.push(xy_datum.clone());
+            }
+            let ax = AxisReference {
+                axis: "x".into(),
+                label: "X0 (Length)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: method.into(),
+                owner: owner_for(method),
+                summary: format!("Sweep/probe {tag_lbl} (Ø{dia:.2}mm) X center -> {work_offset} X0"),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {cx:.3} (Ø{dia:.3}mm)",
+                    fmt_signed3(cx - rad),
+                    fmt_signed3(cx + rad)
+                )),
+                check_span_mm: Some(dia),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Nominal Ø{dia:.3} mm")),
+                datum_tags: tags.clone(),
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 1,
+                        label: format!("X = {:.3}", r3(cx - rad)),
+                        xyz: [r3(cx - rad), cy, 0.0],
+                        normal: if is_outer { [-1.0, 0.0, 0.0] } else { [1.0, 0.0, 0.0] },
+                    },
+                    TouchPointRef {
+                        index: 2,
+                        label: format!("X = {}", fmt_signed3(cx + rad)),
+                        xyz: [r3(cx + rad), cy, 0.0],
+                        normal: if is_outer { [1.0, 0.0, 0.0] } else { [-1.0, 0.0, 0.0] },
+                    },
+                ],
+                span_line: Some([[r3(cx - rad), cy, 0.0], [r3(cx + rad), cy, 0.0]]),
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            let ay = AxisReference {
+                axis: "y".into(),
+                label: "Y0 (Width)".into(),
+                chip: chip.into(),
+                phase: xy_phase.clone(),
+                method: method.into(),
+                owner: owner_for(method),
+                summary: format!("Sweep/probe {tag_lbl} (Ø{dia:.2}mm) Y center -> {work_offset} Y0"),
+                formula: Some(format!(
+                    "({} + {}) / 2 = {cy:.3} (Ø{dia:.3}mm)",
+                    fmt_signed3(cy + rad),
+                    fmt_signed3(cy - rad)
+                )),
+                check_span_mm: Some(dia),
+                check_tol_mm: xy_tol,
+                check_note: Some(format!("Nominal Ø{dia:.3} mm")),
+                datum_tags: tags,
+                touch_points: vec![
+                    TouchPointRef {
+                        index: 3,
+                        label: format!("Y = {}", fmt_signed3(cy + rad)),
+                        xyz: [cx, r3(cy + rad), 0.0],
+                        normal: if is_outer { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] },
+                    },
+                    TouchPointRef {
+                        index: 4,
+                        label: format!("Y = {:.3}", r3(cy - rad)),
+                        xyz: [cx, r3(cy - rad), 0.0],
+                        normal: if is_outer { [0.0, -1.0, 0.0] } else { [0.0, 1.0, 0.0] },
+                    },
+                ],
+                span_line: Some([[cx, r3(cy + rad), 0.0], [cx, r3(cy - rad), 0.0]]),
+                midpoint: Some([cx, cy, 0.0]),
+                highlight_edge: None,
+                highlight_plane_z: None,
+                active_from_segment: xy_active_seg,
+            };
+            (ax, ay)
+        }
+    };
+
+    axes.push(x_axis);
+    axes.push(y_axis);
+
+    SetupReferencingPlan {
+        work_offset,
+        pickup_mode,
+        has_preliminary_cut,
+        preliminary_cut_label,
+        locate_at_segment,
+        pre_cut_xy_note,
+        axes,
+    }
+}
+
+pub(crate) fn build_mill5_referencing_plan(
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    fixture_type: &str,
+) -> SetupReferencingPlan {
+    let work_offset = sm.work_offset.clone();
+    let stock_w = r3(stock_max[0] - stock_min[0]);
+    let stock_d = r3(stock_max[1] - stock_min[1]);
+    let stock_h = r3(stock_max[2] - stock_min[2]);
+    let z_top = r3(stock_max[2]);
+    let wh_type = exp_setup
+        .workholding
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or(fixture_type);
+    let is_rotary_chuck = matches!(wh_type, "self_centering_vise" | "5axis_vise" | "dovetail" | "chuck");
+
+    let rot_axis = AxisReference {
+        axis: "rot".into(),
+        label: "Rotation (θ)".into(),
+        chip: if is_rotary_chuck { "5-Axis Fixture".into() } else { "Fixed Jaw".into() },
+        phase: "pre_cut".into(),
+        method: if is_rotary_chuck { "fixture_alignment".into() } else { "fixed_jaw".into() },
+        owner: "fixture".into(),
+        summary: format!("5-axis {} locks workpiece C0 orientation", wh_type.replace('_', " ")),
+        formula: Some(format!("Y = {} reference edge ∥ trunnion X-axis", fmt_signed3(stock_max[1]))),
+        check_span_mm: Some(stock_w),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: None,
+        midpoint: None,
+        highlight_edge: Some([
+            [r3(stock_min[0]), r3(stock_max[1]), z_top],
+            [r3(stock_max[0]), r3(stock_max[1]), z_top],
+        ]),
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+
+    let z_axis = AxisReference {
+        axis: "z".into(),
+        label: "Z0 (Height)".into(),
+        chip: "Stock Top".into(),
+        phase: "pre_cut".into(),
+        method: "stock_top".into(),
+        owner: "operator".into(),
+        summary: format!("Touch top of stock (Z={z_top:.3}) to set {work_offset} Z0"),
+        formula: Some(format!("{work_offset} Z0 = {z_top:.3} mm (stock H = {stock_h:.3} mm)")),
+        check_span_mm: Some(stock_h),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: None,
+        midpoint: None,
+        highlight_edge: None,
+        highlight_plane_z: Some(z_top),
+        active_from_segment: 0,
+    };
+
+    let x_min = r3(stock_min[0]);
+    let x_max = r3(stock_max[0]);
+    let x_mid = r3((x_min + x_max) * 0.5);
+    let x_axis = AxisReference {
+        axis: "x".into(),
+        label: "X0 (Length)".into(),
+        chip: "Stock Center".into(),
+        phase: "pre_cut".into(),
+        method: "stock_center".into(),
+        owner: "operator".into(),
+        summary: format!("Center -X ({x_min:.3}) & +X ({}) walls -> {work_offset} X0", fmt_signed3(x_max)),
+        formula: Some(format!("({} + {}) / 2 = {x_mid:.3}", fmt_signed3(x_min), fmt_signed3(x_max))),
+        check_span_mm: Some(stock_w),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: vec![
+            TouchPointRef {
+                index: 1,
+                label: format!("X = {x_min:.3}"),
+                xyz: [x_min, 0.0, z_top],
+                normal: [1.0, 0.0, 0.0],
+            },
+            TouchPointRef {
+                index: 2,
+                label: format!("X = {}", fmt_signed3(x_max)),
+                xyz: [x_max, 0.0, z_top],
+                normal: [-1.0, 0.0, 0.0],
+            },
+        ],
+        span_line: Some([[x_min, 0.0, z_top], [x_max, 0.0, z_top]]),
+        midpoint: Some([x_mid, 0.0, z_top]),
+        highlight_edge: None,
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+
+    let y_min = r3(stock_min[1]);
+    let y_max = r3(stock_max[1]);
+    let y_mid = r3((y_min + y_max) * 0.5);
+    let y_axis = AxisReference {
+        axis: "y".into(),
+        label: "Y0 (Width)".into(),
+        chip: "Stock Center".into(),
+        phase: "pre_cut".into(),
+        method: "stock_center".into(),
+        owner: "operator".into(),
+        summary: format!("Center +Y ({}) & -Y ({y_min:.3}) walls -> {work_offset} Y0", fmt_signed3(y_max)),
+        formula: Some(format!("({} + {}) / 2 = {y_mid:.3}", fmt_signed3(y_max), fmt_signed3(y_min))),
+        check_span_mm: Some(stock_d),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: vec![
+            TouchPointRef {
+                index: 3,
+                label: format!("Y = {}", fmt_signed3(y_max)),
+                xyz: [0.0, y_max, z_top],
+                normal: [0.0, -1.0, 0.0],
+            },
+            TouchPointRef {
+                index: 4,
+                label: format!("Y = {y_min:.3}"),
+                xyz: [0.0, y_min, z_top],
+                normal: [0.0, 1.0, 0.0],
+            },
+        ],
+        span_line: Some([[0.0, y_max, z_top], [0.0, y_min, z_top]]),
+        midpoint: Some([0.0, y_mid, z_top]),
+        highlight_edge: None,
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+
+    SetupReferencingPlan {
+        work_offset,
+        pickup_mode: "setup_datum".into(),
+        has_preliminary_cut: false,
+        preliminary_cut_label: None,
+        locate_at_segment: None,
+        pre_cut_xy_note: None,
+        axes: vec![rot_axis, z_axis, x_axis, y_axis],
+    }
+}
+
+pub(crate) fn build_millturn_referencing_plan(
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    stock_dia: f64,
+    z_min: f64,
+    z_max: f64,
+    jaw_face_z: f64,
+) -> SetupReferencingPlan {
+    let work_offset = sm.work_offset.clone();
+    let z_zero_mode = crate::validator::resolve_lathe_z_zero(exp_setup);
+    let r = r3(stock_dia * 0.5);
+    let x_axis = AxisReference {
+        axis: "x".into(),
+        label: "X0 (Centerline)".into(),
+        chip: "Spindle CL".into(),
+        phase: "pre_cut".into(),
+        method: "spindle_centerline".into(),
+        owner: "machine".into(),
+        summary: "Main spindle rotation centerline (X0.000 / Y0.000)".into(),
+        formula: Some(format!("X0.000 = Spindle CL · stock Ø{:.3} mm", r3(stock_dia))),
+        check_span_mm: Some(r3(stock_dia)),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: Some([[0.0, 0.0, r3(z_min)], [0.0, 0.0, r3(z_max)]]),
+        midpoint: Some([0.0, 0.0, 0.0]),
+        highlight_edge: None,
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+    let (z_method, z_chip) = match z_zero_mode {
+        crate::validator::LatheZZeroMode::JawStop => ("jaw_stop", "Jaw Stop"),
+        crate::validator::LatheZZeroMode::BackFace => ("back_face", "Back Face"),
+        crate::validator::LatheZZeroMode::ChuckFace => ("chuck_face", "Chuck Face"),
+        crate::validator::LatheZZeroMode::RawFrontFace => ("front_face", "Raw Front"),
+        crate::validator::LatheZZeroMode::FinishedFrontFace => ("front_face", "Front Face"),
+    };
+    let z_axis = AxisReference {
+        axis: "z".into(),
+        label: "Z0 (Face)".into(),
+        chip: z_chip.into(),
+        phase: "pre_cut".into(),
+        method: z_method.into(),
+        owner: "operator".into(),
+        summary: format!("{work_offset} Z0 = {} (Z0.000)", z_zero_mode.header_label().to_ascii_lowercase()),
+        formula: Some(format!("{work_offset} Z0.000 = {} (jaw face Z={:.2})", z_zero_mode.header_label(), r3(jaw_face_z))),
+        check_span_mm: Some(r3((z_max - jaw_face_z).abs())),
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: Some([[r, 0.0, r3(jaw_face_z)], [r, 0.0, r3(z_max.max(0.0))]]),
+        midpoint: None,
+        highlight_edge: None,
+        highlight_plane_z: Some(0.0),
+        active_from_segment: 0,
+    };
+    let c_axis = AxisReference {
+        axis: "c".into(),
+        label: "C0 (Spindle Index)".into(),
+        chip: "C0 Index".into(),
+        phase: "pre_cut".into(),
+        method: "spindle_centerline".into(),
+        owner: "machine".into(),
+        summary: "Spindle C-axis encoder zero locks live-tooling angular indexing".into(),
+        formula: Some("C0.000° = Machine spindle home index".into()),
+        check_span_mm: None,
+        check_tol_mm: None,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: None,
+        midpoint: None,
+        highlight_edge: None,
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+    SetupReferencingPlan {
+        work_offset,
+        pickup_mode: "setup_datum".into(),
+        has_preliminary_cut: false,
+        preliminary_cut_label: None,
+        locate_at_segment: None,
+        pre_cut_xy_note: None,
+        axes: vec![x_axis, z_axis, c_axis],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lathe_referencing_plan(
+    exp_setup: &ExpandedSetup,
+    sm: &SetupMotion,
+    segments: &[SimSegment],
+    z_zero_mode: crate::validator::LatheZZeroMode,
+    stock_dia: f64,
+    z_min: f64,
+    z_max: f64,
+    jaw_face_z_opt: Option<f64>,
+    stick_out: f64,
+    setup_face_alw: f64,
+) -> SetupReferencingPlan {
+    let work_offset = sm.work_offset.clone();
+    let is_back_datum = z_zero_mode.is_back_datum();
+    let r = r3(stock_dia * 0.5);
+
+    // Detect bar_stop or locate_datum / probe_datum_z
+    let probe_seg = segments
+        .iter()
+        .position(|s| s.op_kind == "locate_datum" && matches!(s.kind.as_str(), "probe" | "pause"));
+    let bar_stop_seg = segments
+        .iter()
+        .position(|s| s.op_kind == "bar_stop" && s.kind == "pause");
+    let has_probe_z = probe_seg.is_some_and(|i| segments[i].kind == "probe");
+    let has_bar_stop = bar_stop_seg.is_some()
+        || exp_setup
+            .steps
+            .iter()
+            .any(|st| st.ops.iter().any(|op| op.kind == "bar_stop"));
+    let has_g52_shift = sm.g52_shift.is_some_and(|s| s[2].abs() > 1e-6);
+
+    let locate_at_segment = probe_seg.or(bar_stop_seg);
+    let pickup_mode = if has_probe_z {
+        "probe"
+    } else if probe_seg.is_some() || has_bar_stop {
+        "manual"
+    } else {
+        "setup_datum"
+    }
+    .to_string();
+
+    // Axis 1: X0 (Centerline)
+    let x_axis = AxisReference {
+        axis: "x".into(),
+        label: "X0 (Centerline)".into(),
+        chip: "Spindle CL".into(),
+        phase: "pre_cut".into(),
+        method: "spindle_centerline".into(),
+        owner: "machine".into(),
+        summary: "Lathe spindle rotation axis (X0.000)".into(),
+        formula: Some(format!(
+            "X0.000 = Spindle CL (diametral · stock Ø{:.3} mm)",
+            r3(stock_dia)
+        )),
+        check_span_mm: Some(r3(stock_dia)),
+        check_tol_mm: None,
+        check_note: Some(format!("Bar stock Ø{:.3} mm concentric to spindle axis", r3(stock_dia))),
+        datum_tags: Vec::new(),
+        touch_points: Vec::new(),
+        span_line: Some([[0.0, 0.0, r3(z_min)], [0.0, 0.0, r3(z_max)]]),
+        midpoint: Some([0.0, 0.0, 0.0]),
+        highlight_edge: None,
+        highlight_plane_z: None,
+        active_from_segment: 0,
+    };
+
+    // Axis 2: Z0 (Face / Stop / Shift / Probe)
+    let (base_method, base_chip, base_summary) = match z_zero_mode {
+        crate::validator::LatheZZeroMode::FinishedFrontFace => (
+            "front_face",
+            "Front Face",
+            format!("{work_offset} Z0 = finished front face (Z0.000)"),
+        ),
+        crate::validator::LatheZZeroMode::RawFrontFace => (
+            "front_face",
+            "Raw Front",
+            format!("{work_offset} Z0 = raw front face (Z0.000)"),
+        ),
+        crate::validator::LatheZZeroMode::JawStop => (
+            "jaw_stop",
+            "Jaw Stop",
+            format!("{work_offset} Z0 = chuck jaw stop (Z0.000, back datum)"),
+        ),
+        crate::validator::LatheZZeroMode::BackFace => (
+            "back_face",
+            "Back Face",
+            format!("{work_offset} Z0 = part back face (Z0.000, back datum)"),
+        ),
+        crate::validator::LatheZZeroMode::ChuckFace => (
+            "chuck_face",
+            "Chuck Face",
+            format!("{work_offset} Z0 = chuck face (Z0.000, back datum)"),
+        ),
+    };
+
+    let (z_span_line, z_span_mm) = if is_back_datum {
+        let len = r3(z_max.max(stick_out));
+        (Some([[r, 0.0, 0.0], [r, 0.0, len]]), Some(len))
+    } else {
+        let jaw_z = r3(jaw_face_z_opt.unwrap_or(-stick_out));
+        let len = r3((0.0 - jaw_z).abs().max(stick_out));
+        (Some([[r, 0.0, jaw_z], [r, 0.0, 0.0]]), Some(len))
+    };
+
+    let (z_method, z_chip, z_owner, z_summary, z_formula, z_tol) = if has_probe_z {
+        let probe_mv = sm.moves.iter().find(|m| m.kind == "probe_datum_z");
+        let feat = probe_mv
+            .and_then(|m| m.meta["feature"].as_str())
+            .unwrap_or("front_face");
+        let exp_z = probe_mv
+            .and_then(|m| m.meta["expected_z_mm"].as_f64())
+            .unwrap_or(0.0);
+        let tol = probe_mv.and_then(|m| m.meta["tol_mm"].as_f64()).map(r3);
+        (
+            base_method.to_string(),
+            "Probe Z0".to_string(),
+            "machine_probe".to_string(),
+            format!("Auto-probe {} at Z={:.3} -> {work_offset} Z0", feat.replace('_', " "), r3(exp_z)),
+            Some(format!(
+                "Probe {feat} Z={:.3}{} -> {work_offset} Z0.000",
+                r3(exp_z),
+                tol.map(|t| format!(" (±{t:.3}mm)")).unwrap_or_default()
+            )),
+            tol,
+        )
+    } else if has_bar_stop {
+        let stop_z = sm
+            .moves
+            .iter()
+            .find(|m| m.kind == "pause" && m.op_kind == "bar_stop")
+            .and_then(|m| m.meta["z_mm"].as_f64())
+            .unwrap_or(z_max);
+        (
+            "jaw_stop".to_string(),
+            "Bar Stop".to_string(),
+            "operator".to_string(),
+            format!("Pull bar against turret bar stop at Z={:.3} & clamp -> {work_offset} Z0", r3(stop_z)),
+            Some(format!(
+                "Bar stop Z={:.3} -> {work_offset} Z0.000 (stick-out {:.2} mm)",
+                r3(stop_z),
+                r3(stick_out)
+            )),
+            None,
+        )
+    } else if has_g52_shift {
+        let sz = r3(sm.g52_shift.unwrap()[2]);
+        (
+            base_method.to_string(),
+            format!("G52 Z{sz:.2}"),
+            "machine".to_string(),
+            format!("Automatic G52 Z{sz:.3} shift from {work_offset} for remaining bar stock"),
+            Some(format!("{work_offset} + G52 Z{sz:.3} -> new Z0.000")),
+            None,
+        )
+    } else {
+        let owner = if matches!(
+            z_zero_mode,
+            crate::validator::LatheZZeroMode::JawStop | crate::validator::LatheZZeroMode::ChuckFace
+        ) {
+            "fixture"
+        } else {
+            "operator"
+        };
+        let formula = if is_back_datum {
+            format!(
+                "{work_offset} Z0 = {} · front face at Z+{:.3} mm",
+                z_zero_mode.header_label(),
+                r3(z_max)
+            )
+        } else if setup_face_alw > 1e-4 {
+            format!(
+                "Face {:.3} mm allowance -> {work_offset} Z0.000 (stick-out {:.2} mm)",
+                r3(setup_face_alw),
+                r3(stick_out)
+            )
+        } else {
+            format!(
+                "{work_offset} Z0.000 = {} (stick-out {:.2} mm)",
+                z_zero_mode.header_label(),
+                r3(stick_out)
+            )
+        };
+        (
+            base_method.to_string(),
+            base_chip.to_string(),
+            owner.to_string(),
+            base_summary,
+            Some(formula),
+            None,
+        )
+    };
+
+    let z_axis = AxisReference {
+        axis: "z".into(),
+        label: "Z0 (Face)".into(),
+        chip: z_chip,
+        phase: "pre_cut".into(),
+        method: z_method,
+        owner: z_owner,
+        summary: z_summary,
+        formula: z_formula,
+        check_span_mm: z_span_mm,
+        check_tol_mm: z_tol,
+        check_note: None,
+        datum_tags: Vec::new(),
+        touch_points: vec![TouchPointRef {
+            index: 1,
+            label: "Z = 0.000".into(),
+            xyz: [r, 0.0, 0.0],
+            normal: [0.0, 0.0, if is_back_datum { 1.0 } else { -1.0 }],
+        }],
+        span_line: z_span_line,
+        midpoint: None,
+        highlight_edge: None,
+        highlight_plane_z: Some(0.0),
+        active_from_segment: locate_at_segment.unwrap_or(0),
+    };
+
+    SetupReferencingPlan {
+        work_offset,
+        pickup_mode,
+        has_preliminary_cut: false,
+        preliminary_cut_label: None,
+        locate_at_segment,
+        pre_cut_xy_note: None,
+        axes: vec![x_axis, z_axis],
     }
 }
 
