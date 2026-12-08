@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.15" />
+  <link rel="stylesheet" href="./landing.css?v=0.19.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.15</span>
+        <span class="brand-tag">v0.19.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.15
+            Release Notes &middot; ClearNC v0.19.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 37 of 37 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 38 of 38 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,41 @@
           </article>
           -->
 
-          <!-- ===== v0.18.15 (LATEST): Lean 4 Swept-Path & 5-Axis Singularity Proofs, HEM/Trochoidal Health & Sub-1mm Stepover ===== -->
-          <article id="v0.18.15" class="release-entry latest" data-categories="gcode sim 5axis">
+          <!-- ===== v0.19.0 (LATEST): Adaptive Clearing, Stock-Aware Rest, Helical Thread Milling, Closed-Loop Probing & Intent-Only Auto-Parameters ===== -->
+          <article id="v0.19.0" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.19.0" target="_blank" rel="noopener noreferrer">v0.19.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Mature CAM Capabilities &amp; Intent-Only Programming</span>
+                  <h2>2D Adaptive Clearing, Stock-Aware Rest Machining, Helical Thread Milling, Closed-Loop Probing &amp; Intent-Only Auto-Parameters</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Full 2D Adaptive Clearing &amp; High-Efficiency Milling (HEM):</strong> Constant-engagement trochoidal/adaptive pocket clearing with outside-in air entry for open pockets (preserving sloped/angled walls), floor micro-lift on non-cutting return moves, and radial chip-thinning (RCT) feed optimization.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>True Stock-Aware Rest Machining:</strong> Computes exact uncut material remaining from prior roughing passes to peel only uncut corners with zero straight-wall air-cutting, and automatically infers the prior roughing tool when omitted.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Native Helical Thread Milling:</strong> Full single-point and multi-form carbide thread milling (ID/OD, RH/LH, metric &amp; imperial, multi-pass radial infeed, spring passes, wear/controller cutter compensation with open-air tangential lead-in) using the same hole-pattern syntax as tapping.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Closed-Loop In-Process Probing &amp; Adaptive Tool-Wear Compensation:</strong> Inline <code>verify_size</code> (including <code>verify_size: 0.015mm</code> shorthand) and standalone probe-and-adjust cycles across Fanuc, Mitsubishi M80, Haas, Mazak, Siemens, and Okuma controls — with clamped wear-offset adjustments, out-of-tolerance halts, and a manual operator-gauge fallback mode.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Intent-Only Auto-Parameters (Milling, Turning &amp; Mill-Turn):</strong> Automatically derives omitted speeds, feeds, CSS + safe max-RPM clamps, axial/radial cut depths, boring-bar L/D reach derating, threading pass schedules, entries, lead-ins, pecks, and coolant — cutting ~64% of milling parameter boilerplate with full G-code and Process Health transparency while never overriding explicit user values.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>118 Lean 4 Safety Proofs, Lathe ID-Bore &amp; G76 Parity &amp; 18 Verified Examples:</strong> Expanded formal verification to 118 standard-axiom Lean 4 theorems (zero shortcuts) covering advanced CAM safety, Siemens/Okuma 3-axis kernel parity, conservative lathe cleared-ID-bore tracking, and G76 multi-pass threading parity — plus two new Intent-Only showcase examples (SUS304 3-axis manifold &amp; EN8 lathe shaft) certified across all 55 machines.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_manifold_mill3">Try Intent-Only Milling <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_shaft_lathe">Try Intent-Only Turning <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.15: Lean 4 Swept-Path & 5-Axis Singularity Proofs, HEM/Trochoidal Health & Sub-1mm Stepover ===== -->
+          <article id="v0.18.15" class="release-entry" data-categories="gcode sim 5axis">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.15" target="_blank" rel="noopener noreferrer">v0.18.15</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -139,7 +172,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Formal Swept-Path Proofs &amp; True Full-Flute HEM</span>
+                  <span class="release-kicker">Formal Swept-Path Proofs &amp; True Full-Flute HEM</span>
                   <h2>Lean 4 Swept-Path 3D Keep-Out &amp; 5-Axis Singularity Proofs, Fail-Closed Gatekeeper &amp; HEM-Aware Health</h2>
                 </div>
               </div>
@@ -1599,7 +1632,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.15 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.19.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1614,6 +1647,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.15"></script>
+  <script src="./landing.js?v=0.19.0"></script>
 </body>
 </html>

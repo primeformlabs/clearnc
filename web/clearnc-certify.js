@@ -13,7 +13,7 @@ import {
   DEFAULT_MAX_URL_LENGTH,
   buildGitHubIssueUrl,
   copyTextToClipboard,
-} from './clearnc-review-submit.js?v=0.18.15';
+} from './clearnc-review-submit.js?v=0.19.0';
 
 export const CERT_FAILURE_LABELS = ['certification-failure', 'bug'];
 export const VERIFY_FAILURE_LABELS = ['verification-failure', 'bug'];
@@ -254,7 +254,7 @@ export function buildCliReproCommand(payload = {}) {
 export function buildCertificationFailureReport(payload = {}) {
   const cert = payload.certification || null;
   const gv = payload.gcodeVerification || null;
-  const versionRaw = cert?.clearnc_version || payload.version || '0.18.15';
+  const versionRaw = cert?.clearnc_version || payload.version || '0.19.0';
   const version = String(versionRaw).startsWith('v') ? versionRaw : `v${versionRaw}`;
   const fileName = payload.fileName || 'program.cnc';
   const flavor = cert?.flavor || payload.flavor || 'mill_3axis';
