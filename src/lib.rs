@@ -152,7 +152,7 @@ fn validate_ast_for_controller_with_auto(
     let mut report = ValidationReport::default();
     let mut expanded = expander::expand_program(ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
-    let auto_ops = auto_params::apply_milling_auto_params(&mut expanded, machine.as_ref());
+    let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
     (report, expanded, auto_ops)
 }
@@ -183,7 +183,7 @@ fn validate_source_for_controller_with_auto(
     };
     let mut expanded = expander::expand_program(&ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
-    let auto_ops = auto_params::apply_milling_auto_params(&mut expanded, machine.as_ref());
+    let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
     (report, Some(expanded), auto_ops)
 }
@@ -467,14 +467,17 @@ fn compile_expanded(
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
-            let plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
+            let mut plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
+            auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
-            let health = Some(process_health::evaluate_process_health(
+            let mut health_report = process_health::evaluate_process_health(
                 &optimized,
                 machine.as_ref(),
                 Some(&plan),
-            ));
+            );
+            auto_params::attach_to_process_health(&auto_derived_ops, &mut health_report);
+            let health = Some(health_report);
             let sim = if optimized.setups.is_empty() {
                 None
             } else {

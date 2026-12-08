@@ -334,6 +334,11 @@ pub fn post_millturn_for_machine(
                 modal.reset();
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
+            }
+
             match mv.kind.as_str() {
                 "mode_turn" => {
                     if twp_active {
@@ -1113,6 +1118,11 @@ fn post_millturn_okuma_osp(
                 lines.push("G80".into());
                 canned_active = false;
                 modal.reset();
+            }
+
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
             }
 
             match mv.kind.as_str() {
@@ -1899,6 +1909,11 @@ fn post_millturn_siemens_840d(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("; AUTO: {}", comment(&body)));
             }
 
             match mv.kind.as_str() {

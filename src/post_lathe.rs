@@ -448,6 +448,10 @@ pub fn post_lathe_setups(
                     tools.push(tn.clone());
                 }
             }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
+            }
             emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, &machine, opts);
         }
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -598,6 +602,10 @@ fn post_lathe_iso(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
             }
             emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine, opts);
         }
@@ -1062,6 +1070,10 @@ fn post_lathe_haas(
                 }
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
+            }
             let next_mv = setup.moves.get(mv_idx + 1);
             emit_lathe_move_haas(
                 &mut lines,
@@ -1479,6 +1491,10 @@ fn post_lathe_siemens(
                     tools.push(tn.clone());
                 }
             }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("; AUTO: {}", comment(&body)));
+            }
             emit_lathe_move_siemens(
                 &mut lines,
                 mv,
@@ -1860,6 +1876,10 @@ fn post_lathe_okuma(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
             }
             emit_lathe_move_okuma(
                 &mut lines,
