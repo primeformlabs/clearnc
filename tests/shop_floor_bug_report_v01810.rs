@@ -50,7 +50,7 @@ setup "Op 1" (axis: +Z) {
   safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
 
   step "Face Top (One-Way Climb)" {
-    face_mill { tool: face_63, from_z: 0mm, to_z: -0.5mm, step_down: 0.5mm, step_over: 60%, speed: 480 rpm, feed: 320 mm/min, coolant: flood }
+    face_mill { tool: face_63, from_z: 0mm, to_z: -0.5mm, step_down: 0.5mm, step_over: 60%, pattern: one_way, speed: 480 rpm, feed: 320 mm/min, coolant: flood }
   }
 
   step "Outer Profile Multi-Pass Rough + Arc Lead-In Finish" {

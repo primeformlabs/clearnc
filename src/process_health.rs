@@ -1650,7 +1650,22 @@ fn evaluate_milling_op(
         Some(q) if q.dimension == Dimension::Length => q.value,
         _ => match kind {
             "slot" | "keyway" => tdia,
-            "face_mill" => tdia * 0.65,
+            "face_mill" => {
+                let cap_frac = tool
+                    .and_then(|t| t.get("max_step_over"))
+                    .and_then(EvalVal::as_qty)
+                    .map(|q| {
+                        if q.dimension == Dimension::Percent {
+                            (q.value / 100.0).clamp(0.10, 0.90)
+                        } else if q.dimension == Dimension::Length && tdia > 0.5 {
+                            (q.value / tdia).clamp(0.10, 0.90)
+                        } else {
+                            0.75
+                        }
+                    })
+                    .unwrap_or(0.75);
+                tdia * cap_frac.min(0.75)
+            }
             "thread_mill" => tm_phys.map_or((tdia * 0.12).max(0.3), |p| p.ae_mm),
             "profile_outside" => {
                 let (eff_ae, _) = profile_outside_radial_engagement_mm(prog, op, tdia, tool);
