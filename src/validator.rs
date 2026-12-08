@@ -24,7 +24,7 @@ const LATHE_OPS: &[&str] = &[
 const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap",
+    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
 ];
@@ -32,7 +32,7 @@ const MILL3_OPS: &[&str] = &[
 const MILL5_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap",
+    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
     "sampled_5axis",
@@ -57,7 +57,7 @@ const KNOWN_TOOL_TYPES: &[&str] = &[
     "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
     "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
     "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
-    "countersink", "rigid_tap", "tap", "reamer", "bore_head", "touch_probe", "bar_stop",
+    "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head", "touch_probe", "bar_stop",
 ];
 
 const KNOWN_CHUCK_TYPES: &[&str] = &[
@@ -92,7 +92,7 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 const TOOL_ALLOWED_KEYS: &[&str] = &[
     "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
-    "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
+    "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
@@ -162,6 +162,11 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "tap" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "speed", "feed", "coolant",
+            "datum_tag", "datum_tags",
+        ]),
+        "thread_mill" => Some(&[
+            "tool", "at", "spec", "z_top", "z_bottom", "depth", "side", "hand", "direction",
+            "passes", "spring_pass", "comp_mode", "speed", "feed", "coolant",
             "datum_tag", "datum_tags",
         ]),
         "face_mill" => Some(&[
@@ -255,6 +260,7 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "ream" => Some(&["reamer"]),
         "bore" => Some(&["bore_head", "flat_end_mill", "id_bore"]),
         "tap" => Some(&["rigid_tap", "tap"]),
+        "thread_mill" => Some(&["thread_mill"]),
         "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
         "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
             Some(&["flat_end_mill", "ball_end_mill", "bull_nose_end_mill"])
@@ -267,7 +273,7 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
             "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
             "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
             "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
-            "countersink", "rigid_tap", "tap", "reamer", "bore_head",
+            "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head",
         ]),
         _ => None,
     }
@@ -3014,7 +3020,7 @@ fn validate_common_op(
     // 8. Required parameters (Bug #19) — reject missing values rather than silently machining hardcoded defaults
     let is_hole_op = matches!(
         op.kind.as_str(),
-        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
     );
     if is_hole_op {
         let has_depth = op.fields.contains_key("depth") || op.fields.contains_key("z_bottom");
@@ -7345,7 +7351,7 @@ fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> b
             }
             true
         }
-        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
             let pts = resolve_op_points(op, prog);
             !pts.is_empty() && pts.iter().all(|&(x, y)| x.hypot(y) <= 0.05)
         }
@@ -7729,20 +7735,35 @@ fn validate_mill3(
         }
         // (round(x*100), round(y*100)) -> (dia_mm, depth_mm, tip_angle_deg)
         let mut drilled_holes: HashMap<(i64, i64), (f64, f64, f64)> = HashMap::new();
+        // (round(x*100), round(y*100)) -> (dia_mm, depth_mm) for circularly pocketed pilot bores
+        let mut circular_pockets: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
         // (round(x*100), round(y*100)) -> (spot_dia_at_top_mm, spot_angle_deg, spot_depth_mm, tool_name)
         let mut spotted_holes: HashMap<(i64, i64), (f64, f64, f64, String)> = HashMap::new();
-        // Pre-scan tapped holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
+        // Pre-scan tapped / internal thread-milled holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
         let mut tapped_hole_major: HashMap<(i64, i64), f64> = HashMap::new();
         for st in &setup.steps {
             for o in &st.ops {
-                if o.kind == "tap" {
+                if o.kind == "tap" || o.kind == "thread_mill" {
+                    let is_outside_tm = o.kind == "thread_mill"
+                        && matches!(
+                            o.fields.get("side").and_then(EvalVal::as_str),
+                            Some("outside" | "od" | "external")
+                        );
+                    if is_outside_tm {
+                        continue;
+                    }
                     let t_nm = o.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
-                    let major = prog
-                        .tools
-                        .get(t_nm)
-                        .and_then(|tf| tf.get("spec").and_then(EvalVal::as_str))
-                        .and_then(parse_iso_metric)
-                        .map(|(d, _)| d)
+                    let major = o
+                        .fields
+                        .get("spec")
+                        .and_then(EvalVal::as_str)
+                        .or_else(|| {
+                            prog.tools
+                                .get(t_nm)
+                                .and_then(|tf| tf.get("spec").and_then(EvalVal::as_str))
+                        })
+                        .and_then(crate::thread_mill::parse_thread_mill_spec)
+                        .map(|s| s.major_dia_mm)
                         .or_else(|| {
                             prog.tools
                                 .get(t_nm)
@@ -8246,7 +8267,10 @@ fn validate_mill3(
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
                 validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
-                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                if matches!(
+                    op.kind.as_str(),
+                    "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
+                ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
                 }
                 if op.kind == "edge_break" {
@@ -8371,6 +8395,22 @@ fn validate_mill3(
                 if op.kind == "pocket" {
                     let bname = op.fields.get("boundary").and_then(EvalVal::as_str).unwrap_or("");
                     if let Some(cont) = prog.contours.get(bname) {
+                        if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+                            if let Some((x0, x1, y0, y1)) = contour_xy_bbox(cont, &op.transform) {
+                                let cdia = ((x1 - x0).abs() + (y1 - y0).abs()) * 0.5;
+                                let ckey = (
+                                    (((x0 + x1) * 0.5) * 100.0).round() as i64,
+                                    (((y0 + y1) * 0.5) * 100.0).round() as i64,
+                                );
+                                circular_pockets
+                                    .entry(ckey)
+                                    .and_modify(|e| {
+                                        e.0 = e.0.max(cdia);
+                                        e.1 = e.1.max(cut_depth);
+                                    })
+                                    .or_insert((cdia, cut_depth));
+                            }
+                        }
                         if let Some((x_min, x_max, y_min, y_max)) = contour_xy_bbox(cont, &op.transform) {
                             let cur_bbox = SetupPocketBBox {
                                 name: bname.to_string(),
@@ -8777,7 +8817,7 @@ fn validate_mill3(
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
 
-                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap") {
+                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill") {
                     let pts = resolve_op_points(op, prog);
                     for (px, py) in &pts {
                         for (cname, czone) in &active_clamps {
@@ -8917,6 +8957,21 @@ fn validate_mill3(
                                 })
                                 .or_insert((tdia, eff_tip_depth, tip_angle));
                         }
+                    } else if op.kind == "thread_mill" {
+                        crate::thread_mill::validate_thread_mill_op(
+                            op,
+                            prog,
+                            tool_name,
+                            tool,
+                            &pts,
+                            eff_z_top,
+                            cut_depth,
+                            &drilled_holes,
+                            &circular_pockets,
+                            s_title,
+                            st_title,
+                            report,
+                        );
                     } else if matches!(op.kind.as_str(), "tap" | "ream" | "bore") {
                         for (px, py) in pts {
                             let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
@@ -10029,7 +10084,10 @@ fn validate_mill5(
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
                 validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
-                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                if matches!(
+                    op.kind.as_str(),
+                    "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
+                ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
                 }
                 if op.kind == "edge_break" {

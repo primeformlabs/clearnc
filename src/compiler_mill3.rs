@@ -4483,6 +4483,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             }
                         }
                     }
+                    "thread_mill" => {
+                        crate::thread_mill::compile_thread_mill_op(
+                            &mut moves,
+                            &base,
+                            op,
+                            prog,
+                            tool,
+                            retract_z,
+                            clearance_z,
+                            feed,
+                        );
+                    }
                     "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
                         let pts = resolve_op_points(op, prog);
                         if !pts.is_empty() {
@@ -6151,7 +6163,10 @@ pub(crate) fn build_mill_tool_ref_meta(
             if op.fields.get("tool").and_then(EvalVal::as_str) != Some(tool_name) {
                 continue;
             }
-            if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+            if matches!(
+                op.kind.as_str(),
+                "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
+            ) {
                 let op_cm = resolve_mill_comp_mode(op, tool);
                 if op_cm != MillCompMode::Cam {
                     comp_mode = op_cm;

@@ -4552,7 +4552,7 @@ fn summarize_finished_mill_geom(
                 hole_kind,
                 ..
             } => {
-                if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap") {
+                if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap" | "thread_mill") {
                     let z_bot = *z_top - *depth;
                     let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
                     hole_map
