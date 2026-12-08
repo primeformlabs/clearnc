@@ -311,3 +311,78 @@ fn studio_wasm_export_does_not_invert_arcs_on_flipped_neg_z_setup() {
         "Studio WASM and CLI must emit identical Setup 2 G-code"
     );
 }
+
+#[test]
+fn issue32_tight_internal_slot_lead_in_never_gouges_opposite_wall() {
+    // Exact reproduction of GitHub Issue #32:
+    // Ø8mm end mill in a 9.10mm wide slot (only 0.70mm total centerline gap with 0.20mm leave_wall)
+    // using `lead_in: arc(rad: 0.2mm)` (CAM), `lead_in: arc(rad: 0.35mm)` (wear), AND ultra-tight
+    // linear lead-in fallback (only 0.20mm total gap) must stay strictly inside the walls with 0 gouges.
+    let src = r#"clearnc v1
+program "Issue32_Tight_Internal_LeadIn" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (125mm, 104mm, 16mm) }
+tools {
+  tool em_8 { pocket: 4, type: flat_end_mill, dia: 8mm, flutes: 4, flute_len: 20mm, reach: 24mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+}
+contour left_slot  { rect center: (-45mm, 0mm), size: (9.10mm, 80mm), corner_rad: 4.55mm }
+contour right_slot { rect center: ( 45mm, 0mm), size: (9.10mm, 80mm), corner_rad: 4.55mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 7.5mm, jaw_top_z: -8.5mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Rough & finish tight 9.10mm slots with Ø8mm end mill" {
+    profile_inside { tool: em_8, contour: left_slot,  z_top: -0.5mm, z_bottom: -3.5mm, step_down: 1.5mm, leave_wall: 0.20mm, comp_mode: cam,  lead_in: arc(rad: 0.2mm),  speed: 2500 rpm, feed: 220 mm/min, coolant: flood }
+    profile_inside { tool: em_8, contour: left_slot,  z_top: -0.5mm, z_bottom: -3.5mm, step_down: 3.0mm,                     comp_mode: wear, lead_in: arc(rad: 0.35mm), speed: 2600 rpm, feed: 240 mm/min, coolant: flood }
+    profile_inside { tool: em_8, contour: right_slot, z_top: -0.5mm, z_bottom: -3.5mm, step_down: 1.5mm, leave_wall: 0.45mm, comp_mode: wear,                           speed: 2500 rpm, feed: 220 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(res.ok, "Issue #32 compile failed:\n{}", res.validation.format_human());
+    let gv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification missing");
+    assert!(
+        gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0,
+        "Issue #32 tight slot lead-in caused crash/gouge (crashes={}, gouges={}): {:?}",
+        gv.sim_collisions_total,
+        gv.part_gouges_total,
+        gv.issues
+    );
+
+    // Verify WASM Safety Gate certification passes cleanly too
+    let cert_req = json!({
+        "source": src,
+        "controller": "mitsubishi_m80",
+        "pickup_mode": "manual",
+        "strict": false
+    });
+    let cert_bytes = clearnc::wasm::certify_json(cert_req.to_string().as_bytes()).expect("wasm certify");
+    let cert: serde_json::Value = serde_json::from_slice(&cert_bytes).expect("valid certify json");
+    assert_eq!(
+        cert["ok"],
+        json!(true),
+        "Issue #32 program must certify cleanly with zero gouges: {cert}"
+    );
+    assert_eq!(
+        cert["status"],
+        json!("certified"),
+        "Issue #32 program must have certified status: {cert}"
+    );
+}
+

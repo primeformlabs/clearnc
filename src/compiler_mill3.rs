@@ -6332,47 +6332,98 @@ fn emit_crc_contour_pass(
     let n_out = normal(t_end);
     let end_pt = path.end();
 
-    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly
-    let eff_arc_r: Option<f64> = arc_rad_opt.and_then(|req_r| {
-        let clamped_r = if inside_contour {
-            let pts = path.outline();
-            let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-            for &(px, py) in &pts {
-                x0 = x0.min(px);
-                x1 = x1.max(px);
-                y0 = y0.min(py);
-                y1 = y1.max(py);
+    // Measure available interior span when cutting inside a contour so neither
+    // arc lead-ins nor linear lead-in fallbacks can ever cross into the opposite wall.
+    let inside_outline: Option<Vec<(f64, f64)>> = inside_contour.then(|| path.outline());
+    let inside_min_half: Option<f64> = inside_outline.as_ref().and_then(|pts| {
+        let (mut x0, mut x1, mut y0, mut y1) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for &(px, py) in pts {
+            x0 = x0.min(px);
+            x1 = x1.max(px);
+            y0 = y0.min(py);
+            y1 = y1.max(py);
+        }
+        (x1 > x0 && y1 > y0).then(|| 0.5 * (x1 - x0).min(y1 - y0))
+    });
+    let point_stays_inside = |pt: (f64, f64)| -> bool {
+        match inside_outline.as_deref() {
+            Some(pts) if pts.len() >= 3 => {
+                point_inside_polygon(pt, pts)
+                    || (pt.0 - path.start.0).hypot(pt.1 - path.start.1) <= 1e-4
+                    || (pt.0 - end_pt.0).hypot(pt.1 - end_pt.1) <= 1e-4
             }
-            let min_half = if x1 > x0 && y1 > y0 {
-                0.5 * (x1 - x0).min(y1 - y0)
-            } else {
-                req_r
-            };
-            req_r.min((min_half * 0.80).max(0.0))
-        } else {
-            req_r
-        };
+            _ => true,
+        }
+    };
+
+    // Check if tangential G02/G03 arc lead-in/lead-out fits cleanly
+    let eff_arc_spec: Option<(f64, f64)> = arc_rad_opt.and_then(|req_r| {
         let min_req = if comp_mode == MillCompMode::Controller {
             tool_r + 0.8
         } else {
-            0.25
+            0.10
         };
-        (clamped_r >= min_req).then_some(clamped_r)
+        let mut arc_r = if let Some(mh) = inside_min_half {
+            req_r.min((mh * 0.85).max(0.0))
+        } else {
+            req_r
+        };
+        let mut lin_d = if comp_mode == MillCompMode::Controller {
+            lead_in_mm.max(tool_r + 1.5)
+        } else if inside_contour {
+            (arc_r * 0.45).clamp(0.10, 1.0)
+        } else {
+            (arc_r * 0.35).clamp(0.5, 2.0)
+        };
+        if let Some(mh) = inside_min_half {
+            let max_inward = (mh * 1.75).max(0.0);
+            if comp_mode != MillCompMode::Cam && arc_r + lin_d > max_inward {
+                // Keep both arc_r and the G41/G42 linear activation move inside the opposite wall
+                lin_d = (max_inward - arc_r).max(0.05);
+                if arc_r + lin_d > max_inward {
+                    arc_r = (max_inward * 0.65).max(0.0);
+                    lin_d = (max_inward - arc_r).max(0.05);
+                }
+            }
+        }
+        if arc_r < min_req {
+            return None;
+        }
+        // Verify candidate entry/exit points lie inside the contour (halving once if near a tight corner)
+        for _ in 0..3 {
+            let c_in = (path.start.0 + n_in.0 * arc_r, path.start.1 + n_in.1 * arc_r);
+            let a_in = (c_in.0 - t_start.0 * arc_r, c_in.1 - t_start.1 * arc_r);
+            let c_out = (end_pt.0 + n_out.0 * arc_r, end_pt.1 + n_out.1 * arc_r);
+            let a_out = (c_out.0 + t_end.0 * arc_r, c_out.1 + t_end.1 * arc_r);
+            let l_in = (a_in.0 + n_in.0 * lin_d, a_in.1 + n_in.1 * lin_d);
+            let l_out = (a_out.0 + n_out.0 * lin_d, a_out.1 + n_out.1 * lin_d);
+            let in_ok = point_stays_inside(a_in)
+                && point_stays_inside(a_out)
+                && (comp_mode == MillCompMode::Cam
+                    || (point_stays_inside(l_in) && point_stays_inside(l_out)));
+            if in_ok {
+                return Some((arc_r, lin_d));
+            }
+            arc_r *= 0.65;
+            lin_d = (lin_d * 0.65).max(0.05);
+            if arc_r < min_req {
+                break;
+            }
+        }
+        None
     });
 
-    if let Some(arc_r) = eff_arc_r {
+    if let Some((arc_r, lin_d)) = eff_arc_spec {
         let arc_kind = if crc_code == "G42" { "arc_cw" } else { "arc_ccw" };
         let c_in = (path.start.0 + n_in.0 * arc_r, path.start.1 + n_in.1 * arc_r);
         let a_in = (c_in.0 - t_start.0 * arc_r, c_in.1 - t_start.1 * arc_r);
         let c_out = (end_pt.0 + n_out.0 * arc_r, end_pt.1 + n_out.1 * arc_r);
         let a_out = (c_out.0 + t_end.0 * arc_r, c_out.1 + t_end.1 * arc_r);
-        let lin_d = if comp_mode == MillCompMode::Controller {
-            lead_in_mm.max(tool_r + 1.5)
-        } else if inside_contour {
-            (arc_r * 0.45).clamp(0.25, 1.0)
-        } else {
-            (arc_r * 0.35).clamp(0.5, 2.0)
-        };
         let l_in = (a_in.0 + n_in.0 * lin_d, a_in.1 + n_in.1 * lin_d);
         let l_out = (a_out.0 + n_out.0 * lin_d, a_out.1 + n_out.1 * lin_d);
 
@@ -6488,7 +6539,37 @@ fn emit_crc_contour_pass(
         return;
     }
 
-    let (lead_start, lead_end) = contour_path_lead_points(&path, crc_code, lead_in_mm, lead_out_mm);
+    // Clamp linear lead-in/lead-out strictly inside narrow internal contours so
+    // the plunge/exit point never crosses into the opposite finished wall.
+    let mut eff_lead_in = if let Some(mh) = inside_min_half {
+        lead_in_mm.min((mh * 1.70).max(0.0))
+    } else {
+        lead_in_mm
+    };
+    let mut eff_lead_out = if let Some(mh) = inside_min_half {
+        lead_out_mm.min((mh * 1.70).max(0.0))
+    } else {
+        lead_out_mm
+    };
+    let (mut lead_start, mut lead_end) =
+        contour_path_lead_points(&path, crc_code, eff_lead_in, eff_lead_out);
+    if inside_contour {
+        for _ in 0..6 {
+            if point_stays_inside(lead_start) && point_stays_inside(lead_end) {
+                break;
+            }
+            eff_lead_in *= 0.5;
+            eff_lead_out *= 0.5;
+            if eff_lead_in < 0.05 && eff_lead_out < 0.05 {
+                lead_start = path.start;
+                lead_end = end_pt;
+                break;
+            }
+            let pts = contour_path_lead_points(&path, crc_code, eff_lead_in, eff_lead_out);
+            lead_start = pts.0;
+            lead_end = pts.1;
+        }
+    }
     if lift_before_entry {
         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
     }
@@ -6510,21 +6591,28 @@ fn emit_crc_contour_pass(
         feed_mode: Some("mm_min".into()),
         ..base.clone()
     });
-    // Linear lead-in activating G41/G42 cutter radius compensation
-    moves.push(Move {
-        kind: "linear".into(),
-        x: Some(path.start.0),
-        y: Some(path.start.1),
-        z: Some(z_next),
-        feed: Some(feed),
-        feed_mode: Some("mm_min".into()),
-        meta: json!({
-            "crc": crc_code,
-            "comp_mode": comp_mode.as_str(),
-            "crc_lead_in": true,
-        }),
-        ..base.clone()
-    });
+    let has_lead_in_move = (lead_start.0 - path.start.0).hypot(lead_start.1 - path.start.1) > 1e-4;
+    if has_lead_in_move || comp_mode != MillCompMode::Cam {
+        // Linear lead-in (activating G41/G42 cutter radius compensation when not in CAM mode)
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(path.start.0),
+            y: Some(path.start.1),
+            z: Some(z_next),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            meta: if comp_mode != MillCompMode::Cam {
+                json!({
+                    "crc": crc_code,
+                    "comp_mode": comp_mode.as_str(),
+                    "crc_lead_in": true,
+                })
+            } else {
+                serde_json::Value::Null
+            },
+            ..base.clone()
+        });
+    }
     // Contour cutting moves with active CRC metadata
     let concave_arc = if inside_contour && comp_mode != MillCompMode::Controller && tool_r > 0.1 {
         Some((tool_r, crc_code != "G42"))
@@ -6533,30 +6621,39 @@ fn emit_crc_contour_pass(
     };
     let cut_start = moves.len();
     emit_contour_path_moves_scaled(moves, &path, z_next, feed, concave_arc, base);
-    for mv in &mut moves[cut_start..] {
-        let mut obj = match std::mem::take(&mut mv.meta) {
-            serde_json::Value::Object(m) => m,
-            _ => serde_json::Map::new(),
-        };
-        obj.insert("comp_mode".into(), json!(comp_mode.as_str()));
-        obj.insert("crc_active".into(), json!(crc_code));
-        mv.meta = serde_json::Value::Object(obj);
+    if comp_mode != MillCompMode::Cam {
+        for mv in &mut moves[cut_start..] {
+            let mut obj = match std::mem::take(&mut mv.meta) {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("comp_mode".into(), json!(comp_mode.as_str()));
+            obj.insert("crc_active".into(), json!(crc_code));
+            mv.meta = serde_json::Value::Object(obj);
+        }
     }
-    // Linear lead-out cancelling G40 cutter radius compensation
-    moves.push(Move {
-        kind: "linear".into(),
-        x: Some(lead_end.0),
-        y: Some(lead_end.1),
-        z: Some(z_next),
-        feed: Some(feed),
-        feed_mode: Some("mm_min".into()),
-        meta: json!({
-            "crc": "G40",
-            "comp_mode": comp_mode.as_str(),
-            "crc_lead_out": true,
-        }),
-        ..base.clone()
-    });
+    let has_lead_out_move = (lead_end.0 - end_pt.0).hypot(lead_end.1 - end_pt.1) > 1e-4;
+    if has_lead_out_move || comp_mode != MillCompMode::Cam {
+        // Linear lead-out (cancelling G40 cutter radius compensation when not in CAM mode)
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(lead_end.0),
+            y: Some(lead_end.1),
+            z: Some(z_next),
+            feed: Some(feed),
+            feed_mode: Some("mm_min".into()),
+            meta: if comp_mode != MillCompMode::Cam {
+                json!({
+                    "crc": "G40",
+                    "comp_mode": comp_mode.as_str(),
+                    "crc_lead_out": true,
+                })
+            } else {
+                serde_json::Value::Null
+            },
+            ..base.clone()
+        });
+    }
 }
 
 impl PathSeg2D {
@@ -7404,15 +7501,20 @@ fn contour_path(
         if it.kind == "rect" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
-            let hx = (w / 2.0 + offset).max(0.5);
-            let hy = (h / 2.0 + offset).max(0.5);
+            let raw_hx = w / 2.0 + offset;
+            let raw_hy = h / 2.0 + offset;
+            if inside && (raw_hx <= 1e-4 || raw_hy <= 1e-4) {
+                continue;
+            }
+            let hx = raw_hx.max(0.02);
+            let hy = raw_hy.max(0.02);
             let cr_raw = q_or(it.fields.get("corner_rad"), 0.0);
             let cr = if cr_raw > 0.01 {
-                (cr_raw + offset).clamp(0.0, (hx.min(hy) - 0.05).max(0.0))
+                (cr_raw + offset).clamp(0.0, hx.min(hy))
             } else {
                 0.0
             };
-            if cr > 0.25 {
+            if cr > 0.02 {
                 // Exact 8-segment CCW rounded rectangle (4 straight edges + 4 true 90° arcs)
                 let start = (cx - hx + cr, cy - hy);
                 let mut segs = Vec::with_capacity(8);
@@ -7454,7 +7556,11 @@ fn contour_path(
             }
         } else if it.kind == "circle" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-            let rad = (q_or(it.fields.get("dia"), 20.0) / 2.0 + offset).max(0.5);
+            let raw_rad = q_or(it.fields.get("dia"), 20.0) / 2.0 + offset;
+            if inside && raw_rad <= 1e-4 {
+                continue;
+            }
+            let rad = raw_rad.max(0.02);
             let p_pos = (cx + rad, cy);
             let p_neg = (cx - rad, cy);
             local_path = Some(ContourPath2D {
@@ -7471,7 +7577,11 @@ fn contour_path(
                 tuple_xy(it.fields.get("to")),
                 q_opt(it.fields.get("width")),
             ) {
-                let rad = (width / 2.0 + offset).max(0.5);
+                let raw_rad = width / 2.0 + offset;
+                if inside && raw_rad <= 1e-4 {
+                    continue;
+                }
+                let rad = raw_rad.max(0.02);
                 let dx = p2.0 - p1.0;
                 let dy = p2.1 - p1.1;
                 let len = dx.hypot(dy);
@@ -8044,15 +8154,20 @@ fn contour_polyline(
         if it.kind == "rect" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
             let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
-            let hx = (w / 2.0 + offset).max(0.5);
-            let hy = (h / 2.0 + offset).max(0.5);
+            let raw_hx = w / 2.0 + offset;
+            let raw_hy = h / 2.0 + offset;
+            if inside && (raw_hx <= 1e-4 || raw_hy <= 1e-4) {
+                continue;
+            }
+            let hx = raw_hx.max(0.02);
+            let hy = raw_hy.max(0.02);
             let cr_raw = q_or(it.fields.get("corner_rad"), 0.0);
             let cr = if cr_raw > 0.01 {
-                (cr_raw + offset).clamp(0.0, (hx.min(hy) - 0.05).max(0.0))
+                (cr_raw + offset).clamp(0.0, hx.min(hy))
             } else {
                 0.0
             };
-            if cr > 0.25 {
+            if cr > 0.02 {
                 // Smooth CCW rounded-rectangle polyline (4 quarter-arcs)
                 let corners = [
                     (cx + hx - cr, cy - hy + cr, -PI / 2.0, 0.0),
@@ -8077,7 +8192,11 @@ fn contour_polyline(
             }
         } else if it.kind == "circle" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
-            let rad = (q_or(it.fields.get("dia"), 20.0) / 2.0 + offset).max(0.5);
+            let raw_rad = q_or(it.fields.get("dia"), 20.0) / 2.0 + offset;
+            if inside && raw_rad <= 1e-4 {
+                continue;
+            }
+            let rad = raw_rad.max(0.02);
             pts = (0..CIRCLE_SEGS)
                 .map(|k| {
                     let a = 2.0 * PI * (k as f64) / (CIRCLE_SEGS as f64);

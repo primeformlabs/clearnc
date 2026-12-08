@@ -184,7 +184,7 @@ jobs:
           grep -q "G68_ROTATION_LEAKED_ACROSS_M06" /tmp/m3.out
 
           # 4. Rapid into strap clamp keep-out box
-          sed 's/G00 X5\.983 Y0\./G00 X-118. Y0.\nZ10.\nG00 X5.983 Y0./' /tmp/mill3.nc > /tmp/m4_clamp.nc
+          sed 's/G00 X5\. Y0\./G00 X-118. Y0.\nZ10.\nG00 X5. Y0./' /tmp/mill3.nc > /tmp/m4_clamp.nc
           if "$CERT" --mode mill3 /tmp/m4_clamp.nc --keep-out "left_strap:-132,-104,-22,22,0,16" > /tmp/m4.out 2>&1; then
             cat /tmp/m4.out
             echo "ERROR: strap clamp crash mutation was not rejected!"
@@ -194,7 +194,7 @@ jobs:
           grep -q "RAPID_INTO_KEEPOUT_BOX(left_strap)" /tmp/m4.out
 
           # 5. 5-axis rotary index at cut depth (without safe retract)
-          sed 's/^G01 X-7\. Y-4\. F1150\.$/G01 X-7. Y-4. F1150.\nG00 A45. C90./' /tmp/mill5_fanuc.nc > /tmp/m5_rot_depth.nc
+          sed 's/^G01 X7\. F948\.8$/G01 X7. F948.8\nG00 A45. C90./' /tmp/mill5_fanuc.nc > /tmp/m5_rot_depth.nc
           if "$CERT" --mode mill5 --dialect fanuc /tmp/m5_rot_depth.nc > /tmp/m5.out 2>&1; then
             cat /tmp/m5.out
             echo "ERROR: 5-axis rotary index at cut depth was not rejected!"
