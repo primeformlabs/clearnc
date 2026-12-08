@@ -315,17 +315,63 @@ fn extract_setup_keepouts_3d(setup: &ExpandedSetup) -> Vec<crate::surf3d_opt::Aa
             t[2].as_qty()?.value,
         ])
     };
+    let as_xy = |v: Option<&EvalVal>| -> Option<(f64, f64)> {
+        let EvalVal::Tuple(t) = v? else { return None; };
+        if t.len() < 2 {
+            return None;
+        }
+        Some((t[0].as_qty()?.value, t[1].as_qty()?.value))
+    };
     for it in items {
         let EvalVal::Call { kwargs, .. } = it else { continue; };
+        let z_min = q_or(
+            kwargs.get("z_min").or_else(|| kwargs.get("z_bottom")),
+            0.0,
+        );
+        let z_max = q_or(kwargs.get("z_top"), 16.0);
+        let (zlo, zhi) = (z_min.min(z_max), z_min.max(z_max));
+
+        if let Some(poly_val) = kwargs
+            .get("polygon")
+            .or_else(|| kwargs.get("points"))
+            .or_else(|| kwargs.get("vertices"))
+        {
+            let verts = crate::geom2d::parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
+            let pts = crate::geom2d::tessellate_loop(&verts, crate::geom2d::DEFAULT_ARC_SEGS);
+            if let Some((x0, x1, y0, y1)) = crate::geom2d::polygon_bounds(&pts) {
+                out.push(crate::surf3d_opt::Aabb3D {
+                    min: [x0, y0, zlo],
+                    max: [x1, y1, zhi],
+                });
+                continue;
+            }
+        }
         if let (Some(a), Some(b)) = (as_xyz(kwargs.get("from")), as_xyz(kwargs.get("to"))) {
             out.push(crate::surf3d_opt::Aabb3D {
                 min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
                 max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
             });
         } else if let (Some(c), Some(s)) = (as_xyz(kwargs.get("center")), as_xyz(kwargs.get("size"))) {
+            let hx = s[0].abs() * 0.5;
+            let hy = s[1].abs() * 0.5;
+            let hz = s[2].abs() * 0.5;
             out.push(crate::surf3d_opt::Aabb3D {
-                min: [c[0] - s[0] * 0.5, c[1] - s[1] * 0.5, c[2] - s[2] * 0.5],
-                max: [c[0] + s[0] * 0.5, c[1] + s[1] * 0.5, c[2] + s[2] * 0.5],
+                min: [c[0] - hx, c[1] - hy, c[2] - hz],
+                max: [c[0] + hx, c[1] + hy, c[2] + hz],
+            });
+        } else if let (Some(a), Some(b)) = (as_xy(kwargs.get("from")), as_xy(kwargs.get("to"))) {
+            out.push(crate::surf3d_opt::Aabb3D {
+                min: [a.0.min(b.0), a.1.min(b.1), zlo],
+                max: [a.0.max(b.0), a.1.max(b.1), zhi],
+            });
+        } else if let (Some((cx, cy)), Some((sx, sy))) =
+            (as_xy(kwargs.get("center")), as_xy(kwargs.get("size")))
+        {
+            let hx = sx.abs() * 0.5;
+            let hy = sy.abs() * 0.5;
+            out.push(crate::surf3d_opt::Aabb3D {
+                min: [cx - hx, cy - hy, zlo],
+                max: [cx + hx, cy + hy, zhi],
             });
         }
     }

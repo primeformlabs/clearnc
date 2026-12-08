@@ -521,3 +521,112 @@ setup "Op 1" (axis: +Z) {
     assert!((c_next - 190.0).abs() < 1e-6);
     assert!((c_next - 170.0).abs() <= 45.0, "must stay within Lean 4 ROTARY_SINGULARITY_JUMP bound");
 }
+
+#[test]
+fn test5_mill5_same_plane_short_link_clears_2d_clamp_and_polygon_clamp_certified() {
+    // End-to-end 5-axis program with a standard 2D `clamp(...)` (z_top: 18mm) sitting directly
+    // between two consecutive same-plane (`+Z`) same-tool pockets (`left_pocket` at X=-28,
+    // `right_pocket` at X=+28), plus a `polygon_clamp(...)` variant.
+    // The link MUST lift strictly above `z_top: 18mm` (never short-linking through the clamp at Z=2mm!)
+    // and pass simulation, gcode_verify, and Lean 4 `certify_program` across Fanuc, Haas, and Siemens!
+    let src_2d_clamp = r#"clearnc v1
+program "Mill5_Clamp_KeepOut_ShortLink" {
+  flavor: mill_5axis
+  units: metric
+  material: "6061-T6"
+}
+machine {
+  kinematics: trunnion_ac
+  a_limits: -120deg..120deg
+  b_limits: -30deg..30deg
+  c_limits: -360deg..360deg
+  clearance_sphere_rad: 130mm
+}
+stock {
+  form: block
+  size: (110mm, 76mm, 44mm)
+}
+tools {
+  tool em8 { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 88mm, center_cutting: true }
+}
+contour left_pocket {
+  circle center: (-30mm, 0mm), rad: 10mm
+}
+contour right_pocket {
+  circle center: (30mm, 0mm), rad: 10mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: five_axis_vise
+    grip_z: -34mm
+    vise_top_z: -34mm
+    keep_out: [
+      clamp(name: "mid_clamp", center: (0mm, 0mm), size: (16mm, 24mm), z_top: 18mm)
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, clearance_sphere_rad: 130mm, cut_direction: climb }
+
+  step "Two pockets separated by mid_clamp" {
+    pocket {
+      tool: em8
+      boundary: left_pocket
+      z_top: 0mm
+      z_bottom: -6mm
+      step_down: 3mm
+      entry: helix
+      speed: 10000 rpm
+      feed: 1100 mm/min
+      coolant: flood
+    }
+    pocket {
+      tool: em8
+      boundary: right_pocket
+      z_top: 0mm
+      z_bottom: -6mm
+      step_down: 3mm
+      entry: helix
+      speed: 10000 rpm
+      feed: 1100 mm/min
+      coolant: flood
+    }
+  }
+}
+"#;
+
+    let src_poly_clamp = src_2d_clamp.replace(
+        r#"clamp(name: "mid_clamp", center: (0mm, 0mm), size: (16mm, 24mm), z_top: 18mm)"#,
+        r#"polygon_clamp(name: "mid_poly_clamp", polygon: [(-8mm, -12mm), (8mm, -12mm), (8mm, 12mm), (-8mm, 12mm)], z_top: 18mm)"#,
+    );
+
+    for (label, src) in [("2d_clamp", src_2d_clamp), ("polygon_clamp", src_poly_clamp.as_str())] {
+        for ctrl in ["fanuc_5axis", "haas_umc750", "siemens_840d"] {
+            let res = compile_program_full(src, Some(ctrl), None, None, Some(false), Some("standard"));
+            assert!(res.ok, "{label}/{ctrl} compile failed:\n{}", res.validation.format_human());
+            let sim = res.simulation.as_ref().expect("simulation");
+            assert_eq!(sim.collision_count, 0, "{label}/{ctrl} sim collisions: {:?}", sim.collisions);
+            let gv = res.gcode_verification.as_ref().expect("gcode_verification");
+            assert!(
+                gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0,
+                "{label}/{ctrl} gcode_verify failed: {:?}",
+                gv.issues
+            );
+
+            // Any in_plane_short_link between left_pocket and right_pocket MUST clear z_top = 18mm!
+            let moves = &res.motion_plan.as_ref().expect("plan").setups[0].moves;
+            for mv in moves
+                .iter()
+                .filter(|m| m.meta["in_plane_short_link"].as_bool() == Some(true))
+            {
+                let lz = mv.meta["local_z"].as_f64().unwrap_or(0.0);
+                assert!(
+                    lz > 18.0 + 1.0,
+                    "{label}/{ctrl}: short link Z={lz}mm failed to clear z_top=18mm clamp!"
+                );
+            }
+
+            // Formal Lean 4 safety gate (`RAPID_INTO_KEEPOUT_BOX`) certification!
+            certify_src(src, ctrl, Some(false));
+        }
+    }
+}
