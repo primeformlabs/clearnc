@@ -2519,6 +2519,51 @@ pub(crate) fn mill_ap_window_for(
     fam.mill_ap_window(op_kind, tdia_mm)
 }
 
+pub(crate) fn lathe_vc_window_for(
+    material: &str,
+    op_kind: &str,
+    tool: Option<&HashMap<String, EvalVal>>,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    let is_hss = tool.is_some_and(tool_is_hss);
+    let mut win = fam.lathe_vc_window(op_kind, is_hss);
+    if !is_hss {
+        if let Some(t) = tool {
+            let sub = tool_substrate_class(t);
+            if sub == "superhard"
+                && matches!(
+                    op_kind,
+                    "face" | "back_face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+                )
+            {
+                win = (win.0 * 1.25, win.1 * 1.40);
+            }
+        }
+    }
+    win
+}
+
+pub(crate) fn lathe_feed_window_for(
+    material: &str,
+    op_kind: &str,
+    tool_dia_mm: f64,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.lathe_feed_window(op_kind, tool_dia_mm)
+}
+
+pub(crate) fn lathe_doc_window_for(
+    material: &str,
+    op_kind: &str,
+    nose_rad_mm: f64,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.lathe_doc_window(op_kind, nose_rad_mm)
+}
+
 /// Computes `(effective_pass_ae_mm, raw_corner_overhang_mm)` for `profile_outside` against raw stock.
 /// Detect whether a `pocket` will be cleared with center-out low-engagement trochoidal
 /// peeling in `compiler_mill3` (matching its exact geometric & material eligibility criteria),
