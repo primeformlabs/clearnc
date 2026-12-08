@@ -1556,8 +1556,9 @@ const ALLOWED_LATHE_M: &[i64] = &[
 ];
 
 const ALLOWED_MILL3_G: &[i64] = &[
-    0, 1, 2, 3, 4, 5, 10, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
-    56, 57, 58, 59, 64, 65, 68, 69, 73, 74, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99, 187,
+    0, 1, 2, 3, 4, 5, 10, 15, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
+    56, 57, 58, 59, 64, 65, 68, 69, 70, 71, 73, 74, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99,
+    130, 131, 187, 284,
 ];
 const ALLOWED_MILL3_G_SUB: &[(i64, i64)] = &[(5, 1), (38, 2), (54, 1)];
 const ALLOWED_MILL3_M: &[i64] = &[
@@ -1899,7 +1900,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
         } else {
             is_abs
         };
-        let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30);
+        let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30) || b.supa;
 
         if b.has_m(6) {
             if g68_active {
@@ -1963,14 +1964,20 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
             spindle_on = true;
         }
 
-        if b.has_g(49) {
+        if b.has_g(49) || (b.supa && b.d == Some(0)) {
             tlc_active = false;
-        } else if b.has_g(43) {
+        } else if b.has_g(43) || b.has_g(56) {
             tlc_active = true;
+        } else if b.d.is_some()
+            && b.g_codes.is_empty()
+            && b.m_codes.is_empty()
+            && !b.has_xyz()
+        {
+            tlc_active = b.d != Some(0);
         }
 
         if is_home {
-            if b.z.is_some() || b.has_g(30) {
+            if b.z.is_some() || b.has_g(30) || b.supa {
                 z_at_home = true;
                 cur_z = env.retract_z_um;
             }

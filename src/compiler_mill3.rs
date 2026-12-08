@@ -123,6 +123,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
         let mut setup_uses_g68 = false;
+        let mut inprocess_probe_loop_counter: usize = 0;
+        let mut contour_cut_snapshots: HashMap<String, crate::inprocess_probe::ContourCutSnapshot> =
+            HashMap::new();
 
         // Track pocket->islands & island->pocket relationships in this setup so
         // `profile_inside` preserves islands and `profile_outside` on an island
@@ -2528,6 +2531,27 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     continue;
                 }
 
+                if op.kind == "probe_adjust" {
+                    let mut pctx = crate::inprocess_probe::ProbeCompileCtx {
+                        prog,
+                        setup,
+                        moves: &mut moves,
+                        tools_used: &mut tools_used,
+                        active_tool: &mut active_tool,
+                        last_spindle_rpm: &mut last_spindle_rpm,
+                        last_coolant: &mut last_coolant,
+                        at_z_home: &mut at_z_home,
+                        retract_z,
+                        clearance_z,
+                        has_probe,
+                        setup_uses_g68,
+                        loop_counter: &mut inprocess_probe_loop_counter,
+                        snapshots: &contour_cut_snapshots,
+                    };
+                    crate::inprocess_probe::compile_probe_adjust_op(op, &base, &mut pctx);
+                    continue;
+                }
+
                 // Track datum_tag / datum_tags center coordinates for downstream setup probing
                 let mut pub_tags: Vec<String> = Vec::new();
                 if let Some(dtag) = op.fields.get("datum_tag").and_then(EvalVal::as_str) {
@@ -4905,6 +4929,51 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 obj.insert("ball_center_shift_mm".into(), json!(shift_r));
                                 mv.meta = serde_json::Value::Object(obj);
                             }
+                        }
+                    }
+                }
+
+                // Capture finish contour snapshot for explicit `probe_adjust` & inline `verify_size`
+                if matches!(op.kind.as_str(), "profile_inside" | "profile_outside" | "pocket") {
+                    let plunge_f = q_opt(op.fields.get("plunge_feed"))
+                        .unwrap_or_else(|| (feed * 0.3).clamp(120.0, 500.0));
+                    if let Some(snap) = crate::inprocess_probe::capture_contour_cut_snapshot(
+                        op,
+                        &moves[op_moves_start..],
+                        &base,
+                        &tool_name,
+                        resolved_rpm,
+                        last_coolant.as_deref(),
+                        retract_z,
+                        clearance_z,
+                        plunge_f,
+                    ) {
+                        let key = snap.contour_name.clone();
+                        contour_cut_snapshots.insert(key.clone(), snap);
+                        if crate::inprocess_probe::has_inline_probe(op) {
+                            let snap_clone = contour_cut_snapshots.get(&key).cloned();
+                            let mut pctx = crate::inprocess_probe::ProbeCompileCtx {
+                                prog,
+                                setup,
+                                moves: &mut moves,
+                                tools_used: &mut tools_used,
+                                active_tool: &mut active_tool,
+                                last_spindle_rpm: &mut last_spindle_rpm,
+                                last_coolant: &mut last_coolant,
+                                at_z_home: &mut at_z_home,
+                                retract_z,
+                                clearance_z,
+                                has_probe,
+                                setup_uses_g68,
+                                loop_counter: &mut inprocess_probe_loop_counter,
+                                snapshots: &contour_cut_snapshots,
+                            };
+                            crate::inprocess_probe::maybe_compile_inline_probe(
+                                op,
+                                snap_clone.as_ref(),
+                                &base,
+                                &mut pctx,
+                            );
                         }
                     }
                 }

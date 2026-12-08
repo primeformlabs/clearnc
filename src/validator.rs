@@ -26,7 +26,7 @@ const MILL3_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot",
     "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
 ];
 
 const MILL5_OPS: &[&str] = &[
@@ -176,7 +176,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "strategy", "micro_lift", "max_engagement", "chip_thinning",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "rest_pocket" => Some(&[
             "tool", "from_tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
@@ -186,12 +186,12 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_outside" => Some(&[
             "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "slot" => Some(&[
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
@@ -226,6 +226,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
         "check_tool" => Some(&["tool", "mode", "tol", "manual_note"]),
+        "probe_adjust" => Some(crate::inprocess_probe::PROBE_ADJUST_KEYS),
         _ => None,
     }
 }
@@ -1187,7 +1188,7 @@ pub(crate) fn program_uses_mill_referencing(prog: &ExpandedProgram) -> bool {
         }
         for st in &setup.steps {
             for op in &st.ops {
-                if op.kind == "check_tool" {
+                if op.kind == "check_tool" || op.kind == "probe_adjust" {
                     return true;
                 }
                 if prog.flavor == "mill_5axis" && op.kind == "locate_datum" {
@@ -4430,7 +4431,7 @@ fn validate_milling_cutting_load(
 ) {
     if matches!(
         op.kind.as_str(),
-        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "raw_toolpath" | "sampled_5axis"
+        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
     ) {
         return;
     }
@@ -7836,6 +7837,21 @@ fn validate_mill3(
                     continue;
                 }
 
+                if op.kind == "probe_adjust" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    crate::inprocess_probe::validate_probe_adjust_op(
+                        op,
+                        prog,
+                        setup,
+                        jaw_top_z,
+                        parallels_top_z,
+                        s_title,
+                        st_title,
+                        report,
+                    );
+                    continue;
+                }
+
                 if op.kind == "reclamp" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     let action = op.fields.get("action").and_then(EvalVal::as_str).unwrap_or("");
@@ -8284,6 +8300,21 @@ fn validate_mill3(
                 let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
                 let (mut cut_depth, eff_z_top, mut eff_z_bot, mut total_immersion) =
                     compute_op_depth_and_immersion(op, 10.0);
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                    crate::inprocess_probe::validate_inline_probe_on_op(
+                        op,
+                        prog,
+                        tool_name,
+                        tool,
+                        eff_z_top,
+                        eff_z_bot,
+                        jaw_top_z,
+                        parallels_top_z,
+                        s_title,
+                        st_title,
+                        report,
+                    );
+                }
                 if matches!(op.kind.as_str(), "sampled_surface" | "raw_toolpath") {
                     if let Some(op_rz) = q_val(op.fields.get("retract_z"), &[Dimension::Length]) {
                         for (cname, czone) in &active_clamps {
@@ -9814,6 +9845,21 @@ fn validate_mill5(
 
                 if op.kind == "check_tool" {
                     validate_mill_check_tool_op(op, prog, s_title, st_title, report);
+                    continue;
+                }
+
+                if op.kind == "probe_adjust" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    crate::inprocess_probe::validate_probe_adjust_op(
+                        op,
+                        prog,
+                        setup,
+                        None,
+                        None,
+                        s_title,
+                        st_title,
+                        report,
+                    );
                     continue;
                 }
 

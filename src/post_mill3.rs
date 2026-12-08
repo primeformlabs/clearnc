@@ -1864,6 +1864,37 @@ pub fn post_mill3_with_options(
                     }
                     modal.reset();
                 }
+                "inprocess_probe" => {
+                    if smoothing_active {
+                        if let Some(off) = smooth_off {
+                            lines.push(off.into());
+                        }
+                        smoothing_active = false;
+                    }
+                    crate::inprocess_probe::emit_inprocess_probe_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        &slot_map,
+                        active_slot,
+                        has_active_tool,
+                        &mut pending_g43_h,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
+                    modal.reset();
+                }
+                "inprocess_probe_end" => {
+                    crate::inprocess_probe::emit_inprocess_probe_end_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        has_active_tool,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
+                    modal.reset();
+                }
                 "g69_cancel" => {
                     lines.push(fmt_inline_comment(is_siemens, "G69", "CANCEL COORD ROTATION"));
                     modal.reset();
