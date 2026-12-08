@@ -33,11 +33,11 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after Wave 1 (-48) + Path Smoothing (+76) + Live-Z vertical rapid-to-feed approach (same line counts
-        // 943/947/958 on sensor_bracket_mill3.cnc; audited: 0 collisions / 0 gouges / Lean 4 certified).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x93bef2d6b61c391f, 943),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x82a3c019ca6624ed, 947),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x6a3eb260ece54c8e, 958),
+        // Updated after Wave 1 (-48) + Path Smoothing (+76, exact op-tool decel zone & gouge guard) + Live-Z
+        // vertical rapid-to-feed approach (943/947/958 lines on sensor_bracket_mill3.cnc; audited: 0 collisions / 0 gouges / Lean 4 certified).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x4e30d782dd2a1dab, 943),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xff9b67d657e45ea1, 947),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x492a8365e4ded7fe, 958),
         // Updated after midpoint-of-longest-straight-edge entry (+1) + 5-axis direct plane-to-plane indexing (-6 on Fanuc/M80):
         // 630->625 (fanuc_5axis), 631->626 (mitsubishi_m80_5axis), 474->475 (siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd9567ba7676ddc91, 625),

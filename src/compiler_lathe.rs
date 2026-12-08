@@ -322,6 +322,9 @@ pub fn compile_lathe_with_options(
     let mut prev_setup_info: HashMap<usize, (String, f64, Option<(f64, f64, f64)>)> = HashMap::new();
     // setup_index -> (bore dia, full-diameter bore depth from that setup's front face)
     let mut setup_bores: HashMap<usize, (f64, f64)> = HashMap::new();
+    // setup_index -> conservative machined OD/ID envelope for stock-aware Op 2 clipping
+    let mut prev_stock_states: HashMap<usize, crate::op2_stock_clip::LatheSetupStockState> =
+        HashMap::new();
     // A tube or pre-bored bar: `id` and `pre_bore` both name the existing through bore.
     let stock_bore = q_or(prog.stock.get("id").or_else(|| prog.stock.get("pre_bore")), 0.0);
 
@@ -452,29 +455,53 @@ pub fn compile_lathe_with_options(
         let mut active_tool: Option<String> = None;
         let mut turned_od_profile: Option<&EvaluatedProfile> = None;
         let mut turned_id_profile: Option<&EvaluatedProfile> = None;
+        let prev_setup_ref = from_setup_idx
+            .and_then(|k| prog.setups.iter().find(|s| s.index == k));
+        let op2_stock_clip = crate::op2_stock_clip::clip_lathe_op2_stock(
+            &prev_stock_states,
+            prog,
+            prev_setup_ref,
+            setup,
+            from_setup_idx,
+            wp_mode,
+            flipped,
+            is_back_datum,
+            front_z,
+            stock_dia,
+            stock_bore,
+            setup_face_alw,
+        );
         // The bore this setup starts with: the stock's own, or one drilled in `from_setup` that
         // reaches this setup's front face (all of it re-chucked the same way round; flipped, only
         // if it went right through; on the remaining bar, only the part past the part-off).
-        let carried_bore = from_setup_idx.and_then(|k| {
-            let &(dia, depth) = setup_bores.get(&k)?;
-            let part_off = prev_setup_info.get(&k).and_then(|(_, _, po)| *po);
-            match wp_mode {
-                LatheWorkpieceMode::Stock => None,
-                LatheWorkpieceMode::Parted => {
-                    let part_len = part_off.map(|(at_z, _, fz)| (fz - at_z).abs());
-                    if !flipped {
-                        Some((dia, depth))
-                    } else {
-                        part_len.filter(|&l| depth >= l - 0.01).map(|l| (dia, l))
+        let carried_bore = from_setup_idx
+            .and_then(|k| {
+                let &(dia, depth) = setup_bores.get(&k)?;
+                let part_off = prev_setup_info.get(&k).and_then(|(_, _, po)| *po);
+                match wp_mode {
+                    LatheWorkpieceMode::Stock => None,
+                    LatheWorkpieceMode::Parted => {
+                        let part_len = part_off.map(|(at_z, _, fz)| (fz - at_z).abs());
+                        if !flipped {
+                            Some((dia, depth))
+                        } else {
+                            part_len.filter(|&l| depth >= l - 0.01).map(|l| (dia, l))
+                        }
+                    }
+                    LatheWorkpieceMode::RemainingStock => {
+                        let (at_z, blade_w, fz) = part_off?;
+                        let rest = depth - ((fz - at_z).abs() + blade_w);
+                        (rest > 0.01).then_some((dia, rest))
                     }
                 }
-                LatheWorkpieceMode::RemainingStock => {
-                    let (at_z, blade_w, fz) = part_off?;
-                    let rest = depth - ((fz - at_z).abs() + blade_w);
-                    (rest > 0.01).then_some((dia, rest))
-                }
-            }
-        });
+            })
+            .or_else(|| {
+                op2_stock_clip
+                    .as_ref()
+                    .filter(|c| c.carried_bore_dia > 1e-3)
+                    .map(|c| (c.carried_bore_dia, c.carried_bore_depth))
+            });
+        let mut op2_drilled_bore_dia: f64 = 0.0;
         let mut drilled_bore_dia: f64 = stock_bore.max(carried_bore.map_or(0.0, |b| b.0));
         let mut drilled_bore_depth: f64 = if stock_bore > 0.0 {
             f64::INFINITY
@@ -1050,13 +1077,26 @@ pub fn compile_lathe_with_options(
                                             nose_r,
                                             tool_env.as_ref(),
                                         );
-                                        for (idx_iv, &(z_right, z_left)) in intervals.iter().enumerate() {
-                                            if z_right <= z_left + 0.05 {
+                                        for (idx_iv, &(z_right_raw, z_left_raw)) in intervals.iter().enumerate() {
+                                            if z_right_raw <= z_left_raw + 0.05 {
                                                 continue;
                                             }
                                             let is_front_open = idx_iv == 0
-                                                && z_right >= front_z - leave_z - 0.5
-                                                && z_right >= sampled[0].0 - leave_z - 0.5;
+                                                && z_right_raw >= front_z - leave_z - 0.5
+                                                && z_right_raw >= sampled[0].0 - leave_z - 0.5;
+                                            let (z_right, z_left) = if let Some(ref clip) = op2_stock_clip {
+                                                match clip.clip_od_rough_interval(
+                                                    next_d,
+                                                    z_right_raw,
+                                                    z_left_raw,
+                                                    is_front_open,
+                                                ) {
+                                                    Some(clipped) => clipped,
+                                                    None => continue,
+                                                }
+                                            } else {
+                                                (z_right_raw, z_left_raw)
+                                            };
                                             if is_front_open {
                                                 // Axis-separated safe return to front clearance plane:
                                                 // never rapid diagonally across uncut flanges!
@@ -1388,11 +1428,6 @@ pub fn compile_lathe_with_options(
                             let leave_z = q_or(op.fields.get("leave_z"), 0.1).max(0.0);
                             if prof.segments.len() >= 2 {
                                 let prof_min_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0);
-                                let start_d = if drilled_bore_dia > 1e-3 {
-                                    prof_min_d.min(drilled_bore_dia)
-                                } else {
-                                    prof_min_d
-                                };
                                 let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(16.0) - leave_dia;
                                 // The bore from its mouth at the front face inward, its chamfers and
                                 // fillets cut in: each pass stops where the bore gets narrower.
@@ -1401,12 +1436,34 @@ pub fn compile_lathe_with_options(
                                     path.reverse();
                                 }
                                 let sampled: Vec<(f64, f64)> = path.iter().map(|p| (p.z, p.r * 2.0)).collect();
+                                let z_bore_min = sampled
+                                    .iter()
+                                    .map(|&(z, _)| z)
+                                    .fold(f64::INFINITY, f64::min);
+                                let start_d = if let Some(ref clip) = op2_stock_clip {
+                                    clip.effective_bore_start_dia(
+                                        prof_min_d,
+                                        max_d,
+                                        op2_drilled_bore_dia,
+                                        z_bore_min,
+                                        front_z,
+                                    )
+                                } else if drilled_bore_dia > 1e-3 {
+                                    prof_min_d.min(drilled_bore_dia)
+                                } else {
+                                    prof_min_d
+                                };
                                 for next_d in lathe_path::bore_pass_diameters(&path, start_d, max_d, doc, leave_dia) {
                                     if let Some(z_end) = lathe_path::bore_reach(&path, (next_d + leave_dia) / 2.0) {
-                                        moves.push(Move { kind: "rapid".into(), dia: Some(next_d), z: Some(front_clr_z), ..base.clone() });
-                                        moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                        moves.push(Move { kind: "linear".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                        moves.push(Move { kind: "rapid".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(front_clr_z), ..base.clone() });
+                                        if !op2_stock_clip
+                                            .as_ref()
+                                            .is_some_and(|c| c.should_skip_bore_pass(next_d, z_end, front_z))
+                                        {
+                                            moves.push(Move { kind: "rapid".into(), dia: Some(next_d), z: Some(front_clr_z), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                            moves.push(Move { kind: "linear".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
+                                            moves.push(Move { kind: "rapid".into(), dia: Some((next_d - 2.0 * clr_r).max(0.0)), z: Some(front_clr_z), ..base.clone() });
+                                        }
                                     }
                                     // Internal bore undercut pocket(s) behind a narrower front throat
                                     let intervals = id_rough_z_intervals(&sampled, next_d + leave_dia, leave_z);
@@ -1914,6 +1971,7 @@ pub fn compile_lathe_with_options(
                         let td = prog.tools.get(&tool_name).and_then(|t| t.get("dia")).and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(0.0);
                         if matches!(op.kind.as_str(), "drill" | "ream") && td > 0.0 {
                             drilled_bore_dia = drilled_bore_dia.max(td);
+                            op2_drilled_bore_dia = op2_drilled_bore_dia.max(td);
                         }
                         let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
                         let explicit_dref = if op.kind == "drill" {
@@ -2160,6 +2218,26 @@ pub fn compile_lathe_with_options(
         let cur_cum_z = g52_shift.map(|s| s[2]).unwrap_or(0.0);
         prev_setup_info.insert(setup.index, (work_offset.clone(), cur_cum_z, setup_part_off));
         setup_bores.insert(setup.index, (drilled_bore_dia, drilled_bore_depth));
+        let setup_carried_len = setup_part_off
+            .map(|(at_z, _, fz)| (fz - at_z).abs())
+            .or_else(|| op2_stock_clip.as_ref().and_then(|c| c.carried_part_len));
+        prev_stock_states.insert(
+            setup.index,
+            crate::op2_stock_clip::LatheSetupStockState::from_emitted_moves(
+                setup.index,
+                stock_dia,
+                stock_bore,
+                front_z,
+                is_back_datum,
+                jaw_face_z,
+                setup_part_off,
+                setup_carried_len,
+                drilled_bore_dia,
+                drilled_bore_depth,
+                op2_stock_clip.as_ref(),
+                &moves,
+            ),
+        );
 
         setups.push(SetupMotion {
             index: setup.index,

@@ -297,6 +297,15 @@ fn build_op_lookup<'a>(setup: &'a ExpandedSetup) -> HashMap<OpKey, Vec<&'a Expan
     map
 }
 
+fn resolved_tool_name<'a>(mv: &'a Move, ops: Option<&[&'a ExpandedOp]>) -> Option<&'a str> {
+    mv.tool_name.as_deref().or_else(|| {
+        ops.and_then(|list| {
+            list.first()
+                .and_then(|op| op.fields.get("tool").and_then(EvalVal::as_str))
+        })
+    })
+}
+
 fn tool_dia_and_flutes(prog: &ExpandedProgram, tool_name: Option<&str>) -> (f64, f64, String) {
     let Some(tn) = tool_name else {
         return (10.0, 3.0, "flat_end_mill".into());
@@ -352,7 +361,7 @@ fn point_gouge_depth_mm(
     if mv.meta["comp_mode"].as_str() == Some("controller") {
         return 0.0;
     }
-    let (dia, _, _) = tool_dia_and_flutes(prog, mv.tool_name.as_deref());
+    let (dia, _, _) = tool_dia_and_flutes(prog, resolved_tool_name(mv, Some(ops)));
     let tool_r = dia * 0.5;
     let mut worst = 0.0_f64;
 
@@ -875,13 +884,14 @@ fn compute_corner_feed(
     turn_rad: f64,
     mv: &Move,
     prog: &ExpandedProgram,
+    ops: Option<&[&ExpandedOp]>,
 ) -> f64 {
     let turn_deg = turn_rad.to_degrees().clamp(MIN_SHARP_CORNER_DEG, 180.0);
     // Smooth variable-engagement scaling: 45° -> 0.85x, 90° -> 0.70x, 135°+ -> 0.55x.
     let t = ((turn_deg - MIN_SHARP_CORNER_DEG) / 90.0).clamp(0.0, 1.0);
     let scale = 0.85 - 0.30 * t;
 
-    let (dia, flutes, ttype) = tool_dia_and_flutes(prog, mv.tool_name.as_deref());
+    let (dia, flutes, ttype) = tool_dia_and_flutes(prog, resolved_tool_name(mv, ops));
     let rpm = mv.spindle_rpm.unwrap_or(6000.0).max(500.0);
     let fz_bounds = milling_chip_load_bounds(&prog.material, &mv.op_kind, &ttype, dia);
     // Rubbing floor: at least 65% of optimal minimum chip load AND at least 45% of programmed feed.
@@ -987,10 +997,10 @@ pub fn smooth_corners_in_plan(plan: &mut MotionPlan, prog: &ExpandedProgram) -> 
                                 // Avoid double-decelerating segments already slowed by rest/adaptive.
                                 if base_feed >= max_f * 0.85 {
                                     let corner_feed =
-                                        compute_corner_feed(base_feed, turn_rad, mv, prog);
+                                        compute_corner_feed(base_feed, turn_rad, mv, prog, ops_slice);
                                     if corner_feed < base_feed - 1.0 {
                                         let (dia, _, _) =
-                                            tool_dia_and_flutes(prog, mv.tool_name.as_deref());
+                                            tool_dia_and_flutes(prog, resolved_tool_name(mv, ops_slice));
                                         let tool_r = dia * 0.5;
                                         let decel_zone = (tool_r * 0.9).clamp(1.0, 5.0).min(l1 * 0.40);
                                         if l1 > decel_zone * 1.8 && decel_zone >= 0.5 {
@@ -1824,6 +1834,8 @@ mod tests {
 
     #[test]
     fn smooth_corners_and_overlap_are_idempotent() {
+        // 1. Corner modulation idempotency on sensor_bracket_mill3.cnc (whose multi-depth finish
+        //    profiles use continuous helical ramping).
         let src = include_str!("../examples/sensor_bracket_mill3.cnc");
         let (rep, exp_opt) = crate::validate_source(src);
         assert!(rep.ok());
@@ -1831,12 +1843,52 @@ mod tests {
         let (opt, _) = crate::optimizer::optimize_program(&exp, Some(true));
         let mut plan = crate::compiler_mill3::compile_mill3(&opt);
         let first = optimize_mill3_plan(&mut plan, &opt);
-        assert!(first.finish_overlaps_added >= 4);
         assert!(first.corners_modulated >= 4);
 
         let second = optimize_mill3_plan(&mut plan, &opt);
         assert_eq!(second.arcs_fitted, 0, "second pass should be idempotent for arcs");
         assert_eq!(second.finish_overlaps_added, 0, "second pass should be idempotent for overlaps");
         assert_eq!(second.corners_modulated, 0, "second pass should be idempotent for corners");
+
+        // 2. Finish-overlap idempotency on a single-pass planar closed finish bore.
+        let bore_src = r#"clearnc v1
+program "Planar_Finish_Overlap_Idempotent" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (100mm, 100mm, 20mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 35mm, center_cutting: true }
+}
+contour bore { circle center: (0mm, 0mm), dia: 40mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 6mm, jaw_top_z: -14mm }
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Finish Bore" {
+    profile_inside {
+      tool: em10
+      contour: bore
+      z_top: 0mm
+      z_bottom: -5mm
+      step_down: 5mm
+      lead_in: arc(rad: 4mm)
+      speed: 6000 rpm
+      feed: 800 mm/min
+      coolant: flood
+    }
+  }
+}
+"#;
+        let (brep, bexp_opt) = crate::validate_source(bore_src);
+        assert!(brep.ok());
+        let bexp = bexp_opt.unwrap();
+        let (bopt, _) = crate::optimizer::optimize_program(&bexp, Some(true));
+        let mut bplan = crate::compiler_mill3::compile_mill3(&bopt);
+        let bfirst = optimize_mill3_plan(&mut bplan, &bopt);
+        assert_eq!(bfirst.finish_overlaps_added, 1, "planar finish bore should get 1 overlap");
+        let bsecond = optimize_mill3_plan(&mut bplan, &bopt);
+        assert_eq!(bsecond.finish_overlaps_added, 0, "second pass should be idempotent for overlaps");
     }
 }
