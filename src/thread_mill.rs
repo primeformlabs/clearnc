@@ -678,7 +678,7 @@ pub fn compile_thread_mill_op(
                     let p_arc_start = (r3(acx - r_lead_prog), cy);
                     let p_engage = (r3(acx + r_lead_prog), cy);
 
-                    // 1. Descend cleanly in hole center open air to z_entry
+                    // 1 & 2. Position, activate G41/G42 tangentially, and descend to z_entry
                     let mut descend_meta = json!({
                         "thread_mill": {
                             "spec": spec.designation,
@@ -709,27 +709,18 @@ pub fn compile_thread_mill_op(
                         });
                     }
 
-                    moves.push(Move {
-                        kind: "linear".into(),
-                        x: Some(cx),
-                        y: Some(cy),
-                        z: Some(z_entry),
-                        feed: Some(approach_feed),
-                        feed_mode: Some("mm_min".into()),
-                        meta: descend_meta,
-                        ..base.clone()
-                    });
-
-                    // 2. Activate G41/G42 on a tangent linear move inside pilot clearance (wear / controller modes)
-                    if comp_mode == MillCompMode::Wear {
-                        let pilot_clear = (spec.minor_dia_internal_mm * 0.5 - r_tool).max(0.08);
-                        let d_lin = r3((pilot_clear * 0.45).clamp(0.05, 0.40));
+                    if comp_mode == MillCompMode::Controller {
+                        // In controller CRC mode (D = R_tool), activate G41/G42 in open air at z_approach
+                        // along a 100% tangent linear move parallel to (0, -s_ccw) of length > R_tool.
+                        // This places the compensated tool center at exact (cx, cy) with zero 90-deg
+                        // interference corner before descending straight down the pilot hole center.
+                        let d_lin = r3(r_tool + 0.5);
                         let pre_y = r3(cy + s_ccw * d_lin);
                         moves.push(Move {
                             kind: "linear".into(),
-                            x: Some(cx),
+                            x: Some(p_arc_start.0),
                             y: Some(pre_y),
-                            z: Some(z_entry),
+                            z: Some(z_approach),
                             feed: Some(approach_feed),
                             feed_mode: Some("mm_min".into()),
                             ..base.clone()
@@ -738,33 +729,7 @@ pub fn compile_thread_mill_op(
                             kind: "linear".into(),
                             x: Some(p_arc_start.0),
                             y: Some(p_arc_start.1),
-                            z: Some(z_entry),
-                            feed: Some(lead_feed),
-                            feed_mode: Some("mm_min".into()),
-                            meta: json!({
-                                "crc": kin.crc_code,
-                                "comp_mode": "wear",
-                                "crc_lead_in": true,
-                            }),
-                            ..base.clone()
-                        });
-                    } else if comp_mode == MillCompMode::Controller {
-                        let pilot_clear = (spec.minor_dia_internal_mm * 0.5 - r_tool).max(0.06);
-                        let pre_x = r3(cx + (pilot_clear * 0.35).min(0.10));
-                        moves.push(Move {
-                            kind: "linear".into(),
-                            x: Some(pre_x),
-                            y: Some(cy),
-                            z: Some(z_entry),
-                            feed: Some(approach_feed),
-                            feed_mode: Some("mm_min".into()),
-                            ..base.clone()
-                        });
-                        moves.push(Move {
-                            kind: "linear".into(),
-                            x: Some(p_arc_start.0),
-                            y: Some(p_arc_start.1),
-                            z: Some(z_entry),
+                            z: Some(z_approach),
                             feed: Some(lead_feed),
                             feed_mode: Some("mm_min".into()),
                             meta: json!({
@@ -774,6 +739,58 @@ pub fn compile_thread_mill_op(
                             }),
                             ..base.clone()
                         });
+                        descend_meta["comp_mode"] = json!("controller");
+                        descend_meta["crc_active"] = json!(kin.crc_code);
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(p_arc_start.0),
+                            y: Some(p_arc_start.1),
+                            z: Some(z_entry),
+                            feed: Some(approach_feed),
+                            feed_mode: Some("mm_min".into()),
+                            meta: descend_meta,
+                            ..base.clone()
+                        });
+                    } else {
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(cx),
+                            y: Some(cy),
+                            z: Some(z_entry),
+                            feed: Some(approach_feed),
+                            feed_mode: Some("mm_min".into()),
+                            meta: descend_meta,
+                            ..base.clone()
+                        });
+
+                        if comp_mode == MillCompMode::Wear {
+                            let pilot_clear = (spec.minor_dia_internal_mm * 0.5 - r_tool).max(0.08);
+                            let d_lin = r3((pilot_clear * 0.45).clamp(0.05, 0.40));
+                            let pre_y = r3(cy + s_ccw * d_lin);
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(cx),
+                                y: Some(pre_y),
+                                z: Some(z_entry),
+                                feed: Some(approach_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p_arc_start.0),
+                                y: Some(p_arc_start.1),
+                                z: Some(z_entry),
+                                feed: Some(lead_feed),
+                                feed_mode: Some("mm_min".into()),
+                                meta: json!({
+                                    "crc": kin.crc_code,
+                                    "comp_mode": "wear",
+                                    "crc_lead_in": true,
+                                }),
+                                ..base.clone()
+                            });
+                        }
                     }
 
                     // 3. Smooth tangential semicircular lead-in arc into thread wall ramping Z by pitch/4
@@ -885,11 +902,28 @@ pub fn compile_thread_mill_op(
                             ..base.clone()
                         });
                     } else if comp_mode == MillCompMode::Controller {
+                        // Retract straight up hole center (compensated center stays at exact (cx, cy)),
+                        // then cancel G40 in open air at z_approach along a 100% tangent linear move.
+                        let d_lin = r3(r_tool + 0.5);
+                        let post_y = r3(cy - s_ccw * d_lin);
                         moves.push(Move {
                             kind: "linear".into(),
-                            x: Some(cx),
-                            y: Some(cy),
-                            z: Some(z_exit),
+                            x: Some(p_arc_start.0),
+                            y: Some(p_arc_start.1),
+                            z: Some(z_approach),
+                            feed: Some(approach_feed),
+                            feed_mode: Some("mm_min".into()),
+                            meta: json!({
+                                "comp_mode": "controller",
+                                "crc_active": kin.crc_code,
+                            }),
+                            ..base.clone()
+                        });
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(p_arc_start.0),
+                            y: Some(post_y),
+                            z: Some(z_approach),
                             feed: Some(lead_feed),
                             feed_mode: Some("mm_min".into()),
                             meta: json!({
@@ -902,16 +936,18 @@ pub fn compile_thread_mill_op(
                     }
                 }
 
-                // Feed cleanly out of hole center to clearance Z, then rapid to retract_z
-                moves.push(Move {
-                    kind: "linear".into(),
-                    x: Some(cx),
-                    y: Some(cy),
-                    z: Some(z_approach),
-                    feed: Some(approach_feed),
-                    feed_mode: Some("mm_min".into()),
-                    ..base.clone()
-                });
+                // Feed cleanly out of hole center to clearance Z (wear/cam), then rapid to retract_z
+                if comp_mode != MillCompMode::Controller {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(cx),
+                        y: Some(cy),
+                        z: Some(z_approach),
+                        feed: Some(approach_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                }
                 moves.push(Move {
                     kind: "rapid".into(),
                     z: Some(retract_z),

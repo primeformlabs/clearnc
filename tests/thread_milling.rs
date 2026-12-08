@@ -529,6 +529,50 @@ setup "Top" (axis: +Z) {
 
     let nc = extract_setup1(&res.gcode);
     assert!(nc.contains("G41 D03"), "Expected G41 D03 for controller-comp UNC thread mill:\n{nc}");
+
+    // Verify controller-comp G41/G40 on internal UNC thread occurs tangentially in open air at z_approach >= 2.0mm
+    // with ramp-on/off length > R_tool (2.1mm) and strictly along Y (X constant at p_arc_start = cx - R_tool = -22.1mm)
+    let ctrl_crc_in: Vec<_> = plan.setups[0]
+        .moves
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.op_kind == "thread_mill"
+                && m.meta["comp_mode"].as_str() == Some("controller")
+                && m.meta["crc_lead_in"].as_bool() == Some(true)
+        })
+        .collect();
+    assert!(!ctrl_crc_in.is_empty(), "Expected controller-comp G41 lead-in move");
+    for (idx, mv) in ctrl_crc_in {
+        let prev = &plan.setups[0].moves[idx - 1];
+        assert!(mv.z.unwrap() >= 2.0 - 1e-3, "Controller-comp G41 startup must be in open air at z_approach, got Z={:?}", mv.z);
+        assert!((prev.x.unwrap() - mv.x.unwrap()).abs() < 1e-3, "Controller-comp G41 startup must be pure Y tangent (same X), got {:?} -> {:?}", prev.x, mv.x);
+        let dy = (prev.y.unwrap() - mv.y.unwrap()).abs();
+        assert!(dy > 2.1 + 0.1, "Controller-comp G41 startup length must exceed R_tool (2.1mm), got {dy:.3}mm");
+    }
+    let ctrl_crc_out: Vec<_> = plan.setups[0]
+        .moves
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.op_kind == "thread_mill"
+                && m.meta["comp_mode"].as_str() == Some("controller")
+                && m.meta["crc_lead_out"].as_bool() == Some(true)
+        })
+        .collect();
+    assert!(!ctrl_crc_out.is_empty(), "Expected controller-comp G40 lead-out move");
+    for (idx, mv) in ctrl_crc_out {
+        let prev = &plan.setups[0].moves[idx - 1];
+        assert!(mv.z.unwrap() >= 2.0 - 1e-3, "Controller-comp G40 cancel must be in open air at z_approach, got Z={:?}", mv.z);
+        assert!((prev.x.unwrap() - mv.x.unwrap()).abs() < 1e-3, "Controller-comp G40 cancel must be pure Y tangent (same X), got {:?} -> {:?}", prev.x, mv.x);
+        let dy = (prev.y.unwrap() - mv.y.unwrap()).abs();
+        assert!(dy > 2.1 + 0.1, "Controller-comp G40 cancel length must exceed R_tool (2.1mm), got {dy:.3}mm");
+    }
+
+    let sim = res.simulation.as_ref().expect("sim");
+    assert!(sim.ok && sim.collision_count == 0, "Expected 0 collisions on UNC controller-comp + M24 Ti: {:?}", sim.collisions);
+    let gv = res.gcode_verification.as_ref().expect("gcode_verify");
+    assert!(gv.ok, "Expected clean gcode_verify on UNC controller-comp + M24 Ti: {:?}", gv.issues);
     assert_certified(src, "fanuc_mill", &nc);
 }
 
