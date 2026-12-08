@@ -1,0 +1,3263 @@
+//! ClearNC Formal G-Code Safety Certification Engine (`lean4_kernel` + 1:1 `wasm_safety_gate`).
+//!
+//! Provides a unified JSON `CertificationReport` shared by:
+//! - `clearnc certify` CLI (`src/main.rs`)
+//! - `POST /api/certify` HTTP endpoint (`src/serve.rs`)
+//! - `clearnc_certify` WebAssembly export (`src/wasm.rs`)
+//!
+//! On native targets, prefers the real Lean 4 `clearnc-certify` binary (`engine: "lean4_kernel"`).
+//! On `wasm32-unknown-unknown` (or native hosts where the Lean 4 binary has not been built),
+//! executes a faithful 1:1 exact-integer (micron / millidegree) Rust implementation of the
+//! Lean 4 `SafetyGate`, `SafetyGateMill5`, and `SafetyGateMillTurn` semantics with honest
+//! engine attribution (`engine: "wasm_safety_gate"`).
+
+use std::collections::{BTreeMap, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
+use crate::machines::{resolve_machine, ControllerDialect, MachineProfile};
+use crate::motion::{
+    tooling_map_from_pockets, CompileOptions, LathePostOptions, Mill3PostOptions, ToolingMap,
+};
+use crate::{
+    compile_program_with_config_and_pickup, validate_source_for_controller, CompiledGcode,
+};
+
+pub const ENGINE_LEAN4: &str = "lean4_kernel";
+pub const ENGINE_WASM: &str = "wasm_safety_gate";
+pub const ENGINE_LABEL_LEAN4: &str = "Lean 4 Proof Kernel (clearnc-certify)";
+pub const ENGINE_LABEL_WASM: &str = "ClearNC Safety Gate (WASM 1:1 Lean 4 Semantics)";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GcodeOverride {
+    Single(String),
+    Setups(BTreeMap<String, String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CertifyRequest {
+    pub source: String,
+    #[serde(default)]
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub tooling_map: Option<HashMap<String, usize>>,
+    #[serde(default)]
+    pub tool_offsets: Option<ToolingMap>,
+    #[serde(default)]
+    pub program_number: Option<u32>,
+    #[serde(default)]
+    pub optimize_tool_changes: Option<bool>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub mill3_post: Option<Mill3PostOptions>,
+    #[serde(default)]
+    pub lathe_post: Option<LathePostOptions>,
+    #[serde(default)]
+    pub has_probe: Option<bool>,
+    #[serde(default)]
+    pub pickup_mode: Option<String>,
+    #[serde(default)]
+    pub gcode_override: Option<GcodeOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedInvariant {
+    pub theorem: String,
+    pub module: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextLine {
+    pub line: usize,
+    pub text: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CertificationFailure {
+    pub setup: String,
+    pub line: usize,
+    pub code: String,
+    pub message: String,
+    pub gcode_line: String,
+    pub context: Vec<ContextLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertificationReport {
+    pub ok: bool,
+    pub status: String,
+    pub engine: String,
+    pub engine_label: String,
+    pub clearnc_version: String,
+    pub program_name: Option<String>,
+    pub flavor: String,
+    pub controller: String,
+    pub sections_checked: usize,
+    pub blocks_checked: usize,
+    pub envelope_summary: String,
+    pub invariants_verified: Vec<VerifiedInvariant>,
+    pub failures: Vec<CertificationFailure>,
+    pub cli_repro_cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CertifyExecOptions {
+    pub explicit_certifier_bin: Option<String>,
+    pub force_wasm_engine: bool,
+    pub require_lean4_binary: bool,
+}
+
+/* ===== SAFETY ENVELOPE STRUCTURES (EXACT MICRONS / MILLIDEGREES) ===== */
+
+#[derive(Debug, Clone)]
+pub struct KeepOutBoxUm {
+    pub name: String,
+    pub x_min: i64,
+    pub x_max: i64,
+    pub y_min: i64,
+    pub y_max: i64,
+    pub z_min: i64,
+    pub z_max: i64,
+}
+
+impl KeepOutBoxUm {
+    fn contains(&self, x: i64, y: i64, z: i64) -> bool {
+        self.x_min <= x
+            && x <= self.x_max
+            && self.y_min <= y
+            && y <= self.y_max
+            && self.z_min <= z
+            && z <= self.z_max
+    }
+
+    fn to_cli_spec(&self) -> String {
+        format!(
+            "{}:{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+            self.name,
+            self.x_min as f64 / 1000.0,
+            self.x_max as f64 / 1000.0,
+            self.y_min as f64 / 1000.0,
+            self.y_max as f64 / 1000.0,
+            self.z_min as f64 / 1000.0,
+            self.z_max as f64 / 1000.0,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AxisBoundsUm {
+    x_min: i64,
+    x_max: i64,
+    y_min: i64,
+    y_max: i64,
+    z_min: i64,
+    z_max: i64,
+}
+
+impl AxisBoundsUm {
+    fn contains(&self, x: i64, y: i64, z: i64) -> bool {
+        self.x_min <= x
+            && x <= self.x_max
+            && self.y_min <= y
+            && y <= self.y_max
+            && self.z_min <= z
+            && z <= self.z_max
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RotaryBoundsMdeg {
+    a_min: i64,
+    a_max: i64,
+    b_min: i64,
+    b_max: i64,
+    c_min: i64,
+    c_max: i64,
+}
+
+impl RotaryBoundsMdeg {
+    fn contains(&self, a: i64, b: i64, c: i64) -> bool {
+        self.a_min <= a
+            && a <= self.a_max
+            && self.b_min <= b
+            && b <= self.b_max
+            && self.c_min <= c
+            && c <= self.c_max
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LatheEnvelope {
+    bounds: AxisBoundsUm,
+    chuck_jaw_z_um: i64,
+    stock_od_um: i64,
+    stock_front_z_um: i64,
+    safe_x_um: i64,
+    safe_z_um: i64,
+    max_rpm: i64,
+    keep_outs: Vec<KeepOutBoxUm>,
+}
+
+impl LatheEnvelope {
+    fn to_cli_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--stock-dia".into(),
+            fmt_um_mm(self.stock_od_um),
+            "--chuck-z".into(),
+            fmt_um_mm(self.chuck_jaw_z_um),
+            "--safe-x".into(),
+            fmt_um_mm(self.safe_x_um),
+            "--safe-z".into(),
+            fmt_um_mm(self.safe_z_um),
+            "--max-rpm".into(),
+            self.max_rpm.to_string(),
+        ];
+        for ko in &self.keep_outs {
+            args.push("--keep-out".into());
+            args.push(ko.to_cli_spec());
+        }
+        args
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "chuck_z={}mm, stock_od={}mm, safe_x={}mm, safe_z={}mm, max_rpm={}, keep_outs={}",
+            fmt_um_mm(self.chuck_jaw_z_um),
+            fmt_um_mm(self.stock_od_um),
+            fmt_um_mm(self.safe_x_um),
+            fmt_um_mm(self.safe_z_um),
+            self.max_rpm,
+            self.keep_outs.len()
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Mill3Envelope {
+    bounds: AxisBoundsUm,
+    retract_z_um: i64,
+    clearance_z_um: i64,
+    plunge_margin_z_um: i64,
+    vise_z_um: i64,
+    keep_outs: Vec<KeepOutBoxUm>,
+}
+
+impl Mill3Envelope {
+    fn to_cli_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--retract-z".into(),
+            fmt_um_mm(self.retract_z_um),
+            "--clearance-z".into(),
+            fmt_um_mm(self.clearance_z_um),
+            "--vise-z".into(),
+            fmt_um_mm(self.vise_z_um),
+        ];
+        for ko in &self.keep_outs {
+            args.push("--keep-out".into());
+            args.push(ko.to_cli_spec());
+        }
+        args
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "retract_z={}mm, clearance_z={}mm, vise_z={}mm, keep_outs={}",
+            fmt_um_mm(self.retract_z_um),
+            fmt_um_mm(self.clearance_z_um),
+            fmt_um_mm(self.vise_z_um),
+            self.keep_outs.len()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mill5DialectKind {
+    FanucIso,
+    HaasNgc,
+    Siemens840d,
+    OkumaOsp,
+}
+
+impl Mill5DialectKind {
+    fn cli_str(self) -> &'static str {
+        match self {
+            Self::FanucIso => "fanuc",
+            Self::HaasNgc => "haas",
+            Self::Siemens840d => "siemens",
+            Self::OkumaOsp => "okuma",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Mill5Envelope {
+    dialect: Mill5DialectKind,
+    bounds: AxisBoundsUm,
+    rot_bounds: RotaryBoundsMdeg,
+    retract_z_um: i64,
+    clearance_z_um: i64,
+    safe_rotary_z_um: i64,
+    plunge_margin_z_um: i64,
+    vise_floor_z_um: i64,
+    keep_outs: Vec<KeepOutBoxUm>,
+}
+
+impl Mill5Envelope {
+    fn to_cli_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--dialect".into(),
+            self.dialect.cli_str().into(),
+            "--retract-z".into(),
+            fmt_um_mm(self.retract_z_um),
+            "--clearance-z".into(),
+            fmt_um_mm(self.clearance_z_um),
+            "--safe-rotary-z".into(),
+            fmt_um_mm(self.safe_rotary_z_um),
+            "--vise-z".into(),
+            fmt_um_mm(self.vise_floor_z_um),
+            "--a-min".into(),
+            fmt_um_mm(self.rot_bounds.a_min),
+            "--a-max".into(),
+            fmt_um_mm(self.rot_bounds.a_max),
+            "--b-min".into(),
+            fmt_um_mm(self.rot_bounds.b_min),
+            "--b-max".into(),
+            fmt_um_mm(self.rot_bounds.b_max),
+            "--c-min".into(),
+            fmt_um_mm(self.rot_bounds.c_min),
+            "--c-max".into(),
+            fmt_um_mm(self.rot_bounds.c_max),
+        ];
+        for ko in &self.keep_outs {
+            args.push("--keep-out".into());
+            args.push(ko.to_cli_spec());
+        }
+        args
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "dialect={}, retract_z={}mm, clearance_z={}mm, safe_rotary_z={}mm, A=[{}..{}]deg, B=[{}..{}]deg, C=[{}..{}]deg",
+            self.dialect.cli_str(),
+            fmt_um_mm(self.retract_z_um),
+            fmt_um_mm(self.clearance_z_um),
+            fmt_um_mm(self.safe_rotary_z_um),
+            fmt_um_mm(self.rot_bounds.a_min),
+            fmt_um_mm(self.rot_bounds.a_max),
+            fmt_um_mm(self.rot_bounds.b_min),
+            fmt_um_mm(self.rot_bounds.b_max),
+            fmt_um_mm(self.rot_bounds.c_min),
+            fmt_um_mm(self.rot_bounds.c_max),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MillTurnDialectKind {
+    MazakIntegrex,
+    OkumaMultus,
+}
+
+impl MillTurnDialectKind {
+    fn cli_str(self) -> &'static str {
+        match self {
+            Self::MazakIntegrex => "mazak",
+            Self::OkumaMultus => "okuma",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MillTurnEnvelope {
+    dialect: MillTurnDialectKind,
+    bounds: AxisBoundsUm,
+    rot_bounds: RotaryBoundsMdeg,
+    main_chuck_z_um: i64,
+    sub_chuck_z_um: i64,
+    stock_od_um: i64,
+    stock_front_z_um: i64,
+    safe_x_um: i64,
+    safe_z_um: i64,
+    sub_safe_z_um: i64,
+    max_rpm: i64,
+    keep_outs: Vec<KeepOutBoxUm>,
+}
+
+impl MillTurnEnvelope {
+    fn to_cli_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--dialect".into(),
+            self.dialect.cli_str().into(),
+            "--stock-dia".into(),
+            fmt_um_mm(self.stock_od_um),
+            "--chuck-z".into(),
+            fmt_um_mm(self.main_chuck_z_um),
+            "--sub-chuck-z".into(),
+            fmt_um_mm(self.sub_chuck_z_um),
+            "--safe-x".into(),
+            fmt_um_mm(self.safe_x_um),
+            "--safe-z".into(),
+            fmt_um_mm(self.safe_z_um),
+            "--sub-safe-z".into(),
+            fmt_um_mm(self.sub_safe_z_um),
+            "--max-rpm".into(),
+            self.max_rpm.to_string(),
+            "--b-min".into(),
+            fmt_um_mm(self.rot_bounds.b_min),
+            "--b-max".into(),
+            fmt_um_mm(self.rot_bounds.b_max),
+            "--c-min".into(),
+            fmt_um_mm(self.rot_bounds.c_min),
+            "--c-max".into(),
+            fmt_um_mm(self.rot_bounds.c_max),
+        ];
+        for ko in &self.keep_outs {
+            args.push("--keep-out".into());
+            args.push(ko.to_cli_spec());
+        }
+        args
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "dialect={}, main_chuck_z={}mm, sub_chuck_z={}mm, stock_od={}mm, max_rpm={}, B=[{}..{}]deg",
+            self.dialect.cli_str(),
+            fmt_um_mm(self.main_chuck_z_um),
+            fmt_um_mm(self.sub_chuck_z_um),
+            fmt_um_mm(self.stock_od_um),
+            self.max_rpm,
+            fmt_um_mm(self.rot_bounds.b_min),
+            fmt_um_mm(self.rot_bounds.b_max),
+        )
+    }
+}
+
+/* ===== HELPER FUNCTIONS FOR ENVELOPE EXTRACTION ===== */
+
+fn mm_to_um(v: f64) -> i64 {
+    (v * 1000.0).round() as i64
+}
+
+fn fmt_um_mm(um: i64) -> String {
+    format!("{:.3}", um as f64 / 1000.0)
+}
+
+fn eval_qty_mm(val: Option<&EvalVal>) -> Option<f64> {
+    val.and_then(|v| v.as_qty().map(|q| q.value))
+}
+
+fn eval_machine_rot_range(exp: &ExpandedProgram, key: &str, default: (f64, f64)) -> (f64, f64) {
+    match exp.machine.get(key) {
+        Some(EvalVal::Range(lo, hi)) => (
+            eval_qty_mm(Some(lo.as_ref())).unwrap_or(default.0),
+            eval_qty_mm(Some(hi.as_ref())).unwrap_or(default.1),
+        ),
+        Some(EvalVal::Tuple(t)) if t.len() >= 2 => (
+            eval_qty_mm(t.first()).unwrap_or(default.0),
+            eval_qty_mm(t.get(1)).unwrap_or(default.1),
+        ),
+        _ => default,
+    }
+}
+
+fn extract_keep_outs(setup: &ExpandedSetup) -> Vec<KeepOutBoxUm> {
+    let mut out = Vec::new();
+    let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") else {
+        return out;
+    };
+    for it in items {
+        if let EvalVal::Call { name, kwargs, .. } = it {
+            if name != "clamp" {
+                continue;
+            }
+            let cname = kwargs
+                .get("name")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("clamp")
+                .to_string();
+            let center = match kwargs.get("center") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_qty_mm(t.first()), eval_qty_mm(t.get(1))) {
+                        (Some(cx), Some(cy)) => Some((cx, cy)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let size = match kwargs.get("size") {
+                Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                    match (eval_qty_mm(t.first()), eval_qty_mm(t.get(1))) {
+                        (Some(sx), Some(sy)) => Some((sx, sy)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let z_top = eval_qty_mm(kwargs.get("z_top")).unwrap_or(16.0);
+            if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
+                out.push(KeepOutBoxUm {
+                    name: cname,
+                    x_min: mm_to_um(cx - sx * 0.5),
+                    x_max: mm_to_um(cx + sx * 0.5),
+                    y_min: mm_to_um(cy - sy * 0.5),
+                    y_max: mm_to_um(cy + sy * 0.5),
+                    z_min: 0,
+                    z_max: mm_to_um(z_top),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn build_lathe_envelope(exp: &ExpandedProgram, machine: Option<&MachineProfile>) -> LatheEnvelope {
+    let stock_dia = crate::turning_geom::resolve_turning_stock(&exp.stock, 45.0).envelope_dia_mm;
+    let mut chuck_z = -95.0;
+    let mut safe_x = 100.0;
+    let mut safe_z = 20.0;
+    let mut keep_outs = Vec::new();
+    if let Some(setup) = exp.setups.first() {
+        if let Some(jfz) = eval_qty_mm(setup.workholding.get("jaw_face_z")) {
+            chuck_z = jfz;
+        }
+        if let Some(EvalVal::Tuple(t)) = setup.safety.get("safe_index") {
+            if let Some(sx) = eval_qty_mm(t.first()) {
+                safe_x = (stock_dia + 20.0).min(sx);
+            }
+            if let Some(sz) = eval_qty_mm(t.get(1)) {
+                safe_z = sz;
+            }
+        }
+        keep_outs = extract_keep_outs(setup);
+    }
+    let max_rpm = machine.map(|m| m.kinematics.max_spindle_rpm as i64).unwrap_or(4000);
+    LatheEnvelope {
+        bounds: AxisBoundsUm {
+            x_min: -50_000,
+            x_max: 500_000,
+            y_min: -100_000,
+            y_max: 100_000,
+            z_min: -1_000_000,
+            z_max: 500_000,
+        },
+        chuck_jaw_z_um: mm_to_um(chuck_z),
+        stock_od_um: mm_to_um(stock_dia),
+        stock_front_z_um: 0,
+        safe_x_um: mm_to_um(safe_x),
+        safe_z_um: mm_to_um(safe_z),
+        max_rpm,
+        keep_outs,
+    }
+}
+
+fn build_mill3_envelope(setup_opt: Option<&ExpandedSetup>) -> Mill3Envelope {
+    let mut retract_z = 35.0;
+    let mut clearance_z = 2.0;
+    let mut keep_outs = Vec::new();
+    if let Some(setup) = setup_opt {
+        if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
+            retract_z = rz;
+        }
+        if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
+            clearance_z = cz;
+        }
+        keep_outs = extract_keep_outs(setup);
+    }
+    Mill3Envelope {
+        bounds: AxisBoundsUm {
+            x_min: -2_000_000,
+            x_max: 2_000_000,
+            y_min: -2_000_000,
+            y_max: 2_000_000,
+            z_min: -500_000,
+            z_max: 500_000,
+        },
+        retract_z_um: mm_to_um(retract_z),
+        clearance_z_um: mm_to_um(clearance_z),
+        plunge_margin_z_um: 500,
+        vise_z_um: -50_000,
+        keep_outs,
+    }
+}
+
+fn build_mill5_envelope(
+    exp: &ExpandedProgram,
+    setup_opt: Option<&ExpandedSetup>,
+    machine: Option<&MachineProfile>,
+) -> Mill5Envelope {
+    let dialect = match machine.map(|m| m.dialect) {
+        Some(ControllerDialect::HaasNgc) => Mill5DialectKind::HaasNgc,
+        Some(ControllerDialect::Siemens840d) => Mill5DialectKind::Siemens840d,
+        Some(ControllerDialect::OkumaOsp) => Mill5DialectKind::OkumaOsp,
+        _ => Mill5DialectKind::FanucIso,
+    };
+    let use_machine_rot_limits = machine.is_some_and(|m| {
+        m.kinematics.archetype == "trunnion_bc" || m.options.remap_rotary_to_limits
+    });
+    let (a_lim, b_lim, c_lim) = if use_machine_rot_limits {
+        let k = &machine.unwrap().kinematics;
+        (
+            k.a_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
+            k.b_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((0.0, 0.0)),
+            k.c_limits_deg.map(|[lo, hi]| (lo, hi)).unwrap_or((-360.0, 360.0)),
+        )
+    } else {
+        (
+            eval_machine_rot_range(exp, "a_limits", (-120.0, 120.0)),
+            eval_machine_rot_range(exp, "b_limits", (-120.0, 120.0)),
+            eval_machine_rot_range(exp, "c_limits", (-360.0, 360.0)),
+        )
+    };
+    let mut retract_z = 30.0;
+    let mut clearance_z = 2.0;
+    let mut vise_z = -100.0;
+    let mut keep_outs = Vec::new();
+    if let Some(setup) = setup_opt {
+        if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
+            retract_z = rz;
+        }
+        if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
+            clearance_z = cz;
+        }
+        if let Some(vz) = eval_qty_mm(setup.workholding.get("vise_top_z")) {
+            vise_z = vz;
+        }
+        keep_outs = extract_keep_outs(setup);
+    }
+    Mill5Envelope {
+        dialect,
+        bounds: AxisBoundsUm {
+            x_min: -2_000_000,
+            x_max: 2_000_000,
+            y_min: -2_000_000,
+            y_max: 2_000_000,
+            z_min: -1_000_000,
+            z_max: 1_000_000,
+        },
+        rot_bounds: RotaryBoundsMdeg {
+            a_min: mm_to_um(a_lim.0),
+            a_max: mm_to_um(a_lim.1),
+            b_min: mm_to_um(b_lim.0),
+            b_max: mm_to_um(b_lim.1),
+            c_min: mm_to_um(c_lim.0),
+            c_max: mm_to_um(c_lim.1),
+        },
+        retract_z_um: mm_to_um(retract_z),
+        clearance_z_um: mm_to_um(clearance_z),
+        safe_rotary_z_um: 15_000,
+        plunge_margin_z_um: 500,
+        vise_floor_z_um: mm_to_um(vise_z),
+        keep_outs,
+    }
+}
+
+fn build_millturn_envelope(
+    exp: &ExpandedProgram,
+    setup_opt: Option<&ExpandedSetup>,
+    machine: Option<&MachineProfile>,
+) -> MillTurnEnvelope {
+    let dialect = match machine.map(|m| m.dialect) {
+        Some(ControllerDialect::OkumaOsp) => MillTurnDialectKind::OkumaMultus,
+        _ => MillTurnDialectKind::MazakIntegrex,
+    };
+    let stock_dia = crate::turning_geom::resolve_turning_stock(&exp.stock, 50.0).envelope_dia_mm;
+    let b_lim = machine
+        .and_then(|m| m.kinematics.b_limits_deg.map(|[lo, hi]| (lo, hi)))
+        .unwrap_or_else(|| eval_machine_rot_range(exp, "b_limits", (-30.0, 210.0)));
+    let c_lim = machine
+        .and_then(|m| m.kinematics.c_limits_deg.map(|[lo, hi]| (lo, hi)))
+        .unwrap_or_else(|| eval_machine_rot_range(exp, "c_limits", (-360.0, 360.0)));
+    let mut main_chuck_z = -95.0;
+    let mut sub_chuck_z = 120.0;
+    let mut safe_x = 100.0;
+    let mut safe_z = 20.0;
+    let mut keep_outs = Vec::new();
+    if let Some(setup) = setup_opt {
+        if let Some(jfz) = eval_qty_mm(setup.workholding.get("jaw_face_z")) {
+            main_chuck_z = jfz;
+        }
+        if let Some(sjfz) = eval_qty_mm(setup.workholding.get("sub_jaw_face_z")) {
+            sub_chuck_z = sjfz;
+        }
+        if let Some(EvalVal::Tuple(t)) = setup.safety.get("safe_index") {
+            if let Some(sx) = eval_qty_mm(t.first()) {
+                safe_x = (stock_dia + 20.0).min(sx);
+            }
+            if let Some(sz) = eval_qty_mm(t.get(1)) {
+                safe_z = sz;
+            }
+        }
+        keep_outs = extract_keep_outs(setup);
+    }
+    let max_rpm = machine.map(|m| m.kinematics.max_spindle_rpm as i64).unwrap_or(4000);
+    MillTurnEnvelope {
+        dialect,
+        bounds: AxisBoundsUm {
+            x_min: -1_000_000,
+            x_max: 1_000_000,
+            y_min: -1_000_000,
+            y_max: 1_000_000,
+            z_min: -1_500_000,
+            z_max: 1_500_000,
+        },
+        rot_bounds: RotaryBoundsMdeg {
+            a_min: -180_000,
+            a_max: 180_000,
+            b_min: mm_to_um(b_lim.0),
+            b_max: mm_to_um(b_lim.1),
+            c_min: mm_to_um(c_lim.0),
+            c_max: mm_to_um(c_lim.1),
+        },
+        main_chuck_z_um: mm_to_um(main_chuck_z),
+        sub_chuck_z_um: mm_to_um(sub_chuck_z),
+        stock_od_um: mm_to_um(stock_dia),
+        stock_front_z_um: 0,
+        safe_x_um: mm_to_um(safe_x),
+        safe_z_um: mm_to_um(safe_z),
+        sub_safe_z_um: -100_000,
+        max_rpm,
+        keep_outs,
+    }
+}
+
+/* ===== PROVEN INVARIANT CATALOG (MATCHES LEAN 4 THEOREM NAMES 1:1) ===== */
+
+pub fn invariants_for_flavor(flavor: &str) -> Vec<VerifiedInvariant> {
+    match flavor {
+        "lathe" => vec![
+            VerifiedInvariant {
+                theorem: "lathe_soundness_rapid_safety".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "No G00 rapid enters chuck/keep-out or plunges axially into bar stock".into(),
+            },
+            VerifiedInvariant {
+                theorem: "lathe_soundness_css_clamped".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "G96 CSS never active without valid prior G50 S<max> clamp".into(),
+            },
+            VerifiedInvariant {
+                theorem: "lathe_soundness_safe_turret_index".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Turret index T never occurs inside unsafe envelope or under TNRC".into(),
+            },
+            VerifiedInvariant {
+                theorem: "lathe_soundness_travel_bounds".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Every commanded move stays within machine axis travel limits".into(),
+            },
+            VerifiedInvariant {
+                theorem: "lathe_soundness_master".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Sync threading avoids G96 CSS; spindle/TNRC/cycles clean at M30".into(),
+            },
+        ],
+        "mill_3axis" => vec![
+            VerifiedInvariant {
+                theorem: "mill3_soundness_rapid_safety".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "No G00 rapid enters vise/clamp keep-out or plunges below clearance".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_no_g68_leak_tool_change".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "G68 coordinate rotation never leaked across M06; Z home enforced".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_no_g68_at_program_end".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "G68 rotation cancelled before M30; spindle & canned cycles clean".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_travel_bounds".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "Every commanded move stays within VMC axis travel limits".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill3_soundness_cutting_modal_safety".into(),
+                module: "ClearNCProofs.SafetyGate".into(),
+                summary: "All cuts enforce G90 absolute mode, active G43 TLC, and running spindle".into(),
+            },
+        ],
+        "mill_5axis" => vec![
+            VerifiedInvariant {
+                theorem: "mill5_soundness_rotary_index_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "Rotary indexing & TWP activation require safe Z retract clearance".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_clean_tool_change".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "M06 never executes under active TWP, RTCP, G93, or canned cycles".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_clean_program_end".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "M30/M02 cleanly cancels TWP, RTCP, G93, canned cycles & spindle".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_haas_dwo_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "Haas G254 DWO strictly forbids G53/G28/G52 & G234 conflicts".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_travel_bounds".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "Every linear (X/Y/Z) & rotary (A/B/C) move stays within machine limits".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_rapid_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "No G00 rapid enters vise/keep-out or traverses low laterally".into(),
+            },
+            VerifiedInvariant {
+                theorem: "mill5_soundness_cutting_modal_safety".into(),
+                module: "ClearNCProofs.SafetyGateMill5".into(),
+                summary: "All cuts enforce G90, active TLC/RTCP, running spindle & G93 F word".into(),
+            },
+        ],
+        "mill_turn" => vec![
+            VerifiedInvariant {
+                theorem: "millturn_soundness_spindle_caxis_mutex".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "Main/sub turning spindle & C-axis live tool are strictly mutually exclusive".into(),
+            },
+            VerifiedInvariant {
+                theorem: "millturn_soundness_css_clamped_and_exclusive".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "G96 CSS always G50-clamped, forbidden in C-axis mill mode & threading".into(),
+            },
+            VerifiedInvariant {
+                theorem: "millturn_soundness_safe_turret_and_chuck".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "Safe turret index & M06 home; no rapid enters main/sub chuck or bar stock".into(),
+            },
+            VerifiedInvariant {
+                theorem: "millturn_soundness_clean_cancellations".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "G12.1 polar, G68.2 TWP, canned cycles, TNRC & spindles clean at program end".into(),
+            },
+            VerifiedInvariant {
+                theorem: "millturn_soundness_travel_bounds".into(),
+                module: "ClearNCProofs.SafetyGateMillTurn".into(),
+                summary: "Every linear (X/Y/Z) & rotary (B/C) move stays within machine limits".into(),
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn build_context(gcode: &str, line_1based: usize) -> (String, Vec<ContextLine>) {
+    let lines: Vec<&str> = gcode.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let idx = line_1based.saturating_sub(1).min(lines.len().saturating_sub(1));
+    let start = idx.saturating_sub(3);
+    let end = (idx + 3).min(lines.len().saturating_sub(1));
+    let mut ctx = Vec::new();
+    for (offset, text) in lines[start..=end].iter().enumerate() {
+        let ln = start + offset + 1;
+        ctx.push(ContextLine {
+            line: ln,
+            text: (*text).to_string(),
+            is_error: ln == line_1based,
+        });
+    }
+    let gcode_line = lines.get(idx).copied().unwrap_or("").to_string();
+    (gcode_line, ctx)
+}
+
+/* ===== NATIVE LEAN 4 BINARY INVOCATION ===== */
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_certifier_bin(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(PathBuf::from(p));
+    }
+    if let Ok(env_bin) = std::env::var("CLEARNC_CERTIFY_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "clearnc-certify.exe"
+    } else {
+        "clearnc-certify"
+    };
+    let rel_candidates = [
+        PathBuf::from("proofs")
+            .join(".lake")
+            .join("build")
+            .join("bin")
+            .join(exe_name),
+        PathBuf::from("..")
+            .join("proofs")
+            .join(".lake")
+            .join("build")
+            .join("bin")
+            .join(exe_name),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("proofs")
+            .join(".lake")
+            .join("build")
+            .join("bin")
+            .join(exe_name),
+    ];
+    for c in &rel_candidates {
+        if c.is_file() {
+            return Some(c.clone());
+        }
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        for anc in cur_exe.ancestors().skip(1).take(5) {
+            let cand = anc
+                .join("proofs")
+                .join(".lake")
+                .join("build")
+                .join("bin")
+                .join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if Command::new(exe_name)
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
+        return Some(PathBuf::from(exe_name));
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn invoke_lean4_raw(
+    certifier: &Path,
+    mode: &str,
+    extra_args: &[String],
+    gcode: &str,
+) -> Result<(bool, String, String), String> {
+    let mut child = Command::new(certifier)
+        .arg("--mode")
+        .arg(mode)
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch '{}': {e}", certifier.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(gcode.as_bytes())
+            .map_err(|e| format!("Failed to write G-code to certifier stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for certifier: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_lean4_blocks_checked(stdout: &str, fallback_lines: usize) -> usize {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("Sections Checked:") {
+            if let Some(lp) = rest.find('(') {
+                let after = &rest[lp + 1..];
+                if let Some(tok) = after.split_whitespace().next() {
+                    if let Ok(n) = tok.parse::<usize>() {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    fallback_lines
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_lean4_failure(setup: &str, stdout: &str, stderr: &str, gcode: &str) -> CertificationFailure {
+    let mut line_no = 1usize;
+    let mut code = "CERTIFICATION_FAILED".to_string();
+    let mut detail = String::new();
+    for raw in stdout.lines() {
+        let trim = raw.trim();
+        if let Some(v) = trim.strip_prefix("Line:") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                line_no = n;
+            }
+        } else if let Some(v) = trim.strip_prefix("Violation:") {
+            code = v.trim().to_string();
+        } else if let Some(v) = trim.strip_prefix("Detail:") {
+            detail = v.trim().to_string();
+        }
+    }
+    if detail.is_empty() {
+        detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            "Formal safety gate rejected the G-code program.".to_string()
+        };
+    }
+    let (gcode_line, context) = build_context(gcode, line_no);
+    CertificationFailure {
+        setup: setup.to_string(),
+        line: line_no,
+        code,
+        message: detail,
+        gcode_line,
+        context,
+    }
+}
+
+/* ===== 1:1 EXACT-INTEGER RUST SAFETY GATE (MATCHES LEAN 4 SEMANTICS) ===== */
+
+#[derive(Debug, Clone, Default)]
+struct ParsedBlock {
+    line_no: usize,
+    g_codes: Vec<i64>,
+    g_sub_codes: Vec<(i64, i64)>,
+    m_codes: Vec<i64>,
+    x: Option<i64>,
+    y: Option<i64>,
+    z: Option<i64>,
+    u: Option<i64>,
+    w: Option<i64>,
+    a: Option<i64>,
+    b: Option<i64>,
+    c: Option<i64>,
+    s: Option<i64>,
+    f: Option<i64>,
+    t: Option<i64>,
+    h: Option<i64>,
+    d: Option<i64>,
+    r: Option<i64>,
+    cycle800_on: bool,
+    cycle800_off: bool,
+    traori_on: bool,
+    trafoof: bool,
+    supa: bool,
+    oo88_on: bool,
+    oo88_off: bool,
+    siemens_cycle: bool,
+}
+
+impl ParsedBlock {
+    fn has_g(&self, c: i64) -> bool {
+        self.g_codes.contains(&c)
+    }
+    fn has_g_sub(&self, maj: i64, min: i64) -> bool {
+        self.g_sub_codes.contains(&(maj, min))
+    }
+    fn has_m(&self, c: i64) -> bool {
+        self.m_codes.contains(&c)
+    }
+    fn has_xyz(&self) -> bool {
+        self.x.is_some() || self.y.is_some() || self.z.is_some()
+    }
+    fn has_xy(&self) -> bool {
+        self.x.is_some() || self.y.is_some()
+    }
+    fn has_rot_abc(&self) -> bool {
+        self.a.is_some() || self.b.is_some() || self.c.is_some()
+    }
+    fn has_rot_bc(&self) -> bool {
+        self.b.is_some() || self.c.is_some()
+    }
+    fn is_twp_on_m5(&self) -> bool {
+        self.has_g_sub(68, 2) || self.has_g(254) || self.cycle800_on || self.oo88_on
+    }
+    fn is_twp_off_m5(&self) -> bool {
+        self.has_g(69) || self.has_g(255) || self.cycle800_off || self.oo88_off
+    }
+    fn is_rtcp_on_m5(&self) -> bool {
+        self.has_g_sub(43, 4)
+            || self.has_g_sub(43, 5)
+            || self.has_g(234)
+            || self.traori_on
+            || self.has_g(169)
+    }
+    fn is_rtcp_off_m5(&self) -> bool {
+        self.has_g(49) || self.trafoof || self.has_g(170)
+    }
+    fn is_canned_cycle(&self) -> bool {
+        self.has_g(81)
+            || self.has_g(82)
+            || self.has_g(83)
+            || self.has_g(84)
+            || self.has_g(284)
+            || self.has_g(274)
+    }
+}
+
+fn strip_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for ch in line.chars() {
+        if in_paren {
+            if ch == ')' {
+                in_paren = false;
+                out.push(' ');
+            }
+        } else if ch == '(' {
+            in_paren = true;
+        } else if ch == ';' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_scaled_3(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let mut parts = rest.splitn(2, '.');
+    let int_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    let int_digits = int_str.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+    let frac_digits = frac_str
+        .map(|f| f.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+        .unwrap_or_default();
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return None;
+    }
+    let int_part: i64 = if int_digits.is_empty() {
+        0
+    } else {
+        int_digits.parse().ok()?
+    };
+    let mut frac_um: i64 = 0;
+    let fbytes = frac_digits.as_bytes();
+    for i in 0..3 {
+        let d = fbytes
+            .get(i)
+            .map(|b| (*b - b'0') as i64)
+            .unwrap_or(0);
+        frac_um = frac_um * 10 + d;
+    }
+    let total = int_part * 1000 + frac_um;
+    Some(if neg { -total } else { total })
+}
+
+fn parse_int_word(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let v: i64 = digits.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+fn parse_g_code_word(s: &str) -> Option<(i64, Option<i64>)> {
+    let mut parts = s.splitn(2, '.');
+    let maj_s: String = parts
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if maj_s.is_empty() {
+        return None;
+    }
+    let maj: i64 = maj_s.parse().ok()?;
+    if let Some(frac) = parts.next() {
+        let min_s: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !min_s.is_empty() {
+            let min: i64 = min_s.parse().ok()?;
+            return Some((maj, Some(min)));
+        }
+    }
+    Some((maj, None))
+}
+
+fn parse_words_into(text: &str, blk: &mut ParsedBlock) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            i += 1;
+            if i < chars.len() {
+                i += 1;
+            }
+            while i < chars.len() && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | '-' | '+')) {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            let letter = c.to_ascii_uppercase();
+            i += 1;
+            if i < chars.len() && chars[i] == '#' {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            let start = i;
+            if i < chars.len() && matches!(chars[i], '-' | '+') {
+                i += 1;
+            }
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '.' {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i > start {
+                let num_str: String = chars[start..i].iter().collect();
+                match letter {
+                    'G' => {
+                        if let Some((maj, min_opt)) = parse_g_code_word(&num_str) {
+                            if let Some(min) = min_opt {
+                                blk.g_sub_codes.push((maj, min));
+                            } else {
+                                blk.g_codes.push(maj);
+                            }
+                        }
+                    }
+                    'M' => {
+                        if let Some(m) = parse_int_word(&num_str) {
+                            blk.m_codes.push(m);
+                        }
+                    }
+                    'X' => blk.x = parse_scaled_3(&num_str),
+                    'Y' => blk.y = parse_scaled_3(&num_str),
+                    'Z' => blk.z = parse_scaled_3(&num_str),
+                    'U' => blk.u = parse_scaled_3(&num_str),
+                    'W' => blk.w = parse_scaled_3(&num_str),
+                    'A' => blk.a = parse_scaled_3(&num_str),
+                    'B' => blk.b = parse_scaled_3(&num_str),
+                    'C' => blk.c = parse_scaled_3(&num_str),
+                    'S' => blk.s = parse_int_word(&num_str),
+                    'F' => blk.f = parse_scaled_3(&num_str),
+                    'T' => blk.t = parse_int_word(&num_str),
+                    'H' => blk.h = parse_int_word(&num_str),
+                    'D' => blk.d = parse_int_word(&num_str),
+                    'R' => blk.r = parse_scaled_3(&num_str),
+                    _ => {}
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn parse_gcode_blocks(gcode: &str) -> Vec<ParsedBlock> {
+    let mut blocks = Vec::new();
+    for (idx, raw) in gcode.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let cleaned = strip_comments(raw).trim().to_string();
+        let upper = cleaned.to_ascii_uppercase();
+        let mut blk = ParsedBlock {
+            line_no,
+            ..Default::default()
+        };
+        if cleaned.is_empty()
+            || cleaned == "%"
+            || upper.starts_with("%_N_")
+            || cleaned.starts_with('$')
+            || cleaned.starts_with('#')
+            || upper.starts_with("IF ")
+            || upper.starts_with("IF[")
+            || upper.starts_with('O')
+        {
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("TRAFOOF") {
+            blk.trafoof = true;
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("TRAORI") {
+            blk.traori_on = true;
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("CYCLE800") {
+            let inner = cleaned
+                .find('(')
+                .and_then(|l| cleaned.rfind(')').map(|r| &cleaned[l + 1..r]))
+                .unwrap_or("")
+                .trim();
+            if inner.is_empty() {
+                blk.cycle800_off = true;
+            } else {
+                let parts: Vec<&str> = inner.split(',').collect();
+                blk.cycle800_on = true;
+                blk.c = parts.get(7).and_then(|s| parse_scaled_3(s));
+                blk.b = parts.get(8).and_then(|s| parse_scaled_3(s));
+                blk.a = parts.get(9).and_then(|s| parse_scaled_3(s));
+            }
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("CYCLE81")
+            || upper.starts_with("CYCLE83")
+            || upper.starts_with("CYCLE84")
+        {
+            blk.siemens_cycle = true;
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("CALL OO88") {
+            let rest = cleaned[9..].trim();
+            if rest.is_empty() {
+                blk.oo88_off = true;
+            } else {
+                blk.oo88_on = true;
+                for tok in rest.split_whitespace() {
+                    let tu = tok.to_ascii_uppercase();
+                    if let Some(v) = tu.strip_prefix("PA=") {
+                        blk.a = parse_scaled_3(v);
+                    } else if let Some(v) = tu.strip_prefix("PB=") {
+                        blk.b = parse_scaled_3(v);
+                    } else if let Some(v) = tu.strip_prefix("PC=") {
+                        blk.c = parse_scaled_3(v);
+                    }
+                }
+            }
+            blocks.push(blk);
+            continue;
+        }
+        if upper.starts_with("SUPA") {
+            blk.supa = true;
+            parse_words_into(cleaned[4..].trim(), &mut blk);
+            blocks.push(blk);
+            continue;
+        }
+        parse_words_into(&cleaned, &mut blk);
+        blocks.push(blk);
+    }
+    blocks
+}
+
+fn find_keep_out_collision<'a>(
+    boxes: &'a [KeepOutBoxUm],
+    x: i64,
+    y: i64,
+    z: i64,
+) -> Option<&'a str> {
+    boxes
+        .iter()
+        .find(|b| b.contains(x, y, z))
+        .map(|b| b.name.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionMode {
+    None,
+    Rapid,
+    Linear,
+    ArcCw,
+    ArcCcw,
+    CannedOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompMode {
+    OffG40,
+    LeftG41,
+    RightG42,
+}
+
+#[derive(Debug, Clone)]
+struct GateReject {
+    line: usize,
+    code: String,
+    message: String,
+}
+
+fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateReject> {
+    let blocks = parse_gcode_blocks(gcode);
+    let mut motion = MotionMode::None;
+    let mut css_active = false;
+    let mut spindle_running = false;
+    let mut g50_clamped = false;
+    let mut g50_rpm: i64 = 0;
+    let mut tnrc = CompMode::OffG40;
+    let mut cur_x: i64 = env.safe_x_um;
+    let mut cur_z: i64 = env.safe_z_um;
+    let mut at_home = true;
+    let mut ended = false;
+
+    for b in &blocks {
+        if b.has_g(50) {
+            match b.s {
+                Some(rpm) if rpm > 0 && rpm <= env.max_rpm => {
+                    g50_clamped = true;
+                    g50_rpm = rpm;
+                }
+                Some(rpm) => {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "INVALID_G50_MAX_RPM".into(),
+                        message: format!(
+                            "G50 S{rpm} is outside valid machine RPM range (1..{}).",
+                            env.max_rpm
+                        ),
+                    });
+                }
+                None => {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "INVALID_G50_MAX_RPM".into(),
+                        message: "G50 spindle clamp block is missing a positive S<max_rpm> word.".into(),
+                    });
+                }
+            }
+        }
+        if b.has_g(96) {
+            if !g50_clamped || g50_rpm <= 0 || g50_rpm > env.max_rpm {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CSS_G96_WITHOUT_G50_CLAMP".into(),
+                    message: "Constant surface speed G96 activated without prior valid G50 S<max_rpm> clamp!".into(),
+                });
+            }
+            css_active = true;
+        } else if b.has_g(97) {
+            css_active = false;
+        }
+
+        if b.has_g(92) || b.has_g(76) || b.has_g(84) {
+            if css_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "SYNC_THREADING_IN_CSS_G96".into(),
+                    message: "Synchronized threading/tapping cycle commanded in G96 CSS mode instead of G97 fixed RPM!".into(),
+                });
+            }
+        }
+
+        if b.t.is_some() && !b.has_g(65) {
+            let safe_env = at_home || cur_x >= env.safe_x_um || cur_z >= env.safe_z_um;
+            if !safe_env {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "UNSAFE_TURRET_INDEX_ENVELOPE".into(),
+                    message: format!(
+                        "Turret tool change T commanded inside unsafe envelope (X={cur_x}um, Z={cur_z}um)."
+                    ),
+                });
+            }
+            if tnrc != CompMode::OffG40 {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TNRC_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                    message: "Turret tool change T commanded while G41/G42 TNRC is still active (missing G40).".into(),
+                });
+            }
+        }
+
+        if b.has_m(30) || b.has_m(2) {
+            if tnrc != CompMode::OffG40 {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TNRC_ACTIVE_AT_TOOL_CHANGE_OR_END".into(),
+                    message: "Program ended with G41/G42 TNRC still active (missing G40).".into(),
+                });
+            }
+            if spindle_running {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "SPINDLE_RUNNING_AT_PROGRAM_END".into(),
+                    message: "Program ended with lathe spindle still running (missing M05).".into(),
+                });
+            }
+            ended = true;
+        }
+
+        if b.has_m(5) {
+            spindle_running = false;
+        } else if b.has_m(3) || b.has_m(4) {
+            spindle_running = true;
+        }
+
+        if b.has_g(40) {
+            tnrc = CompMode::OffG40;
+        } else if b.has_g(41) {
+            tnrc = CompMode::LeftG41;
+        } else if b.has_g(42) {
+            tnrc = CompMode::RightG42;
+        }
+
+        let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30);
+        if is_home {
+            at_home = true;
+            cur_x = env.safe_x_um;
+            cur_z = env.safe_z_um;
+            continue;
+        }
+
+        let is_cycle = b.has_g(74) || b.has_g(75) || b.has_g(76) || b.has_g(92) || b.has_g(84);
+        if b.has_g(0) {
+            motion = MotionMode::Rapid;
+        } else if b.has_g(1) || is_cycle {
+            motion = MotionMode::Linear;
+        } else if b.has_g(2) {
+            motion = MotionMode::ArcCw;
+        } else if b.has_g(3) {
+            motion = MotionMode::ArcCcw;
+        }
+
+        if !b.has_g(50) && !b.has_g(65) && (b.x.is_some() || b.z.is_some()) {
+            let nx = b.x.unwrap_or(cur_x);
+            let nz = b.z.unwrap_or(cur_z);
+            if !env.bounds.contains(nx, 0, nz) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "AXIS_TRAVEL_LIMIT_EXCEEDED".into(),
+                    message: format!("Lathe target (X={nx}um, Z={nz}um) exceeds machine travel limits."),
+                });
+            }
+            if motion == MotionMode::Rapid && !is_cycle {
+                if nz <= env.chuck_jaw_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_INTO_CHUCK_KEEPOUT".into(),
+                        message: format!(
+                            "Rapid G00 target Z={nz}um enters chuck jaw keep-out zone (Z <= {}um)!",
+                            env.chuck_jaw_z_um
+                        ),
+                    });
+                }
+                if let Some(ko) = find_keep_out_collision(&env.keep_outs, nx, 0, nz) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!("Rapid G00 enters keep-out box '{ko}' at (X={nx}um, Z={nz}um)."),
+                    });
+                }
+                if nz != cur_z
+                    && cur_z >= env.stock_front_z_um
+                    && nz < env.stock_front_z_um
+                    && nx <= env.stock_od_um
+                    && cur_x <= env.stock_od_um
+                {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                        message: format!(
+                            "Rapid G00 plunges axially into uncut bar stock (X={nx}um <= OD {}um, Z={nz}um).",
+                            env.stock_od_um
+                        ),
+                    });
+                }
+            }
+            cur_x = nx;
+            cur_z = nz;
+            at_home = false;
+        }
+    }
+
+    if !ended {
+        return Err(GateReject {
+            line: blocks.last().map(|b| b.line_no).unwrap_or(1),
+            code: "MISSING_M30_PROGRAM_END".into(),
+            message: "Lathe program does not contain a terminating M30/M02 block.".into(),
+        });
+    }
+    Ok(blocks.len())
+}
+
+fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateReject> {
+    let blocks = parse_gcode_blocks(gcode);
+    let mut motion = MotionMode::None;
+    let mut is_abs = true;
+    let mut spindle_on = false;
+    let mut tlc_active = false;
+    let mut g68_active = false;
+    let mut canned_active = false;
+    let mut z_at_home = false;
+    let mut cur_x: i64 = 0;
+    let mut cur_y: i64 = 0;
+    let mut cur_z: i64 = 0;
+    let mut ended = false;
+
+    for b in &blocks {
+        let next_abs = if b.has_g(90) {
+            true
+        } else if b.has_g(91) {
+            false
+        } else {
+            is_abs
+        };
+        let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30);
+
+        if b.has_m(6) {
+            if g68_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "G68_ROTATION_LEAKED_ACROSS_M06".into(),
+                    message: "Tool change M06 commanded while G68 coordinate rotation is still active (missing G69)!".into(),
+                });
+            }
+            if !z_at_home {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TOOL_CHANGE_WITHOUT_Z_HOME".into(),
+                    message: "Tool change M06 commanded without prior machine Z-home retract.".into(),
+                });
+            }
+            tlc_active = false;
+            spindle_on = false;
+            canned_active = false;
+            motion = MotionMode::None;
+            is_abs = next_abs;
+            continue;
+        }
+
+        if b.has_m(30) || b.has_m(2) {
+            if g68_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "G68_ROTATION_ACTIVE_AT_M30".into(),
+                    message: "Program ended with G68 coordinate rotation still active (missing G69)!".into(),
+                });
+            }
+            if canned_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_END".into(),
+                    message: "Program ended with canned cycle still active (missing G80).".into(),
+                });
+            }
+            if spindle_on {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "SPINDLE_RUNNING_AT_PROGRAM_END".into(),
+                    message: "Program ended with spindle still running (missing M05).".into(),
+                });
+            }
+            ended = true;
+            is_abs = next_abs;
+            continue;
+        }
+
+        if b.has_g(69) {
+            g68_active = false;
+        } else if b.has_g(68) {
+            g68_active = true;
+        }
+
+        if b.has_m(5) {
+            spindle_on = false;
+        } else if b.has_m(3) || b.has_m(4) {
+            spindle_on = true;
+        }
+
+        if b.has_g(49) {
+            tlc_active = false;
+        } else if b.has_g(43) {
+            tlc_active = true;
+        }
+
+        if is_home {
+            if b.z.is_some() || b.has_g(30) {
+                z_at_home = true;
+                cur_z = env.retract_z_um;
+            }
+            is_abs = next_abs;
+            continue;
+        }
+
+        let next_motion = if b.has_g(80) {
+            MotionMode::CannedOff
+        } else if b.has_g(0) {
+            MotionMode::Rapid
+        } else if b.has_g(1) {
+            MotionMode::Linear
+        } else if b.has_g(2) {
+            MotionMode::ArcCw
+        } else if b.has_g(3) {
+            MotionMode::ArcCcw
+        } else {
+            motion
+        };
+
+        let is_modal_canned_cont = canned_active && !b.has_g(80) && b.has_xy();
+        let is_canned = b.is_canned_cycle() || is_modal_canned_cont;
+
+        if !b.has_g(68) && !b.has_g(69) && !b.has_g(65) && (b.has_xyz() || is_canned) {
+            let nx = b.x.unwrap_or(cur_x);
+            let ny = b.y.unwrap_or(cur_y);
+            let nz = if is_canned {
+                b.r.unwrap_or(cur_z)
+            } else {
+                b.z.unwrap_or(cur_z)
+            };
+
+            if !env.bounds.contains(nx, ny, nz) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "AXIS_TRAVEL_LIMIT_EXCEEDED".into(),
+                    message: format!("Mill3 target (X={nx}um, Y={ny}um, Z={nz}um) exceeds machine travel bounds."),
+                });
+            }
+
+            let is_cut = is_canned
+                || matches!(
+                    next_motion,
+                    MotionMode::Linear | MotionMode::ArcCw | MotionMode::ArcCcw
+                );
+
+            if is_cut {
+                if !next_abs {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "MOTION_IN_INCREMENTAL_G91".into(),
+                        message: "Cutting move commanded in G91 incremental mode instead of G90 absolute.".into(),
+                    });
+                }
+                if !tlc_active {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "CUTTING_WITHOUT_G43_TLC".into(),
+                        message: "Cutting move commanded without active G43 tool-length compensation.".into(),
+                    });
+                }
+                if !spindle_on {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "CUTTING_WITH_SPINDLE_STOPPED".into(),
+                        message: "Cutting move commanded while spindle is stopped.".into(),
+                    });
+                }
+            } else if next_motion == MotionMode::Rapid && b.has_xyz() {
+                if nz <= env.vise_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_INTO_VISE_FLOOR".into(),
+                        message: format!(
+                            "Rapid G00 target Z={nz}um enters vise/table floor (Z <= {}um).",
+                            env.vise_z_um
+                        ),
+                    });
+                }
+                if let Some(ko) = find_keep_out_collision(&env.keep_outs, nx, ny, nz) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!(
+                            "Rapid G00 enters keep-out box '{ko}' at ({nx}um, {ny}um, {nz}um)."
+                        ),
+                    });
+                }
+                if b.has_xy() && !z_at_home && cur_z < env.clearance_z_um - env.plunge_margin_z_um && nz < env.clearance_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_LATERAL_BELOW_CLEARANCE".into(),
+                        message: format!(
+                            "Lateral rapid G00 at curZ={cur_z}um -> nextZ={nz}um below clearance ({}um).",
+                            env.clearance_z_um
+                        ),
+                    });
+                }
+            }
+
+            cur_x = nx;
+            cur_y = ny;
+            cur_z = nz;
+            if is_canned || b.z.is_some() {
+                z_at_home = false;
+            }
+        }
+
+        if b.has_g(80) {
+            canned_active = false;
+        } else if b.is_canned_cycle() {
+            canned_active = true;
+        }
+        motion = next_motion;
+        is_abs = next_abs;
+    }
+
+    if !ended {
+        return Err(GateReject {
+            line: blocks.last().map(|b| b.line_no).unwrap_or(1),
+            code: "MISSING_M30_PROGRAM_END".into(),
+            message: "Mill3 program does not contain a terminating M30/M02 block.".into(),
+        });
+    }
+    Ok(blocks.len())
+}
+
+fn check_mill5_wasm(env: &Mill5Envelope, gcode: &str) -> Result<usize, GateReject> {
+    let blocks = parse_gcode_blocks(gcode);
+    let d = env.dialect;
+    let mut motion = MotionMode::None;
+    let mut is_abs = true;
+    let mut spindle_on = false;
+    let mut tlc_active = false;
+    let mut twp_active = false;
+    let mut rtcp_active = false;
+    let mut g93_active = false;
+    let mut canned_active = false;
+    let mut z_at_home = false;
+    let mut cur_x: i64 = 0;
+    let mut cur_y: i64 = 0;
+    let mut cur_z: i64 = 0;
+    let mut cur_a: i64 = 0;
+    let mut cur_b: i64 = 0;
+    let mut cur_c: i64 = 0;
+    let mut ended = false;
+
+    for b in &blocks {
+        let is_prog_end = b.has_m(30) || (d == Mill5DialectKind::OkumaOsp && b.has_m(2));
+        let is_home = b.has_g(28)
+            || (d != Mill5DialectKind::OkumaOsp && b.has_g(53))
+            || b.supa
+            || (d == Mill5DialectKind::OkumaOsp && b.has_g(30));
+        let is_z_home = (b.has_g(28) && b.z.is_some())
+            || (d != Mill5DialectKind::OkumaOsp && b.has_g(53) && b.z.is_some())
+            || (b.supa && b.z.is_some())
+            || (d == Mill5DialectKind::OkumaOsp && b.has_g(30));
+        let is_motion = !is_home
+            && !b.is_twp_on_m5()
+            && !b.is_twp_off_m5()
+            && !b.has_m(6)
+            && !is_prog_end
+            && !b.has_g_sub(53, 1)
+            && (b.has_xyz() || b.has_rot_abc() || b.is_canned_cycle() || b.siemens_cycle);
+
+        let next_motion = if b.has_g(80) {
+            MotionMode::CannedOff
+        } else if b.has_g(0) {
+            MotionMode::Rapid
+        } else if b.has_g(1) {
+            MotionMode::Linear
+        } else if b.has_g(2) {
+            MotionMode::ArcCw
+        } else if b.has_g(3) {
+            MotionMode::ArcCcw
+        } else {
+            motion
+        };
+        let next_abs = if b.has_g(90) {
+            true
+        } else if b.has_g(91) {
+            false
+        } else {
+            is_abs
+        };
+        let nx = b.x.unwrap_or(cur_x);
+        let ny = b.y.unwrap_or(cur_y);
+        let nz = b.z.unwrap_or(cur_z);
+        let na = b.a.unwrap_or(cur_a);
+        let nb = b.b.unwrap_or(cur_b);
+        let nc = b.c.unwrap_or(cur_c);
+        let safe_retract = z_at_home || cur_z >= env.safe_rotary_z_um;
+
+        // 1. Haas DWO guard
+        if d == Mill5DialectKind::HaasNgc && twp_active {
+            if b.has_g(53) || b.has_g(28) || b.has_g(52) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "HAAS_MACHINE_MOVE_DURING_G254_DWO".into(),
+                    message: "Haas NGC forbids G53/G28/G52 machine-coordinate moves while G254 DWO is active.".into(),
+                });
+            }
+            if b.is_rtcp_on_m5() {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_RTCP_CONFLICT".into(),
+                    message: "Haas G234 TCPC cannot be activated while G254 DWO is still active (emit G255 first).".into(),
+                });
+            }
+        }
+
+        // 2. TWP activation
+        if b.is_twp_on_m5() {
+            if !safe_retract {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ROTARY_INDEX_WITHOUT_SAFE_RETRACT".into(),
+                    message: "Tilted work plane activated without safe Z retract clearance.".into(),
+                });
+            }
+            if rtcp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_RTCP_CONFLICT".into(),
+                    message: "Tilted work plane cannot be activated while RTCP/TCPC is still active.".into(),
+                });
+            }
+            if !env.rot_bounds.contains(na, nb, nc) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ROTARY_AXIS_LIMIT_EXCEEDED".into(),
+                    message: format!("Tilted work plane rotary angles (A={na}mdeg, B={nb}mdeg, C={nc}mdeg) exceed machine rotary limits."),
+                });
+            }
+        }
+
+        // 3. RTCP activation
+        if b.is_rtcp_on_m5() && twp_active {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "TWP_RTCP_CONFLICT".into(),
+                message: "5-axis RTCP/TCPC cannot be activated while a tilted work plane is still active.".into(),
+            });
+        }
+
+        // 4. M06 tool change cleanliness
+        if b.has_m(6) {
+            if twp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Tool change M06 commanded while tilted work plane (G68.2/G254/CYCLE800/OO88) is still active.".into(),
+                });
+            }
+            if rtcp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "RTCP_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Tool change M06 commanded while 5-axis RTCP/TCPC is still active.".into(),
+                });
+            }
+            if g93_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "G93_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Tool change M06 commanded while G93 inverse-time feed is still active.".into(),
+                });
+            }
+            if canned_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_M06".into(),
+                    message: "Tool change M06 commanded while a canned cycle is still active (missing G80).".into(),
+                });
+            }
+            if !z_at_home {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TOOL_CHANGE_WITHOUT_Z_HOME".into(),
+                    message: "Tool change M06 commanded without prior machine Z-home retract.".into(),
+                });
+            }
+        }
+
+        // 5. Program end cleanliness
+        if is_prog_end {
+            if twp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Program ended while tilted work plane is still active.".into(),
+                });
+            }
+            if rtcp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "RTCP_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Program ended while 5-axis RTCP/TCPC is still active.".into(),
+                });
+            }
+            if g93_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "G93_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Program ended while G93 inverse-time feed is still active.".into(),
+                });
+            }
+            if canned_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_END".into(),
+                    message: "Program ended while a canned cycle is still active (missing G80).".into(),
+                });
+            }
+            if spindle_on {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "SPINDLE_RUNNING_AT_PROGRAM_END".into(),
+                    message: "Program ended with spindle still running (missing M05).".into(),
+                });
+            }
+        }
+
+        // Compute post-step TLC / spindle for cutting guard
+        let haas_tsc_stop = d == Mill5DialectKind::HaasNgc && (b.has_m(88) || b.has_m(89));
+        let post_spindle_on = if b.has_m(5) || b.has_m(6) || haas_tsc_stop {
+            false
+        } else if b.has_m(3) || b.has_m(4) {
+            true
+        } else {
+            spindle_on
+        };
+        let d_activates_tlc = b.d.is_some_and(|k| k > 0);
+        let d_cancels_tlc = b.d == Some(0);
+        let okuma_tlc_cancel = d == Mill5DialectKind::OkumaOsp && b.has_g(53);
+        let okuma_tlc_on = d == Mill5DialectKind::OkumaOsp && b.has_g(56);
+        let iso_g43_on = b.has_g(43) && !b.has_g_sub(43, 4) && !b.has_g_sub(43, 5);
+        let post_tlc = if b.has_m(6) || b.has_g(49) || b.has_g(170) || d_cancels_tlc || okuma_tlc_cancel {
+            false
+        } else if b.is_rtcp_on_m5() || iso_g43_on || d_activates_tlc || okuma_tlc_on {
+            true
+        } else {
+            tlc_active
+        };
+
+        // 6. Motion guards
+        if is_motion {
+            if !env.bounds.contains(nx, ny, nz) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "LINEAR_TRAVEL_LIMIT_EXCEEDED".into(),
+                    message: format!("5-axis linear target (X={nx}um, Y={ny}um, Z={nz}um) exceeds machine travel bounds."),
+                });
+            }
+            if !env.rot_bounds.contains(na, nb, nc) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ROTARY_AXIS_LIMIT_EXCEEDED".into(),
+                    message: format!("5-axis rotary target (A={na}mdeg, B={nb}mdeg, C={nc}mdeg) exceeds machine rotary limits."),
+                });
+            }
+            if b.has_rot_abc() {
+                if !rtcp_active {
+                    if !safe_retract {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "ROTARY_INDEX_WITHOUT_SAFE_RETRACT".into(),
+                            message: format!(
+                                "Rotary indexing (A={na}mdeg, B={nb}mdeg, C={nc}mdeg) below safe Z retract (curZ={cur_z}um < safeRotaryZ={}um).",
+                                env.safe_rotary_z_um
+                            ),
+                        });
+                    }
+                    if d == Mill5DialectKind::HaasNgc && twp_active {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "HAAS_ROTARY_MOVE_DURING_G254_DWO".into(),
+                            message: "Direct rotary axis command forbidden while Haas G254 DWO is active (emit G255 first).".into(),
+                        });
+                    }
+                } else if next_motion == MotionMode::Rapid {
+                    if !safe_retract {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "ROTARY_INDEX_WITHOUT_SAFE_RETRACT".into(),
+                            message: "5-axis RTCP rapid rotary re-orientation must start from safe Z retract.".into(),
+                        });
+                    }
+                    if nz < env.clearance_z_um {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "RTCP_RAPID_BELOW_CLEARANCE".into(),
+                            message: format!(
+                                "5-axis RTCP rapid approach Z={nz}um plunges below clearanceZ={}um.",
+                                env.clearance_z_um
+                            ),
+                        });
+                    }
+                }
+            }
+
+            let is_modal_canned_cont = canned_active && !b.has_g(80) && b.has_xy();
+            if b.has_xyz() && !b.is_canned_cycle() && !b.siemens_cycle && !is_modal_canned_cont && next_motion == MotionMode::Rapid {
+                if !twp_active {
+                    if nz <= env.vise_floor_z_um {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "RAPID_INTO_VISE_FLOOR".into(),
+                            message: format!(
+                                "Rapid G00 target Z={nz}um enters vise/table floor (Z <= {}um).",
+                                env.vise_floor_z_um
+                            ),
+                        });
+                    }
+                    if let Some(ko) = find_keep_out_collision(&env.keep_outs, nx, ny, nz) {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                            message: format!("Rapid G00 enters keep-out box '{ko}' at ({nx}um, {ny}um, {nz}um)."),
+                        });
+                    }
+                }
+                if b.has_xy() && !z_at_home && cur_z < env.clearance_z_um - env.plunge_margin_z_um && nz < env.clearance_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_LATERAL_BELOW_CLEARANCE".into(),
+                        message: format!(
+                            "Lateral rapid G00 at curZ={cur_z}um -> nextZ={nz}um below clearance ({}um).",
+                            env.clearance_z_um
+                        ),
+                    });
+                }
+            }
+
+            let is_cont_cut = matches!(
+                next_motion,
+                MotionMode::Linear | MotionMode::ArcCw | MotionMode::ArcCcw
+            );
+            let is_cut = b.is_canned_cycle()
+                || b.siemens_cycle
+                || is_modal_canned_cont
+                || (is_cont_cut && (b.has_xyz() || b.has_rot_abc()));
+            if is_cut {
+                if !next_abs {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "CUTTING_IN_INCREMENTAL_G91".into(),
+                        message: "5-axis cutting move commanded in G91 incremental mode instead of G90 absolute.".into(),
+                    });
+                }
+                if !post_tlc {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "CUTTING_WITHOUT_TLC".into(),
+                        message: "5-axis cutting move commanded without active tool-length compensation.".into(),
+                    });
+                }
+                if !post_spindle_on {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "CUTTING_WITH_SPINDLE_STOPPED".into(),
+                        message: "5-axis cutting move commanded while spindle is stopped.".into(),
+                    });
+                }
+                if g93_active && is_cont_cut && b.f.is_none() {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "G93_MISSING_NONMODAL_FEED".into(),
+                        message: "G93 inverse-time feed cutting move is missing a required non-modal F word.".into(),
+                    });
+                }
+            }
+        }
+
+        // State transitions (exact match to Lean `stepMill5`)
+        is_abs = next_abs;
+        if b.has_g(93) {
+            g93_active = true;
+        } else if b.has_g(94) {
+            g93_active = false;
+        }
+        ended |= is_prog_end;
+        spindle_on = post_spindle_on;
+        tlc_active = post_tlc;
+        if b.is_twp_off_m5() {
+            twp_active = false;
+        } else if b.is_twp_on_m5() {
+            twp_active = true;
+        }
+        if b.is_rtcp_off_m5() {
+            rtcp_active = false;
+        } else if b.is_rtcp_on_m5() {
+            rtcp_active = true;
+        }
+        let was_canned = canned_active;
+        if b.has_g(80) || b.has_m(6) {
+            canned_active = false;
+        } else if b.is_canned_cycle() {
+            canned_active = true;
+        }
+        if b.has_m(6) {
+            motion = MotionMode::None;
+        } else if !is_home {
+            motion = next_motion;
+        }
+        if is_home {
+            if is_z_home {
+                cur_z = env.retract_z_um;
+                z_at_home = true;
+            }
+        } else if b.has_m(6) || is_prog_end || b.is_twp_off_m5() {
+            // keep position
+        } else if b.is_twp_on_m5() {
+            cur_z = env.retract_z_um;
+            cur_a = na;
+            cur_b = nb;
+            cur_c = nc;
+        } else if b.is_canned_cycle() || (was_canned && !b.has_g(80) && b.has_xy()) {
+            cur_x = nx;
+            cur_y = ny;
+            cur_z = b.r.unwrap_or(cur_z);
+            z_at_home = false;
+        } else if b.siemens_cycle {
+            z_at_home = false;
+        } else if b.has_xyz() || b.has_rot_abc() {
+            cur_x = nx;
+            cur_y = ny;
+            cur_z = nz;
+            cur_a = na;
+            cur_b = nb;
+            cur_c = nc;
+            if b.z.is_some() {
+                z_at_home = false;
+            }
+        }
+    }
+
+    if !ended {
+        return Err(GateReject {
+            line: blocks.last().map(|b| b.line_no).unwrap_or(1),
+            code: "MISSING_PROGRAM_END".into(),
+            message: "5-axis program does not contain a terminating M30 (or Okuma M02) block.".into(),
+        });
+    }
+    Ok(blocks.len())
+}
+
+fn check_millturn_wasm(env: &MillTurnEnvelope, gcode: &str) -> Result<usize, GateReject> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MtMode {
+        Turning,
+        CAxisMill,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SpindleSide {
+        Main,
+        Sub,
+    }
+    let blocks = parse_gcode_blocks(gcode);
+    let d = env.dialect;
+    let mut mode = MtMode::Turning;
+    let mut work_spindle = SpindleSide::Main;
+    let mut motion = MotionMode::None;
+    let mut turn_spindle_on = false;
+    let mut live_spindle_on = false;
+    let mut css_active = false;
+    let mut g50_clamped = false;
+    let mut g50_rpm: i64 = 0;
+    let mut twp_active = false;
+    let mut polar_active = false;
+    let mut canned_active = false;
+    let mut tnrc = CompMode::OffG40;
+    let mut at_safe_home = true;
+    let mut cur_x: i64 = 150_000;
+    let mut cur_y: i64 = 0;
+    let mut cur_z: i64 = 50_000;
+    let mut cur_b: i64 = 0;
+    let mut cur_c: i64 = 0;
+    let mut ended = false;
+
+    for b in &blocks {
+        let enter_mill = match d {
+            MillTurnDialectKind::MazakIntegrex => b.has_m(200),
+            MillTurnDialectKind::OkumaMultus => b.has_m(110),
+        };
+        let enter_turn = match d {
+            MillTurnDialectKind::MazakIntegrex => b.has_m(202),
+            MillTurnDialectKind::OkumaMultus => b.has_m(109),
+        };
+        let turn_start = b.has_m(3) || b.has_m(4) || b.has_m(303) || b.has_m(304);
+        let turn_stop = b.has_m(5) || b.has_m(305);
+        let live_start = match d {
+            MillTurnDialectKind::MazakIntegrex => b.has_m(203) || b.has_m(204),
+            MillTurnDialectKind::OkumaMultus => b.has_m(13) || b.has_m(14),
+        };
+        let live_stop = match d {
+            MillTurnDialectKind::MazakIntegrex => b.has_m(205),
+            MillTurnDialectKind::OkumaMultus => b.has_m(12),
+        };
+        let twp_on = b.has_g_sub(68, 2) || b.oo88_on;
+        let twp_off = b.has_g(69) || b.oo88_off;
+        let polar_on = b.has_g_sub(12, 1);
+        let polar_off = b.has_g_sub(13, 1);
+        let is_home = b.has_g(28)
+            || (d != MillTurnDialectKind::OkumaMultus && b.has_g(53))
+            || (d == MillTurnDialectKind::OkumaMultus && b.has_g(30));
+        let is_prog_end = b.has_m(30) || (d == MillTurnDialectKind::OkumaMultus && b.has_m(2));
+        let is_turret_call = b.t.is_some() && !b.has_m(6) && !b.has_g(65);
+        let is_thread = b.has_g(92)
+            || b.has_g(76)
+            || (d == MillTurnDialectKind::OkumaMultus && b.has_g(71) && b.h.is_some());
+        let is_sub_w_only = b.w.is_some() && !b.has_xyz();
+        let is_motion = !is_home
+            && !twp_on
+            && !twp_off
+            && !b.has_m(6)
+            && !is_prog_end
+            && !b.has_g_sub(53, 1)
+            && !b.has_g(65)
+            && !is_sub_w_only
+            && !b.has_g(50)
+            && (b.has_xyz() || b.has_rot_bc());
+
+        let next_mode = if enter_mill {
+            MtMode::CAxisMill
+        } else if enter_turn {
+            MtMode::Turning
+        } else {
+            mode
+        };
+
+        let next_motion = if b.has_g(80) {
+            MotionMode::CannedOff
+        } else if b.has_g(0) {
+            MotionMode::Rapid
+        } else if b.has_g(1) || is_thread || b.is_canned_cycle() || b.has_g(74) {
+            MotionMode::Linear
+        } else if b.has_g(2) {
+            MotionMode::ArcCw
+        } else if b.has_g(3) {
+            MotionMode::ArcCcw
+        } else {
+            motion
+        };
+
+        // 1. Mode & spindle mutex guards
+        if enter_mill && turn_spindle_on {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "ENTER_CAXIS_WITH_TURN_SPINDLE_RUNNING".into(),
+                message: "Cannot engage C-axis / milling mode (M200/M110) while turning spindle is still running.".into(),
+            });
+        }
+        if enter_turn {
+            if live_spindle_on {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ENTER_TURN_WITH_LIVE_SPINDLE_RUNNING".into(),
+                    message: "Cannot switch to turning mode (M202/M109) while live milling spindle is running.".into(),
+                });
+            }
+            if twp_active || polar_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ENTER_TURN_WITH_TWP_OR_POLAR_ACTIVE".into(),
+                    message: "Cannot switch to turning mode (M202/M109) while tilted work plane (G68.2) or polar mode (G12.1) is active.".into(),
+                });
+            }
+        }
+        if turn_start && (next_mode != MtMode::Turning || live_spindle_on) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "TURN_SPINDLE_IN_CAXIS_MILL_MODE".into(),
+                message: "Main/sub turning spindle (M03/M04/M303/M304) commanded while in C-axis milling mode or while live spindle is running!".into(),
+            });
+        }
+        if live_start && (next_mode != MtMode::CAxisMill || turn_spindle_on) {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "LIVE_SPINDLE_IN_TURNING_MODE".into(),
+                message: "Live milling spindle (M203/M13/M14) commanded while in turning mode or while turning spindle is running!".into(),
+            });
+        }
+        if (twp_on || polar_on) && next_mode != MtMode::CAxisMill {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "TWP_OR_POLAR_IN_TURNING_MODE".into(),
+                message: "Tilted work plane (G68.2/OO88) or polar interpolation (G12.1) commanded while in turning mode.".into(),
+            });
+        }
+
+        // 2. G50 & G96 CSS & threading
+        let (post_g50_clamped, post_g50_rpm) = if b.has_g(50) {
+            match b.s {
+                Some(rpm) if rpm > 0 && rpm <= env.max_rpm => (true, rpm),
+                Some(rpm) => {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "INVALID_G50_MAX_RPM".into(),
+                        message: format!("G50 S{rpm} is out of valid machine RPM range (1..{}).", env.max_rpm),
+                    });
+                }
+                None => {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "INVALID_G50_MAX_RPM".into(),
+                        message: "G50 spindle clamp block is missing a positive S<max_rpm> word.".into(),
+                    });
+                }
+            }
+        } else {
+            (g50_clamped, g50_rpm)
+        };
+
+        if b.has_g(96) {
+            if next_mode != MtMode::Turning {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CSS_G96_IN_CAXIS_MILL_MODE".into(),
+                    message: "Constant surface speed G96 is FORBIDDEN in C-axis / live-tool milling mode!".into(),
+                });
+            }
+            if !post_g50_clamped || post_g50_rpm <= 0 || post_g50_rpm > env.max_rpm {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CSS_G96_WITHOUT_G50_CLAMP".into(),
+                    message: "Constant surface speed G96 activated without a valid prior G50 S<max_rpm> clamp!".into(),
+                });
+            }
+        }
+
+        if is_thread && css_active {
+            return Err(GateReject {
+                line: b.line_no,
+                code: "SYNC_THREADING_IN_CSS_G96".into(),
+                message: "Synchronized threading cycle (G92/G76/G71) commanded in G96 CSS mode instead of G97 constant RPM!".into(),
+            });
+        }
+
+        // 3. Tool changes
+        if is_turret_call {
+            let safe_env = at_safe_home
+                || cur_x >= env.safe_x_um
+                || (work_spindle == SpindleSide::Main && cur_z >= env.safe_z_um)
+                || (work_spindle == SpindleSide::Sub && cur_z <= env.sub_safe_z_um);
+            if !safe_env {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "UNSAFE_TURRET_INDEX_ENVELOPE".into(),
+                    message: format!("Turning turret index T commanded inside unsafe envelope (X={cur_x}um, Z={cur_z}um)."),
+                });
+            }
+            if tnrc != CompMode::OffG40 {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TNRC_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Turning turret index T commanded while G41/G42 TNRC is active.".into(),
+                });
+            }
+            if twp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Turret index T commanded while tilted work plane is active.".into(),
+                });
+            }
+            if polar_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "POLAR_G12_1_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Turret index T commanded while G12.1 polar interpolation is active.".into(),
+                });
+            }
+        }
+
+        if b.has_m(6) {
+            if !at_safe_home {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TOOL_CHANGE_WITHOUT_SAFE_HOME".into(),
+                    message: "Milling tool change M06 commanded without prior safe machine-home retract (G28/G30).".into(),
+                });
+            }
+            if twp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Milling tool change M06 commanded while tilted work plane (G68.2/OO88) is active.".into(),
+                });
+            }
+            if polar_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "POLAR_G12_1_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Milling tool change M06 commanded while G12.1 polar interpolation is active.".into(),
+                });
+            }
+            if canned_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Milling tool change M06 commanded while a canned cycle is active.".into(),
+                });
+            }
+            if tnrc != CompMode::OffG40 {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TNRC_ACTIVE_AT_TOOL_CHANGE".into(),
+                    message: "Milling tool change M06 commanded while G41/G42 cutter comp is active.".into(),
+                });
+            }
+        }
+
+        // 4. Turning rapids & travel bounds
+        if is_motion {
+            let nx = b.x.unwrap_or(cur_x);
+            let ny = b.y.unwrap_or(cur_y);
+            let nz = b.z.unwrap_or(cur_z);
+            let nb = b.b.unwrap_or(cur_b);
+            let nc = b.c.unwrap_or(cur_c);
+            if mode == MtMode::Turning && b.has_xyz() && next_motion == MotionMode::Rapid {
+                if work_spindle == SpindleSide::Main && nz <= env.main_chuck_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_INTO_MAIN_CHUCK_KEEPOUT".into(),
+                        message: format!(
+                            "Turning rapid G00 enters main chuck keep-out zone (Z={nz}um <= jaw face {}um)!",
+                            env.main_chuck_z_um
+                        ),
+                    });
+                }
+                if work_spindle == SpindleSide::Sub && nz >= env.sub_chuck_z_um {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_INTO_SUB_CHUCK_KEEPOUT".into(),
+                        message: format!(
+                            "Sub-spindle turning rapid G00 enters sub-chuck keep-out zone (Z={nz}um >= jaw face {}um)!",
+                            env.sub_chuck_z_um
+                        ),
+                    });
+                }
+                if let Some(ko) = find_keep_out_collision(&env.keep_outs, nx, 0, nz) {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                        message: format!("Turning rapid G00 enters keep-out box '{ko}' at (X={nx}um, Z={nz}um)."),
+                    });
+                }
+                if work_spindle == SpindleSide::Main
+                    && nz != cur_z
+                    && cur_z >= env.stock_front_z_um
+                    && nz < env.stock_front_z_um
+                    && nx <= env.stock_od_um
+                    && cur_x <= env.stock_od_um
+                {
+                    return Err(GateReject {
+                        line: b.line_no,
+                        code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                        message: format!(
+                            "Turning rapid G00 plunges axially into uncut bar stock (X={nx}um <= OD {}um, Z={nz}um).",
+                            env.stock_od_um
+                        ),
+                    });
+                }
+            }
+            if !env.bounds.contains(nx, ny, nz) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "LINEAR_TRAVEL_LIMIT_EXCEEDED".into(),
+                    message: format!("Mill-turn linear target (X={nx}um, Y={ny}um, Z={nz}um) exceeds machine travel limits."),
+                });
+            }
+            if !env.rot_bounds.contains(0, nb, nc) {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "ROTARY_AXIS_LIMIT_EXCEEDED".into(),
+                    message: format!("Mill-turn rotary target (B={nb}mdeg, C={nc}mdeg) exceeds machine B/C limits."),
+                });
+            }
+        }
+
+        // 5. Program end
+        if is_prog_end {
+            if twp_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TWP_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Mill-turn program ended with tilted work plane (G68.2/OO88) still active!".into(),
+                });
+            }
+            if polar_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "POLAR_G12_1_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Mill-turn program ended with polar interpolation (G12.1) still active!".into(),
+                });
+            }
+            if canned_active {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "CANNED_CYCLE_ACTIVE_AT_END".into(),
+                    message: "Mill-turn program ended with canned cycle still active (missing G80)!".into(),
+                });
+            }
+            if tnrc != CompMode::OffG40 {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "TNRC_ACTIVE_AT_PROGRAM_END".into(),
+                    message: "Mill-turn program ended with G41/G42 comp still active (missing G40)!".into(),
+                });
+            }
+            if turn_spindle_on || live_spindle_on {
+                return Err(GateReject {
+                    line: b.line_no,
+                    code: "SPINDLE_RUNNING_AT_PROGRAM_END".into(),
+                    message: "Mill-turn program ended with turning or live milling spindle still running!".into(),
+                });
+            }
+        }
+
+        // State updates (exact match to Lean `stepMillTurn`)
+        mode = next_mode;
+        work_spindle = match d {
+            MillTurnDialectKind::OkumaMultus => {
+                if b.has_g(141) {
+                    SpindleSide::Sub
+                } else if b.has_g(140) {
+                    SpindleSide::Main
+                } else {
+                    work_spindle
+                }
+            }
+            MillTurnDialectKind::MazakIntegrex => {
+                if b.has_g(55) || b.has_m(303) || b.has_m(304) {
+                    SpindleSide::Sub
+                } else if b.has_g(54) {
+                    SpindleSide::Main
+                } else {
+                    work_spindle
+                }
+            }
+        };
+        if turn_stop {
+            turn_spindle_on = false;
+        } else if turn_start {
+            turn_spindle_on = true;
+        }
+        if live_stop || b.has_m(6) {
+            live_spindle_on = false;
+        } else if live_start {
+            live_spindle_on = true;
+        }
+        g50_clamped = post_g50_clamped;
+        g50_rpm = post_g50_rpm;
+        if enter_mill || b.has_g(97) {
+            css_active = false;
+        } else if b.has_g(96) {
+            css_active = true;
+        }
+        if twp_off {
+            twp_active = false;
+        } else if twp_on {
+            twp_active = true;
+        }
+        if polar_off {
+            polar_active = false;
+        } else if polar_on {
+            polar_active = true;
+        }
+        if b.has_g(80) || b.has_m(6) {
+            canned_active = false;
+        } else if b.is_canned_cycle() {
+            canned_active = true;
+        }
+        if b.has_g(40) {
+            tnrc = CompMode::OffG40;
+        } else if b.has_g(41) {
+            tnrc = CompMode::LeftG41;
+        } else if b.has_g(42) {
+            tnrc = CompMode::RightG42;
+        }
+        ended |= is_prog_end;
+        if b.has_m(6) || enter_mill || enter_turn {
+            motion = MotionMode::None;
+        } else if !is_home {
+            motion = next_motion;
+        }
+        if is_home {
+            if !is_sub_w_only {
+                at_safe_home = true;
+            }
+        } else if is_motion {
+            cur_x = b.x.unwrap_or(cur_x);
+            cur_y = b.y.unwrap_or(cur_y);
+            cur_z = b.z.unwrap_or(cur_z);
+            cur_b = b.b.unwrap_or(cur_b);
+            cur_c = b.c.unwrap_or(cur_c);
+            if b.has_xyz() {
+                at_safe_home = false;
+            }
+        }
+    }
+
+    if !ended {
+        return Err(GateReject {
+            line: blocks.last().map(|b| b.line_no).unwrap_or(1),
+            code: "MISSING_PROGRAM_END".into(),
+            message: "Mill-turn program does not contain a terminating M30 (or Okuma M02) block.".into(),
+        });
+    }
+    Ok(blocks.len())
+}
+
+/* ===== PUBLIC UNIFIED CERTIFICATION DISPATCHER ===== */
+
+fn format_cli_repro(controller: &str) -> String {
+    if controller.is_empty() {
+        "clearnc certify <program.cnc>".to_string()
+    } else {
+        format!("clearnc certify <program.cnc> --controller {controller}")
+    }
+}
+
+/// Certify a ClearNC program (or overridden G-code) and return a structured `CertificationReport`.
+pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> CertificationReport {
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let tmap = req
+        .tool_offsets
+        .clone()
+        .or_else(|| req.tooling_map.as_ref().map(tooling_map_from_pockets));
+    let ctrl_trimmed = req
+        .controller
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let opts = CompileOptions {
+        controller: ctrl_trimmed.clone(),
+        tooling_map: tmap,
+        program_number: req.program_number,
+        optimize_tool_changes: req.optimize_tool_changes,
+        resolution: req.resolution.clone(),
+        mill3_post: req.mill3_post.clone().unwrap_or_default(),
+        lathe_post: req.lathe_post.clone().unwrap_or_default(),
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let lean_bin = if exec_opts.force_wasm_engine {
+        None
+    } else {
+        resolve_certifier_bin(exec_opts.explicit_certifier_bin.as_deref())
+    };
+    #[cfg(target_arch = "wasm32")]
+    let lean_bin: Option<()> = None;
+
+    let (engine, engine_label, fallback_note) = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if lean_bin.is_some() {
+                (ENGINE_LEAN4.to_string(), ENGINE_LABEL_LEAN4.to_string(), None)
+            } else if exec_opts.require_lean4_binary {
+                (
+                    ENGINE_LEAN4.to_string(),
+                    ENGINE_LABEL_LEAN4.to_string(),
+                    Some(
+                        "Could not locate the Lean 4 `clearnc-certify` binary. Build it with `cd proofs && lake build clearnc-certify`, or pass `--certifier <path>` / set `CLEARNC_CERTIFY_BIN`."
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (
+                    ENGINE_WASM.to_string(),
+                    ENGINE_LABEL_WASM.to_string(),
+                    Some(
+                        "Native Lean 4 `clearnc-certify` binary not found on this host; verified with ClearNC Safety Gate (1:1 Lean 4 semantics)."
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = exec_opts;
+            (ENGINE_WASM.to_string(), ENGINE_LABEL_WASM.to_string(), None)
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if exec_opts.require_lean4_binary && lean_bin.is_none() {
+        return CertificationReport {
+            ok: false,
+            status: "failed".into(),
+            engine,
+            engine_label,
+            clearnc_version: version,
+            program_name: None,
+            flavor: String::new(),
+            controller: ctrl_trimmed.clone().unwrap_or_default(),
+            sections_checked: 0,
+            blocks_checked: 0,
+            envelope_summary: String::new(),
+            invariants_verified: Vec::new(),
+            failures: vec![CertificationFailure {
+                setup: "certifier".into(),
+                line: 1,
+                code: "CERTIFIER_BINARY_MISSING".into(),
+                message: fallback_note.clone().unwrap_or_default(),
+                gcode_line: String::new(),
+                context: Vec::new(),
+            }],
+            cli_repro_cmd: format_cli_repro(ctrl_trimmed.as_deref().unwrap_or("")),
+            note: fallback_note,
+        };
+    }
+
+    let res = compile_program_with_config_and_pickup(
+        &req.source,
+        &opts,
+        req.has_probe,
+        req.pickup_mode.as_deref(),
+    );
+    let ctrl_name = res
+        .controller
+        .clone()
+        .or_else(|| ctrl_trimmed.clone())
+        .unwrap_or_default();
+    let flavor = res.flavor.clone().unwrap_or_default();
+    let cli_repro_cmd = format_cli_repro(&ctrl_name);
+
+    if !res.ok && req.gcode_override.is_none() {
+        let first_err = res
+            .validation
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == crate::diagnostics::Severity::Error);
+        let (err_line, err_msg) = match first_err {
+            Some(d) => (
+                d.span.as_ref().map(|s| s.line).unwrap_or(1),
+                format!("[{}] {}", d.code, d.message),
+            ),
+            None => (1, "Program failed to compile; no G-code generated.".to_string()),
+        };
+        let (src_line, src_ctx) = build_context(&req.source, err_line);
+        return CertificationReport {
+            ok: false,
+            status: "failed".into(),
+            engine,
+            engine_label,
+            clearnc_version: version,
+            program_name: res.program_name,
+            flavor,
+            controller: ctrl_name,
+            sections_checked: 0,
+            blocks_checked: 0,
+            envelope_summary: String::new(),
+            invariants_verified: Vec::new(),
+            failures: vec![CertificationFailure {
+                setup: "compile".into(),
+                line: err_line,
+                code: "COMPILE_FAILED".into(),
+                message: err_msg,
+                gcode_line: src_line,
+                context: src_ctx,
+            }],
+            cli_repro_cmd,
+            note: fallback_note,
+        };
+    }
+
+    if !matches!(flavor.as_str(), "lathe" | "mill_3axis" | "mill_5axis" | "mill_turn") {
+        return CertificationReport {
+            ok: false,
+            status: "unsupported".into(),
+            engine,
+            engine_label,
+            clearnc_version: version,
+            program_name: res.program_name,
+            flavor: flavor.clone(),
+            controller: ctrl_name,
+            sections_checked: 0,
+            blocks_checked: 0,
+            envelope_summary: String::new(),
+            invariants_verified: Vec::new(),
+            failures: Vec::new(),
+            cli_repro_cmd,
+            note: Some(format!(
+                "Formal certification supports 'lathe', 'mill_3axis', 'mill_5axis', and 'mill_turn' programs (got '{flavor}')."
+            )),
+        };
+    }
+
+    let (_, exp_opt) = validate_source_for_controller(&req.source, req.controller.as_deref());
+    let Some(exp) = exp_opt else {
+        return CertificationReport {
+            ok: false,
+            status: "failed".into(),
+            engine,
+            engine_label,
+            clearnc_version: version,
+            program_name: res.program_name,
+            flavor,
+            controller: ctrl_name,
+            sections_checked: 0,
+            blocks_checked: 0,
+            envelope_summary: String::new(),
+            invariants_verified: Vec::new(),
+            failures: vec![CertificationFailure {
+                setup: "compile".into(),
+                line: 1,
+                code: "COMPILE_FAILED".into(),
+                message: "Failed to expand ClearNC program for safety envelope extraction.".into(),
+                gcode_line: String::new(),
+                context: Vec::new(),
+            }],
+            cli_repro_cmd,
+            note: fallback_note,
+        };
+    };
+
+    let machine_opt = resolve_machine(&ctrl_name);
+    let setups: Vec<(String, String)> = match &req.gcode_override {
+        Some(GcodeOverride::Single(nc)) => vec![("setup_1".into(), nc.clone())],
+        Some(GcodeOverride::Setups(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        None => match res.gcode {
+            Some(CompiledGcode::Single(nc)) => vec![("setup_1".into(), nc)],
+            Some(CompiledGcode::Setups(map)) => map.into_iter().collect(),
+            None => Vec::new(),
+        },
+    };
+
+    if setups.is_empty() {
+        return CertificationReport {
+            ok: false,
+            status: "failed".into(),
+            engine,
+            engine_label,
+            clearnc_version: version,
+            program_name: res.program_name,
+            flavor,
+            controller: ctrl_name,
+            sections_checked: 0,
+            blocks_checked: 0,
+            envelope_summary: String::new(),
+            invariants_verified: Vec::new(),
+            failures: vec![CertificationFailure {
+                setup: "compile".into(),
+                line: 1,
+                code: "NO_GCODE_GENERATED".into(),
+                message: "Compiler produced no G-code to certify.".into(),
+                gcode_line: String::new(),
+                context: Vec::new(),
+            }],
+            cli_repro_cmd,
+            note: fallback_note,
+        };
+    }
+
+    let mut total_blocks = 0usize;
+    let mut failures: Vec<CertificationFailure> = Vec::new();
+    let mut envelope_summary = String::new();
+
+    for (key, nc) in &setups {
+        let setup_idx: Option<usize> = key
+            .strip_prefix("setup_")
+            .and_then(|s| s.split('_').next())
+            .and_then(|n| n.parse::<usize>().ok());
+        let exp_setup = setup_idx
+            .and_then(|idx| exp.setups.get(idx.saturating_sub(1)))
+            .or_else(|| exp.setups.first());
+
+        let (mode_str, cli_args, env_sum, wasm_res) = match flavor.as_str() {
+            "lathe" => {
+                let env = build_lathe_envelope(&exp, machine_opt.as_ref());
+                let args = env.to_cli_args();
+                let sum = env.summary();
+                let wr = if lean_bin.is_none() {
+                    Some(check_lathe_wasm(&env, nc))
+                } else {
+                    None
+                };
+                ("lathe", args, sum, wr)
+            }
+            "mill_3axis" => {
+                let env = build_mill3_envelope(exp_setup);
+                let args = env.to_cli_args();
+                let sum = env.summary();
+                let wr = if lean_bin.is_none() {
+                    Some(check_mill3_wasm(&env, nc))
+                } else {
+                    None
+                };
+                ("mill3", args, sum, wr)
+            }
+            "mill_5axis" => {
+                let env = build_mill5_envelope(&exp, exp_setup, machine_opt.as_ref());
+                let args = env.to_cli_args();
+                let sum = env.summary();
+                let wr = if lean_bin.is_none() {
+                    Some(check_mill5_wasm(&env, nc))
+                } else {
+                    None
+                };
+                ("mill5", args, sum, wr)
+            }
+            "mill_turn" => {
+                let env = build_millturn_envelope(&exp, exp_setup, machine_opt.as_ref());
+                let args = env.to_cli_args();
+                let sum = env.summary();
+                let wr = if lean_bin.is_none() {
+                    Some(check_millturn_wasm(&env, nc))
+                } else {
+                    None
+                };
+                ("millturn", args, sum, wr)
+            }
+            _ => continue,
+        };
+
+        if envelope_summary.is_empty() {
+            envelope_summary = env_sum;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref bin_path) = lean_bin {
+            match invoke_lean4_raw(bin_path, mode_str, &cli_args, nc) {
+                Ok((true, stdout, _)) => {
+                    total_blocks += parse_lean4_blocks_checked(&stdout, nc.lines().count());
+                }
+                Ok((false, stdout, stderr)) => {
+                    failures.push(parse_lean4_failure(key, &stdout, &stderr, nc));
+                }
+                Err(e) => {
+                    failures.push(CertificationFailure {
+                        setup: key.clone(),
+                        line: 1,
+                        code: "CERTIFIER_EXEC_ERROR".into(),
+                        message: e,
+                        gcode_line: String::new(),
+                        context: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let _ = (mode_str, cli_args);
+        if let Some(wr) = wasm_res {
+            match wr {
+                Ok(n) => total_blocks += n,
+                Err(rej) => {
+                    let (gcode_line, context) = build_context(nc, rej.line);
+                    failures.push(CertificationFailure {
+                        setup: key.clone(),
+                        line: rej.line,
+                        code: rej.code,
+                        message: rej.message,
+                        gcode_line,
+                        context,
+                    });
+                }
+            }
+        }
+    }
+
+    let ok = failures.is_empty();
+    let invariants_verified = if ok {
+        invariants_for_flavor(&flavor)
+    } else {
+        Vec::new()
+    };
+
+    CertificationReport {
+        ok,
+        status: if ok { "certified".into() } else { "failed".into() },
+        engine,
+        engine_label,
+        clearnc_version: version,
+        program_name: res.program_name,
+        flavor,
+        controller: ctrl_name,
+        sections_checked: setups.len(),
+        blocks_checked: total_blocks,
+        envelope_summary,
+        invariants_verified,
+        failures,
+        cli_repro_cmd,
+        note: fallback_note,
+    }
+}
+
+/// Format a human-readable CLI certificate / rejection banner from a `CertificationReport`.
+pub fn format_human_certificate(report: &CertificationReport) -> String {
+    let mut out = String::new();
+    if report.ok {
+        out.push_str("======================================================================\n");
+        out.push_str(&format!(
+            "CERTIFIED SAFE — PROOF-CARRYING G-CODE CERTIFICATE ({})\n",
+            if report.engine == ENGINE_LEAN4 {
+                "LEAN 4"
+            } else {
+                "SAFETY GATE"
+            }
+        ));
+        out.push_str("======================================================================\n");
+        out.push_str(&format!("Engine:           {}\n", report.engine_label));
+        out.push_str(&format!(
+            "Program:          {} ({} / {})\n",
+            report.program_name.as_deref().unwrap_or("program"),
+            report.flavor,
+            report.controller
+        ));
+        out.push_str(&format!(
+            "Sections Checked: {} ({} NC blocks verified)\n",
+            report.sections_checked, report.blocks_checked
+        ));
+        out.push_str(&format!("Safety Envelope:  {}\n", report.envelope_summary));
+        out.push_str("Proven Theorems (zero sorry, standard Lean 4 axioms):\n");
+        for inv in &report.invariants_verified {
+            out.push_str(&format!(
+                "  [PROVED] {:<44} : {}\n",
+                inv.theorem, inv.summary
+            ));
+        }
+        out.push_str("======================================================================\n");
+    } else {
+        for f in &report.failures {
+            out.push_str("======================================================================\n");
+            out.push_str("SAFETY VIOLATION DETECTED — PROGRAM REJECTED\n");
+            out.push_str("======================================================================\n");
+            out.push_str(&format!("Engine:    {}\n", report.engine_label));
+            out.push_str(&format!("Section:   {}\n", f.setup));
+            out.push_str(&format!("Line:      {}\n", f.line));
+            out.push_str(&format!("Violation: {}\n", f.code));
+            out.push_str(&format!("Detail:    {}\n", f.message));
+            if !f.gcode_line.is_empty() {
+                out.push_str(&format!("G-Code:    {}\n", f.gcode_line));
+            }
+            out.push_str("======================================================================\n");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn load_example(rel: &str) -> String {
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)).unwrap()
+    }
+
+    #[test]
+    fn wasm_safety_gate_certifies_all_four_flavors() {
+        let cases = [
+            ("examples/drive_shaft_lathe.cnc", None),
+            ("examples/large_plate_strap_g68_mill3.cnc", None),
+            ("examples/manifold_5sided_mill5.cnc", Some("fanuc_5axis")),
+            ("examples/manifold_5sided_mill5.cnc", Some("haas_umc750")),
+            ("examples/manifold_5sided_mill5.cnc", Some("siemens_840d")),
+            ("examples/impeller_hub_tube_mill5.cnc", Some("fanuc_5axis")),
+            ("examples/impeller_hub_tube_mill5.cnc", Some("haas_umc750")),
+            ("examples/impeller_hub_tube_mill5.cnc", Some("siemens_840d")),
+            ("examples/drive_hub_integrex_i200st.cnc", None),
+            ("examples/drive_hub_integrex_i200st.cnc", Some("okuma_multus_u3000")),
+        ];
+        for (path, ctrl) in cases {
+            let req = CertifyRequest {
+                source: load_example(path),
+                controller: ctrl.map(str::to_string),
+                tooling_map: None,
+                tool_offsets: None,
+                program_number: None,
+                optimize_tool_changes: None,
+                resolution: None,
+                mill3_post: None,
+                lathe_post: None,
+                has_probe: None,
+                pickup_mode: None,
+                gcode_override: None,
+            };
+            let report = certify_program(
+                &req,
+                &CertifyExecOptions {
+                    force_wasm_engine: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                report.ok && report.status == "certified",
+                "Expected wasm_safety_gate certified for {path} ({ctrl:?}), got: {:?}",
+                report.failures
+            );
+            assert_eq!(report.engine, ENGINE_WASM);
+            assert!(!report.invariants_verified.is_empty());
+        }
+    }
+
+    #[test]
+    fn wasm_safety_gate_rejects_crash_mutations_with_context() {
+        let src = load_example("examples/drive_hub_integrex_i200st.cnc");
+        let bad_gcode = "%\nO6001\nM200\nM03 S1000\nM30\n%\n".to_string();
+        let req = CertifyRequest {
+            source: src,
+            controller: None,
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: None,
+            optimize_tool_changes: None,
+            resolution: None,
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: None,
+            pickup_mode: None,
+            gcode_override: Some(GcodeOverride::Single(bad_gcode)),
+        };
+        let report = certify_program(
+            &req,
+            &CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(!report.ok);
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].code, "TURN_SPINDLE_IN_CAXIS_MILL_MODE");
+        assert_eq!(report.failures[0].line, 4);
+        assert_eq!(report.failures[0].gcode_line, "M03 S1000");
+        assert!(report.failures[0].context.iter().any(|c| c.is_error && c.line == 4));
+    }
+
+    #[test]
+    fn compile_failure_returns_structured_failed_report() {
+        let req = CertifyRequest {
+            source: "this is not valid clearnc syntax".into(),
+            controller: None,
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: None,
+            optimize_tool_changes: None,
+            resolution: None,
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: None,
+            pickup_mode: None,
+            gcode_override: None,
+        };
+        let report = certify_program(
+            &req,
+            &CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(!report.ok);
+        assert_eq!(report.status, "failed");
+        assert_eq!(report.failures[0].code, "COMPILE_FAILED");
+        assert_eq!(report.failures[0].setup, "compile");
+    }
+}

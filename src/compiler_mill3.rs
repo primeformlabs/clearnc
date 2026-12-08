@@ -2977,7 +2977,21 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         r,
                                                     ));
                                                 }
-                                                return Some((c, req_helix_r));
+                                                // Non-polygon / non-ShapeFit contour: verify helix circle fits strictly
+                                                // inside the already-inset toolpath ring before allowing helical entry.
+                                                let ring_poly = ring.outline();
+                                                if ring_poly.len() < 3 {
+                                                    return None;
+                                                }
+                                                if point_inside_polygon(c, &ring_poly)
+                                                    && point_clearance(c, &ring_poly) >= req_helix_r
+                                                {
+                                                    return Some((c, req_helix_r));
+                                                }
+                                                let (spot, room) = helix_spot(ring, &ring_poly);
+                                                let r = req_helix_r.min(room - 0.05);
+                                                return (point_inside_polygon(spot, &ring_poly) && r > 0.2)
+                                                    .then_some((spot, r));
                                             };
                                             if point_inside_polygon(c, w)
                                                 && point_clearance(c, w) >= keep + req_helix_r
@@ -7387,7 +7401,7 @@ fn emit_helix_entry(
 ) {
     let (hx, hy) = start_pt;
     let (cx, cy) = center;
-    let hr = (hx - cx).hypot(hy - cy).max(0.25);
+    let hr = (hx - cx).hypot(hy - cy).max(0.2);
     let z_clear = z_cur + clearance_z;
     let z_ramp_start = (z_cur + 0.5).min(z_clear);
     moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
@@ -7397,8 +7411,8 @@ fn emit_helix_entry(
     }
     let total_dz = (z_ramp_start - z_next).max(0.0);
     let circ = 2.0 * std::f64::consts::PI * hr;
-    let max_pitch = (circ * ramp_deg.clamp(0.5, 15.0).to_radians().tan()).max(0.05);
-    let turns = ((total_dz / max_pitch).ceil() as usize).clamp(1, 40);
+    let max_pitch = (circ * ramp_deg.clamp(0.5, 15.0).to_radians().tan()).max(0.01);
+    let turns = ((total_dz / max_pitch).ceil() as usize).clamp(1, 500);
     let step_z = total_dz / (turns as f64);
     for t in 1..=turns {
         let z_t = if t == turns {

@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod builder;
 pub mod cad_csg3d;
+pub mod certify;
 pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
@@ -49,6 +50,11 @@ pub use ast::ProgramAst;
 pub use builder::{
     expr, transform, OpBuilder, ProfileBuilder, ProgramBuilder, RawMove, SetupBuilder, StepBuilder,
     ToolBuilder,
+};
+pub use certify::{
+    certify_program, format_human_certificate, invariants_for_flavor, CertificationFailure,
+    CertificationReport, CertifyExecOptions, CertifyRequest, ContextLine, GcodeOverride,
+    VerifiedInvariant, ENGINE_LEAN4, ENGINE_WASM,
 };
 pub use diagnostics::{Diagnostic, Severity, SourceSpan, ValidationReport};
 pub use expander::ExpandedProgram;

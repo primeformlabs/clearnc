@@ -24,6 +24,7 @@ const examplesUrlObj = new URL(`./examples.json${assetQuery}`, import.meta.url);
 let activeMode = 'none';
 let workerDisabled = false;
 let initReadyPromise = null;
+let detectedClearncHttpServer = false;
 
 /* ===== WORKER TRANSPORT STATE ===== */
 
@@ -281,6 +282,15 @@ export function isUsingWorker() {
   return activeMode === 'worker' && Boolean(compilerWorker);
 }
 
+/**
+ * Returns true if the page was served by `clearnc serve` (detected cleanly via the
+ * `X-ClearNC-Server` response header on the `examples.json` fetch, with zero extra requests
+ * and zero 404 console errors on static hosts).
+ */
+export function hasClearncHttpServer() {
+  return detectedClearncHttpServer;
+}
+
 export function terminateWorker() {
   if (pendingCompile) {
     pendingCompile.resolve({ superseded: true });
@@ -463,6 +473,9 @@ export async function getExamples() {
   if (!resp.ok) {
     throw new Error(`Failed to fetch ${examplesUrlObj.href}: HTTP ${resp.status}`);
   }
+  if (resp.headers?.get?.('X-ClearNC-Server')) {
+    detectedClearncHttpServer = true;
+  }
   return await resp.json();
 }
 
@@ -512,6 +525,25 @@ export async function simulate(req) {
     return decodeJsonBuffer(res.rawBuffer);
   }
   return callDirectJsonExport('clearnc_simulate', req);
+}
+
+/**
+ * Run formal safety certification in WASM (`clearnc_certify`).
+ * Returns `CertificationReport` or `null` gracefully if the loaded WASM binary
+ * does not export `clearnc_certify`.
+ */
+export async function certify(req) {
+  await initWasm();
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('certify', req);
+    if (res?.unsupported || !res?.rawBuffer) return null;
+    return decodeJsonBuffer(res.rawBuffer);
+  }
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_certify !== 'function') {
+    return null;
+  }
+  return callDirectJsonExport('clearnc_certify', req);
 }
 
 export async function formatProgram(source, opts = {}) {

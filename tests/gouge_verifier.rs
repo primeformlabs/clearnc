@@ -303,8 +303,8 @@ fn catches_injected_lathe_od_and_stepped_id_bore_gouges() {
 
     // 2. Inject ID stepped-bore gouge: push bore roughing past Z-18 step -> Z-24.0!
     let id_report = tamper_and_verify(LATHE_OD_AND_BORE, "syntec_22ta", |nc| {
-        assert!(nc.contains("G01 Z-18. F0.15"), "expected G01 Z-18. stepped bore stop:\n{nc}");
-        nc.replacen("G01 Z-18. F0.15", "G01 Z-24. F0.15", 1)
+        assert!(nc.contains("G01 Z-18."), "expected G01 Z-18. stepped bore stop:\n{nc}");
+        nc.replacen("G01 Z-18.", "G01 Z-24.", 1)
     });
     assert!(!id_report.ok);
     assert!(

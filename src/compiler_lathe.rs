@@ -900,8 +900,8 @@ pub fn compile_lathe_with_options(
                             if let Some(prof) = prog.profiles.get(pname) {
                                 turned_od_profile = Some(prof);
                                 let doc = q_or(op.fields.get("doc"), 2.0).max(0.1);
-                                let leave_dia = q_or(op.fields.get("leave_dia"), 0.4);
-                                let leave_z = q_or(op.fields.get("leave_z"), 0.1);
+                                let leave_dia = q_or(op.fields.get("leave_dia"), 0.4).max(0.0);
+                                let leave_z = q_or(op.fields.get("leave_z"), 0.1).max(0.0);
                                 let sampled = sample_profile_polyline(prof);
                                 if sampled.len() >= 2 {
                                     let min_d = sampled
@@ -1285,10 +1285,15 @@ pub fn compile_lathe_with_options(
                         if let Some(prof) = op.fields.get("profile").and_then(EvalVal::as_str).and_then(|n| prog.profiles.get(n)) {
                             turned_id_profile = Some(prof);
                             let doc = q_or(op.fields.get("doc"), 1.0).max(0.1);
-                            let leave_dia = q_or(op.fields.get("leave_dia"), 0.3);
-                            let leave_z = q_or(op.fields.get("leave_z"), 0.1);
+                            let leave_dia = q_or(op.fields.get("leave_dia"), 0.3).max(0.0);
+                            let leave_z = q_or(op.fields.get("leave_z"), 0.1).max(0.0);
                             if prof.segments.len() >= 2 {
-                                let start_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0);
+                                let prof_min_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::min).unwrap_or(10.0);
+                                let start_d = if drilled_bore_dia > 1e-3 {
+                                    prof_min_d.min(drilled_bore_dia)
+                                } else {
+                                    prof_min_d
+                                };
                                 let max_d = prof.segments.iter().map(|s| s.dia_mm).reduce(f64::max).unwrap_or(16.0) - leave_dia;
                                 // The bore from its mouth at the front face inward, its chamfers and
                                 // fillets cut in: each pass stops where the bore gets narrower.
@@ -1639,6 +1644,7 @@ pub fn compile_lathe_with_options(
                             .unwrap_or(default_tip_offset);
 
                         let mut depths: Vec<f64> = Vec::new();
+                        let max_cut_passes = ((tdepth / min_pass).ceil() as usize + 2).clamp(40, 1000);
                         let mut n = 1usize;
                         loop {
                             let mut d = (first_pass * (n as f64).sqrt()).min(tdepth);
@@ -1648,7 +1654,7 @@ pub fn compile_lathe_with_options(
                                 }
                             }
                             depths.push((d * 1000.0).round() / 1000.0);
-                            if d >= tdepth - 1e-6 || n > 40 {
+                            if d >= tdepth - 1e-6 || n >= max_cut_passes {
                                 break;
                             }
                             n += 1;
@@ -1659,7 +1665,11 @@ pub fn compile_lathe_with_options(
                         let lead_z = z_start + run_in;
                         let pass_z_starts = thread_pass_z_starts(lead_z, &depths, infeed_mode, spring);
                         let (start_dia, final_dia) = if side == "id" {
-                            ((minor - 2.0 * clr_r).max(1.0), major)
+                            let min_safe = (minor * 0.5).min(1.0).max(0.0);
+                            let id_start = (minor - 2.0 * clr_r)
+                                .max(min_safe)
+                                .min((minor - 0.05).max(0.0));
+                            (id_start, major)
                         } else {
                             (major + 2.0 * clr_r, minor)
                         };

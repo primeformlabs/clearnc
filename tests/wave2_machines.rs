@@ -635,14 +635,19 @@ fn wave2_cnc_gc06_catches_injected_gouges_on_brother_and_okuma_compiled_outputs(
                 for line in nc.lines() {
                     let trim = line.trim_start();
                     let is_comment = trim.starts_with('(') || trim.starts_with(';');
-                    if !done && !is_comment && line.contains("Z-18.") && line.contains("F0.15") {
+                    if !done
+                        && !is_comment
+                        && line.contains("Z-18.")
+                        && (line.contains("G01") || line.contains("G1"))
+                        && !line.contains('X')
+                    {
                         done = true;
                         out.push(line.replace("Z-18.", "Z-24."));
                     } else {
                         out.push(line.to_string());
                     }
                 }
-                assert!(done, "expected Z-18. F0.15 bore move on '{}':\n{nc}", m.id);
+                assert!(done, "expected G01/G1 Z-18. bore move on '{}':\n{nc}", m.id);
                 out.join("\n") + "\n"
             });
             assert!(!id_rep.ok, "ID bore gouge should fail on '{}'", m.id);
@@ -939,7 +944,14 @@ fn okuma_min_and_brother_direct_gouge_replay_no_false_positives_and_catches_defe
         .lines()
         .enumerate()
         .map(|(idx, l)| {
-            if ol_id_line == 0 && l.contains("Z-18.") && l.contains("F0.15") {
+            let trim = l.trim_start();
+            let is_comment = trim.starts_with('(') || trim.starts_with(';');
+            if ol_id_line == 0
+                && !is_comment
+                && l.contains("Z-18.")
+                && (l.contains("G01") || l.contains("G1"))
+                && !l.contains('X')
+            {
                 ol_id_line = idx + 1;
                 l.replace("Z-18.", "Z-24.")
             } else {

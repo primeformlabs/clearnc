@@ -97,6 +97,20 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_at_program_end
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_master
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rotary_index_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_clean_tool_change
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_clean_program_end
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_haas_dwo_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_travel_bounds
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rapid_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_master
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_spindle_caxis_mutex
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_css_clamped_and_exclusive
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_safe_turret_and_chuck
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_clean_cancellations
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_travel_bounds
           #print axioms ClearNCProofs.Transforms.signedArea2_reverse_mirrorX
           #print axioms ClearNCProofs.Transforms.placeContour_preserves_cut_direction
           #print axioms ClearNCProofs.Transforms.reclamp_requires_datum_lock_before_cut
@@ -112,12 +126,21 @@ jobs:
       - name: Build ClearNC CLI
         run: cargo build --bin clearnc
 
-      - name: Certify real ClearNC lathe & 3-axis examples end-to-end
+      - name: Certify real ClearNC lathe, 3-axis, 5-axis & mill-turn examples end-to-end
         run: |
           ./target/debug/clearnc certify examples/drive_shaft_lathe.cnc
           ./target/debug/clearnc certify examples/large_plate_strap_g68_mill3.cnc
           ./target/debug/clearnc certify examples/bearing_plate_two_sided_mill3.cnc
           ./target/debug/clearnc certify examples/curved_arm_two_hole_g68_mill3.cnc
+          ./target/debug/clearnc certify examples/manifold_5sided_mill5.cnc --controller fanuc_5axis
+          ./target/debug/clearnc certify examples/manifold_5sided_mill5.cnc --controller haas_umc750
+          ./target/debug/clearnc certify examples/manifold_5sided_mill5.cnc --controller siemens_840d
+          ./target/debug/clearnc certify examples/impeller_hub_tube_mill5.cnc --controller fanuc_5axis
+          ./target/debug/clearnc certify examples/impeller_hub_tube_mill5.cnc --controller haas_umc750
+          ./target/debug/clearnc certify examples/impeller_hub_tube_mill5.cnc --controller siemens_840d
+          ./target/debug/clearnc certify examples/aerospace_rib_head_table_mill5.cnc
+          ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc
+          ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc --controller okuma_multus_u3000
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |
@@ -125,6 +148,9 @@ jobs:
           CERT=./proofs/.lake/build/bin/clearnc-certify
           ./target/debug/clearnc compile examples/drive_shaft_lathe.cnc > /tmp/lathe.nc
           ./target/debug/clearnc compile examples/large_plate_strap_g68_mill3.cnc > /tmp/mill3.nc
+          ./target/debug/clearnc compile examples/impeller_hub_tube_mill5.cnc --controller fanuc_5axis > /tmp/mill5_fanuc.nc
+          ./target/debug/clearnc compile examples/impeller_hub_tube_mill5.cnc --controller haas_umc750 > /tmp/mill5_haas.nc
+          ./target/debug/clearnc compile examples/drive_hub_integrex_i200st.cnc > /tmp/millturn.nc
 
           # 1. Missing G50 spindle clamp
           grep -v '^G50 ' /tmp/lathe.nc > /tmp/m1_no_g50.nc
@@ -166,4 +192,54 @@ jobs:
           cat /tmp/m4.out
           grep -q "RAPID_INTO_KEEPOUT_BOX(left_strap)" /tmp/m4.out
 
-          echo "All 4 crash-mutation rejections verified."
+          # 5. 5-axis rotary index at cut depth (without safe retract)
+          sed 's/^G01 X-7\. Y-4\. F1150\.$/G01 X-7. Y-4. F1150.\nG00 A45. C90./' /tmp/mill5_fanuc.nc > /tmp/m5_rot_depth.nc
+          if "$CERT" --mode mill5 --dialect fanuc /tmp/m5_rot_depth.nc > /tmp/m5.out 2>&1; then
+            cat /tmp/m5.out
+            echo "ERROR: 5-axis rotary index at cut depth was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m5.out
+          grep -q "ROTARY_INDEX_WITHOUT_SAFE_RETRACT" /tmp/m5.out
+
+          # 6. 5-axis M06 tool change under active G68.2 TWP
+          grep -v '^G69 ' /tmp/mill5_fanuc.nc > /tmp/m6_twp_m06.nc
+          if "$CERT" --mode mill5 --dialect fanuc /tmp/m6_twp_m06.nc > /tmp/m6.out 2>&1; then
+            cat /tmp/m6.out
+            echo "ERROR: 5-axis M06 under active G68.2 was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m6.out
+          grep -q "TWP_ACTIVE_AT_TOOL_CHANGE" /tmp/m6.out
+
+          # 7. Haas NGC G53 machine-coordinate move during active G254 DWO
+          sed 's/^G254 (ENABLE HAAS DWO)$/G254 (ENABLE HAAS DWO)\nG53 G00 Z0./' /tmp/mill5_haas.nc > /tmp/m7_haas_g53.nc
+          if "$CERT" --mode mill5 --dialect haas /tmp/m7_haas_g53.nc > /tmp/m7.out 2>&1; then
+            cat /tmp/m7.out
+            echo "ERROR: Haas G53 during G254 DWO was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m7.out
+          grep -q "HAAS_MACHINE_MOVE_DURING_G254_DWO" /tmp/m7.out
+
+          # 8. Mill-turn main turning spindle M03 fired during C-axis milling mode (M200)
+          sed 's/^M203 S4200 (LIVE TOOL SPINDLE)$/M03 S1000\nM203 S4200 (LIVE TOOL SPINDLE)/' /tmp/millturn.nc > /tmp/m8_mt_m03.nc
+          if "$CERT" --mode millturn --dialect mazak /tmp/m8_mt_m03.nc > /tmp/m8.out 2>&1; then
+            cat /tmp/m8.out
+            echo "ERROR: Mill-turn M03 in C-axis mode was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m8.out
+          grep -q "TURN_SPINDLE_IN_CAXIS_MILL_MODE" /tmp/m8.out
+
+          # 9. Mill-turn G96 CSS commanded during C-axis / live-tool milling mode (M200)
+          sed 's/^M203 S4200 (LIVE TOOL SPINDLE)$/M203 S4200 (LIVE TOOL SPINDLE)\nG96 S180/' /tmp/millturn.nc > /tmp/m9_mt_g96.nc
+          if "$CERT" --mode millturn --dialect mazak /tmp/m9_mt_g96.nc > /tmp/m9.out 2>&1; then
+            cat /tmp/m9.out
+            echo "ERROR: Mill-turn G96 in C-axis mode was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m9.out
+          grep -q "CSS_G96_IN_CAXIS_MILL_MODE" /tmp/m9.out
+
+          echo "All 9 crash-mutation rejections verified across lathe, mill3, mill5, and millturn."

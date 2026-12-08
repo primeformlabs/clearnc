@@ -1027,6 +1027,20 @@ pub fn verify_mill5_gcode(
 
             // Tilted work plane ON / OFF (Fanuc G68.2 / G69)
             if has_g_code(&codes, "G68.2") {
+                if rtcp_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_twp_with_rtcp".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "G68.2 tilted work plane activated while 5-axis RTCP (G43.4/G43.5) is still active (mutually exclusive).".into(),
+                        hint: Some("Cancel RTCP with G49 before activating G68.2 tilted work plane.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if !safe_retracted {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -1648,6 +1662,20 @@ pub fn verify_mill5_gcode(
 
             // Pure rotary unwind/home (G00 A0. B0. C0. or G00 B90. C-90.) outside RTCP
             if has_rot && !has_xyz && !rtcp_active {
+                if !safe_retracted {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_index_without_retract".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Rotary axis indexing (A/B/C) commanded outside RTCP without a prior safe-Z retract.".into(),
+                        hint: Some("Retract to safe Z home (G91 G28 Z0. / G53 G00 Z0. / SUPA G00 Z0. / G30 P1) before indexing rotary axes.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 let na = *words.get(&'A').unwrap_or(&cur_rot[0]);
                 let nb = *words.get(&'B').unwrap_or(&cur_rot[1]);
                 let nc = *words.get(&'C').unwrap_or(&cur_rot[2]);
@@ -2697,6 +2725,47 @@ mod tests {
             rep_c84.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_tap_speed_mismatch"),
             "expected gcode_tap_speed_mismatch, got: {:?}",
             rep_c84.issues
+        );
+    }
+
+    #[test]
+    fn defect_pure_rotary_index_at_cut_depth_and_g682_under_rtcp_are_rejected() {
+        // 1. Pure rotary rapid index (`G00 A45. C90.`) injected at cut depth without safe-Z retract
+        let rep_rot = verify_mutated("impeller_hub_tube_mill5.cnc", "fanuc_5axis", |nc| {
+            assert!(nc.contains("G01 X-7. Y-4. F1150."), "expected pocket cut block in impeller_hub_tube_mill5");
+            nc.replacen(
+                "G01 X-7. Y-4. F1150.",
+                "G01 X-7. Y-4. F1150.\nG00 A45. C90.",
+                1,
+            )
+        });
+        assert!(!rep_rot.ok, "pure rotary index at cut depth must be rejected");
+        assert!(
+            rep_rot
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_index_without_retract"),
+            "expected gcode_index_without_retract on pure rotary index at cut depth, got: {:?}",
+            rep_rot.issues
+        );
+
+        // 2. Fanuc G68.2 tilted work plane activated while G43.4 RTCP is still active
+        let rep_twp_rtcp = verify_mutated("impeller_hub_tube_mill5.cnc", "fanuc_5axis", |nc| {
+            assert!(nc.contains("G43.4 H02"), "expected G43.4 RTCP block in impeller_hub_tube_mill5");
+            nc.replacen(
+                "G43.4 H02 (ENABLE 5-AXIS RTCP)",
+                "G43.4 H02 (ENABLE 5-AXIS RTCP)\nG68.2 X0. Y0. Z0. I0. J45. K0.",
+                1,
+            )
+        });
+        assert!(!rep_twp_rtcp.ok, "G68.2 while G43.4 RTCP is active must be rejected");
+        assert!(
+            rep_twp_rtcp
+                .issues
+                .iter()
+                .any(|i| i.code == "CNC-GC02" && i.rule == "gcode_twp_with_rtcp"),
+            "expected gcode_twp_with_rtcp, got: {:?}",
+            rep_twp_rtcp.issues
         );
     }
 }

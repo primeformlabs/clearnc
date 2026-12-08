@@ -26,6 +26,12 @@ import {
   downloadTextFile,
 } from './clearnc-workspace.js?v=0.18.12';
 import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.18.12';
+import {
+  formatCertificationBadgeState,
+  hasReportableVerificationFailure,
+  openCertificationModal,
+  submitVerificationFailureToGitHub,
+} from './clearnc-certify.js?v=0.18.12';
 import { buildToolOffsetsMap } from './clearnc-tooling.js?v=0.18.12';
 import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.18.12';
 import {
@@ -246,6 +252,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.lastCompile = null;
     this.lastSimulation = null;
     this.lastOptimization = null;
+    this.lastCertification = null;
+    this._certifying = false;
     this._lastCompileError = null;
     this._lastDiagnostics = [];
     this._lastGouges = [];
@@ -571,6 +579,8 @@ export class ClearNCStudioElement extends HTMLElement {
       this.lastCompile = compJson;
       this.lastSimulation = sim;
       this.lastOptimization = opt;
+      this.lastCertification = null;
+      this._certifying = false;
 
       const diags =
         compJson?.validation?.diagnostics ||
@@ -630,6 +640,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._updateProgramHeader();
       this._renderOptimizationBanner(opt);
       this._updateAllTabBadges(sim, gougeCount, diags, compJson?.process_health || null);
+      this._updateCertificationBadge();
 
       // Lazy panel rendering: mark all 5 output panels dirty, then flush ONLY the
       // currently visible active tab (skipping all right-hand renders in Code-only layout).
@@ -647,6 +658,19 @@ export class ClearNCStudioElement extends HTMLElement {
           composed: true,
         })
       );
+
+      // Run formal safety certification asynchronously whenever G-code was generated
+      if (compJson?.gcode) {
+        this._runCertification(seq, {
+          source,
+          controller: controller || null,
+          tool_offsets: toolOffsets,
+          optimize_tool_changes: this._optimizeToolChanges,
+          resolution: this._resolution,
+          pickup_mode: this._pickupMode,
+          has_probe: this._pickupMode === 'probe',
+        });
+      }
     } catch (err) {
       if (seq !== this._reqSeq) return;
       this._setCompileState('idle');
@@ -656,6 +680,9 @@ export class ClearNCStudioElement extends HTMLElement {
       this.lastCompile = null;
       this.lastSimulation = null;
       this.lastOptimization = null;
+      this.lastCertification = null;
+      this._certifying = false;
+      this._updateCertificationBadge();
       this._selectedGcodeSetup = null;
       this.selectedTrace = null;
       this._pendingVisualizerJump = null;
@@ -787,6 +814,11 @@ export class ClearNCStudioElement extends HTMLElement {
             <button type="button" class="btn btn-icon" data-action="theme" title="Switch to light theme" aria-label="Switch to light theme"><svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.5 1H8.5V3.5H7.5z"/><path d="M10.8 3.4H13.3V4.4H10.8z" transform="rotate(-45 12.041 3.923)"/><path d="M12.5 7.5H15V8.5H12.5z"/><path d="M11.6 10.8H12.6V13.3H11.6z" transform="rotate(-45 12.075 12.04)"/><path d="M7.5 12.5H8.5V15H7.5z"/><path d="M2.7 11.6H5.2V12.6H2.7z" transform="rotate(-45 3.96 12.078)"/><path d="M1 7.5H3.5V8.5H1z"/><path d="M3.4 2.7H4.4V5.2H3.4z" transform="rotate(-45 3.925 3.961)"/><path d="M8,6c1.1,0,2,0.9,2,2s-0.9,2-2,2S6,9.1,6,8S6.9,6,8,6 M8,5C6.3,5,5,6.3,5,8s1.3,3,3,3s3-1.3,3-3S9.7,5,8,5z"/></svg><svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.2,2.3c-1,4.4,1.7,8.7,6.1,9.8c0.1,0,0.1,0,0.2,0c-1.1,1.2-2.7,1.8-4.3,1.8c-0.1,0-0.2,0-0.2,0C5.6,13.8,3,11,3.2,7.7 C3.2,5.3,4.8,3.1,7.2,2.3 M8,1L8,1C4.1,1.6,1.5,5.3,2.1,9.1c0.6,3.3,3.4,5.8,6.8,5.9c0.1,0,0.2,0,0.3,0c2.3,0,4.4-1.1,5.8-3 c0.2-0.2,0.1-0.6-0.1-0.7c-0.1-0.1-0.2-0.1-0.3-0.1c-3.9-0.3-6.7-3.8-6.4-7.6C8.3,3,8.4,2.4,8.6,1.8c0.1-0.3,0-0.6-0.3-0.7 C8.1,1,8.1,1,8,1z"/></svg></button>
             <button type="button" class="btn" data-action="download-cnc" title="Download ClearNC source (.cnc)">.cnc</button>
             <button type="button" class="btn btn-ide btn-review-trigger" data-action="open-review" title="Opt-in diagnostic report &amp; GitHub review submission">Review</button>
+            <button type="button" class="cert-status-badge" data-el="cert-badge" data-cert-state="idle" title="Formal safety certification status">
+              <span class="cert-badge-icon" aria-hidden="true">&#9670;</span>
+              <span class="cert-badge-spinner" aria-hidden="true"></span>
+              <span class="cert-badge-text" data-el="cert-badge-text">Cert Ready</span>
+            </button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-spinner" aria-hidden="true"></span><span class="status-text">Ready</span></span>
           </div>
         </header>
@@ -986,6 +1018,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this.machinePopoverListEl = q('[data-el="machine-popover-list"]');
     this.downloadGcodeBtnEl = q('[data-action="download-gcode"]');
     this.probeToggleEl = q('[data-el="probe-toggle"]');
+    this.certBadgeEl = q('[data-el="cert-badge"]');
+    this.certBadgeIconEl = q('.cert-badge-icon');
+    this.certBadgeTextEl = q('[data-el="cert-badge-text"]');
     this.statusPillEl = q('[data-el="status"]');
     this.statusTextEl = q('.status-text');
     this.themeBtnEl = q('[data-action="theme"]');
@@ -1427,6 +1462,11 @@ export class ClearNCStudioElement extends HTMLElement {
     // Clear trace
     sr.querySelector('[data-action="clear-trace"]').addEventListener('click', () => {
       this._clearTraceSelection();
+    });
+
+    // Certification badge opens Formal Safety Certification detail modal
+    this.certBadgeEl?.addEventListener('click', () => {
+      this._openCertificationModal();
     });
 
     // Status pill clicks straight to Diagnostics tab
@@ -2618,9 +2658,12 @@ export class ClearNCStudioElement extends HTMLElement {
     for (let i = 0; i < ncText.length; i++) {
       if (ncText.charCodeAt(i) === 10) lineCount++;
     }
+    const certFailed = Boolean(this.lastCertification && this.lastCertification.status === 'failed');
+    const certFailCount = certFailed ? (this.lastCertification?.failures?.length || 1) : 0;
     badgeEl.className = 'tab-badge';
-    if (gv && !gv.ok) {
-      badgeEl.textContent = `${gv.error_count || 1} ERR`;
+    if ((gv && !gv.ok) || certFailed) {
+      const totalErr = (gv && !gv.ok ? (gv.error_count || 1) : 0) + certFailCount;
+      badgeEl.textContent = `${totalErr} ERR`;
       badgeEl.classList.add('has-errors');
     } else if (gv && gv.ok) {
       badgeEl.textContent = `${lineCount}L ✓`;
@@ -2633,9 +2676,13 @@ export class ClearNCStudioElement extends HTMLElement {
   _updateDiagnosticsBadge(diags = []) {
     const badgeEl = this.shadowRoot.querySelector('[data-badge="diagnostics"]');
     if (!badgeEl) return;
-    const errCount = diags.filter((d) => d.severity === 'error').length;
+    const certFailCount =
+      this.lastCertification?.status === 'failed'
+        ? (this.lastCertification.failures?.length || 1)
+        : 0;
+    const errCount = diags.filter((d) => d.severity === 'error').length + certFailCount;
     const warnCount = diags.filter((d) => d.severity === 'warning').length;
-    badgeEl.textContent = String(diags.length);
+    badgeEl.textContent = String(diags.length + certFailCount);
     badgeEl.className = 'tab-badge';
     if (errCount > 0) badgeEl.classList.add('has-errors');
     else if (warnCount > 0) badgeEl.classList.add('has-warnings');
@@ -3033,8 +3080,14 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _jumpToGcodeIssue(programKey, gcodeLine) {
     const gc = this.lastCompile?.gcode;
-    if (gc && typeof gc === 'object' && programKey && Object.prototype.hasOwnProperty.call(gc, programKey)) {
-      this._selectedGcodeSetup = programKey;
+    if (gc && typeof gc === 'object' && programKey) {
+      if (Object.prototype.hasOwnProperty.call(gc, programKey)) {
+        this._selectedGcodeSetup = programKey;
+      } else {
+        const keys = Object.keys(gc);
+        const ciMatch = keys.find((k) => k.toLowerCase() === String(programKey).toLowerCase());
+        if (ciMatch) this._selectedGcodeSetup = ciMatch;
+      }
     }
     if (this._layout === 'code') {
       this._layout = 'both';
@@ -3043,7 +3096,9 @@ export class ClearNCStudioElement extends HTMLElement {
     this._markPanelDirty('gcode');
     this._switchTab('gcode');
     if (gcodeLine > 0) {
-      requestAnimationFrame(() => this._scrollGcodeToLine(gcodeLine));
+      requestAnimationFrame(() => {
+        this._scrollGcodeToLine(gcodeLine, { flash: true });
+      });
     }
   }
 
@@ -3059,26 +3114,67 @@ export class ClearNCStudioElement extends HTMLElement {
       `;
       return;
     }
-    if (!gv) {
+
+    const cert = this.lastCertification;
+    const certFailed = Boolean(cert && cert.status === 'failed');
+    const certFailures = Array.isArray(cert?.failures) ? cert.failures : [];
+    const gvFailed = Boolean(gv && !gv.ok);
+
+    if (!gv && !certFailed) {
+      if (cert?.status === 'certified') {
+        const certLabel = cert.engine === 'lean4_kernel' ? 'Lean 4 Certified' : 'Safety Gate Certified';
+        this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
+        this.gcVerifyBannerEl.innerHTML = `
+          <div class="gc-verify-head">
+            <span>&#10003; ${escapeHtml(certLabel)} (${cert.sections_checked ?? 1} setup${cert.sections_checked === 1 ? '' : 's'} &middot; ${cert.blocks_checked ?? 0} blocks)</span>
+            <button type="button" class="gc-cert-inline-pill" data-action="gc-open-cert">Inspect Proof Details</button>
+          </div>
+        `;
+        this.gcVerifyBannerEl.querySelector('[data-action="gc-open-cert"]')?.addEventListener('click', () => {
+          this._openCertificationModal();
+        });
+        return;
+      }
       this.gcVerifyBannerEl.className = 'gc-verify-banner';
       this.gcVerifyBannerEl.innerHTML = '';
       return;
     }
 
-    if (gv.ok) {
+    if (!gvFailed && !certFailed && gv?.ok) {
       const devTxt = Number(gv.max_deviation_mm || 0).toFixed(3);
+      const certPillHtml = cert?.status === 'certified'
+        ? `<button type="button" class="gc-cert-inline-pill" data-action="gc-open-cert" title="Inspect formal certification details">&#10003; ${cert.engine === 'lean4_kernel' ? 'Lean 4 Certified' : 'Safety Gate Certified'}</button>`
+        : '';
       this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-ok';
       this.gcVerifyBannerEl.innerHTML = `
         <div class="gc-verify-head">
           <span>&#10003; G-Code Verified (Modal Safety + Motion Replay + Crash &amp; Gouge Check)</span>
-          <span class="gc-verify-meta">${gv.programs_checked} program${gv.programs_checked === 1 ? '' : 's'} · ${gv.total_replayed_moves} replayed moves · max &Delta; ${devTxt}mm · 0 crashes · 0 gouges</span>
+          <div class="gc-verify-actions">
+            <span class="gc-verify-meta">${gv.programs_checked} program${gv.programs_checked === 1 ? '' : 's'} · ${gv.total_replayed_moves} replayed moves · max &Delta; ${devTxt}mm · 0 crashes · 0 gouges</span>
+            ${certPillHtml}
+          </div>
         </div>
       `;
+      this.gcVerifyBannerEl.querySelector('[data-action="gc-open-cert"]')?.addEventListener('click', () => {
+        this._openCertificationModal();
+      });
       return;
     }
 
-    const issues = gv.issues || [];
-    const itemsHtml = issues
+    // Failure banner: covers G-code verification failures, Formal Certification failures, or both
+    const certItemsHtml = certFailures
+      .map(
+        (fail) => `
+          <div class="gc-verify-item" data-gc-iss-key="${escapeHtml(fail.setup || 'main')}" data-gc-iss-line="${Number(fail.line || 1)}">
+            <span class="gc-verify-item-loc">${escapeHtml(fail.setup || 'main')} L${Number(fail.line || 1)} [${escapeHtml(fail.code || 'SAFETY_VIOLATION')}]</span>
+            <span>${escapeHtml(fail.message || '')}</span>
+          </div>
+        `
+      )
+      .join('');
+
+    const gcIssues = gvFailed && Array.isArray(gv?.issues) ? gv.issues : [];
+    const gcItemsHtml = gcIssues
       .map(
         (iss) => `
           <div class="gc-verify-item" data-gc-iss-key="${escapeHtml(iss.program_key || 'main')}" data-gc-iss-line="${iss.gcode_line || 1}">
@@ -3089,26 +3185,47 @@ export class ClearNCStudioElement extends HTMLElement {
       )
       .join('');
 
-    const gougeTotal = gv.part_gouges_total || (gv.gouges ? gv.gouges.length : 0);
+    const headline = certFailed && gvFailed
+      ? `&#9888; Formal Certification &amp; G-Code Verification Failed (${certFailures.length + (gv.error_count || gcIssues.length)} issue${certFailures.length + (gv.error_count || gcIssues.length) === 1 ? '' : 's'})`
+      : certFailed
+        ? `&#9888; Formal Certification Failed (${certFailures.length || 1} safety violation${certFailures.length === 1 ? '' : 's'}) — Do Not Run on Machine`
+        : `&#9888; G-Code Verification Failed (${gv.error_count || gcIssues.length} error${(gv.error_count || gcIssues.length) === 1 ? '' : 's'}) — Review Highlighted Lines Before Running`;
+
+    const gougeTotal = gv ? (gv.part_gouges_total || (gv.gouges ? gv.gouges.length : 0)) : 0;
+    const metaText = gv
+      ? `${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'} · ${gougeTotal} part gouge${gougeTotal === 1 ? '' : 's'}`
+      : `${cert?.blocks_checked ?? 0} blocks checked`;
+
     this.gcVerifyBannerEl.className = 'gc-verify-banner visible is-error';
     this.gcVerifyBannerEl.innerHTML = `
       <div class="gc-verify-head">
-        <span>&#9888; G-Code Verification Failed (${gv.error_count || issues.length} error${(gv.error_count || issues.length) === 1 ? '' : 's'}) — Review Highlighted Lines Before Running</span>
+        <span>${headline}</span>
         <div class="gc-verify-actions">
-          <span class="gc-verify-meta">${gv.total_replayed_moves} replayed moves · ${gv.sim_collisions_total || 0} replay crash${(gv.sim_collisions_total || 0) === 1 ? '' : 'es'} · ${gougeTotal} part gouge${gougeTotal === 1 ? '' : 's'}</span>
-          <button type="button" class="btn-review-inline" data-action="gc-submit-review">Submit for Review</button>
+          <span class="gc-verify-meta">${metaText}</span>
+          <button type="button" class="btn-cert-report-inline" data-action="gc-report-github">Report Failed Verification to GitHub</button>
+          <button type="button" class="btn-review-inline" data-action="gc-submit-review">Customize Review</button>
         </div>
       </div>
-      <div class="gc-verify-issues">${itemsHtml}</div>
+      <div class="gc-verify-issues">${certItemsHtml}${gcItemsHtml}</div>
     `;
 
+    this.gcVerifyBannerEl.querySelector('[data-action="gc-report-github"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._reportVerificationFailureToGitHub();
+    });
     this.gcVerifyBannerEl.querySelector('[data-action="gc-submit-review"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this._openReviewModal();
     });
     this.gcVerifyBannerEl.querySelectorAll('.gc-verify-item').forEach((el) => {
       el.addEventListener('click', () => {
-        this._jumpToGcodeIssue(el.dataset.gcIssKey, Number(el.dataset.gcIssLine));
+        const key = el.dataset.gcIssKey;
+        const ln = Number(el.dataset.gcIssLine);
+        if (key === 'compile') {
+          if (ln > 0) this.editor?.scrollToLine(ln, { focus: this._mode === 'edit', col: 1 });
+        } else {
+          this._jumpToGcodeIssue(key, ln);
+        }
       });
     });
   }
@@ -3189,9 +3306,12 @@ export class ClearNCStudioElement extends HTMLElement {
 
     const ncText = this._getActiveGcodeString();
     const lines = ncText.split('\n');
+    const certFailed = Boolean(this.lastCertification && this.lastCertification.status === 'failed');
+    const certFailCount = certFailed ? (this.lastCertification?.failures?.length || 1) : 0;
     badgeEl.className = 'tab-badge';
-    if (gv && !gv.ok) {
-      badgeEl.textContent = `${gv.error_count || 1} ERR`;
+    if ((gv && !gv.ok) || certFailed) {
+      const totalErr = (gv && !gv.ok ? (gv.error_count || 1) : 0) + certFailCount;
+      badgeEl.textContent = `${totalErr} ERR`;
       badgeEl.classList.add('has-errors');
     } else if (gv && gv.ok) {
       badgeEl.textContent = `${lines.length}L ✓`;
@@ -3208,6 +3328,23 @@ export class ClearNCStudioElement extends HTMLElement {
           issuesByLine.set(iss.gcode_line, []);
         }
         issuesByLine.get(iss.gcode_line).push(iss);
+      }
+    }
+    for (const fail of this.lastCertification?.failures || []) {
+      const fSetup = fail.setup || 'main';
+      const matchesSetup =
+        fSetup === activeProgKey ||
+        (activeProgKey === 'main' && (fSetup === 'setup_1' || fSetup === 'main')) ||
+        (typeof gc === 'string' && fSetup !== 'compile');
+      if (matchesSetup && fail.line > 0) {
+        if (!issuesByLine.has(fail.line)) {
+          issuesByLine.set(fail.line, []);
+        }
+        issuesByLine.get(fail.line).push({
+          severity: 'error',
+          code: fail.code || 'SAFETY_VIOLATION',
+          message: fail.message || 'Formal certification violation',
+        });
       }
     }
 
@@ -3265,11 +3402,16 @@ export class ClearNCStudioElement extends HTMLElement {
     });
   }
 
-  _scrollGcodeToLine(lineNum) {
+  _scrollGcodeToLine(lineNum, { flash = false } = {}) {
     if (!lineNum) return;
     const row = this.gcodeViewerEl.querySelector(`[data-gc-line="${lineNum}"]`);
     if (row) {
       row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (flash) {
+        row.classList.remove('is-cert-jump');
+        void row.offsetWidth;
+        row.classList.add('is-cert-jump');
+      }
     }
   }
 
@@ -3281,10 +3423,17 @@ export class ClearNCStudioElement extends HTMLElement {
     const errCount = diags.filter((d) => d.severity === 'error').length;
     const warnCount = diags.filter((d) => d.severity === 'warning').length;
 
-    if (diags.length === 0) {
-      const gv = this.lastCompile?.gcode_verification;
+    const cert = this.lastCertification;
+    const certFailed = Boolean(cert && cert.status === 'failed');
+    const gv = this.lastCompile?.gcode_verification || null;
+    const gvFailed = Boolean(gv && !gv.ok);
+
+    if (diags.length === 0 && !certFailed) {
       const gcBullet = gv?.ok
         ? `<li>Post-G-code replay verified (${gv.total_replayed_moves} moves, 0 crashes, max &Delta; ${Number(gv.max_deviation_mm || 0).toFixed(3)}mm)</li>`
+        : '';
+      const certBullet = cert?.status === 'certified'
+        ? `<li>Formal safety certification passed via ${escapeHtml(cert.engine_label || (cert.engine === 'lean4_kernel' ? 'Lean 4 Proof Kernel' : 'Browser WASM Safety Gate'))} (${cert.sections_checked ?? 1} setup${cert.sections_checked === 1 ? '' : 's'}, ${cert.blocks_checked ?? 0} blocks)</li>`
         : '';
       this.diagListEl.innerHTML = `
         <div class="clean-card">
@@ -3294,25 +3443,50 @@ export class ClearNCStudioElement extends HTMLElement {
             <li>Tool geometry, center-cutting entry, and workholding keep-out zones verified</li>
             <li>Spindle speed limits and controller post-processor invariants satisfied</li>
             ${gcBullet}
+            ${certBullet}
           </ul>
         </div>
       `;
       return;
     }
 
-    const gcIssues = this.lastCompile?.gcode_verification?.issues || [];
-    const actionBarHtml =
-      errCount > 0
-        ? `
+    const gcIssues = gv?.issues || [];
+    const certFailures = certFailed && Array.isArray(cert?.failures) ? cert.failures : [];
+    const showActionBar = errCount > 0 || certFailed || gvFailed;
+    const canReportCertFailure = hasReportableVerificationFailure(cert, gv);
+    const actionBarText = certFailed
+      ? `<strong>Formal Certification Failed</strong> (${certFailures.length || 1} violation${certFailures.length === 1 ? '' : 's'})${errCount > 0 ? ` · ${errCount} error${errCount === 1 ? '' : 's'}` : ''}`
+      : `<strong>${errCount} error${errCount === 1 ? '' : 's'}</strong> detected${warnCount > 0 ? ` · ${warnCount} warning${warnCount === 1 ? '' : 's'}` : ''} — need help or found a compiler edge case?`;
+    const actionBarHtml = showActionBar
+      ? `
           <div class="diag-action-bar">
-            <span><strong>${errCount} error${errCount === 1 ? '' : 's'}</strong> detected${warnCount > 0 ? ` · ${warnCount} warning${warnCount === 1 ? '' : 's'}` : ''} — need help or found a compiler edge case?</span>
-            <button type="button" class="btn-review-inline" data-action="diag-submit-review">Submit for Review</button>
+            <span>${actionBarText}</span>
+            <div class="gc-verify-actions">
+              ${canReportCertFailure ? '<button type="button" class="btn-cert-report-inline" data-action="diag-report-github">Report Failed Verification to GitHub</button>' : ''}
+              <button type="button" class="btn-review-inline" data-action="diag-submit-review">Submit for Review</button>
+            </div>
           </div>
         `
-        : '';
+      : '';
+
+    const certCardsHtml = certFailures
+      .map(
+        (fail) => `
+          <div class="diag-card severity-error" data-cert-fail-setup="${escapeHtml(fail.setup || 'main')}" data-cert-fail-line="${Number(fail.line || 1)}">
+            <div class="diag-top">
+              <span class="diag-code">CERT ${escapeHtml(fail.code || 'SAFETY_VIOLATION')}</span>
+              <span class="diag-loc">${escapeHtml(fail.setup || 'main')} L${Number(fail.line || 1)} · View G-Code Line ↗</span>
+            </div>
+            <div class="diag-msg">${escapeHtml(fail.message || 'Safety invariant violated')}</div>
+            ${fail.gcode_line ? `<div class="diag-hint">G-code: <code>${escapeHtml(fail.gcode_line)}</code></div>` : ''}
+          </div>
+        `
+      )
+      .join('');
 
     this.diagListEl.innerHTML =
       actionBarHtml +
+      certCardsHtml +
       diags
         .map((d, idx) => {
           const sev = d.severity === 'warning' ? 'warning' : 'error';
@@ -3344,11 +3518,26 @@ export class ClearNCStudioElement extends HTMLElement {
         })
         .join('');
 
+    this.diagListEl.querySelector('[data-action="diag-report-github"]')?.addEventListener('click', () => {
+      this._reportVerificationFailureToGitHub();
+    });
     this.diagListEl.querySelector('[data-action="diag-submit-review"]')?.addEventListener('click', () => {
       this._openReviewModal();
     });
 
-    this.diagListEl.querySelectorAll('.diag-card').forEach((card) => {
+    this.diagListEl.querySelectorAll('.diag-card[data-cert-fail-setup]').forEach((card) => {
+      card.addEventListener('click', () => {
+        const setup = card.dataset.certFailSetup || 'main';
+        const ln = Number(card.dataset.certFailLine || 0);
+        if (setup === 'compile') {
+          if (ln > 0) this.editor?.scrollToLine(ln, { focus: this._mode === 'edit', col: 1 });
+        } else {
+          this._jumpToGcodeIssue(setup, ln);
+        }
+      });
+    });
+
+    this.diagListEl.querySelectorAll('.diag-card[data-diag-idx]').forEach((card) => {
       card.addEventListener('click', () => {
         const ln = Number(card.dataset.diagLine);
         const col = Number(card.dataset.diagCol) || 1;
@@ -3966,7 +4155,103 @@ export class ClearNCStudioElement extends HTMLElement {
       });
   }
 
-  _openReviewModal() {
+  /* ===== FORMAL CERTIFICATION LIFECYCLE & GITHUB FAILURE REPORTING ===== */
+
+  async _runCertification(seq, reqPayload) {
+    this._certifying = true;
+    this._updateCertificationBadge();
+
+    let report = null;
+    const preferHttp = this._backend === 'http' || ClearNCWasm.hasClearncHttpServer();
+
+    if (preferHttp) {
+      try {
+        const res = await fetch(`${this._apiBase}/api/certify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reqPayload),
+        });
+        if (res.ok) {
+          report = await res.json();
+        }
+      } catch (_httpErr) {
+        report = null;
+      }
+    }
+
+    if (!report && this._backend === 'wasm') {
+      try {
+        report = await ClearNCWasm.certify(reqPayload);
+      } catch (_wasmErr) {
+        report = null;
+      }
+    }
+
+    if (seq !== this._reqSeq) return null; // stale compile superseded
+    this._certifying = false;
+    this.lastCertification = report;
+    this._updateCertificationBadge();
+    this._updateGcodeBadge();
+    this._updateDiagnosticsBadge(this._lastDiagnostics);
+    this._renderOrMarkDirty('gcode');
+    this._renderOrMarkDirty('diagnostics');
+
+    this.dispatchEvent(
+      new CustomEvent('clearnc-certify', {
+        detail: { certification: report },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    return report;
+  }
+
+  /**
+   * Public API to trigger formal certification on the current program (optionally supplying
+   * `gcodeOverride` for verification/crash-injection testing).
+   */
+  async certifyNow({ gcodeOverride = null } = {}) {
+    const seq = this._reqSeq;
+    const source = this.source;
+    const controller = this._getEffectiveController();
+    const toolOffsets = this._getActiveToolOffsets(source);
+    return this._runCertification(seq, {
+      source,
+      controller: controller || null,
+      tool_offsets: toolOffsets,
+      optimize_tool_changes: this._optimizeToolChanges,
+      resolution: this._resolution,
+      pickup_mode: this._pickupMode,
+      has_probe: this._pickupMode === 'probe',
+      gcode_override: gcodeOverride ?? null,
+    });
+  }
+
+  _updateCertificationBadge() {
+    if (!this.certBadgeEl || !this.certBadgeTextEl) return;
+    const badge = formatCertificationBadgeState(this.lastCertification, {
+      certifying: this._certifying,
+      gcodeVerification: this.lastCompile?.gcode_verification || null,
+      hasGcode: Boolean(this.lastCompile?.gcode),
+      online: this.online,
+    });
+    this.certBadgeEl.dataset.certState = badge.state;
+    this.certBadgeEl.title = badge.title;
+    this.certBadgeTextEl.textContent = badge.label;
+    if (this.certBadgeIconEl) {
+      if (badge.state === 'lean4' || badge.state === 'wasm_gate') {
+        this.certBadgeIconEl.innerHTML = '&#10003;';
+      } else if (badge.state === 'failed') {
+        this.certBadgeIconEl.innerHTML = '&#9888;';
+      } else if (badge.state === 'unsupported') {
+        this.certBadgeIconEl.innerHTML = '&#8212;';
+      } else {
+        this.certBadgeIconEl.innerHTML = '&#9670;';
+      }
+    }
+  }
+
+  _buildVerificationPayload() {
     const activeFile = this._getActiveWorkspaceFile();
     const activeMachine = this._getActiveMachineProfile();
     const diags =
@@ -3978,20 +4263,65 @@ export class ClearNCStudioElement extends HTMLElement {
       : 'v0.18.12';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
-    openReviewSubmitModal(this.shadowRoot, {
+    return {
       version,
       fileName: activeFile?.name || `${fallbackBase}.cnc`,
-      flavor: this.lastCompile?.flavor || this.programCtx.flavor || 'mill_3axis',
+      programName: this.lastCompile?.program_name || this.programCtx.programName || fallbackBase,
+      flavor: this.lastCertification?.flavor || this.lastCompile?.flavor || this.programCtx.flavor || 'mill_3axis',
       machineId: activeMachine?.id || this._getEffectiveController(),
       machineName: activeMachine?.name || activeMachine?.model || '',
-      controller: activeMachine?.controller_display || this._getEffectiveController(),
+      controller: this.lastCertification?.controller || activeMachine?.id || this._getEffectiveController(),
       pickupMode: this._pickupMode,
       optimize: this._optimizeToolChanges,
       source: this.source,
       diagnostics: diags,
       simulation: this.lastSimulation,
       gcodeVerification: this.lastCompile?.gcode_verification || null,
+      certification: this.lastCertification || null,
+    };
+  }
+
+  _openCertificationModal() {
+    const payload = this._buildVerificationPayload();
+    if (!this.lastCertification && !payload.gcodeVerification) {
+      this._showToast('Compile a valid ClearNC program to inspect formal certification results');
+      return;
+    }
+    openCertificationModal(this.shadowRoot, this.lastCertification, {
+      ...payload,
+      onJumpToGcodeLine: (setup, line) => {
+        this._jumpToGcodeIssue(setup, line);
+      },
+      onJumpToSourceLine: (line) => {
+        if (this._layout === 'visual') {
+          this._layout = 'both';
+          this._applyLayout({ save: true });
+        }
+        if (line > 0) {
+          this.editor?.scrollToLine(line, { focus: this._mode === 'edit', col: 1 });
+        }
+      },
+      onReportGitHub: async () => {
+        await this._reportVerificationFailureToGitHub();
+      },
+      onCustomizeReport: () => {
+        this._openReviewModal();
+      },
+      onToast: (msg, opts) => {
+        this._showToast(msg, opts);
+      },
     });
+  }
+
+  async _reportVerificationFailureToGitHub() {
+    const payload = this._buildVerificationPayload();
+    return submitVerificationFailureToGitHub(payload, {
+      onToast: (msg, opts) => this._showToast(msg, opts),
+    });
+  }
+
+  _openReviewModal() {
+    openReviewSubmitModal(this.shadowRoot, this._buildVerificationPayload());
   }
 
   _handleDownloadGcode() {
@@ -4010,21 +4340,57 @@ export class ClearNCStudioElement extends HTMLElement {
     const gv = this.lastCompile?.gcode_verification || null;
     const gouges = gv?.part_gouges_total || (Array.isArray(gv?.gouges) ? gv.gouges.length : 0);
     const gvFailed = Boolean(gv && !gv.ok);
+    const certFailed = Boolean(this.lastCertification && this.lastCertification.status === 'failed');
     const diags = this.lastCompile?.validation?.diagnostics || [];
     const errCount = diags.filter((d) => d.severity === 'error').length;
 
-    if (crashes === 0 && gouges === 0 && !gvFailed && errCount === 0) {
+    if (crashes === 0 && gouges === 0 && !gvFailed && !certFailed && errCount === 0) {
       downloadTextFile(filename, nc);
       return;
     }
 
     const warnings = [];
+    if (certFailed) {
+      const fCnt = this.lastCertification?.failures?.length || 1;
+      warnings.push(`Formal safety certification failed (${fCnt} violation${fCnt === 1 ? '' : 's'})`);
+    }
     if (crashes > 0) warnings.push(`${crashes} simulation crash${crashes === 1 ? '' : 'es'} (CNC-SIM)`);
     if (gouges > 0) warnings.push(`${gouges} finished-part gouge${gouges === 1 ? '' : 's'} (CNC-GC06)`);
     if (gvFailed) warnings.push(`Post-G-code verification failed (${gv.error_count || (gv.issues?.length || 1)} error${(gv.error_count || 1) === 1 ? '' : 's'})`);
-    if (errCount > 0 && crashes === 0 && gouges === 0 && !gvFailed) {
+    if (errCount > 0 && crashes === 0 && gouges === 0 && !gvFailed && !certFailed) {
       warnings.push(`${errCount} compile/validation error${errCount === 1 ? '' : 's'}`);
     }
+
+    const modalActions = [
+      { label: 'Cancel (Recommended)', cls: 'btn btn-primary', onClick: () => this._closeConfirmModal() },
+    ];
+    if (certFailed || gvFailed) {
+      modalActions.push({
+        label: 'Report to GitHub',
+        cls: 'btn',
+        onClick: () => {
+          this._closeConfirmModal();
+          this._reportVerificationFailureToGitHub();
+        },
+      });
+    } else {
+      modalActions.push({
+        label: 'Submit for Review',
+        cls: 'btn',
+        onClick: () => {
+          this._closeConfirmModal();
+          this._openReviewModal();
+        },
+      });
+    }
+    modalActions.push({
+      label: `Download Unverified ${ext}`,
+      cls: 'btn btn-danger-outline',
+      onClick: () => {
+        this._closeConfirmModal();
+        downloadTextFile(filename, nc);
+      },
+    });
 
     this._openConfirmModal({
       title: `⚠ Unverified G-Code Safety Warning (${ext})`,
@@ -4032,27 +4398,9 @@ export class ClearNCStudioElement extends HTMLElement {
       bodyHtml: `
         <p style="margin:0;">This compiled G-code program has active safety findings and <strong>should NOT be run on a physical CNC machine</strong> until resolved:</p>
         <ul class="studio-modal-list">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
-        <p style="margin:0;font-size:11.5px;">Tip: You can always download the editable <code>.cnc</code> source freely or submit a diagnostic report for review.</p>
+        <p style="margin:0;font-size:11.5px;">Tip: You can always download the editable <code>.cnc</code> source freely or report this verification failure on GitHub.</p>
       `,
-      actions: [
-        { label: 'Cancel (Recommended)', cls: 'btn btn-primary', onClick: () => this._closeConfirmModal() },
-        {
-          label: 'Submit for Review',
-          cls: 'btn',
-          onClick: () => {
-            this._closeConfirmModal();
-            this._openReviewModal();
-          },
-        },
-        {
-          label: `Download Unverified ${ext}`,
-          cls: 'btn btn-danger-outline',
-          onClick: () => {
-            this._closeConfirmModal();
-            downloadTextFile(filename, nc);
-          },
-        },
-      ],
+      actions: modalActions,
     });
   }
 

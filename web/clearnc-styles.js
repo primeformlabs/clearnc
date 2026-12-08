@@ -6291,4 +6291,142 @@ export const STUDIO_CSS = /* css */ `
     justify-content: flex-end;
   }
 }
+
+/* ===== FORMAL CERTIFICATION STATUS BADGE & G-CODE FAILURE HIGHLIGHTS ===== */
+.cert-status-badge {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+.cert-status-badge:hover {
+  background: var(--bg-hover);
+  border-color: var(--hover-border);
+  color: var(--text-primary);
+}
+.cert-status-badge[data-cert-state="idle"] {
+  opacity: 0.78;
+}
+.cert-status-badge[data-cert-state="certifying"] {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+  background: var(--amber-bg);
+}
+.cert-status-badge[data-cert-state="lean4"] {
+  color: var(--green);
+  background: var(--green-bg);
+  border-color: color-mix(in srgb, var(--green) 48%, transparent);
+}
+.cert-status-badge[data-cert-state="lean4"]:hover {
+  background: color-mix(in srgb, var(--green) 18%, transparent);
+  border-color: var(--green);
+}
+.cert-status-badge[data-cert-state="wasm_gate"] {
+  color: var(--green);
+  background: var(--green-bg);
+  border-color: color-mix(in srgb, var(--green) 36%, transparent);
+}
+.cert-status-badge[data-cert-state="wasm_gate"]:hover {
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+  border-color: var(--green);
+}
+.cert-status-badge[data-cert-state="failed"] {
+  color: var(--red);
+  background: var(--red-bg);
+  border-color: color-mix(in srgb, var(--red) 55%, transparent);
+}
+.cert-status-badge[data-cert-state="failed"]:hover {
+  background: color-mix(in srgb, var(--red) 20%, transparent);
+  border-color: var(--red);
+}
+.cert-status-badge[data-cert-state="unsupported"] {
+  color: var(--amber);
+  background: var(--amber-bg);
+  border-color: color-mix(in srgb, var(--amber) 38%, transparent);
+}
+
+.cert-badge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  line-height: 1;
+}
+.cert-badge-spinner {
+  display: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  flex-shrink: 0;
+}
+.cert-status-badge[data-cert-state="certifying"] .cert-badge-spinner {
+  display: inline-block;
+  animation: clearnc-spin 0.75s linear infinite;
+}
+.cert-status-badge[data-cert-state="certifying"] .cert-badge-icon {
+  display: none;
+}
+
+.btn-cert-report-inline {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--red);
+  background: var(--red);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+.btn-cert-report-inline:hover {
+  opacity: 0.9;
+}
+
+.gc-cert-inline-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--green) 45%, transparent);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.gc-cert-inline-pill:hover {
+  background: color-mix(in srgb, var(--green) 22%, transparent);
+  border-color: var(--green);
+}
+
+.gcode-row.is-cert-jump {
+  animation: cncCertJumpFlash 1.25s ease-out;
+  box-shadow: inset 3px 0 0 var(--red);
+}
+@keyframes cncCertJumpFlash {
+  0% { background: color-mix(in srgb, var(--red) 34%, transparent); }
+  100% { background: color-mix(in srgb, var(--red) 12%, transparent); }
+}
 `;

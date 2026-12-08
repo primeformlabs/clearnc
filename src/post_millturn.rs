@@ -289,6 +289,7 @@ pub fn post_millturn_for_machine(
         let mut h_active = false;
         let mut active_spindle = "main";
         let mut active_sub_wo = "G55".to_string();
+        let mut needs_retract_after_transfer = false;
         let mut modal = MtModalState::default();
 
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
@@ -359,7 +360,8 @@ pub fn post_millturn_for_machine(
                         modal.restore_turn_per_rev(&mut lines, "G99");
                     }
                     active_spindle = mv.meta["spindle"].as_str().unwrap_or(active_spindle);
-                    lines.push("M05 (STOP TURNING SPINDLE)".into());
+                    let stop_turn = if active_spindle == "sub" { "M305" } else { "M05" };
+                    lines.push(format!("{stop_turn} (STOP TURNING SPINDLE)"));
                     lines.push("M200 (MAZAK MILLING MODE / C-AXIS ENABLE)".into());
                     lines.push("G17 G94".into());
                     in_mill_mode = true;
@@ -387,12 +389,22 @@ pub fn post_millturn_for_machine(
                         lines.push(format!("T{pk:02} M06 ({})", comment(tn)));
                         lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() });
                     } else if let Some(so) = mv.meta["active_offset"].as_u64() {
+                        if needs_retract_after_transfer {
+                            lines.push("G91 G28 X0. Z0.".into());
+                            lines.push("G90".into());
+                            needs_retract_after_transfer = false;
+                        }
                         let so_u = so as usize;
                         lines.push(format!("T{pk:02}{so_u:02} ({} SUB-SPINDLE OFFSET)", comment(tn)));
                         if let Some(b_deg) = mv.meta["b_axis_flip_deg"].as_f64() {
                             lines.push(format!("G00 B{} (B-AXIS SUB-SPINDLE FLIP)", fmt_num(b_deg)));
                         }
                     } else {
+                        if needs_retract_after_transfer {
+                            lines.push("G91 G28 X0. Z0.".into());
+                            lines.push("G90".into());
+                            needs_retract_after_transfer = false;
+                        }
                         lines.push(format!("T{pk:02}{pk:02} ({})", comment(tn)));
                     }
                     modal.reset();
@@ -524,6 +536,7 @@ pub fn post_millturn_for_machine(
                     lines.push(format!("{sub_wo} (SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET)"));
                     active_spindle = "sub";
                     active_sub_wo = sub_wo.to_string();
+                    needs_retract_after_transfer = true;
                     modal.reset();
                 }
                 "pause" | "operator_stop" => {
@@ -595,6 +608,7 @@ pub fn post_millturn_for_machine(
                     modal.reset();
                 }
                 "rapid" => {
+                    needs_retract_after_transfer = false;
                     if in_mill_mode {
                         let px = mv.meta["local_x"].as_f64().or(mv.x);
                         let py = mv.meta["local_y"].as_f64().or(mv.y);
@@ -938,6 +952,10 @@ pub fn post_millturn_for_machine(
         lines.push("M05".into());
         lines.push("M205".into());
         lines.push("M305".into());
+        if in_mill_mode {
+            lines.push("M212 (UNCLAMP C-AXIS BRAKE)".into());
+            lines.push("M202 (MAZAK TURNING MODE)".into());
+        }
         lines.push("G91 G28 X0. Z0.".into());
         lines.push("G90".into());
         lines.push("M30".into());
@@ -2189,4 +2207,69 @@ fn post_millturn_siemens_840d(
             entries,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::{MotionPlan, Move, SetupMotion};
+    use serde_json::json;
+
+    #[test]
+    fn mazak_sub_spindle_mode_mill_stops_with_m305_and_footer_resets_m202() {
+        let plan = MotionPlan {
+            program_name: "Sub_Mill_End_Test".into(),
+            flavor: "mill_turn".into(),
+            material: "4140".into(),
+            tools_used: vec!["em10".into()],
+            tools_declared: vec!["em10".into()],
+            tool_declared_slots: HashMap::new(),
+            setups: vec![SetupMotion {
+                index: 1,
+                title: "Op2 Sub Mill".into(),
+                orientation: "Z".into(),
+                work_offset: "G54".into(),
+                g52_shift: None,
+                datum_comments: Vec::new(),
+                soft_jaw: None,
+                flipped: false,
+                setup_pause: None,
+                moves: vec![
+                    Move {
+                        kind: "mode_mill".into(),
+                        step_index: 1,
+                        step_title: "Sub Milling".into(),
+                        meta: json!({ "spindle": "sub" }),
+                        ..Default::default()
+                    },
+                    Move {
+                        kind: "tool_change".into(),
+                        tool_name: Some("em10".into()),
+                        step_index: 1,
+                        step_title: "Sub Milling".into(),
+                        ..Default::default()
+                    },
+                    Move {
+                        kind: "spindle".into(),
+                        spindle_rpm: Some(4000.0),
+                        spindle_dir: Some("cw".into()),
+                        step_index: 1,
+                        step_title: "Sub Milling".into(),
+                        ..Default::default()
+                    },
+                ],
+            }],
+        };
+
+        let (files, _) = post_millturn(&plan, "mazak_integrex_i200st", None, 6001).unwrap();
+        let nc = files.get("setup_1").expect("setup_1");
+        assert!(
+            nc.contains("M305 (STOP TURNING SPINDLE)"),
+            "expected M305 when entering mode_mill on sub-spindle, got:\n{nc}"
+        );
+        assert!(
+            nc.contains("M202 (MAZAK TURNING MODE)\nG91 G28 X0. Z0.\nG90\nM30"),
+            "expected Mazak footer to reset to M202 turning mode when ending in mill mode, got:\n{nc}"
+        );
+    }
 }

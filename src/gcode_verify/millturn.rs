@@ -66,6 +66,15 @@ pub fn verify_millturn_gcode(
             .and_then(EvalVal::as_qty)
             .map(|q| q.value)
             .unwrap_or(30.0);
+        let (safe_index_x, safe_index_z) = match exp_setup.and_then(|s| s.safety.get("safe_index")) {
+            Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                let sx = t[0].as_qty().map(|q| q.value).unwrap_or(stock_dia + 20.0);
+                let sz = t[1].as_qty().map(|q| q.value).unwrap_or(20.0);
+                ((stock_dia + 20.0).min(sx), sz)
+            }
+            _ => (stock_dia + 20.0, 20.0),
+        };
+        let sub_safe_index_z = -100.0f64;
 
         let mut modal_errors = 0usize;
         let mut eq_errors = 0usize;
@@ -78,6 +87,10 @@ pub fn verify_millturn_gcode(
         let mut g50_set = false;
         let mut g96_active = false;
         let mut twp_active = false;
+        let mut polar_active = false;
+        let mut turn_spindle_on = false;
+        let mut live_spindle_on = false;
+        let mut at_safe_home = true;
         let mut twp_origin = [0.0f64; 3];
         let mut twp_basis = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
         let mut cur_b = 90.0f64;
@@ -189,14 +202,59 @@ pub fn verify_millturn_gcode(
                 tnrc_active = false;
             }
 
+            // Track turning & live milling spindle running states across both dialects
+            if has_g_code(&codes, "M05") || has_g_code(&codes, "M305") {
+                turn_spindle_on = false;
+            } else if has_g_code(&codes, "M03")
+                || has_g_code(&codes, "M04")
+                || has_g_code(&codes, "M303")
+                || has_g_code(&codes, "M304")
+            {
+                turn_spindle_on = true;
+            }
+            if has_g_code(&codes, "M205") || (is_okuma && has_g_code(&codes, "M12")) || has_g_code(&codes, "M06") {
+                live_spindle_on = false;
+            } else if has_g_code(&codes, "M203")
+                || has_g_code(&codes, "M204")
+                || (is_okuma && (has_g_code(&codes, "M13") || has_g_code(&codes, "M14")))
+            {
+                live_spindle_on = true;
+            }
+
+            // Polar coordinate interpolation ON (G12.1) / OFF (G13.1)
+            if has_g_code(&codes, "G12.1") {
+                if !in_mill_mode {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_mill_in_turn_mode".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Polar coordinate interpolation G12.1 activated while in turning mode.".into(),
+                        hint: Some("Switch to C-axis milling mode (M200 / M110) before activating G12.1.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                polar_active = true;
+            }
+            if has_g_code(&codes, "G13.1") {
+                polar_active = false;
+            }
+
             if has_g_code(&codes, "G28") {
                 cur_local[2] = retract_z;
                 retracted_for_spindle_switch = true;
+                if !(words.contains_key(&'W') && !words.contains_key(&'X') && !words.contains_key(&'Z')) {
+                    at_safe_home = true;
+                }
                 continue;
             }
             if is_okuma && has_g_code(&codes, "G30") {
                 cur_local[2] = retract_z;
                 retracted_for_spindle_switch = true;
+                at_safe_home = true;
                 continue;
             }
             if has_g_code(&codes, "G80") {
@@ -391,6 +449,20 @@ pub fn verify_millturn_gcode(
                     continue;
                 }
                 if has_g_code(&codes, "M109") {
+                    if polar_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_polar_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Exited C-axis milling mode (M109) while polar coordinate interpolation G12.1 is still active (missing G13.1).".into(),
+                            hint: Some("Emit G13.1 before M109.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
                     if twp_active {
                         modal_errors += 1;
                         issues.push(GcodeVerifyIssue {
@@ -711,6 +783,48 @@ pub fn verify_millturn_gcode(
                             source_line: None,
                         });
                     }
+                    if polar_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_polar_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with polar coordinate interpolation G12.1 still active (missing G13.1).".into(),
+                            hint: Some("Emit G13.1 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if matches!(motion_mode, 81 | 83 | 84) {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_canned_cycle_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with a canned cycle still active (missing G80).".into(),
+                            hint: Some("Emit G80 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
+                    if turn_spindle_on || live_spindle_on {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_spindle_running_at_end".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Okuma program ended (M02) with turning or live milling spindle still running (missing M05/M12).".into(),
+                            hint: Some("Stop spindles with M05 and M12 before M02.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
                     continue;
                 }
             }
@@ -750,6 +864,20 @@ pub fn verify_millturn_gcode(
                         gcode_line: ln,
                         message: "Switched to turning mode (M202) while tilted work plane G68.2 is still active (missing G69).".into(),
                         hint: Some("Cancel tilted work plane with G69 before M202.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if polar_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_polar_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Switched to turning mode (M202) while polar coordinate interpolation G12.1 is still active (missing G13.1).".into(),
+                        hint: Some("Cancel polar mode with G13.1 before M202.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -853,6 +981,20 @@ pub fn verify_millturn_gcode(
                 continue;
             }
             if has_g_code(&codes, "G96") {
+                if in_mill_mode {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_g96_in_mill_mode".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Constant surface speed G96 is forbidden while in C-axis / live-tool milling mode!".into(),
+                        hint: Some("Switch back to turning mode (M202 / M109) before commanding G96 CSS.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 g96_active = true;
                 if !g50_set {
                     modal_errors += 1;
@@ -877,6 +1019,20 @@ pub fn verify_millturn_gcode(
 
             // Tool change (M06 in mill mode, or Txxxx / Tttxxoo in turn mode)
             if has_g_code(&codes, "M06") {
+                if polar_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_polar_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Tool change M06 commanded while polar coordinate interpolation G12.1 is still active (missing G13.1).".into(),
+                        hint: Some("Emit G13.1 before M06.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if twp_active {
                     modal_errors += 1;
                     issues.push(GcodeVerifyIssue {
@@ -948,6 +1104,40 @@ pub fn verify_millturn_gcode(
                 continue;
             }
             if !in_mill_mode && words.contains_key(&'T') && !has_g_code(&codes, "M06") {
+                let safe_env = at_safe_home
+                    || cur_dia >= safe_index_x - 0.5
+                    || (cur_spindle == "main" && cur_z >= safe_index_z - 0.5)
+                    || (cur_spindle == "sub" && cur_z <= sub_safe_index_z + 0.5);
+                if !safe_env {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_turret_index".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: format!(
+                            "Turning turret tool change commanded inside unsafe envelope (X={cur_dia:.2}mm, Z={cur_z:.2}mm; safe_index X>={safe_index_x:.1}mm or Z>={safe_index_z:.1}mm)."
+                        ),
+                        hint: Some("Retract to safe_index or machine home (G28 / G30 P1) before indexing turning tools.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if polar_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_polar_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Turning tool change commanded while polar coordinate interpolation G12.1 is still active (missing G13.1).".into(),
+                        hint: Some("Emit G13.1 before calling the next turning tool.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
                 if is_okuma {
                     if tnrc_active {
                         modal_errors += 1;
@@ -983,6 +1173,20 @@ pub fn verify_millturn_gcode(
                     }
                     active_tool = Some(pocket_to_tool.get(&st).cloned().unwrap_or_else(|| format!("T{st:02}")));
                 } else {
+                    if tnrc_active {
+                        modal_errors += 1;
+                        issues.push(GcodeVerifyIssue {
+                            code: "CNC-GC02".into(),
+                            severity: Severity::Error,
+                            rule: "gcode_tnrc_uncancelled".into(),
+                            program_key: prog_key.clone(),
+                            gcode_line: ln,
+                            message: "Turning tool change commanded while G41/G42 TNRC is still active (missing G40).".into(),
+                            hint: Some("Emit G40 before calling the next turning tool.".into()),
+                            setup_index: Some(setup_idx),
+                            source_line: None,
+                        });
+                    }
                     let t_raw = words[&'T'].round() as usize;
                     let st = if t_raw >= 100 { t_raw / 100 } else { t_raw };
                     active_tool = Some(pocket_to_tool.get(&st).cloned().unwrap_or_else(|| format!("T{st:02}")));
@@ -1012,6 +1216,62 @@ pub fn verify_millturn_gcode(
                         gcode_line: ln,
                         message: "Program ended (M30) with tilted work plane G68.2 still active (missing G69).".into(),
                         hint: Some("Emit G69 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if polar_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_polar_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with polar coordinate interpolation G12.1 still active (missing G13.1).".into(),
+                        hint: Some("Emit G13.1 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if matches!(motion_mode, 81 | 83 | 84) {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_canned_cycle_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with a canned cycle still active (missing G80).".into(),
+                        hint: Some("Emit G80 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if tnrc_active {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_tnrc_uncancelled".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with G41/G42 cutter/nose radius comp still active (missing G40).".into(),
+                        hint: Some("Emit G40 before M30.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if turn_spindle_on || live_spindle_on {
+                    modal_errors += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_spindle_running_at_end".into(),
+                        program_key: prog_key.clone(),
+                        gcode_line: ln,
+                        message: "Program ended (M30) with turning or live milling spindle still running (missing M05/M305/M205).".into(),
+                        hint: Some("Stop all spindles (M05, M305, M205) before M30.".into()),
                         setup_index: Some(setup_idx),
                         source_line: None,
                     });
@@ -1626,6 +1886,7 @@ pub fn verify_millturn_gcode(
                     replayed_endpoints.push((ln, kind.to_string(), g, active_feed_mode));
                 }
                 cur_local = [nx, ny, post_lz];
+                at_safe_home = false;
             } else {
                 // Turning mode block
                 if motion_mode != 0 && active_feed_mode == Some("mm_rev") && cur_feed > 10.0 {
@@ -1778,6 +2039,7 @@ pub fn verify_millturn_gcode(
                 }
                 cur_dia = next_dia;
                 cur_z = next_z;
+                at_safe_home = false;
             }
         }
 
@@ -2496,5 +2758,91 @@ setup "Op 1 Front Tap" {
         assert!(nc.contains("G71 Z"), "Expected G71 Z return plane before G284");
         assert!(nc.contains("G284 X10. Y0. Z-10."), "Expected Okuma G284 rigid tap cycle");
         assert!(!nc.contains("M29"), "Must not emit Fanuc M29 on Okuma OSP");
+    }
+
+    #[test]
+    fn defect_millturn_g96_in_mill_mode_polar_turret_and_m30_cleanliness_rejected() {
+        let src = read_drive_hub_example();
+        let res = compile_program_full(
+            &src,
+            Some("mazak_integrex_i200st"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(res.ok, "drive_hub compile failed");
+        let (_, exp_opt) = crate::validate_source_for_controller(&src, Some("mazak_integrex_i200st"));
+        let exp = exp_opt.expect("expanded");
+        let plan = res.motion_plan.as_ref().expect("plan");
+        let base_nc = match res.gcode.as_ref().expect("gcode") {
+            CompiledGcode::Setups(m) => m.get("setup_1").expect("setup_1").clone(),
+            CompiledGcode::Single(s) => s.clone(),
+        };
+
+        let verify_nc = |nc: String| {
+            let mut map = BTreeMap::new();
+            map.insert("setup_1".to_string(), nc);
+            verify_millturn_gcode(
+                &exp,
+                plan,
+                &CompiledGcode::Setups(map),
+                "mazak_integrex_i200st",
+                None,
+                SimResolution::Standard,
+            )
+        };
+
+        // 1. G96 CSS injected during C-axis / live-tool milling mode (M200)
+        let rep_g96 = verify_nc(base_nc.replacen(
+            "M203 S4200 (LIVE TOOL SPINDLE)",
+            "M203 S4200 (LIVE TOOL SPINDLE)\nG96 S180",
+            1,
+        ));
+        assert!(!rep_g96.ok);
+        assert!(
+            rep_g96.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_g96_in_mill_mode"),
+            "expected gcode_g96_in_mill_mode, got: {:?}",
+            rep_g96.issues
+        );
+
+        // 2. Polar G12.1 left active across M202 and into M30
+        let rep_polar = verify_nc(base_nc.replacen(
+            "M205 (STOP LIVE MILLING SPINDLE)",
+            "G12.1\nM205 (STOP LIVE MILLING SPINDLE)",
+            1,
+        ));
+        assert!(!rep_polar.ok);
+        assert!(
+            rep_polar.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_polar_uncancelled"),
+            "expected gcode_polar_uncancelled, got: {:?}",
+            rep_polar.issues
+        );
+
+        // 3. Turning tool call T0202 inside unsafe workpiece envelope (without safe_index retract)
+        let rep_turret = verify_nc(base_nc.replacen("X150. Z50.\nT0202", "G00 X30. Z-10.\nT0202", 1));
+        assert!(!rep_turret.ok);
+        assert!(
+            rep_turret.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_unsafe_turret_index"),
+            "expected gcode_unsafe_turret_index, got: {:?}",
+            rep_turret.issues
+        );
+
+        // 4. M30 program end with spindle still running and TNRC uncancelled
+        let rep_end = verify_nc(
+            base_nc
+                .replacen("M305\nM09\nM05\nM205\nM305\nG91 G28 X0. Z0.\nG90\nM30", "G41\nG91 G28 X0. Z0.\nG90\nM30", 1),
+        );
+        assert!(!rep_end.ok);
+        assert!(
+            rep_end.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_spindle_running_at_end"),
+            "expected gcode_spindle_running_at_end, got: {:?}",
+            rep_end.issues
+        );
+        assert!(
+            rep_end.issues.iter().any(|i| i.code == "CNC-GC02" && i.rule == "gcode_tnrc_uncancelled"),
+            "expected gcode_tnrc_uncancelled at M30, got: {:?}",
+            rep_end.issues
+        );
     }
 }

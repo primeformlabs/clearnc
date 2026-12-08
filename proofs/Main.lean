@@ -1,8 +1,12 @@
 import ClearNCProofs.SafetyGate
+import ClearNCProofs.SafetyGateMill5
+import ClearNCProofs.SafetyGateMillTurn
 
 open ClearNCProofs.SafetyGate
+open ClearNCProofs.SafetyGateMill5
+open ClearNCProofs.SafetyGateMillTurn
 
-/-! ## Exact Fixed-Point Micron & G-Code Line Parser (100% Total, Zero `partial`) -/
+/-! ## Exact Fixed-Point Micron / Millidegree & Multi-Dialect G-Code Parser (100% Total, Zero `partial`) -/
 
 /-- Strip `(...)` parenthetical comments and `;...` semicolon comments from a G-code line. -/
 def stripCommentsLoop (inParen : Bool) : List Char → List Char
@@ -28,7 +32,7 @@ def parseDigitsAcc (acc : Nat) (cnt : Nat) : List Char → Nat × Nat
     else
       (acc, cnt)
 
-/-- Scale fractional digits to exactly 3 decimal places (microns: 1 mm = 1000 um). -/
+/-- Scale fractional digits to exactly 3 decimal places (microns: 1 mm = 1000 um; millidegrees: 1 deg = 1000 mdeg). -/
 def scaleFracToMicrons : List Char → Nat → Nat → Nat
   | _, 0, acc => acc
   | [], rem + 1, acc => scaleFracToMicrons [] rem (acc * 10)
@@ -38,7 +42,7 @@ def scaleFracToMicrons : List Char → Nat → Nat → Nat
     else
       scaleFracToMicrons [] rem (acc * 10)
 
-/-- Parse a decimal millimeter string (e.g. `"-85.4"`, `"24."`, `".5"`, `"20.766"`) into exact microns (`Int`). -/
+/-- Parse a decimal number (mm -> microns, or deg -> millidegrees) into exact `Int`. -/
 def parseMicronsChars (chars : List Char) : Option Micron :=
   let (neg, rest) :=
     match chars with
@@ -62,7 +66,7 @@ def parseMicronsChars (chars : List Char) : Option Micron :=
 def parseMicrons (s : String) : Option Micron :=
   parseMicronsChars s.trimAscii.toString.toList
 
-/-- Parse an integer (truncating any trailing `.` or fractional digits, e.g. `"2500"`, `"650."`). -/
+/-- Parse an integer (truncating any trailing `.` or fractional digits). -/
 def parseIntChars (chars : List Char) : Option Int :=
   let (neg, rest) :=
     match chars with
@@ -77,6 +81,23 @@ def parseIntChars (chars : List Char) : Option Int :=
 
 def parseIntVal (s : String) : Option Int :=
   parseIntChars s.trimAscii.toString.toList
+
+/-- Parse a G-code number as either integer `some (major, none)` (e.g. `G00`, `G68`, `G43`)
+    or fractional sub-code `some (major, some minor)` (e.g. `G68.2`, `G43.4`, `G53.1`, `G12.1`, `G13.1`). -/
+def parseGCodeChars (chars : List Char) : Option (Int × Option Int) :=
+  let (intPart, intDigits) := parseDigitsAcc 0 0 chars
+  if intDigits == 0 then none
+  else
+    let afterInt := chars.drop intDigits
+    match afterInt with
+    | '.' :: fcs =>
+      let (fracPart, fracDigits) := parseDigitsAcc 0 0 fcs
+      if fracDigits > 0 then
+        some (Int.ofNat intPart, some (Int.ofNat fracPart))
+      else
+        some (Int.ofNat intPart, none)
+    | _ =>
+      some (Int.ofNat intPart, none)
 
 /-- Consume a numeric token (sign, digits, optional decimal point and digits) from `cs`. -/
 def takeNumber (cs : List Char) : List Char × List Char :=
@@ -104,13 +125,87 @@ def skipDigits : List Char → List Char
   | [] => []
   | c :: cs => if c.isDigit then skipDigits cs else c :: cs
 
-/-- Apply one parsed G-code address word `(letter, numChars)` to a `Block`. -/
-def applyWord (blk : Block) (letter : Char) (numChars : List Char) : Block :=
+/-- Unified parsed block capturing all 4 ClearNC dialects (lathe, mill3, mill5, millturn). -/
+structure RichBlock where
+  lineNo       : Nat
+  gCodes       : List Int := []
+  gSubCodes    : List (Int × Int) := []
+  mCodes       : List Int := []
+  x            : Option Micron := none
+  y            : Option Micron := none
+  z            : Option Micron := none
+  u            : Option Micron := none
+  w            : Option Micron := none
+  a            : Option MilliDeg := none
+  b            : Option MilliDeg := none
+  c            : Option MilliDeg := none
+  s            : Option Rpm := none
+  f            : Option Int := none
+  t            : Option Int := none
+  h            : Option Int := none
+  d            : Option Int := none
+  r            : Option Micron := none
+  p            : Option Int := none
+  q            : Option Int := none
+  cycle800On   : Bool := false
+  cycle800Off  : Bool := false
+  traoriOn     : Bool := false
+  trafoof      : Bool := false
+  supa         : Bool := false
+  oo88On       : Bool := false
+  oo88Off      : Bool := false
+  siemensCycle : Bool := false
+  deriving Repr, DecidableEq
+
+def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
+  { lineNo := rb.lineNo
+    gCodes := rb.gCodes
+    mCodes := rb.mCodes
+    x := rb.x, y := rb.y, z := rb.z
+    u := rb.u, w := rb.w
+    s := rb.s, f := rb.f, t := rb.t
+    h := rb.h, r := rb.r, p := rb.p, q := rb.q }
+
+def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
+  { lineNo := rb.lineNo
+    gCodes := rb.gCodes
+    gSubCodes := rb.gSubCodes
+    mCodes := rb.mCodes
+    x := rb.x, y := rb.y, z := rb.z
+    a := rb.a, b := rb.b, c := rb.c
+    s := rb.s, f := rb.f, t := rb.t
+    h := rb.h, d := rb.d, r := rb.r
+    p := rb.p, q := rb.q
+    cycle800On := rb.cycle800On
+    cycle800Off := rb.cycle800Off
+    traoriOn := rb.traoriOn
+    trafoof := rb.trafoof
+    supa := rb.supa
+    oo88On := rb.oo88On
+    oo88Off := rb.oo88Off
+    siemensCycle := rb.siemensCycle }
+
+def RichBlock.toMillTurn (rb : RichBlock) : MillTurnBlock :=
+  { lineNo := rb.lineNo
+    gCodes := rb.gCodes
+    gSubCodes := rb.gSubCodes
+    mCodes := rb.mCodes
+    x := rb.x, y := rb.y, z := rb.z
+    u := rb.u, w := rb.w
+    b := rb.b, c := rb.c
+    s := rb.s, f := rb.f, t := rb.t
+    h := rb.h, r := rb.r, p := rb.p, q := rb.q
+    oo88On := rb.oo88On
+    oo88Off := rb.oo88Off }
+
+/-- Apply one parsed G-code address word `(letter, numChars)` to a `RichBlock`. -/
+def applyRichWord (blk : RichBlock) (letter : Char) (numChars : List Char) : RichBlock :=
   match letter.toUpper with
   | 'G' =>
-    match parseIntChars numChars with
-    | some g => { blk with gCodes := blk.gCodes ++ [g] }
-    | none   => blk
+    match parseGCodeChars numChars with
+    | some (g, none)      => { blk with gCodes := blk.gCodes ++ [g] }
+    | some (maj, some mn) => { blk with gSubCodes := blk.gSubCodes ++ [(maj, mn)] }
+    | none                => blk
   | 'M' =>
     match parseIntChars numChars with
     | some m => { blk with mCodes := blk.mCodes ++ [m] }
@@ -120,24 +215,27 @@ def applyWord (blk : Block) (letter : Char) (numChars : List Char) : Block :=
   | 'Z' => { blk with z := parseMicronsChars numChars }
   | 'U' => { blk with u := parseMicronsChars numChars }
   | 'W' => { blk with w := parseMicronsChars numChars }
+  | 'A' => { blk with a := parseMicronsChars numChars }
+  | 'B' => { blk with b := parseMicronsChars numChars }
+  | 'C' => { blk with c := parseMicronsChars numChars }
   | 'S' => { blk with s := parseIntChars numChars }
   | 'F' => { blk with f := parseMicronsChars numChars }
   | 'T' => { blk with t := parseIntChars numChars }
   | 'H' => { blk with h := parseIntChars numChars }
+  | 'D' => { blk with d := parseIntChars numChars }
   | 'R' => { blk with r := parseMicronsChars numChars }
   | 'P' => { blk with p := parseIntChars numChars }
   | 'Q' => { blk with q := parseIntChars numChars }
   | _   => blk
 
 /-- Scan all address words from a comment-stripped G-code line using structural fuel. -/
-def parseWordsFuel : Nat → List Char → Block → Block
+def parseWordsFuel : Nat → List Char → RichBlock → RichBlock
   | 0, _, blk => blk
   | _, [], blk => blk
   | fuel + 1, c :: cs, blk =>
     if c.isWhitespace then
       parseWordsFuel fuel cs blk
     else if c == ',' then
-      -- Mitsubishi comma-prefixed word (e.g. `,R1`, `,S650`): skip letter + number
       match cs with
       | _ :: rest =>
         let (_, rem) := takeNumber rest
@@ -146,17 +244,33 @@ def parseWordsFuel : Nat → List Char → Block → Block
     else if c.isAlpha then
       match cs with
       | '#' :: rest =>
-        -- Macro B variable reference (e.g. `R#189`, `X#101`)
         parseWordsFuel fuel (skipDigits rest) blk
       | _ =>
         let (numChars, rem) := takeNumber cs
-        let blk' := if numChars.isEmpty then blk else applyWord blk c numChars
+        let blk' := if numChars.isEmpty then blk else applyRichWord blk c numChars
         parseWordsFuel fuel rem blk'
     else
       parseWordsFuel fuel cs blk
 
-/-- Parse a single raw NC line (1-based `lineNo`) into a `Block`. -/
-def parseGcodeLine (lineNo : Nat) (raw : String) : Block :=
+/-- Extract substring between first `(` and last `)`. -/
+def extractParenInner (s : String) : String :=
+  match s.splitOn "(" with
+  | _ :: rest =>
+    let joined := String.intercalate "(" rest
+    match joined.splitOn ")" with
+    | inner :: _ => inner.trimAscii.toString
+    | [] => ""
+  | [] => ""
+
+/-- Parse a named `KEY=VAL` token (e.g., `PA=0.`, `PB=90.`, `PC=180.`) from whitespace-separated args. -/
+def findNamedParam (tokens : List String) (key : String) : Option MilliDeg :=
+  let pref := key ++ "="
+  match tokens.find? (fun t => t.toUpper.startsWith pref) with
+  | some tok => parseMicrons (tok.drop pref.length).toString
+  | none     => none
+
+/-- Parse a single raw NC line (1-based `lineNo`) into a `RichBlock`. -/
+def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
   let cleaned := (stripComments raw).trimAscii.toString
   let upper := cleaned.toUpper
   if cleaned.isEmpty || cleaned == "%" ||
@@ -164,6 +278,38 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : Block :=
      cleaned.startsWith "#" || upper.startsWith "IF " || upper.startsWith "IF[" ||
      upper.startsWith "O" then
     { lineNo := lineNo }
+  else if upper.startsWith "TRAFOOF" then
+    { lineNo := lineNo, trafoof := true }
+  else if upper.startsWith "TRAORI" then
+    { lineNo := lineNo, traoriOn := true }
+  else if upper.startsWith "CYCLE800" then
+    let inner := extractParenInner cleaned
+    if inner.isEmpty then
+      { lineNo := lineNo, cycle800Off := true }
+    else
+      let parts := inner.splitOn ","
+      -- Siemens CYCLE800(_FR,_TC,_ST,_MODE, X, Y, Z, C, B, A, ...)
+      let cOpt := parts[7]?.bind parseMicrons
+      let bOpt := parts[8]?.bind parseMicrons
+      let aOpt := parts[9]?.bind parseMicrons
+      { lineNo := lineNo, cycle800On := true, a := aOpt, b := bOpt, c := cOpt }
+  else if upper.startsWith "CYCLE81" || upper.startsWith "CYCLE83" || upper.startsWith "CYCLE84" then
+    { lineNo := lineNo, siemensCycle := true }
+  else if upper.startsWith "CALL OO88" then
+    let rest := (cleaned.drop 9).toString.trimAscii.toString
+    if rest.isEmpty then
+      { lineNo := lineNo, oo88Off := true }
+    else
+      let toks := rest.splitOn " "
+      { lineNo := lineNo
+        oo88On := true
+        a := findNamedParam toks "PA"
+        b := findNamedParam toks "PB"
+        c := findNamedParam toks "PC" }
+  else if upper.startsWith "SUPA" then
+    let rest := (cleaned.drop 4).toString.trimAscii.toString
+    let chars := rest.toList
+    parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, supa := true }
   else
     let chars := cleaned.toList
     parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
@@ -171,12 +317,12 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : Block :=
 /-- Section of G-code (supports both single programs and `=== setup_N ===` multi-setup streams). -/
 structure ProgramSection where
   name   : String
-  blocks : List Block
+  blocks : List RichBlock
 
 /-- Split raw NC text into named sections if `=== <name> ===` headers are present. -/
 def parseSections (text : String) : List ProgramSection :=
   let rawLines := text.splitOn "\n"
-  let rec go (lineNo : Nat) (curName : String) (curBlocks : List Block)
+  let rec go (lineNo : Nat) (curName : String) (curBlocks : List RichBlock)
       (acc : List ProgramSection) (sawHeader : Bool) : List String → List ProgramSection
     | [] =>
       if sawHeader then
@@ -199,6 +345,8 @@ def parseSections (text : String) : List ProgramSection :=
 inductive VerifyMode where
   | lathe
   | mill3
+  | mill5
+  | millturn
   deriving Repr, DecidableEq
 
 structure CliConfig where
@@ -206,6 +354,8 @@ structure CliConfig where
   filePath    : Option String := none
   latheCfg    : LatheConfig := defaultLatheConfig
   mill3Cfg    : Mill3Config := defaultMill3Config
+  mill5Cfg    : Mill5Config := defaultMill5Config
+  millTurnCfg : MillTurnConfig := defaultMillTurnConfig
   showHelp    : Bool := false
 
 /-- Parse a keep-out specification `"name:xmin,xmax,ymin,ymax,zmin,zmax"` (values in mm). -/
@@ -228,50 +378,185 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
   | "--help" :: _ | "-h" :: _ => .ok { cfg with showHelp := true }
   | "--mode" :: "lathe" :: rest => parseArgsLoop { cfg with mode := .lathe } rest
   | "--mode" :: "mill3" :: rest => parseArgsLoop { cfg with mode := .mill3 } rest
-  | "--mode" :: other :: _ => .error s!"Unsupported mode '{other}' (expected 'lathe' or 'mill3')."
+  | "--mode" :: "mill5" :: rest => parseArgsLoop { cfg with mode := .mill5 } rest
+  | "--mode" :: "millturn" :: rest => parseArgsLoop { cfg with mode := .millturn } rest
+  | "--mode" :: other :: _ => .error s!"Unsupported mode '{other}' (expected 'lathe', 'mill3', 'mill5', or 'millturn')."
+  | "--dialect" :: d :: rest =>
+    match d.toLower with
+    | "fanuc" | "fanuc_iso" | "mitsubishi" | "mitsubishi_m80" =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .fanucIso } } rest
+    | "haas" | "haas_ngc" =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .haasNgc } } rest
+    | "siemens" | "siemens_840d" =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .siemens840d } } rest
+    | "okuma" | "okuma_osp" =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with dialect := .okumaOsp }
+          millTurnCfg := { cfg.millTurnCfg with dialect := .okumaMultus } }
+        rest
+    | "mazak" | "mazak_eia" | "integrex" =>
+      parseArgsLoop { cfg with millTurnCfg := { cfg.millTurnCfg with dialect := .mazakIntegrex } } rest
+    | other => .error s!"Unsupported --dialect '{other}'."
   | "--chuck-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with chuckJawFaceZ := z } } rest
-    | none   => .error s!"Invalid --chuck-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with chuckJawFaceZ := z }
+          millTurnCfg := { cfg.millTurnCfg with mainChuckJawZ := z } }
+        rest
+    | none => .error s!"Invalid --chuck-z value '{v}'."
+  | "--sub-chuck-z" :: v :: rest =>
+    match parseMicrons v with
+    | some z =>
+      parseArgsLoop { cfg with millTurnCfg := { cfg.millTurnCfg with subChuckJawZ := z } } rest
+    | none => .error s!"Invalid --sub-chuck-z value '{v}'."
   | "--stock-dia" :: v :: rest =>
     match parseMicrons v with
-    | some d => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with stockOdDia := d } } rest
-    | none   => .error s!"Invalid --stock-dia value '{v}'."
+    | some d =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with stockOdDia := d }
+          millTurnCfg := { cfg.millTurnCfg with stockOdDia := d } }
+        rest
+    | none => .error s!"Invalid --stock-dia value '{v}'."
   | "--stock-front-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with stockFrontZ := z } } rest
-    | none   => .error s!"Invalid --stock-front-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with stockFrontZ := z }
+          millTurnCfg := { cfg.millTurnCfg with stockFrontZ := z } }
+        rest
+    | none => .error s!"Invalid --stock-front-z value '{v}'."
   | "--safe-x" :: v :: rest =>
     match parseMicrons v with
-    | some x => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with safeIndexMinX := x } } rest
-    | none   => .error s!"Invalid --safe-x value '{v}'."
+    | some x =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with safeIndexMinX := x }
+          millTurnCfg := { cfg.millTurnCfg with safeIndexMinX := x } }
+        rest
+    | none => .error s!"Invalid --safe-x value '{v}'."
   | "--safe-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with safeIndexMinZ := z } } rest
-    | none   => .error s!"Invalid --safe-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with safeIndexMinZ := z }
+          millTurnCfg := { cfg.millTurnCfg with safeIndexMinZ := z } }
+        rest
+    | none => .error s!"Invalid --safe-z value '{v}'."
+  | "--sub-safe-z" :: v :: rest =>
+    match parseMicrons v with
+    | some z =>
+      parseArgsLoop { cfg with millTurnCfg := { cfg.millTurnCfg with subSafeIndexMaxZ := z } } rest
+    | none => .error s!"Invalid --sub-safe-z value '{v}'."
   | "--max-rpm" :: v :: rest =>
     match parseIntVal v with
-    | some r => parseArgsLoop { cfg with latheCfg := { cfg.latheCfg with maxMachineRpm := r } } rest
-    | none   => .error s!"Invalid --max-rpm value '{v}'."
+    | some r =>
+      parseArgsLoop
+        { cfg with
+          latheCfg := { cfg.latheCfg with maxMachineRpm := r }
+          millTurnCfg := { cfg.millTurnCfg with maxMachineRpm := r } }
+        rest
+    | none => .error s!"Invalid --max-rpm value '{v}'."
   | "--retract-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with mill3Cfg := { cfg.mill3Cfg with retractZ := z } } rest
-    | none   => .error s!"Invalid --retract-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with retractZ := z }
+          mill5Cfg := { cfg.mill5Cfg with retractZ := z } }
+        rest
+    | none => .error s!"Invalid --retract-z value '{v}'."
   | "--clearance-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with mill3Cfg := { cfg.mill3Cfg with clearanceZ := z } } rest
-    | none   => .error s!"Invalid --clearance-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with clearanceZ := z }
+          mill5Cfg := { cfg.mill5Cfg with clearanceZ := z } }
+        rest
+    | none => .error s!"Invalid --clearance-z value '{v}'."
+  | "--safe-rotary-z" :: v :: rest =>
+    match parseMicrons v with
+    | some z =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with safeRotaryZ := z } } rest
+    | none => .error s!"Invalid --safe-rotary-z value '{v}'."
   | "--vise-z" :: v :: rest =>
     match parseMicrons v with
-    | some z => parseArgsLoop { cfg with mill3Cfg := { cfg.mill3Cfg with viseJawTopZ := z } } rest
-    | none   => .error s!"Invalid --vise-z value '{v}'."
+    | some z =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with viseJawTopZ := z }
+          mill5Cfg := { cfg.mill5Cfg with viseFloorZ := z } }
+        rest
+    | none => .error s!"Invalid --vise-z value '{v}'."
+  | "--a-min" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with aMin := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with aMin := deg } } }
+        rest
+    | none => .error s!"Invalid --a-min value '{v}'."
+  | "--a-max" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with aMax := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with aMax := deg } } }
+        rest
+    | none => .error s!"Invalid --a-max value '{v}'."
+  | "--b-min" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with bMin := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with bMin := deg } } }
+        rest
+    | none => .error s!"Invalid --b-min value '{v}'."
+  | "--b-max" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with bMax := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with bMax := deg } } }
+        rest
+    | none => .error s!"Invalid --b-max value '{v}'."
+  | "--c-min" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with cMin := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with cMin := deg } } }
+        rest
+    | none => .error s!"Invalid --c-min value '{v}'."
+  | "--c-max" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop
+        { cfg with
+          mill5Cfg := { cfg.mill5Cfg with rotBounds := { cfg.mill5Cfg.rotBounds with cMax := deg } }
+          millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with cMax := deg } } }
+        rest
+    | none => .error s!"Invalid --c-max value '{v}'."
   | "--keep-out" :: spec :: rest =>
     match parseKeepOutArg spec with
     | some box =>
       parseArgsLoop
         { cfg with
           latheCfg := { cfg.latheCfg with keepOuts := cfg.latheCfg.keepOuts ++ [box] }
-          mill3Cfg := { cfg.mill3Cfg with keepOuts := cfg.mill3Cfg.keepOuts ++ [box] } }
+          mill3Cfg := { cfg.mill3Cfg with keepOuts := cfg.mill3Cfg.keepOuts ++ [box] }
+          mill5Cfg := { cfg.mill5Cfg with keepOuts := cfg.mill5Cfg.keepOuts ++ [box] }
+          millTurnCfg := { cfg.millTurnCfg with keepOuts := cfg.millTurnCfg.keepOuts ++ [box] } }
         rest
     | none => .error s!"Invalid --keep-out spec '{spec}' (expected name:xmin,xmax,ymin,ymax,zmin,zmax)."
   | "-" :: rest => parseArgsLoop { cfg with filePath := none } rest
@@ -303,23 +588,97 @@ def fmtViolationKind : ViolationKind → String
   | .missingProgramEnd          => "MISSING_M30_PROGRAM_END"
   | .threadingInCssG96          => "SYNC_THREADING_IN_CSS_G96"
 
+def fmtMill5ViolationKind : Mill5ViolationKind → String
+  | .rotaryIndexWithoutRetract     => "ROTARY_INDEX_WITHOUT_SAFE_RETRACT"
+  | .rotaryLimitExceeded           => "ROTARY_AXIS_LIMIT_EXCEEDED"
+  | .linearTravelExceeded          => "LINEAR_TRAVEL_LIMIT_EXCEEDED"
+  | .twpActiveAtToolChange         => "TWP_ACTIVE_AT_TOOL_CHANGE"
+  | .rtcpActiveAtToolChange        => "RTCP_ACTIVE_AT_TOOL_CHANGE"
+  | .g93ActiveAtToolChange         => "G93_ACTIVE_AT_TOOL_CHANGE"
+  | .cannedCycleActiveAtToolChange => "CANNED_CYCLE_ACTIVE_AT_M06"
+  | .toolChangeWithoutZHome        => "TOOL_CHANGE_WITHOUT_Z_HOME"
+  | .twpActiveAtProgramEnd         => "TWP_ACTIVE_AT_PROGRAM_END"
+  | .rtcpActiveAtProgramEnd        => "RTCP_ACTIVE_AT_PROGRAM_END"
+  | .g93ActiveAtProgramEnd         => "G93_ACTIVE_AT_PROGRAM_END"
+  | .cannedCycleActiveAtEnd        => "CANNED_CYCLE_ACTIVE_AT_END"
+  | .spindleRunningAtProgramEnd    => "SPINDLE_RUNNING_AT_PROGRAM_END"
+  | .haasMachineMoveDuringDwo      => "HAAS_MACHINE_MOVE_DURING_G254_DWO"
+  | .haasRotaryDuringDwo           => "HAAS_ROTARY_MOVE_DURING_G254_DWO"
+  | .twpRtcpConflict               => "TWP_RTCP_CONFLICT"
+  | .rapidIntoViseFloor            => "RAPID_INTO_VISE_FLOOR"
+  | .rapidIntoKeepOut name         => s!"RAPID_INTO_KEEPOUT_BOX({name})"
+  | .rapidLateralBelowClearance    => "RAPID_LATERAL_BELOW_CLEARANCE"
+  | .rtcpRapidBelowClearance       => "RTCP_RAPID_BELOW_CLEARANCE"
+  | .cuttingInIncrementalG91       => "CUTTING_IN_INCREMENTAL_G91"
+  | .cuttingWithoutTlc             => "CUTTING_WITHOUT_TLC"
+  | .cuttingWithSpindleStopped     => "CUTTING_WITH_SPINDLE_STOPPED"
+  | .g93MissingFeed                => "G93_MISSING_NONMODAL_FEED"
+  | .missingProgramEnd             => "MISSING_PROGRAM_END"
+
+def fmtMillTurnViolationKind : MillTurnViolationKind → String
+  | .turnSpindleInMillMode             => "TURN_SPINDLE_IN_CAXIS_MILL_MODE"
+  | .liveSpindleInTurnMode             => "LIVE_SPINDLE_IN_TURNING_MODE"
+  | .enterMillWithTurnSpindleRunning   => "ENTER_CAXIS_WITH_TURN_SPINDLE_RUNNING"
+  | .enterTurnWithLiveSpindleRunning   => "ENTER_TURN_WITH_LIVE_SPINDLE_RUNNING"
+  | .enterTurnWithTwpOrPolarActive     => "ENTER_TURN_WITH_TWP_OR_POLAR_ACTIVE"
+  | .cssG96InMillMode                  => "CSS_G96_IN_CAXIS_MILL_MODE"
+  | .cssG96WithoutG50Clamp             => "CSS_G96_WITHOUT_G50_CLAMP"
+  | .invalidG50Rpm                     => "INVALID_G50_MAX_RPM"
+  | .threadingInCssG96                 => "SYNC_THREADING_IN_CSS_G96"
+  | .twpOrPolarInTurnMode              => "TWP_OR_POLAR_IN_TURNING_MODE"
+  | .unsafeTurretIndex                 => "UNSAFE_TURRET_INDEX_ENVELOPE"
+  | .toolChangeWithTnrc                => "TNRC_ACTIVE_AT_TOOL_CHANGE"
+  | .toolChangeWithTwp                 => "TWP_ACTIVE_AT_TOOL_CHANGE"
+  | .toolChangeWithPolar               => "POLAR_G12_1_ACTIVE_AT_TOOL_CHANGE"
+  | .toolChangeWithoutHome             => "TOOL_CHANGE_WITHOUT_SAFE_HOME"
+  | .toolChangeWithCannedCycle         => "CANNED_CYCLE_ACTIVE_AT_TOOL_CHANGE"
+  | .rapidIntoMainChuck                => "RAPID_INTO_MAIN_CHUCK_KEEPOUT"
+  | .rapidIntoSubChuck                 => "RAPID_INTO_SUB_CHUCK_KEEPOUT"
+  | .rapidIntoKeepOut name             => s!"RAPID_INTO_KEEPOUT_BOX({name})"
+  | .rapidAxialPlungeIntoStock         => "RAPID_PLUNGE_INTO_UNCUT_STOCK"
+  | .linearTravelExceeded              => "LINEAR_TRAVEL_LIMIT_EXCEEDED"
+  | .rotaryLimitExceeded               => "ROTARY_AXIS_LIMIT_EXCEEDED"
+  | .twpActiveAtProgramEnd             => "TWP_ACTIVE_AT_PROGRAM_END"
+  | .polarActiveAtProgramEnd           => "POLAR_G12_1_ACTIVE_AT_PROGRAM_END"
+  | .cannedCycleActiveAtEnd            => "CANNED_CYCLE_ACTIVE_AT_END"
+  | .tnrcActiveAtProgramEnd            => "TNRC_ACTIVE_AT_PROGRAM_END"
+  | .spindleRunningAtProgramEnd        => "SPINDLE_RUNNING_AT_PROGRAM_END"
+  | .missingProgramEnd                 => "MISSING_PROGRAM_END"
+
+def fmtMill5Dialect : Mill5Dialect → String
+  | .fanucIso    => "Fanuc / Mitsubishi ISO (G68.2 / G43.4)"
+  | .haasNgc     => "Haas NGC (G254 DWO / G234 TCPC)"
+  | .siemens840d => "Siemens SINUMERIK 840D (CYCLE800 / TRAORI)"
+  | .okumaOsp    => "Okuma OSP-M (CALL OO88 / G169)"
+
+def fmtMillTurnDialect : MillTurnDialect → String
+  | .mazakIntegrex => "Mazak INTEGREX (M202/M200 / M203 / G68.2)"
+  | .okumaMultus   => "Okuma MULTUS OSP (M109/M110 / M13 / G140/G141)"
+
 def printUsage : IO Unit := do
   IO.println "ClearNC Formally Verified CNC Safety Gatekeeper (clearnc-certify)"
   IO.println "Usage:"
-  IO.println "  clearnc-certify --mode <lathe|mill3> [gcode_file | -] [options]"
+  IO.println "  clearnc-certify --mode <lathe|mill3|mill5|millturn> [gcode_file | -] [options]"
   IO.println ""
-  IO.println "Lathe options (mm / RPM):"
-  IO.println "  --chuck-z <mm>         Chuck jaw keep-out Z face (default: -95.0)"
-  IO.println "  --stock-dia <mm>       Raw bar stock OD diameter (default: 45.0)"
+  IO.println "Lathe / Mill-Turn options (mm / RPM / deg):"
+  IO.println "  --chuck-z <mm>         Main chuck jaw keep-out Z face (default: -95.0)"
+  IO.println "  --sub-chuck-z <mm>     Sub-spindle chuck jaw keep-out Z face (default: 120.0)"
+  IO.println "  --stock-dia <mm>       Raw bar stock OD diameter (default: 45.0 / 50.0)"
   IO.println "  --stock-front-z <mm>   Front Z boundary of stock envelope (default: 0.0)"
   IO.println "  --safe-x <mm>          Safe turret index min X diameter (default: 100.0)"
   IO.println "  --safe-z <mm>          Safe turret index min Z (default: 20.0)"
+  IO.println "  --sub-safe-z <mm>      Sub-spindle safe index max Z (default: -100.0)"
   IO.println "  --max-rpm <rpm>        Machine spindle max RPM limit (default: 4000)"
   IO.println ""
-  IO.println "Mill3 options (mm):"
-  IO.println "  --retract-z <mm>       Safe retract Z plane (default: 35.0)"
+  IO.println "Mill3 / Mill5 options (mm / deg):"
+  IO.println "  --dialect <name>       fanuc | haas | siemens | okuma | mazak"
+  IO.println "  --retract-z <mm>       Safe retract Z plane (default: 35.0 / 30.0)"
   IO.println "  --clearance-z <mm>     Minimum rapid clearance Z (default: 2.0)"
-  IO.println "  --vise-z <mm>          Global vise/table floor keep-out Z (default: -50.0)"
+  IO.println "  --safe-rotary-z <mm>   Minimum safe Z for rotary indexing (default: 15.0)"
+  IO.println "  --vise-z <mm>          Global vise/table floor keep-out Z (default: -50.0 / -100.0)"
+  IO.println "  --a-min / --a-max <deg> Rotary A-axis travel limits"
+  IO.println "  --b-min / --b-max <deg> Rotary B-axis travel limits"
+  IO.println "  --c-min / --c-max <deg> Rotary C-axis travel limits"
   IO.println ""
   IO.println "Shared options:"
   IO.println "  --keep-out <name:xmin,xmax,ymin,ymax,zmin,zmax>   Add 3D keep-out box (mm)"
@@ -353,6 +712,17 @@ def readStdinAll : IO String := do
   let stdin ← IO.getStdin
   stdin.readToEnd
 
+def printRejection (modeLabel secName : String) (lineNo : Nat) (kindStr detail : String) : IO Unit := do
+  IO.println "======================================================================"
+  IO.println "SAFETY VIOLATION DETECTED — PROGRAM REJECTED"
+  IO.println "======================================================================"
+  IO.println s!"Mode:      {modeLabel}"
+  IO.println s!"Section:   {secName}"
+  IO.println s!"Line:      {lineNo}"
+  IO.println s!"Violation: {kindStr}"
+  IO.println s!"Detail:    {detail}"
+  IO.println "======================================================================"
+
 def main (args : List String) : IO UInt32 := do
   let cfg ←
     match parseArgsLoop {} args with
@@ -376,24 +746,31 @@ def main (args : List String) : IO UInt32 := do
   let mut failed : Bool := false
 
   for sec in sections do
-    let res :=
-      match cfg.mode with
-      | .lathe => checkLatheProgram cfg.latheCfg sec.blocks
-      | .mill3 => checkMill3Program cfg.mill3Cfg sec.blocks
-    match res with
-    | .accept n =>
-      totalBlocks := totalBlocks + n
-    | .reject v =>
-      failed := true
-      IO.println "======================================================================"
-      IO.println "SAFETY VIOLATION DETECTED — PROGRAM REJECTED"
-      IO.println "======================================================================"
-      IO.println s!"Mode:      {match cfg.mode with | .lathe => "lathe (Syntec 22TA / Fanuc ISO)" | .mill3 => "mill3 (Mitsubishi M80 / Fanuc ISO)"}"
-      IO.println s!"Section:   {sec.name}"
-      IO.println s!"Line:      {v.lineNo}"
-      IO.println s!"Violation: {fmtViolationKind v.kind}"
-      IO.println s!"Detail:    {v.detail}"
-      IO.println "======================================================================"
+    match cfg.mode with
+    | .lathe =>
+      match checkLatheProgram cfg.latheCfg (sec.blocks.map RichBlock.toLatheMill3) with
+      | .accept n => totalBlocks := totalBlocks + n
+      | .reject v =>
+        failed := true
+        printRejection "lathe (Syntec 22TA / Fanuc ISO)" sec.name v.lineNo (fmtViolationKind v.kind) v.detail
+    | .mill3 =>
+      match checkMill3Program cfg.mill3Cfg (sec.blocks.map RichBlock.toLatheMill3) with
+      | .accept n => totalBlocks := totalBlocks + n
+      | .reject v =>
+        failed := true
+        printRejection "mill3 (Mitsubishi M80 / Fanuc ISO)" sec.name v.lineNo (fmtViolationKind v.kind) v.detail
+    | .mill5 =>
+      match checkMill5Program cfg.mill5Cfg (sec.blocks.map RichBlock.toMill5) with
+      | .accept n => totalBlocks := totalBlocks + n
+      | .reject v =>
+        failed := true
+        printRejection s!"mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})" sec.name v.lineNo (fmtMill5ViolationKind v.kind) v.detail
+    | .millturn =>
+      match checkMillTurnProgram cfg.millTurnCfg (sec.blocks.map RichBlock.toMillTurn) with
+      | .accept n => totalBlocks := totalBlocks + n
+      | .reject v =>
+        failed := true
+        printRejection s!"millturn ({fmtMillTurnDialect cfg.millTurnCfg.dialect})" sec.name v.lineNo (fmtMillTurnViolationKind v.kind) v.detail
 
   if failed then
     return 1
@@ -422,5 +799,27 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] mill3_soundness_no_g68_at_program_end  : G68 rotation cancelled before M30; spindle & cycles clean"
     IO.println "  [PROVED] mill3_soundness_travel_bounds          : Every commanded move stays within VMC axis travel limits"
     IO.println "  [PROVED] mill3_soundness_cutting_modal_safety   : All cuts require active G43 TLC, spinning spindle, and G90"
+  | .mill5 =>
+    IO.println s!"Mode:             mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})"
+    IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
+    IO.println s!"Safety Envelope:  retract_z={cfg.mill5Cfg.retractZ}um, clearance_z={cfg.mill5Cfg.clearanceZ}um, safe_rotary_z={cfg.mill5Cfg.safeRotaryZ}um, A=[{cfg.mill5Cfg.rotBounds.aMin}..{cfg.mill5Cfg.rotBounds.aMax}]mdeg, B=[{cfg.mill5Cfg.rotBounds.bMin}..{cfg.mill5Cfg.rotBounds.bMax}]mdeg, C=[{cfg.mill5Cfg.rotBounds.cMin}..{cfg.mill5Cfg.rotBounds.cMax}]mdeg"
+    IO.println "Proven Theorems (ClearNCProofs.SafetyGateMill5, zero sorry, standard axioms):"
+    IO.println "  [PROVED] mill5_soundness_rotary_index_safety : Rotary indexing & TWP activation require safe Z retract clearance"
+    IO.println "  [PROVED] mill5_soundness_clean_tool_change   : M06 never executes under active TWP, RTCP, G93, or canned cycles"
+    IO.println "  [PROVED] mill5_soundness_clean_program_end   : M30/M02 cleanly cancels TWP, RTCP, G93, canned cycles & spindle"
+    IO.println "  [PROVED] mill5_soundness_haas_dwo_safety     : Haas G254 DWO strictly forbids G53/G28/G52 & G234 conflicts"
+    IO.println "  [PROVED] mill5_soundness_travel_bounds       : Every linear (X/Y/Z) & rotary (A/B/C) move stays within limits"
+    IO.println "  [PROVED] mill5_soundness_rapid_safety        : No G00 rapid enters vise/keep-out or traverses low laterally"
+    IO.println "  [PROVED] mill5_soundness_cutting_modal_safety: All cuts enforce G90, active TLC/RTCP, spinning spindle & G93 F"
+  | .millturn =>
+    IO.println s!"Mode:             millturn ({fmtMillTurnDialect cfg.millTurnCfg.dialect})"
+    IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
+    IO.println s!"Safety Envelope:  main_chuck_z={cfg.millTurnCfg.mainChuckJawZ}um, sub_chuck_z={cfg.millTurnCfg.subChuckJawZ}um, stock_od={cfg.millTurnCfg.stockOdDia}um, max_rpm={cfg.millTurnCfg.maxMachineRpm}, B=[{cfg.millTurnCfg.rotBounds.bMin}..{cfg.millTurnCfg.rotBounds.bMax}]mdeg"
+    IO.println "Proven Theorems (ClearNCProofs.SafetyGateMillTurn, zero sorry, standard axioms):"
+    IO.println "  [PROVED] millturn_soundness_spindle_caxis_mutex       : Main/sub turning spindle & C-axis live tool are strictly mutually exclusive"
+    IO.println "  [PROVED] millturn_soundness_css_clamped_and_exclusive : G96 CSS always G50-clamped, forbidden in C-axis mill mode & threading"
+    IO.println "  [PROVED] millturn_soundness_safe_turret_and_chuck     : Safe turret index & M06 home; no rapid enters main/sub chuck or bar stock"
+    IO.println "  [PROVED] millturn_soundness_clean_cancellations       : G12.1 polar, G68.2 TWP, canned cycles, TNRC & spindles clean at end"
+    IO.println "  [PROVED] millturn_soundness_travel_bounds             : Every linear (X/Y/Z) & rotary (B/C) move stays within limits"
   IO.println "======================================================================"
   return 0

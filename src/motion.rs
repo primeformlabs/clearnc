@@ -307,17 +307,34 @@ impl MotionPlan {
         let mut map = HashMap::new();
         let mut claimed_numbers = std::collections::HashSet::new();
 
-        // First pass: register all explicitly assigned tool numbers (program declaration > tooling_map).
+        // Pass 1a: register all explicitly declared tool numbers from program source (`tools { ... }`).
+        // Explicit source declarations ALWAYS take precedence over background `tooling_map` entries.
+        let mut declared_claimed = std::collections::HashSet::new();
         for tname in self.tools_declared.iter().chain(self.tools_used.iter()) {
             if map.contains_key(tname) {
                 continue;
             }
             if let Some(slot) = self.tool_declared_slots.get(tname).copied() {
+                declared_claimed.insert(slot.tool_number);
                 claimed_numbers.insert(slot.tool_number);
                 map.insert(tname.clone(), slot);
-            } else if let Some(slot) = tooling_map.and_then(|m| m.get(tname).copied()) {
-                claimed_numbers.insert(slot.tool_number);
-                map.insert(tname.clone(), slot);
+            }
+        }
+
+        // Pass 1b: register external `tooling_map` overrides (Studio Tool Crib / CLI `--tooling`)
+        // only when the tool has no explicit source declaration AND the external slot does not
+        // collide with a pocket explicitly claimed in program source.
+        if let Some(tmap) = tooling_map {
+            for tname in self.tools_declared.iter().chain(self.tools_used.iter()) {
+                if map.contains_key(tname) {
+                    continue;
+                }
+                if let Some(slot) = tmap.get(tname).copied() {
+                    if !declared_claimed.contains(&slot.tool_number) {
+                        claimed_numbers.insert(slot.tool_number);
+                        map.insert(tname.clone(), slot);
+                    }
+                }
             }
         }
 

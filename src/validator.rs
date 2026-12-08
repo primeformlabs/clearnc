@@ -378,7 +378,6 @@ pub fn validate_program_for_machine(
     }
 
     validate_stock_forms(prog, report);
-    validate_blocks_and_tools(prog, report);
 
     let resolved_machine: Option<crate::machines::MachineProfile> = machine.cloned().or_else(|| {
         crate::machines::builtin_machines()
@@ -386,6 +385,8 @@ pub fn validate_program_for_machine(
             .find(|m| m.flavor == prog.flavor && m.default)
     });
     let m_ref = resolved_machine.as_ref();
+
+    validate_blocks_and_tools(prog, m_ref, report);
 
     if prog.flavor == "lathe" {
         validate_lathe(prog, m_ref, report);
@@ -1712,7 +1713,11 @@ fn validate_op_unknown_keys(
     }
 }
 
-fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationReport) {
+fn validate_blocks_and_tools(
+    prog: &ExpandedProgram,
+    machine: Option<&crate::machines::MachineProfile>,
+    report: &mut ValidationReport,
+) {
     // 1. Validate stock block keys & units
     check_unknown_keys(&prog.stock, STOCK_ALLOWED_KEYS, "stock block", None, None, None, report);
     if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
@@ -1834,8 +1839,32 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
     // 3. Validate all tool declarations (unknown keys, tool type, dimensional units & bounds)
     let mut tool_names: Vec<&String> = prog.tools.keys().collect();
     tool_names.sort();
-    let max_station_num: usize = if prog.flavor == "lathe" { 99 } else { 999 };
+    let default_max_station: usize = if prog.flavor == "lathe" { 99 } else { 999 };
+    let machine_tool_cap = machine.and_then(|m| m.kinematics.tool_capacity).map(|c| c as usize);
+    let max_station_num: usize = machine_tool_cap
+        .map(|c| c.min(default_max_station))
+        .unwrap_or(default_max_station);
+    let max_offset_num: usize = default_max_station;
+    let is_milling = matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis");
+    if let Some(cap) = machine_tool_cap {
+        if is_milling && prog.tools.len() > cap {
+            let m_name = machine.map(|m| m.name.as_str()).unwrap_or("machine");
+            report.add_error(
+                "CNC-T13",
+                "tool_capacity_exceeded",
+                format!(
+                    "Program declares {} tools, exceeding {m_name} ATC magazine capacity ({cap} pockets).",
+                    prog.tools.len()
+                ),
+                None,
+                None,
+                None,
+                Some("Reduce the number of tools in `tools { ... }` or select a machine with a larger ATC magazine."),
+            );
+        }
+    }
     let mut seen_explicit_stations: HashMap<(usize, usize), String> = HashMap::new();
+    let mut seen_explicit_pockets: HashMap<usize, String> = HashMap::new();
     for tname in tool_names {
         let tf = &prog.tools[tname];
         check_unknown_keys(tf, TOOL_ALLOWED_KEYS, &format!("tool '{tname}'"), None, None, None, report);
@@ -1905,7 +1934,7 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                     Some(q)
                         if q.dimension == Dimension::Count
                             && q.value >= 1.0
-                            && q.value <= (max_station_num as f64)
+                            && q.value <= (max_offset_num as f64)
                             && (q.value - q.value.round()).abs() < 1e-6 =>
                     {
                         let n = q.value.round() as usize;
@@ -1934,7 +1963,7 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
                             "CNC-T13",
                             "invalid_tool_offset",
                             format!(
-                                "Tool '{tname}'.{key} must be a whole integer between 1 and {max_station_num}."
+                                "Tool '{tname}'.{key} must be a whole integer between 1 and {max_offset_num}."
                             ),
                             None,
                             None,
@@ -1947,7 +1976,21 @@ fn validate_blocks_and_tools(prog: &ExpandedProgram, report: &mut ValidationRepo
         }
         if let Some((_, tnum)) = resolved_num {
             let eff_off = resolved_h.map(|(_, h)| h).unwrap_or(tnum);
-            if let Some(prev_tool) = seen_explicit_stations.insert((tnum, eff_off), tname.clone()) {
+            if is_milling {
+                if let Some(prev_tool) = seen_explicit_pockets.insert(tnum, tname.clone()) {
+                    report.add_error(
+                        "CNC-T13",
+                        "duplicate_tool_station",
+                        format!(
+                            "Tools '{prev_tool}' and '{tname}' both claim milling ATC pocket T{tnum:02} (each ATC pocket physically holds only one tool holder, even with distinct H/D offsets)."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Assign each milling tool a unique physical ATC pocket number."),
+                    );
+                }
+            } else if let Some(prev_tool) = seen_explicit_stations.insert((tnum, eff_off), tname.clone()) {
                 report.add_error(
                     "CNC-T13",
                     "duplicate_tool_station",
@@ -6502,22 +6545,87 @@ fn validate_lathe(
                                     );
                                 }
                             }
+                            if let (Some(td), Some(sd)) = (to_dia, stock_dia) {
+                                let od_hi = od_dia_at_z(turned_od_profile, Some(groove_z_hi), sd);
+                                let od_lo = od_dia_at_z(turned_od_profile, Some(groove_z_lo), sd);
+                                let local_od = od_hi.min(od_lo);
+                                if local_od > 1e-3 && td >= local_od - 1e-6 {
+                                    report.add_error(
+                                        "CNC-L09",
+                                        "lathe_id_groove_breaks_through_od",
+                                        format!(
+                                            "ID groove to Ø{td:.2}mm across Z={groove_z_lo:.1}..{groove_z_hi:.1}mm breaks through external OD Ø{local_od:.2}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Keep ID groove `to_dia` strictly smaller than the external OD wall across the groove Z span."),
+                                    );
+                                }
+                            }
                             if let Some(td) = to_dia {
                                 bore_profile.add_axial_hole(groove_z_hi, groove_z_lo, td);
                             }
-                        } else if let (Some(sd), Some(td), Some(md)) = (stock_dia, to_dia, tmd) {
-                            let local_od = od_dia_at_z(turned_od_profile, z_start, sd);
-                            let radial_depth = (local_od - td).abs() / 2.0;
-                            if radial_depth > md + 1e-6 {
-                                report.add_error(
-                                    "CNC-L07",
-                                    "lathe_groove_depth",
-                                    format!("Groove radial depth ({radial_depth}mm from local Ø{local_od}mm to Ø{td}mm) exceeds insert '{tool_name}' max_depth ({md}mm)."),
-                                    Some(op.span),
-                                    Some(s_title),
-                                    Some(st_title),
-                                    None,
-                                );
+                        } else if !is_face {
+                            if let Some(td) = to_dia {
+                                let groove_z_hi = z_start.unwrap_or(0.0);
+                                let groove_z_lo = groove_z_hi - gw.or(tw).unwrap_or(0.0).max(0.0);
+                                if td <= 1e-6 {
+                                    report.add_error(
+                                        "CNC-L07",
+                                        "lathe_groove_crosses_centerline",
+                                        format!(
+                                            "OD groove target diameter (Ø{td:.2}mm) must be strictly positive and cannot cross the spindle centerline."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Use a positive `to_dia` for OD grooving, or use `part_off` to sever to centerline."),
+                                    );
+                                }
+                                let max_bore = bore_profile.max_dia_on_range(groove_z_lo, groove_z_hi);
+                                if max_bore > 1e-3 && td <= max_bore + 1e-6 {
+                                    report.add_error(
+                                        "CNC-L09",
+                                        "lathe_od_groove_breaks_through_bore",
+                                        format!(
+                                            "OD groove down to Ø{td:.2}mm across Z={groove_z_lo:.1}..{groove_z_hi:.1}mm breaks through into existing internal bore Ø{max_bore:.2}mm."
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Keep OD groove `to_dia` strictly larger than any pre-existing internal bore across the groove Z span."),
+                                    );
+                                }
+                                if let Some(sd) = stock_dia {
+                                    let local_od = od_dia_at_z(turned_od_profile, z_start, sd);
+                                    if td >= local_od - 1e-6 {
+                                        report.add_error(
+                                            "CNC-L07",
+                                            "lathe_groove_invalid_diameter",
+                                            format!(
+                                                "OD groove target diameter (Ø{td:.2}mm) must be strictly smaller than local OD (Ø{local_od:.2}mm)."
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Set `to_dia` below the local outer diameter for an OD groove (or use `side: id` for an internal groove)."),
+                                        );
+                                    } else if let Some(md) = tmd {
+                                        let radial_depth = (local_od - td) / 2.0;
+                                        if radial_depth > md + 1e-6 {
+                                            report.add_error(
+                                                "CNC-L07",
+                                                "lathe_groove_depth",
+                                                format!("Groove radial depth ({radial_depth}mm from local Ø{local_od}mm to Ø{td}mm) exceeds insert '{tool_name}' max_depth ({md}mm)."),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         if !is_face {
@@ -11349,6 +11457,7 @@ pub fn validate_resolved_tool_slots(
     report: &mut ValidationReport,
 ) {
     let slot_map = plan.resolve_tool_slot_map(tooling_map);
+    let is_milling = matches!(plan.flavor.as_str(), "mill_3axis" | "mill_5axis");
     let mut seen: HashMap<(usize, usize), String> = HashMap::new();
     let mut ordered_tools: Vec<&String> = Vec::new();
     for tn in plan.tools_declared.iter().chain(plan.tools_used.iter()) {
@@ -11358,15 +11467,27 @@ pub fn validate_resolved_tool_slots(
     }
     for tname in ordered_tools {
         if let Some(slot) = slot_map.get(tname) {
-            let key = (slot.tool_number, slot.h_offset());
+            let key = if is_milling {
+                (slot.tool_number, 0)
+            } else {
+                (slot.tool_number, slot.h_offset())
+            };
             if let Some(prev_tool) = seen.insert(key, tname.clone()) {
-                report.add_error(
-                    "CNC-T13",
-                    "duplicate_tool_station",
+                let msg = if is_milling {
+                    format!(
+                        "Tools '{prev_tool}' and '{tname}' both resolved to milling ATC pocket T{:02} (check tool declarations and active Tool Crib mappings).",
+                        key.0
+                    )
+                } else {
                     format!(
                         "Tools '{prev_tool}' and '{tname}' both resolved to station/pocket T{:02} with offset {:02} (check tool declarations and active Tool Crib mappings).",
                         key.0, key.1
-                    ),
+                    )
+                };
+                report.add_error(
+                    "CNC-T13",
+                    "duplicate_tool_station",
+                    msg,
                     None,
                     None,
                     None,

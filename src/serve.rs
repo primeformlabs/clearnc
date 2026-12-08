@@ -4,6 +4,8 @@
 //! - `GET  /api/examples`
 //! - `POST /api/validate`
 //! - `POST /api/compile`
+//! - `POST /api/simulate`
+//! - `POST /api/certify`
 //! with permissive CORS headers and `OPTIONS` preflight support.
 
 use std::collections::HashMap;
@@ -17,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
 use crate::motion::{
@@ -103,7 +106,9 @@ impl HttpResponse {
              Access-Control-Allow-Origin: *\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+             Access-Control-Expose-Headers: X-ClearNC-Server\r\n\
              Access-Control-Max-Age: 86400\r\n\
+             X-ClearNC-Server: 1\r\n\
              Cache-Control: no-cache\r\n\
              Connection: close\r\n\
              \r\n",
@@ -391,6 +396,14 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 optimization: opt_summary,
             };
             HttpResponse::json(200, "OK", &resp)
+        }
+        ("POST", "/api/certify") => {
+            let body_req: CertifyRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
+            };
+            let report = certify_program(&body_req, &CertifyExecOptions::default());
+            HttpResponse::json(200, "OK", &report)
         }
         ("GET", p) if p.starts_with("/api/") => {
             HttpResponse::error(404, "Not Found", format!("Unknown API endpoint '{p}'"))
@@ -837,9 +850,67 @@ mod tests {
         let text = String::from_utf8(resp_bytes).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Access-Control-Allow-Origin: *"));
+        assert!(text.contains("X-ClearNC-Server: 1"));
+        assert!(text.contains("Access-Control-Expose-Headers: X-ClearNC-Server"));
         let (_, body) = text.split_once("\r\n\r\n").unwrap();
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(parsed["spec_version"], "v1");
+
+        let _ = fs::remove_dir_all(&web_dir);
+    }
+
+    #[test]
+    fn api_certify_certified_safe_and_crash_mutation_failure() {
+        let web_dir = make_temp_web_dir();
+        let cfg = test_config(web_dir.clone());
+
+        // 1. Certified safe 5-axis program
+        let mill5_src = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/impeller_hub_tube_mill5.cnc"),
+        )
+        .unwrap();
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "source": mill5_src,
+            "controller": "haas_umc750"
+        }))
+        .unwrap();
+        let ok_res = handle_http_request(&make_req("POST", "/api/certify", &ok_body), &cfg);
+        assert_eq!(ok_res.status, 200);
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_res.body).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["status"], "certified");
+        assert!(matches!(
+            ok_json["engine"].as_str(),
+            Some("lean4_kernel" | "wasm_safety_gate")
+        ));
+        assert_eq!(ok_json["flavor"], "mill_5axis");
+        assert!(ok_json["blocks_checked"].as_u64().unwrap_or(0) > 100);
+        assert!(!ok_json["invariants_verified"].as_array().unwrap().is_empty());
+        assert!(ok_json["failures"].as_array().unwrap().is_empty());
+
+        // 2. Crash-injected Haas G53 during active G254 DWO -> structured JSON failure
+        let bad_haas_nc = "%\nO05001\nG53 G00 Z0.\nG254\nG53 G00 Z0.\nG255\nM30\n%\n";
+        let fail_body = serde_json::to_vec(&serde_json::json!({
+            "source": mill5_src,
+            "controller": "haas_umc750",
+            "gcode_override": bad_haas_nc
+        }))
+        .unwrap();
+        let fail_res = handle_http_request(&make_req("POST", "/api/certify", &fail_body), &cfg);
+        assert_eq!(fail_res.status, 200);
+        let fail_json: serde_json::Value = serde_json::from_slice(&fail_res.body).unwrap();
+        assert_eq!(fail_json["ok"], false);
+        assert_eq!(fail_json["status"], "failed");
+        let fails = fail_json["failures"].as_array().unwrap();
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0]["code"], "HAAS_MACHINE_MOVE_DURING_G254_DWO");
+        assert_eq!(fails[0]["line"], 5);
+        assert_eq!(fails[0]["gcode_line"], "G53 G00 Z0.");
+        assert!(!fails[0]["context"].as_array().unwrap().is_empty());
+
+        // 3. Invalid JSON -> 400
+        let bad_req = handle_http_request(&make_req("POST", "/api/certify", b"{bad"), &cfg);
+        assert_eq!(bad_req.status, 400);
 
         let _ = fs::remove_dir_all(&web_dir);
     }

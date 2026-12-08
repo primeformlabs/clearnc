@@ -63,6 +63,9 @@ function summarizeFindings(payload = {}) {
   const gv = payload.gcodeVerification || null;
   const gouges = Array.isArray(gv?.gouges) ? gv.gouges : [];
   const gcIssues = Array.isArray(gv?.issues) ? gv.issues : [];
+  const cert = payload.certification || null;
+  const certFailures = Array.isArray(cert?.failures) ? cert.failures : [];
+  const certFailed = Boolean(cert && cert.status === 'failed');
 
   const errors = diagnostics.filter((d) => d?.severity === 'error');
   const warnings = diagnostics.filter((d) => d?.severity === 'warning');
@@ -92,6 +95,9 @@ function summarizeFindings(payload = {}) {
     gv,
     gouges,
     gcIssues,
+    cert,
+    certFailures,
+    certFailed,
     crashCount,
     gougeCount,
     gcErrorCount,
@@ -106,7 +112,15 @@ function summarizeFindings(payload = {}) {
 export function buildDefaultIssueTitle(payload = {}) {
   const f = summarizeFindings(payload);
   const fileName = payload.fileName || 'program.cnc';
+  const flavor = f.cert?.flavor || payload.flavor || 'mill_3axis';
+  const controller = f.cert?.controller || payload.machineId || payload.controller || payload.machineName || 'default';
   const machine = payload.machineName || payload.machineId || payload.controller || '';
+
+  if (f.certFailed) {
+    const ruleCode = f.certFailures[0]?.code || 'CERTIFICATION_FAILED';
+    const title = `[Certification Failure] ${ruleCode} — ${flavor} / ${controller}`;
+    return title.length > 120 ? `${title.slice(0, 117)}...` : title;
+  }
 
   const parts = [];
   if (f.crashCount > 0) parts.push(`${f.crashCount} crash${f.crashCount === 1 ? '' : 'es'}`);
@@ -198,7 +212,52 @@ export function buildReviewReport(payload = {}) {
   } else {
     lines.push('- **Post-G-Code Verification:** Not run / unavailable');
   }
+  if (f.cert) {
+    const engLabel = f.cert.engine_label || f.cert.engine || 'unknown';
+    const certStatus =
+      f.cert.status === 'certified'
+        ? `CERTIFIED (${engLabel})`
+        : f.cert.status === 'failed'
+          ? `FAILED (${f.certFailures.length || 1} violation(s) via ${engLabel})`
+          : `UNSUPPORTED (${engLabel})`;
+    lines.push(
+      `- **Formal Certification:** ${certStatus} · ${f.cert.sections_checked ?? 0} setup(s) · ${f.cert.blocks_checked ?? 0} block(s)`
+    );
+    if (f.cert.envelope_summary) {
+      lines.push(`- **Safety Envelope:** \`${f.cert.envelope_summary}\``);
+    }
+  }
   lines.push('');
+
+  // Formal Certification Failures & CLI Repro
+  if (f.certFailed && f.certFailures.length > 0) {
+    lines.push('### Formal Certification Violations');
+    for (const fail of f.certFailures) {
+      const setupTxt = fail.setup || 'main';
+      const lineTxt = fail.line > 0 ? `L${fail.line}` : 'Program';
+      lines.push(
+        `- **\`${fail.code || 'SAFETY_VIOLATION'}\`** in \`${setupTxt}\` **${lineTxt}**: ${fail.message || 'Safety invariant violated'}`
+      );
+      if (fail.gcode_line) {
+        lines.push(`  - Offending G-code: \`${fail.gcode_line}\``);
+      }
+      if (Array.isArray(fail.context) && fail.context.length > 0) {
+        const ctxLines = fail.context.map((c) => {
+          const mark = c.is_error ? '>>>' : '   ';
+          const num = String(c.line ?? '').padStart(4, ' ');
+          return `${mark} ${num} | ${c.text ?? ''}`;
+        });
+        lines.push(safeFence(ctxLines.join('\n'), 'gcode'));
+      }
+    }
+    lines.push('');
+    const reproCmd =
+      f.cert?.cli_repro_cmd ||
+      `clearnc certify ${fileName} --controller ${controller || machineId || 'default'}`;
+    lines.push('### CLI Reproduction Command');
+    lines.push(safeFence(reproCmd, 'bash'));
+    lines.push('');
+  }
 
   // User note
   const trimmedNote = String(userNote || '').trim();
@@ -668,6 +727,13 @@ export function renderReviewModalHtml(payload = {}, options = {}) {
     `<span class="cnr-chip">${escapeHtml(fileName)}</span>`,
     `<span class="cnr-chip">${escapeHtml(machineLabel)}</span>`,
   ];
+  if (f.certFailed) {
+    const cnt = f.certFailures.length || 1;
+    chips.push(`<span class="cnr-chip is-error">Certification Failed (${cnt})</span>`);
+  } else if (f.cert?.status === 'certified') {
+    const certTag = f.cert.engine === 'lean4_kernel' ? 'Lean 4 Certified' : 'Safety Gate Certified';
+    chips.push(`<span class="cnr-chip is-ok">${certTag}</span>`);
+  }
   if (f.crashCount > 0) {
     chips.push(`<span class="cnr-chip is-error">${f.crashCount} Crash${f.crashCount === 1 ? '' : 'es'}</span>`);
   }
@@ -678,7 +744,7 @@ export function renderReviewModalHtml(payload = {}, options = {}) {
     chips.push(`<span class="cnr-chip is-error">${f.errors.length} Error${f.errors.length === 1 ? '' : 's'}</span>`);
   } else if (f.warnings.length > 0) {
     chips.push(`<span class="cnr-chip is-warn">${f.warnings.length} Warning${f.warnings.length === 1 ? '' : 's'}</span>`);
-  } else if (f.crashCount === 0 && f.gougeCount === 0) {
+  } else if (f.crashCount === 0 && f.gougeCount === 0 && !f.certFailed) {
     chips.push('<span class="cnr-chip is-ok">0 Errors</span>');
   }
 
@@ -740,7 +806,7 @@ export function renderReviewModalHtml(payload = {}, options = {}) {
   `;
 }
 
-async function copyTextToClipboard(text) {
+export async function copyTextToClipboard(text) {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
       await navigator.clipboard.writeText(text);

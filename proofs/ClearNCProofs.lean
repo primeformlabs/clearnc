@@ -1,3 +1,7 @@
 import ClearNCProofs.Optimizer
 import ClearNCProofs.SafetyGate
+import ClearNCProofs.SafetyGateMill5
+import ClearNCProofs.SafetyGateMillTurn
 import ClearNCProofs.Transforms
+import ClearNCProofs.TurningGeometry
+import ClearNCProofs.MillingGeometry

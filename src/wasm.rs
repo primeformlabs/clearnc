@@ -10,11 +10,13 @@
 //! - `clearnc_validate(ptr: *const u8, len: usize) -> i32`
 //! - `clearnc_compile(ptr: *const u8, len: usize) -> i32`
 //! - `clearnc_simulate(ptr: *const u8, len: usize) -> i32`
+//! - `clearnc_certify(ptr: *const u8, len: usize) -> i32`
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::certify::{certify_program, CertifyExecOptions, CertifyRequest};
 use crate::diagnostics::ValidationReport;
 use crate::expander::EvalVal;
 use crate::motion::{
@@ -224,6 +226,19 @@ pub fn simulate_json(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&resp).map_err(|e| format!("Simulate serialization failed: {e}"))
 }
 
+pub fn certify_json(input: &[u8]) -> Result<Vec<u8>, String> {
+    let req: CertifyRequest =
+        serde_json::from_slice(input).map_err(|e| format!("Invalid certify JSON: {e}"))?;
+    let report = certify_program(
+        &req,
+        &CertifyExecOptions {
+            force_wasm_engine: true,
+            ..Default::default()
+        },
+    );
+    serde_json::to_vec(&report).map_err(|e| format!("Certify serialization failed: {e}"))
+}
+
 #[cfg(target_arch = "wasm32")]
 mod abi {
     use super::*;
@@ -319,6 +334,16 @@ mod abi {
         };
         finish(simulate_json(slice))
     }
+
+    #[no_mangle]
+    pub extern "C" fn clearnc_certify(ptr: *const u8, len: usize) -> i32 {
+        let slice = if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        finish(certify_json(slice))
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +385,13 @@ mod tests {
         assert_eq!(sim_val["ok"], true);
         assert_eq!(sim_val["simulation"]["flavor"], "mill_3axis");
         assert_eq!(sim_val["optimization"]["tool_changes_saved"], 23);
+
+        let cert_val: serde_json::Value = serde_json::from_slice(&certify_json(&c_req).unwrap()).unwrap();
+        assert_eq!(cert_val["ok"], true);
+        assert_eq!(cert_val["status"], "certified");
+        assert_eq!(cert_val["engine"], "wasm_safety_gate");
+        assert_eq!(cert_val["flavor"], "mill_3axis");
+        assert_eq!(cert_val["sections_checked"], 2);
+        assert!(!cert_val["invariants_verified"].as_array().unwrap().is_empty());
     }
 }

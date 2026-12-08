@@ -1,0 +1,1218 @@
+/-
+  ClearNC Formally Verified 5-Axis Milling Safety Gatekeeper ("Proof-Carrying G-Code")
+  ====================================================================================
+  Pure Lean 4 (no Mathlib, zero `sorry`, zero custom axioms, zero `partial`)
+  formalization of 5-axis CNC milling modal safety across:
+    - Fanuc / Mitsubishi ISO (`G68.2` + `G53.1` / `G69`, `G43.4` / `G49`, `G91 G28 Z0.`)
+    - Haas NGC (`G254` / `G255` DWO, `G234` / `G49` TCPC, `G53 G00 Z0.`, `G53`/`G28`/`G52` DWO guard)
+    - Siemens SINUMERIK 840D (`CYCLE800(...)` / `CYCLE800()`, `TRAORI` / `TRAFOOF`, `SUPA G00 Z0.`)
+    - Okuma OSP-M (`CALL OO88`, `G169` / `G170`, `G30 P1`, `G56` / `G53`, `M02`)
+
+  Exact integer arithmetic:
+    - Linear coordinates: `Micron` (1 unit = 0.001 mm)
+    - Rotary angles: `MilliDeg` (1 unit = 0.001 deg)
+
+  Machine-checked soundness theorems (by induction over arbitrary-length programs):
+    1. `mill5_soundness_rotary_index_safety`: Rotary re-orientation (`A`/`B`/`C`) and
+       tilted-plane activation never occur below safe retract clearance unless in
+       continuous TCPC/RTCP cutting (`G01`/`G02`/`G03`); Haas `G254` DWO forbids
+       direct rotary commands.
+    2. `mill5_soundness_clean_tool_change`: Tool change (`M06`) never happens while
+       tilted work plane (`G68.2`/`G254`/`CYCLE800`/`OO88`), RTCP (`G43.4`/`G234`/`TRAORI`/`G169`),
+       `G93` inverse-time feed, or canned cycles are active, and requires machine Z home.
+    3. `mill5_soundness_clean_program_end`: Program end (`M30`/`M02`) never leaves
+       TWP, RTCP, `G93`, canned cycles, or spindle active.
+    4. `mill5_soundness_haas_dwo_safety`: Under Haas NGC, `G53`, `G28`, `G52`, and `G234`
+       are NEVER commanded while `G254` DWO is active.
+    5. `mill5_soundness_travel_bounds`: Every linear (`X`/`Y`/`Z`) and rotary (`A`/`B`/`C`)
+       move stays within configured linear and rotary travel limits.
+    6. `mill5_soundness_rapid_safety`: No `G00` rapid enters the vise/table floor or any
+       3D keep-out box, nor traverses laterally below clearance.
+    7. `mill5_soundness_cutting_modal_safety`: Every cut runs in `G90` absolute mode with
+       active tool-length compensation, running spindle, and explicit `F` under `G93`.
+-/
+
+import ClearNCProofs.SafetyGate
+
+namespace ClearNCProofs.SafetyGateMill5
+
+open ClearNCProofs.SafetyGate
+
+/-! ## 1. Exact Millidegree Units & Rotary Travel Limits -/
+
+/-- Rotary angle unit: 1 MilliDeg = 0.001 deg. -/
+abbrev MilliDeg := Int
+
+/-- Machine rotary axis travel limits in millidegrees. -/
+structure RotaryBounds where
+  aMin : MilliDeg
+  aMax : MilliDeg
+  bMin : MilliDeg
+  bMax : MilliDeg
+  cMin : MilliDeg
+  cMax : MilliDeg
+  deriving Repr, DecidableEq
+
+/-- Mathematical predicate: rotary angles `(a, b, c)` lie within machine rotary limits. -/
+def RotaryBounds.contains (rb : RotaryBounds) (a b c : MilliDeg) : Prop :=
+  rb.aMin ≤ a ∧ a ≤ rb.aMax ∧
+  rb.bMin ≤ b ∧ b ≤ rb.bMax ∧
+  rb.cMin ≤ c ∧ c ≤ rb.cMax
+
+/-- Executable boolean check for rotary axis limits. -/
+def RotaryBounds.containsB (rb : RotaryBounds) (a b c : MilliDeg) : Bool :=
+  decide (rb.aMin ≤ a) && decide (a ≤ rb.aMax) &&
+  decide (rb.bMin ≤ b) && decide (b ≤ rb.bMax) &&
+  decide (rb.cMin ≤ c) && decide (c ≤ rb.cMax)
+
+theorem RotaryBounds.containsB_eq_true_iff (rb : RotaryBounds) (a b c : MilliDeg) :
+    rb.containsB a b c = true ↔ rb.contains a b c := by
+  simp only [RotaryBounds.containsB, RotaryBounds.contains, Bool.and_eq_true,
+             decide_eq_true_eq, and_assoc]
+
+/-! ## 2. 5-Axis Controller Dialects & Block AST -/
+
+/-- Supported 5-axis CNC controller dialect families. -/
+inductive Mill5Dialect where
+  | fanucIso     -- Fanuc 30i / Mitsubishi M80 (`G68.2`/`G69`, `G43.4`/`G49`, `G91 G28 Z0.`)
+  | haasNgc      -- Haas UMC-750/500 NGC (`G254`/`G255`, `G234`/`G49`, `G53 G00 Z0.`)
+  | siemens840d  -- Siemens SINUMERIK 840D (`CYCLE800`, `TRAORI`/`TRAFOOF`, `SUPA G00 Z0.`)
+  | okumaOsp     -- Okuma OSP-M (`CALL OO88`, `G169`/`G170`, `G30 P1`, `M02`)
+  deriving Repr, DecidableEq
+
+/-- Parsed 5-axis NC block in exact integer micron / millidegree units. -/
+structure Mill5Block where
+  lineNo       : Nat
+  gCodes       : List Int := []
+  gSubCodes    : List (Int × Int) := []  -- e.g. `(68, 2)` for G68.2, `(43, 4)` for G43.4
+  mCodes       : List Int := []
+  x            : Option Micron := none
+  y            : Option Micron := none
+  z            : Option Micron := none
+  a            : Option MilliDeg := none
+  b            : Option MilliDeg := none
+  c            : Option MilliDeg := none
+  s            : Option Rpm := none
+  f            : Option Int := none
+  t            : Option Int := none
+  h            : Option Int := none
+  d            : Option Int := none
+  r            : Option Micron := none
+  p            : Option Int := none
+  q            : Option Int := none
+  cycle800On   : Bool := false   -- Siemens `CYCLE800(...)` with transform args
+  cycle800Off  : Bool := false   -- Siemens `CYCLE800()` cancel
+  traoriOn     : Bool := false   -- Siemens `TRAORI` / `TRAORI(1)`
+  trafoof      : Bool := false   -- Siemens `TRAFOOF`
+  supa         : Bool := false   -- Siemens `SUPA` machine-coordinate move
+  oo88On       : Bool := false   -- Okuma `CALL OO88 PX=...`
+  oo88Off      : Bool := false   -- Okuma bare `CALL OO88` cancel
+  siemensCycle : Bool := false   -- Siemens `CYCLE81` / `CYCLE83` / `CYCLE84`
+  deriving Repr, DecidableEq
+
+def Mill5Block.hasG (b : Mill5Block) (code : Int) : Bool :=
+  b.gCodes.contains code
+
+def Mill5Block.hasGSub (b : Mill5Block) (major minor : Int) : Bool :=
+  b.gSubCodes.contains (major, minor)
+
+def Mill5Block.hasM (b : Mill5Block) (code : Int) : Bool :=
+  b.mCodes.contains code
+
+def Mill5Block.isTwpOn (b : Mill5Block) : Bool :=
+  b.hasGSub 68 2 || b.hasG 254 || b.cycle800On || b.oo88On
+
+def Mill5Block.isTwpOff (b : Mill5Block) : Bool :=
+  b.hasG 69 || b.hasG 255 || b.cycle800Off || b.oo88Off
+
+def Mill5Block.isRtcpOn (b : Mill5Block) : Bool :=
+  b.hasGSub 43 4 || b.hasGSub 43 5 || b.hasG 234 || b.traoriOn || b.hasG 169
+
+def Mill5Block.isRtcpOff (b : Mill5Block) : Bool :=
+  b.hasG 49 || b.trafoof || b.hasG 170
+
+def Mill5Block.isMachineCoordMove (d : Mill5Dialect) (b : Mill5Block) : Bool :=
+  b.hasG 28 || (d != .okumaOsp && b.hasG 53) || b.supa || (d == .okumaOsp && b.hasG 30)
+
+def Mill5Block.isZHomeRetract (d : Mill5Dialect) (b : Mill5Block) : Bool :=
+  (b.hasG 28 && b.z.isSome) ||
+  (d != .okumaOsp && b.hasG 53 && b.z.isSome) ||
+  (b.supa && b.z.isSome) ||
+  (d == .okumaOsp && b.hasG 30)
+
+def Mill5Block.isCannedCycle (b : Mill5Block) : Bool :=
+  b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 84 || b.hasG 284 || b.hasG 274
+
+def Mill5Block.isProgramEnd (d : Mill5Dialect) (b : Mill5Block) : Bool :=
+  b.hasM 30 || (d == .okumaOsp && b.hasM 2)
+
+def Mill5Block.hasLinearAxis (b : Mill5Block) : Bool :=
+  b.x.isSome || b.y.isSome || b.z.isSome
+
+def Mill5Block.hasLateralAxis (b : Mill5Block) : Bool :=
+  b.x.isSome || b.y.isSome
+
+def Mill5Block.hasRotaryAxis (b : Mill5Block) : Bool :=
+  b.a.isSome || b.b.isSome || b.c.isSome
+
+def Mill5Block.isMotionBlock (d : Mill5Dialect) (b : Mill5Block) : Bool :=
+  !b.isMachineCoordMove d && !b.isTwpOn && !b.isTwpOff &&
+  !b.hasM 6 && !b.isProgramEnd d && !b.hasGSub 53 1 &&
+  (b.hasLinearAxis || b.hasRotaryAxis || b.isCannedCycle || b.siemensCycle)
+
+/-! ## 3. 5-Axis Violation Diagnostics -/
+
+inductive Mill5ViolationKind where
+  | rotaryIndexWithoutRetract
+  | rotaryLimitExceeded
+  | linearTravelExceeded
+  | twpActiveAtToolChange
+  | rtcpActiveAtToolChange
+  | g93ActiveAtToolChange
+  | cannedCycleActiveAtToolChange
+  | toolChangeWithoutZHome
+  | twpActiveAtProgramEnd
+  | rtcpActiveAtProgramEnd
+  | g93ActiveAtProgramEnd
+  | cannedCycleActiveAtEnd
+  | spindleRunningAtProgramEnd
+  | haasMachineMoveDuringDwo
+  | haasRotaryDuringDwo
+  | twpRtcpConflict
+  | rapidIntoViseFloor
+  | rapidIntoKeepOut (boxName : String)
+  | rapidLateralBelowClearance
+  | rtcpRapidBelowClearance
+  | cuttingInIncrementalG91
+  | cuttingWithoutTlc
+  | cuttingWithSpindleStopped
+  | g93MissingFeed
+  | missingProgramEnd
+  deriving Repr, DecidableEq
+
+structure Mill5Violation where
+  lineNo : Nat
+  kind   : Mill5ViolationKind
+  detail : String
+  deriving Repr, DecidableEq
+
+inductive Mill5CheckResult where
+  | accept (blocksChecked : Nat)
+  | reject (violation : Mill5Violation)
+  deriving Repr, DecidableEq
+
+/-! ## 4. 5-Axis Configuration, Modal State & Operational Semantics -/
+
+structure Mill5Config where
+  dialect       : Mill5Dialect := .fanucIso
+  bounds        : AxisBounds :=
+    { xMin := -2000000, xMax := 2000000
+      yMin := -2000000, yMax := 2000000
+      zMin := -1000000, zMax := 1000000 }
+  rotBounds     : RotaryBounds :=
+    { aMin := -120000, aMax := 120000
+      bMin := -120000, bMax := 120000
+      cMin := -360000, cMax := 360000 }
+  retractZ      : Micron := 30000      -- 30.0 mm
+  clearanceZ    : Micron := 2000       --  2.0 mm
+  safeRotaryZ   : Micron := 15000      -- 15.0 mm (safe Z if not at machine Z home)
+  plungeMarginZ : Micron := 500        --  0.5 mm (helix entry lead-in margin)
+  viseFloorZ    : Micron := -100000    -- -100.0 mm global table/vise floor
+  keepOuts      : List KeepOutBox := []
+  deriving Repr, DecidableEq
+
+def defaultMill5Config : Mill5Config := {}
+
+structure Mill5State where
+  motion       : MotionMode := .none
+  isAbsolute   : Bool := true
+  spindleOn    : Bool := false
+  spindleRpm   : Rpm := 0
+  tlcActive    : Bool := false
+  twpActive    : Bool := false
+  rtcpActive   : Bool := false
+  g93Active    : Bool := false
+  cannedActive : Bool := false
+  zAtHome      : Bool := false
+  workOffset   : WorkOffset := .none
+  curX         : Micron := 0
+  curY         : Micron := 0
+  curZ         : Micron := 0
+  curA         : MilliDeg := 0
+  curB         : MilliDeg := 0
+  curC         : MilliDeg := 0
+  programEnded : Bool := false
+  deriving Repr, DecidableEq
+
+def initMill5State : Mill5State := {}
+
+/-- Update modal motion mode from a 5-axis block. -/
+def updateMill5Motion (cur : MotionMode) (b : Mill5Block) : MotionMode :=
+  if b.hasG 80 then .cannedOff
+  else if b.hasG 0 then .rapid
+  else if b.hasG 1 then .linear
+  else if b.hasG 2 then .arcCW
+  else if b.hasG 3 then .arcCCW
+  else cur
+
+/-- Update work coordinate offset from a 5-axis block. -/
+def updateMill5WorkOffset (cur : WorkOffset) (b : Mill5Block) : WorkOffset :=
+  if b.hasG 54 then .g54
+  else if b.hasG 55 then .g55
+  else if b.hasG 56 then .g56
+  else if b.hasG 57 then .g57
+  else if b.hasG 58 then .g58
+  else if b.hasG 59 then .g59
+  else cur
+
+/-- Independent single-block operational semantics for 5-axis milling controllers. -/
+def stepMill5 (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) : Mill5State :=
+  let d := cfg.dialect
+  let nextAbs :=
+    if b.hasG 90 then true
+    else if b.hasG 91 then false
+    else st.isAbsolute
+  let nextG93 :=
+    if b.hasG 93 then true
+    else if b.hasG 94 then false
+    else st.g93Active
+  let nextWO := updateMill5WorkOffset st.workOffset b
+  let nextEnded := st.programEnded || b.isProgramEnd d
+
+  -- Spindle updates (`M06` and Haas `M88`/`M89` stop spindle)
+  let haasTscStop := d == .haasNgc && (b.hasM 88 || b.hasM 89)
+  let (nextSpindleOn, nextRpm) :=
+    if b.hasM 5 || b.hasM 6 || haasTscStop then
+      (false, 0)
+    else if b.hasM 3 || b.hasM 4 then
+      (true, b.s.getD st.spindleRpm)
+    else
+      (st.spindleOn, b.s.getD st.spindleRpm)
+
+  -- TWP updates (`G68.2`/`G254`/`CYCLE800(...)`/`OO88` on; `G69`/`G255`/`CYCLE800()`/`OO88` off)
+  let nextTwp :=
+    if b.isTwpOff then false
+    else if b.isTwpOn then true
+    else st.twpActive
+
+  -- RTCP updates (`G43.4`/`G43.5`/`G234`/`TRAORI`/`G169` on; `G49`/`TRAFOOF`/`G170` off)
+  let nextRtcp :=
+    if b.isRtcpOff then false
+    else if b.isRtcpOn then true
+    else st.rtcpActive
+
+  -- Tool-length compensation updates (`G43`/`G234`/`G43.4`/`D>0`/`G56` on; `G49`/`D0`/`M06`/Okuma `G53` off)
+  let dActivatesTlc := match b.d with | some k => decide (k > 0) | none => false
+  let dCancelsTlc := b.d == some 0
+  let okumaTlcCancel := d == .okumaOsp && b.hasG 53
+  let okumaTlcOn := d == .okumaOsp && b.hasG 56
+  let isoG43On := b.hasG 43 && !b.hasGSub 43 4 && !b.hasGSub 43 5
+  let nextTlc :=
+    if b.hasM 6 || b.hasG 49 || b.hasG 170 || dCancelsTlc || okumaTlcCancel then false
+    else if b.isRtcpOn || isoG43On || dActivatesTlc || okumaTlcOn then true
+    else st.tlcActive
+
+  -- Canned cycle updates
+  let nextCanned :=
+    if b.hasG 80 || b.hasM 6 then false
+    else if b.isCannedCycle then true
+    else st.cannedActive
+
+  -- Motion mode
+  let nextMotion :=
+    if b.hasM 6 then .none
+    else if b.isMachineCoordMove d then st.motion
+    else updateMill5Motion st.motion b
+
+  -- Position & Z-home state
+  let isHome := b.isMachineCoordMove d
+  let isZHome := b.isZHomeRetract d
+  let (nextX, nextY, nextZ, nextA, nextB, nextC, nextZAtHome) :=
+    if isHome then
+      if isZHome then
+        (st.curX, st.curY, cfg.retractZ, st.curA, st.curB, st.curC, true)
+      else
+        (st.curX, st.curY, st.curZ, st.curA, st.curB, st.curC, st.zAtHome)
+    else if b.hasM 6 || b.isProgramEnd d then
+      (st.curX, st.curY, st.curZ, st.curA, st.curB, st.curC, st.zAtHome)
+    else if b.isTwpOn then
+      let na := b.a.getD st.curA
+      let nb := b.b.getD st.curB
+      let nc := b.c.getD st.curC
+      (st.curX, st.curY, cfg.retractZ, na, nb, nc, st.zAtHome)
+    else if b.isTwpOff then
+      (st.curX, st.curY, st.curZ, st.curA, st.curB, st.curC, st.zAtHome)
+    else if b.isCannedCycle || (st.cannedActive && !b.hasG 80 && b.hasLateralAxis) then
+      let nx := b.x.getD st.curX
+      let ny := b.y.getD st.curY
+      let nz := b.r.getD st.curZ
+      (nx, ny, nz, st.curA, st.curB, st.curC, false)
+    else if b.siemensCycle then
+      (st.curX, st.curY, st.curZ, st.curA, st.curB, st.curC, false)
+    else if b.hasLinearAxis || b.hasRotaryAxis then
+      let nx := b.x.getD st.curX
+      let ny := b.y.getD st.curY
+      let nz := b.z.getD st.curZ
+      let na := b.a.getD st.curA
+      let nb := b.b.getD st.curB
+      let nc := b.c.getD st.curC
+      let zHome' := if b.z.isSome then false else st.zAtHome
+      (nx, ny, nz, na, nb, nc, zHome')
+    else
+      (st.curX, st.curY, st.curZ, st.curA, st.curB, st.curC, st.zAtHome)
+
+  { motion       := nextMotion
+    isAbsolute   := nextAbs
+    spindleOn    := nextSpindleOn
+    spindleRpm   := nextRpm
+    tlcActive    := nextTlc
+    twpActive    := nextTwp
+    rtcpActive   := nextRtcp
+    g93Active    := nextG93
+    cannedActive := nextCanned
+    zAtHome      := nextZAtHome
+    workOffset   := nextWO
+    curX         := nextX
+    curY         := nextY
+    curZ         := nextZ
+    curA         := nextA
+    curB         := nextB
+    curC         := nextC
+    programEnded := nextEnded }
+
+/-- Trace record for one executed 5-axis block. -/
+structure Mill5StepRecord where
+  block : Mill5Block
+  pre   : Mill5State
+  post  : Mill5State
+  deriving Repr, DecidableEq
+
+/-- Execute a 5-axis program from state `st` and collect all step records. -/
+def execMill5Trace (cfg : Mill5Config) (st : Mill5State) : List Mill5Block → List Mill5StepRecord
+  | [] => []
+  | b :: bs =>
+    let st' := stepMill5 cfg st b
+    { block := b, pre := st, post := st' } :: execMill5Trace cfg st' bs
+
+/-- Final controller state after executing a 5-axis program. -/
+def execMill5State (cfg : Mill5Config) (st : Mill5State) : List Mill5Block → Mill5State
+  | [] => st
+  | b :: bs => execMill5State cfg (stepMill5 cfg st b) bs
+
+/-! ## 5. Independent Mathematical Safety Specifications (`Prop`) -/
+
+/-- Safe Z retract predicate for rotary indexing and TWP activation. -/
+def Mill5SafeRetract (cfg : Mill5Config) (st : Mill5State) : Prop :=
+  st.zAtHome = true ∨ st.curZ ≥ cfg.safeRotaryZ
+
+/-- Specification 1: Rotary indexing & TWP activation safety. -/
+def Mill5RotaryIndexSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  let b := r.block
+  let pre := r.pre
+  let nextMotion := updateMill5Motion pre.motion b
+  let nextZ := b.z.getD pre.curZ
+  let nextA := b.a.getD pre.curA
+  let nextB := b.b.getD pre.curB
+  let nextC := b.c.getD pre.curC
+  (b.isTwpOn = true →
+    Mill5SafeRetract cfg pre ∧
+    pre.rtcpActive = false ∧
+    cfg.rotBounds.contains nextA nextB nextC) ∧
+  (b.isRtcpOn = true → pre.twpActive = false) ∧
+  (b.isMotionBlock cfg.dialect = true → b.hasRotaryAxis = true →
+    cfg.rotBounds.contains nextA nextB nextC ∧
+    (pre.rtcpActive = false →
+      Mill5SafeRetract cfg pre ∧
+      (cfg.dialect = .haasNgc → pre.twpActive = false)) ∧
+    (pre.rtcpActive = true → nextMotion = .rapid →
+      Mill5SafeRetract cfg pre ∧ nextZ ≥ cfg.clearanceZ))
+
+/-- Specification 2: Clean tool change (`M06`) — no leaked TWP, RTCP, G93, or canned cycle. -/
+def Mill5ToolChangeClean (r : Mill5StepRecord) : Prop :=
+  r.block.hasM 6 = true →
+    r.pre.twpActive = false ∧
+    r.pre.rtcpActive = false ∧
+    r.pre.g93Active = false ∧
+    r.pre.cannedActive = false ∧
+    r.pre.zAtHome = true
+
+/-- Specification 3: Clean program end (`M30`/`M02`). -/
+def Mill5ProgramEndClean (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  r.block.isProgramEnd cfg.dialect = true →
+    r.pre.twpActive = false ∧
+    r.pre.rtcpActive = false ∧
+    r.pre.g93Active = false ∧
+    r.pre.cannedActive = false ∧
+    r.pre.spindleOn = false
+
+/-- Specification 4: Haas NGC `G254` DWO safety — `G53`, `G28`, `G52`, `G234` forbidden under DWO. -/
+def Mill5HaasDwoSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  cfg.dialect = .haasNgc → r.pre.twpActive = true →
+    r.block.hasG 53 = false ∧
+    r.block.hasG 28 = false ∧
+    r.block.hasG 52 = false ∧
+    r.block.isRtcpOn = false
+
+/-- Specification 5: Linear & rotary axis travel limits on every motion block. -/
+def Mill5TravelBoundsSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  let b := r.block
+  let pre := r.pre
+  let nextX := b.x.getD pre.curX
+  let nextY := b.y.getD pre.curY
+  let nextZ := b.z.getD pre.curZ
+  let nextA := b.a.getD pre.curA
+  let nextB := b.b.getD pre.curB
+  let nextC := b.c.getD pre.curC
+  b.isMotionBlock cfg.dialect = true →
+    cfg.bounds.contains nextX nextY nextZ ∧
+    cfg.rotBounds.contains nextA nextB nextC
+
+/-- Specification 6: Rapid (`G00`) collision & clearance safety. -/
+def Mill5RapidSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  let b := r.block
+  let pre := r.pre
+  let nextMotion := updateMill5Motion pre.motion b
+  let nextX := b.x.getD pre.curX
+  let nextY := b.y.getD pre.curY
+  let nextZ := b.z.getD pre.curZ
+  b.isMotionBlock cfg.dialect = true →
+  b.hasLinearAxis = true →
+  b.isCannedCycle = false →
+  b.siemensCycle = false →
+  (pre.cannedActive && !b.hasG 80 && b.hasLateralAxis) = false →
+  nextMotion = .rapid →
+    (pre.twpActive = false →
+      nextZ > cfg.viseFloorZ ∧
+      outsideAllKeepOuts cfg.keepOuts nextX nextY nextZ) ∧
+    (b.hasLateralAxis = true → pre.zAtHome = false →
+      pre.curZ ≥ cfg.clearanceZ - cfg.plungeMarginZ ∨ nextZ ≥ cfg.clearanceZ)
+
+/-- Specification 7: Cutting modal safety (`G90`, active TLO/RTCP, spinning spindle, `G93` F word). -/
+def Mill5CuttingModalSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  let b := r.block
+  let pre := r.pre
+  let nextMotion := updateMill5Motion pre.motion b
+  let nextAbs := if b.hasG 90 then true else if b.hasG 91 then false else pre.isAbsolute
+  let isContCut :=
+    nextMotion = .linear ∨ nextMotion = .arcCW ∨ nextMotion = .arcCCW
+  let isCutBlock :=
+    b.isMotionBlock cfg.dialect = true ∧
+    (b.isCannedCycle = true ∨ b.siemensCycle = true ∨
+      (pre.cannedActive = true ∧ b.hasG 80 = false ∧ b.hasLateralAxis = true) ∨
+      (isContCut ∧ (b.hasLinearAxis = true ∨ b.hasRotaryAxis = true)))
+  isCutBlock →
+    nextAbs = true ∧
+    r.post.tlcActive = true ∧
+    r.post.spindleOn = true ∧
+    (pre.g93Active = true → isContCut → b.f.isSome = true)
+
+/-- Combined per-step 5-axis safety invariant. -/
+def Mill5StepSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  Mill5RotaryIndexSafe cfg r ∧
+  Mill5ToolChangeClean r ∧
+  Mill5ProgramEndClean cfg r ∧
+  Mill5HaasDwoSafe cfg r ∧
+  Mill5TravelBoundsSafe cfg r ∧
+  Mill5RapidSafe cfg r ∧
+  Mill5CuttingModalSafe cfg r
+
+/-! ## 6. Executable 5-Axis Safety Checker -/
+
+/-- Guard helper for 5-axis safety checks. -/
+def require5 (cond : Bool) (v : Mill5Violation) : Except Mill5Violation Unit :=
+  if cond then .ok () else .error v
+
+private theorem bind_require5_ok {α : Type} {c : Bool} {v : Mill5Violation}
+    {k : Unit → Except Mill5Violation α} {res : α}
+    (h : (require5 c v >>= k) = .ok res) :
+    c = true ∧ k () = .ok res := by
+  cases c with
+  | false => simp [require5, Bind.bind, Except.bind] at h
+  | true =>
+    simp [require5, Bind.bind, Except.bind] at h
+    exact ⟨rfl, h⟩
+
+private theorem bind_unit5_ok {α : Type} {m : Except Mill5Violation Unit}
+    {k : Unit → Except Mill5Violation α} {res : α}
+    (h : (m >>= k) = .ok res) :
+    m = .ok () ∧ k () = .ok res := by
+  cases m with
+  | error e => simp [Bind.bind, Except.bind] at h
+  | ok u => cases u; simp [Bind.bind, Except.bind] at h; exact ⟨rfl, h⟩
+
+def guardMill5HaasDwo (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if cfg.dialect == .haasNgc && st.twpActive then
+    require5 (!b.hasG 53 && !b.hasG 28 && !b.hasG 52)
+      { lineNo := b.lineNo, kind := .haasMachineMoveDuringDwo
+        detail := "Haas NGC forbids G53/G28/G52 machine-coordinate moves while G254 DWO is active." }
+    require5 (!b.isRtcpOn)
+      { lineNo := b.lineNo, kind := .twpRtcpConflict
+        detail := "Haas G234 TCPC cannot be activated while G254 DWO is still active (emit G255 first)." }
+
+def guardMill5TwpOn (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextA := b.a.getD st.curA
+  let nextB := b.b.getD st.curB
+  let nextC := b.c.getD st.curC
+  let safeRetractB := st.zAtHome || decide (st.curZ ≥ cfg.safeRotaryZ)
+  if b.isTwpOn then
+    require5 safeRetractB
+      { lineNo := b.lineNo, kind := .rotaryIndexWithoutRetract
+        detail := "Tilted work plane activated without safe Z retract clearance." }
+    require5 (!st.rtcpActive)
+      { lineNo := b.lineNo, kind := .twpRtcpConflict
+        detail := "Tilted work plane cannot be activated while RTCP/TCPC is still active." }
+    require5 (cfg.rotBounds.containsB nextA nextB nextC)
+      { lineNo := b.lineNo, kind := .rotaryLimitExceeded
+        detail := s!"Tilted work plane rotary angles (A={nextA}mdeg, B={nextB}mdeg, C={nextC}mdeg) exceed machine rotary limits." }
+
+def guardMill5RtcpOn (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if b.isRtcpOn then
+    require5 (!st.twpActive)
+      { lineNo := b.lineNo, kind := .twpRtcpConflict
+        detail := "5-axis RTCP/TCPC cannot be activated while a tilted work plane is still active." }
+
+def guardMill5ToolChange (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if b.hasM 6 then
+    require5 (!st.twpActive)
+      { lineNo := b.lineNo, kind := .twpActiveAtToolChange
+        detail := "Tool change M06 commanded while tilted work plane (G68.2/G254/CYCLE800/OO88) is still active." }
+    require5 (!st.rtcpActive)
+      { lineNo := b.lineNo, kind := .rtcpActiveAtToolChange
+        detail := "Tool change M06 commanded while 5-axis RTCP/TCPC (G43.4/G234/TRAORI/G169) is still active." }
+    require5 (!st.g93Active)
+      { lineNo := b.lineNo, kind := .g93ActiveAtToolChange
+        detail := "Tool change M06 commanded while G93 inverse-time feed is still active." }
+    require5 (!st.cannedActive)
+      { lineNo := b.lineNo, kind := .cannedCycleActiveAtToolChange
+        detail := "Tool change M06 commanded while a canned cycle is still active (missing G80)." }
+    require5 st.zAtHome
+      { lineNo := b.lineNo, kind := .toolChangeWithoutZHome
+        detail := "Tool change M06 commanded without prior machine Z-home retract." }
+
+def guardMill5ProgramEnd (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if b.isProgramEnd cfg.dialect then
+    require5 (!st.twpActive)
+      { lineNo := b.lineNo, kind := .twpActiveAtProgramEnd
+        detail := "Program ended while tilted work plane (G68.2/G254/CYCLE800/OO88) is still active." }
+    require5 (!st.rtcpActive)
+      { lineNo := b.lineNo, kind := .rtcpActiveAtProgramEnd
+        detail := "Program ended while 5-axis RTCP/TCPC (G43.4/G234/TRAORI/G169) is still active." }
+    require5 (!st.g93Active)
+      { lineNo := b.lineNo, kind := .g93ActiveAtProgramEnd
+        detail := "Program ended while G93 inverse-time feed is still active (missing G94)." }
+    require5 (!st.cannedActive)
+      { lineNo := b.lineNo, kind := .cannedCycleActiveAtEnd
+        detail := "Program ended while a canned cycle is still active (missing G80)." }
+    require5 (!st.spindleOn)
+      { lineNo := b.lineNo, kind := .spindleRunningAtProgramEnd
+        detail := "Program ended with spindle still running (missing M05)." }
+
+def guardMill5Travel (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if b.isMotionBlock cfg.dialect then
+    let nextX := b.x.getD st.curX
+    let nextY := b.y.getD st.curY
+    let nextZ := b.z.getD st.curZ
+    let nextA := b.a.getD st.curA
+    let nextB := b.b.getD st.curB
+    let nextC := b.c.getD st.curC
+    require5 (cfg.bounds.containsB nextX nextY nextZ)
+      { lineNo := b.lineNo, kind := .linearTravelExceeded
+        detail := s!"5-axis linear target (X={nextX}um, Y={nextY}um, Z={nextZ}um) exceeds machine travel bounds." }
+    require5 (cfg.rotBounds.containsB nextA nextB nextC)
+      { lineNo := b.lineNo, kind := .rotaryLimitExceeded
+        detail := s!"5-axis rotary target (A={nextA}mdeg, B={nextB}mdeg, C={nextC}mdeg) exceeds machine rotary limits." }
+
+def guardMill5RotaryMotion (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  if b.isMotionBlock cfg.dialect && b.hasRotaryAxis then
+    let nextMotion := updateMill5Motion st.motion b
+    let nextZ := b.z.getD st.curZ
+    let nextA := b.a.getD st.curA
+    let nextB := b.b.getD st.curB
+    let nextC := b.c.getD st.curC
+    let safeRetractB := st.zAtHome || decide (st.curZ ≥ cfg.safeRotaryZ)
+    if !st.rtcpActive then
+      require5 safeRetractB
+        { lineNo := b.lineNo, kind := .rotaryIndexWithoutRetract
+          detail := s!"Rotary indexing (A={nextA}mdeg, B={nextB}mdeg, C={nextC}mdeg) below safe Z retract (curZ={st.curZ}um < safeRotaryZ={cfg.safeRotaryZ}um)." }
+      if cfg.dialect == .haasNgc then
+        require5 (!st.twpActive)
+          { lineNo := b.lineNo, kind := .haasRotaryDuringDwo
+            detail := "Direct rotary axis command forbidden while Haas G254 DWO is active (emit G255 first)." }
+    else if nextMotion == .rapid then
+      require5 safeRetractB
+        { lineNo := b.lineNo, kind := .rotaryIndexWithoutRetract
+          detail := "5-axis RTCP rapid rotary re-orientation must start from safe Z retract." }
+      require5 (decide (nextZ ≥ cfg.clearanceZ))
+        { lineNo := b.lineNo, kind := .rtcpRapidBelowClearance
+          detail := s!"5-axis RTCP rapid approach Z={nextZ}um plunges below clearanceZ={cfg.clearanceZ}um." }
+
+def guardMill5RapidGlobal (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextMotion := updateMill5Motion st.motion b
+  let isModalCannedCont := st.cannedActive && !b.hasG 80 && b.hasLateralAxis
+  if b.isMotionBlock cfg.dialect && b.hasLinearAxis && !b.isCannedCycle &&
+     !b.siemensCycle && !isModalCannedCont && nextMotion == .rapid && !st.twpActive then
+    let nextX := b.x.getD st.curX
+    let nextY := b.y.getD st.curY
+    let nextZ := b.z.getD st.curZ
+    require5 (decide (nextZ > cfg.viseFloorZ))
+      { lineNo := b.lineNo, kind := .rapidIntoViseFloor
+        detail := s!"Rapid G00 target Z={nextZ}um enters vise/table floor (Z <= {cfg.viseFloorZ}um)." }
+    match findKeepOutCollision cfg.keepOuts nextX nextY nextZ with
+    | some boxName =>
+      throw { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName
+              detail := s!"Rapid G00 enters keep-out box '{boxName}' at ({nextX}um, {nextY}um, {nextZ}um)." }
+    | none => pure ()
+
+def guardMill5RapidLateral (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextMotion := updateMill5Motion st.motion b
+  let isModalCannedCont := st.cannedActive && !b.hasG 80 && b.hasLateralAxis
+  if b.isMotionBlock cfg.dialect && b.hasLinearAxis && !b.isCannedCycle &&
+     !b.siemensCycle && !isModalCannedCont && nextMotion == .rapid &&
+     b.hasLateralAxis && !st.zAtHome then
+    let nextZ := b.z.getD st.curZ
+    require5 (decide (st.curZ ≥ cfg.clearanceZ - cfg.plungeMarginZ) || decide (nextZ ≥ cfg.clearanceZ))
+      { lineNo := b.lineNo, kind := .rapidLateralBelowClearance
+        detail := s!"Lateral rapid G00 at curZ={st.curZ}um -> nextZ={nextZ}um below clearance ({cfg.clearanceZ}um)." }
+
+def guardMill5Cutting (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextMotion := updateMill5Motion st.motion b
+  let nextAbs := if b.hasG 90 then true else if b.hasG 91 then false else st.isAbsolute
+  let st' := stepMill5 cfg st b
+  let isModalCannedCont := st.cannedActive && !b.hasG 80 && b.hasLateralAxis
+  let isContCutB :=
+    nextMotion == .linear || nextMotion == .arcCW || nextMotion == .arcCCW
+  let isCutBlockB :=
+    b.isMotionBlock cfg.dialect &&
+    (b.isCannedCycle || b.siemensCycle || isModalCannedCont ||
+      (isContCutB && (b.hasLinearAxis || b.hasRotaryAxis)))
+  if isCutBlockB then
+    require5 nextAbs
+      { lineNo := b.lineNo, kind := .cuttingInIncrementalG91
+        detail := "5-axis cutting move commanded in G91 incremental mode instead of G90 absolute." }
+    require5 st'.tlcActive
+      { lineNo := b.lineNo, kind := .cuttingWithoutTlc
+        detail := "5-axis cutting move commanded without active tool-length compensation (G43/G43.4/G234/D1/G56)." }
+    require5 st'.spindleOn
+      { lineNo := b.lineNo, kind := .cuttingWithSpindleStopped
+        detail := "5-axis cutting move commanded while spindle is stopped." }
+    if st.g93Active && isContCutB then
+      require5 b.f.isSome
+        { lineNo := b.lineNo, kind := .g93MissingFeed
+          detail := "G93 inverse-time feed cutting move is missing a required non-modal F word." }
+
+/-- Check one 5-axis block against all safety invariants using sequential non-shadowed guards. -/
+def checkMill5Block (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Mill5State := do
+  guardMill5HaasDwo cfg st b
+  guardMill5TwpOn cfg st b
+  guardMill5RtcpOn st b
+  guardMill5ToolChange st b
+  guardMill5ProgramEnd cfg st b
+  guardMill5Travel cfg st b
+  guardMill5RotaryMotion cfg st b
+  guardMill5RapidGlobal cfg st b
+  guardMill5RapidLateral cfg st b
+  guardMill5Cutting cfg st b
+  pure (stepMill5 cfg st b)
+
+def checkMill5Blocks (cfg : Mill5Config) (st : Mill5State) :
+    List Mill5Block → Except Mill5Violation Mill5State
+  | [] => .ok st
+  | b :: bs => do
+    let st' ← checkMill5Block cfg st b
+    checkMill5Blocks cfg st' bs
+
+def checkMill5Program (cfg : Mill5Config) (prog : List Mill5Block) : Mill5CheckResult :=
+  match checkMill5Blocks cfg initMill5State prog with
+  | .error v => .reject v
+  | .ok finalSt =>
+    if !finalSt.programEnded then
+      .reject { lineNo := match prog.getLast? with | some b => b.lineNo | none => 1
+                kind := .missingProgramEnd
+                detail := "5-axis program does not contain a terminating M30 (or Okuma M02) block." }
+    else
+      .accept prog.length
+
+/-! ## 7. Machine-Checked Soundness Proofs -/
+
+private theorem require5_eq_ok {c : Bool} {v : Mill5Violation}
+    (h : require5 c v = .ok ()) : c = true := by
+  cases c with
+  | false => simp [require5] at h
+  | true => rfl
+
+private theorem guardMill5HaasDwo_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5HaasDwo cfg st b = .ok ()) :
+    Mill5HaasDwoSafe cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  dsimp only [Mill5HaasDwoSafe]
+  intro hd htwp
+  unfold guardMill5HaasDwo at hok
+  have hc : (cfg.dialect == .haasNgc && st.twpActive) = true := by simp [hd, htwp]
+  simp only [hc, ↓reduceIte] at hok
+  have ⟨hg1, hok1⟩ := bind_require5_ok hok
+  have hg2 := require5_eq_ok hok1
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hg1 hg2
+  exact ⟨hg1.1.1, hg1.1.2, hg1.2, hg2⟩
+
+private theorem guardMill5TwpOn_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5TwpOn cfg st b = .ok ()) :
+    b.isTwpOn = true →
+      Mill5SafeRetract cfg st ∧ st.rtcpActive = false ∧
+      cfg.rotBounds.contains (b.a.getD st.curA) (b.b.getD st.curB) (b.c.getD st.curC) := by
+  intro htw
+  unfold guardMill5TwpOn at hok
+  simp only [htw, ↓reduceIte] at hok
+  have ⟨hg1, h1⟩ := bind_require5_ok hok
+  have ⟨hg2, h2⟩ := bind_require5_ok h1
+  have hg3 := require5_eq_ok h2
+  simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hg1 hg2
+  exact ⟨hg1, hg2, (RotaryBounds.containsB_eq_true_iff _ _ _ _).mp hg3⟩
+
+private theorem guardMill5RtcpOn_sound (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5RtcpOn st b = .ok ()) :
+    b.isRtcpOn = true → st.twpActive = false := by
+  intro hrt
+  unfold guardMill5RtcpOn at hok
+  simp only [hrt, ↓reduceIte] at hok
+  have hg1 := require5_eq_ok hok
+  simp only [Bool.not_eq_true'] at hg1
+  exact hg1
+
+private theorem guardMill5ToolChange_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5ToolChange st b = .ok ()) :
+    Mill5ToolChangeClean { block := b, pre := st, post := stepMill5 cfg st b } := by
+  intro hm6
+  unfold guardMill5ToolChange at hok
+  simp only [hm6, ↓reduceIte] at hok
+  have ⟨hg1, h1⟩ := bind_require5_ok hok
+  have ⟨hg2, h2⟩ := bind_require5_ok h1
+  have ⟨hg3, h3⟩ := bind_require5_ok h2
+  have ⟨hg4, h4⟩ := bind_require5_ok h3
+  have hg5 := require5_eq_ok h4
+  simp only [Bool.not_eq_true'] at hg1 hg2 hg3 hg4
+  exact ⟨hg1, hg2, hg3, hg4, hg5⟩
+
+private theorem guardMill5ProgramEnd_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5ProgramEnd cfg st b = .ok ()) :
+    Mill5ProgramEndClean cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  intro hend
+  unfold guardMill5ProgramEnd at hok
+  simp only [hend, ↓reduceIte] at hok
+  have ⟨hg1, h1⟩ := bind_require5_ok hok
+  have ⟨hg2, h2⟩ := bind_require5_ok h1
+  have ⟨hg3, h3⟩ := bind_require5_ok h2
+  have ⟨hg4, h4⟩ := bind_require5_ok h3
+  have hg5 := require5_eq_ok h4
+  simp only [Bool.not_eq_true'] at hg1 hg2 hg3 hg4 hg5
+  exact ⟨hg1, hg2, hg3, hg4, hg5⟩
+
+private theorem guardMill5Travel_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5Travel cfg st b = .ok ()) :
+    Mill5TravelBoundsSafe cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  intro hmot
+  unfold guardMill5Travel at hok
+  simp only [hmot, ↓reduceIte] at hok
+  have ⟨hg1, h1⟩ := bind_require5_ok hok
+  have hg2 := require5_eq_ok h1
+  exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp hg1,
+         (RotaryBounds.containsB_eq_true_iff _ _ _ _).mp hg2⟩
+
+private theorem guardMill5RotaryMotion_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5RotaryMotion cfg st b = .ok ()) :
+    b.isMotionBlock cfg.dialect = true → b.hasRotaryAxis = true →
+      (st.rtcpActive = false →
+        Mill5SafeRetract cfg st ∧ (cfg.dialect = .haasNgc → st.twpActive = false)) ∧
+      (st.rtcpActive = true → updateMill5Motion st.motion b = .rapid →
+        Mill5SafeRetract cfg st ∧ b.z.getD st.curZ ≥ cfg.clearanceZ) := by
+  intro hmot hrot
+  unfold guardMill5RotaryMotion at hok
+  have hc : (b.isMotionBlock cfg.dialect && b.hasRotaryAxis) = true := by simp [hmot, hrot]
+  simp only [hc, ↓reduceIte] at hok
+  constructor
+  · intro hrtF
+    have hnt : (!st.rtcpActive) = true := by simp [hrtF]
+    simp only [hnt, ↓reduceIte] at hok
+    have ⟨hg1, h1⟩ := bind_require5_ok hok
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hg1
+    refine ⟨hg1, fun hd => ?_⟩
+    have hdB : (cfg.dialect == .haasNgc) = true := by simp [hd]
+    simp only [hdB, ↓reduceIte] at h1
+    have hg2 := require5_eq_ok h1
+    simp only [Bool.not_eq_true'] at hg2
+    exact hg2
+  · intro hrtT hrap
+    have hnt : (!st.rtcpActive) = false := by simp [hrtT]
+    have hrapB : (updateMill5Motion st.motion b == .rapid) = true := by simp [hrap]
+    simp only [hnt, Bool.false_eq_true, ↓reduceIte, hrapB] at hok
+    have ⟨hg1, h1⟩ := bind_require5_ok hok
+    have hg2 := require5_eq_ok h1
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hg1 hg2
+    exact ⟨hg1, hg2⟩
+
+private theorem guardMill5Rapid_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hG : guardMill5RapidGlobal cfg st b = .ok ())
+    (hL : guardMill5RapidLateral cfg st b = .ok ()) :
+    Mill5RapidSafe cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  dsimp only [Mill5RapidSafe]
+  intro hmot hlin hnc hns hmcc hrap
+  constructor
+  · intro htwpF
+    unfold guardMill5RapidGlobal at hG
+    dsimp only at hG
+    have hc :
+        (b.isMotionBlock cfg.dialect && b.hasLinearAxis && !b.isCannedCycle &&
+         !b.siemensCycle && !(st.cannedActive && !b.hasG 80 && b.hasLateralAxis) &&
+         (updateMill5Motion st.motion b == .rapid) && !st.twpActive) = true := by
+      simp [hmot, hlin, hnc, hns, hmcc, hrap, htwpF]
+    simp only [hc, ↓reduceIte] at hG
+    have ⟨hFloor, hGa⟩ := bind_require5_ok hG
+    simp only [decide_eq_true_eq] at hFloor
+    cases hko : findKeepOutCollision cfg.keepOuts (b.x.getD st.curX) (b.y.getD st.curY) (b.z.getD st.curZ) with
+    | some nm =>
+      rw [hko] at hGa
+      simp [throw] at hGa
+    | none =>
+      exact ⟨hFloor, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko⟩
+  · intro hlat hzF
+    unfold guardMill5RapidLateral at hL
+    dsimp only at hL
+    have hc :
+        (b.isMotionBlock cfg.dialect && b.hasLinearAxis && !b.isCannedCycle &&
+         !b.siemensCycle && !(st.cannedActive && !b.hasG 80 && b.hasLateralAxis) &&
+         (updateMill5Motion st.motion b == .rapid) && b.hasLateralAxis && !st.zAtHome) = true := by
+      rw [hmcc]; simp [hmot, hlin, hnc, hns, hrap, hlat, hzF]
+    simp only [hc, ↓reduceIte] at hL
+    have hClr := require5_eq_ok hL
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hClr
+    exact hClr
+
+private theorem guardMill5Cutting_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5Cutting cfg st b = .ok ()) :
+    Mill5CuttingModalSafe cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  dsimp only [Mill5CuttingModalSafe]
+  intro hcut
+  unfold guardMill5Cutting at hok
+  dsimp only at hok
+  have hcb :
+      (b.isMotionBlock cfg.dialect &&
+       (b.isCannedCycle || b.siemensCycle || (st.cannedActive && !b.hasG 80 && b.hasLateralAxis) ||
+        (((updateMill5Motion st.motion b == .linear) ||
+          (updateMill5Motion st.motion b == .arcCW) ||
+          (updateMill5Motion st.motion b == .arcCCW)) &&
+         (b.hasLinearAxis || b.hasRotaryAxis)))) = true := by
+    rcases hcut with ⟨hmot, h1 | h2 | ⟨h3a, h3b, h3c⟩ | ⟨h4a, h4b⟩⟩
+    · simp [hmot, h1]
+    · simp [hmot, h2]
+    · simp [hmot, h3a, h3b, h3c]
+    · rcases h4a with hm | hm | hm <;> rcases h4b with ha | ha <;> simp [hmot, hm, ha]
+  simp only [hcb, ↓reduceIte] at hok
+  have ⟨hAbs, h1⟩ := bind_require5_ok hok
+  have ⟨hTlc, h2⟩ := bind_require5_ok h1
+  have ⟨hSp, h3⟩ := bind_require5_ok h2
+  refine ⟨hAbs, hTlc, hSp, fun hg93 hcont => ?_⟩
+  have h93c :
+      (st.g93Active &&
+       ((updateMill5Motion st.motion b == .linear) ||
+        (updateMill5Motion st.motion b == .arcCW) ||
+        (updateMill5Motion st.motion b == .arcCCW))) = true := by
+    rcases hcont with hm | hm | hm <;> simp [hg93, hm]
+  simp only [h93c, ↓reduceIte] at h3
+  exact require5_eq_ok h3
+
+private theorem checkMill5Block_sound (cfg : Mill5Config) (st st' : Mill5State) (b : Mill5Block)
+    (hok : checkMill5Block cfg st b = .ok st') :
+    st' = stepMill5 cfg st b ∧ Mill5StepSafe cfg { block := b, pre := st, post := st' } := by
+  unfold checkMill5Block at hok
+  have ⟨h1, r1⟩ := bind_unit5_ok hok
+  have ⟨h2, r2⟩ := bind_unit5_ok r1
+  have ⟨h3, r3⟩ := bind_unit5_ok r2
+  have ⟨h4, r4⟩ := bind_unit5_ok r3
+  have ⟨h5, r5⟩ := bind_unit5_ok r4
+  have ⟨h6, r6⟩ := bind_unit5_ok r5
+  have ⟨h7, r7⟩ := bind_unit5_ok r6
+  have ⟨h8, r8⟩ := bind_unit5_ok r7
+  have ⟨h9, r9⟩ := bind_unit5_ok r8
+  have ⟨h10, r10⟩ := bind_unit5_ok r9
+  simp only [Pure.pure, Except.pure, Except.ok.injEq] at r10
+  subst r10
+  have hTrav := guardMill5Travel_sound cfg st b h6
+  have hRotM := guardMill5RotaryMotion_sound cfg st b h7
+  refine ⟨rfl, ?_,
+    guardMill5ToolChange_sound cfg st b h4,
+    guardMill5ProgramEnd_sound cfg st b h5,
+    guardMill5HaasDwo_sound cfg st b h1,
+    hTrav,
+    guardMill5Rapid_sound cfg st b h8 h9,
+    guardMill5Cutting_sound cfg st b h10⟩
+  exact ⟨guardMill5TwpOn_sound cfg st b h2,
+         guardMill5RtcpOn_sound st b h3,
+         fun hmot hrot => ⟨(hTrav hmot).2, (hRotM hmot hrot).1, (hRotM hmot hrot).2⟩⟩
+
+/-- Inductive trace soundness: every block accepted by `checkMill5Blocks` satisfies `Mill5StepSafe`. -/
+theorem checkMill5Blocks_sound (cfg : Mill5Config) (st finalSt : Mill5State) (prog : List Mill5Block)
+    (hok : checkMill5Blocks cfg st prog = .ok finalSt) :
+    finalSt = execMill5State cfg st prog ∧
+    ∀ r ∈ execMill5Trace cfg st prog, Mill5StepSafe cfg r := by
+  induction prog generalizing st with
+  | nil =>
+    simp only [checkMill5Blocks, Except.ok.injEq] at hok
+    subst hok
+    exact ⟨rfl, fun _ h => nomatch h⟩
+  | cons b bs ih =>
+    simp only [checkMill5Blocks, Bind.bind, Except.bind] at hok
+    cases hstep : checkMill5Block cfg st b with
+    | error v => rw [hstep] at hok; cases hok
+    | ok st1 =>
+      rw [hstep] at hok
+      have ⟨hst1, hsafe⟩ := checkMill5Block_sound cfg st st1 b hstep
+      have ⟨hfin, hrest⟩ := ih st1 hok
+      subst hst1
+      refine ⟨hfin, ?_⟩
+      intro r hr
+      simp only [execMill5Trace, List.mem_cons] at hr
+      rcases hr with rfl | hmem
+      · exact hsafe
+      · exact hrest r hmem
+
+/-- Master Soundness Theorem for 5-Axis Milling:
+    If `checkMill5Program cfg prog = .accept n`, then EVERY step in the full execution trace
+    satisfies all 7 formal 5-axis safety invariants AND the program terminates cleanly. -/
+theorem mill5_soundness_master (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    (∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5StepSafe cfg r) ∧
+    (execMill5State cfg initMill5State prog).programEnded = true := by
+  unfold checkMill5Program at hacc
+  cases hchk : checkMill5Blocks cfg initMill5State prog with
+  | error v => rw [hchk] at hacc; cases hacc
+  | ok finalSt =>
+    rw [hchk] at hacc
+    dsimp only at hacc
+    by_cases hend : finalSt.programEnded = true
+    · have ⟨hfin, hall⟩ := checkMill5Blocks_sound cfg initMill5State finalSt prog hchk
+      rw [← hfin]
+      exact ⟨hall, hend⟩
+    · have hnot : (!finalSt.programEnded) = true := by
+        cases h : finalSt.programEnded <;> simp_all
+      simp only [hnot, ↓reduceIte] at hacc
+      cases hacc
+
+/-- Corollary 1: Rotary indexing & TWP activation safety across all steps. -/
+theorem mill5_soundness_rotary_index_safety (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5RotaryIndexSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).1
+
+/-- Corollary 2: Tool change (`M06`) never occurs under active TWP, RTCP, `G93`, or canned cycle. -/
+theorem mill5_soundness_clean_tool_change (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5ToolChangeClean r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.1
+
+/-- Corollary 3: Program end (`M30`/`M02`) never leaves TWP, RTCP, `G93`, canned cycle, or spindle active. -/
+theorem mill5_soundness_clean_program_end (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5ProgramEndClean cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.1
+
+/-- Corollary 4: Haas NGC `G254` DWO never allows `G53`, `G28`, `G52`, or `G234`. -/
+theorem mill5_soundness_haas_dwo_safety (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5HaasDwoSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.1
+
+/-- Corollary 5: Every linear & rotary move stays within configured machine travel limits. -/
+theorem mill5_soundness_travel_bounds (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5TravelBoundsSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.1
+
+/-- Corollary 6: Every rapid (`G00`) avoids vise floor, keep-out boxes, and low lateral clearance. -/
+theorem mill5_soundness_rapid_safety (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5RapidSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.1
+
+/-- Corollary 7: Every cutting move runs in `G90` with active TLC/RTCP, spinning spindle, and `G93` F word. -/
+theorem mill5_soundness_cutting_modal_safety (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5CuttingModalSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2
+
+/-! ## 8. Kernel-Verified Non-Vacuity & Crash-Rejection Witnesses -/
+
+/-- Witness 1: Safe Fanuc 5-axis 3+2 (`G68.2`/`G69`) + simultaneous RTCP (`G43.4` + `G93`) cycle. -/
+def sampleSafeFanucMill5 : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [17, 21, 40, 49, 80, 90, 94] }
+  , { lineNo := 2, gCodes := [69] }
+  , { lineNo := 3, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 4, gCodes := [90] }
+  , { lineNo := 5, mCodes := [6], t := some 1 }
+  , { lineNo := 6, mCodes := [3], s := some 10000 }
+  , { lineNo := 7, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 8, gCodes := [90] }
+  , { lineNo := 9, gSubCodes := [(68, 2)], x := some 0, y := some (-46000), z := some (-26000) }
+  , { lineNo := 10, gSubCodes := [(53, 1)] }
+  , { lineNo := 11, gCodes := [0], x := some 0, y := some 0 }
+  , { lineNo := 12, gCodes := [43], h := some 1, z := some 30000 }
+  , { lineNo := 13, gCodes := [1], z := some (-5000), f := some 600000 }
+  , { lineNo := 14, gCodes := [0], z := some 30000 }
+  , { lineNo := 15, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 16, gCodes := [90] }
+  , { lineNo := 17, gCodes := [69] }
+  , { lineNo := 18, gCodes := [0], a := some 0, b := some 0, c := some 0 }
+  , { lineNo := 19, gCodes := [49] }
+  , { lineNo := 20, gSubCodes := [(43, 4)], h := some 1 }
+  , { lineNo := 21, gCodes := [93] }
+  , { lineNo := 22, gCodes := [0], x := some 0, y := some (-52000), z := some 18000, a := some 35000, c := some 0 }
+  , { lineNo := 23, gCodes := [1], x := some 22000, y := some (-38100), z := some (-2500), c := some 30000, f := some 39500 }
+  , { lineNo := 24, gCodes := [0], y := some (-61208), z := some 22576 }
+  , { lineNo := 25, gCodes := [94] }
+  , { lineNo := 26, gCodes := [49] }
+  , { lineNo := 27, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 28, gCodes := [90] }
+  , { lineNo := 29, gCodes := [0], a := some 0, b := some 0, c := some 0 }
+  , { lineNo := 30, mCodes := [5] }
+  , { lineNo := 31, mCodes := [30] }
+  ]
+
+theorem sampleSafeFanucMill5_accepted :
+    checkMill5Program defaultMill5Config sampleSafeFanucMill5 = .accept 31 := by
+  decide
+
+/-- Witness 2: Safe Haas NGC 5-axis DWO (`G254`/`G255`) + TCPC (`G234`/`G49`) cycle. -/
+def haasMill5Config : Mill5Config := { defaultMill5Config with dialect := .haasNgc }
+
+def sampleSafeHaasMill5 : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [17, 21, 40, 49, 80, 90, 94] }
+  , { lineNo := 2, gCodes := [255] }
+  , { lineNo := 3, gCodes := [53, 0], z := some 0 }
+  , { lineNo := 4, mCodes := [6], t := some 1 }
+  , { lineNo := 5, mCodes := [3], s := some 10000 }
+  , { lineNo := 6, gCodes := [53, 0], z := some 0 }
+  , { lineNo := 7, gCodes := [0, 90, 54], b := some 90000, c := some (-90000) }
+  , { lineNo := 8, gCodes := [254] }
+  , { lineNo := 9, gCodes := [0], x := some 26000, y := some 0 }
+  , { lineNo := 10, gCodes := [43], h := some 1, z := some 76000 }
+  , { lineNo := 11, gCodes := [1], z := some 42000, f := some 1000000 }
+  , { lineNo := 12, gCodes := [0], z := some 76000 }
+  , { lineNo := 13, gCodes := [49] }
+  , { lineNo := 14, gCodes := [255] }
+  , { lineNo := 15, gCodes := [53, 0], z := some 0 }
+  , { lineNo := 16, gCodes := [0], b := some 0, c := some 0 }
+  , { lineNo := 17, mCodes := [5] }
+  , { lineNo := 18, mCodes := [30] }
+  ]
+
+theorem sampleSafeHaasMill5_accepted :
+    checkMill5Program haasMill5Config sampleSafeHaasMill5 = .accept 18 := by
+  decide
+
+/-- Witness 3: Safe Siemens 840D (`CYCLE800` + `TRAORI`/`TRAFOOF` + `SUPA`) cycle. -/
+def siemensMill5Config : Mill5Config := { defaultMill5Config with dialect := .siemens840d }
+
+def sampleSafeSiemensMill5 : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [17, 40, 90, 71, 94, 54] }
+  , { lineNo := 2, trafoof := true }
+  , { lineNo := 3, cycle800Off := true }
+  , { lineNo := 4, supa := true, gCodes := [0], z := some 0, d := some 0 }
+  , { lineNo := 5, mCodes := [6], t := some 1 }
+  , { lineNo := 6, d := some 1 }
+  , { lineNo := 7, mCodes := [3], s := some 10000 }
+  , { lineNo := 8, supa := true, gCodes := [0], z := some 0 }
+  , { lineNo := 9, cycle800On := true, a := some 90000, b := some 0, c := some 0 }
+  , { lineNo := 10, gCodes := [0], x := some 0, y := some 0, z := some 30000 }
+  , { lineNo := 11, gCodes := [1], z := some (-5000), f := some 800000 }
+  , { lineNo := 12, gCodes := [0], z := some 30000 }
+  , { lineNo := 13, supa := true, gCodes := [0], z := some 0 }
+  , { lineNo := 14, cycle800Off := true }
+  , { lineNo := 15, mCodes := [5] }
+  , { lineNo := 16, mCodes := [30] }
+  ]
+
+theorem sampleSafeSiemensMill5_accepted :
+    checkMill5Program siemensMill5Config sampleSafeSiemensMill5 = .accept 16 := by
+  decide
+
+/-- Crash Witness 1: Rotary indexing at cut depth (`Z=-5mm`) MUST be rejected! -/
+def crashRotaryIndexAtCutDepth : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, mCodes := [6], t := some 1 }
+  , { lineNo := 4, mCodes := [3], s := some 8000 }
+  , { lineNo := 5, gCodes := [0, 43], h := some 1, z := some 30000 }
+  , { lineNo := 6, gCodes := [1], z := some (-5000), f := some 500000 }
+  , { lineNo := 7, gCodes := [0], a := some 90000, c := some 90000 } -- CRASH! Rotary index at Z=-5mm
+  , { lineNo := 8, mCodes := [5] }
+  , { lineNo := 9, mCodes := [30] }
+  ]
+
+theorem crashRotaryIndexAtCutDepth_rejected :
+    ∃ v, checkMill5Program defaultMill5Config crashRotaryIndexAtCutDepth = .reject v ∧
+         v.lineNo = 7 ∧ v.kind = .rotaryIndexWithoutRetract := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 2: Tool change `M06` while `G68.2` TWP is active MUST be rejected! -/
+def crashM06UnderG682 : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, gSubCodes := [(68, 2)], x := some 0, y := some 0, z := some 0 }
+  , { lineNo := 4, mCodes := [6], t := some 2 } -- CRASH! M06 without G69
+  , { lineNo := 5, mCodes := [30] }
+  ]
+
+theorem crashM06UnderG682_rejected :
+    ∃ v, checkMill5Program defaultMill5Config crashM06UnderG682 = .reject v ∧
+         v.lineNo = 4 ∧ v.kind = .twpActiveAtToolChange := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 3: Haas `G53` machine-coordinate move while `G254` DWO is active MUST be rejected! -/
+def crashHaasG53DuringG254 : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [53, 0], z := some 0 }
+  , { lineNo := 2, gCodes := [254] }
+  , { lineNo := 3, gCodes := [53, 0], z := some 0 } -- CRASH! G53 forbidden under Haas G254 DWO
+  , { lineNo := 4, gCodes := [255] }
+  , { lineNo := 5, mCodes := [30] }
+  ]
+
+theorem crashHaasG53DuringG254_rejected :
+    ∃ v, checkMill5Program haasMill5Config crashHaasG53DuringG254 = .reject v ∧
+         v.lineNo = 3 ∧ v.kind = .haasMachineMoveDuringDwo := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 4: Program end `M30` while Siemens `TRAORI` RTCP is active MUST be rejected! -/
+def crashM30UnderTraori : List Mill5Block :=
+  [ { lineNo := 1, supa := true, gCodes := [0], z := some 0, d := some 0 }
+  , { lineNo := 2, mCodes := [6], t := some 1 }
+  , { lineNo := 3, traoriOn := true }
+  , { lineNo := 4, mCodes := [30] } -- CRASH! M30 without TRAFOOF
+  ]
+
+theorem crashM30UnderTraori_rejected :
+    ∃ v, checkMill5Program siemensMill5Config crashM30UnderTraori = .reject v ∧
+         v.lineNo = 4 ∧ v.kind = .rtcpActiveAtProgramEnd := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 5: Rotary overtravel (`A=150deg > 120deg`) MUST be rejected! -/
+def crashRotaryOvertravel : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, gCodes := [0], a := some 150000 } -- CRASH! A=150deg exceeds 120deg limit
+  , { lineNo := 4, mCodes := [30] }
+  ]
+
+theorem crashRotaryOvertravel_rejected :
+    ∃ v, checkMill5Program defaultMill5Config crashRotaryOvertravel = .reject v ∧
+         v.lineNo = 3 ∧ v.kind = .rotaryLimitExceeded := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+end ClearNCProofs.SafetyGateMill5

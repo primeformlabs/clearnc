@@ -340,6 +340,21 @@ self.addEventListener('message', async (event) => {
       return;
     }
 
+    if (type === 'certify') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      if (typeof ex.clearnc_certify !== 'function') {
+        self.postMessage({ type: 'result', id, unsupported: true, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      const bytes = callJsonExport(ex, 'clearnc_certify', msg.payload);
+      self.postMessage(
+        { type: 'result', id, rawBuffer: bytes.buffer, elapsedMs: performance.now() - t0 },
+        [bytes.buffer]
+      );
+      return;
+    }
+
     if (type === 'compileFull') {
       const t0 = performance.now();
       const payload = msg.payload || {};
