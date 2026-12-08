@@ -1,4 +1,4 @@
-name: Cross-Platform Release Binaries
+name: Release Binaries & Deploy ClearNC Studio
 
 on:
   push:
@@ -7,12 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach binaries to (e.g. v0.10.0)"
+        description: "Release tag to build & attach binaries to (e.g. v0.18.15)"
         required: true
         type: string
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 jobs:
   verify:
@@ -128,6 +130,14 @@ jobs:
           name: dist-web-wasm
           path: clearnc-${{ steps.meta.outputs.tag }}-web-wasm.tar.gz
 
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload verified Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
   publish-release:
     name: Attach Binaries & Checksums to GitHub Release
     needs: [build-cli, build-wasm-bundle]
@@ -136,6 +146,7 @@ jobs:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
 
@@ -153,3 +164,18 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "ClearNC $TAG" --generate-notes --repo "${{ github.repository }}"
           fi
+
+  deploy-studio:
+    name: Deploy ClearNC Studio to GitHub Pages
+    needs: [publish-release]
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
