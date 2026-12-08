@@ -440,6 +440,50 @@ pub fn compile_program_with_pickup_mode(
     compile_program_with_config_and_pickup(source, &opts, has_probe, pickup_mode)
 }
 
+/// The 3-axis post writes probe and guided-macro pickups as Fanuc Macro B (`#5021`, `G10 L2`,
+/// `G68 R#189`) and Renishaw `G65 P98xx` cycles for every dialect. Siemens and Okuma controls run
+/// neither (the 5-axis post has native CYCLE977 / CALL OO10 cycles; the 3-axis post does not), so
+/// when a mill3 plan holds such a pickup on those dialects this warns and returns the manual
+/// (M00 checklist) mode to recompile with.
+fn macro_free_pickup(
+    plan: &motion::MotionPlan,
+    mode: compiler_mill3::PickupMode,
+    machine: Option<&machines::MachineProfile>,
+    report: &mut ValidationReport,
+) -> Option<compiler_mill3::PickupMode> {
+    use compiler_mill3::PickupMode;
+    use machines::ControllerDialect;
+    if mode == PickupMode::Manual {
+        return None;
+    }
+    let m = machine?;
+    if !matches!(m.dialect, ControllerDialect::Siemens840d | ControllerDialect::OkumaOsp) {
+        return None;
+    }
+    let uses_macro = plan.setups.iter().flat_map(|s| &s.moves).any(|mv| {
+        mv.kind == "probe"
+            || (mv.kind == "pause" && matches!(mv.meta["mode"].as_str(), Some("guided_macro" | "probe")))
+    });
+    if !uses_macro {
+        return None;
+    }
+    let requested = if mode == PickupMode::Probe { "Probe" } else { "Guided-macro" };
+    report.add_warning(
+        "CNC-GC07",
+        "pickup_macro_unsupported_dialect",
+        format!(
+            "{requested} pickup posts Fanuc Macro B / Renishaw G65 cycles, which {} ({}) cannot run. Using the manual pickup (M00 checklist) instead.",
+            m.header_label(),
+            m.dialect.as_str()
+        ),
+        None,
+        None,
+        None,
+        Some("Set the work offset at the M00 by hand, or post probe and guided-macro pickups to a Fanuc-macro controller."),
+    );
+    Some(PickupMode::Manual)
+}
+
 fn compile_expanded(
     expanded: ExpandedProgram,
     mut report: ValidationReport,
@@ -600,6 +644,9 @@ fn compile_expanded(
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let mut plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
+            if let Some(m) = macro_free_pickup(&plan, mode, machine.as_ref(), &mut report) {
+                plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, m);
+            }
             auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);

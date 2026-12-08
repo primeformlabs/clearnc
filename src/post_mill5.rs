@@ -1013,7 +1013,7 @@ pub fn post_mill5_with_tooling_map(
                             if is_trunnion_bc {
                                 lines.push("G00 B0. C0.".into());
                             } else {
-                                lines.push("G00 A0. B0. C0.".into());
+                                lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
                             }
                             lines.push(clamp_b.into());
                         }
@@ -1126,7 +1126,7 @@ pub fn post_mill5_with_tooling_map(
                             if is_trunnion_bc {
                                 lines.push("G00 B0. C0.".into());
                             } else {
-                                lines.push("G00 A0. B0. C0.".into());
+                                lines.push("G00 A0. C0.".into()); // A/C trunnion: there is no B axis to home
                             }
                             lines.push(format!("{clamp_b} (CLAMP ROTARY BRAKES)"));
                             h_active = false;
