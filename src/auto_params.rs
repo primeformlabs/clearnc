@@ -444,7 +444,7 @@ pub fn apply_milling_auto_params(
                     )
                 {
                     let mut pct = match kind.as_str() {
-                        "face_mill" => 60.0,
+                        "face_mill" => 75.0,
                         "pocket" if explicit_adaptive => {
                             if let Some(cap_mm) = crate::adaptive_mill::max_engagement_to_ae_mm(
                                 op.fields.get("max_engagement"),
@@ -625,7 +625,7 @@ pub fn apply_milling_auto_params(
                     Some(q) if q.dimension == Dimension::Length => q.value,
                     _ => match kind.as_str() {
                         "slot" | "keyway" => tdia,
-                        "face_mill" => tdia * 0.60,
+                        "face_mill" => tdia * 0.75,
                         "profile_outside" => {
                             estimate_profile_outside_ae(op, &contours, &stock, tdia, Some(tool_map), mech.name)
                         }

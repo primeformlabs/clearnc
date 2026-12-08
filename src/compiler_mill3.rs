@@ -2670,110 +2670,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
 
                 match op.kind.as_str() {
                     "face_mill" => {
-                        let tdia = q_or(tool.get("dia"), 50.0);
-                        let tr = tdia * 0.5;
-                        let from_z = q_or(op.fields.get("from_z"), 1.0);
-                        let to_z = q_or(op.fields.get("to_z"), 0.0);
-                        let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
-                        let step_over_pct = q_or(op.fields.get("step_over"), 65.0).clamp(10.0, 95.0);
-                        let max_ae = (tdia * (step_over_pct / 100.0)).max(1.0);
-                        let x_left = -sx / 2.0 - tdia * 0.6;
-                        let x_right = sx / 2.0 + tdia * 0.6;
-                        // Guarantee EVERY pass (including Pass 1!) obeys ae <= step_over * dia
-                        // while wiping full stock Y span [-sy/2, +sy/2] with 0.5mm exit overlap.
-                        let cover_y = sy + 0.5;
-                        let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
-                        let ae_each = cover_y / (n_passes as f64);
-                        let one_way_climb = cut_dir != "conventional";
-                        // For CW spindle (M03), moving +X with uncut stock on the -Y side
-                        // enters thick near 3 o'clock and exits thin near 6 o'clock (true climb milling).
-                        let pass_ys: Vec<f64> = if one_way_climb {
-                            (0..n_passes)
-                                .map(|k| (sy * 0.5 + tr) - ((k + 1) as f64) * ae_each)
-                                .collect()
-                        } else {
-                            (0..n_passes)
-                                .map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each)
-                                .collect()
-                        };
-                        let mut z_cur = from_z;
-                        while z_cur > to_z + 1e-6 {
-                            let z_next = (z_cur - step_down).max(to_z);
-                            let safe_hop_z = (z_cur + clearance_z).min(retract_z);
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                            if one_way_climb {
-                                for (idx, &y) in pass_ys.iter().enumerate() {
-                                    if idx > 0 {
-                                        moves.push(Move { kind: "rapid".into(), z: Some(safe_hop_z), ..base.clone() });
-                                    }
-                                    moves.push(Move { kind: "rapid".into(), x: Some(x_left), y: Some(y), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), z: Some(z_next + clearance_z), ..base.clone() });
-                                    moves.push(Move {
-                                        kind: "linear".into(),
-                                        z: Some(z_next),
-                                        feed: Some((feed * 4.0).round() / 10.0),
-                                        feed_mode: Some("mm_min".into()),
-                                        ..base.clone()
-                                    });
-                                    moves.push(Move {
-                                        kind: "linear".into(),
-                                        x: Some(x_right),
-                                        y: Some(y),
-                                        z: Some(z_next),
-                                        feed: Some(feed),
-                                        feed_mode: Some("mm_min".into()),
-                                        ..base.clone()
-                                    });
-                                }
-                            } else {
-                                let mut dir = 1.0;
-                                let first_y = pass_ys[0];
-                                moves.push(Move { kind: "rapid".into(), x: Some(x_left), y: Some(first_y), ..base.clone() });
-                                moves.push(Move { kind: "rapid".into(), z: Some(z_next + clearance_z), ..base.clone() });
-                                moves.push(Move {
-                                    kind: "linear".into(),
-                                    z: Some(z_next),
-                                    feed: Some((feed * 4.0).round() / 10.0),
-                                    feed_mode: Some("mm_min".into()),
-                                    ..base.clone()
-                                });
-                                for (idx, &y) in pass_ys.iter().enumerate() {
-                                    if idx > 0 {
-                                        let prev_x = if dir > 0.0 { x_left } else { x_right };
-                                        moves.push(Move {
-                                            kind: "linear".into(),
-                                            x: Some(prev_x),
-                                            y: Some(y),
-                                            z: Some(z_next),
-                                            feed: Some(feed),
-                                            feed_mode: Some("mm_min".into()),
-                                            ..base.clone()
-                                        });
-                                    }
-                                    let tx = if dir > 0.0 { x_right } else { x_left };
-                                    moves.push(Move {
-                                        kind: "linear".into(),
-                                        x: Some(tx),
-                                        y: Some(y),
-                                        z: Some(z_next),
-                                        feed: Some(feed),
-                                        feed_mode: Some("mm_min".into()),
-                                        ..base.clone()
-                                    });
-                                    dir = -dir;
-                                }
-                            }
-                            if let Some(last_mv) = moves.last_mut() {
-                                last_mv.meta = json!({
-                                    "cad_event": {
-                                        "kind": "face",
-                                        "z_new": r2(z_next)
-                                    }
-                                });
-                            }
-                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                            z_cur = z_next;
-                        }
+                        compile_face_mill_op(
+                            op,
+                            tool,
+                            sx,
+                            sy,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                            &base,
+                            &mut moves,
+                        );
                     }
                     "pocket" | "rest_pocket" => {
                         if let Some(cont) = op
@@ -9431,6 +9339,315 @@ pub(crate) fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> 
     }
 }
 
+/// Compute cross-axis pass centerlines for `face_mill` covering `[-cross_len/2, +cross_len/2]`.
+///
+/// - Default (`zigzag`):
+///   - Single centered pass at `0.0` whenever `cross_len` fits cleanly inside `tdia - 2*min_single_overhang`.
+///   - Multi-pass symmetric layout with tight outer edge overhang (`~3–5mm` on typical face mills),
+///     maximizing Pass 1 engagement while guaranteeing `ae <= max_ae` on all subsequent overlapping
+///     passes and `overlap >= min_overlap` between adjacent passes (zero uncut strips).
+/// - Explicit `one_way` (`pattern: one_way`):
+///   - Unidirectional climb layout where every pass (including Pass 1) strictly obeys `ae <= max_ae`.
+fn compute_face_mill_cross_positions(
+    cross_len: f64,
+    tdia: f64,
+    max_ae: f64,
+    is_one_way: bool,
+    along_y: bool,
+    cut_dir: &str,
+) -> Vec<f64> {
+    let tr = tdia * 0.5;
+    let min_single_overhang = (tdia * 0.05).clamp(1.0, 3.0).min(tdia * 0.15);
+    // For CW spindle (M03):
+    // - Moving +X with uncut stock on -Y (stepping +Y -> -Y) is true climb.
+    // - Moving +Y with uncut stock on +X (stepping -X -> +X) is true climb.
+    let step_descending = (!along_y && cut_dir != "conventional")
+        || (along_y && cut_dir == "conventional");
+
+    if is_one_way {
+        let cover = cross_len + 0.5;
+        let n_passes = (cover / max_ae).ceil().max(1.0) as usize;
+        if n_passes == 1 && cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
+            return vec![0.0];
+        }
+        let ae_each = cover / (n_passes as f64);
+        return if step_descending {
+            (0..n_passes)
+                .map(|k| (cross_len * 0.5 + tr) - ((k + 1) as f64) * ae_each)
+                .collect()
+        } else {
+            (0..n_passes)
+                .map(|k| (-cross_len * 0.5 - tr) + ((k + 1) as f64) * ae_each)
+                .collect()
+        };
+    }
+
+    // Smart single-pass facing when stock width fits cleanly within one cutter pass.
+    if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
+        return vec![0.0];
+    }
+
+    // Smart multi-pass symmetric facing with tight outer edge overhang (~3–5mm on Ø50–80mm cutters).
+    let edge_overhang = (tdia * 0.08)
+        .clamp(2.0, 5.0)
+        .min(tdia * 0.15)
+        .max(min_single_overhang);
+    let c_outer = (cross_len * 0.5 + edge_overhang - tr).max(0.5);
+    let span = 2.0 * c_outer;
+    let min_overlap = (tdia * 0.08).clamp(1.5, 5.0).min(tdia * 0.25);
+    let max_pitch_no_gap = (tdia - min_overlap).max(1.0);
+    let pass1_ae = (tdia - edge_overhang).max(1.0);
+    let two_pass_ae2 = (cross_len - pass1_ae).max(0.0);
+
+    let n_passes = if span <= max_pitch_no_gap + 1e-6 && two_pass_ae2 <= max_ae + 1e-6 {
+        2usize
+    } else {
+        let max_pitch = max_ae.min(max_pitch_no_gap).max(1.0);
+        let n_intervals = (span / max_pitch).ceil().max(2.0) as usize;
+        n_intervals + 1
+    };
+
+    let pitch = span / ((n_passes - 1) as f64);
+    if step_descending {
+        (0..n_passes)
+            .map(|k| c_outer - (k as f64) * pitch)
+            .collect()
+    } else {
+        (0..n_passes)
+            .map(|k| -c_outer + (k as f64) * pitch)
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_face_mill_op(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    sx: f64,
+    sy: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    feed: f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) {
+    let tdia = q_or(tool.get("dia"), 50.0);
+    let tr = tdia * 0.5;
+    let from_z = q_or(op.fields.get("from_z"), 1.0);
+    let to_z = q_or(op.fields.get("to_z"), 0.0);
+    let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
+    let default_so_pct = tool
+        .get("max_step_over")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::Percent {
+                q.value
+            } else if q.dimension == Dimension::Length && tdia > 0.5 {
+                (q.value / tdia) * 100.0
+            } else {
+                75.0
+            }
+        })
+        .map(|m| m.clamp(10.0, 90.0).min(75.0))
+        .unwrap_or(75.0);
+    let max_ae = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
+        _ => tdia * (default_so_pct / 100.0),
+    }
+    .max(1.0);
+
+    let pattern = op
+        .fields
+        .get("pattern")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("zigzag");
+    let is_one_way = pattern.eq_ignore_ascii_case("one_way");
+
+    // Orient passes along Y only when stock is taller in Y than X AND doing so strictly
+    // reduces pass count & reversals.
+    let passes_x = compute_face_mill_cross_positions(sy, tdia, max_ae, is_one_way, false, cut_dir);
+    let (along_y, long_len, pass_cross) = if sy > sx + 1e-6 {
+        let passes_y = compute_face_mill_cross_positions(sx, tdia, max_ae, is_one_way, true, cut_dir);
+        if passes_y.len() < passes_x.len() {
+            (true, sy, passes_y)
+        } else {
+            (false, sx, passes_x)
+        }
+    } else {
+        (false, sx, passes_x)
+    };
+
+    // Tight entry/exit overhang: cutter radius + 2.5mm air clearance outside stock edge.
+    let end_overhang = tr + 2.5;
+    let long_lo = -long_len * 0.5 - end_overhang;
+    let long_hi = long_len * 0.5 + end_overhang;
+    let make_xy = |long_v: f64, cross_v: f64| -> (f64, f64) {
+        if along_y {
+            (cross_v, long_v)
+        } else {
+            (long_v, cross_v)
+        }
+    };
+
+    let mut z_levels: Vec<f64> = Vec::new();
+    let mut z_cur = from_z;
+    while z_cur > to_z + 1e-6 {
+        let z_next = (z_cur - step_down).max(to_z);
+        z_levels.push(z_next);
+        z_cur = z_next;
+    }
+    if z_levels.is_empty() {
+        return;
+    }
+
+    let plunge_feed = (feed * 4.0).round() / 10.0;
+    moves.push(Move {
+        kind: "rapid".into(),
+        z: Some(retract_z),
+        ..base.clone()
+    });
+
+    if is_one_way {
+        let mut prev_z_top = from_z;
+        for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
+            let safe_hop_z = (prev_z_top + clearance_z).max(clearance_z).min(retract_z);
+            let approach_z = (prev_z_top + clearance_z).max(clearance_z).min(retract_z);
+            for (idx, &cross) in pass_cross.iter().enumerate() {
+                if lvl_idx > 0 || idx > 0 {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(safe_hop_z),
+                        ..base.clone()
+                    });
+                }
+                let (sx_pos, sy_pos) = make_xy(long_lo, cross);
+                let (ex_pos, ey_pos) = make_xy(long_hi, cross);
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(sx_pos),
+                    y: Some(sy_pos),
+                    ..base.clone()
+                });
+                if (lvl_idx == 0 && idx == 0) || approach_z < safe_hop_z - 1e-4 {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(approach_z),
+                        ..base.clone()
+                    });
+                }
+                moves.push(Move {
+                    kind: "linear".into(),
+                    z: Some(z_next),
+                    feed: Some(plunge_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(ex_pos),
+                    y: Some(ey_pos),
+                    z: Some(z_next),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            }
+            if let Some(last_mv) = moves.last_mut() {
+                last_mv.meta = json!({
+                    "cad_event": {
+                        "kind": "face",
+                        "z_new": r2(z_next)
+                    }
+                });
+            }
+            prev_z_top = z_next;
+        }
+    } else {
+        // Default bidirectional zigzag with multi-level Z chaining in open air outside stock edge.
+        let approach_z = (from_z + clearance_z).max(clearance_z).min(retract_z);
+        let mut at_hi = false;
+        let mut reverse_cross = false;
+        let n_passes = pass_cross.len();
+
+        for (lvl_idx, &z_next) in z_levels.iter().enumerate() {
+            if lvl_idx == 0 {
+                let (sx_pos, sy_pos) = make_xy(long_lo, pass_cross[0]);
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    x: Some(sx_pos),
+                    y: Some(sy_pos),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(approach_z),
+                    ..base.clone()
+                });
+            }
+            // Feed directly down to z_next in open air outside the stock edge (zero mid-level
+            // retract or full-width rapid return on subsequent Z levels).
+            moves.push(Move {
+                kind: "linear".into(),
+                z: Some(z_next),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+
+            for idx in 0..n_passes {
+                let cross = if reverse_cross {
+                    pass_cross[n_passes - 1 - idx]
+                } else {
+                    pass_cross[idx]
+                };
+                if idx > 0 {
+                    let cur_long = if at_hi { long_hi } else { long_lo };
+                    let (step_x, step_y) = make_xy(cur_long, cross);
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(step_x),
+                        y: Some(step_y),
+                        z: Some(z_next),
+                        feed: Some(feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                }
+                at_hi = !at_hi;
+                let target_long = if at_hi { long_hi } else { long_lo };
+                let (cut_x, cut_y) = make_xy(target_long, cross);
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cut_x),
+                    y: Some(cut_y),
+                    z: Some(z_next),
+                    feed: Some(feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            }
+
+            if let Some(last_mv) = moves.last_mut() {
+                last_mv.meta = json!({
+                    "cad_event": {
+                        "kind": "face",
+                        "z_new": r2(z_next)
+                    }
+                });
+            }
+            reverse_cross = !reverse_cross;
+        }
+    }
+
+    moves.push(Move {
+        kind: "rapid".into(),
+        z: Some(retract_z),
+        ..base.clone()
+    });
+}
+
 #[cfg(test)]
 mod issue18_mill3_tests {
     use crate::diagnostics::ValidationReport;
@@ -9879,5 +10096,72 @@ setup "Op 2" (axis: -Z) {
         assert!(cl[1].starts_with("2. Y0:") && cl[1].contains("fixed vise jaw"), "cl[1]={}", cl[1]);
         assert!(cl[2].starts_with("3."), "cl[2]={}", cl[2]);
         assert!(cl[3].starts_with("4. Z0:") && cl[3].contains("14.000mm"), "cl[3]={}", cl[3]);
+    }
+
+    #[test]
+    fn smart_face_mill_pass_geometry_guarantees_zero_uncut_strips_across_all_widths() {
+        for &tdia in &[12.0, 25.0, 40.0, 50.0, 63.0, 80.0, 100.0] {
+            let tr = tdia * 0.5;
+            for &so_pct in &[50.0, 60.0, 65.0, 70.0, 75.0, 80.0] {
+                let max_ae = tdia * (so_pct / 100.0);
+                for w_mm in 10..=300 {
+                    let w = w_mm as f64;
+                    let half_w = w * 0.5;
+                    for &is_one_way in &[false, true] {
+                        let ys = super::compute_face_mill_cross_positions(
+                            w, tdia, max_ae, is_one_way, false, "climb",
+                        );
+                        assert!(!ys.is_empty());
+                        // Coverage check: outer edges must strictly exceed [-half_w, +half_w]
+                        let top_cov = ys.iter().map(|&y| y + tr).fold(f64::NEG_INFINITY, f64::max);
+                        let bot_cov = ys.iter().map(|&y| y - tr).fold(f64::INFINITY, f64::min);
+                        assert!(
+                            top_cov >= half_w - 1e-6 && bot_cov <= -half_w + 1e-6,
+                            "Incomplete coverage for D={tdia}, W={w}, so={so_pct}%, one_way={is_one_way}: [{bot_cov:.2}, {top_cov:.2}] vs [{:.2}, {:.2}]",
+                            -half_w, half_w
+                        );
+                        // Overlap check: no uncut strip between any consecutive passes
+                        for pair in ys.windows(2) {
+                            let step = (pair[0] - pair[1]).abs();
+                            assert!(
+                                step <= tdia - 1.0 + 1e-6,
+                                "Uncut strip risk for D={tdia}, W={w}, so={so_pct}%, one_way={is_one_way}: step={step:.2}mm >= D={tdia}"
+                            );
+                        }
+                        if !is_one_way {
+                            // Symmetry check
+                            let first = ys[0];
+                            let last = *ys.last().unwrap();
+                            assert!(
+                                (first + last).abs() < 1e-6,
+                                "Zigzag passes must be symmetric for D={tdia}, W={w}: {ys:?}"
+                            );
+                            // Subsequent overlapping pass physical radial engagement <= max_ae
+                            if ys.len() >= 2 {
+                                let outer_overhang = (first + tr) - half_w;
+                                assert!(
+                                    outer_overhang >= 0.9 && outer_overhang <= 5.0 + 1e-6,
+                                    "Outer overhang out of tight band for D={tdia}, W={w}: {outer_overhang:.2}mm"
+                                );
+                                let mut uncovered_top = (first - tr).max(-half_w);
+                                for &y in &ys[1..] {
+                                    let new_bot = (y - tr).max(-half_w);
+                                    let ae_k = (uncovered_top - new_bot).max(0.0);
+                                    assert!(
+                                        ae_k <= max_ae + 1e-5,
+                                        "Pass ae={ae_k:.3}mm exceeded max_ae={max_ae:.3}mm for D={tdia}, W={w}, so={so_pct}%: {ys:?}"
+                                    );
+                                    uncovered_top = new_bot;
+                                }
+                                assert!(
+                                    uncovered_top <= -half_w + 1e-6,
+                                    "Residual uncut width at bottom for D={tdia}, W={w}: {uncovered_top}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

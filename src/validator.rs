@@ -170,7 +170,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "datum_tag", "datum_tags",
         ]),
         "face_mill" => Some(&[
-            "tool", "from_z", "to_z", "step_down", "step_over", "speed", "feed", "coolant",
+            "tool", "from_z", "to_z", "step_down", "step_over", "pattern", "speed", "feed", "coolant",
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
@@ -2918,6 +2918,27 @@ fn validate_common_op(
                 Some(st_title),
                 Some("Set strategy to 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'."),
             );
+        }
+    }
+    if op.kind == "face_mill" {
+        if let Some(pv) = op.fields.get("pattern") {
+            let ok_pat = pv
+                .as_str()
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "zigzag" | "one_way"));
+            if !ok_pat {
+                let bad = pv.as_str().unwrap_or("<non-string>");
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_face_mill_pattern",
+                    format!(
+                        "Operation 'face_mill' has unknown pattern '{bad}'. Expected 'zigzag' or 'one_way'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `pattern: zigzag` (default bidirectional) or `pattern: one_way` (unidirectional climb)."),
+                );
+            }
         }
     }
     if let Some(ct) = op.fields.get("chip_thinning") {
