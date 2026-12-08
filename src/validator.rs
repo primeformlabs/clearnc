@@ -4720,7 +4720,7 @@ fn validate_milling_cutting_load(
         }
     }
 
-    let ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+    let nominal_ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
         Some(q) if q.dimension == Dimension::Length => q.value,
         _ => if op.kind == "slot" {
@@ -4732,6 +4732,12 @@ fn validate_milling_cutting_load(
             tdia * 0.45
         },
     };
+    // Closed pockets incur 100% full-width engagement on their opening pass unless trochoidally peeled.
+    let ae_v = if op.kind == "pocket" {
+        tdia.max(nominal_ae_v)
+    } else {
+        nominal_ae_v
+    };
 
     if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot") && tdia > 0.5 {
         let reach_mm = q_val(tool.get("reach"), &[Dimension::Length]).unwrap_or(0.0);
@@ -4742,13 +4748,30 @@ fn validate_milling_cutting_load(
                     "CNC-M14",
                     "mill_coupled_load_excessive",
                     format!(
-                        "Operation '{}' combines deep axial cut (ap={ap_v:.2}mm = {:.0}%D) with heavy radial engagement (ae={ae_v:.2}mm = {:.0}%D) in work-hardening {} — high chatter/breakage risk.",
+                        "Operation '{}' combines deep axial cut (ap={ap_v:.2}mm = {:.0}%D) with heavy radial engagement (peak ae={ae_v:.2}mm = {:.0}%D) in work-hardening {} — high chatter/breakage risk.",
                         op.kind, (ap_v / tdia) * 100.0, (ae_v / tdia) * 100.0, env.name
                     ),
                     Some(op.span),
                     Some(s_title),
                     Some(st_title),
-                    Some("Reduce `step_down` to <= 0.35–0.50×D for heavy radial cuts, or use a lighter radial step-over (<= 15% D) for deep axial HSM passes."),
+                    Some("Reduce `step_down` to <= 0.25–0.35×D for full-width/pocket opening passes, or use a lighter radial step-over (<= 15% D) for deep axial HSM passes."),
+                );
+            } else if env.work_hardening
+                && matches!(op.kind.as_str(), "pocket" | "slot")
+                && ld_ratio >= 3.5
+                && ap_v > tdia * 0.15
+            {
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_pocket_slender_full_slot_load",
+                    format!(
+                        "Operation '{}' with slender Ø{tdia:.1}mm '{tool_name}' (L/D={ld_ratio:.2}) cuts ap={ap_v:.2}mm ({:.0}%D) with 100% opening-pass engagement in work-hardening {} — high deflection and breakage risk.",
+                        op.kind, (ap_v / tdia) * 100.0, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Use a larger, stiffer cutter (stiffness scales with D^4), choke up stickout, or reduce `step_down` <= 0.12–0.15×D."),
                 );
             }
         }
@@ -4772,6 +4795,46 @@ fn validate_milling_cutting_load(
                     Some(s_title),
                     Some(st_title),
                     Some("Choke up tool stickout (<= 2.5–3.0×D) or use a stub-length end mill to dramatically increase rigidity."),
+                );
+            } else if env.work_hardening
+                && matches!(op.kind.as_str(), "pocket" | "slot" | "profile_outside")
+                && ae_v > tdia * 0.22
+                && (ld_ratio >= 3.75 || (tdia <= 5.0 && ld_ratio > 3.25))
+            {
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_slender_tool_deflection",
+                    format!(
+                        "Tool '{tool_name}' stickout ratio L/D = {ld_ratio:.2} ({reach_mm:.1}mm reach / Ø{tdia:.1}mm) is structurally slender for high-engagement '{}' in work-hardening {} — severe bending deflection and breakage risk even when feature depth requires the reach.",
+                        op.kind, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Step up to a larger cutter diameter (bending stiffness scales with D^4) or reduce axial/radial load significantly."),
+                );
+            }
+        }
+        // Small 4-flute endmill slotting/pocketing chip-packing guard in work-hardening alloys
+        if env.work_hardening
+            && matches!(op.kind.as_str(), "pocket" | "slot")
+            && tdia <= 6.0
+            && flutes >= 4.0
+            && !is_tsc
+        {
+            let feature_depth = cut_span_z.or(eff_ap).unwrap_or(0.0);
+            if feature_depth >= tdia * 2.2 || tdia <= 4.5 {
+                report.add_warning(
+                    "CNC-M14",
+                    "mill_small_4flute_chip_packing",
+                    format!(
+                        "Deep/confined '{}' with small Ø{tdia:.1}mm {:.0}-flute '{tool_name}' (depth {feature_depth:.1}mm = {:.1}×D, external flood) in work-hardening {} — narrow flute gullets risk chip packing, recutting, and sudden tool snap.",
+                        op.kind, flutes, feature_depth / tdia, env.name
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Prefer a larger cutter (e.g. Ø6mm+), a 3-flute/variable-helix cutter for chip space, or lighter step-down with high-pressure coolant."),
                 );
             }
         }

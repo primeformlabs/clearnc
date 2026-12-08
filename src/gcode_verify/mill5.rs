@@ -2732,10 +2732,10 @@ mod tests {
     fn defect_pure_rotary_index_at_cut_depth_and_g682_under_rtcp_are_rejected() {
         // 1. Pure rotary rapid index (`G00 A45. C90.`) injected at cut depth without safe-Z retract
         let rep_rot = verify_mutated("impeller_hub_tube_mill5.cnc", "fanuc_5axis", |nc| {
-            assert!(nc.contains("G01 X-7. Y-4. F1150."), "expected pocket cut block in impeller_hub_tube_mill5");
+            assert!(nc.contains("G01 X7. F948.8"), "expected pocket cut block in impeller_hub_tube_mill5");
             nc.replacen(
-                "G01 X-7. Y-4. F1150.",
-                "G01 X-7. Y-4. F1150.\nG00 A45. C90.",
+                "G01 X7. F948.8",
+                "G01 X7. F948.8\nG00 A45. C90.",
                 1,
             )
         });

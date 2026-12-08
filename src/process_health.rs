@@ -1625,8 +1625,8 @@ fn evaluate_milling_op(
         note: feed_note,
     };
 
-    // Radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
-    let ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+    // Nominal radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
+    let nominal_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
         Some(q) if q.dimension == Dimension::Length => q.value,
         _ => match kind {
@@ -1644,6 +1644,13 @@ fn evaluate_milling_op(
             "chamfer" | "edge_break" => q_val(op.fields.get("size"), &[Dimension::Length]).unwrap_or(0.6),
             _ => tdia * 0.45,
         },
+    };
+    // Peak worst-case radial engagement: closed pockets experience 100% full-width slotting
+    // on their opening pass (not just the nominal step-over).
+    let ae_mm = if kind == "pocket" {
+        tdia.max(nominal_ae_mm)
+    } else {
+        nominal_ae_mm
     };
 
     // Axial Stepdown (step_down / peck) — coupled with actual radial engagement ae and L/D stickout!
@@ -1697,23 +1704,37 @@ fn evaluate_milling_op(
             } else {
                 raw_val
             };
-            let (ap_min, mut ap_max) = if dk == "peck" {
+            let (mut ap_min, mut ap_max) = if dk == "peck" {
                 fam.mill_peck_window(tdia, substrate, is_tsc)
             } else {
                 fam.mill_ap_window(kind, tdia)
             };
-            // Couple allowable ap_max with actual radial engagement ae and L/D stickout!
-            if dk == "step_down" && kind == "profile_outside" && ae_mm > tdia * 0.18 {
-                let rough_cap = match fam {
-                    MaterialFamily::Stainless | MaterialFamily::Titanium => (tdia * 0.45).max(1.5),
-                    MaterialFamily::MildSteel | MaterialFamily::AlloySteel | MaterialFamily::CastIron => (tdia * 0.75).max(2.0),
-                    _ => (tdia * 1.10).max(2.5),
+            // Couple allowable ap_max with actual peak radial engagement ae (including
+            // closed-pocket 100% full-slot opening passes) and L/D stickout!
+            if dk == "step_down"
+                && matches!(kind, "profile_outside" | "pocket" | "slot" | "keyway")
+                && ae_mm > tdia * 0.18
+            {
+                let is_full_slot = ae_mm >= tdia * 0.85;
+                let rough_cap = if is_full_slot {
+                    match fam {
+                        MaterialFamily::Stainless | MaterialFamily::Titanium => (tdia * 0.30).max(0.8),
+                        MaterialFamily::MildSteel | MaterialFamily::AlloySteel | MaterialFamily::CastIron => (tdia * 0.55).max(1.5),
+                        _ => (tdia * 0.90).max(2.0),
+                    }
+                } else {
+                    match fam {
+                        MaterialFamily::Stainless | MaterialFamily::Titanium => (tdia * 0.45).max(1.5),
+                        MaterialFamily::MildSteel | MaterialFamily::AlloySteel | MaterialFamily::CastIron => (tdia * 0.75).max(2.0),
+                        _ => (tdia * 1.10).max(2.5),
+                    }
                 };
                 ap_max = ap_max.min(rough_cap);
             }
             if dk == "step_down" && stickout_ld > 3.0 {
                 let derate = (3.0 / stickout_ld).clamp(0.45, 1.0);
-                ap_max = (ap_max * derate).max(ap_min + 0.2);
+                ap_min = (ap_min * derate).max((tdia * 0.08).max(0.25));
+                ap_max = (ap_max * derate).max(ap_min + 0.15);
             }
             let (d_st, d_nt) = evaluate_band(val, ap_min, ap_max, if dk == "peck" { "Peck depth" } else { "Stepdown" }, fam.display_name());
             let (d_smin, d_smax) = gauge_scale(val, ap_min, ap_max, 0.0);
@@ -1756,7 +1777,7 @@ fn evaluate_milling_op(
             vf_mm_min,
             0.80,
         );
-        let mrr = (ap_mm * ae_mm * vf_mm_min) / 1000.0;
+        let mrr = (ap_mm * nominal_ae_mm * vf_mm_min) / 1000.0;
         (p, mrr)
     };
 

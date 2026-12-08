@@ -115,6 +115,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut last_spindle_rpm: Option<f64> = None;
         let mut last_coolant: Option<String> = None;
         let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
+        let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
@@ -2839,7 +2841,14 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                emit_contour_path_moves(&mut moves, wp, z_next, feed, &base);
+                                                emit_contour_path_moves_scaled(
+                                                    &mut moves,
+                                                    wp,
+                                                    z_next,
+                                                    feed,
+                                                    if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None },
+                                                    &base,
+                                                );
                                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                             }
                                         } else {
@@ -2937,66 +2946,239 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     } else {
                                         None
                                     };
-                                    // A helix into a ring: about its centroid where there is room
-                                    // for it, else where in the ring there is most, narrowed to fit.
+                                    let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
+                                    let concave_arc = if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None };
+                                    // Full-slot engagement derating for the innermost clearing ring when
+                                    // the user programmed feed for partial radial step-over (e.g. 35% D).
+                                    let step_over_frac = (step_over_mm / tdia.max(0.5)).clamp(0.05, 1.0);
+                                    let slot_feed = if step_over_frac < 0.70 {
+                                        let slot_scale = if mat_env.work_hardening {
+                                            (0.55 + 0.45 * step_over_frac).clamp(0.60, 0.85)
+                                        } else {
+                                            (0.65 + 0.35 * step_over_frac).clamp(0.70, 0.90)
+                                        };
+                                        let flutes = q_or(tool.get("flutes"), 4.0).max(1.0);
+                                        let ttype_s = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                        let fz_bounds = crate::turning_geom::milling_chip_load_bounds_for_envelope(
+                                            &mat_env,
+                                            "pocket",
+                                            ttype_s,
+                                            tdia,
+                                        );
+                                        let min_safe_feed = resolved_rpm.map_or(0.0, |rpm| {
+                                            fz_bounds.diag_rubbing_min * rpm * flutes * 1.15
+                                        });
+                                        ((feed * slot_scale).max(min_safe_feed.min(feed)) * 10.0).round() / 10.0
+                                    } else {
+                                        feed
+                                    };
+                                    // For narrow elongated slots in work-hardening alloys (Stainless / Titanium),
+                                    // use center-out trochoidal semicircular peeling (ae <= 25% D) instead of
+                                    // 100% full-width concentric slotting.
+                                    struct TrochSlotSpec {
+                                        cx: f64,
+                                        cy: f64,
+                                        ux: f64,
+                                        uy: f64,
+                                        half_c: f64,
+                                        r_peel: f64,
+                                        det: f64,
+                                    }
+                                    let troch_slot: Option<TrochSlotSpec> = if mat_env.work_hardening {
+                                        let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+                                        if (det.abs() - 1.0).abs() < 0.02 {
+                                            match shape_fit {
+                                                Some(ShapeFit::Rect { cx, cy, hx, hy, cr }) => {
+                                                    let short_h = hx.min(hy);
+                                                    let long_h = hx.max(hy);
+                                                    let r_peel = short_h - eff_inset;
+                                                    let half_c = (long_h - short_h).max(0.0);
+                                                    if cr >= short_h * 0.85
+                                                        && short_h * 2.0 <= tdia * 3.0
+                                                        && long_h >= short_h * 2.0
+                                                        && r_peel >= 0.4
+                                                        && half_c > 0.5
+                                                    {
+                                                        let (ux, uy) = if hy >= hx { (0.0, 1.0) } else { (1.0, 0.0) };
+                                                        Some(TrochSlotSpec { cx, cy, ux, uy, half_c, r_peel, det })
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                Some(ShapeFit::Slot { p1, p2, rad }) => {
+                                                    let dx = p2.0 - p1.0;
+                                                    let dy = p2.1 - p1.1;
+                                                    let len = dx.hypot(dy);
+                                                    let r_peel = rad - eff_inset;
+                                                    if rad * 2.0 <= tdia * 3.0
+                                                        && len >= rad * 2.0
+                                                        && r_peel >= 0.4
+                                                        && len > 1.0
+                                                    {
+                                                        Some(TrochSlotSpec {
+                                                            cx: (p1.0 + p2.0) * 0.5,
+                                                            cy: (p1.1 + p2.1) * 0.5,
+                                                            ux: dx / len,
+                                                            uy: dy / len,
+                                                            half_c: len * 0.5,
+                                                            r_peel,
+                                                            det,
+                                                        })
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    // Helper to measure radial clearance from a setup-space point to pocket wall.
+                                    let point_wall_clearance = |pt: (f64, f64), ring_poly: Option<&[(f64, f64)]>| -> Option<f64> {
+                                        if let Some(w) = wall {
+                                            return point_inside_polygon(pt, w).then(|| point_clearance(pt, w));
+                                        }
+                                        if let Some(ref fit) = shape_fit {
+                                            let (lx, ly) = inv_tf(pt);
+                                            let d = match *fit {
+                                                ShapeFit::Rect { cx, cy, hx, hy, cr } => {
+                                                    let dx = (lx - cx).abs();
+                                                    let dy = (ly - cy).abs();
+                                                    if cr > 1e-6 && dx > hx - cr && dy > hy - cr {
+                                                        cr - (dx - (hx - cr)).hypot(dy - (hy - cr))
+                                                    } else {
+                                                        (hx - dx).min(hy - dy)
+                                                    }
+                                                }
+                                                ShapeFit::Circle { cx, cy, rad } => {
+                                                    rad - (lx - cx).hypot(ly - cy)
+                                                }
+                                                ShapeFit::Slot { p1, p2, rad } => {
+                                                    rad - point_segment_distance((lx, ly), p1, p2)
+                                                }
+                                            };
+                                            return (d > 0.0).then_some(d);
+                                        }
+                                        if let Some(rp) = ring_poly {
+                                            if rp.len() >= 3 && point_inside_polygon(pt, rp) {
+                                                return Some(keep + point_clearance(pt, rp));
+                                            }
+                                        }
+                                        None
+                                    };
+                                    // A helix into a ring: prefer an already-drilled pilot hole inside the
+                                    // pocket covering this Z pass, else the true analytic/area center where
+                                    // there is room for it, else the spot with most room, narrowed to fit.
                                     let helix =
-                                        |ring: &ContourPath2D| -> Option<((f64, f64), f64)> {
+                                        |ring: &ContourPath2D, z_hi: f64, z_lo: f64| -> Option<((f64, f64), f64)> {
                                             if !(use_helix && req_helix_r > 0.2) {
                                                 return None;
                                             }
-                                            let c = ring.centroid();
+                                            let ring_poly = if wall.is_none() && shape_fit.is_none() {
+                                                Some(ring.outline())
+                                            } else {
+                                                None
+                                            };
+                                            let target_center = if let Some(ref fit) = shape_fit {
+                                                let center_local = match *fit {
+                                                    ShapeFit::Rect { cx, cy, .. } => (cx, cy),
+                                                    ShapeFit::Circle { cx, cy, .. } => (cx, cy),
+                                                    ShapeFit::Slot { p1, p2, .. } => {
+                                                        ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5)
+                                                    }
+                                                };
+                                                op.transform.apply_xy(center_local.0, center_local.1)
+                                            } else {
+                                                ring.centroid()
+                                            };
+                                            // Priority 1: snap helix entry onto a pre-drilled pilot hole
+                                            // covering this Z cut inside the pocket (prevents off-center
+                                            // interrupted edge-chopping against a drilled pilot lip).
+                                            let mut best_pilot: Option<((f64, f64), f64, f64, f64)> = None;
+                                            for &(px, py, pdia, pz_top, pz_bot) in &drilled_pilots {
+                                                if pz_top < z_hi - 0.1 || pz_bot > z_lo + 0.1 || pdia < tdia * 0.5 {
+                                                    continue;
+                                                }
+                                                let Some(clr) = point_wall_clearance((px, py), ring_poly.as_deref()) else {
+                                                    continue;
+                                                };
+                                                let avail_r = clr - keep - 0.05;
+                                                if avail_r <= 0.2 {
+                                                    continue;
+                                                }
+                                                let hr = if pdia >= tdia + 0.5 {
+                                                    // Fit inside the open pilot bore whenever possible
+                                                    let inside_pilot_r = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
+                                                    if inside_pilot_r > 0.2 {
+                                                        req_helix_r.min(inside_pilot_r).min(avail_r)
+                                                    } else {
+                                                        req_helix_r.min(avail_r)
+                                                    }
+                                                } else {
+                                                    req_helix_r.min(avail_r)
+                                                };
+                                                if hr <= 0.2 {
+                                                    continue;
+                                                }
+                                                let dist_c = (px - target_center.0).hypot(py - target_center.1);
+                                                let replace = match best_pilot {
+                                                    None => true,
+                                                    Some((_, _, prev_dia, prev_d)) => {
+                                                        pdia > prev_dia + 0.1
+                                                            || ((pdia - prev_dia).abs() <= 0.1 && dist_c < prev_d)
+                                                    }
+                                                };
+                                                if replace {
+                                                    best_pilot = Some(((px, py), hr, pdia, dist_c));
+                                                }
+                                            }
+                                            if let Some((p_xy, hr, _, _)) = best_pilot {
+                                                return Some((p_xy, hr));
+                                            }
+
+                                            // Priority 2: true geometric center of analytic shape / ring centroid
                                             let Some(w) = wall else {
                                                 if let Some(ref fit) = shape_fit {
-                                                    let (lx, ly) = inv_tf(c);
-                                                    let (clr, center_local, room) = match *fit {
-                                                        ShapeFit::Rect { cx, cy, hx, hy, cr } => {
-                                                            let dx = (lx - cx).abs();
-                                                            let dy = (ly - cy).abs();
-                                                            let d = if cr > 1e-6 && dx > hx - cr && dy > hy - cr {
-                                                                cr - (dx - (hx - cr)).hypot(dy - (hy - cr))
-                                                            } else {
-                                                                (hx - dx).min(hy - dy)
-                                                            };
-                                                            (d, (cx, cy), hx.min(hy))
+                                                    let (center_local, room) = match *fit {
+                                                        ShapeFit::Rect { cx, cy, hx, hy, .. } => {
+                                                            ((cx, cy), hx.min(hy))
                                                         }
-                                                        ShapeFit::Circle { cx, cy, rad } => {
-                                                            (rad - (lx - cx).hypot(ly - cy), (cx, cy), rad)
-                                                        }
+                                                        ShapeFit::Circle { cx, cy, rad } => ((cx, cy), rad),
                                                         ShapeFit::Slot { p1, p2, rad } => {
-                                                            let d = rad - point_segment_distance((lx, ly), p1, p2);
-                                                            let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
-                                                            (d, mid, rad)
+                                                            (((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5), rad)
                                                         }
                                                     };
-                                                    if clr >= keep + req_helix_r - 1e-6 {
-                                                        return Some((c, req_helix_r));
+                                                    let center_xy =
+                                                        op.transform.apply_xy(center_local.0, center_local.1);
+                                                    if room >= keep + req_helix_r - 1e-6 {
+                                                        return Some((center_xy, req_helix_r));
                                                     }
                                                     let r = req_helix_r.min(room - keep - 0.05);
-                                                    return (r > 0.2).then_some((
-                                                        op.transform.apply_xy(center_local.0, center_local.1),
-                                                        r,
-                                                    ));
+                                                    return (r > 0.2).then_some((center_xy, r));
                                                 }
                                                 // Non-polygon / non-ShapeFit contour: verify helix circle fits strictly
                                                 // inside the already-inset toolpath ring before allowing helical entry.
-                                                let ring_poly = ring.outline();
-                                                if ring_poly.len() < 3 {
+                                                let rp = ring_poly.as_deref().unwrap_or(&[]);
+                                                if rp.len() < 3 {
                                                     return None;
                                                 }
-                                                if point_inside_polygon(c, &ring_poly)
-                                                    && point_clearance(c, &ring_poly) >= req_helix_r
+                                                if point_inside_polygon(target_center, rp)
+                                                    && point_clearance(target_center, rp) >= req_helix_r
                                                 {
-                                                    return Some((c, req_helix_r));
+                                                    return Some((target_center, req_helix_r));
                                                 }
-                                                let (spot, room) = helix_spot(ring, &ring_poly);
+                                                let (spot, room) = helix_spot(ring, rp);
                                                 let r = req_helix_r.min(room - 0.05);
-                                                return (point_inside_polygon(spot, &ring_poly) && r > 0.2)
+                                                return (point_inside_polygon(spot, rp) && r > 0.2)
                                                     .then_some((spot, r));
                                             };
-                                            if point_inside_polygon(c, w)
-                                                && point_clearance(c, w) >= keep + req_helix_r
+                                            if point_inside_polygon(target_center, w)
+                                                && point_clearance(target_center, w) >= keep + req_helix_r
                                             {
-                                                return Some((c, req_helix_r));
+                                                return Some((target_center, req_helix_r));
                                             }
                                             let (spot, room) = helix_spot(ring, w);
                                             let r = req_helix_r.min(room - keep - 0.05);
@@ -3015,7 +3197,230 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                        if !rings.is_empty() {
+                                        if let Some(ref ts) = troch_slot {
+                                            // Center-out trochoidal peeling for narrow work-hardening slots:
+                                            // never exceeds min(step_over, 25% D) radial engagement.
+                                            let vx = -ts.uy;
+                                            let vy = ts.ux;
+                                            let to_world = |s: f64, t: f64| -> (f64, f64) {
+                                                op.transform.apply_xy(
+                                                    ts.cx + s * ts.ux + t * vx,
+                                                    ts.cy + s * ts.uy + t * vy,
+                                                )
+                                            };
+                                            let step_s = step_over_mm.min(tdia * 0.25).max(0.4);
+                                            let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(0.25, 1.0);
+                                            let peel_arc_feed = if peel_scale < 0.92 {
+                                                ((feed * peel_scale) * 10.0).round() / 10.0
+                                            } else {
+                                                feed
+                                            };
+                                            let climb_ccw = (cut_dir != "conventional") ^ (ts.det < 0.0);
+                                            let arc_kind = if climb_ccw { "arc_ccw" } else { "arc_cw" };
+                                            let t_sign = if cut_dir != "conventional" { 1.0 } else { -1.0 };
+
+                                            // Prefer a pre-drilled pilot hole on the slot centerline covering this Z pass
+                                            let mut s_entry = 0.0f64;
+                                            let mut pilot_dia: Option<f64> = None;
+                                            for &(px, py, pdia, pz_top, pz_bot) in &drilled_pilots {
+                                                if pz_top < z_cur - 0.1 || pz_bot > z_next + 0.1 || pdia < tdia * 0.5 {
+                                                    continue;
+                                                }
+                                                let (lx, ly) = inv_tf((px, py));
+                                                let s_p = (lx - ts.cx) * ts.ux + (ly - ts.cy) * ts.uy;
+                                                let t_p = (lx - ts.cx) * vx + (ly - ts.cy) * vy;
+                                                if t_p.abs() <= 0.35 && s_p.abs() <= ts.half_c + 0.1 {
+                                                    if pilot_dia.is_none_or(|d| pdia > d) {
+                                                        s_entry = s_p.clamp(-ts.half_c, ts.half_c);
+                                                        pilot_dia = Some(pdia);
+                                                    }
+                                                }
+                                            }
+
+                                            // 1. Enter cleanly at (s_entry, 0) via pilot-safe helix or plunge
+                                            let entry_c = to_world(s_entry, 0.0);
+                                            let mut opened_r = 0.0f64;
+                                            let pilot_clears_tool = pilot_dia.is_some_and(|d| d >= tdia + 0.5);
+                                            if use_helix && req_helix_r > 0.2 {
+                                                let hr = if let Some(pdia) = pilot_dia.filter(|&d| d >= tdia + 0.5) {
+                                                    let inside_p = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
+                                                    if inside_p > 0.2 {
+                                                        req_helix_r.min(inside_p).min(ts.r_peel - 0.05)
+                                                    } else {
+                                                        req_helix_r.min(ts.r_peel - 0.05)
+                                                    }
+                                                } else {
+                                                    req_helix_r.min(ts.r_peel - 0.05)
+                                                };
+                                                if hr > 0.2 {
+                                                    emit_helix_entry(
+                                                        &mut moves,
+                                                        &base,
+                                                        (entry_c.0 + hr, entry_c.1),
+                                                        entry_c,
+                                                        z_cur,
+                                                        z_next,
+                                                        clearance_z,
+                                                        helix_ramp_deg,
+                                                        plunge_feed,
+                                                    );
+                                                    opened_r = hr;
+                                                } else {
+                                                    moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                                                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                }
+                                            } else if pilot_clears_tool || !use_helix {
+                                                moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                                                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                                                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                            }
+
+                                            // 2. Concentrically open entry circle up to full peel radius r_peel
+                                            let mut cur_r = (opened_r + step_s).min(ts.r_peel);
+                                            loop {
+                                                let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+                                                let r_feed = if r_scale < 0.92 {
+                                                    ((feed * r_scale) * 10.0).round() / 10.0
+                                                } else {
+                                                    feed
+                                                };
+                                                let p_neg = to_world(s_entry, -cur_r * t_sign);
+                                                let p_pos = to_world(s_entry, cur_r * t_sign);
+                                                moves.push(Move { kind: "linear".into(), x: Some(p_neg.0), y: Some(p_neg.1), z: Some(z_next), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                moves.push(Move { kind: arc_kind.into(), x: Some(p_pos.0), y: Some(p_pos.1), z: Some(z_next), i: Some(entry_c.0 - p_neg.0), j: Some(entry_c.1 - p_neg.1), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                moves.push(Move { kind: arc_kind.into(), x: Some(p_neg.0), y: Some(p_neg.1), z: Some(z_next), i: Some(entry_c.0 - p_pos.0), j: Some(entry_c.1 - p_pos.1), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                if cur_r >= ts.r_peel - 1e-4 {
+                                                    break;
+                                                }
+                                                cur_r = (cur_r + step_s).min(ts.r_peel);
+                                            }
+                                            let mut cur_pos = to_world(s_entry, -ts.r_peel * t_sign);
+
+                                            // 3. Peel +u side (s_entry -> +half_c)
+                                            let mut s_prev = s_entry;
+                                            while s_prev < ts.half_c - 1e-4 {
+                                                let s_next = (s_prev + step_s).min(ts.half_c);
+                                                let p_back = to_world(s_prev, -ts.r_peel * t_sign);
+                                                if (p_back.0 - cur_pos.0).hypot(p_back.1 - cur_pos.1) > 1e-3 {
+                                                    moves.push(Move { kind: "linear".into(), x: Some(p_back.0), y: Some(p_back.1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                }
+                                                let p_start = to_world(s_next, -ts.r_peel * t_sign);
+                                                let p_end = to_world(s_next, ts.r_peel * t_sign);
+                                                let p_ctr = to_world(s_next, 0.0);
+                                                moves.push(Move { kind: "linear".into(), x: Some(p_start.0), y: Some(p_start.1), z: Some(z_next), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                moves.push(Move { kind: arc_kind.into(), x: Some(p_end.0), y: Some(p_end.1), z: Some(z_next), i: Some(p_ctr.0 - p_start.0), j: Some(p_ctr.1 - p_start.1), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                cur_pos = p_end;
+                                                s_prev = s_next;
+                                            }
+
+                                            // 4. Peel -u side (s_entry -> -half_c)
+                                            if s_entry > -ts.half_c + 1e-4 {
+                                                let p_mid = to_world(s_prev, 0.0);
+                                                moves.push(Move { kind: "linear".into(), x: Some(p_mid.0), y: Some(p_mid.1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                moves.push(Move { kind: "linear".into(), x: Some(entry_c.0), y: Some(entry_c.1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                cur_pos = entry_c;
+                                                let mut s_prev_n = s_entry;
+                                                while s_prev_n > -ts.half_c + 1e-4 {
+                                                    let s_next_n = (s_prev_n - step_s).max(-ts.half_c);
+                                                    // Negating u also negates v so (u_neg, v_neg) stays right-handed!
+                                                    let p_back = to_world(s_prev_n, ts.r_peel * t_sign);
+                                                    if (p_back.0 - cur_pos.0).hypot(p_back.1 - cur_pos.1) > 1e-3 {
+                                                        moves.push(Move { kind: "linear".into(), x: Some(p_back.0), y: Some(p_back.1), z: Some(z_next), feed: Some(feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                    }
+                                                    let p_start = to_world(s_next_n, ts.r_peel * t_sign);
+                                                    let p_end = to_world(s_next_n, -ts.r_peel * t_sign);
+                                                    let p_ctr = to_world(s_next_n, 0.0);
+                                                    moves.push(Move { kind: "linear".into(), x: Some(p_start.0), y: Some(p_start.1), z: Some(z_next), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                    moves.push(Move { kind: arc_kind.into(), x: Some(p_end.0), y: Some(p_end.1), z: Some(z_next), i: Some(p_ctr.0 - p_start.0), j: Some(p_ctr.1 - p_start.1), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                                                    cur_pos = p_end;
+                                                    s_prev_n = s_next_n;
+                                                }
+                                            }
+
+                                            // 5. Final perimeter wall cleanup pass (removes any side-wall peel cusps)
+                                            let mut at: Option<(f64, f64)> = Some(cur_pos);
+                                            if pocket_comp_mode == MillCompMode::Cam {
+                                                if let Some(outer_ring) = rings.last() {
+                                                    let near_wall = outer_ring.starting_nearest(cur_pos);
+                                                    moves.push(Move {
+                                                        kind: "linear".into(),
+                                                        x: Some(near_wall.start.0),
+                                                        y: Some(near_wall.start.1),
+                                                        z: Some(z_next),
+                                                        feed: Some(feed),
+                                                        feed_mode: Some("mm_min".into()),
+                                                        ..base.clone()
+                                                    });
+                                                    emit_contour_path_moves_scaled(
+                                                        &mut moves,
+                                                        &near_wall,
+                                                        z_next,
+                                                        feed,
+                                                        concave_arc,
+                                                        &base,
+                                                    );
+                                                }
+                                            } else {
+                                                let finish_paths: Vec<ContourPath2D> =
+                                                    if pocket_comp_mode == MillCompMode::Controller
+                                                        && !nominal_wall_paths.is_empty()
+                                                    {
+                                                        nominal_wall_paths.clone()
+                                                    } else if let Some(outer_ring) = rings.last() {
+                                                        vec![outer_ring.clone()]
+                                                    } else {
+                                                        Vec::new()
+                                                    };
+                                                let lead_arc_r = parse_lead_arc_rad(op.fields.get("lead_in"));
+                                                let lead_d = if pocket_comp_mode == MillCompMode::Controller {
+                                                    q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
+                                                } else {
+                                                    q_opt(op.fields.get("lead_in")).unwrap_or(2.0).max(1.5)
+                                                };
+                                                let lead_out_d = if pocket_comp_mode == MillCompMode::Controller {
+                                                    q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(tr + 1.5)
+                                                } else {
+                                                    q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(1.5)
+                                                };
+                                                for fp in &finish_paths {
+                                                    emit_crc_contour_pass(
+                                                        &mut moves,
+                                                        fp,
+                                                        z_cur,
+                                                        z_next,
+                                                        safe_link_z,
+                                                        clearance_z,
+                                                        plunge_feed,
+                                                        feed,
+                                                        crc_code,
+                                                        pocket_comp_mode,
+                                                        lead_d,
+                                                        lead_out_d,
+                                                        lead_arc_r,
+                                                        true,
+                                                        tr,
+                                                        at.is_some(),
+                                                        &base,
+                                                    );
+                                                    at = None;
+                                                }
+                                            }
+                                            if let Some(ref cb) = cad_boundary {
+                                                attach_cad_to_last_cut(
+                                                    &mut moves,
+                                                    json!({
+                                                        "kind": "pocket",
+                                                        "boundary": cb,
+                                                        "islands": cad_islands,
+                                                        "z_top": r2(z_top),
+                                                        "z_bottom": r2(z_next),
+                                                        "wall_alw": r2(leave_w),
+                                                        "floor_alw": r2(leave_f),
+                                                    }),
+                                                );
+                                            }
+                                        } else if !rings.is_empty() {
                                             let mut at: Option<(f64, f64)> = None;
                                             let rough_end = if pocket_comp_mode != MillCompMode::Cam && rings.len() > 1 {
                                                 rings.len() - 1
@@ -3024,17 +3429,22 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                             } else {
                                                 rings.len()
                                             };
-                                            for ring in &rings[..rough_end] {
+                                            for (ring_idx, ring) in rings[..rough_end].iter().enumerate() {
                                                 // Along the floor from `p` to the ring's start, or to
                                                 // its point nearest `p` where the start is much further,
                                                 // when that keeps clear of the walls.
                                                 let reach = |p: (f64, f64)| {
-                                                    let Some(w) = wall else {
-                                                        return Some(ring.clone());
-                                                    };
                                                     let near = ring.starting_nearest(p);
                                                     let far = |q: (f64, f64)| {
                                                         (q.0 - p.0).hypot(q.1 - p.1)
+                                                    };
+                                                    let Some(w) = wall else {
+                                                        if far(ring.start)
+                                                            <= far(near.start) + 1.5 * step_over_mm
+                                                        {
+                                                            return Some(ring.clone());
+                                                        }
+                                                        return Some(near);
                                                     };
                                                     if far(ring.start)
                                                         <= far(near.start) + 2.0 * step_over_mm
@@ -3053,12 +3463,14 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         || point_inside_polygon(*p, &ring.outline())
                                                 };
                                                 let mut path = at.filter(around).and_then(reach);
+                                                let mut entered_helix_r = 0.0f64;
                                                 if path.is_none() {
                                                     // Entering afresh: lift off the floor first, if on it.
                                                     if at.is_some() {
                                                         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                     }
-                                                    if let Some(((cx, cy), hr)) = helix(ring) {
+                                                    if let Some(((cx, cy), hr)) = helix(ring, z_cur, z_next) {
+                                                        entered_helix_r = hr;
                                                         emit_helix_entry(
                                                             &mut moves,
                                                             &base,
@@ -3076,6 +3488,25 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         }
                                                     }
                                                 }
+                                                // Innermost clearing ring plows a 100%-width full slot when it
+                                                // extends past the helix bore; derate feed accordingly so the
+                                                // cutter is not overloaded on 100% engagement.
+                                                let is_full_slot_ring = if ring_idx == 0 {
+                                                    let pts = ring.outline();
+                                                    let (mut rx0, mut rx1, mut ry0, mut ry1) =
+                                                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                                                    for &(px, py) in &pts {
+                                                        rx0 = rx0.min(px);
+                                                        rx1 = rx1.max(px);
+                                                        ry0 = ry0.min(py);
+                                                        ry1 = ry1.max(py);
+                                                    }
+                                                    let max_span = (rx1 - rx0).max(ry1 - ry0);
+                                                    !use_helix || max_span > 2.0 * entered_helix_r + 0.5
+                                                } else {
+                                                    false
+                                                };
+                                                let ring_feed = if is_full_slot_ring { slot_feed } else { feed };
                                                 let path = match path {
                                                     Some(path) => {
                                                         moves.push(Move {
@@ -3083,7 +3514,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                             x: Some(path.start.0),
                                                             y: Some(path.start.1),
                                                             z: Some(z_next),
-                                                            feed: Some(feed),
+                                                            feed: Some(ring_feed),
                                                             feed_mode: Some("mm_min".into()),
                                                             ..base.clone()
                                                         });
@@ -3100,7 +3531,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                                 clearance_z,
                                                                 angle_deg,
                                                                 plunge_feed,
-                                                                feed,
+                                                                ring_feed,
                                                             )
                                                         }
                                                         _ => {
@@ -3111,7 +3542,14 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         }
                                                     },
                                                 };
-                                                emit_contour_path_moves(&mut moves, &path, z_next, feed, &base);
+                                                emit_contour_path_moves_scaled(
+                                                    &mut moves,
+                                                    &path,
+                                                    z_next,
+                                                    ring_feed,
+                                                    concave_arc,
+                                                    &base,
+                                                );
                                                 at = Some(path.end());
                                             }
                                             if pocket_comp_mode != MillCompMode::Cam {
@@ -3502,7 +3940,14 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 moves.push(Move { kind: "rapid".into(), x: Some(wp.start.0), y: Some(wp.start.1), ..base.clone() });
                                                 moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
                                                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
-                                                emit_contour_path_moves(&mut moves, wp, z_next, feed, &base);
+                                                emit_contour_path_moves_scaled(
+                                                    &mut moves,
+                                                    wp,
+                                                    z_next,
+                                                    feed,
+                                                    if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None },
+                                                    &base,
+                                                );
                                             }
                                         }
 
@@ -3853,7 +4298,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 path.clone()
                                             }
                                         };
-                                        emit_contour_path_moves(&mut moves, &cut_path, z_next, feed, &base);
+                                        emit_contour_path_moves_scaled(
+                                            &mut moves,
+                                            &cut_path,
+                                            z_next,
+                                            feed,
+                                            if inside && op.kind != "edge_break" && tr > 0.1 {
+                                                Some((tr, cut_dir != "conventional"))
+                                            } else {
+                                                None
+                                            },
+                                            &base,
+                                        );
                                     }
                                 }
 
@@ -4067,6 +4523,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             }
                             for (px, py) in pts {
+                                if op.kind == "drill" {
+                                    drilled_pilots.push((px, py, hole_dia, z_top, z_top - depth));
+                                }
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
                                 let mut hole_meta = json!({
                                     "z_top_mm": z_top,
@@ -5504,18 +5963,37 @@ struct ContourPath2D {
 
 impl ContourPath2D {
     fn centroid(&self) -> (f64, f64) {
-        let mut sx = self.start.0;
-        let mut sy = self.start.1;
-        let mut n = 1.0;
-        for seg in &self.segs {
-            let to = match *seg {
-                PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
-            };
-            sx += to.0;
-            sy += to.1;
-            n += 1.0;
+        let mut pts = self.outline();
+        if pts.len() >= 2 {
+            let first = pts[0];
+            let last = *pts.last().unwrap();
+            if (last.0 - first.0).hypot(last.1 - first.1) <= 1e-4 {
+                pts.pop();
+            }
         }
-        (sx / n, sy / n)
+        if pts.len() >= 3 {
+            let mut area2 = 0.0;
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            for k in 0..pts.len() {
+                let (x0, y0) = pts[k];
+                let (x1, y1) = pts[(k + 1) % pts.len()];
+                let cross = x0 * y1 - x1 * y0;
+                area2 += cross;
+                cx += (x0 + x1) * cross;
+                cy += (y0 + y1) * cross;
+            }
+            if area2.abs() > 1e-6 {
+                return (cx / (3.0 * area2), cy / (3.0 * area2));
+            }
+        }
+        if !pts.is_empty() {
+            let n = pts.len() as f64;
+            let sx: f64 = pts.iter().map(|p| p.0).sum();
+            let sy: f64 = pts.iter().map(|p| p.1).sum();
+            return (sx / n, sy / n);
+        }
+        self.start
     }
 
     fn reversed(&self) -> Self {
@@ -5553,6 +6031,20 @@ fn emit_contour_path_moves(
     feed: f64,
     base: &Move,
 ) {
+    emit_contour_path_moves_scaled(moves, path, z_next, feed, None, base);
+}
+
+/// Emit 2D contour path moves at `z_next`, optionally applying inverse-radius feedrate
+/// compensation on concave internal arcs (`Some((tool_radius, concave_ccw))`) so the outer
+/// cutting edge maintains the programmed chip load instead of accelerating by `(R + r) / R`.
+fn emit_contour_path_moves_scaled(
+    moves: &mut Vec<Move>,
+    path: &ContourPath2D,
+    z_next: f64,
+    feed: f64,
+    concave_arc: Option<(f64, bool)>,
+    base: &Move,
+) {
     let mut cur = path.start;
     for seg in &path.segs {
         match *seg {
@@ -5571,6 +6063,25 @@ fn emit_contour_path_moves(
                 }
             }
             PathSeg2D::Arc { to, center, ccw } => {
+                let arc_feed = if let Some((tr, concave_ccw)) = concave_arc {
+                    if ccw == concave_ccw && tr > 0.1 {
+                        let r_path = (cur.0 - center.0).hypot(cur.1 - center.1);
+                        let scale = if r_path > 1e-4 {
+                            (r_path / (r_path + tr)).clamp(0.25, 1.0)
+                        } else {
+                            0.25
+                        };
+                        if scale < 0.92 {
+                            ((feed * scale) * 10.0).round() / 10.0
+                        } else {
+                            feed
+                        }
+                    } else {
+                        feed
+                    }
+                } else {
+                    feed
+                };
                 moves.push(Move {
                     kind: if ccw { "arc_ccw".into() } else { "arc_cw".into() },
                     x: Some(to.0),
@@ -5578,7 +6089,7 @@ fn emit_contour_path_moves(
                     z: Some(z_next),
                     i: Some(center.0 - cur.0),
                     j: Some(center.1 - cur.1),
-                    feed: Some(feed),
+                    feed: Some(arc_feed),
                     feed_mode: Some("mm_min".into()),
                     ..base.clone()
                 });
@@ -5921,9 +6432,14 @@ fn emit_crc_contour_pass(
             },
             ..base.clone()
         });
-        // Contour cutting moves
+        // Contour cutting moves (scale concave internal arcs when programmed at tool centerline)
+        let concave_arc = if inside_contour && comp_mode != MillCompMode::Controller && tool_r > 0.1 {
+            Some((tool_r, crc_code != "G42"))
+        } else {
+            None
+        };
         let cut_start = moves.len();
-        emit_contour_path_moves(moves, &path, z_next, feed, base);
+        emit_contour_path_moves_scaled(moves, &path, z_next, feed, concave_arc, base);
         if comp_mode != MillCompMode::Cam {
             for mv in &mut moves[cut_start..] {
                 let mut obj = match std::mem::take(&mut mv.meta) {
@@ -6010,8 +6526,13 @@ fn emit_crc_contour_pass(
         ..base.clone()
     });
     // Contour cutting moves with active CRC metadata
+    let concave_arc = if inside_contour && comp_mode != MillCompMode::Controller && tool_r > 0.1 {
+        Some((tool_r, crc_code != "G42"))
+    } else {
+        None
+    };
     let cut_start = moves.len();
-    emit_contour_path_moves(moves, &path, z_next, feed, base);
+    emit_contour_path_moves_scaled(moves, &path, z_next, feed, concave_arc, base);
     for mv in &mut moves[cut_start..] {
         let mut obj = match std::mem::take(&mut mv.meta) {
             serde_json::Value::Object(m) => m,
