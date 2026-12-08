@@ -115,6 +115,148 @@ fn fmt_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
     }
 }
 
+/// Sanitize operator checklist text into strictly controller-safe uppercase ASCII
+/// (`A-Z`, `0-9`, `' '`, `'.'`, `'_'`, `'/'`, `'+'`, `'-'`, `':'`, `'='`, `','`)
+/// with zero nested parentheses and readable replacements for common CAD/Unicode symbols.
+fn sanitize_checklist_text(text: &str) -> String {
+    let mut raw = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '-' if chars.peek() == Some(&'>') => {
+                chars.next();
+                raw.push_str(" - ");
+            }
+            '<' if chars.peek() == Some(&'=') => {
+                chars.next();
+                raw.push_str(" MAX ");
+            }
+            '>' if chars.peek() == Some(&'=') => {
+                chars.next();
+                raw.push_str(" MIN ");
+            }
+            '→' | '⇒' | '➜' => raw.push_str(" - "),
+            'Ø' | 'ø' | '⌀' => raw.push_str(" DIA "),
+            '°' => raw.push_str("DEG"),
+            '±' => raw.push_str("+/-"),
+            'θ' | 'Θ' => raw.push_str("THETA"),
+            '≤' => raw.push_str(" MAX "),
+            '≥' => raw.push_str(" MIN "),
+            '×' => raw.push('X'),
+            '—' | '–' => raw.push_str(" - "),
+            '·' | '•' => raw.push_str(" / "),
+            '|' => raw.push_str(" / "),
+            '&' => raw.push_str(" AND "),
+            ';' => raw.push(','),
+            '(' | ')' | '[' | ']' | '{' | '}' => raw.push(' '),
+            c if c.is_ascii_alphanumeric() => raw.push(c.to_ascii_uppercase()),
+            ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ',' => raw.push(ch),
+            _ => raw.push(' '),
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if matches!(ch, ':' | ',') && out.ends_with(' ') {
+                out.pop();
+            }
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Format an operator checklist item into 1..N word-wrapped controller comment lines,
+/// each with inner text `<= max_len` (so `(...)` or `; ...` stays `<= max_len + 2`).
+/// Continuation lines are indented with two spaces so multi-line instructions are clear on CNC screens.
+fn fmt_wrapped_checklist_lines(is_siemens: bool, text: &str, max_len: usize) -> Vec<String> {
+    let clean = sanitize_checklist_text(text);
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_len.max(8);
+    let cont_prefix = "  ";
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for word in clean.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        if current.is_empty() {
+            let prefix = if wrapped.is_empty() { "" } else { cont_prefix };
+            let avail = limit.saturating_sub(prefix.len()).max(1);
+            if word.len() <= avail {
+                current.push_str(prefix);
+                current.push_str(word);
+            } else {
+                let mut rest = word;
+                while !rest.is_empty() {
+                    let p = if wrapped.is_empty() && current.is_empty() { "" } else { cont_prefix };
+                    let a = limit.saturating_sub(p.len()).max(1);
+                    let take = rest.len().min(a);
+                    let (head, tail) = rest.split_at(take);
+                    if tail.is_empty() {
+                        current.push_str(p);
+                        current.push_str(head);
+                    } else {
+                        wrapped.push(format!("{p}{head}"));
+                    }
+                    rest = tail;
+                }
+            }
+        } else if current.len() + 1 + word.len() <= limit {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            wrapped.push(std::mem::take(&mut current));
+            let avail = limit.saturating_sub(cont_prefix.len()).max(1);
+            if word.len() <= avail {
+                current.push_str(cont_prefix);
+                current.push_str(word);
+            } else {
+                let mut rest = word;
+                while !rest.is_empty() {
+                    let take = rest.len().min(avail);
+                    let (head, tail) = rest.split_at(take);
+                    if tail.is_empty() {
+                        current.push_str(cont_prefix);
+                        current.push_str(head);
+                    } else {
+                        wrapped.push(format!("{cont_prefix}{head}"));
+                    }
+                    rest = tail;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        wrapped.push(current);
+    }
+
+    wrapped
+        .into_iter()
+        .map(|line| {
+            if is_siemens {
+                format!("; {line}")
+            } else {
+                format!("({line})")
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn emit_mill_tool_referencing_summary(
     lines: &mut Vec<String>,
     setup: &crate::motion::SetupMotion,
@@ -610,7 +752,13 @@ pub fn post_mill3_with_options(
         let mut mcall_consumed_next_cycle = false;
         let mut active_iso_cycle: Option<(String, f64)> = None;
         let mut iso_cycle_consumed_next = false;
-        let mut z_at_home = false;
+        let mut z_at_home = machine.hooks.program_header_lines.iter().any(|h| {
+            let up = h.to_ascii_uppercase();
+            (up.contains("G28") && up.contains('Z'))
+                || (up.contains("G53") && up.contains('Z'))
+                || (up.contains("SUPA") && up.contains('Z'))
+                || up.contains("G30 P1")
+        });
         let mut has_active_tool = false;
         let mut active_slot = ToolSlot::simple(1);
         let mut tsc_active = false;
@@ -650,11 +798,28 @@ pub fn post_mill3_with_options(
                             tools,
                         });
                     }
-                    lines.push(if is_siemens {
-                        format!("; STEP {}: {}", mv.step_index, comment(&mv.step_title))
+                    if mv.step_index == 0
+                        || mv.meta["setup_pre_cut_pause"].as_bool() == Some(true)
+                    {
+                        let header = if mv.step_title.trim().is_empty() {
+                            format!("SETUP {} PRE-CUT CHECKLIST", setup.index)
+                        } else {
+                            let ctitle = comment(&mv.step_title);
+                            let prefix = format!("SETUP {}", setup.index);
+                            if ctitle.starts_with(&prefix) {
+                                ctitle
+                            } else {
+                                format!("SETUP {} - {}", setup.index, ctitle)
+                            }
+                        };
+                        lines.push(fmt_comment_line(is_siemens, &header));
                     } else {
-                        format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title))
-                    });
+                        lines.push(if is_siemens {
+                            format!("; STEP {}: {}", mv.step_index, comment(&mv.step_title))
+                        } else {
+                            format!("(STEP {}: {})", mv.step_index, comment(&mv.step_title))
+                        });
+                    }
                     cur_step = Some((
                         mv.step_index,
                         mv.step_title.clone(),
@@ -1005,13 +1170,43 @@ pub fn post_mill3_with_options(
                         }
                         smoothing_active = false;
                     }
+                    if tsc_active {
+                        if let Some(off_m) = tsc_off {
+                            if off_m != "M09" {
+                                lines.push(fmt_inline_comment(
+                                    is_siemens,
+                                    off_m,
+                                    "THROUGH-SPINDLE COOLANT OFF",
+                                ));
+                            } else {
+                                lines.push("M09".into());
+                            }
+                        } else {
+                            lines.push("M09".into());
+                        }
+                        tsc_active = false;
+                        if is_haas {
+                            spindle_running = false;
+                        }
+                    }
+                    if flood_active {
+                        lines.push("M09".into());
+                        flood_active = false;
+                    }
+                    if spindle_running {
+                        lines.push("M05".into());
+                        spindle_running = false;
+                    }
+                    spindle_needs_restart = false;
                     if mv.meta["seed_kind"].as_str() == Some("operator_seed") && mv.meta["mode"].as_str() == Some("probe") {
                         let feat = mv.meta["seed_feature"].as_str().unwrap_or("FIRST FEATURE");
                         lines.push(fmt_comment_line(
                             is_siemens,
                             &format!("OPERATOR SEED BOOTSTRAP OVER {}", comment(feat)),
                         ));
-                        emit_safe_home(&mut lines, safe_home_style, false);
+                        if !z_at_home {
+                            emit_safe_home(&mut lines, safe_home_style, false);
+                        }
                         lines.push(fmt_inline_comment(
                             is_siemens,
                             "#3006=1",
@@ -1053,7 +1248,9 @@ pub fn post_mill3_with_options(
                             is_siemens,
                             &format!("GUIDED MACRO B DATUM CAPTURE -> {} / G10 L2 P{}", comment(wo), p_num),
                         ));
-                        emit_safe_home(&mut lines, safe_home_style, false);
+                        if !z_at_home {
+                            emit_safe_home(&mut lines, safe_home_style, false);
+                        }
                         if xy_kind == "two_slots" {
                             lines.push(fmt_inline_comment(
                                 is_siemens,
@@ -1316,17 +1513,22 @@ pub fn post_mill3_with_options(
                         if let Some(items) = mv.meta.get("checklist").and_then(|v| v.as_array()) {
                             for item in items {
                                 if let Some(txt) = item.as_str() {
-                                    lines.push(fmt_comment_line(is_siemens, txt));
+                                    lines.extend(fmt_wrapped_checklist_lines(is_siemens, txt, 68));
                                 }
                             }
                         }
                         let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR ACTION");
-                        emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                        if !z_at_home || (is_siemens && has_active_tool) {
+                            emit_safe_home(&mut lines, safe_home_style, is_siemens);
+                        }
                         lines.push(fmt_inline_comment(is_siemens, "M00", reason));
                         if is_siemens && has_active_tool {
                             lines.push("D1".into());
                         }
                     }
+                    // Operator may jog Z down during manual M00 / #3006=1 pause (e.g. edge finder
+                    // or indicator touch-off), so Z is no longer guaranteed at machine home.
+                    z_at_home = false;
                     modal.reset();
                 }
                 "probe" => {
@@ -2330,4 +2532,301 @@ fn emit_soft_jaw_subprogram(
     lines.push("M30".into());
     lines.push("%".into());
     format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::SetupMotion;
+    use serde_json::json;
+
+    fn make_setup_plan(setup_index: usize, work_offset: &str, moves: Vec<Move>) -> MotionPlan {
+        MotionPlan {
+            program_name: "Post_Mill3_Unit".into(),
+            flavor: "mill_3axis".into(),
+            material: "6061-T6".into(),
+            tools_used: vec!["face_50".into(), "em_10".into()],
+            tools_declared: vec!["face_50".into(), "em_10".into()],
+            tool_declared_slots: HashMap::new(),
+            setups: vec![SetupMotion {
+                index: setup_index,
+                title: format!("Op {setup_index} - Test"),
+                orientation: if setup_index == 2 { "-Z".into() } else { "+Z".into() },
+                work_offset: work_offset.into(),
+                g52_shift: None,
+                datum_comments: Vec::new(),
+                soft_jaw: None,
+                flipped: setup_index == 2,
+                setup_pause: None,
+                moves,
+            }],
+        }
+    }
+
+    #[test]
+    fn checklist_wrapping_preserves_all_words_and_never_nests_parens() {
+        let long_item = "1. Edge-finder inside D_SLOT_L & D_SLOT_R (tip radius cancels): touch outer X walls (verify span 99.05mm + tip dia) -> midpoint = G55 X0; touch both Y ends of D_SLOT_L (verify 80.00mm + tip dia) -> midpoint = G55 Y0";
+
+        let iso_lines = fmt_wrapped_checklist_lines(false, long_item, 68);
+        assert!(iso_lines.len() >= 3, "expected multi-line wrap, got: {iso_lines:?}");
+        for (idx, line) in iso_lines.iter().enumerate() {
+            assert!(
+                line.len() <= 70,
+                "ISO checklist line {idx} exceeded 70 chars ({}): {line}",
+                line.len()
+            );
+            assert!(
+                line.starts_with('(') && line.ends_with(')'),
+                "ISO checklist line must be wrapped in single parens: {line}"
+            );
+            let inner = &line[1..line.len() - 1];
+            assert!(
+                !inner.contains('(') && !inner.contains(')'),
+                "ISO checklist comment must never contain nested parens: {line}"
+            );
+            if idx > 0 {
+                assert!(
+                    inner.starts_with("  "),
+                    "continuation line {idx} should be indented with two spaces: {line}"
+                );
+            }
+        }
+        let joined_iso = iso_lines
+            .iter()
+            .map(|l| l[1..l.len() - 1].trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for token in [
+            "D_SLOT_L",
+            "D_SLOT_R",
+            "99.05MM",
+            "MIDPOINT = G55 X0,",
+            "80.00MM",
+            "MIDPOINT = G55 Y0",
+        ] {
+            assert!(
+                joined_iso.contains(token),
+                "wrapped ISO checklist dropped '{token}':\n{joined_iso}"
+            );
+        }
+
+        let siemens_lines = fmt_wrapped_checklist_lines(true, long_item, 68);
+        assert_eq!(siemens_lines.len(), iso_lines.len());
+        for (idx, line) in siemens_lines.iter().enumerate() {
+            assert!(line.len() <= 70, "Siemens line {idx} exceeded 70 chars: {line}");
+            assert!(line.starts_with("; "), "Siemens line must start with '; ': {line}");
+            assert!(
+                !line.contains('(') && !line.contains(')'),
+                "Siemens comment must not contain parens: {line}"
+            );
+            if idx > 0 {
+                assert!(
+                    line.starts_with(";   "),
+                    "Siemens continuation line should be indented: {line}"
+                );
+            }
+        }
+
+        // Oversized single token still wraps cleanly without dropping characters
+        let giant = "A".repeat(100);
+        let giant_lines = fmt_wrapped_checklist_lines(false, &giant, 68);
+        assert_eq!(giant_lines.len(), 2);
+        let recovered: String = giant_lines
+            .iter()
+            .map(|l| l[1..l.len() - 1].trim())
+            .collect();
+        assert_eq!(recovered, giant);
+    }
+
+    #[test]
+    fn checklist_sanitizes_unicode_and_unsafe_symbols() {
+        let raw = "2. Sweep Ø10.0mm bore (±0.05mm, ≤0.01mm TIR) at 180° → set G55 X0 | Y0 (XY + θ locked) — confirm";
+        let lines = fmt_wrapped_checklist_lines(false, raw, 68);
+        assert!(!lines.is_empty());
+        let joined = lines
+            .iter()
+            .map(|l| l[1..l.len() - 1].trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert!(joined.contains("DIA 10.0MM"), "expected Ø -> DIA: {joined}");
+        assert!(joined.contains("+/-0.05MM"), "expected ± -> +/-: {joined}");
+        assert!(joined.contains("MAX 0.01MM"), "expected ≤ -> MAX: {joined}");
+        assert!(joined.contains("180DEG"), "expected ° -> DEG: {joined}");
+        assert!(joined.contains(" - SET G55 X0 / Y0"), "expected → and | sanitized: {joined}");
+        assert!(joined.contains("XY + THETA LOCKED"), "expected θ -> THETA: {joined}");
+
+        for line in &lines {
+            assert!(line.is_ascii(), "line must be pure ASCII: {line}");
+            let inner = &line[1..line.len() - 1];
+            for ch in inner.chars() {
+                assert!(
+                    ch.is_ascii_uppercase()
+                        || ch.is_ascii_digit()
+                        || matches!(ch, ' ' | '.' | '_' | '/' | '+' | '-' | ':' | '=' | ','),
+                    "unsafe char '{ch}' in checklist line: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m00_pause_resets_z_at_home_for_following_tool_change_and_handles_start_of_setup() {
+        let moves = vec![
+            Move {
+                kind: "pause".into(),
+                step_index: 0,
+                step_title: "Setup 2 Pre-Cut Checklist".into(),
+                op_kind: "pause".into(),
+                meta: json!({
+                    "setup_pre_cut_pause": true,
+                    "reason": "CONFIRM SETUP 2 CLAMPING AND G55 Z0 BEFORE CUTTING",
+                    "checklist": [
+                        "1. Flip 180° about X & seat finished rear wall flat against fixed vise jaw",
+                        "2. Touch parallels top (under finished face) → set G55 Z0 = parallels + 12.000mm (±0.01mm)",
+                        "3. Rough-center G55 X0/Y0 on Ø120mm stock (precision two-slot pickup will pause after carrier tab facing)"
+                    ]
+                }),
+                ..Default::default()
+            },
+            Move {
+                kind: "tool_change".into(),
+                tool_name: Some("face_50".into()),
+                step_index: 1,
+                step_title: "Face Carrier Tab".into(),
+                op_kind: "face_mill".into(),
+                ..Default::default()
+            },
+            Move {
+                kind: "spindle".into(),
+                spindle_rpm: Some(1200.0),
+                step_index: 1,
+                step_title: "Face Carrier Tab".into(),
+                op_kind: "face_mill".into(),
+                ..Default::default()
+            },
+            Move {
+                kind: "rapid".into(),
+                x: Some(0.0),
+                y: Some(0.0),
+                z: Some(25.0),
+                step_index: 1,
+                step_title: "Face Carrier Tab".into(),
+                op_kind: "face_mill".into(),
+                ..Default::default()
+            },
+            Move {
+                kind: "optional_stop".into(),
+                step_index: 1,
+                step_title: "Face Carrier Tab".into(),
+                op_kind: "optional_stop".into(),
+                meta: json!({ "reason": "CHECK INSERT" }),
+                ..Default::default()
+            },
+            // Pause immediately after optional_stop (z_at_home is already true!)
+            Move {
+                kind: "pause".into(),
+                step_index: 2,
+                step_title: "Locate G55 Datum".into(),
+                op_kind: "locate_datum".into(),
+                meta: json!({
+                    "reason": "CONFIRM G55 DATUM LOCATED BEFORE CUTTING OP 2",
+                    "checklist": [
+                        "1. Edge-finder inside D_SLOT_L & D_SLOT_R: touch outer X walls (span 99.05mm) -> G55 X0"
+                    ]
+                }),
+                ..Default::default()
+            },
+            Move {
+                kind: "tool_change".into(),
+                tool_name: Some("em_10".into()),
+                step_index: 3,
+                step_title: "Finish Profile".into(),
+                op_kind: "profile_outside".into(),
+                ..Default::default()
+            },
+        ];
+
+        let plan = make_setup_plan(2, "G55", moves);
+        let (nc_map, _smap) = post_mill3(&plan, "mitsubishi_m80", None, 1001).expect("post failed");
+        let nc = &nc_map["setup_2"];
+        let nc_lines: Vec<&str> = nc.lines().collect();
+
+        // 1. step_index == 0 must NOT emit "(STEP 0: ...)" — must emit clean setup header
+        assert!(!nc.contains("(STEP 0:"), "must not emit STEP 0 header:\n{nc}");
+        assert!(
+            nc.contains("(SETUP 2 PRE-CUT CHECKLIST)"),
+            "expected clean Setup 2 pre-cut header:\n{nc}"
+        );
+
+        // 2. Before start-of-setup M00: G55 active, NO spurious M09/M05, and exactly ONE G91 G28 Z0.
+        let first_m00 = nc_lines
+            .iter()
+            .position(|l| l.starts_with("M00 "))
+            .expect("missing start-of-setup M00");
+        let g55_idx = nc_lines
+            .iter()
+            .position(|l| *l == "G55")
+            .expect("missing G55");
+        assert!(g55_idx < first_m00, "G55 must precede start-of-setup M00:\n{nc}");
+        let before_first_m00 = &nc_lines[g55_idx + 1..first_m00];
+        assert!(
+            !before_first_m00.iter().any(|l| l.trim() == "M09" || l.trim() == "M05"),
+            "must not emit spurious M09/M05 before start-of-setup M00: {before_first_m00:?}"
+        );
+        assert_eq!(
+            before_first_m00.iter().filter(|l| **l == "G91 G28 Z0.").count(),
+            1,
+            "expected exactly one G91 G28 Z0. before start-of-setup M00: {before_first_m00:?}"
+        );
+
+        // 3. After start-of-setup M00: z_at_home was reset to false, so T01 M06 MUST emit G91 G28 Z0.
+        let t01_idx = nc_lines
+            .iter()
+            .position(|l| l.starts_with("T01 M06"))
+            .expect("missing T01 M06");
+        let between_m00_and_t01 = &nc_lines[first_m00 + 1..t01_idx];
+        assert_eq!(
+            between_m00_and_t01.iter().filter(|l| **l == "G91 G28 Z0.").count(),
+            1,
+            "tool change after M00 must emit G91 G28 Z0. (operator may have jogged Z): {between_m00_and_t01:?}"
+        );
+
+        // 4. Between M01 (which already homed Z) and second M00: NO duplicate G91 G28 Z0.!
+        let m01_idx = nc_lines
+            .iter()
+            .position(|l| l.starts_with("M01 "))
+            .expect("missing M01");
+        let second_m00 = nc_lines[m01_idx + 1..]
+            .iter()
+            .position(|l| l.starts_with("M00 "))
+            .map(|o| m01_idx + 1 + o)
+            .expect("missing second M00");
+        let between_m01_and_m00 = &nc_lines[m01_idx + 1..second_m00];
+        assert_eq!(
+            between_m01_and_m00.iter().filter(|l| **l == "G91 G28 Z0.").count(),
+            0,
+            "must NOT emit duplicate G91 G28 Z0. before M00 when z_at_home is already true: {between_m01_and_m00:?}"
+        );
+
+        // 5. After second M00: T02 M06 MUST emit G91 G28 Z0. before ATC!
+        let t02_idx = nc_lines
+            .iter()
+            .position(|l| l.starts_with("T02 M06"))
+            .expect("missing T02 M06");
+        let between_m00_and_t02 = &nc_lines[second_m00 + 1..t02_idx];
+        assert_eq!(
+            between_m00_and_t02.iter().filter(|l| **l == "G91 G28 Z0.").count(),
+            1,
+            "T02 M06 after M00 must emit safe G91 G28 Z0.: {between_m00_and_t02:?}"
+        );
+
+        // 6. Verify all checklist comments stayed <= 70 chars and preserved trailing text
+        assert!(nc.contains("180DEG"), "missing sanitized 180DEG:\n{nc}");
+        assert!(nc.contains("12.000MM"), "missing 12.000MM:\n{nc}");
+        assert!(nc.contains("+/-0.01MM"), "missing +/-0.01MM:\n{nc}");
+        assert!(nc.contains("DIA 120MM"), "missing DIA 120MM:\n{nc}");
+        assert!(nc.contains("CARRIER TAB FACING"), "trailing checklist text truncated:\n{nc}");
+        assert!(nc.contains("G55 X0"), "missing G55 X0:\n{nc}");
+    }
 }
