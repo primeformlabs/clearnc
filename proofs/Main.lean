@@ -155,16 +155,19 @@ structure RichBlock where
   oo88On       : Bool := false
   oo88Off      : Bool := false
   siemensCycle : Bool := false
+  unknownCmds  : List String := []
   deriving Repr, DecidableEq
 
 def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
   { lineNo := rb.lineNo
     gCodes := rb.gCodes
+    gSubCodes := rb.gSubCodes
     mCodes := rb.mCodes
     x := rb.x, y := rb.y, z := rb.z
     u := rb.u, w := rb.w
     s := rb.s, f := rb.f, t := rb.t
-    h := rb.h, r := rb.r, p := rb.p, q := rb.q }
+    h := rb.h, r := rb.r, p := rb.p, q := rb.q
+    unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
   { lineNo := rb.lineNo
@@ -183,7 +186,8 @@ def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
     supa := rb.supa
     oo88On := rb.oo88On
     oo88Off := rb.oo88Off
-    siemensCycle := rb.siemensCycle }
+    siemensCycle := rb.siemensCycle
+    unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMillTurn (rb : RichBlock) : MillTurnBlock :=
   { lineNo := rb.lineNo
@@ -196,20 +200,22 @@ def RichBlock.toMillTurn (rb : RichBlock) : MillTurnBlock :=
     s := rb.s, f := rb.f, t := rb.t
     h := rb.h, r := rb.r, p := rb.p, q := rb.q
     oo88On := rb.oo88On
-    oo88Off := rb.oo88Off }
+    oo88Off := rb.oo88Off
+    unknownCmds := rb.unknownCmds }
 
-/-- Apply one parsed G-code address word `(letter, numChars)` to a `RichBlock`. -/
+/-- Apply one parsed G-code address word `(letter, numChars)` to a `RichBlock`.
+    Fail-closed: unrecognized ISO address letters are recorded in `unknownCmds`. -/
 def applyRichWord (blk : RichBlock) (letter : Char) (numChars : List Char) : RichBlock :=
   match letter.toUpper with
   | 'G' =>
     match parseGCodeChars numChars with
     | some (g, none)      => { blk with gCodes := blk.gCodes ++ [g] }
     | some (maj, some mn) => { blk with gSubCodes := blk.gSubCodes ++ [(maj, mn)] }
-    | none                => blk
+    | none                => { blk with unknownCmds := blk.unknownCmds ++ [s!"G{String.ofList numChars}"] }
   | 'M' =>
     match parseIntChars numChars with
     | some m => { blk with mCodes := blk.mCodes ++ [m] }
-    | none   => blk
+    | none   => { blk with unknownCmds := blk.unknownCmds ++ [s!"M{String.ofList numChars}"] }
   | 'X' => { blk with x := parseMicronsChars numChars }
   | 'Y' => { blk with y := parseMicronsChars numChars }
   | 'Z' => { blk with z := parseMicronsChars numChars }
@@ -226,9 +232,21 @@ def applyRichWord (blk : RichBlock) (letter : Char) (numChars : List Char) : Ric
   | 'R' => { blk with r := parseMicronsChars numChars }
   | 'P' => { blk with p := parseIntChars numChars }
   | 'Q' => { blk with q := parseIntChars numChars }
-  | _   => blk
+  | 'I' | 'J' | 'K' | 'N' | 'L' | 'E' => blk
+  | other => { blk with unknownCmds := blk.unknownCmds ++ [s!"{other}{String.ofList numChars}"] }
 
-/-- Scan all address words from a comment-stripped G-code line using structural fuel. -/
+/-- Consume an identifier token (letters/digits/underscore) for fail-closed reporting. -/
+def takeIdent : List Char → List Char × List Char
+  | [] => ([], [])
+  | c :: rest =>
+    if c.isAlpha || c.isDigit || c == '_' then
+      let (ws, rem) := takeIdent rest
+      (c :: ws, rem)
+    else
+      ([], c :: rest)
+
+/-- Scan all address words from a comment-stripped G-code line using structural fuel.
+    Fail-closed: unrecognized multi-letter keywords / macro tokens are captured in `unknownCmds`. -/
 def parseWordsFuel : Nat → List Char → RichBlock → RichBlock
   | 0, _, blk => blk
   | _, [], blk => blk
@@ -245,12 +263,34 @@ def parseWordsFuel : Nat → List Char → RichBlock → RichBlock
       match cs with
       | '#' :: rest =>
         parseWordsFuel fuel (skipDigits rest) blk
-      | _ =>
-        let (numChars, rem) := takeNumber cs
-        let blk' := if numChars.isEmpty then blk else applyRichWord blk c numChars
-        parseWordsFuel fuel rem blk'
+      | c2 :: _ =>
+        if c2.isAlpha || c2 == '_' then
+          let (idChars, rem) := takeIdent (c :: cs)
+          let tok := String.ofList idChars
+          parseWordsFuel fuel rem { blk with unknownCmds := blk.unknownCmds ++ [tok] }
+        else
+          let (numChars, rem) := takeNumber cs
+          let blk' :=
+            if numChars.isEmpty then
+              { blk with unknownCmds := blk.unknownCmds ++ [String.ofList [c]] }
+            else
+              applyRichWord blk c numChars
+          parseWordsFuel fuel rem blk'
+      | [] =>
+        { blk with unknownCmds := blk.unknownCmds ++ [String.ofList [c]] }
     else
       parseWordsFuel fuel cs blk
+
+/-- Check whether `s` is a pure ISO program number header `O<digits>` (e.g. `O4001`). -/
+def isIsoProgramHeader (upper : String) : Bool :=
+  match upper.toList with
+  | 'O' :: d :: rest => d.isDigit && rest.all (fun ch => ch.isDigit || ch.isWhitespace)
+  | _ => false
+
+/-- Check whether a Siemens `T="..."` tool-name call is cleanly formatted. -/
+def isSiemensNamedToolLine (upper : String) : Bool :=
+  upper.startsWith "T=\"" || upper.startsWith "MSG(" ||
+  upper.startsWith "LIMS=" || upper.startsWith "SETMS" || upper == "MCALL"
 
 /-- Extract substring between first `(` and last `)`. -/
 def extractParenInner (s : String) : String :=
@@ -269,21 +309,26 @@ def findNamedParam (tokens : List String) (key : String) : Option MilliDeg :=
   | some tok => parseMicrons (tok.drop pref.length).toString
   | none     => none
 
-/-- Parse a single raw NC line (1-based `lineNo`) into a `RichBlock`. -/
+/-- Strip only `;...` Siemens-style end-of-line comments (preserving `(...)` call argument lists). -/
+def stripSemicolonComment (line : String) : String :=
+  match line.splitOn ";" with
+  | head :: _ => head.trimAscii.toString
+  | []        => ""
+
+/-- Parse a single raw NC line (1-based `lineNo`) into a `RichBlock`.
+    Fail-closed: unrecognized keywords, unknown `CYCLE...` calls, unknown `CALL ...` macros,
+    and unknown control transfers (`GOTO`/`WHILE`) are recorded in `unknownCmds` instead of skipped! -/
 def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
-  let cleaned := (stripComments raw).trimAscii.toString
-  let upper := cleaned.toUpper
-  if cleaned.isEmpty || cleaned == "%" ||
-     upper.startsWith "%_N_" || cleaned.startsWith "$" ||
-     cleaned.startsWith "#" || upper.startsWith "IF " || upper.startsWith "IF[" ||
-     upper.startsWith "O" then
+  let semiClean := stripSemicolonComment raw
+  let semiUpper := semiClean.toUpper
+  if semiUpper.startsWith "MSG(" then
     { lineNo := lineNo }
-  else if upper.startsWith "TRAFOOF" then
+  else if semiUpper.startsWith "TRAFOOF" then
     { lineNo := lineNo, trafoof := true }
-  else if upper.startsWith "TRAORI" then
+  else if semiUpper.startsWith "TRAORI" then
     { lineNo := lineNo, traoriOn := true }
-  else if upper.startsWith "CYCLE800" then
-    let inner := extractParenInner cleaned
+  else if semiUpper.startsWith "CYCLE800" then
+    let inner := extractParenInner semiClean
     if inner.isEmpty then
       { lineNo := lineNo, cycle800Off := true }
     else
@@ -293,26 +338,47 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
       let bOpt := parts[8]?.bind parseMicrons
       let aOpt := parts[9]?.bind parseMicrons
       { lineNo := lineNo, cycle800On := true, a := aOpt, b := bOpt, c := cOpt }
-  else if upper.startsWith "CYCLE81" || upper.startsWith "CYCLE83" || upper.startsWith "CYCLE84" then
+  else if semiUpper.startsWith "CYCLE81(" || semiUpper.startsWith "CYCLE83(" ||
+          semiUpper.startsWith "CYCLE84(" || semiUpper.startsWith "MCALL CYCLE81(" ||
+          semiUpper.startsWith "MCALL CYCLE83(" || semiUpper.startsWith "MCALL CYCLE84(" then
     { lineNo := lineNo, siemensCycle := true }
-  else if upper.startsWith "CALL OO88" then
-    let rest := (cleaned.drop 9).toString.trimAscii.toString
-    if rest.isEmpty then
-      { lineNo := lineNo, oo88Off := true }
-    else
-      let toks := rest.splitOn " "
-      { lineNo := lineNo
-        oo88On := true
-        a := findNamedParam toks "PA"
-        b := findNamedParam toks "PB"
-        c := findNamedParam toks "PC" }
-  else if upper.startsWith "SUPA" then
-    let rest := (cleaned.drop 4).toString.trimAscii.toString
-    let chars := rest.toList
-    parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, supa := true }
+  else if semiUpper.startsWith "CYCLE832(" || semiUpper.startsWith "CYCLE971(" ||
+          semiUpper.startsWith "CYCLE977(" || semiUpper.startsWith "CYCLE978(" ||
+          semiUpper.startsWith "CYCLE982(" || semiUpper.startsWith "CYCLE998(" then
+    { lineNo := lineNo }
+  else if semiUpper.startsWith "CYCLE" then
+    let cycName := (semiClean.splitOn "(").headD semiClean |>.trimAscii |>.toString
+    { lineNo := lineNo, unknownCmds := [cycName] }
   else
-    let chars := cleaned.toList
-    parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
+    let cleaned := (stripComments raw).trimAscii.toString
+    let upper := cleaned.toUpper
+    if cleaned.isEmpty || cleaned == "%" ||
+       upper.startsWith "%_N_" || cleaned.startsWith "$" ||
+       cleaned.startsWith "#" || upper.startsWith "IF " || upper.startsWith "IF[" ||
+       isIsoProgramHeader upper || isSiemensNamedToolLine upper then
+      { lineNo := lineNo }
+    else if upper.startsWith "CALL OO88" then
+      let rest := (cleaned.drop 9).toString.trimAscii.toString
+      if rest.isEmpty then
+        { lineNo := lineNo, oo88Off := true }
+      else
+        let toks := rest.splitOn " "
+        { lineNo := lineNo
+          oo88On := true
+          a := findNamedParam toks "PA"
+          b := findNamedParam toks "PB"
+          c := findNamedParam toks "PC" }
+    else if upper.startsWith "CALL OO10" || upper.startsWith "CALL OO18" || upper.startsWith "CALL OO30" then
+      { lineNo := lineNo }
+    else if upper.startsWith "CALL " then
+      { lineNo := lineNo, unknownCmds := [cleaned] }
+    else if upper.startsWith "SUPA" then
+      let rest := (cleaned.drop 4).toString.trimAscii.toString
+      let chars := rest.toList
+      parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, supa := true }
+    else
+      let chars := cleaned.toList
+      parseWordsFuel (chars.length + 1) chars { lineNo := lineNo }
 
 /-- Section of G-code (supports both single programs and `=== setup_N ===` multi-setup streams). -/
 structure ProgramSection where
@@ -548,6 +614,26 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
           millTurnCfg := { cfg.millTurnCfg with rotBounds := { cfg.millTurnCfg.rotBounds with cMax := deg } } }
         rest
     | none => .error s!"Invalid --c-max value '{v}'."
+  | "--clearance-sphere" :: v :: rest =>
+    match parseMicrons v with
+    | some r =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with clearanceSphereRad := r } } rest
+    | none => .error s!"Invalid --clearance-sphere value '{v}'."
+  | "--max-rotary-step" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with maxSimulRotaryStepMdeg := deg } } rest
+    | none => .error s!"Invalid --max-rotary-step value '{v}'."
+  | "--pole-band" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with singularityPoleBandMdeg := deg } } rest
+    | none => .error s!"Invalid --pole-band value '{v}'."
+  | "--max-pole-c-step" :: v :: rest =>
+    match parseMicrons v with
+    | some deg =>
+      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with maxPoleCStepMdeg := deg } } rest
+    | none => .error s!"Invalid --max-pole-c-step value '{v}'."
   | "--keep-out" :: spec :: rest =>
     match parseKeepOutArg spec with
     | some box =>
@@ -587,6 +673,7 @@ def fmtViolationKind : ViolationKind → String
   | .cannedCycleActiveAtEnd     => "CANNED_CYCLE_ACTIVE_AT_END"
   | .missingProgramEnd          => "MISSING_M30_PROGRAM_END"
   | .threadingInCssG96          => "SYNC_THREADING_IN_CSS_G96"
+  | .unrecognizedCommand cmd    => s!"UNRECOGNIZED_COMMAND({cmd})"
 
 def fmtMill5ViolationKind : Mill5ViolationKind → String
   | .rotaryIndexWithoutRetract     => "ROTARY_INDEX_WITHOUT_SAFE_RETRACT"
@@ -614,6 +701,10 @@ def fmtMill5ViolationKind : Mill5ViolationKind → String
   | .cuttingWithSpindleStopped     => "CUTTING_WITH_SPINDLE_STOPPED"
   | .g93MissingFeed                => "G93_MISSING_NONMODAL_FEED"
   | .missingProgramEnd             => "MISSING_PROGRAM_END"
+  | .unrecognizedCommand cmd       => s!"UNRECOGNIZED_COMMAND({cmd})"
+  | .rotarySingularityJump         => "ROTARY_SINGULARITY_JUMP"
+  | .gimbalLockPoleWhip            => "GIMBAL_LOCK_POLE_WHIP"
+  | .rotaryInsideClearanceSphere   => "ROTARY_INSIDE_CLEARANCE_SPHERE"
 
 def fmtMillTurnViolationKind : MillTurnViolationKind → String
   | .turnSpindleInMillMode             => "TURN_SPINDLE_IN_CAXIS_MILL_MODE"
@@ -644,6 +735,7 @@ def fmtMillTurnViolationKind : MillTurnViolationKind → String
   | .tnrcActiveAtProgramEnd            => "TNRC_ACTIVE_AT_PROGRAM_END"
   | .spindleRunningAtProgramEnd        => "SPINDLE_RUNNING_AT_PROGRAM_END"
   | .missingProgramEnd                 => "MISSING_PROGRAM_END"
+  | .unrecognizedCommand cmd           => s!"UNRECOGNIZED_COMMAND({cmd})"
 
 def fmtMill5Dialect : Mill5Dialect → String
   | .fanucIso    => "Fanuc / Mitsubishi ISO (G68.2 / G43.4)"
@@ -679,6 +771,10 @@ def printUsage : IO Unit := do
   IO.println "  --a-min / --a-max <deg> Rotary A-axis travel limits"
   IO.println "  --b-min / --b-max <deg> Rotary B-axis travel limits"
   IO.println "  --c-min / --c-max <deg> Rotary C-axis travel limits"
+  IO.println "  --clearance-sphere <mm> 5-axis part/fixture clearance sphere radius (default: 0 = off)"
+  IO.println "  --max-rotary-step <deg> Max single-block RTCP rotary jump (default: 45.0)"
+  IO.println "  --pole-band <deg>       Gimbal-lock pole cone around A/B=0 (default: 5.0)"
+  IO.println "  --max-pole-c-step <deg> Max C-axis step inside pole cone (default: 15.0)"
   IO.println ""
   IO.println "Shared options:"
   IO.println "  --keep-out <name:xmin,xmax,ymin,ymax,zmin,zmax>   Add 3D keep-out box (mm)"
@@ -784,33 +880,37 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
     IO.println s!"Safety Envelope:  chuck_z={cfg.latheCfg.chuckJawFaceZ}um, stock_od={cfg.latheCfg.stockOdDia}um, max_rpm={cfg.latheCfg.maxMachineRpm}, keep_outs={cfg.latheCfg.keepOuts.length}"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGate, zero sorry, standard axioms):"
-    IO.println "  [PROVED] lathe_soundness_rapid_safety      : No G00 rapid enters chuck/keep-out or plunges axially into bar stock"
+    IO.println "  [PROVED] lathe_soundness_rapid_safety      : Entire 3D G00 rapid segment clears chuck/keep-outs mid-flight & bar stock"
     IO.println "  [PROVED] lathe_soundness_css_clamped       : G96 CSS never active without valid prior G50 S<max> clamp"
     IO.println "  [PROVED] lathe_soundness_safe_turret_index : Turret index T never occurs inside unsafe envelope or under TNRC"
     IO.println "  [PROVED] lathe_soundness_travel_bounds     : Every commanded move stays within machine axis travel limits"
+    IO.println "  [PROVED] lathe_soundness_fail_closed       : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
     IO.println "  [PROVED] lathe_soundness_master            : Sync cycles avoid G96 CSS; spindle/TNRC/tap clean at M30"
   | .mill3 =>
     IO.println s!"Mode:             mill3 (3-Axis VMC: Mitsubishi M80 / Fanuc ISO)"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
     IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGate, zero sorry, standard axioms):"
-    IO.println "  [PROVED] mill3_soundness_rapid_safety           : No G00 rapid enters vise/clamp keep-out or plunges below clearance"
+    IO.println "  [PROVED] mill3_soundness_rapid_safety           : Entire 3D G00 rapid segment clears vise/clamps mid-flight & clearance"
     IO.println "  [PROVED] mill3_soundness_no_g68_leak_tool_change: G68 coordinate rotation never leaked across M06; Z home enforced"
     IO.println "  [PROVED] mill3_soundness_no_g68_at_program_end  : G68 rotation cancelled before M30; spindle & cycles clean"
     IO.println "  [PROVED] mill3_soundness_travel_bounds          : Every commanded move stays within VMC axis travel limits"
     IO.println "  [PROVED] mill3_soundness_cutting_modal_safety   : All cuts require active G43 TLC, spinning spindle, and G90"
+    IO.println "  [PROVED] mill3_soundness_fail_closed            : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
   | .mill5 =>
     IO.println s!"Mode:             mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
-    IO.println s!"Safety Envelope:  retract_z={cfg.mill5Cfg.retractZ}um, clearance_z={cfg.mill5Cfg.clearanceZ}um, safe_rotary_z={cfg.mill5Cfg.safeRotaryZ}um, A=[{cfg.mill5Cfg.rotBounds.aMin}..{cfg.mill5Cfg.rotBounds.aMax}]mdeg, B=[{cfg.mill5Cfg.rotBounds.bMin}..{cfg.mill5Cfg.rotBounds.bMax}]mdeg, C=[{cfg.mill5Cfg.rotBounds.cMin}..{cfg.mill5Cfg.rotBounds.cMax}]mdeg"
+    IO.println s!"Safety Envelope:  retract_z={cfg.mill5Cfg.retractZ}um, clearance_z={cfg.mill5Cfg.clearanceZ}um, safe_rotary_z={cfg.mill5Cfg.safeRotaryZ}um, clearance_sphere={cfg.mill5Cfg.clearanceSphereRad}um, max_rot_step={cfg.mill5Cfg.maxSimulRotaryStepMdeg}mdeg, A=[{cfg.mill5Cfg.rotBounds.aMin}..{cfg.mill5Cfg.rotBounds.aMax}]mdeg, B=[{cfg.mill5Cfg.rotBounds.bMin}..{cfg.mill5Cfg.rotBounds.bMax}]mdeg, C=[{cfg.mill5Cfg.rotBounds.cMin}..{cfg.mill5Cfg.rotBounds.cMax}]mdeg"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGateMill5, zero sorry, standard axioms):"
-    IO.println "  [PROVED] mill5_soundness_rotary_index_safety : Rotary indexing & TWP activation require safe Z retract clearance"
-    IO.println "  [PROVED] mill5_soundness_clean_tool_change   : M06 never executes under active TWP, RTCP, G93, or canned cycles"
-    IO.println "  [PROVED] mill5_soundness_clean_program_end   : M30/M02 cleanly cancels TWP, RTCP, G93, canned cycles & spindle"
-    IO.println "  [PROVED] mill5_soundness_haas_dwo_safety     : Haas G254 DWO strictly forbids G53/G28/G52 & G234 conflicts"
-    IO.println "  [PROVED] mill5_soundness_travel_bounds       : Every linear (X/Y/Z) & rotary (A/B/C) move stays within limits"
-    IO.println "  [PROVED] mill5_soundness_rapid_safety        : No G00 rapid enters vise/keep-out or traverses low laterally"
-    IO.println "  [PROVED] mill5_soundness_cutting_modal_safety: All cuts enforce G90, active TLC/RTCP, spinning spindle & G93 F"
+    IO.println "  [PROVED] mill5_soundness_rotary_index_safety            : Rotary indexing & TWP activation require safe Z retract clearance"
+    IO.println "  [PROVED] mill5_soundness_clean_tool_change              : M06 never executes under active TWP, RTCP, G93, or canned cycles"
+    IO.println "  [PROVED] mill5_soundness_clean_program_end              : M30/M02 cleanly cancels TWP, RTCP, G93, canned cycles & spindle"
+    IO.println "  [PROVED] mill5_soundness_haas_dwo_safety                : Haas G254 DWO strictly forbids G53/G28/G52 & G234 conflicts"
+    IO.println "  [PROVED] mill5_soundness_travel_bounds                  : Every linear (X/Y/Z) & rotary (A/B/C) move stays within limits"
+    IO.println "  [PROVED] mill5_soundness_rapid_safety                   : Entire 3D G00 rapid segment clears vise/keep-outs mid-flight"
+    IO.println "  [PROVED] mill5_soundness_cutting_modal_safety           : All cuts enforce G90, active TLC/RTCP, spinning spindle & G93 F"
+    IO.println "  [PROVED] mill5_soundness_fail_closed                    : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
+    IO.println "  [PROVED] mill5_soundness_singularity_and_clearance_sphere: RTCP rotary jumps & pole whip bounded; re-orientations clear sphere"
   | .millturn =>
     IO.println s!"Mode:             millturn ({fmtMillTurnDialect cfg.millTurnCfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
@@ -818,8 +918,9 @@ def main (args : List String) : IO UInt32 := do
     IO.println "Proven Theorems (ClearNCProofs.SafetyGateMillTurn, zero sorry, standard axioms):"
     IO.println "  [PROVED] millturn_soundness_spindle_caxis_mutex       : Main/sub turning spindle & C-axis live tool are strictly mutually exclusive"
     IO.println "  [PROVED] millturn_soundness_css_clamped_and_exclusive : G96 CSS always G50-clamped, forbidden in C-axis mill mode & threading"
-    IO.println "  [PROVED] millturn_soundness_safe_turret_and_chuck     : Safe turret index & M06 home; no rapid enters main/sub chuck or bar stock"
+    IO.println "  [PROVED] millturn_soundness_safe_turret_and_chuck     : Safe turret index & M06 home; 3D G00 segment clears chucks & keep-outs"
     IO.println "  [PROVED] millturn_soundness_clean_cancellations       : G12.1 polar, G68.2 TWP, canned cycles, TNRC & spindles clean at end"
     IO.println "  [PROVED] millturn_soundness_travel_bounds             : Every linear (X/Y/Z) & rotary (B/C) move stays within limits"
+    IO.println "  [PROVED] millturn_soundness_fail_closed               : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
   IO.println "======================================================================"
   return 0

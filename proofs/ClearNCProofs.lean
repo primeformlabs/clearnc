@@ -5,3 +5,5 @@ import ClearNCProofs.SafetyGateMillTurn
 import ClearNCProofs.Transforms
 import ClearNCProofs.TurningGeometry
 import ClearNCProofs.MillingGeometry
+import ClearNCProofs.PocketEngagement
+import ClearNCProofs.FiveAxisKinematics

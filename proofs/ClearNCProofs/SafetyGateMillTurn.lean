@@ -79,9 +79,25 @@ structure MillTurnBlock where
   r         : Option Micron := none
   p         : Option Int := none
   q         : Option Int := none
-  oo88On    : Bool := false          -- Okuma `CALL OO88 PX=...`
-  oo88Off   : Bool := false          -- Okuma bare `CALL OO88` cancel
+  oo88On      : Bool := false          -- Okuma `CALL OO88 PX=...`
+  oo88Off     : Bool := false          -- Okuma bare `CALL OO88` cancel
+  unknownCmds : List String := []
   deriving Repr, DecidableEq
+
+/-- Fail-closed whitelist of recognized Mill-Turn G-codes across Mazak INTEGREX & Okuma MULTUS. -/
+def allowedMillTurnG : List Int :=
+  [0, 1, 2, 3, 4, 10, 15, 17, 18, 19, 20, 21, 22, 28, 30, 32, 33, 40, 41, 42, 43, 49, 50, 52, 53,
+   54, 55, 56, 57, 58, 59, 65, 68, 69, 70, 71, 74, 76, 77, 80, 81, 82, 83, 84, 90, 91, 92,
+   94, 95, 96, 97, 98, 99, 100, 112, 113, 130, 131, 140, 141, 274, 284]
+
+def allowedMillTurnGSub : List (Int × Int) :=
+  [(12, 1), (13, 1), (53, 1), (54, 1), (68, 2)]
+
+/-- Fail-closed whitelist of recognized Mill-Turn M-codes (excludes `M98`/`M99` subprograms). -/
+def allowedMillTurnM : List Int :=
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21, 22, 29, 30, 31, 32, 33, 50, 51, 53,
+   73, 84, 88, 89, 91, 109, 110, 146, 147, 150, 151, 189, 200, 202, 203, 204, 205, 207, 210, 212,
+   248, 249, 303, 304, 305, 306, 307, 510, 511, 513]
 
 def MillTurnBlock.hasG (blk : MillTurnBlock) (code : Int) : Bool :=
   blk.gCodes.contains code
@@ -191,6 +207,7 @@ inductive MillTurnViolationKind where
   | tnrcActiveAtProgramEnd
   | spindleRunningAtProgramEnd
   | missingProgramEnd
+  | unrecognizedCommand (cmd : String)
   deriving Repr, DecidableEq
 
 structure MillTurnViolation where
@@ -456,9 +473,14 @@ def MillTurnTurretAndChuckSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) :
     pre.cannedActive = false ∧
     pre.tnrc = .offG40) ∧
   (b.isMotionBlock d = true → pre.mode = .turning → b.hasXyz = true → nextMotion = .rapid →
-    (pre.workSpindle = .main → nextZ > cfg.mainChuckJawZ) ∧
-    (pre.workSpindle = .sub → nextZ < cfg.subChuckJawZ) ∧
+    (pre.workSpindle = .main →
+      nextZ > cfg.mainChuckJawZ ∧
+      ∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.mainChuckJawZ : Rat) < segCoord pre.curZ nextZ t) ∧
+    (pre.workSpindle = .sub →
+      nextZ < cfg.subChuckJawZ ∧
+      ∀ t : Rat, 0 ≤ t → t ≤ 1 → segCoord pre.curZ nextZ t < (cfg.subChuckJawZ : Rat)) ∧
     outsideAllKeepOuts cfg.keepOuts nextX 0 nextZ ∧
+    segmentClearsAllKeepOuts cfg.keepOuts pre.curX 0 pre.curZ nextX 0 nextZ ∧
     (pre.workSpindle = .main →
       nextZ ≠ pre.curZ →
       pre.curZ ≥ cfg.stockFrontZ →
@@ -488,6 +510,12 @@ def MillTurnTravelBoundsSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : P
     cfg.bounds.contains nextX nextY nextZ ∧
     cfg.rotBounds.contains 0 nextB nextC
 
+/-- Specification 6 (Fail-Closed Gatekeeper): Every Mill-Turn block contains ONLY explicitly
+    verified G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
+def MillTurnFailClosed (r : MillTurnStepRecord) : Prop :=
+  BlockFailClosed allowedMillTurnG allowedMillTurnGSub allowedMillTurnM
+    r.block.unknownCmds r.block.gCodes r.block.gSubCodes r.block.mCodes r.block.p
+
 /-- Combined per-step Mill-Turn safety invariant (including preserved `MillTurnStateInv`). -/
 def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   MillTurnSpindleMutexSafe cfg r ∧
@@ -495,6 +523,7 @@ def MillTurnStepSafe (cfg : MillTurnConfig) (r : MillTurnStepRecord) : Prop :=
   MillTurnTurretAndChuckSafe cfg r ∧
   MillTurnProgramEndClean cfg r ∧
   MillTurnTravelBoundsSafe cfg r ∧
+  MillTurnFailClosed r ∧
   MillTurnStateInv cfg r.post
 
 /-! ## 5. Executable Mill-Turn Safety Checker -/
@@ -689,15 +718,23 @@ def guardMtTwpPolarMode (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillT
       { lineNo := blk.lineNo, kind := .twpOrPolarInTurnMode
         detail := "Tilted work plane (G68.2/OO88) or polar interpolation (G12.1) commanded while in turning mode." }
 
+def guardMtFailClosed (blk : MillTurnBlock) : Except MillTurnViolation Unit := do
+  match findDisallowedCommand allowedMillTurnG allowedMillTurnGSub allowedMillTurnM
+          blk.unknownCmds blk.gCodes blk.gSubCodes blk.mCodes blk.p with
+  | some badCmd =>
+    throw { lineNo := blk.lineNo, kind := .unrecognizedCommand badCmd
+            detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified mill-turn command '{badCmd}'." }
+  | none => pure ()
+
 def guardMtRapidMainChuck (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
     Except MillTurnViolation Unit := do
   let nextMotion := updateMtMotion cfg.dialect st.motion blk
   if blk.isMotionBlock cfg.dialect && st.mode == .turning && blk.hasXyz &&
      nextMotion == .rapid && st.workSpindle == .main then
     let nextZ := blk.z.getD st.curZ
-    requireMT (decide (nextZ > cfg.mainChuckJawZ))
+    requireMT (decide (st.curZ > cfg.mainChuckJawZ) && decide (nextZ > cfg.mainChuckJawZ))
       { lineNo := blk.lineNo, kind := .rapidIntoMainChuck
-        detail := s!"Turning rapid G00 enters main chuck keep-out zone (Z={nextZ}um <= jaw face {cfg.mainChuckJawZ}um)!" }
+        detail := s!"Turning rapid G00 segment Z={st.curZ}->{nextZ}um enters main chuck keep-out zone (Z <= jaw face {cfg.mainChuckJawZ}um)!" }
 
 def guardMtRapidSubChuck (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
     Except MillTurnViolation Unit := do
@@ -705,9 +742,9 @@ def guardMtRapidSubChuck (cfg : MillTurnConfig) (st : MillTurnState) (blk : Mill
   if blk.isMotionBlock cfg.dialect && st.mode == .turning && blk.hasXyz &&
      nextMotion == .rapid && st.workSpindle == .sub then
     let nextZ := blk.z.getD st.curZ
-    requireMT (decide (nextZ < cfg.subChuckJawZ))
+    requireMT (decide (st.curZ < cfg.subChuckJawZ) && decide (nextZ < cfg.subChuckJawZ))
       { lineNo := blk.lineNo, kind := .rapidIntoSubChuck
-        detail := s!"Sub-spindle turning rapid G00 enters sub-chuck keep-out zone (Z={nextZ}um >= jaw face {cfg.subChuckJawZ}um)!" }
+        detail := s!"Sub-spindle turning rapid G00 segment Z={st.curZ}->{nextZ}um enters sub-chuck keep-out zone (Z >= jaw face {cfg.subChuckJawZ}um)!" }
 
 def guardMtRapidKeepOut (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
     Except MillTurnViolation Unit := do
@@ -715,10 +752,10 @@ def guardMtRapidKeepOut (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillT
   if blk.isMotionBlock cfg.dialect && st.mode == .turning && blk.hasXyz && nextMotion == .rapid then
     let nextX := blk.x.getD st.curX
     let nextZ := blk.z.getD st.curZ
-    match findKeepOutCollision cfg.keepOuts nextX 0 nextZ with
+    match findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ nextX 0 nextZ with
     | some boxName =>
       throw { lineNo := blk.lineNo, kind := .rapidIntoKeepOut boxName
-              detail := s!"Turning rapid G00 enters keep-out box '{boxName}' at (X={nextX}um, Z={nextZ}um)." }
+              detail := s!"Turning rapid G00 segment ({st.curX}um, {st.curZ}um) -> ({nextX}um, {nextZ}um) intersects keep-out box '{boxName}'." }
     | none => pure ()
 
 def guardMtRapidStockPlunge (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
@@ -736,6 +773,7 @@ def guardMtRapidStockPlunge (cfg : MillTurnConfig) (st : MillTurnState) (blk : M
 /-- Check one Mill-Turn block against all safety invariants using sequential non-shadowed guards. -/
 def checkMillTurnBlock (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock) :
     Except MillTurnViolation MillTurnState := do
+  guardMtFailClosed blk
   guardMtEnterMill cfg st blk
   guardMtEnterTurn cfg st blk
   guardMtTurnSpindleStart cfg st blk
@@ -952,6 +990,15 @@ private theorem guardMtTravel_sound (cfg : MillTurnConfig) (st : MillTurnState) 
   exact ⟨(AxisBounds.containsB_eq_true_iff _ _ _ _).mp h1,
          (RotaryBounds.containsB_eq_true_iff _ _ _ _).mp h2⟩
 
+private theorem guardMtFailClosed_sound (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock)
+    (hok : guardMtFailClosed blk = .ok ()) :
+    MillTurnFailClosed { block := blk, pre := st, post := stepMillTurn cfg st blk } := by
+  unfold guardMtFailClosed at hok
+  cases hfc : findDisallowedCommand allowedMillTurnG allowedMillTurnGSub allowedMillTurnM
+      blk.unknownCmds blk.gCodes blk.gSubCodes blk.mCodes blk.p with
+  | some _ => rw [hfc] at hok; simp [throw] at hok
+  | none => exact (findDisallowedCommand_eq_none_iff _ _ _ _ _ _ _ _).mp hfc
+
 private theorem guardMtRapids_sound (cfg : MillTurnConfig) (st : MillTurnState) (blk : MillTurnBlock)
     (hMain : guardMtRapidMainChuck cfg st blk = .ok ())
     (hSub : guardMtRapidSubChuck cfg st blk = .ok ())
@@ -959,16 +1006,21 @@ private theorem guardMtRapids_sound (cfg : MillTurnConfig) (st : MillTurnState) 
     (hPlunge : guardMtRapidStockPlunge cfg st blk = .ok ()) :
     blk.isMotionBlock cfg.dialect = true → st.mode = .turning → blk.hasXyz = true →
     updateMtMotion cfg.dialect st.motion blk = .rapid →
-      (st.workSpindle = .main → blk.z.getD st.curZ > cfg.mainChuckJawZ) ∧
-      (st.workSpindle = .sub → blk.z.getD st.curZ < cfg.subChuckJawZ) ∧
+      (st.workSpindle = .main →
+        blk.z.getD st.curZ > cfg.mainChuckJawZ ∧
+        ∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.mainChuckJawZ : Rat) < segCoord st.curZ (blk.z.getD st.curZ) t) ∧
+      (st.workSpindle = .sub →
+        blk.z.getD st.curZ < cfg.subChuckJawZ ∧
+        ∀ t : Rat, 0 ≤ t → t ≤ 1 → segCoord st.curZ (blk.z.getD st.curZ) t < (cfg.subChuckJawZ : Rat)) ∧
       outsideAllKeepOuts cfg.keepOuts (blk.x.getD st.curX) 0 (blk.z.getD st.curZ) ∧
+      segmentClearsAllKeepOuts cfg.keepOuts st.curX 0 st.curZ (blk.x.getD st.curX) 0 (blk.z.getD st.curZ) ∧
       (st.workSpindle = .main →
         blk.z.getD st.curZ ≠ st.curZ →
         st.curZ ≥ cfg.stockFrontZ →
         blk.z.getD st.curZ < cfg.stockFrontZ →
         blk.x.getD st.curX > cfg.stockOdDia ∨ st.curX > cfg.stockOdDia) := by
   intro hmot hturn hxyz hrap
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro hsp
     unfold guardMtRapidMainChuck at hMain
     dsimp only at hMain
@@ -977,8 +1029,8 @@ private theorem guardMtRapids_sound (cfg : MillTurnConfig) (st : MillTurnState) 
       simp [hmot, hturn, hxyz, hrap, hsp]
     simp only [hc, ↓reduceIte] at hMain
     have h := requireMT_eq_ok hMain
-    simp only [decide_eq_true_eq] at h
-    exact h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.2, segment_clears_z_gt_of_endpoints st.curZ (blk.z.getD st.curZ) cfg.mainChuckJawZ h.1 h.2⟩
   · intro hsp
     unfold guardMtRapidSubChuck at hSub
     dsimp only at hSub
@@ -987,17 +1039,30 @@ private theorem guardMtRapids_sound (cfg : MillTurnConfig) (st : MillTurnState) 
       simp [hmot, hturn, hxyz, hrap, hsp]
     simp only [hc, ↓reduceIte] at hSub
     have h := requireMT_eq_ok hSub
-    simp only [decide_eq_true_eq] at h
-    exact h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.2, segment_clears_z_lt_of_endpoints st.curZ (blk.z.getD st.curZ) cfg.subChuckJawZ h.1 h.2⟩
   · unfold guardMtRapidKeepOut at hKo
     dsimp only at hKo
     have hc : (blk.isMotionBlock cfg.dialect && (st.mode == .turning) && blk.hasXyz &&
                (updateMtMotion cfg.dialect st.motion blk == .rapid)) = true := by
       simp [hmot, hturn, hxyz, hrap]
     simp only [hc, ↓reduceIte] at hKo
-    cases hk : findKeepOutCollision cfg.keepOuts (blk.x.getD st.curX) 0 (blk.z.getD st.curZ) with
+    cases hk : findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ
+                 (blk.x.getD st.curX) 0 (blk.z.getD st.curZ) with
     | some nm => rw [hk] at hKo; simp [throw] at hKo
-    | none => exact (findKeepOutCollision_eq_none_iff _ _ _ _).mp hk
+    | none =>
+      have hseg := findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hk
+      exact fun box hb => (box.segmentClears_implies_endpoints_outside _ _ _ _ _ _ (hseg box hb)).2
+  · unfold guardMtRapidKeepOut at hKo
+    dsimp only at hKo
+    have hc : (blk.isMotionBlock cfg.dialect && (st.mode == .turning) && blk.hasXyz &&
+               (updateMtMotion cfg.dialect st.motion blk == .rapid)) = true := by
+      simp [hmot, hturn, hxyz, hrap]
+    simp only [hc, ↓reduceIte] at hKo
+    cases hk : findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ
+                 (blk.x.getD st.curX) 0 (blk.z.getD st.curZ) with
+    | some nm => rw [hk] at hKo; simp [throw] at hKo
+    | none => exact findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hk
   · intro hsp hne hge hlt
     unfold guardMtRapidStockPlunge at hPlunge
     dsimp only at hPlunge
@@ -1171,7 +1236,8 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
     (hok : checkMillTurnBlock cfg st blk = .ok st') :
     st' = stepMillTurn cfg st blk ∧ MillTurnStepSafe cfg { block := blk, pre := st, post := st' } := by
   unfold checkMillTurnBlock at hok
-  have ⟨h1, r1⟩ := bind_unitMT_ok hok
+  have ⟨h0, r0⟩ := bind_unitMT_ok hok
+  have ⟨h1, r1⟩ := bind_unitMT_ok r0
   have ⟨h2, r2⟩ := bind_unitMT_ok r1
   have ⟨h3, r3⟩ := bind_unitMT_ok r2
   have ⟨h4, r4⟩ := bind_unitMT_ok r3
@@ -1207,6 +1273,7 @@ private theorem checkMillTurnBlock_sound (cfg : MillTurnConfig) (st st' : MillTu
   exact ⟨rfl, hMutex, hCss, hTurretChuck,
          guardMtProgramEnd_sound cfg st blk h15,
          guardMtTravel_sound cfg st blk h16,
+         guardMtFailClosed_sound cfg st blk h0,
          hPostInv⟩
 
 theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnState)
@@ -1228,7 +1295,7 @@ theorem checkMillTurnBlocks_sound (cfg : MillTurnConfig) (st finalSt : MillTurnS
     | ok st1 =>
       rw [hstep] at hok
       have ⟨hst1, hsafe⟩ := checkMillTurnBlock_sound cfg st st1 b hinv hstep
-      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2
+      have hinv1 : MillTurnStateInv cfg st1 := hsafe.2.2.2.2.2.2
       have ⟨hfin, hfinInv, hrest⟩ := ih st1 hinv1 hok
       subst hst1
       refine ⟨hfin, hfinInv, ?_⟩
@@ -1274,7 +1341,7 @@ theorem millturn_soundness_spindle_caxis_mutex (cfg : MillTurnConfig) (prog : Li
       (r.post.mode = .turning → r.post.liveSpindleOn = false) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.1, hs.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.1 h).1⟩
+  exact ⟨hs.1, hs.2.2.2.2.2.2.1, fun h => (hs.2.2.2.2.2.2.2.1 h).1, fun h => (hs.2.2.2.2.2.2.2.2.1 h).1⟩
 
 /-- Corollary 2: Turning `G96` CSS is ALWAYS clamped by a valid `G50 S` within machine RPM
     limits, is NEVER active in C-axis / live-tool mode, and is NEVER active during threading. -/
@@ -1287,9 +1354,9 @@ theorem millturn_soundness_css_clamped_and_exclusive (cfg : MillTurnConfig) (pro
         r.post.g50Clamped = true ∧ 0 < r.post.g50MaxRpm ∧ r.post.g50MaxRpm ≤ cfg.maxMachineRpm) := by
   intro r hr
   have hs := (millturn_soundness_master cfg prog n hacc).1 r hr
-  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2⟩
+  exact ⟨hs.2.1, fun h => (hs.2.2.2.2.2.2.2.1 h).2, hs.2.2.2.2.2.2.2.2.2⟩
 
-/-- Corollary 3: Safe turret indexing (`Txxoo`), clean `M06`, and chuck/stock rapid clearance. -/
+/-- Corollary 3: Safe turret indexing (`Txxoo`), clean `M06`, and swept-path chuck/stock rapid clearance. -/
 theorem millturn_soundness_safe_turret_and_chuck (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
     (hacc : checkMillTurnProgram cfg prog = .accept n) :
     ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnTurretAndChuckSafe cfg r :=
@@ -1306,6 +1373,13 @@ theorem millturn_soundness_travel_bounds (cfg : MillTurnConfig) (prog : List Mil
     (hacc : checkMillTurnProgram cfg prog = .accept n) :
     ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnTravelBoundsSafe cfg r :=
   fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.1
+
+/-- Corollary 6 (Fail-Closed Gatekeeper): No unrecognized motion, G/M code, or unverified macro
+    is ever silently skipped in an accepted mill-turn program. -/
+theorem millturn_soundness_fail_closed (cfg : MillTurnConfig) (prog : List MillTurnBlock) (n : Nat)
+    (hacc : checkMillTurnProgram cfg prog = .accept n) :
+    ∀ r ∈ execMillTurnTrace cfg initMillTurnState prog, MillTurnFailClosed r :=
+  fun r hr => ((millturn_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.1
 
 /-! ## 7. Kernel-Verified Non-Vacuity & Crash-Rejection Witnesses -/
 
@@ -1446,6 +1520,18 @@ def crashEnterM200WithM03Spinning : List MillTurnBlock :=
 theorem crashEnterM200WithM03Spinning_rejected :
     ∃ v, checkMillTurnProgram defaultMillTurnConfig crashEnterM200WithM03Spinning = .reject v ∧
          v.lineNo = 3 ∧ v.kind = .enterMillWithTurnSpindleRunning := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 8 (Fail-Closed Gatekeeper): Unrecognized `G06` NURBS spline command is REJECTED! -/
+def crashMtUnknownG06 : List MillTurnBlock :=
+  [ { lineNo := 1, mCodes := [202] }
+  , { lineNo := 2, gCodes := [6], x := some 40000 }
+  , { lineNo := 3, mCodes := [30] }
+  ]
+
+theorem crashMtUnknownG06_rejected :
+    ∃ v, checkMillTurnProgram defaultMillTurnConfig crashMtUnknownG06 = .reject v ∧
+         v.lineNo = 2 ∧ v.kind = .unrecognizedCommand "G6" := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGateMillTurn

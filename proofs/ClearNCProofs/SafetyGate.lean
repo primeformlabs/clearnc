@@ -137,7 +137,267 @@ theorem findKeepOutCollision_eq_none_iff (boxes : List KeepOutBox) (x y z : Micr
       intro b hmem
       exact hall b (Or.inr hmem)
 
-/-! ## 2. CNC G-Code Block AST & Modal Controller Enums -/
+/-- Linear interpolation along 1D coordinate segment `p0 -> p1` at `t ∈ [0, 1]` over exact `Rat`. -/
+def segCoord (p0 p1 : Micron) (t : Rat) : Rat :=
+  (p0 : Rat) + t * ((p1 : Rat) - (p0 : Rat))
+
+/-- Mathematical predicate: exact rational 3D point `(x, y, z)` lies inside `box`. -/
+def KeepOutBox.containsR (box : KeepOutBox) (x y z : Rat) : Prop :=
+  (box.xMin : Rat) ≤ x ∧ x ≤ (box.xMax : Rat) ∧
+  (box.yMin : Rat) ≤ y ∧ y ≤ (box.yMax : Rat) ∧
+  (box.zMin : Rat) ≤ z ∧ z ≤ (box.zMax : Rat)
+
+/-- Mathematical predicate: the ENTIRE 3D straight-line rapid segment from `(x0, y0, z0)`
+    to `(x1, y1, z1)` clears `box` at every intermediate parameter `t ∈ [0, 1]` mid-flight. -/
+def KeepOutBox.segmentClears (box : KeepOutBox) (x0 y0 z0 x1 y1 z1 : Micron) : Prop :=
+  ∀ t : Rat, 0 ≤ t → t ≤ 1 →
+    ¬ box.containsR (segCoord x0 x1 t) (segCoord y0 y1 t) (segCoord z0 z1 t)
+
+/-- Mathematical predicate: the entire 3D straight-line segment clears EVERY keep-out box. -/
+def segmentClearsAllKeepOuts (boxes : List KeepOutBox) (x0 y0 z0 x1 y1 z1 : Micron) : Prop :=
+  ∀ box ∈ boxes, box.segmentClears x0 y0 z0 x1 y1 z1
+
+/-- Exact integer 1D Kay-Kajiya slab interval `{ t ∈ [0, 1] | bMin <= p0 + t*(p1 - p0) <= bMax }`
+    represented as `some (lo, hi, d)` with `d > 0` encoding `[lo/d, hi/d] ⊆ [0, 1]`.
+    100% pure integer arithmetic (zero `Rat` division, reduces instantly under `decide`/`rfl`). -/
+def axisSlabInt (p0 p1 bMin bMax : Micron) : Option (Int × Int × Int) :=
+  if p1 == p0 then
+    if decide (bMin ≤ p0) && decide (p0 ≤ bMax) then some (0, 1, 1) else none
+  else if p1 > p0 then
+    let d  := p1 - p0
+    let lo := max 0 (bMin - p0)
+    let hi := min d (bMax - p0)
+    if decide (lo ≤ hi) then some (lo, hi, d) else none
+  else
+    let d  := p0 - p1
+    let lo := max 0 (p0 - bMax)
+    let hi := min d (p0 - bMin)
+    if decide (lo ≤ hi) then some (lo, hi, d) else none
+
+/-- Exact executable 3D segment-vs-AABB intersection test using pure integer cross-multiplied
+    1D Helly overlap of the X, Y, Z slab intervals (zero floating point, zero approximation). -/
+def KeepOutBox.segmentIntersectsB (box : KeepOutBox) (x0 y0 z0 x1 y1 z1 : Micron) : Bool :=
+  match axisSlabInt x0 x1 box.xMin box.xMax,
+        axisSlabInt y0 y1 box.yMin box.yMax,
+        axisSlabInt z0 z1 box.zMin box.zMax with
+  | some (ax0, ax1, ad), some (by0, by1, bd), some (cz0, cz1, cd) =>
+    decide (ax0 * bd ≤ by1 * ad) && decide (by0 * ad ≤ ax1 * bd) &&
+    decide (ax0 * cd ≤ cz1 * ad) && decide (cz0 * ad ≤ ax1 * cd) &&
+    decide (by0 * cd ≤ cz1 * bd) && decide (cz0 * bd ≤ by1 * cd)
+  | _, _, _ => false
+
+/-- Find the first keep-out box pierced anywhere along the 3D straight-line segment `P0 -> P1`. -/
+def findSegmentKeepOutCollision (boxes : List KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 : Micron) : Option String :=
+  match boxes with
+  | [] => none
+  | box :: rest =>
+    if box.segmentIntersectsB x0 y0 z0 x1 y1 z1 then some box.name
+    else findSegmentKeepOutCollision rest x0 y0 z0 x1 y1 z1
+
+private theorem axisSlabInt_sound (p0 p1 bMin bMax : Micron) (t : Rat)
+    (ht0 : 0 ≤ t) (ht1 : t ≤ 1)
+    (hlo : (bMin : Rat) ≤ segCoord p0 p1 t)
+    (hhi : segCoord p0 p1 t ≤ (bMax : Rat)) :
+    ∃ lo hi d : Int, axisSlabInt p0 p1 bMin bMax = some (lo, hi, d) ∧
+      0 < d ∧ (lo : Rat) ≤ t * (d : Rat) ∧ t * (d : Rat) ≤ (hi : Rat) := by
+  unfold segCoord at hlo hhi
+  unfold axisSlabInt
+  by_cases heq : p1 = p0
+  · have hbeq : (p1 == p0) = true := beq_iff_eq.mpr heq
+    simp only [hbeq, ↓reduceIte]
+    subst heq
+    have hlo' : (bMin : Rat) ≤ (p1 : Rat) := by grind
+    have hhi' : (p1 : Rat) ≤ (bMax : Rat) := by grind
+    have hloI : bMin ≤ p1 := Rat.intCast_le_intCast.mp hlo'
+    have hhiI : p1 ≤ bMax := Rat.intCast_le_intCast.mp hhi'
+    have hcond : (decide (bMin ≤ p1) && decide (p1 ≤ bMax)) = true := by simp [hloI, hhiI]
+    simp only [hcond, ↓reduceIte]
+    exact ⟨0, 1, 1, rfl, by omega, by grind, by grind⟩
+  · have hbeq : (p1 == p0) = false := beq_false_of_ne heq
+    simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
+    by_cases hgt : p1 > p0
+    · simp only [hgt, ↓reduceIte]
+      have hdpos : 0 < p1 - p0 := by unfold Micron at *; omega
+      have hcast_d : ((p1 - p0 : Int) : Rat) = (p1 : Rat) - (p0 : Rat) := Rat.intCast_sub p1 p0
+      have hcast_lo : ((bMin - p0 : Int) : Rat) = (bMin : Rat) - (p0 : Rat) := Rat.intCast_sub bMin p0
+      have hcast_hi : ((bMax - p0 : Int) : Rat) = (bMax : Rat) - (p0 : Rat) := Rat.intCast_sub bMax p0
+      have htd_nn : (0 : Rat) ≤ t * ((p1 - p0 : Int) : Rat) :=
+        Rat.mul_nonneg ht0 (by have := Rat.intCast_lt_intCast.mpr hdpos; grind)
+      have htd_le_d : t * ((p1 - p0 : Int) : Rat) ≤ ((p1 - p0 : Int) : Rat) := by
+        have hd_nn : (0 : Rat) ≤ ((p1 - p0 : Int) : Rat) := by have := Rat.intCast_lt_intCast.mpr hdpos; grind
+        have := Rat.mul_nonneg (show 0 ≤ 1 - t by grind) hd_nn
+        grind
+      have h1 : ((max 0 (bMin - p0) : Int) : Rat) ≤ t * ((p1 - p0 : Int) : Rat) := by
+        simp only [Int.max_def]
+        split <;> grind
+      have h2 : t * ((p1 - p0 : Int) : Rat) ≤ ((min (p1 - p0) (bMax - p0) : Int) : Rat) := by
+        simp only [Int.min_def]
+        split <;> grind
+      have hlohiR : ((max 0 (bMin - p0) : Int) : Rat) ≤ ((min (p1 - p0) (bMax - p0) : Int) : Rat) := by grind
+      have hlohi : max 0 (bMin - p0) ≤ min (p1 - p0) (bMax - p0) := Rat.intCast_le_intCast.mp hlohiR
+      have hdec : decide (max 0 (bMin - p0) ≤ min (p1 - p0) (bMax - p0)) = true := decide_eq_true hlohi
+      simp only [hdec, ↓reduceIte]
+      exact ⟨max 0 (bMin - p0), min (p1 - p0) (bMax - p0), p1 - p0, rfl, hdpos, h1, h2⟩
+    · simp only [hgt, ↓reduceIte]
+      have hdpos : 0 < p0 - p1 := by unfold Micron at *; omega
+      have hcast_d : ((p0 - p1 : Int) : Rat) = (p0 : Rat) - (p1 : Rat) := Rat.intCast_sub p0 p1
+      have hcast_lo : ((p0 - bMax : Int) : Rat) = (p0 : Rat) - (bMax : Rat) := Rat.intCast_sub p0 bMax
+      have hcast_hi : ((p0 - bMin : Int) : Rat) = (p0 : Rat) - (bMin : Rat) := Rat.intCast_sub p0 bMin
+      have htd_nn : (0 : Rat) ≤ t * ((p0 - p1 : Int) : Rat) :=
+        Rat.mul_nonneg ht0 (by have := Rat.intCast_lt_intCast.mpr hdpos; grind)
+      have htd_le_d : t * ((p0 - p1 : Int) : Rat) ≤ ((p0 - p1 : Int) : Rat) := by
+        have hd_nn : (0 : Rat) ≤ ((p0 - p1 : Int) : Rat) := by have := Rat.intCast_lt_intCast.mpr hdpos; grind
+        have := Rat.mul_nonneg (show 0 ≤ 1 - t by grind) hd_nn
+        grind
+      have h1 : ((max 0 (p0 - bMax) : Int) : Rat) ≤ t * ((p0 - p1 : Int) : Rat) := by
+        simp only [Int.max_def]
+        split <;> grind
+      have h2 : t * ((p0 - p1 : Int) : Rat) ≤ ((min (p0 - p1) (p0 - bMin) : Int) : Rat) := by
+        simp only [Int.min_def]
+        split <;> grind
+      have hlohiR : ((max 0 (p0 - bMax) : Int) : Rat) ≤ ((min (p0 - p1) (p0 - bMin) : Int) : Rat) := by grind
+      have hlohi : max 0 (p0 - bMax) ≤ min (p0 - p1) (p0 - bMin) := Rat.intCast_le_intCast.mp hlohiR
+      have hdec : decide (max 0 (p0 - bMax) ≤ min (p0 - p1) (p0 - bMin)) = true := decide_eq_true hlohi
+      simp only [hdec, ↓reduceIte]
+      exact ⟨max 0 (p0 - bMax), min (p0 - p1) (p0 - bMin), p0 - p1, rfl, hdpos, h1, h2⟩
+
+private theorem slab_pair_overlap {aLo aHi aD bLo bHi bD : Int} {t : Rat}
+    (haD : 0 < aD) (hbD : 0 < bD)
+    (ha1 : (aLo : Rat) ≤ t * (aD : Rat)) (ha2 : t * (aD : Rat) ≤ (aHi : Rat))
+    (hb1 : (bLo : Rat) ≤ t * (bD : Rat)) (hb2 : t * (bD : Rat) ≤ (bHi : Rat)) :
+    aLo * bD ≤ bHi * aD ∧ bLo * aD ≤ aHi * bD := by
+  have haDR : (0 : Rat) ≤ (aD : Rat) := by have := Rat.intCast_lt_intCast.mpr haD; grind
+  have hbDR : (0 : Rat) ≤ (bD : Rat) := by have := Rat.intCast_lt_intCast.mpr hbD; grind
+  have h1 : (aLo : Rat) * (bD : Rat) ≤ (bHi : Rat) * (aD : Rat) := by
+    have hA : (aLo : Rat) * (bD : Rat) ≤ (t * (aD : Rat)) * (bD : Rat) := by
+      have := Rat.mul_nonneg (show 0 ≤ t * (aD : Rat) - (aLo : Rat) by grind) hbDR; grind
+    have hB : (t * (bD : Rat)) * (aD : Rat) ≤ (bHi : Rat) * (aD : Rat) := by
+      have := Rat.mul_nonneg (show 0 ≤ (bHi : Rat) - t * (bD : Rat) by grind) haDR; grind
+    grind
+  have h2 : (bLo : Rat) * (aD : Rat) ≤ (aHi : Rat) * (bD : Rat) := by
+    have hA : (bLo : Rat) * (aD : Rat) ≤ (t * (bD : Rat)) * (aD : Rat) := by
+      have := Rat.mul_nonneg (show 0 ≤ t * (bD : Rat) - (bLo : Rat) by grind) haDR; grind
+    have hB : (t * (aD : Rat)) * (bD : Rat) ≤ (aHi : Rat) * (bD : Rat) := by
+      have := Rat.mul_nonneg (show 0 ≤ (aHi : Rat) - t * (aD : Rat) by grind) hbDR; grind
+    grind
+  have hc1 : ((aLo * bD : Int) : Rat) ≤ ((bHi * aD : Int) : Rat) := by
+    rw [Rat.intCast_mul, Rat.intCast_mul]; exact h1
+  have hc2 : ((bLo * aD : Int) : Rat) ≤ ((aHi * bD : Int) : Rat) := by
+    rw [Rat.intCast_mul, Rat.intCast_mul]; exact h2
+  exact ⟨Rat.intCast_le_intCast.mp hc1, Rat.intCast_le_intCast.mp hc2⟩
+
+/-- **Exact 3D Swept-Path Segment Keep-Out Soundness Theorem**:
+    Whenever `box.segmentIntersectsB x0 y0 z0 x1 y1 z1 = false`, EVERY point along the
+    entire 3D straight-line rapid path `P(t)` for ALL `t ∈ [0, 1]` strictly clears `box`! -/
+theorem KeepOutBox.segmentIntersectsB_eq_false_implies_clears (box : KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 : Micron)
+    (hfalse : box.segmentIntersectsB x0 y0 z0 x1 y1 z1 = false) :
+    box.segmentClears x0 y0 z0 x1 y1 z1 := by
+  intro t ht0 ht1 hcont
+  obtain ⟨hx0, hx1, hy0, hy1, hz0, hz1⟩ := hcont
+  obtain ⟨ax0, ax1, ad, hsx, had, hax0, hax1⟩ := axisSlabInt_sound x0 x1 box.xMin box.xMax t ht0 ht1 hx0 hx1
+  obtain ⟨by0, by1, bd, hsy, hbd, hby0, hby1⟩ := axisSlabInt_sound y0 y1 box.yMin box.yMax t ht0 ht1 hy0 hy1
+  obtain ⟨cz0, cz1, cd, hsz, hcd, hcz0, hcz1⟩ := axisSlabInt_sound z0 z1 box.zMin box.zMax t ht0 ht1 hz0 hz1
+  obtain ⟨hxy1, hxy2⟩ := slab_pair_overlap had hbd hax0 hax1 hby0 hby1
+  obtain ⟨hxz1, hxz2⟩ := slab_pair_overlap had hcd hax0 hax1 hcz0 hcz1
+  obtain ⟨hyz1, hyz2⟩ := slab_pair_overlap hbd hcd hby0 hby1 hcz0 hcz1
+  unfold KeepOutBox.segmentIntersectsB at hfalse
+  rw [hsx, hsy, hsz] at hfalse
+  simp [hxy1, hxy2, hxz1, hxz2, hyz1, hyz2] at hfalse
+
+/-- Swept-path clearance strictly implies BOTH endpoints (`t = 0` and `t = 1`) avoid `box`. -/
+theorem KeepOutBox.segmentClears_implies_endpoints_outside (box : KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 : Micron)
+    (hclr : box.segmentClears x0 y0 z0 x1 y1 z1) :
+    ¬ box.contains x0 y0 z0 ∧ ¬ box.contains x1 y1 z1 := by
+  constructor
+  · intro hc
+    apply hclr 0 (by grind) (by grind)
+    unfold KeepOutBox.contains at hc
+    unfold KeepOutBox.containsR segCoord
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · have := Rat.intCast_le_intCast.mpr hc.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.2.2; grind
+  · intro hc
+    apply hclr 1 (by grind) (by grind)
+    unfold KeepOutBox.contains at hc
+    unfold KeepOutBox.containsR segCoord
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · have := Rat.intCast_le_intCast.mpr hc.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.2.1; grind
+    · have := Rat.intCast_le_intCast.mpr hc.2.2.2.2.2; grind
+
+theorem findSegmentKeepOutCollision_eq_none_implies_clears (boxes : List KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 : Micron)
+    (hnone : findSegmentKeepOutCollision boxes x0 y0 z0 x1 y1 z1 = none) :
+    segmentClearsAllKeepOuts boxes x0 y0 z0 x1 y1 z1 := by
+  induction boxes with
+  | nil => intro _ hm; cases hm
+  | cons box rest ih =>
+    unfold findSegmentKeepOutCollision at hnone
+    cases hbox : box.segmentIntersectsB x0 y0 z0 x1 y1 z1 with
+    | true => rw [hbox] at hnone; simp at hnone
+    | false =>
+      rw [hbox] at hnone
+      simp only [Bool.false_eq_true, ↓reduceIte] at hnone
+      intro b hb
+      rcases List.mem_cons.mp hb with rfl | hrest
+      · exact KeepOutBox.segmentIntersectsB_eq_false_implies_clears b x0 y0 z0 x1 y1 z1 hbox
+      · exact ih hnone b hrest
+
+/-- **Swept-Path Half-Space Convexity (Chuck Jaw / Vise Floor Lower Bound)**:
+    If both endpoints `z0, z1` satisfy `z > zFloor`, then EVERY intermediate point
+    `segCoord z0 z1 t` (`t ∈ [0, 1]`) strictly clears `zFloor` mid-flight! -/
+theorem segment_clears_z_gt_of_endpoints (z0 z1 zFloor : Micron)
+    (h0 : z0 > zFloor) (h1 : z1 > zFloor) :
+    ∀ t : Rat, 0 ≤ t → t ≤ 1 → (zFloor : Rat) < segCoord z0 z1 t := by
+  intro t ht0 ht1
+  have hz0 : (zFloor : Rat) < (z0 : Rat) := Rat.intCast_lt_intCast.mpr h0
+  have hz1 : (zFloor : Rat) < (z1 : Rat) := Rat.intCast_lt_intCast.mpr h1
+  unfold segCoord
+  have hcomb : (z0 : Rat) + t * ((z1 : Rat) - (z0 : Rat)) - (zFloor : Rat) =
+      (1 - t) * ((z0 : Rat) - (zFloor : Rat)) + t * ((z1 : Rat) - (zFloor : Rat)) := by
+    grind
+  by_cases htzero : t = 0
+  · subst htzero; grind
+  · have htpos : 0 < t := by grind
+    have hA : 0 ≤ (1 - t) * ((z0 : Rat) - (zFloor : Rat)) :=
+      Rat.mul_nonneg (by grind) (by grind)
+    have hB : 0 < t * ((z1 : Rat) - (zFloor : Rat)) :=
+      Rat.mul_pos htpos (by grind)
+    grind
+
+/-- **Swept-Path Half-Space Convexity (Sub-Spindle Chuck Upper Bound)**:
+    If both endpoints `z0, z1` satisfy `z < zCeil`, then EVERY intermediate point
+    `segCoord z0 z1 t` (`t ∈ [0, 1]`) strictly stays below `zCeil` mid-flight! -/
+theorem segment_clears_z_lt_of_endpoints (z0 z1 zCeil : Micron)
+    (h0 : z0 < zCeil) (h1 : z1 < zCeil) :
+    ∀ t : Rat, 0 ≤ t → t ≤ 1 → segCoord z0 z1 t < (zCeil : Rat) := by
+  intro t ht0 ht1
+  have hz0 : (z0 : Rat) < (zCeil : Rat) := Rat.intCast_lt_intCast.mpr h0
+  have hz1 : (z1 : Rat) < (zCeil : Rat) := Rat.intCast_lt_intCast.mpr h1
+  unfold segCoord
+  have hcomb : (zCeil : Rat) - ((z0 : Rat) + t * ((z1 : Rat) - (z0 : Rat))) =
+      (1 - t) * ((zCeil : Rat) - (z0 : Rat)) + t * ((zCeil : Rat) - (z1 : Rat)) := by
+    grind
+  by_cases htzero : t = 0
+  · subst htzero; grind
+  · have htpos : 0 < t := by grind
+    have hA : 0 ≤ (1 - t) * ((zCeil : Rat) - (z0 : Rat)) :=
+      Rat.mul_nonneg (by grind) (by grind)
+    have hB : 0 < t * ((zCeil : Rat) - (z1 : Rat)) :=
+      Rat.mul_pos htpos (by grind)
+    grind
+
+/-! ## 2. CNC G-Code Block AST, Fail-Closed Whitelists & Modal Controller Enums -/
 
 /-- Active G-code motion group (Modal Group 1). -/
 inductive MotionMode where
@@ -174,24 +434,184 @@ inductive CompMode where
   | rightG42
   deriving Repr, DecidableEq
 
-/-- Parsed NC block in exact integer/micron units. -/
+/-- Parsed NC block in exact integer/micron units (with fail-closed subcode & unknown-command tracking). -/
 structure Block where
-  lineNo : Nat
-  gCodes : List Int := []
-  mCodes : List Int := []
-  x      : Option Micron := none
-  y      : Option Micron := none
-  z      : Option Micron := none
-  u      : Option Micron := none
-  w      : Option Micron := none
-  s      : Option Rpm := none
-  f      : Option Int := none
-  t      : Option Int := none
-  h      : Option Int := none
-  r      : Option Micron := none
-  p      : Option Int := none
-  q      : Option Int := none
+  lineNo      : Nat
+  gCodes      : List Int := []
+  gSubCodes   : List (Int × Int) := []
+  mCodes      : List Int := []
+  x           : Option Micron := none
+  y           : Option Micron := none
+  z           : Option Micron := none
+  u           : Option Micron := none
+  w           : Option Micron := none
+  s           : Option Rpm := none
+  f           : Option Int := none
+  t           : Option Int := none
+  h           : Option Int := none
+  r           : Option Micron := none
+  p           : Option Int := none
+  q           : Option Int := none
+  unknownCmds : List String := []
   deriving Repr, DecidableEq
+
+/-- Explicitly verified Renishaw / Fanuc probe macro `G65 P...` program numbers. -/
+def allowedProbeMacroP : List Int :=
+  [9810, 9811, 9812, 9814, 9815, 9816, 9817, 9818, 9821, 9822, 9823, 9832, 9833, 9843, 9858, 9995]
+
+/-- Fail-closed whitelist of recognized 2-axis Lathe G-codes. -/
+def allowedLatheG : List Int :=
+  [0, 1, 2, 3, 4, 10, 18, 20, 21, 28, 32, 33, 40, 41, 42, 50, 52, 53, 54, 55, 56, 57, 58, 59,
+   65, 70, 71, 74, 76, 80, 84, 90, 91, 92, 96, 97, 98, 99]
+
+def allowedLatheGSub : List (Int × Int) :=
+  [(54, 1)]
+
+/-- Fail-closed whitelist of recognized 2-axis Lathe M-codes (excludes `M98`/`M99` unverified subprograms). -/
+def allowedLatheM : List Int :=
+  [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 21, 22, 29, 30, 31, 32, 33, 50, 51, 88, 89]
+
+/-- Fail-closed whitelist of recognized 3-axis VMC G-codes. -/
+def allowedMill3G : List Int :=
+  [0, 1, 2, 3, 4, 5, 10, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
+   56, 57, 58, 59, 64, 65, 68, 69, 73, 74, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99, 187]
+
+def allowedMill3GSub : List (Int × Int) :=
+  [(5, 1), (38, 2), (54, 1)]
+
+/-- Fail-closed whitelist of recognized 3-axis VMC M-codes (excludes `M98`/`M99` unverified subprograms). -/
+def allowedMill3M : List Int :=
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 88, 89]
+
+/-- Mathematical predicate: every command, G-code, fractional G-subcode, M-code, and `G65` macro
+    in a block belongs strictly to the explicitly verified whitelist (fail-closed gatekeeper). -/
+def BlockFailClosed (allowedG : List Int) (allowedGSub : List (Int × Int)) (allowedM : List Int)
+    (unknownCmds : List String) (gCodes : List Int) (gSubCodes : List (Int × Int))
+    (mCodes : List Int) (pWord : Option Int) : Prop :=
+  unknownCmds = [] ∧
+  (∀ g ∈ gCodes, g ∈ allowedG) ∧
+  (∀ gs ∈ gSubCodes, gs ∈ allowedGSub) ∧
+  (∀ m ∈ mCodes, m ∈ allowedM) ∧
+  (65 ∈ gCodes → ∃ p, pWord = some p ∧ p ∈ allowedProbeMacroP)
+
+/-- Find the first disallowed/unrecognized command in a block (`none` iff strictly fail-closed). -/
+def findDisallowedCommand (allowedG : List Int) (allowedGSub : List (Int × Int)) (allowedM : List Int)
+    (unknownCmds : List String) (gCodes : List Int) (gSubCodes : List (Int × Int))
+    (mCodes : List Int) (pWord : Option Int) : Option String :=
+  match unknownCmds with
+  | cmd :: _ => some cmd
+  | [] =>
+    match gCodes.find? (fun g => !allowedG.contains g) with
+    | some g => some s!"G{g}"
+    | none =>
+      match gSubCodes.find? (fun gs => !allowedGSub.contains gs) with
+      | some (maj, mn) => some s!"G{maj}.{mn}"
+      | none =>
+        match mCodes.find? (fun m => !allowedM.contains m) with
+        | some m => some s!"M{m}"
+        | none =>
+          if gCodes.contains 65 then
+            match pWord with
+            | some p => if allowedProbeMacroP.contains p then none else some s!"G65 P{p}"
+            | none   => some "G65 (missing P)"
+          else none
+
+private theorem find?_not_contains_eq_none_iff {α : Type} [BEq α] [LawfulBEq α]
+    (allowed xs : List α) :
+    xs.find? (fun x => !allowed.contains x) = none ↔ ∀ x ∈ xs, x ∈ allowed := by
+  induction xs with
+  | nil => simp
+  | cons a rest ih =>
+    simp only [List.find?]
+    cases hc : allowed.contains a with
+    | false =>
+      simp only [Bool.not_false, reduceCtorEq, false_iff]
+      intro hall
+      have hmem := hall a (List.mem_cons_self ..)
+      have htrue : allowed.contains a = true := List.contains_iff_mem.mpr hmem
+      rw [hc] at htrue; cases htrue
+    | true =>
+      simp only [Bool.not_true]
+      rw [ih]
+      constructor
+      · intro hrest x hx
+        rcases List.mem_cons.mp hx with rfl | hr
+        · exact List.contains_iff_mem.mp hc
+        · exact hrest x hr
+      · intro hall x hx
+        exact hall x (List.mem_cons_of_mem _ hx)
+
+/-- **Exact Fail-Closed Equivalence Theorem**:
+    `findDisallowedCommand ... = none` IF AND ONLY IF every token, G-code, fractional G-subcode,
+    M-code, and `G65` macro call in the block lies in the explicitly verified whitelist! -/
+theorem findDisallowedCommand_eq_none_iff
+    (allowedG : List Int) (allowedGSub : List (Int × Int)) (allowedM : List Int)
+    (unknownCmds : List String) (gCodes : List Int) (gSubCodes : List (Int × Int))
+    (mCodes : List Int) (pWord : Option Int) :
+    findDisallowedCommand allowedG allowedGSub allowedM unknownCmds gCodes gSubCodes mCodes pWord = none ↔
+      BlockFailClosed allowedG allowedGSub allowedM unknownCmds gCodes gSubCodes mCodes pWord := by
+  unfold findDisallowedCommand BlockFailClosed
+  cases unknownCmds with
+  | cons cmd rest =>
+    simp
+  | nil =>
+    dsimp only
+    cases hg : gCodes.find? (fun g => !allowedG.contains g) with
+    | some g =>
+      simp only [reduceCtorEq, false_iff]
+      intro ⟨_, hallG, _, _, _⟩
+      have hnone := (find?_not_contains_eq_none_iff allowedG gCodes).mpr hallG
+      rw [hnone] at hg; cases hg
+    | none =>
+      dsimp only
+      cases hgs : gSubCodes.find? (fun gs => !allowedGSub.contains gs) with
+      | some gs =>
+        simp only [reduceCtorEq, false_iff]
+        intro ⟨_, _, hallGS, _, _⟩
+        have hnone := (find?_not_contains_eq_none_iff allowedGSub gSubCodes).mpr hallGS
+        rw [hnone] at hgs; cases hgs
+      | none =>
+        dsimp only
+        cases hm : mCodes.find? (fun m => !allowedM.contains m) with
+        | some m =>
+          simp only [reduceCtorEq, false_iff]
+          intro ⟨_, _, _, hallM, _⟩
+          have hnone := (find?_not_contains_eq_none_iff allowedM mCodes).mpr hallM
+          rw [hnone] at hm; cases hm
+        | none =>
+          dsimp only
+          have hG := (find?_not_contains_eq_none_iff allowedG gCodes).mp hg
+          have hGS := (find?_not_contains_eq_none_iff allowedGSub gSubCodes).mp hgs
+          have hM := (find?_not_contains_eq_none_iff allowedM mCodes).mp hm
+          cases h65 : gCodes.contains 65 with
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte, true_iff]
+            refine ⟨trivial, hG, hGS, hM, ?_⟩
+            intro hmem
+            have htrue := List.contains_iff_mem.mpr hmem
+            rw [h65] at htrue; cases htrue
+          | true =>
+            simp only [↓reduceIte]
+            have hmem65 : (65 : Int) ∈ gCodes := List.contains_iff_mem.mp h65
+            cases hp : pWord with
+            | none =>
+              simp only [reduceCtorEq, false_iff]
+              intro ⟨_, _, _, _, hmac⟩
+              obtain ⟨p, hpeq, _⟩ := hmac hmem65
+              cases hpeq
+            | some p =>
+              dsimp only
+              cases hpa : allowedProbeMacroP.contains p with
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_iff]
+                intro ⟨_, _, _, _, hmac⟩
+                obtain ⟨p', hp', hpmem⟩ := hmac hmem65
+                injection hp' with hpeq; subst hpeq
+                have htrue := List.contains_iff_mem.mpr hpmem
+                rw [hpa] at htrue; cases htrue
+              | true =>
+                simp only [↓reduceIte, true_iff]
+                exact ⟨trivial, hG, hGS, hM, fun _ => ⟨p, rfl, List.contains_iff_mem.mp hpa⟩⟩
 
 def Block.hasG (b : Block) (code : Int) : Bool :=
   b.gCodes.contains code
@@ -285,6 +705,7 @@ inductive ViolationKind where
   | cannedCycleActiveAtEnd
   | missingProgramEnd
   | threadingInCssG96
+  | unrecognizedCommand (cmd : String)
   deriving Repr, DecidableEq
 
 structure SafetyViolation where
@@ -502,14 +923,23 @@ def execLatheState (cfg : LatheConfig) (st : LatheState) : List Block → LatheS
 
 /-! ### Lathe Mathematical Safety Specifications (`Prop`) -/
 
-/-- Invariant 1 (Lathe): No rapid (`G00`) move enters the chuck jaw keep-out zone,
-    any keep-out box, or plunges axially below `stockFrontZ` inside raw stock OD. -/
+/-- Invariant 1 (Lathe — Swept-Path 3D Segment Clearance): No rapid (`G00`) move enters the
+    chuck jaw keep-out zone or ANY 3D keep-out box ANYWHERE along its straight-line path `t ∈ [0, 1]`
+    mid-flight, nor plunges axially below `stockFrontZ` inside raw stock OD. -/
 def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
   isLatheRapidMotion rec.pre rec.blk = true →
     rec.post.curZ > cfg.chuckJawFaceZ ∧
+    (∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.chuckJawFaceZ : Rat) < segCoord rec.pre.curZ rec.post.curZ t) ∧
     outsideAllKeepOuts cfg.keepOuts rec.post.curX 0 rec.post.curZ ∧
+    segmentClearsAllKeepOuts cfg.keepOuts rec.pre.curX 0 rec.pre.curZ rec.post.curX 0 rec.post.curZ ∧
     ((rec.post.curZ < rec.pre.curZ ∧ rec.post.curZ < cfg.stockFrontZ) →
       (rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia))
+
+/-- Invariant 7 (Lathe — Fail-Closed Gatekeeper): Every block contains ONLY explicitly
+    verified lathe G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
+def LatheFailClosed (rec : LatheStepRecord) : Prop :=
+  BlockFailClosed allowedLatheG allowedLatheGSub allowedLatheM
+    rec.blk.unknownCmds rec.blk.gCodes rec.blk.gSubCodes rec.blk.mCodes rec.blk.p
 
 /-- Invariant 2 (Lathe): Constant Surface Speed (`G96`) is NEVER active without
     a valid prior `G50 S<max>` clamp within `(0, maxMachineRpm]`. -/
@@ -557,6 +987,13 @@ def LatheStateInv (cfg : LatheConfig) (st : LatheState) : Prop :=
 
 /-- Validate one lathe block against every safety rule sequentially (no rule can shadow another). -/
 def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except SafetyViolation LatheState := do
+  -- 0. Fail-closed gatekeeper: reject any unrecognized command, G/M code, or unverified macro
+  match findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
+          b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some badCmd =>
+    .error { lineNo := b.lineNo, kind := .unrecognizedCommand badCmd,
+             detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified lathe command '{badCmd}'." }
+  | none =>
   let st' := stepLathe cfg st b
   -- 1. G50 spindle speed clamp range check
   requireBool
@@ -619,12 +1056,16 @@ def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except S
     (!isStd || cfg.bounds.containsB st'.curX 0 st'.curZ)
     { lineNo := b.lineNo, kind := .axisTravelExceeded,
       detail := s!"Motion target (X={st'.curX}um, Z={st'.curZ}um) exceeds lathe axis travel limits." }
-  -- 7. Rapid keep-out boxes & axial plunge into uncut bar stock
+  -- 7. Swept-path 3D segment rapid keep-out boxes, chuck jaw swept path & axial plunge into bar stock
   if isRap then
-    match findKeepOutCollision cfg.keepOuts st'.curX 0 st'.curZ with
+    requireBool
+      (decide (st.curZ > cfg.chuckJawFaceZ))
+      { lineNo := b.lineNo, kind := .rapidIntoChuck,
+        detail := s!"Rapid G00 starts inside chuck jaw keep-out zone (curZ={st.curZ}um <= {cfg.chuckJawFaceZ}um)." }
+    match findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ st'.curX 0 st'.curZ with
     | some boxName =>
       .error { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName,
-               detail := s!"Rapid G00 enters keep-out zone '{boxName}' at X={st'.curX}um, Z={st'.curZ}um." }
+               detail := s!"Rapid G00 swept segment ({st.curX}um, {st.curZ}um) -> ({st'.curX}um, {st'.curZ}um) intersects keep-out box '{boxName}'." }
     | none =>
       requireBool
         (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
@@ -655,6 +1096,8 @@ def checkLatheProgram (cfg : LatheConfig) (prog : List Block) : CheckResult :=
 private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState} {b : Block}
     (hok : checkLatheBlock cfg st b = .ok st') :
     st' = stepLathe cfg st b ∧
+    findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
+      b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p = none ∧
     (!b.hasG 50 || match b.s with
       | some s => decide (0 < s) && decide (s ≤ cfg.maxMachineRpm)
       | none   => false) = true ∧
@@ -670,10 +1113,16 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
     (!isLatheStdMotion st b || decide (st'.curZ > cfg.chuckJawFaceZ)) = true ∧
     (!isLatheStdMotion st b || cfg.bounds.containsB st'.curX 0 st'.curZ) = true ∧
     (isLatheRapidMotion st b = true →
-      findKeepOutCollision cfg.keepOuts st'.curX 0 st'.curZ = none ∧
+      decide (st.curZ > cfg.chuckJawFaceZ) = true ∧
+      findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ st'.curX 0 st'.curZ = none ∧
       (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
          !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)))) = true) := by
   unfold checkLatheBlock at hok
+  cases hfc : findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
+      b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some _ => rw [hfc] at hok; cases hok
+  | none =>
+  rw [hfc] at hok
   dsimp only at hok
   obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
@@ -689,18 +1138,21 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
   obtain ⟨h12, hok⟩ := bind_requireBool_ok hok
   by_cases hrap : isLatheRapidMotion st b = true
   · simp only [hrap, ↓reduceIte] at hok
-    cases hko : findKeepOutCollision cfg.keepOuts (stepLathe cfg st b).curX 0 (stepLathe cfg st b).curZ with
+    obtain ⟨hpreZ, hok⟩ := bind_requireBool_ok hok
+    cases hko : findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ
+                  (stepLathe cfg st b).curX 0 (stepLathe cfg st b).curZ with
     | some _ => rw [hko] at hok; cases hok
     | none =>
       rw [hko] at hok
       obtain ⟨h13, hok⟩ := bind_requireBool_ok hok
       simp only [pure, Except.pure, Except.ok.injEq] at hok
       subst hok
-      exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun _ => ⟨hko, h13⟩⟩
+      exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12,
+        fun _ => ⟨hpreZ, hko, h13⟩⟩
   · have hrapF : isLatheRapidMotion st b = false := Bool.eq_false_iff.mpr hrap
     simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
     subst hok
-    exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun h => absurd h hrap⟩
+    exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun h => absurd h hrap⟩
 
 private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheState} {b : Block}
     (hinv : LatheStateInv cfg st)
@@ -712,8 +1164,9 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
     LatheSafeToolIndex cfg stepRec ∧
     LatheWithinTravel cfg stepRec ∧
     LatheSafeSyncCycles stepRec ∧
-    LatheSafeEnd stepRec := by
-  obtain ⟨hst', h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hrap⟩ :=
+    LatheSafeEnd stepRec ∧
+    LatheFailClosed stepRec := by
+  obtain ⟨hst', hfc, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hrap⟩ :=
     checkLatheBlock_extract hok
   -- Prove LatheStateInv cfg st'
   have hg50_valid : ∀ s, st'.g50Clamp = some s → 0 < s ∧ s ≤ cfg.maxMachineRpm := by
@@ -768,16 +1221,21 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
             exact ⟨sv, rfl, hg50_valid sv hc⟩
   have hinv' : LatheStateInv cfg st' := ⟨hg50_valid, hcss_inv⟩
   dsimp only
-  refine ⟨hinv', ?_, hcss_inv, ?_, ?_, ?_, ?_⟩
-  · -- LatheSafeRapid
+  refine ⟨hinv', ?_, hcss_inv, ?_, ?_, ?_, ?_, ?_⟩
+  · -- LatheSafeRapid (full 3D swept-path clearance!)
     intro hr
     have hstd : isLatheStdMotion st b = true := by
       unfold isLatheRapidMotion at hr
       simp only [Bool.and_eq_true] at hr
       exact hr.1
-    obtain ⟨hko, hplunge⟩ := hrap hr
+    obtain ⟨hpreZ, hko, hplunge⟩ := hrap hr
     simp only [hstd, Bool.not_true, Bool.false_or, decide_eq_true_eq] at h11
-    refine ⟨h11, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko, ?_⟩
+    simp only [decide_eq_true_eq] at hpreZ
+    have hsegClr := findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hko
+    have hendOut : outsideAllKeepOuts cfg.keepOuts st'.curX 0 st'.curZ :=
+      fun box hb => (box.segmentClears_implies_endpoints_outside _ _ _ _ _ _ (hsegClr box hb)).2
+    refine ⟨h11, segment_clears_z_gt_of_endpoints st.curZ st'.curZ cfg.chuckJawFaceZ hpreZ h11,
+            hendOut, hsegClr, ?_⟩
     intro ⟨hlt1, hlt2⟩
     have hd1 : decide (st'.curZ < st.curZ) = true := decide_eq_true hlt1
     have hd2 : decide (st'.curZ < cfg.stockFrontZ) = true := decide_eq_true hlt2
@@ -812,6 +1270,8 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
     intro hend
     simp only [hend, Bool.not_true, Bool.false_or, Bool.not_eq_true', beq_iff_eq] at h5 h6 h7
     exact ⟨h5, h6, h7⟩
+  · -- LatheFailClosed
+    exact (findDisallowedCommand_eq_none_iff _ _ _ _ _ _ _ _).mp hfc
 
 /-- Inductive loop soundness for arbitrary-length lathe programs. -/
 private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
@@ -824,7 +1284,8 @@ private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
       LatheSafeToolIndex cfg rec ∧
       LatheWithinTravel cfg rec ∧
       LatheSafeSyncCycles rec ∧
-      LatheSafeEnd rec) ∧
+      LatheSafeEnd rec ∧
+      LatheFailClosed rec) ∧
     (execLatheState cfg st prog).hasEnded = true := by
   induction prog generalizing st count with
   | nil =>
@@ -840,14 +1301,14 @@ private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
     | ok st' =>
       rw [hchk] at hacc
       have hst' := (checkLatheBlock_extract hchk).1
-      obtain ⟨hinv', hs1, hs2, hs3, hs4, hs5, hs6⟩ := checkLatheBlock_step_sound hinv hchk
+      obtain ⟨hinv', hs1, hs2, hs3, hs4, hs5, hs6, hs7⟩ := checkLatheBlock_step_sound hinv hchk
       obtain ⟨hrest, hend⟩ := ih st' (count + 1) hinv' hacc
       subst hst'
       constructor
       · intro rec hmem
         simp only [execLatheTrace, List.mem_cons] at hmem
         rcases hmem with rfl | htail
-        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩
+        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6, hs7⟩
         · exact hrest rec htail
       · simpa [execLatheState] using hend
 
@@ -860,8 +1321,9 @@ private theorem latheState_initial_inv (cfg : LatheConfig) :
 /-- **Master Soundness Theorem (Lathe)**:
     For EVERY lathe configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
     if `checkLatheProgram cfg prog = .accept n`, then EVERY step in the full execution trace
-    satisfies rapid safety, CSS G50 clamping, safe turret indexing, machine travel limits,
-    synchronized cycle safety, and clean program termination. -/
+    satisfies 3D swept-path rapid safety, CSS G50 clamping, safe turret indexing, machine
+    travel limits, synchronized cycle safety, clean program termination, AND fail-closed
+    command/macro whitelisting. -/
 theorem lathe_soundness_master (cfg : LatheConfig) (prog : List Block) (n : Nat)
     (h : checkLatheProgram cfg prog = .accept n) :
     (∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog,
@@ -870,12 +1332,13 @@ theorem lathe_soundness_master (cfg : LatheConfig) (prog : List Block) (n : Nat)
       LatheSafeToolIndex cfg rec ∧
       LatheWithinTravel cfg rec ∧
       LatheSafeSyncCycles rec ∧
-      LatheSafeEnd rec) ∧
+      LatheSafeEnd rec ∧
+      LatheFailClosed rec) ∧
     (execLatheState cfg (LatheState.initial cfg) prog).hasEnded = true :=
   checkLatheLoop_sound cfg prog (LatheState.initial cfg) 0 n (latheState_initial_inv cfg) h
 
-/-- Soundness Theorem L1: No rapid (`G00`) move ever enters the chuck keep-out zone,
-    any keep-out box, or plunges axially into uncut bar stock. -/
+/-- Soundness Theorem L1: No rapid (`G00`) 3D straight-line path ever pierces the chuck jaw
+    keep-out face or any 3D keep-out box mid-flight, nor plunges axially into uncut bar stock. -/
 theorem lathe_soundness_rapid_safety (cfg : LatheConfig) (prog : List Block) (n : Nat)
     (h : checkLatheProgram cfg prog = .accept n) :
     ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheSafeRapid cfg rec :=
@@ -901,6 +1364,13 @@ theorem lathe_soundness_travel_bounds (cfg : LatheConfig) (prog : List Block) (n
     (h : checkLatheProgram cfg prog = .accept n) :
     ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheWithinTravel cfg rec :=
   fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.1
+
+/-- Soundness Theorem L5 (Fail-Closed Gatekeeper): No unrecognized motion, G/M code,
+    subprogram call, or unverified macro is ever silently skipped in an accepted lathe program. -/
+theorem lathe_soundness_fail_closed (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheFailClosed rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2
 
 /-! ## 5. 3-Axis VMC Milling Modal State Machine & Soundness Proofs -/
 
@@ -1115,17 +1585,26 @@ def execMill3State (cfg : Mill3Config) (st : Mill3State) : List Block → Mill3S
 
 /-! ### Mill3 Mathematical Safety Specifications (`Prop`) -/
 
-/-- Invariant 1 (Mill3): No `G00` rapid move enters the vise floor keep-out,
-    any strap-clamp/fixture keep-out box, traverses laterally in XY below `clearanceZ`,
-    or plunges vertically in Z below `deepestCutZ + plungeMarginZ` (into uncut stock). -/
+/-- Invariant 1 (Mill3 — Swept-Path 3D Segment Clearance): No `G00` rapid 3D straight-line
+    segment pierces the vise floor or ANY strap-clamp/fixture keep-out box mid-flight (`∀ t ∈ [0, 1]`),
+    traverses laterally in XY below `clearanceZ`, or plunges vertically below `deepestCutZ + plungeMarginZ`. -/
 def Mill3SafeRapid (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
   isMill3RapidMotion rec.pre rec.blk = true →
     rec.post.curZ > cfg.viseJawTopZ ∧
+    (∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.viseJawTopZ : Rat) < segCoord rec.pre.curZ rec.post.curZ t) ∧
     outsideAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.post.curZ ∧
+    segmentClearsAllKeepOuts cfg.keepOuts
+      rec.pre.curX rec.pre.curY rec.pre.curZ rec.post.curX rec.post.curY rec.post.curZ ∧
     ((rec.post.curX ≠ rec.pre.curX ∨ rec.post.curY ≠ rec.pre.curY) →
       rec.pre.curZ ≥ cfg.clearanceZ ∧ rec.post.curZ ≥ cfg.clearanceZ) ∧
     (rec.post.curZ < rec.pre.curZ →
       rec.post.curZ ≥ rec.pre.deepestCutZ + cfg.plungeMarginZ)
+
+/-- Invariant 6 (Mill3 — Fail-Closed Gatekeeper): Every block contains ONLY explicitly
+    verified 3-axis VMC G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
+def Mill3FailClosed (rec : Mill3StepRecord) : Prop :=
+  BlockFailClosed allowedMill3G allowedMill3GSub allowedMill3M
+    rec.blk.unknownCmds rec.blk.gCodes rec.blk.gSubCodes rec.blk.mCodes rec.blk.p
 
 /-- Invariant 2 (Mill3): Coordinate rotation (`G68`) is NEVER leaked across a tool
     change (`M06`), and tool change NEVER occurs unless Z is retracted to machine home. -/
@@ -1170,6 +1649,13 @@ def Mill3CuttingModalSafety (rec : Mill3StepRecord) : Prop :=
 
 /-- Validate one 3-axis milling block against every safety rule sequentially. -/
 def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except SafetyViolation Mill3State := do
+  -- 0. Fail-closed gatekeeper: reject any unrecognized command, G/M code, or unverified macro
+  match findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
+          b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some badCmd =>
+    .error { lineNo := b.lineNo, kind := .unrecognizedCommand badCmd,
+             detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified mill3 command '{badCmd}'." }
+  | none =>
   let st' := stepMill3 cfg st b
   -- 1. Tool change M06 safety: no leaked G68 rotation & Z must be at machine home
   requireBool
@@ -1238,16 +1724,16 @@ def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except S
     (!isCut || st'.spindleOn)
     { lineNo := b.lineNo, kind := .cuttingWithSpindleStopped,
       detail := "Cutting move executed while spindle is stopped." }
-  -- 5. Rapid G00 safety: vise floor, clamp keep-out boxes, lateral clearance, vertical plunge depth
+  -- 5. Swept-path 3D rapid G00 safety: vise floor, mid-flight clamp keep-out boxes, lateral clearance, plunge depth
   if isRap then
     requireBool
-      (decide (st'.curZ > cfg.viseJawTopZ))
+      (decide (st.curZ > cfg.viseJawTopZ) && decide (st'.curZ > cfg.viseJawTopZ))
       { lineNo := b.lineNo, kind := .rapidIntoViseFloor,
-        detail := s!"Rapid G00 target Z={st'.curZ}um enters vise/table keep-out floor (Z <= {cfg.viseJawTopZ}um)." }
-    match findKeepOutCollision cfg.keepOuts st'.curX st'.curY st'.curZ with
+        detail := s!"Rapid G00 segment Z={st.curZ}->{st'.curZ}um enters vise/table keep-out floor (Z <= {cfg.viseJawTopZ}um)." }
+    match findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ st'.curX st'.curY st'.curZ with
     | some boxName =>
       .error { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName,
-               detail := s!"Rapid G00 enters keep-out zone '{boxName}' at ({st'.curX}um, {st'.curY}um, {st'.curZ}um)." }
+               detail := s!"Rapid G00 3D segment ({st.curX}um, {st.curY}um, {st.curZ}um) -> ({st'.curX}um, {st'.curY}um, {st'.curZ}um) intersects keep-out box '{boxName}'." }
     | none =>
       let lateralMove := (st'.curX != st.curX) || (st'.curY != st.curY)
       requireBool
@@ -1282,6 +1768,8 @@ def checkMill3Program (cfg : Mill3Config) (prog : List Block) : CheckResult :=
 private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
     (hok : checkMill3Block cfg st b = .ok st') :
     st' = stepMill3 cfg st b ∧
+    findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
+      b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p = none ∧
     (!b.hasM 6 || (!st.g68Active && !st'.g68Active)) = true ∧
     (!b.hasM 6 || st.zAtHome) = true ∧
     (!isMill3EndBlock b || !st'.g68Active) = true ∧
@@ -1303,12 +1791,17 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
     (!isMill3CutMotion st b || st'.tlcActive) = true ∧
     (!isMill3CutMotion st b || st'.spindleOn) = true ∧
     (isMill3RapidMotion st b = true →
-      decide (st'.curZ > cfg.viseJawTopZ) = true ∧
-      findKeepOutCollision cfg.keepOuts st'.curX st'.curY st'.curZ = none ∧
+      (decide (st.curZ > cfg.viseJawTopZ) && decide (st'.curZ > cfg.viseJawTopZ)) = true ∧
+      findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ st'.curX st'.curY st'.curZ = none ∧
       (!((st'.curX != st.curX) || (st'.curY != st.curY)) ||
         (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ))) = true ∧
       (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ)) = true) := by
   unfold checkMill3Block at hok
+  cases hfc : findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
+      b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some _ => rw [hfc] at hok; cases hok
+  | none =>
+  rw [hfc] at hok
   dsimp only at hok
   obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
@@ -1327,7 +1820,8 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
   by_cases hrap : isMill3RapidMotion st b = true
   · simp only [hrap, ↓reduceIte] at hok
     obtain ⟨hr1, hok⟩ := bind_requireBool_ok hok
-    cases hko : findKeepOutCollision cfg.keepOuts (stepMill3 cfg st b).curX (stepMill3 cfg st b).curY (stepMill3 cfg st b).curZ with
+    cases hko : findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ
+                  (stepMill3 cfg st b).curX (stepMill3 cfg st b).curY (stepMill3 cfg st b).curZ with
     | some _ => rw [hko] at hok; cases hok
     | none =>
       rw [hko] at hok
@@ -1335,12 +1829,12 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
       obtain ⟨hr3, hok⟩ := bind_requireBool_ok hok
       simp only [pure, Except.pure, Except.ok.injEq] at hok
       subst hok
-      exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+      exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
         fun _ => ⟨hr1, hko, hr2, hr3⟩⟩
   · have hrapF : isMill3RapidMotion st b = false := Bool.eq_false_iff.mpr hrap
     simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
     subst hok
-    exact ⟨rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+    exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
       fun h => absurd h hrap⟩
 
 private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
@@ -1350,16 +1844,21 @@ private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3St
     Mill3NoG68LeakToolChange stepRec ∧
     Mill3NoG68AtProgramEnd stepRec ∧
     Mill3WithinTravel cfg stepRec ∧
-    Mill3CuttingModalSafety stepRec := by
-  obtain ⟨_, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13, hrap⟩ :=
+    Mill3CuttingModalSafety stepRec ∧
+    Mill3FailClosed stepRec := by
+  obtain ⟨_, hfc, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13, hrap⟩ :=
     checkMill3Block_extract hok
   dsimp only
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · -- Mill3SafeRapid
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · -- Mill3SafeRapid (full 3D swept-path clearance!)
     intro hr
     obtain ⟨hv, hko, hlat, hplunge⟩ := hrap hr
-    simp only [decide_eq_true_eq] at hv
-    refine ⟨hv, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko, ?_, ?_⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+    have hsegClr := findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hko
+    have hendOut : outsideAllKeepOuts cfg.keepOuts st'.curX st'.curY st'.curZ :=
+      fun box hb => (box.segmentClears_implies_endpoints_outside _ _ _ _ _ _ (hsegClr box hb)).2
+    refine ⟨hv.2, segment_clears_z_gt_of_endpoints st.curZ st'.curZ cfg.viseJawTopZ hv.1 hv.2,
+            hendOut, hsegClr, ?_, ?_⟩
     · intro hxy
       have hlatB : ((st'.curX != st.curX) || (st'.curY != st.curY)) = true := by
         rcases hxy with hx | hy
@@ -1406,6 +1905,8 @@ private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3St
       exact ⟨h7, h8, h6⟩
     · simp only [hccont, Bool.or_true, Bool.not_true, Bool.false_or] at h6 h7 h8
       exact ⟨h7, h8, h6⟩
+  · -- Mill3FailClosed
+    exact (findDisallowedCommand_eq_none_iff _ _ _ _ _ _ _ _).mp hfc
 
 /-- Inductive loop soundness for arbitrary-length 3-axis milling programs. -/
 private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
@@ -1416,7 +1917,8 @@ private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
       Mill3NoG68LeakToolChange rec ∧
       Mill3NoG68AtProgramEnd rec ∧
       Mill3WithinTravel cfg rec ∧
-      Mill3CuttingModalSafety rec) ∧
+      Mill3CuttingModalSafety rec ∧
+      Mill3FailClosed rec) ∧
     (execMill3State cfg st prog).hasEnded = true := by
   induction prog generalizing st count with
   | nil =>
@@ -1432,22 +1934,23 @@ private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
     | ok st' =>
       rw [hchk] at hacc
       have hst' := (checkMill3Block_extract hchk).1
-      obtain ⟨hs1, hs2, hs3, hs4, hs5⟩ := checkMill3Block_step_sound hchk
+      obtain ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩ := checkMill3Block_step_sound hchk
       obtain ⟨hrest, hend⟩ := ih st' (count + 1) hacc
       subst hst'
       constructor
       · intro rec hmem
         simp only [execMill3Trace, List.mem_cons] at hmem
         rcases hmem with rfl | htail
-        · exact ⟨hs1, hs2, hs3, hs4, hs5⟩
+        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩
         · exact hrest rec htail
       · simpa [execMill3State] using hend
 
 /-- **Master Soundness Theorem (Mill3)**:
     For EVERY 3-axis VMC configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
     if `checkMill3Program cfg prog = .accept n`, then EVERY step in the full execution trace
-    satisfies rapid safety, zero G68 rotation leaks across tool changes or at program end,
-    machine axis travel limits, cutting modal safety, and clean program termination. -/
+    satisfies 3D swept-path rapid safety, zero G68 rotation leaks across tool changes or at
+    program end, machine axis travel limits, cutting modal safety, clean program termination,
+    AND fail-closed command/macro whitelisting. -/
 theorem mill3_soundness_master (cfg : Mill3Config) (prog : List Block) (n : Nat)
     (h : checkMill3Program cfg prog = .accept n) :
     (∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
@@ -1455,12 +1958,14 @@ theorem mill3_soundness_master (cfg : Mill3Config) (prog : List Block) (n : Nat)
       Mill3NoG68LeakToolChange rec ∧
       Mill3NoG68AtProgramEnd rec ∧
       Mill3WithinTravel cfg rec ∧
-      Mill3CuttingModalSafety rec) ∧
+      Mill3CuttingModalSafety rec ∧
+      Mill3FailClosed rec) ∧
     (execMill3State cfg (Mill3State.initial cfg) prog).hasEnded = true :=
   checkMill3Loop_sound cfg prog (Mill3State.initial cfg) 0 n h
 
-/-- Soundness Theorem M1: No `G00` rapid move ever enters the vise floor, any keep-out box,
-    traverses laterally below clearance, or plunges into uncut stock. -/
+/-- Soundness Theorem M1: No `G00` rapid 3D straight-line path ever pierces the vise floor
+    or any clamp/fixture keep-out box mid-flight, traverses laterally below clearance, or
+    plunges into uncut stock. -/
 theorem mill3_soundness_rapid_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
     (h : checkMill3Program cfg prog = .accept n) :
     ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3SafeRapid cfg rec :=
@@ -1490,7 +1995,14 @@ theorem mill3_soundness_travel_bounds (cfg : Mill3Config) (prog : List Block) (n
 theorem mill3_soundness_cutting_modal_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
     (h : checkMill3Program cfg prog = .accept n) :
     ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3CuttingModalSafety rec :=
-  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.1
+
+/-- Soundness Theorem M6 (Fail-Closed Gatekeeper): No unrecognized motion, G/M code,
+    subprogram call, or unverified macro is ever silently skipped in an accepted mill3 program. -/
+theorem mill3_soundness_fail_closed (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3FailClosed rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2
 
 /-! ## 6. Non-Vacuity & Crash-Rejection Witness Theorems (Kernel-Verified) -/
 
@@ -1627,6 +2139,61 @@ def unsafeMill3ClampCrash : List Block := [
 theorem mill3_rejects_rapid_into_clamp :
     ∃ v, checkMill3Program mill3StrapClampConfig unsafeMill3ClampCrash = .reject v ∧
          v.kind = .rapidIntoKeepOut "left_strap" ∧ v.lineNo = 4 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Swept-Path Mid-Flight Crash Witness**:
+    Start `(-150 mm, 0, 10 mm)` is OUTSIDE `left_strap` (`x ∈ [-132, -104]`) AND end
+    `(-80 mm, 0, 10 mm)` is ALSO OUTSIDE `left_strap`! Both endpoints clear the clamp AND
+    sit above `clearanceZ = 2 mm`, yet the 3D straight-line rapid slices straight through
+    `left_strap` mid-flight — REJECTED by swept-path slab verification! -/
+def unsafeMill3MidFlightClampSweep : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [0], z := some 35000 },
+  { lineNo := 3, gCodes := [0], x := some (-150000), y := some 0 },
+  { lineNo := 4, gCodes := [0], z := some 10000 },
+  { lineNo := 5, gCodes := [0], x := some (-80000), y := some 0 },
+  { lineNo := 6, mCodes := [30] }
+]
+
+theorem mill3_rejects_midflight_clamp_sweep :
+    ∃ v, checkMill3Program mill3StrapClampConfig unsafeMill3MidFlightClampSweep = .reject v ∧
+         v.kind = .rapidIntoKeepOut "left_strap" ∧ v.lineNo = 5 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Fail-Closed Gatekeeper Witness 1**: Unrecognized `G12` circular pocket macro is REJECTED. -/
+def unsafeMill3UnknownG12 : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [12], x := some 10000 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem mill3_rejects_unrecognized_gcode :
+    ∃ v, checkMill3Program defaultMill3Config unsafeMill3UnknownG12 = .reject v ∧
+         v.kind = .unrecognizedCommand "G12" ∧ v.lineNo = 2 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Fail-Closed Gatekeeper Witness 2**: Unverified custom macro `G65 P9999` is REJECTED. -/
+def unsafeMill3UnknownMacro : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [65], p := some 9999 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem mill3_rejects_unverified_macro_g65 :
+    ∃ v, checkMill3Program defaultMill3Config unsafeMill3UnknownMacro = .reject v ∧
+         v.kind = .unrecognizedCommand "G65 P9999" ∧ v.lineNo = 2 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Fail-Closed Gatekeeper Witness 3**: Unverified lathe subprogram call `M98 P1234` is REJECTED. -/
+def unsafeLatheM98Subprogram : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, mCodes := [98], p := some 1234 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem lathe_rejects_unverified_subprogram_m98 :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheM98Subprogram = .reject v ∧
+         v.kind = .unrecognizedCommand "M98" ∧ v.lineNo = 2 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGate

@@ -33,10 +33,12 @@
 -/
 
 import ClearNCProofs.SafetyGate
+import ClearNCProofs.FiveAxisKinematics
 
 namespace ClearNCProofs.SafetyGateMill5
 
 open ClearNCProofs.SafetyGate
+open ClearNCProofs.FiveAxisKinematics
 
 /-! ## 1. Exact Millidegree Units & Rotary Travel Limits -/
 
@@ -108,7 +110,22 @@ structure Mill5Block where
   oo88On       : Bool := false   -- Okuma `CALL OO88 PX=...`
   oo88Off      : Bool := false   -- Okuma bare `CALL OO88` cancel
   siemensCycle : Bool := false   -- Siemens `CYCLE81` / `CYCLE83` / `CYCLE84`
+  unknownCmds  : List String := []
   deriving Repr, DecidableEq
+
+/-- Fail-closed whitelist of recognized 5-axis milling G-codes across Fanuc/Haas/Siemens/Okuma. -/
+def allowedMill5G : List Int :=
+  [0, 1, 2, 3, 4, 5, 10, 15, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53,
+   54, 55, 56, 57, 58, 59, 64, 65, 68, 69, 71, 73, 74, 80, 81, 82, 83, 84, 90, 91, 93, 94,
+   95, 98, 99, 130, 131, 169, 170, 187, 234, 254, 255, 274, 284]
+
+def allowedMill5GSub : List (Int × Int) :=
+  [(5, 1), (38, 2), (43, 4), (43, 5), (53, 1), (54, 1), (68, 2)]
+
+/-- Fail-closed whitelist of recognized 5-axis milling M-codes (excludes `M98`/`M99` subprograms). -/
+def allowedMill5M : List Int :=
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 19, 29, 30, 50, 51, 53, 73, 80, 84, 88, 89,
+   146, 147, 150, 151, 248, 249, 298, 299]
 
 def Mill5Block.hasG (b : Mill5Block) (code : Int) : Bool :=
   b.gCodes.contains code
@@ -188,6 +205,10 @@ inductive Mill5ViolationKind where
   | cuttingWithSpindleStopped
   | g93MissingFeed
   | missingProgramEnd
+  | unrecognizedCommand (cmd : String)
+  | rotarySingularityJump
+  | gimbalLockPoleWhip
+  | rotaryInsideClearanceSphere
   deriving Repr, DecidableEq
 
 structure Mill5Violation where
@@ -216,9 +237,13 @@ structure Mill5Config where
   retractZ      : Micron := 30000      -- 30.0 mm
   clearanceZ    : Micron := 2000       --  2.0 mm
   safeRotaryZ   : Micron := 15000      -- 15.0 mm (safe Z if not at machine Z home)
-  plungeMarginZ : Micron := 500        --  0.5 mm (helix entry lead-in margin)
-  viseFloorZ    : Micron := -100000    -- -100.0 mm global table/vise floor
-  keepOuts      : List KeepOutBox := []
+  plungeMarginZ          : Micron := 500        --  0.5 mm (helix entry lead-in margin)
+  viseFloorZ             : Micron := -100000    -- -100.0 mm global table/vise floor
+  keepOuts               : List KeepOutBox := []
+  maxSimulRotaryStepMdeg : MilliDeg := 45000    -- 45.0 deg max single-block rotary jump in RTCP cut
+  singularityPoleBandMdeg : MilliDeg := 5000    --  5.0 deg gimbal-lock pole cone around A=0,B=0
+  maxPoleCStepMdeg       : MilliDeg := 15000    -- 15.0 deg max C-axis step inside pole cone
+  clearanceSphereRad     : Micron := 0          -- > 0 enforces 3D clearance sphere on rotary re-orientations
   deriving Repr, DecidableEq
 
 def defaultMill5Config : Mill5Config := {}
@@ -467,7 +492,8 @@ def Mill5TravelBoundsSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
     cfg.bounds.contains nextX nextY nextZ ∧
     cfg.rotBounds.contains nextA nextB nextC
 
-/-- Specification 6: Rapid (`G00`) collision & clearance safety. -/
+/-- Specification 6 (Swept-Path 3D Segment Clearance): Rapid (`G00`) 3D straight-line segment
+    clears vise floor and every 3D keep-out box mid-flight (`∀ t ∈ [0, 1]`), and obeys lateral clearance. -/
 def Mill5RapidSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
   let b := r.block
   let pre := r.pre
@@ -483,7 +509,9 @@ def Mill5RapidSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
   nextMotion = .rapid →
     (pre.twpActive = false →
       nextZ > cfg.viseFloorZ ∧
-      outsideAllKeepOuts cfg.keepOuts nextX nextY nextZ) ∧
+      (∀ t : Rat, 0 ≤ t → t ≤ 1 → (cfg.viseFloorZ : Rat) < segCoord pre.curZ nextZ t) ∧
+      outsideAllKeepOuts cfg.keepOuts nextX nextY nextZ ∧
+      segmentClearsAllKeepOuts cfg.keepOuts pre.curX pre.curY pre.curZ nextX nextY nextZ) ∧
     (b.hasLateralAxis = true → pre.zAtHome = false →
       pre.curZ ≥ cfg.clearanceZ - cfg.plungeMarginZ ∨ nextZ ≥ cfg.clearanceZ)
 
@@ -506,6 +534,44 @@ def Mill5CuttingModalSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
     r.post.spindleOn = true ∧
     (pre.g93Active = true → isContCut → b.f.isSome = true)
 
+/-- Specification 8 (Fail-Closed Gatekeeper): Every block contains ONLY explicitly verified
+    5-axis G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
+def Mill5FailClosed (r : Mill5StepRecord) : Prop :=
+  BlockFailClosed allowedMill5G allowedMill5GSub allowedMill5M
+    r.block.unknownCmds r.block.gCodes r.block.gSubCodes r.block.mCodes r.block.p
+
+/-- Clearance-sphere safety predicate for a 5-axis rotary re-orientation state:
+    when `clearanceSphereRad > 0`, either the tool is retracted to machine Z-home (`zAtHome = true`)
+    OR the tool position `(curX, curY, curZ)` lies on or outside the part/fixture clearance sphere
+    (`curX^2 + curY^2 + curZ^2 >= clearanceSphereRad^2`). -/
+def Mill5ClearanceSphereClear (cfg : Mill5Config) (st : Mill5State) : Prop :=
+  cfg.clearanceSphereRad > 0 →
+    st.zAtHome = true ∨
+    cfg.clearanceSphereRad * cfg.clearanceSphereRad ≤
+      st.curX * st.curX + st.curY * st.curY + st.curZ * st.curZ
+
+/-- Specification 9 (5-Axis Simultaneous Singularity & Clearance-Sphere Safety):
+    1. Continuous RTCP cutting moves (`rtcpActive = true ∧ isContCut`) formally bound
+       step-to-step rotary jumps `|ΔA|, |ΔB|, |ΔC| <= maxSimulRotaryStepMdeg` AND prevent
+       gimbal-lock pole C-axis whip (`|ΔC| <= maxPoleCStepMdeg` inside `singularityPoleBandMdeg`).
+    2. Rotary re-orientations (TWP activation, non-RTCP rotary indexing, and RTCP rapid
+       re-orientations) stay clear of the configured part/fixture clearance sphere! -/
+def Mill5SingularityAndSphereSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
+  let b := r.block
+  let pre := r.pre
+  let nextMotion := updateMill5Motion pre.motion b
+  let isContCut := nextMotion = .linear ∨ nextMotion = .arcCW ∨ nextMotion = .arcCCW
+  let nextA := b.a.getD pre.curA
+  let nextB := b.b.getD pre.curB
+  let nextC := b.c.getD pre.curC
+  (b.isMotionBlock cfg.dialect = true → pre.rtcpActive = true → isContCut →
+    RotaryStepSingularitySafe cfg.maxSimulRotaryStepMdeg cfg.singularityPoleBandMdeg cfg.maxPoleCStepMdeg
+      ⟨pre.curA, pre.curB, pre.curC⟩ ⟨nextA, nextB, nextC⟩) ∧
+  (b.isTwpOn = true → Mill5ClearanceSphereClear cfg pre) ∧
+  (b.isMotionBlock cfg.dialect = true → b.hasRotaryAxis = true →
+    (pre.rtcpActive = false ∨ nextMotion = .rapid) →
+    Mill5ClearanceSphereClear cfg pre)
+
 /-- Combined per-step 5-axis safety invariant. -/
 def Mill5StepSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
   Mill5RotaryIndexSafe cfg r ∧
@@ -514,7 +580,9 @@ def Mill5StepSafe (cfg : Mill5Config) (r : Mill5StepRecord) : Prop :=
   Mill5HaasDwoSafe cfg r ∧
   Mill5TravelBoundsSafe cfg r ∧
   Mill5RapidSafe cfg r ∧
-  Mill5CuttingModalSafe cfg r
+  Mill5CuttingModalSafe cfg r ∧
+  Mill5FailClosed r ∧
+  Mill5SingularityAndSphereSafe cfg r
 
 /-! ## 6. Executable 5-Axis Safety Checker -/
 
@@ -653,6 +721,51 @@ def guardMill5RotaryMotion (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block
         { lineNo := b.lineNo, kind := .rtcpRapidBelowClearance
           detail := s!"5-axis RTCP rapid approach Z={nextZ}um plunges below clearanceZ={cfg.clearanceZ}um." }
 
+def guardMill5FailClosed (b : Mill5Block) : Except Mill5Violation Unit := do
+  match findDisallowedCommand allowedMill5G allowedMill5GSub allowedMill5M
+          b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some badCmd =>
+    throw { lineNo := b.lineNo, kind := .unrecognizedCommand badCmd
+            detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified 5-axis command '{badCmd}'." }
+  | none => pure ()
+
+def guardMill5Singularity (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextMotion := updateMill5Motion st.motion b
+  let isContCutB :=
+    nextMotion == .linear || nextMotion == .arcCW || nextMotion == .arcCCW
+  if b.isMotionBlock cfg.dialect && st.rtcpActive && isContCutB then
+    let nextA := b.a.getD st.curA
+    let nextB := b.b.getD st.curB
+    let nextC := b.c.getD st.curC
+    let dA := intAbsDiff nextA st.curA
+    let dB := intAbsDiff nextB st.curB
+    let dC := intAbsDiff nextC st.curC
+    require5
+      (decide (dA ≤ cfg.maxSimulRotaryStepMdeg) &&
+       decide (dB ≤ cfg.maxSimulRotaryStepMdeg) &&
+       decide (dC ≤ cfg.maxSimulRotaryStepMdeg))
+      { lineNo := b.lineNo, kind := .rotarySingularityJump
+        detail := s!"Simultaneous 5-axis RTCP rotary step (dA={dA}mdeg, dB={dB}mdeg, dC={dC}mdeg) exceeds max step limit ({cfg.maxSimulRotaryStepMdeg}mdeg)." }
+    let nearPole1 := decide (intAbsDiff st.curA 0 ≤ cfg.singularityPoleBandMdeg) &&
+                     decide (intAbsDiff st.curB 0 ≤ cfg.singularityPoleBandMdeg)
+    let nearPole2 := decide (intAbsDiff nextA 0 ≤ cfg.singularityPoleBandMdeg) &&
+                     decide (intAbsDiff nextB 0 ≤ cfg.singularityPoleBandMdeg)
+    require5 (!(nearPole1 || nearPole2) || decide (dC ≤ cfg.maxPoleCStepMdeg))
+      { lineNo := b.lineNo, kind := .gimbalLockPoleWhip
+        detail := s!"5-axis gimbal-lock pole whip detected near A/B=0 (dC={dC}mdeg > max pole C-step {cfg.maxPoleCStepMdeg}mdeg)." }
+
+def guardMill5ClearanceSphere (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
+    Except Mill5Violation Unit := do
+  let nextMotion := updateMill5Motion st.motion b
+  let isReorient :=
+    b.isTwpOn || (b.isMotionBlock cfg.dialect && b.hasRotaryAxis && (!st.rtcpActive || nextMotion == .rapid))
+  if isReorient && decide (cfg.clearanceSphereRad > 0) then
+    let clearB := st.zAtHome || ClearanceSphere.isClearIntB 0 0 0 cfg.clearanceSphereRad st.curX st.curY st.curZ
+    require5 clearB
+      { lineNo := b.lineNo, kind := .rotaryInsideClearanceSphere
+        detail := s!"5-axis rotary re-orientation at ({st.curX}um, {st.curY}um, {st.curZ}um) violates part/fixture clearance sphere (R={cfg.clearanceSphereRad}um)." }
+
 def guardMill5RapidGlobal (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
     Except Mill5Violation Unit := do
   let nextMotion := updateMill5Motion st.motion b
@@ -662,13 +775,13 @@ def guardMill5RapidGlobal (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
     let nextX := b.x.getD st.curX
     let nextY := b.y.getD st.curY
     let nextZ := b.z.getD st.curZ
-    require5 (decide (nextZ > cfg.viseFloorZ))
+    require5 (decide (st.curZ > cfg.viseFloorZ) && decide (nextZ > cfg.viseFloorZ))
       { lineNo := b.lineNo, kind := .rapidIntoViseFloor
-        detail := s!"Rapid G00 target Z={nextZ}um enters vise/table floor (Z <= {cfg.viseFloorZ}um)." }
-    match findKeepOutCollision cfg.keepOuts nextX nextY nextZ with
+        detail := s!"Rapid G00 segment Z={st.curZ}->{nextZ}um enters vise/table floor (Z <= {cfg.viseFloorZ}um)." }
+    match findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ nextX nextY nextZ with
     | some boxName =>
       throw { lineNo := b.lineNo, kind := .rapidIntoKeepOut boxName
-              detail := s!"Rapid G00 enters keep-out box '{boxName}' at ({nextX}um, {nextY}um, {nextZ}um)." }
+              detail := s!"Rapid G00 3D segment ({st.curX}um, {st.curY}um, {st.curZ}um) -> ({nextX}um, {nextY}um, {nextZ}um) intersects keep-out box '{boxName}'." }
     | none => pure ()
 
 def guardMill5RapidLateral (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
@@ -713,6 +826,7 @@ def guardMill5Cutting (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
 /-- Check one 5-axis block against all safety invariants using sequential non-shadowed guards. -/
 def checkMill5Block (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
     Except Mill5Violation Mill5State := do
+  guardMill5FailClosed b
   guardMill5HaasDwo cfg st b
   guardMill5TwpOn cfg st b
   guardMill5RtcpOn st b
@@ -720,6 +834,8 @@ def checkMill5Block (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block) :
   guardMill5ProgramEnd cfg st b
   guardMill5Travel cfg st b
   guardMill5RotaryMotion cfg st b
+  guardMill5Singularity cfg st b
+  guardMill5ClearanceSphere cfg st b
   guardMill5RapidGlobal cfg st b
   guardMill5RapidLateral cfg st b
   guardMill5Cutting cfg st b
@@ -859,6 +975,76 @@ private theorem guardMill5RotaryMotion_sound (cfg : Mill5Config) (st : Mill5Stat
     simp only [Bool.or_eq_true, decide_eq_true_eq] at hg1 hg2
     exact ⟨hg1, hg2⟩
 
+private theorem guardMill5FailClosed_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hok : guardMill5FailClosed b = .ok ()) :
+    Mill5FailClosed { block := b, pre := st, post := stepMill5 cfg st b } := by
+  unfold guardMill5FailClosed at hok
+  cases hfc : findDisallowedCommand allowedMill5G allowedMill5GSub allowedMill5M
+      b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
+  | some _ => rw [hfc] at hok; simp [throw] at hok
+  | none => exact (findDisallowedCommand_eq_none_iff _ _ _ _ _ _ _ _).mp hfc
+
+private theorem guardMill5SingularityAndSphere_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
+    (hSing : guardMill5Singularity cfg st b = .ok ())
+    (hSph : guardMill5ClearanceSphere cfg st b = .ok ()) :
+    Mill5SingularityAndSphereSafe cfg { block := b, pre := st, post := stepMill5 cfg st b } := by
+  dsimp only [Mill5SingularityAndSphereSafe]
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmot hrt hcont
+    unfold guardMill5Singularity at hSing
+    dsimp only at hSing
+    have hc : (b.isMotionBlock cfg.dialect && st.rtcpActive &&
+               ((updateMill5Motion st.motion b == .linear) ||
+                (updateMill5Motion st.motion b == .arcCW) ||
+                (updateMill5Motion st.motion b == .arcCCW))) = true := by
+      rcases hcont with hm | hm | hm <;> simp [hmot, hrt, hm]
+    simp only [hc, ↓reduceIte] at hSing
+    have ⟨h1, r1⟩ := bind_require5_ok hSing
+    have h2 := require5_eq_ok r1
+    have hcomb : checkRotaryStepSingularityB cfg.maxSimulRotaryStepMdeg cfg.singularityPoleBandMdeg
+        cfg.maxPoleCStepMdeg ⟨st.curA, st.curB, st.curC⟩
+        ⟨b.a.getD st.curA, b.b.getD st.curB, b.c.getD st.curC⟩ = true := by
+      unfold checkRotaryStepSingularityB
+      dsimp only
+      simp only [Bool.and_eq_true] at h1
+      simp only [Bool.and_eq_true]
+      exact ⟨⟨⟨h1.1.1, h1.1.2⟩, h1.2⟩, h2⟩
+    exact (checkRotaryStepSingularityB_iff _ _ _ _ _).mp hcomb
+  · intro htwp hrad
+    unfold guardMill5ClearanceSphere at hSph
+    dsimp only at hSph
+    have hc : ((b.isTwpOn || (b.isMotionBlock cfg.dialect && b.hasRotaryAxis &&
+                (!st.rtcpActive || (updateMill5Motion st.motion b == .rapid)))) &&
+               decide (cfg.clearanceSphereRad > 0)) = true := by
+      simp [htwp, hrad]
+    simp only [hc, ↓reduceIte] at hSph
+    have hclr := require5_eq_ok hSph
+    simp only [Bool.or_eq_true, ClearanceSphere.isClearIntB, decide_eq_true_eq] at hclr
+    rcases hclr with hz | hsq
+    · exact Or.inl hz
+    · right
+      simp only [Int.sub_zero] at hsq
+      exact hsq
+  · intro hmot hrot hmode hrad
+    unfold guardMill5ClearanceSphere at hSph
+    dsimp only at hSph
+    have hmodeB : (!st.rtcpActive || (updateMill5Motion st.motion b == .rapid)) = true := by
+      rcases hmode with hrF | hrap
+      · simp [hrF]
+      · simp [hrap]
+    have hc : ((b.isTwpOn || (b.isMotionBlock cfg.dialect && b.hasRotaryAxis &&
+                (!st.rtcpActive || (updateMill5Motion st.motion b == .rapid)))) &&
+               decide (cfg.clearanceSphereRad > 0)) = true := by
+      simp [hmot, hrot, hmodeB, hrad]
+    simp only [hc, ↓reduceIte] at hSph
+    have hclr := require5_eq_ok hSph
+    simp only [Bool.or_eq_true, ClearanceSphere.isClearIntB, decide_eq_true_eq] at hclr
+    rcases hclr with hz | hsq
+    · exact Or.inl hz
+    · right
+      simp only [Int.sub_zero] at hsq
+      exact hsq
+
 private theorem guardMill5Rapid_sound (cfg : Mill5Config) (st : Mill5State) (b : Mill5Block)
     (hG : guardMill5RapidGlobal cfg st b = .ok ())
     (hL : guardMill5RapidLateral cfg st b = .ok ()) :
@@ -876,13 +1062,18 @@ private theorem guardMill5Rapid_sound (cfg : Mill5Config) (st : Mill5State) (b :
       simp [hmot, hlin, hnc, hns, hmcc, hrap, htwpF]
     simp only [hc, ↓reduceIte] at hG
     have ⟨hFloor, hGa⟩ := bind_require5_ok hG
-    simp only [decide_eq_true_eq] at hFloor
-    cases hko : findKeepOutCollision cfg.keepOuts (b.x.getD st.curX) (b.y.getD st.curY) (b.z.getD st.curZ) with
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hFloor
+    cases hko : findSegmentKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ
+                  (b.x.getD st.curX) (b.y.getD st.curY) (b.z.getD st.curZ) with
     | some nm =>
       rw [hko] at hGa
       simp [throw] at hGa
     | none =>
-      exact ⟨hFloor, (findKeepOutCollision_eq_none_iff _ _ _ _).mp hko⟩
+      have hseg := findSegmentKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ hko
+      have hend : outsideAllKeepOuts cfg.keepOuts (b.x.getD st.curX) (b.y.getD st.curY) (b.z.getD st.curZ) :=
+        fun box hb => (box.segmentClears_implies_endpoints_outside _ _ _ _ _ _ (hseg box hb)).2
+      exact ⟨hFloor.2, segment_clears_z_gt_of_endpoints st.curZ (b.z.getD st.curZ) cfg.viseFloorZ hFloor.1 hFloor.2,
+             hend, hseg⟩
   · intro hlat hzF
     unfold guardMill5RapidLateral at hL
     dsimp only at hL
@@ -933,14 +1124,17 @@ private theorem checkMill5Block_sound (cfg : Mill5Config) (st st' : Mill5State) 
     (hok : checkMill5Block cfg st b = .ok st') :
     st' = stepMill5 cfg st b ∧ Mill5StepSafe cfg { block := b, pre := st, post := st' } := by
   unfold checkMill5Block at hok
-  have ⟨h1, r1⟩ := bind_unit5_ok hok
+  have ⟨h0, r0⟩ := bind_unit5_ok hok
+  have ⟨h1, r1⟩ := bind_unit5_ok r0
   have ⟨h2, r2⟩ := bind_unit5_ok r1
   have ⟨h3, r3⟩ := bind_unit5_ok r2
   have ⟨h4, r4⟩ := bind_unit5_ok r3
   have ⟨h5, r5⟩ := bind_unit5_ok r4
   have ⟨h6, r6⟩ := bind_unit5_ok r5
   have ⟨h7, r7⟩ := bind_unit5_ok r6
-  have ⟨h8, r8⟩ := bind_unit5_ok r7
+  have ⟨h7a, r7a⟩ := bind_unit5_ok r7
+  have ⟨h7b, r7b⟩ := bind_unit5_ok r7a
+  have ⟨h8, r8⟩ := bind_unit5_ok r7b
   have ⟨h9, r9⟩ := bind_unit5_ok r8
   have ⟨h10, r10⟩ := bind_unit5_ok r9
   simp only [Pure.pure, Except.pure, Except.ok.injEq] at r10
@@ -953,7 +1147,9 @@ private theorem checkMill5Block_sound (cfg : Mill5Config) (st st' : Mill5State) 
     guardMill5HaasDwo_sound cfg st b h1,
     hTrav,
     guardMill5Rapid_sound cfg st b h8 h9,
-    guardMill5Cutting_sound cfg st b h10⟩
+    guardMill5Cutting_sound cfg st b h10,
+    guardMill5FailClosed_sound cfg st b h0,
+    guardMill5SingularityAndSphere_sound cfg st b h7a h7b⟩
   exact ⟨guardMill5TwpOn_sound cfg st b h2,
          guardMill5RtcpOn_sound st b h3,
          fun hmot hrot => ⟨(hTrav hmot).2, (hRotM hmot hrot).1, (hRotM hmot hrot).2⟩⟩
@@ -1046,7 +1242,22 @@ theorem mill5_soundness_rapid_safety (cfg : Mill5Config) (prog : List Mill5Block
 theorem mill5_soundness_cutting_modal_safety (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
     (hacc : checkMill5Program cfg prog = .accept n) :
     ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5CuttingModalSafe cfg r :=
-  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2.1
+
+/-- Corollary 8 (Fail-Closed Gatekeeper): No unrecognized command, G/M code, or unverified macro
+    is ever silently skipped in an accepted 5-axis program. -/
+theorem mill5_soundness_fail_closed (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5FailClosed r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2.2.1
+
+/-- Corollary 9 (5-Axis Singularity & Clearance-Sphere Soundness): Every simultaneous RTCP cut
+    obeys step-to-step rotary jump & pole-whip bounds, and every rotary re-orientation clears
+    the configured part/fixture clearance sphere. -/
+theorem mill5_soundness_singularity_and_clearance_sphere (cfg : Mill5Config) (prog : List Mill5Block) (n : Nat)
+    (hacc : checkMill5Program cfg prog = .accept n) :
+    ∀ r ∈ execMill5Trace cfg initMill5State prog, Mill5SingularityAndSphereSafe cfg r :=
+  fun r hr => ((mill5_soundness_master cfg prog n hacc).1 r hr).2.2.2.2.2.2.2.2
 
 /-! ## 8. Kernel-Verified Non-Vacuity & Crash-Rejection Witnesses -/
 
@@ -1213,6 +1424,63 @@ def crashRotaryOvertravel : List Mill5Block :=
 theorem crashRotaryOvertravel_rejected :
     ∃ v, checkMill5Program defaultMill5Config crashRotaryOvertravel = .reject v ∧
          v.lineNo = 3 ∧ v.kind = .rotaryLimitExceeded := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 6: Simultaneous RTCP 180° C-axis table whip (`C: 0° -> 180°`) MUST be rejected! -/
+def crashSimultaneous180Whip : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, mCodes := [6], t := some 1 }
+  , { lineNo := 4, mCodes := [3], s := some 10000 }
+  , { lineNo := 5, gSubCodes := [(43, 4)], h := some 1 }
+  , { lineNo := 6, gCodes := [0], x := some 0, y := some (-40000), z := some 20000, a := some 35000, c := some 0 }
+  , { lineNo := 7, gCodes := [1], x := some 0, y := some 40000, z := some (-2000), a := some 35000, c := some 180000, f := some 900000 }
+  , { lineNo := 8, gCodes := [49] }
+  , { lineNo := 9, mCodes := [5] }
+  , { lineNo := 10, mCodes := [30] }
+  ]
+
+theorem crashSimultaneous180Whip_rejected :
+    ∃ v, checkMill5Program defaultMill5Config crashSimultaneous180Whip = .reject v ∧
+         v.lineNo = 7 ∧ v.kind = .rotarySingularityJump := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 7: Near-pole gimbal-lock C-axis whip (`A = 1°, C: 0° -> 30°`) MUST be rejected! -/
+def crashGimbalLockPoleWhip : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, mCodes := [6], t := some 1 }
+  , { lineNo := 4, mCodes := [3], s := some 10000 }
+  , { lineNo := 5, gSubCodes := [(43, 4)], h := some 1 }
+  , { lineNo := 6, gCodes := [0], x := some 0, y := some 0, z := some 20000, a := some 1000, c := some 0 }
+  , { lineNo := 7, gCodes := [1], x := some 5000, y := some 0, z := some (-2000), a := some 1000, c := some 30000, f := some 900000 }
+  , { lineNo := 8, gCodes := [49] }
+  , { lineNo := 9, mCodes := [5] }
+  , { lineNo := 10, mCodes := [30] }
+  ]
+
+theorem crashGimbalLockPoleWhip_rejected :
+    ∃ v, checkMill5Program defaultMill5Config crashGimbalLockPoleWhip = .reject v ∧
+         v.lineNo = 7 ∧ v.kind = .gimbalLockPoleWhip := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- Crash Witness 8: Rotary indexing inside 135mm part/fixture clearance sphere (at Z=30mm, not Z-home) MUST be rejected! -/
+def sphereMill5Config : Mill5Config := { defaultMill5Config with clearanceSphereRad := 135000 }
+
+def crashRotaryInsideClearanceSphere : List Mill5Block :=
+  [ { lineNo := 1, gCodes := [91, 28], z := some 0 }
+  , { lineNo := 2, gCodes := [90] }
+  , { lineNo := 3, mCodes := [6], t := some 1 }
+  , { lineNo := 4, mCodes := [3], s := some 10000 }
+  , { lineNo := 5, gCodes := [0, 43], h := some 1, z := some 30000 }
+  , { lineNo := 6, gCodes := [0], a := some 90000, c := some 90000 } -- CRASH! R=30mm < 135mm clearance sphere!
+  , { lineNo := 7, mCodes := [5] }
+  , { lineNo := 8, mCodes := [30] }
+  ]
+
+theorem crashRotaryInsideClearanceSphere_rejected :
+    ∃ v, checkMill5Program sphereMill5Config crashRotaryInsideClearanceSphere = .reject v ∧
+         v.lineNo = 6 ∧ v.kind = .rotaryInsideClearanceSphere := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGateMill5

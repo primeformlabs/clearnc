@@ -92,12 +92,15 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_css_clamped
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_safe_turret_index
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_travel_bounds
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_fail_closed
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_master
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_rapid_safety
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_leak_tool_change
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_at_program_end
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGate.KeepOutBox.segmentIntersectsB_eq_false_implies_clears
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_master
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rotary_index_safety
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_clean_tool_change
@@ -106,12 +109,30 @@ jobs:
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rapid_safety
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_singularity_and_clearance_sphere
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_master
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_spindle_caxis_mutex
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_css_clamped_and_exclusive
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_safe_turret_and_chuck
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_clean_cancellations
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_travel_bounds
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_fail_closed
+          #print axioms ClearNCProofs.PocketEngagement.openingPass_ae_strictly_exceeds_nominal
+          #print axioms ClearNCProofs.PocketEngagement.openingPass_force_amplification_exact
+          #print axioms ClearNCProofs.PocketEngagement.openingPass_load_strictly_exceeds_nominal
+          #print axioms ClearNCProofs.PocketEngagement.chip_thinning_trap_overloads_opening_pass
+          #print axioms ClearNCProofs.PocketEngagement.decideRingLink_sound
+          #print axioms ClearNCProofs.PocketEngagement.blind_start_link_plows_uncut_stock
+          #print axioms ClearNCProofs.PocketEngagement.deflection_quartic_diameter_16x
+          #print axioms ClearNCProofs.PocketEngagement.deflection_cubic_stickout_8x
+          #print axioms ClearNCProofs.PocketEngagement.full_slot_derating_preserves_force_deflection_and_stress
+          #print axioms ClearNCProofs.PocketEngagement.witness_sus304_4mm_underated_opening_pass_exceeds_50um_risk
+          #print axioms ClearNCProofs.PocketEngagement.witness_sus304_4mm_derated_opening_pass_safe_under_25um
+          #print axioms ClearNCProofs.FiveAxisKinematics.rotaryStep_prevents_180deg_whip
+          #print axioms ClearNCProofs.FiveAxisKinematics.clearanceSphere_guarantees_part_fixture_separation
+          #print axioms ClearNCProofs.FiveAxisKinematics.orthonormal_rot_preserves_clearance_sphere
+          #print axioms ClearNCProofs.FiveAxisKinematics.supporting_plane_segment_clears_sphere
           #print axioms ClearNCProofs.Transforms.signedArea2_reverse_mirrorX
           #print axioms ClearNCProofs.Transforms.placeContour_preserves_cut_direction
           #print axioms ClearNCProofs.Transforms.reclamp_requires_datum_lock_before_cut
@@ -243,4 +264,123 @@ jobs:
           cat /tmp/m9.out
           grep -q "CSS_G96_IN_CAXIS_MILL_MODE" /tmp/m9.out
 
-          echo "All 9 crash-mutation rejections verified across lathe, mill3, mill5, and millturn."
+          # 10. Swept-path 3D mid-flight clamp slice (both endpoints strictly OUTSIDE clamp box)
+          cat <<'EOF' > /tmp/m10_swept_clamp.nc
+          %
+          O3010
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X-150. Y0.
+          G43 H1 Z10.
+          G00 X-80. Y0. Z10.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m10_swept_clamp.nc --keep-out "left_strap:-132,-104,-22,22,0,16" > /tmp/m10.out 2>&1; then
+            cat /tmp/m10.out
+            echo "ERROR: mid-flight 3D clamp slice was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m10.out
+          grep -q "RAPID_INTO_KEEPOUT_BOX(left_strap)" /tmp/m10.out
+
+          # 11. Fail-closed gatekeeper rejects unrecognized G-code / unverified macro / M98
+          sed 's/^G54$/G54\nG65 P9999 X0. Y0./' /tmp/mill3.nc > /tmp/m11_unverified_macro.nc
+          if "$CERT" --mode mill3 /tmp/m11_unverified_macro.nc > /tmp/m11.out 2>&1; then
+            cat /tmp/m11.out
+            echo "ERROR: unverified G65 P9999 macro was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m11.out
+          grep -q "UNRECOGNIZED_COMMAND(G65 P9999)" /tmp/m11.out
+
+          # 12. 5-axis simultaneous RTCP 180-degree table whip
+          cat <<'EOF' > /tmp/m12_rtcp_whip.nc
+          %
+          O5012
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S8000 M03
+          G43.4 H1
+          G00 X0. Y0. Z140. A30. C0.
+          G01 X10. Y0. Z10. A30. C180. F500.
+          G49
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill5 --dialect fanuc /tmp/m12_rtcp_whip.nc > /tmp/m12.out 2>&1; then
+            cat /tmp/m12.out
+            echo "ERROR: 5-axis 180-degree RTCP whip was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m12.out
+          grep -q "ROTARY_SINGULARITY_JUMP" /tmp/m12.out
+
+          # 13. 5-axis gimbal-lock near-pole C-axis whip
+          cat <<'EOF' > /tmp/m13_pole_whip.nc
+          %
+          O5013
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S8000 M03
+          G43.4 H1
+          G00 X0. Y0. Z140. A2. C0.
+          G01 X10. Y0. Z10. A2. C30. F500.
+          G49
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill5 --dialect fanuc /tmp/m13_pole_whip.nc > /tmp/m13.out 2>&1; then
+            cat /tmp/m13.out
+            echo "ERROR: 5-axis gimbal-lock pole whip was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m13.out
+          grep -q "GIMBAL_LOCK_POLE_WHIP" /tmp/m13.out
+
+          # 14. 5-axis rotary re-orientation inside part/fixture clearance sphere
+          cat <<'EOF' > /tmp/m14_sphere.nc
+          %
+          O5014
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S8000 M03
+          G00 X0. Y0. Z30.
+          G00 A45. C90.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill5 --dialect fanuc --clearance-sphere 135 /tmp/m14_sphere.nc > /tmp/m14.out 2>&1; then
+            cat /tmp/m14.out
+            echo "ERROR: 5-axis rotary re-orientation inside clearance sphere was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m14.out
+          grep -q "ROTARY_INSIDE_CLEARANCE_SPHERE" /tmp/m14.out
+
+          echo "All 14 crash-mutation rejections verified across lathe, mill3, mill5, and millturn."

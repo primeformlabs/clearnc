@@ -2759,12 +2759,38 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let z_bottom = q_or(op.fields.get("z_bottom"), -10.0);
                             let step_down = q_or(op.fields.get("step_down"), 3.0).max(0.1);
                             let step_over_pct = q_or(op.fields.get("step_over"), 50.0).clamp(10.0, 90.0);
-                            let step_over_mm = (tdia * step_over_pct / 100.0).max(1.0);
+                            let step_over_mm = (tdia * step_over_pct / 100.0).max(0.1);
                             let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
                             let leave_f = q_or(op.fields.get("leave_floor"), 0.0);
                             let plunge_feed = (feed * 3.5).round() / 10.0;
                             let safe_link_z = (z_top + clearance_z).min(retract_z);
                             let eff_inset = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
+                            let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
+                            // Full-slot engagement derating for opening passes (innermost clearing ring,
+                            // newly entered multi-lobe regions, and initial annular grooves) when feed
+                            // was programmed for partial radial step-over (e.g. 35% D).
+                            let step_over_frac = (step_over_mm / tdia.max(0.5)).clamp(0.05, 1.0);
+                            let slot_feed = if step_over_frac < 0.70 {
+                                let slot_scale = if mat_env.work_hardening {
+                                    (0.55 + 0.45 * step_over_frac).clamp(0.60, 0.85)
+                                } else {
+                                    (0.65 + 0.35 * step_over_frac).clamp(0.70, 0.90)
+                                };
+                                let flutes = q_or(tool.get("flutes"), 4.0).max(1.0);
+                                let ttype_s = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+                                let fz_bounds = crate::turning_geom::milling_chip_load_bounds_for_envelope(
+                                    &mat_env,
+                                    "pocket",
+                                    ttype_s,
+                                    tdia,
+                                );
+                                let min_safe_feed = resolved_rpm.map_or(0.0, |rpm| {
+                                    fz_bounds.diag_rubbing_min * rpm * flutes * 1.15
+                                });
+                                ((feed * slot_scale).max(min_safe_feed.min(feed)) * 10.0).round() / 10.0
+                            } else {
+                                feed
+                            };
 
                             let mut island_contours: Vec<&EvaluatedContour> = Vec::new();
                             if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
@@ -2946,32 +2972,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     } else {
                                         None
                                     };
-                                    let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
                                     let concave_arc = if tr > 0.1 { Some((tr, cut_dir != "conventional")) } else { None };
-                                    // Full-slot engagement derating for the innermost clearing ring when
-                                    // the user programmed feed for partial radial step-over (e.g. 35% D).
-                                    let step_over_frac = (step_over_mm / tdia.max(0.5)).clamp(0.05, 1.0);
-                                    let slot_feed = if step_over_frac < 0.70 {
-                                        let slot_scale = if mat_env.work_hardening {
-                                            (0.55 + 0.45 * step_over_frac).clamp(0.60, 0.85)
-                                        } else {
-                                            (0.65 + 0.35 * step_over_frac).clamp(0.70, 0.90)
-                                        };
-                                        let flutes = q_or(tool.get("flutes"), 4.0).max(1.0);
-                                        let ttype_s = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
-                                        let fz_bounds = crate::turning_geom::milling_chip_load_bounds_for_envelope(
-                                            &mat_env,
-                                            "pocket",
-                                            ttype_s,
-                                            tdia,
-                                        );
-                                        let min_safe_feed = resolved_rpm.map_or(0.0, |rpm| {
-                                            fz_bounds.diag_rubbing_min * rpm * flutes * 1.15
-                                        });
-                                        ((feed * slot_scale).max(min_safe_feed.min(feed)) * 10.0).round() / 10.0
-                                    } else {
-                                        feed
-                                    };
                                     // For narrow elongated slots in work-hardening alloys (Stainless / Titanium),
                                     // use center-out trochoidal semicircular peeling (ae <= 25% D) instead of
                                     // 100% full-width concentric slotting.
@@ -3463,6 +3464,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         || point_inside_polygon(*p, &ring.outline())
                                                 };
                                                 let mut path = at.filter(around).and_then(reach);
+                                                let is_fresh_entry = path.is_none();
                                                 let mut entered_helix_r = 0.0f64;
                                                 if path.is_none() {
                                                     // Entering afresh: lift off the floor first, if on it.
@@ -3488,10 +3490,10 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                         }
                                                     }
                                                 }
-                                                // Innermost clearing ring plows a 100%-width full slot when it
-                                                // extends past the helix bore; derate feed accordingly so the
-                                                // cutter is not overloaded on 100% engagement.
-                                                let is_full_slot_ring = if ring_idx == 0 {
+                                                // Opening pass (first ring OR freshly entered secondary lobe) plows
+                                                // a 100%-width full slot when it extends past the helix bore; derate
+                                                // feed accordingly so the cutter is not overloaded on 100% engagement.
+                                                let is_full_slot_ring = if ring_idx == 0 || is_fresh_entry {
                                                     let pts = ring.outline();
                                                     let (mut rx0, mut rx1, mut ry0, mut ry1) =
                                                         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -3659,7 +3661,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 clearance_z,
                                                 angle_deg,
                                                 plunge_feed,
-                                                feed,
+                                                slot_feed,
                                             );
                                         } else {
                                             moves.push(Move { kind: "rapid".into(), x: Some(sx0), y: Some(sy0), ..base.clone() });
@@ -3676,6 +3678,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         for (r_idx, &rad) in ring_radii.iter().enumerate() {
                                             let (p_pos_x, p_pos_y) = op.transform.apply_xy(acx + rad, acy);
                                             let (p_neg_x, p_neg_y) = op.transform.apply_xy(acx - rad, acy);
+                                            let ring_feed = if r_idx == 0 { slot_feed } else { feed };
                                             if r_idx > 0 {
                                                 moves.push(Move {
                                                     kind: "linear".into(),
@@ -3701,7 +3704,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 z: Some(z_next),
                                                 i: Some(wcx - p_pos_x),
                                                 j: Some(wcy - p_pos_y),
-                                                feed: Some(feed),
+                                                feed: Some(ring_feed),
                                                 feed_mode: Some("mm_min".into()),
                                                 ..base.clone()
                                             });
@@ -3712,7 +3715,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 z: Some(z_next),
                                                 i: Some(wcx - p_neg_x),
                                                 j: Some(wcy - p_neg_y),
-                                                feed: Some(feed),
+                                                feed: Some(ring_feed),
                                                 feed_mode: Some("mm_min".into()),
                                                 ..base.clone()
                                             });
@@ -7953,8 +7956,9 @@ fn build_concentric_pocket_paths(
         }
     }
     let mut offsets = vec![base_inset];
+    let inner_margin = (step_over * 0.25).min(0.5);
     let mut cur = base_inset + step_over;
-    while cur < base_inset + max_half - 0.5 && offsets.len() < 40 {
+    while cur < base_inset + max_half - inner_margin && offsets.len() < 80 {
         offsets.push(cur);
         cur += step_over;
     }
@@ -8001,8 +8005,9 @@ fn build_concentric_pocket_rings(
         }
     }
     let mut offsets = vec![base_inset];
+    let inner_margin = (step_over * 0.25).min(0.5);
     let mut cur = base_inset + step_over;
-    while cur < base_inset + max_half - 0.5 && offsets.len() < 40 {
+    while cur < base_inset + max_half - inner_margin && offsets.len() < 80 {
         offsets.push(cur);
         cur += step_over;
     }

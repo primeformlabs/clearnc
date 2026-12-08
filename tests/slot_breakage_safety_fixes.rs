@@ -386,3 +386,134 @@ setup "Op 1" (axis: +Z) {
     );
 }
 
+#[test]
+fn small_endmill_honors_sub_1mm_stepover_and_annular_groove_derates_opening_ring() {
+    let src = r#"clearnc v1
+program "Small_Tool_Stepover_And_Annular_Derate" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (60mm, 60mm, 12mm) }
+tools {
+  tool em_2 { pocket: 1, type: flat_end_mill, dia: 2mm, flutes: 4, flute_len: 6mm, reach: 8mm, center_cutting: true, material: coated_carbide }
+  tool em_4 { pocket: 2, type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 12mm, reach: 16mm, center_cutting: true, material: coated_carbide }
+}
+contour small_pkt { circle center: (-14mm, 0mm), dia: 8mm }
+contour ann_outer { circle center: ( 14mm, 0mm), dia: 26mm }
+contour ann_inner { circle center: ( 14mm, 0mm), dia: 12mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 5mm, jaw_top_z: -7mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+
+  step "Small Ø2mm pocket at 25% (0.5mm) stepover" {
+    pocket { tool: em_2, boundary: small_pkt, z_top: 0mm, z_bottom: -1.0mm, step_down: 0.5mm, step_over: 25%, entry: helix(dia: 1.2mm, ramp: 2deg), speed: 9000 rpm, feed: 360 mm/min, coolant: flood }
+  }
+
+  step "Annular O-ring groove with full-slot opening derate" {
+    pocket { tool: em_4, boundary: ann_outer, islands: [ann_inner], z_top: 0mm, z_bottom: -1.0mm, step_down: 0.5mm, step_over: 35%, entry: ramp(angle: 2deg), speed: 4600 rpm, feed: 360 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(res.ok, "compile failed:\n{}", res.validation.format_human());
+    let gv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification missing");
+    assert!(
+        gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0,
+        "verification failed: {:?}",
+        gv.issues
+    );
+
+    let moves = &res.motion_plan.as_ref().unwrap().setups[0].moves;
+    // 1. Small Ø2mm circular pocket at 25% stepover = 0.50mm (max_half = 3.0mm)
+    //    must generate multiple concentric rings spaced ~0.5mm apart (NOT clamped to 1.0mm -> > 4 rings).
+    let mut small_radii: Vec<f64> = Vec::new();
+    for mv in moves {
+        if mv.op_kind == "pocket"
+            && mv.kind.starts_with("arc")
+            && mv.z.is_some_and(|z| (z - (-0.5)).abs() < 0.01)
+        {
+            if let (Some(x), Some(y)) = (mv.x, mv.y) {
+                if x < 0.0 {
+                    let r = (x - (-14.0)).hypot(y);
+                    if small_radii.iter().all(|&er| (er - r).abs() > 0.05) {
+                        small_radii.push(r);
+                    }
+                }
+            }
+        }
+    }
+    small_radii.sort_by(|a, b| a.total_cmp(b));
+    assert!(
+        small_radii.len() >= 5,
+        "Ø2mm tool at 25% (0.5mm) stepover in Ø8mm pocket must not be clamped to 1.0mm; radii={small_radii:?}"
+    );
+    for pair in small_radii.windows(2) {
+        let dr = pair[1] - pair[0];
+        assert!(
+            dr <= 0.65,
+            "ring radial step {dr:.3}mm exceeded programmed 0.50mm stepover (radii={small_radii:?})"
+        );
+    }
+
+    // 2. Annular groove opening ring (innermost radius) must derate feed below nominal 360 mm/min,
+    //    while outer widening rings cut at nominal 360 mm/min.
+    let mut ann_inner_feeds: Vec<f64> = Vec::new();
+    let mut ann_outer_feeds: Vec<f64> = Vec::new();
+    for mv in moves {
+        if mv.op_kind == "pocket"
+            && mv.kind.starts_with("arc")
+            && mv.z.is_some_and(|z| (z - (-0.5)).abs() < 0.01)
+        {
+            if let (Some(x), Some(y), Some(f)) = (mv.x, mv.y, mv.feed) {
+                if x > 0.0 {
+                    let r = (x - 14.0).hypot(y);
+                    if r < 8.5 {
+                        ann_inner_feeds.push(f);
+                    } else if r > 10.0 {
+                        ann_outer_feeds.push(f);
+                    }
+                }
+            }
+        }
+    }
+    assert!(!ann_inner_feeds.is_empty() && !ann_outer_feeds.is_empty());
+    assert!(
+        ann_inner_feeds.iter().all(|&f| f < 340.0),
+        "annular opening ring must derate feed below 360 mm/min, got {ann_inner_feeds:?}"
+    );
+    assert!(
+        ann_outer_feeds.iter().all(|&f| (f - 360.0).abs() < 1.0),
+        "annular widening ring must run at nominal 360 mm/min, got {ann_outer_feeds:?}"
+    );
+
+    // 3. Certifies cleanly via Lean 4 / Safety Gate
+    let cert_bytes = clearnc::wasm::certify_json(
+        json!({
+            "source": src,
+            "controller": "mitsubishi_m80",
+            "pickup_mode": "manual",
+            "strict": false
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("wasm certify");
+    let cert: serde_json::Value = serde_json::from_slice(&cert_bytes).expect("valid certify json");
+    assert_eq!(cert["ok"], json!(true), "program must certify cleanly: {cert}");
+}
+
+
