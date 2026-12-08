@@ -2393,8 +2393,9 @@ export const STUDIO_CSS = /* css */ `
   color: var(--text-secondary);
   line-height: 1.4;
 }
-.viz-handoff-card.collapsed .viz-handoff-body {
-  display: none;
+.viz-handoff-card.collapsed .viz-handoff-body,
+.viz-handoff-card.is-ref-card.collapsed .viz-handoff-body {
+  display: none !important;
 }
 .viz-handoff-list {
   margin: 0;
@@ -2408,6 +2409,19 @@ export const STUDIO_CSS = /* css */ `
 .viz-handoff-card.is-ref-card {
   width: 318px;
   max-width: calc(100% - 20px);
+  max-height: calc(100% - 20px);
+  display: flex;
+  flex-direction: column;
+}
+.viz-handoff-card.is-ref-card.has-crash {
+  max-height: calc(100% - 54px);
+}
+.viz-handoff-card.is-ref-card.collapsed {
+  width: auto;
+  max-height: none;
+}
+.viz-handoff-card.is-ref-card .viz-handoff-hdr {
+  flex-shrink: 0;
 }
 .viz-handoff-card.mode-datum {
   border-color: rgba(56, 189, 248, 0.55);
@@ -2491,12 +2505,20 @@ export const STUDIO_CSS = /* css */ `
 }
 
 .viz-handoff-card.is-ref-card .viz-handoff-body {
-  padding: 7px 8px 8px;
-  max-height: min(440px, calc(100vh - 280px));
+  padding: 7px 8px 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(460px, calc(100vh - 220px));
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.viz-handoff-card.is-ref-card .viz-handoff-body > * {
+  flex-shrink: 0;
+}
+.viz-handoff-card.is-ref-card.collapsed .viz-handoff-body {
+  display: none;
 }
 
 /* 2-Phase Switcher */

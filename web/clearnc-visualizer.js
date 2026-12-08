@@ -1598,6 +1598,7 @@ export class ClearNCVisualizer {
     this.showProfiles = true;
     this._focusedRefAxis = null;
     this._refChecklistOpen = false;
+    this._handoffCollapsed = false;
     this._refCardPhaseKey = '';
     this._camAnim = null;
     this.hoveredProfileName = null;
@@ -2174,16 +2175,23 @@ export class ClearNCVisualizer {
       this.onGougeClick(next);
     });
 
+    const toggleHandoffCollapsed = () => {
+      this._handoffCollapsed = !this.handoffCardEl.classList.contains('collapsed');
+      this.handoffCardEl.classList.toggle('collapsed', this._handoffCollapsed);
+      this.handoffHdrEl.setAttribute('aria-expanded', String(!this._handoffCollapsed));
+      if (this.handoffCaretEl) {
+        this.handoffCaretEl.innerHTML = this._handoffCollapsed ? '&#9656;' : '&#9662;';
+      }
+    };
     this.handoffHdrEl.addEventListener('click', (e) => {
       if (e.target.closest('[data-ref-reset]')) return;
-      const collapsed = this.handoffCardEl.classList.toggle('collapsed');
-      this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
+      toggleHandoffCollapsed();
     });
     this.handoffHdrEl.addEventListener('keydown', (e) => {
+      if (e.target.closest('[data-ref-reset]')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        const collapsed = this.handoffCardEl.classList.toggle('collapsed');
-        this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
+        toggleHandoffCollapsed();
       }
     });
     this.handoffResetBtnEl?.addEventListener('click', (e) => {
@@ -2797,7 +2805,9 @@ export class ClearNCVisualizer {
     this._focusedRefAxis = axObj ? axObj.axis : null;
 
     if (expandCard && this.handoffCardEl) {
+      this._handoffCollapsed = false;
       this.handoffCardEl.classList.remove('collapsed');
+      this.handoffHdrEl?.setAttribute('aria-expanded', 'true');
       if (this.handoffCaretEl) this.handoffCaretEl.innerHTML = '&#9662;';
     }
 
@@ -3812,8 +3822,13 @@ export class ClearNCVisualizer {
       const wo = ref.work_offset || setup?.mill?.work_offset || `G${53 + (setup?.setup_index || 1)}`;
       const has2Phase = Boolean(ref.has_preliminary_cut && ref.locate_at_segment != null);
 
-      this.handoffCardEl.style.display = 'block';
+      this.handoffCardEl.style.display = 'flex';
       this.handoffCardEl.classList.add('is-ref-card');
+      this.handoffCardEl.classList.toggle('collapsed', Boolean(this._handoffCollapsed));
+      this.handoffHdrEl?.setAttribute('aria-expanded', String(!this._handoffCollapsed));
+      if (this.handoffCaretEl) {
+        this.handoffCaretEl.innerHTML = this._handoffCollapsed ? '&#9656;' : '&#9662;';
+      }
       this.handoffCardEl.classList.toggle('mode-probe', isProbe);
       this.handoffCardEl.classList.toggle('mode-guided', isGuided);
       this.handoffCardEl.classList.toggle('mode-manual', isManual);
@@ -3918,6 +3933,11 @@ export class ClearNCVisualizer {
       const wo = handoff.work_offset || 'G55';
       const tag = handoff.from_datum ? ` · ${handoff.from_datum}` : '';
       this.handoffCardEl.style.display = 'block';
+      this.handoffCardEl.classList.toggle('collapsed', Boolean(this._handoffCollapsed));
+      this.handoffHdrEl?.setAttribute('aria-expanded', String(!this._handoffCollapsed));
+      if (this.handoffCaretEl) {
+        this.handoffCaretEl.innerHTML = this._handoffCollapsed ? '&#9656;' : '&#9662;';
+      }
       this.handoffCardEl.classList.toggle('mode-probe', isProbe);
       this.handoffCardEl.classList.toggle('mode-guided', isGuided);
       this.handoffCardEl.classList.toggle('mode-manual', !isProbe && !isGuided);
@@ -6438,9 +6458,9 @@ export class ClearNCVisualizer {
 
     // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay (rotates with workpiece!)
     if (this.showDatums) {
-      this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
+      const wpRect = this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
       if (setup?.referencing?.axes?.length) {
-        this._drawMillReferencingOverlays(ctx, projectPart, M5, setup.referencing, fullCount, isDark);
+        this._drawMillReferencingOverlays(ctx, projectPart, M5, setup.referencing, fullCount, isDark, wpRect ? [wpRect] : []);
       }
     }
 
@@ -6777,7 +6797,7 @@ export class ClearNCVisualizer {
     const angTag = (kin === 'trunnion_bc' || kin === 'head_table_bc' || kin === 'integrex_mill_turn_bc' || Math.abs(wp.tilt_b_deg || 0) > 0.01)
       ? `B${Number(wp.tilt_b_deg || 0).toFixed(0)}° C${Number(wp.rotate_c_deg || 0).toFixed(0)}°`
       : `A${Number(wp.tilt_a_deg || 0).toFixed(0)}° C${Number(wp.rotate_c_deg || 0).toFixed(0)}°`;
-    this._drawDatumPill(ctx, pn[0], pn[1], `${wp.name} (${angTag})`, isDark ? '#c084fc' : '#6d28d9', isDark);
+    return this._drawDatumPill(ctx, pn[0], pn[1], `${wp.name} (${angTag})`, isDark ? '#c084fc' : '#6d28d9', isDark);
   }
 
   /* ===== 3-AXIS MILLING: HARDWARE WEBGL EXACT CAD / VOXEL SOLID + 2D OVERLAY ===== */
@@ -7205,14 +7225,14 @@ export class ClearNCVisualizer {
     this._drawAxesTriad(ctx, 42, triadY, cosY, sinY, cosP, sinP);
   }
 
-  _drawDatumPill(ctx, x, y, text, accentColor, isDark) {
-    if (!text) return;
+  _drawDatumPill(ctx, x, y, text, accentColor, isDark, opts = {}) {
+    if (!text) return null;
     ctx.save();
     ctx.font = '700 10px monospace';
     const w = ctx.measureText(text).width + 12;
     const h = 17;
-    const rx = x + 8;
-    const ry = y - h - 4;
+    const rx = opts.rx != null ? opts.rx : x + (opts.dx ?? 8);
+    const ry = opts.ry != null ? opts.ry : (opts.below ? y + (opts.dy ?? 8) : y - h - (opts.dy ?? 4));
     ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.90)' : 'rgba(255, 255, 255, 0.94)';
     ctx.strokeStyle = accentColor;
     ctx.lineWidth = 1.1;
@@ -7223,6 +7243,7 @@ export class ClearNCVisualizer {
     ctx.fillStyle = accentColor;
     ctx.fillText(text, rx + 6, ry + 12);
     ctx.restore();
+    return { x: rx, y: ry, w, h };
   }
 
   _drawMillDatumOverlays(ctx, project, M, fxCount, isDark, setup = null, fullCount = fxCount) {
@@ -7230,6 +7251,7 @@ export class ClearNCVisualizer {
 
     const ref = setup?.referencing || null;
     const hasRefPlan = Boolean(ref && Array.isArray(ref.axes) && ref.axes.length > 0);
+    const seedBoxes = [];
 
     // 1. Work Offset Origin Crosshairs + Badge (G54 / G55 / G56 at 0,0,0)
     const wo = ref?.work_offset || M.work_offset || M.handoff?.work_offset;
@@ -7259,19 +7281,27 @@ export class ClearNCVisualizer {
       ctx.stroke();
       ctx.restore();
 
-      if (!this._focusedRefAxis || !hasRefPlan) {
-        this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
-      } else {
-        ctx.save();
-        ctx.globalAlpha = 0.72;
-        this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
-        ctx.restore();
+      // When structured 4-axis referencing overlays are active, hand the origin pill off to
+      // _drawMillReferencingOverlays' unified 2D de-overlap pass (preferring down-right of (0,0,0))
+      // so it never collides with X0/Y0 span labels OR nearby touch pins (e.g. tight center bores).
+      if (hasRefPlan) {
+        seedBoxes.push({ x: p0[0] - 8, y: p0[1] - 8, w: 16, h: 16 });
+        this._drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark, seedBoxes, {
+          x: p0[0],
+          y: p0[1],
+          text: `${wo} (0,0,0)`,
+          color: isDark ? '#38bdf8' : '#0284c7',
+          alpha: this._focusedRefAxis ? 0.72 : 1.0,
+        });
+        return;
       }
+
+      this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
     }
 
     // 2. Structured 4-Axis Setup Referencing Overlays (when sim.referencing is present)
     if (hasRefPlan) {
-      this._drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark);
+      this._drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark, seedBoxes);
       return;
     }
 
@@ -7530,40 +7560,68 @@ export class ClearNCVisualizer {
     }
   }
 
-  _drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark) {
+  _drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark, seedBoxes = [], originBadge = null) {
     if (!ref || !Array.isArray(ref.axes) || ref.axes.length === 0) return;
 
-    const placedBoxes = [];
-    const placePill = (anchorX, anchorY, text, accentColor, { compact = false, centered = false, focused = false } = {}) => {
-      if (!text) return;
-      ctx.save();
-      ctx.font = compact ? '700 9.5px monospace' : (focused ? '700 10.5px monospace' : '700 10px monospace');
+    const viewW = this.canvas?.clientWidth || ctx.canvas?.width || 900;
+    const viewH = this.canvas?.clientHeight || ctx.canvas?.height || 600;
+    const fixedBoxes = Array.isArray(seedBoxes) ? seedBoxes.filter(Boolean).map((b) => ({ ...b })) : [];
+    const pendingPills = [];
+    const pendingPins = [];
+
+    const partCx = (Array.isArray(M?.stock_min) && Array.isArray(M?.stock_max))
+      ? (M.stock_min[0] + M.stock_max[0]) * 0.5
+      : 0;
+    const partCy = (Array.isArray(M?.stock_min) && Array.isArray(M?.stock_max))
+      ? (M.stock_min[1] + M.stock_max[1]) * 0.5
+      : 0;
+
+    // Exact ray-to-AABB perimeter distance from box center along unit vector (dx, dy)
+    const boxExtent = (dx, dy, bw, bh) => {
+      const ax = Math.abs(dx);
+      const ay = Math.abs(dy);
+      const tx = ax > 1e-4 ? (bw * 0.5) / ax : 1e9;
+      const ty = ay > 1e-4 ? (bh * 0.5) / ay : 1e9;
+      return Math.min(tx, ty);
+    };
+
+    const measurePill = (text, { compact = false, focused = false } = {}) => {
+      const font = compact ? '700 9.5px monospace' : (focused ? '700 10.5px monospace' : '700 10px monospace');
       const padX = compact ? 5 : 6;
       const h = compact ? 15 : 17;
+      ctx.save();
+      ctx.font = font;
       const w = ctx.measureText(text).width + padX * 2;
-      let rx = centered ? anchorX - w * 0.5 : anchorX + 6;
-      let ry = centered ? anchorY - h * 0.5 : anchorY - h - 3;
-
-      // De-overlap vertically against already-placed referencing pills
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const hit = placedBoxes.find(
-          (b) => rx < b.x + b.w + 3 && rx + w + 3 > b.x && ry < b.y + b.h + 2 && ry + h + 2 > b.y
-        );
-        if (!hit) break;
-        ry = attempt % 2 === 0 ? hit.y - h - 3 : hit.y + hit.h + 3;
-      }
-      placedBoxes.push({ x: rx, y: ry, w, h });
-
-      ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.92)' : 'rgba(255, 255, 255, 0.95)';
-      ctx.strokeStyle = accentColor;
-      ctx.lineWidth = focused ? 1.5 : 1.1;
-      ctx.beginPath();
-      ctx.roundRect(rx, ry, w, h, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = accentColor;
-      ctx.fillText(text, rx + padX, ry + h - 4);
       ctx.restore();
+      return { font, padX, w, h };
+    };
+
+    const queuePill = (spec) => {
+      if (!spec?.text) return;
+      const m = spec.metrics || measurePill(spec.text, { compact: spec.compact, focused: spec.focused });
+      const prefX = spec.centered ? spec.cx - m.w * 0.5 : (spec.rx ?? (spec.cx + 6));
+      const prefY = spec.centered ? spec.cy - m.h * 0.5 : (spec.ry ?? (spec.cy - m.h - 3));
+      pendingPills.push({
+        text: spec.text,
+        accentColor: spec.accentColor,
+        font: m.font,
+        padX: m.padX,
+        w: m.w,
+        h: m.h,
+        prefX,
+        prefY,
+        x: prefX,
+        y: prefY,
+        anchorX: spec.anchorX ?? (prefX + m.w * 0.5),
+        anchorY: spec.anchorY ?? (prefY + m.h * 0.5),
+        anchorRadius: spec.anchorRadius || 0,
+        dirX: spec.dirX ?? 0,
+        dirY: spec.dirY ?? -1,
+        focused: Boolean(spec.focused),
+        alpha: spec.alpha ?? 1.0,
+        priority: spec.priority ?? 10,
+        drawLeader: Boolean(spec.drawLeader),
+      });
     };
 
     const drawArrowhead = (x0, y0, x1, y1, size, color) => {
@@ -7604,6 +7662,29 @@ export class ClearNCVisualizer {
 
     const wo = ref.work_offset || M?.work_offset || 'G54';
 
+    if (originBadge?.text) {
+      const mOrg = measurePill(originBadge.text, { compact: false, focused: false });
+      queuePill({
+        text: originBadge.text,
+        accentColor: originBadge.color,
+        metrics: mOrg,
+        centered: false,
+        rx: originBadge.x + 10,
+        ry: originBadge.y + 9,
+        anchorX: originBadge.x,
+        anchorY: originBadge.y,
+        anchorRadius: 4,
+        dirX: 0.7,
+        dirY: 0.7,
+        focused: false,
+        alpha: originBadge.alpha ?? 1.0,
+        priority: 60,
+        drawLeader: false,
+      });
+    }
+
+    // PASS 1: Draw all 3D geometry (planes, highlight edges, span lines, midpoints, approach vectors)
+    // and collect pins + pills for crisp z-ordered, de-overlapped rendering in Pass 2.
     for (const ax of orderedAxes) {
       const axKey = String(ax.axis || '').toLowerCase();
       const meta = this._refAxisMeta(axKey, isDark);
@@ -7690,9 +7771,44 @@ export class ClearNCVisualizer {
               ? `${meta.short}: ${dTag} · ${ax.chip || ax.label}`
               : `${meta.short}: ${ax.chip || ax.label}`;
           if (isPreActive) rotLabel += ' (after facing)';
-          placePill((pA[0] + pB[0]) * 0.5, (pA[1] + pB[1]) * 0.5 - 6, rotLabel, meta.color, {
+
+          // Offset cleanly outward behind the +Y fixed-jaw edge (away from the part interior / holes)
+          const mid3 = [(e0[0] + e1[0]) * 0.5, (e0[1] + e1[1]) * 0.5, (e0[2] + e1[2]) * 0.5];
+          const ex = e1[0] - e0[0];
+          const ey = e1[1] - e0[1];
+          const eLen = Math.hypot(ex, ey) || 1;
+          let onx = -ey / eLen;
+          let ony = ex / eLen;
+          const dotOut = onx * (mid3[0] - partCx) + ony * (mid3[1] - partCy);
+          if (dotOut < -1e-3 || (Math.abs(dotOut) <= 1e-3 && ony < 0)) {
+            onx = -onx;
+            ony = -ony;
+          }
+          const pMid = project(mid3[0], mid3[1], mid3[2]);
+          const pOut = project(mid3[0] + onx * 12, mid3[1] + ony * 12, mid3[2]);
+          const sdx = pOut[0] - pMid[0];
+          const sdy = pOut[1] - pMid[1];
+          const sLen = Math.hypot(sdx, sdy);
+          const dirX = sLen > 1.5 ? sdx / sLen : 0;
+          const dirY = sLen > 1.5 ? sdy / sLen : -1;
+
+          const metrics = measurePill(rotLabel, { focused: isFocused });
+          const pushDist = boxExtent(dirX, dirY, metrics.w, metrics.h) + 18;
+          queuePill({
+            text: rotLabel,
+            accentColor: meta.color,
+            metrics,
             centered: true,
+            cx: pMid[0] + dirX * pushDist,
+            cy: pMid[1] + dirY * pushDist,
+            anchorX: pMid[0],
+            anchorY: pMid[1],
+            dirX,
+            dirY,
             focused: isFocused,
+            alpha,
+            priority: isFocused ? 100 : 32,
+            drawLeader: true,
           });
         }
       }
@@ -7743,34 +7859,143 @@ export class ClearNCVisualizer {
         if (!isOtherDimmed) {
           const mx = (p0[0] + p1[0]) * 0.5;
           const my = (p0[1] + p1[1]) * 0.5;
-          let spanLbl = '';
           if (axKey === 'z') {
             const dz = Math.abs(s1[2] - s0[2]);
-            spanLbl = dz > 0.001
+            let spanLbl = dz > 0.001
               ? `${s1[2] >= s0[2] ? '+' : '-'}${dz.toFixed(3)} mm → ${wo} Z0`
               : `Z0: ${ax.chip || ax.label}`;
             if (isPreActive) spanLbl += ' (after facing)';
-            placePill(mx + 8, my, spanLbl, meta.color, { focused: isFocused });
+            const metrics = measurePill(spanLbl, { focused: isFocused });
+            queuePill({
+              text: spanLbl,
+              accentColor: meta.color,
+              metrics,
+              centered: false,
+              rx: mx + 12,
+              ry: my - metrics.h * 0.5,
+              anchorX: mx,
+              anchorY: my,
+              dirX: 1,
+              dirY: 0,
+              focused: isFocused,
+              alpha,
+              priority: isFocused ? 100 : 28,
+              drawLeader: false,
+            });
           } else {
             const rawSpan = Math.hypot(s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]);
             const spanVal = Number.isFinite(ax.check_span_mm) ? Number(ax.check_span_mm) : rawSpan;
-            spanLbl = spanVal > 0.001
+            let spanLbl = spanVal > 0.001
               ? `${meta.short}: ${spanVal.toFixed(3)} mm`
               : `${meta.short}: ${ax.chip || ax.label}`;
             if (isPreActive) spanLbl += ' · after facing';
-            const offX = axKey === 'y' ? 14 : 0;
-            const offY = axKey === 'x' ? -12 : 10;
-            placePill(mx + offX, my + offY, spanLbl, meta.color, {
-              centered: true,
-              focused: isFocused,
-            });
+            const metrics = measurePill(spanLbl, { focused: isFocused });
+
+            if (axKey === 'x') {
+              // Offset X0 span pill cleanly ABOVE its span line (and slightly left) so it
+              // never collides with the down-right G54/G55 (0,0,0) origin badge.
+              let nx = lenPx > 2 ? -dy / lenPx : 0;
+              let ny = lenPx > 2 ? dx / lenPx : -1;
+              if (ny > 0) {
+                nx = -nx;
+                ny = -ny;
+              }
+              if (Math.abs(ny) < 0.35) {
+                nx = 0;
+                ny = -1;
+              }
+              const pushDist = boxExtent(nx, ny, metrics.w, metrics.h) + 18;
+              queuePill({
+                text: spanLbl,
+                accentColor: meta.color,
+                metrics,
+                centered: true,
+                cx: mx + nx * pushDist - 8,
+                cy: my + ny * pushDist,
+                anchorX: mx,
+                anchorY: my,
+                dirX: nx,
+                dirY: ny,
+                focused: isFocused,
+                alpha,
+                priority: isFocused ? 100 : 30,
+                drawLeader: true,
+              });
+            } else if (axKey === 'y') {
+              // Anchor Y0 span pill away from y=0 (shifted ~30% toward the -Y end) and outward
+              // to the -X side so it never collides with [1] / X = ... or G54/G55 (0,0,0).
+              const tBias = s0[1] >= s1[1] ? 0.68 : 0.32;
+              const a3 = [
+                s0[0] + (s1[0] - s0[0]) * tBias,
+                s0[1] + (s1[1] - s0[1]) * tBias,
+                s0[2] + (s1[2] - s0[2]) * tBias,
+              ];
+              const pAnc = project(a3[0], a3[1], a3[2]);
+              const sideSign = a3[0] > partCx + 1 ? 1 : -1;
+              const pOut = project(a3[0] + sideSign * 12, a3[1], a3[2]);
+              const odx = pOut[0] - pAnc[0];
+              const ody = pOut[1] - pAnc[1];
+              const oLen = Math.hypot(odx, ody);
+              const dirX = oLen > 1.5 ? odx / oLen : sideSign;
+              const dirY = oLen > 1.5 ? ody / oLen : 0;
+              const pushDist = boxExtent(dirX, dirY, metrics.w, metrics.h) + 14;
+              queuePill({
+                text: spanLbl,
+                accentColor: meta.color,
+                metrics,
+                centered: true,
+                cx: pAnc[0] + dirX * pushDist,
+                cy: pAnc[1] + dirY * pushDist,
+                anchorX: pAnc[0],
+                anchorY: pAnc[1],
+                dirX,
+                dirY,
+                focused: isFocused,
+                alpha,
+                priority: isFocused ? 100 : 29,
+                drawLeader: true,
+              });
+            } else {
+              queuePill({
+                text: spanLbl,
+                accentColor: meta.color,
+                metrics,
+                centered: true,
+                cx: mx,
+                cy: my + 16,
+                anchorX: mx,
+                anchorY: my,
+                dirX: 0,
+                dirY: 1,
+                focused: isFocused,
+                alpha,
+                priority: isFocused ? 100 : 25,
+                drawLeader: false,
+              });
+            }
           }
         }
       } else if (Number.isFinite(ax.highlight_plane_z) && !isOtherDimmed && Array.isArray(M?.stock_max) && Array.isArray(M?.stock_min)) {
         const pCorner = project(M.stock_max[0], M.stock_min[1], Number(ax.highlight_plane_z));
         let lbl = `${meta.short}: ${ax.chip || ax.label}`;
         if (isPreActive) lbl += ' (after facing)';
-        placePill(pCorner[0], pCorner[1], lbl, meta.color, { focused: isFocused });
+        const metrics = measurePill(lbl, { focused: isFocused });
+        queuePill({
+          text: lbl,
+          accentColor: meta.color,
+          metrics,
+          centered: false,
+          rx: pCorner[0] + 10,
+          ry: pCorner[1] - metrics.h - 4,
+          anchorX: pCorner[0],
+          anchorY: pCorner[1],
+          dirX: 1,
+          dirY: -0.5,
+          focused: isFocused,
+          alpha,
+          priority: isFocused ? 100 : 26,
+          drawLeader: false,
+        });
       }
 
       // D. Midpoint marker + dashed projection line to (0,0,0) when distinct
@@ -7811,90 +8036,281 @@ export class ClearNCVisualizer {
         ctx.restore();
       }
 
-      // E. Numbered Touch-Point Pins ([1], [2], [3], [4]) + normal approach tick + coord tag
+      // E. Numbered Touch-Point Pins ([1], [2], [3], [4]) + normal approach vector + outward coord pill
       if (Array.isArray(ax.touch_points) && ax.touch_points.length > 0) {
+        const center3 = Array.isArray(ax.midpoint) && ax.midpoint.length >= 3
+          ? ax.midpoint
+          : [partCx, partCy, Number(ax.touch_points[0]?.xyz?.[2] || 0)];
+
         for (const tp of ax.touch_points) {
           if (!Array.isArray(tp?.xyz) || tp.xyz.length < 3) continue;
           const [tx, ty, tz] = tp.xyz;
           const pt = project(tx, ty, tz);
 
-          let outDx = 0;
-          let outDy = -1;
-          ctx.save();
+          // Queue circular [1]..[4] badge AT the exact projected touch point (highest z-order)
+          // and register its rect as a fixed obstacle so no coordinate or span pill can cover it.
+          const pinR = isFocused ? 9.5 : 8.2;
+
+          // Probe approach arrow along surface normal (ending cleanly at the badge rim)
           if (Array.isArray(tp.normal) && tp.normal.length >= 3) {
             const nLen = Math.hypot(tp.normal[0], tp.normal[1], tp.normal[2]) || 1;
             const nx = tp.normal[0] / nLen;
             const ny = tp.normal[1] / nLen;
             const nz = tp.normal[2] / nLen;
-            const pApp = project(tx + nx * 6.5, ty + ny * 6.5, tz + nz * 6.5);
+            const pApp = project(tx + nx * 8.5, ty + ny * 8.5, tz + nz * 8.5);
             const adx = pApp[0] - pt[0];
             const ady = pApp[1] - pt[1];
             const aLen = Math.hypot(adx, ady);
-            if (aLen > 2) {
-              outDx = adx / aLen;
-              outDy = ady / aLen;
+            if (aLen > 3) {
+              const ux = adx / aLen;
+              const uy = ady / aLen;
+              const tipX = pt[0] + ux * (pinR + 1.5);
+              const tipY = pt[1] + uy * (pinR + 1.5);
+              const startDist = Math.max(aLen, pinR + 12);
+              const startX = pt[0] + ux * startDist;
+              const startY = pt[1] + uy * startDist;
+              ctx.save();
               ctx.strokeStyle = meta.color;
               ctx.lineWidth = isFocused ? 2.1 : 1.5;
               ctx.setLineDash(isPreActive ? [3, 3] : []);
               ctx.beginPath();
-              ctx.moveTo(pApp[0], pApp[1]);
-              ctx.lineTo(pt[0], pt[1]);
+              ctx.moveTo(startX, startY);
+              ctx.lineTo(tipX, tipY);
               ctx.stroke();
               ctx.setLineDash([]);
-              drawArrowhead(pApp[0], pApp[1], pt[0], pt[1], isFocused ? 6.5 : 5.0, meta.color);
+              drawArrowhead(startX, startY, tipX, tipY, isFocused ? 6.2 : 4.8, meta.color);
+              ctx.restore();
             }
           }
 
-          // Contact dot at exact wall coordinate
-          ctx.fillStyle = meta.color;
-          ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.arc(pt[0], pt[1], isFocused ? 3.2 : 2.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
+          pendingPins.push({
+            x: pt[0],
+            y: pt[1],
+            r: pinR,
+            index: tp.index ?? '',
+            color: meta.color,
+            glow: meta.glow,
+            focused: isFocused,
+            alpha,
+          });
+          fixedBoxes.push({
+            x: pt[0] - pinR - 3,
+            y: pt[1] - pinR - 3,
+            w: (pinR + 3) * 2,
+            h: (pinR + 3) * 2,
+          });
 
-          // Numbered badge [1]..[4]
-          const pinOffset = isFocused ? 16 : 13;
-          const pinX = pt[0] + outDx * pinOffset;
-          const pinY = pt[1] + outDy * pinOffset;
-          const pinR = isFocused ? 9.5 : 8.0;
-
-          if (isFocused) {
-            ctx.fillStyle = meta.glow;
-            ctx.beginPath();
-            ctx.arc(pinX, pinY, pinR + 3, 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.94)' : 'rgba(255, 255, 255, 0.96)';
-          ctx.strokeStyle = meta.color;
-          ctx.lineWidth = isFocused ? 2.0 : 1.5;
-          ctx.beginPath();
-          ctx.arc(pinX, pinY, pinR, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.fillStyle = meta.color;
-          ctx.font = isFocused ? '700 10.5px monospace' : '700 9.5px monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(String(tp.index ?? ''), pinX, pinY + 0.5);
-          ctx.restore();
-
-          // Coordinate tag cleanly placed outside pin when active or focused
+          // Compute genuine outward screen direction away from feature/part center for the coord label
           if (tp.label && !isOtherDimmed && (!isPreActive || isFocused)) {
-            const tagX = pinX + outDx * 16;
-            const tagY = pinY + outDy * 14;
-            placePill(tagX, tagY, tp.label, meta.color, {
+            let outDx = 0;
+            let outDy = -1;
+            const vx = tx - center3[0];
+            const vy = ty - center3[1];
+            const vz = tz - center3[2];
+            const vLen = Math.hypot(vx, vy, vz);
+            let pOut = null;
+            if (vLen > 0.5) {
+              pOut = project(tx + (vx / vLen) * 10, ty + (vy / vLen) * 10, tz + (vz / vLen) * 10);
+            } else if (Array.isArray(tp.normal) && tp.normal.length >= 3) {
+              const nLen = Math.hypot(tp.normal[0], tp.normal[1], tp.normal[2]) || 1;
+              pOut = project(
+                tx - (tp.normal[0] / nLen) * 10,
+                ty - (tp.normal[1] / nLen) * 10,
+                tz - (tp.normal[2] / nLen) * 10
+              );
+            }
+            if (pOut) {
+              const odx = pOut[0] - pt[0];
+              const ody = pOut[1] - pt[1];
+              const oLen = Math.hypot(odx, ody);
+              if (oLen > 1.5) {
+                outDx = odx / oLen;
+                outDy = ody / oLen;
+              }
+            }
+
+            const metrics = measurePill(tp.label, { compact: true, focused: isFocused });
+            const pushDist = pinR + 14 + boxExtent(outDx, outDy, metrics.w, metrics.h);
+            queuePill({
+              text: tp.label,
+              accentColor: meta.color,
+              metrics,
               compact: true,
               centered: true,
+              cx: pt[0] + outDx * pushDist,
+              cy: pt[1] + outDy * pushDist,
+              anchorX: pt[0],
+              anchorY: pt[1],
+              anchorRadius: pinR,
+              dirX: outDx,
+              dirY: outDy,
               focused: isFocused,
+              alpha,
+              priority: isFocused ? 90 : 20,
+              drawLeader: true,
             });
           }
         }
       }
 
+      ctx.restore();
+    }
+
+    // PASS 2: Lightweight 2D screen-space bounding-box de-overlap solver across ALL referencing pills
+    // against fixed obstacles (G54/G55 origin badge, origin dot, and all [1]-[4] pins) and each other.
+    const PAD_X = 4;
+    const PAD_Y = 4;
+    const MARGIN = 6;
+    const occupied = [...fixedBoxes];
+
+    const clampToView = (rx, ry, rw, rh) => {
+      const cx = viewW > rw + MARGIN * 2 ? clamp(rx, MARGIN, viewW - rw - MARGIN) : rx;
+      const cy = viewH > rh + MARGIN * 2 ? clamp(ry, MARGIN, viewH - rh - MARGIN) : ry;
+      return [cx, cy];
+    };
+
+    const hitsAny = (rx, ry, rw, rh) => occupied.some(
+      (b) => rx < b.x + b.w + PAD_X && rx + rw + PAD_X > b.x && ry < b.y + b.h + PAD_Y && ry + rh + PAD_Y > b.y
+    );
+
+    const resolveOrder = [...pendingPills].sort((a, b) => b.priority - a.priority);
+    for (const p of resolveOrder) {
+      let [rx, ry] = clampToView(p.prefX, p.prefY, p.w, p.h);
+      if (!hitsAny(rx, ry, p.w, p.h)) {
+        p.x = rx;
+        p.y = ry;
+        occupied.push({ x: rx, y: ry, w: p.w, h: p.h });
+        continue;
+      }
+
+      // Build candidate positions: edge-clearing pops around colliding boxes + multi-ring radial search
+      const candidates = [];
+      const blockers = occupied.filter(
+        (b) => rx < b.x + b.w + PAD_X && rx + p.w + PAD_X > b.x && ry < b.y + b.h + PAD_Y && ry + p.h + PAD_Y > b.y
+      );
+      for (const b of blockers) {
+        candidates.push([rx, b.y - p.h - PAD_Y]);
+        candidates.push([rx, b.y + b.h + PAD_Y]);
+        candidates.push([b.x - p.w - PAD_X, ry]);
+        candidates.push([b.x + b.w + PAD_X, ry]);
+        candidates.push([b.x - p.w - PAD_X, b.y - p.h - PAD_Y]);
+        candidates.push([b.x + b.w + PAD_X, b.y - p.h - PAD_Y]);
+        candidates.push([b.x - p.w - PAD_X, b.y + b.h + PAD_Y]);
+        candidates.push([b.x + b.w + PAD_X, b.y + b.h + PAD_Y]);
+      }
+
+      const baseDirs = [
+        [p.dirX, p.dirY],
+        [-p.dirY, p.dirX],
+        [p.dirY, -p.dirX],
+        [0, -1],
+        [0, 1],
+        [-1, 0],
+        [1, 0],
+        [-0.707, -0.707],
+        [0.707, -0.707],
+        [-0.707, 0.707],
+        [0.707, 0.707],
+      ];
+      for (const rad of [16, 28, 42, 58, 76, 98, 124]) {
+        for (const [ux, uy] of baseDirs) {
+          if (Math.hypot(ux, uy) < 0.1) continue;
+          candidates.push([p.prefX + ux * rad, p.prefY + uy * rad]);
+        }
+      }
+
+      let bestX = rx;
+      let bestY = ry;
+      let bestScore = Infinity;
+      for (const [rawX, rawY] of candidates) {
+        const [cx, cy] = clampToView(rawX, rawY, p.w, p.h);
+        if (hitsAny(cx, cy, p.w, p.h)) continue;
+        const moveDx = cx - p.prefX;
+        const moveDy = cy - p.prefY;
+        const dist = Math.hypot(moveDx, moveDy);
+        const clampPenalty = Math.hypot(cx - rawX, cy - rawY) * 2.0;
+        const alignDot = dist > 1e-3 ? (moveDx * p.dirX + moveDy * p.dirY) / dist : 1;
+        const dirPenalty = (1 - alignDot) * 8;
+        const score = dist + clampPenalty + dirPenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = cx;
+          bestY = cy;
+        }
+      }
+
+      p.x = bestX;
+      p.y = bestY;
+      occupied.push({ x: p.x, y: p.y, w: p.w, h: p.h });
+    }
+
+    // PASS 3: Render subtle leader ticks, then pills (unfocused first, focused on top),
+    // then numbered [1]..[4] touch-point badges last (highest z-order).
+    const renderPills = [...pendingPills].sort((a, b) => (a.focused ? 1 : 0) - (b.focused ? 1 : 0));
+
+    for (const p of renderPills) {
+      const movedDist = Math.hypot(p.x - p.prefX, p.y - p.prefY);
+      if (!p.drawLeader && movedDist < 10) continue;
+      const nearX = clamp(p.anchorX, p.x, p.x + p.w);
+      const nearY = clamp(p.anchorY, p.y, p.y + p.h);
+      const ldx = nearX - p.anchorX;
+      const ldy = nearY - p.anchorY;
+      const lDist = Math.hypot(ldx, ldy);
+      const startR = (p.anchorRadius || 0) + 1.5;
+      if (lDist > startR + 2.5) {
+        const sx = p.anchorX + (ldx / lDist) * startR;
+        const sy = p.anchorY + (ldy / lDist) * startR;
+        ctx.save();
+        ctx.globalAlpha = p.alpha * 0.72;
+        ctx.strokeStyle = p.accentColor;
+        ctx.lineWidth = p.focused ? 1.35 : 1.0;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(nearX, nearY);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    for (const p of renderPills) {
+      ctx.save();
+      ctx.globalAlpha = p.alpha;
+      ctx.font = p.font;
+      ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = p.accentColor;
+      ctx.lineWidth = p.focused ? 1.5 : 1.1;
+      ctx.beginPath();
+      ctx.roundRect(p.x, p.y, p.w, p.h, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = p.accentColor;
+      ctx.fillText(p.text, p.x + p.padX, p.y + p.h - 4);
+      ctx.restore();
+    }
+
+    const renderPins = [...pendingPins].sort((a, b) => (a.focused ? 1 : 0) - (b.focused ? 1 : 0));
+    for (const pin of renderPins) {
+      ctx.save();
+      ctx.globalAlpha = pin.alpha;
+      if (pin.focused) {
+        ctx.fillStyle = pin.glow;
+        ctx.beginPath();
+        ctx.arc(pin.x, pin.y, pin.r + 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.96)' : 'rgba(255, 255, 255, 0.97)';
+      ctx.strokeStyle = pin.color;
+      ctx.lineWidth = pin.focused ? 2.0 : 1.6;
+      ctx.beginPath();
+      ctx.arc(pin.x, pin.y, pin.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pin.color;
+      ctx.font = pin.focused ? '700 10.5px monospace' : '700 9.5px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(pin.index), pin.x, pin.y + 0.5);
       ctx.restore();
     }
   }
