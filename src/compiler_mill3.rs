@@ -2825,7 +2825,34 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
                                     .collect();
 
-                                if op.kind == "rest_pocket" {
+                                if op.kind == "pocket"
+                                    && crate::adaptive_mill::try_compile_adaptive_or_open_pocket(
+                                        prog,
+                                        setup,
+                                        Some(cur_rot),
+                                        op,
+                                        tool,
+                                        cont,
+                                        &island_contours,
+                                        &drilled_pilots,
+                                        tdia,
+                                        z_top,
+                                        z_bottom,
+                                        step_down,
+                                        leave_w,
+                                        leave_f,
+                                        feed,
+                                        plunge_feed,
+                                        retract_z,
+                                        clearance_z,
+                                        cut_dir,
+                                        resolved_rpm,
+                                        &base,
+                                        &mut moves,
+                                    )
+                                {
+                                    // Handled by adaptive_mill (open-pocket outside-in, trochoidal, or 2D adaptive clearing).
+                                } else if op.kind == "rest_pocket" {
                                     // Rest-pocket traces the tight rounded wall contour, using exact
                                     // polygon insets where corner-offsetting would self-intersect,
                                     // and clipping around any tight-clearance islands.
@@ -5255,13 +5282,13 @@ fn extract_string_list(v: Option<&EvalVal>) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum EntryStrategy {
+pub(crate) enum EntryStrategy {
     Plunge,
     Helix { req_r: f64, ramp_deg: f64 },
     Ramp { angle_deg: f64 },
 }
 
-fn parse_entry_strategy(op: &ExpandedOp, tdia: f64) -> EntryStrategy {
+pub(crate) fn parse_entry_strategy(op: &ExpandedOp, tdia: f64) -> EntryStrategy {
     match op.fields.get("entry") {
         Some(EvalVal::Call { name, kwargs, .. }) if name == "helix" => EntryStrategy::Helix {
             req_r: q_or(kwargs.get("dia"), tdia * 0.8) / 2.0,
@@ -5360,7 +5387,7 @@ fn emit_zigzag_ramp(
 /// Enter `path` down to `z_next` by ramping smoothly at `<= angle_deg` without a vertical plunge.
 /// Returns the (possibly rotated) path starting right where the ramp reached `z_next`.
 #[allow(clippy::too_many_arguments)]
-fn emit_path_ramp_entry(
+pub(crate) fn emit_path_ramp_entry(
     moves: &mut Vec<Move>,
     base: &Move,
     path: &ContourPath2D,
@@ -5953,19 +5980,19 @@ fn segment_clear_of_islands(a: (f64, f64), b: (f64, f64), islands: &[IslandZone]
 }
 
 #[derive(Debug, Clone)]
-enum PathSeg2D {
+pub(crate) enum PathSeg2D {
     Line { to: (f64, f64) },
     Arc { to: (f64, f64), center: (f64, f64), ccw: bool },
 }
 
 #[derive(Debug, Clone)]
-struct ContourPath2D {
-    start: (f64, f64),
-    segs: Vec<PathSeg2D>,
+pub(crate) struct ContourPath2D {
+    pub(crate) start: (f64, f64),
+    pub(crate) segs: Vec<PathSeg2D>,
 }
 
 impl ContourPath2D {
-    fn centroid(&self) -> (f64, f64) {
+    pub(crate) fn centroid(&self) -> (f64, f64) {
         let mut pts = self.outline();
         if pts.len() >= 2 {
             let first = pts[0];
@@ -6040,7 +6067,7 @@ fn emit_contour_path_moves(
 /// Emit 2D contour path moves at `z_next`, optionally applying inverse-radius feedrate
 /// compensation on concave internal arcs (`Some((tool_radius, concave_ccw))`) so the outer
 /// cutting edge maintains the programmed chip load instead of accelerating by `(R + r) / R`.
-fn emit_contour_path_moves_scaled(
+pub(crate) fn emit_contour_path_moves_scaled(
     moves: &mut Vec<Move>,
     path: &ContourPath2D,
     z_next: f64,
@@ -6280,7 +6307,7 @@ fn contour_path_lead_points(
     )
 }
 
-fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
+pub(crate) fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
     match v {
         Some(EvalVal::Call { name, kwargs, args }) if name == "arc" => {
             q_opt(kwargs.get("rad"))
@@ -6294,7 +6321,7 @@ fn parse_lead_arc_rad(v: Option<&EvalVal>) -> Option<f64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_crc_contour_pass(
+pub(crate) fn emit_crc_contour_pass(
     moves: &mut Vec<Move>,
     raw_path: &ContourPath2D,
     z_cur: f64,
@@ -6834,7 +6861,7 @@ impl PathSeg2D {
 }
 
 impl ContourPath2D {
-    fn end(&self) -> (f64, f64) {
+    pub(crate) fn end(&self) -> (f64, f64) {
         self.segs.last().map_or(self.start, PathSeg2D::end)
     }
 
@@ -6852,7 +6879,7 @@ impl ContourPath2D {
     }
 
     /// The points along the path, its arcs every 5°, to test other points against as a polygon.
-    fn outline(&self) -> Vec<(f64, f64)> {
+    pub(crate) fn outline(&self) -> Vec<(f64, f64)> {
         let mut pts = vec![self.start];
         for (from, seg) in self.elements() {
             if let PathSeg2D::Arc { to, center, ccw } = seg {
@@ -6866,7 +6893,7 @@ impl ContourPath2D {
     }
 
     /// The same closed loop, started at its point nearest `p`.
-    fn starting_nearest(&self, p: (f64, f64)) -> Self {
+    pub(crate) fn starting_nearest(&self, p: (f64, f64)) -> Self {
         let elements = self.elements();
         let nearest = elements
             .iter()
@@ -6896,7 +6923,7 @@ impl ContourPath2D {
 }
 
 /// How far `p` is from the segment from `a` to `b`.
-fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(crate) fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let e = (b.0 - a.0, b.1 - a.1);
     let len2 = e.0 * e.0 + e.1 * e.1;
     let s = if len2 < 1e-18 {
@@ -6908,7 +6935,7 @@ fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 }
 
 /// How far `p` is from the polygon's nearest edge.
-fn point_clearance(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
+pub(crate) fn point_clearance(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
     (0..poly.len())
         .map(|k| point_segment_distance(p, poly[k], poly[(k + 1) % poly.len()]))
         .fold(f64::INFINITY, f64::min)
@@ -6916,7 +6943,7 @@ fn point_clearance(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
 
 /// Whether the straight move from `a` to `b` keeps the cutter's centre inside the polygon and
 /// `keep` from every edge.
-fn link_keeps_clear(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)], keep: f64) -> bool {
+pub(crate) fn link_keeps_clear(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)], keep: f64) -> bool {
     if !point_inside_polygon(a, poly) {
         return false;
     }
@@ -7138,7 +7165,7 @@ fn polygon_offset_loops(raw: &[(f64, f64)], d: f64, inside: bool) -> Vec<Contour
 }
 
 /// Whether `p` lies inside the polygon, or on its edge.
-fn point_inside_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
+pub(crate) fn point_inside_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     let mut inside = false;
     for k in 0..poly.len() {
         let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
@@ -7272,14 +7299,14 @@ fn path_inside_polygon_clearance(
     Some(runs)
 }
 
-enum IslandKeepout2D {
+pub(crate) enum IslandKeepout2D {
     Circle { cx: f64, cy: f64, r: f64 },
     Slot { p1: (f64, f64), p2: (f64, f64), r: f64 },
     Poly(Vec<(f64, f64)>),
     ExactPoly { raw: Vec<(f64, f64)>, offset: f64 },
 }
 
-fn build_island_keepout(
+pub(crate) fn build_island_keepout(
     ic: &EvaluatedContour,
     offset: f64,
     tf: &Transform2D,
@@ -7429,7 +7456,7 @@ fn wall_loop_outside_islands(
     wall_loop_outside_island_refs(path, &refs)
 }
 
-fn wall_loop_outside_island_refs(
+pub(crate) fn wall_loop_outside_island_refs(
     path: &ContourPath2D,
     islands: &[&IslandKeepout2D],
 ) -> Option<Vec<ContourPath2D>> {
@@ -7719,7 +7746,7 @@ fn place_path(
 }
 
 /// The contour's points when it is a plain polygon/polyline/path: not a rect, a circle or a slot.
-fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
+pub(crate) fn plain_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64)>> {
     if let Some(it) = cont
         .items
         .iter()
@@ -7798,7 +7825,7 @@ fn contour_bulged_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64, f64)
 /// a polygon's narrow parts, or outward past a narrow notch or gap, its corners' path turns back
 /// across the walls it should keep clear of (or reverses an edge into a bow-tie): the exact offset
 /// is cut instead, a loop for each piece it separates into.
-fn contour_paths(
+pub(crate) fn contour_paths(
     cont: &EvaluatedContour,
     offset: f64,
     transform: &Transform2D,
@@ -7875,7 +7902,7 @@ fn nested_cutting_order(levels: Vec<Vec<ContourPath2D>>) -> Vec<ContourPath2D> {
 
 /// Where inside `ring`, a pocket's ring, a helix entry has the most room from the pocket's
 /// `wall`: the best of the ring's centroid, its start and a grid over it, with that room.
-fn helix_spot(ring: &ContourPath2D, wall: &[(f64, f64)]) -> ((f64, f64), f64) {
+pub(crate) fn helix_spot(ring: &ContourPath2D, wall: &[(f64, f64)]) -> ((f64, f64), f64) {
     let outline = ring.outline();
     let (mut x0, mut x1, mut y0, mut y1) = (
         f64::INFINITY,
@@ -7909,7 +7936,7 @@ fn helix_spot(ring: &ContourPath2D, wall: &[(f64, f64)]) -> ((f64, f64), f64) {
     best
 }
 
-fn build_concentric_pocket_paths(
+pub(crate) fn build_concentric_pocket_paths(
     cont: &EvaluatedContour,
     base_inset: f64,
     step_over: f64,
@@ -8024,7 +8051,7 @@ fn build_concentric_pocket_rings(
 /// Starts cleanly just above `z_cur` (`(z_cur + 0.5).min(z_cur + clearance_z)`) and steps down
 /// at `pitch <= 2 * pi * hr * tan(ramp_deg)`, ending with a flat cleanup circle at `z_next`.
 #[allow(clippy::too_many_arguments)]
-fn emit_helix_entry(
+pub(crate) fn emit_helix_entry(
     moves: &mut Vec<Move>,
     base: &Move,
     start_pt: (f64, f64),
@@ -8298,7 +8325,7 @@ fn stock_xyz(stock: &HashMap<String, EvalVal>) -> (f64, f64, f64) {
     (100.0, 100.0, 25.0)
 }
 
-fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
+pub(crate) fn tuple_xy(v: Option<&EvalVal>) -> Option<(f64, f64)> {
     if let Some(EvalVal::Tuple(t)) = v {
         if t.len() >= 2 {
             return Some((t[0].as_qty()?.value, t[1].as_qty()?.value));
@@ -8943,20 +8970,20 @@ fn concentric_annulus_params(
     }
 }
 
-fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
+pub(crate) fn q_or(v: Option<&EvalVal>, default: f64) -> f64 {
     v.and_then(EvalVal::as_qty).map(|q| q.value).unwrap_or(default)
 }
 
-fn q_opt(v: Option<&EvalVal>) -> Option<f64> {
+pub(crate) fn q_opt(v: Option<&EvalVal>) -> Option<f64> {
     v.and_then(EvalVal::as_qty).map(|q| q.value)
 }
 
-fn r2(v: f64) -> f64 {
+pub(crate) fn r2(v: f64) -> f64 {
     let x = (v * 100.0).round() / 100.0;
     if x == 0.0 { 0.0 } else { x }
 }
 
-fn attach_cad_to_last_cut(moves: &mut [Move], cad_ev: serde_json::Value) {
+pub(crate) fn attach_cad_to_last_cut(moves: &mut [Move], cad_ev: serde_json::Value) {
     if let Some(mv) = moves
         .iter_mut()
         .rev()
@@ -9008,7 +9035,7 @@ fn obround_capsule_cad_json(p1: (f64, f64), p2: (f64, f64), width: f64) -> serde
     json!({ "shape": "polygon", "pts": pts })
 }
 
-fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> Option<serde_json::Value> {
+pub(crate) fn contour_to_cad_json(cont: &EvaluatedContour, tr: &Transform2D) -> Option<serde_json::Value> {
     if let Some((p1, p2, r_half)) = slot_contour_geom(cont) {
         let wp1 = tr.apply_xy(p1.0, p1.1);
         let wp2 = tr.apply_xy(p2.0, p2.1);

@@ -1625,7 +1625,7 @@ fn evaluate_milling_op(
         note: feed_note,
     };
 
-    let troch_peel_ae = pocket_trochoidal_peel_ae_mm(prog, op, tdia);
+    let troch_peel_ae = crate::adaptive_mill::effective_pocket_ae_mm(prog, Some(setup), op, tdia);
     let prior_inside_ae = prior_internal_rough_ae_mm(prog, setup, op);
     // Nominal radial engagement ae (accounting for true stock overhang + corners on profile_outside!)
     let nominal_ae_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
@@ -1714,8 +1714,12 @@ fn evaluate_milling_op(
             // Couple allowable ap_max with actual peak radial engagement ae (including
             // closed-pocket 100% full-slot opening passes, low-engagement HEM trochoidal
             // peeling, post-pocket light wall finishing) and L/D stickout!
+            let explicit_adaptive = crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
+                .is_ok_and(|s| s.is_explicit_adaptive());
             let is_low_ae_hem = dk == "step_down"
-                && (troch_peel_ae.is_some_and(|ae| ae <= tdia * 0.18)
+                && (troch_peel_ae.is_some_and(|ae| {
+                    ae <= tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6
+                })
                     || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15));
             if is_low_ae_hem {
                 let flute_len = tool
@@ -2476,6 +2480,7 @@ pub(crate) fn mill_peck_window_for(
 /// Detect whether a `pocket` will be cleared with center-out low-engagement trochoidal
 /// peeling in `compiler_mill3` (matching its exact geometric & material eligibility criteria),
 /// returning the true peak radial peel engagement `ae` in mm.
+#[allow(dead_code)]
 pub(crate) fn pocket_trochoidal_peel_ae_mm(
     prog: &ExpandedProgram,
     op: &ExpandedOp,

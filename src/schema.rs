@@ -523,6 +523,18 @@ pub fn build_schema() -> ClearncSchema {
                 p("step_down", "mm", true, Some("3.0mm"), "3.0mm", "Axial step-down per Z pass", &[]),
                 p("step_over", "%", false, Some("45%"), "45%", "Radial step-over percentage of tool diameter", &[]),
                 p(
+                    "strategy",
+                    "enum",
+                    false,
+                    Some("auto"),
+                    "adaptive",
+                    "Clearing strategy: auto, concentric, trochoidal, adaptive, or hem (high-efficiency milling)",
+                    &["auto", "concentric", "trochoidal", "adaptive", "hem"],
+                ),
+                p("micro_lift", "mm", false, Some("0.2mm"), "0.2mm", "Z micro-lift on open-air adaptive/trochoidal return chords (0mm disables)", &[]),
+                p("max_engagement", "deg | %", false, None, "45deg", "Maximum cutter radial engagement angle (deg) or percentage (%)", &[]),
+                p("chip_thinning", "bool", false, Some("true"), "true", "Enable radial chip-thinning (RCT) feed compensation when ae < 50% D", &["true", "false"]),
+                p(
                     "entry",
                     "entry_call",
                     false,
