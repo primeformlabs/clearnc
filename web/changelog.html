@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.14" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.15" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.14</span>
+        <span class="brand-tag">v0.18.15</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.14
+            Release Notes &middot; ClearNC v0.18.15
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 36 of 36 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 37 of 37 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.18.14 (LATEST): Tight Internal Lead-In Clamping & Zero-Gouge Narrow Slot Inset Fix ===== -->
-          <article id="v0.18.14" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.18.15 (LATEST): Lean 4 Swept-Path & 5-Axis Singularity Proofs, HEM/Trochoidal Health & Sub-1mm Stepover ===== -->
+          <article id="v0.18.15" class="release-entry latest" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.15" target="_blank" rel="noopener noreferrer">v0.18.15</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Formal Swept-Path Proofs &amp; True Full-Flute HEM</span>
+                  <h2>Lean 4 Swept-Path 3D Keep-Out &amp; 5-Axis Singularity Proofs, Fail-Closed Gatekeeper &amp; HEM-Aware Health</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Lean 4 Swept-Path 3D Keep-Out, Fail-Closed Gatekeeper &amp; 5-Axis Singularity Proofs:</strong> Upgraded the formal safety gatekeeper across all four machining flavors to verify full 3D straight-line rapid segments against every clamp and chuck keep-out box, reject unrecognized G/M/macro commands fail-closed, bound 5-axis RTCP rotary jumps / gimbal-lock pole whip and clearance-sphere safety, and formalize closed-pocket full-slot engagement &amp; cantilever deflection bounds.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Sub-1&nbsp;mm Pocket Step-Over &amp; Secondary Opening-Pass Derating:</strong> Removed the 1.0&nbsp;mm minimum pocket step-over floor so small end mills honor fine HEM radial step-overs (down to 10%&nbsp;D), and extended full-slot opening-pass feed derating to secondary multi-lobe pocket regions and concentric annular grooves.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>HEM/Trochoidal-Aware Load &amp; Health + Post-Pocket Finish Tracking:</strong> Validation and Load &amp; Health now score narrow stainless/titanium trochoidal slots at their real peel step-over (unlocking full-flute-length HEM passes) and evaluate internal finish profiles after a pocket or pilot drill at their true remaining wall allowance instead of a hardcoded 45%&nbsp;D.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.14: Tight Internal Lead-In Clamping & Zero-Gouge Narrow Slot Inset Fix ===== -->
+          <article id="v0.18.14" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.14" target="_blank" rel="noopener noreferrer">v0.18.14</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Tight Internal Contour Safety</span>
+                  <span class="release-kicker">Tight Internal Contour Safety</span>
                   <h2>Tight Internal Lead-In Clamping &amp; Exact Narrow-Slot Inset Geometry</h2>
                 </div>
               </div>
@@ -1570,7 +1599,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.14 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.15 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1585,6 +1614,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.14"></script>
+  <script src="./landing.js?v=0.18.15"></script>
 </body>
 </html>
