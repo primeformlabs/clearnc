@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.10" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.11" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.10</span>
+        <span class="brand-tag">v0.18.11</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.10
+            Release Notes &middot; ClearNC v0.18.11
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 31 of 31 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 33 of 33 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.18.10 (LATEST): Op 2 Vise Datum Pickup, Shop-Floor Milling Safety & SUS304 Process Health ===== -->
-          <article id="v0.18.10" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.18.11 (LATEST): 4-Axis Setup Referencing Visualization & Op 2 Pause Safety ===== -->
+          <article id="v0.18.11" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.11" target="_blank" rel="noopener noreferrer">v0.18.11</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; 4-Axis Setup Referencing &amp; Op 2 Safety</span>
+                  <h2>ClearNC Studio 4-Axis Setup Referencing Visualization &amp; Op 2 Pause Safety</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>ClearNC Studio 4-Axis Setup Referencing Visualization:</strong> Every setup across Op 1, Op 2+, 3-Axis Mill, 5-Axis Mill, Mill-Turn, and Lathe now renders an interactive 4-Axis Referencing Card (<code>Rot / Z0 / X0 / Y0</code> or <code>X0 / Z0 / C0</code>) with 3D/2D dimension &amp; touch-point overlays (<code>[1..4]</code> pins, parallels Z arrow, fixed-jaw contact strip), smooth Click-to-Focus per axis, a <strong>Before / After Facing</strong> 2-phase switcher for preliminary cuts, and clickable 4-axis summary chips in the Steps Timeline.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Setup 2 Pre-Cut Confirmation Pause:</strong> Setups where preliminary cuts (such as carrier-tab facing) precede <code>locate_datum</code> now automatically emit a pre-cut operator <code>M00</code> confirmation pause before machining, clearly separating vise/parallels alignment from post-facing X0/Y0 datum pickup.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Word-Wrapped Operator Comments &amp; Complete Two-Slot X0/Y0 Instructions:</strong> Multi-line controller comments now wrap cleanly at word boundaries with zero mid-word clipping, delivering complete two-slot edge-finder X0/Y0, rotational alignment, and parallels Z0 checklists on the shop floor.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Safe Post-<code>M00</code> Z-Home Recovery:</strong> Reset modal Z-home tracking across <code>M00</code> pauses so the machine retracts cleanly without emitting a stray downward rapid before the next tool change.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.10: Op 2 Vise Datum Pickup, Shop-Floor Milling Safety & SUS304 Process Health ===== -->
+          <article id="v0.18.10" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.10" target="_blank" rel="noopener noreferrer">v0.18.10</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 07, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Safety &amp; Op 2 Referencing</span>
+                  <span class="release-kicker">Shop-Floor Safety &amp; Op 2 Referencing</span>
                   <h2>Op 2 Vise Referencing, Climb Facing, Native G83 Pecking &amp; Tool-Substrate Health</h2>
                 </div>
               </div>
@@ -1453,7 +1483,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.10 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.11 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1468,6 +1498,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.10"></script>
+  <script src="./landing.js?v=0.18.11"></script>
 </body>
 </html>

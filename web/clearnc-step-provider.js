@@ -17,11 +17,11 @@ import {
   buildProviderMachineProfile,
   createDefaultSetupPresets,
   isLatheFlavor,
-} from './clearnc-tooling.js?v=0.18.10';
+} from './clearnc-tooling.js?v=0.18.11';
 import {
   encodeFloat32LEBase64,
   encodeUint32LEBase64,
-} from './clearnc-step-preview.js?v=0.18.10';
+} from './clearnc-step-preview.js?v=0.18.11';
 
 const assetQuery = new URL(import.meta.url).search;
 const textEncoder = new TextEncoder();
