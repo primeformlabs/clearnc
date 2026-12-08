@@ -1852,18 +1852,48 @@ pub fn emit_inprocess_probe_gcode(
     if is_siemens {
         // Siemens SINUMERIK 828D / 840D: CYCLE977 + _OVR[16] + SETAL + $TC_DP12
         let mvar = feat.siemens_mvar();
+        let sta1 = if axis == ProbeAxis::Y { 90 } else { 0 };
         let sign_op = if is_internal { "+" } else { "-" };
         lines.push(format!("G00 X{} Y{}", fmt_num(cx), fmt_num(cy)));
-        lines.push(format!("G00 Z{}", fmt_num(z_safe)));
-        lines.push(fmt_inline(
-            true,
-            &format!(
-                "CYCLE977({mvar},1,,{},{},0,0,0,0,0,0,1)",
-                fmt_num(nom),
-                fmt_num(max_adj)
-            ),
-            &format!("MEASURE {feat_upper} NOM={nom:.3}MM Z={}MM", fmt_num(z_depth)),
-        ));
+        if is_internal {
+            // Internal bore/pocket/slot: position at z_depth inside the cleared cavity before CYCLE977
+            lines.push(fmt_inline(
+                true,
+                &format!("G00 Z{}", fmt_num(z_depth)),
+                "POSITION AT INTERNAL PROBE DEPTH",
+            ));
+            lines.push(fmt_inline(
+                true,
+                &format!(
+                    "CYCLE977({mvar},0,1,{},10.,{},{sta1},0,0,0,0,1)",
+                    fmt_num(nom),
+                    fmt_num(max_adj)
+                ),
+                &format!("MEASURE {feat_upper} NOM={nom:.3}MM AT Z={}MM", fmt_num(z_depth)),
+            ));
+        } else {
+            // External boss/web: stay safely above feature at z_safe and pass infeed depth _ID = z_depth - z_safe
+            let infeed_id = z_depth - z_safe;
+            lines.push(fmt_inline(
+                true,
+                &format!("G00 Z{}", fmt_num(z_safe)),
+                "POSITION ABOVE EXTERNAL FEATURE",
+            ));
+            lines.push(fmt_inline(
+                true,
+                &format!(
+                    "CYCLE977({mvar},0,1,{},10.,{},{sta1},{},0,0,0,1)",
+                    fmt_num(nom),
+                    fmt_num(max_adj),
+                    fmt_num(infeed_id)
+                ),
+                &format!(
+                    "MEASURE {feat_upper} NOM={nom:.3}MM Z={}MM INFEED={}",
+                    fmt_num(z_depth),
+                    fmt_num(infeed_id)
+                ),
+            ));
+        }
         lines.push(format!("G00 Z{}", fmt_num(retract_z)));
         emit_safe_home_lines(lines, safe_home_style, true);
         *z_at_home = true;
@@ -1898,12 +1928,13 @@ pub fn emit_inprocess_probe_gcode(
             }
         }
     } else if is_okuma {
-        // Okuma OSP-M: G56 H.. + CALL OO10 + VTOFD[d]
+        // Okuma OSP-M: G56 H.. + CALL OO10 + VTOFD[d] + VUACM/VDOUT alarm halt
         if let Some(h) = pending_g43_h.take() {
             lines.push(format!("G00 G56 H{h:02} Z{}", fmt_num(retract_z)));
         }
         let pmod = feat.okuma_pmod(axis);
         let sign_op = if is_internal { "+" } else { "-" };
+        let ok_label = end_label + 1;
         lines.push(format!("G00 X{} Y{}", fmt_num(cx), fmt_num(cy)));
         lines.push(format!("G00 Z{}", fmt_num(z_safe)));
         lines.push(fmt_inline(
@@ -1921,12 +1952,31 @@ pub fn emit_inprocess_probe_gcode(
         lines.push(fmt_inline(
             false,
             &format!(
+                "IF [ABS[VSZOD-{}] LE {}] N{ok_label}",
+                fmt_num(nom),
+                fmt_num(max_adj)
+            ),
+            &format!("WITHIN MAX_ADJUST +/-{max_adj:.3}MM"),
+        ));
+        lines.push(fmt_inline(
+            false,
+            &format!(
                 "IF [ABS[VSZOD-{}] GT {}] VUACM[1]='SIZE ERR EXCEEDS MAX_ADJUST'",
                 fmt_num(nom),
                 fmt_num(max_adj)
             ),
-            &format!("SAFETY CLAMP +/-{max_adj:.3}MM"),
+            &format!("LOAD ALARM MSG +/-{max_adj:.3}MM"),
         ));
+        lines.push(fmt_inline(
+            false,
+            &format!(
+                "IF [ABS[VSZOD-{}] GT {}] VDOUT[992]=1",
+                fmt_num(nom),
+                fmt_num(max_adj)
+            ),
+            "RAISE USER ALARM B - HALT MACHINE",
+        ));
+        lines.push(format!("N{ok_label}"));
         lines.push(fmt_inline(
             false,
             &format!(

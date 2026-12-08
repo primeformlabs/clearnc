@@ -159,7 +159,8 @@ setup "Op 1 - Precision Bore" (axis: +Z) {
         res_siem.gcode_verification.as_ref().map(|g| &g.issues)
     );
     let nc_siem = gcode_text(res_siem.gcode.as_ref().unwrap());
-    assert!(nc_siem.contains("CYCLE977(101,1,,30.,0.05"), "Siemens missing CYCLE977 bore:\n{nc_siem}");
+    assert!(nc_siem.contains("G00 Z-4."), "Siemens internal bore must descend to probe z_depth (-4mm):\n{nc_siem}");
+    assert!(nc_siem.contains("CYCLE977(101,0,1,30.,10.,0.05,0,0,0,0,0,1)"), "Siemens missing CYCLE977 bore:\n{nc_siem}");
     assert!(nc_siem.contains("IF ABS(_OVR[16])>0.05 SETAL(65001)"), "Siemens missing SETAL clamp:\n{nc_siem}");
     assert!(nc_siem.contains("IF ABS(_OVR[16])<=0.015 GOTOF N9010"), "Siemens missing GOTOF skip:\n{nc_siem}");
     assert!(nc_siem.contains("$TC_DP12[5,1]=$TC_DP12[5,1]+(_OVR[16]/2.)"), "Siemens missing $TC_DP12 update:\n{nc_siem}");
@@ -188,7 +189,9 @@ setup "Op 1 - Precision Bore" (axis: +Z) {
     let nc_okuma = gcode_text(res_okuma.gcode.as_ref().unwrap());
     assert!(nc_okuma.contains("CALL OO10 PMOD=1 PDI=30."), "Okuma missing CALL OO10 bore:\n{nc_okuma}");
     assert!(nc_okuma.contains("VTOFD[5]=VTOFD[5]+[[VSZOD-30.]/2.]"), "Okuma missing VTOFD update:\n{nc_okuma}");
-    assert!(nc_okuma.contains("VUACM[1]='SIZE ERR EXCEEDS MAX_ADJUST'"), "Okuma missing alarm:\n{nc_okuma}");
+    assert!(nc_okuma.contains("IF [ABS[VSZOD-30.] LE 0.05] N9011"), "Okuma missing alarm guard jump:\n{nc_okuma}");
+    assert!(nc_okuma.contains("VUACM[1]='SIZE ERR EXCEEDS MAX_ADJUST'"), "Okuma missing alarm msg:\n{nc_okuma}");
+    assert!(nc_okuma.contains("VDOUT[992]=1"), "Okuma missing VDOUT[992]=1 halt alarm:\n{nc_okuma}");
 
     // 4. Manual / Guided shop mode (zero broken macro calls, structured M00 + D05 sign guidance!)
     for ctrl in ["fanuc_mill", "mitsubishi_m80", "haas_vf2ss", "siemens_828d_mill"] {
@@ -355,6 +358,34 @@ setup "Op 1 - Slot & Boss" (axis: +Z) {
         "Missing external D26 sign guidance:\n{nc_m}"
     );
     assert!(!nc_m.contains("G65"), "Manual mode must not emit G65:\n{nc_m}");
+
+    // Siemens 828D external boss + internal slot check (internal descends to Z-4., external passes _ID=-6.)
+    let res_siem_sb = compile_program_with_pickup_mode(
+        src,
+        Some("siemens_828d_mill"),
+        None,
+        Some(4106),
+        Some(false),
+        Some("standard"),
+        Some(true),
+        Some("probe"),
+    );
+    assert!(
+        res_siem_sb.ok,
+        "Siemens slot+boss probe_adjust failed:\n{}\ngv={:?}",
+        res_siem_sb.validation.format_human(),
+        res_siem_sb.gcode_verification.as_ref().map(|g| &g.issues)
+    );
+    let nc_siem_sb = gcode_text(res_siem_sb.gcode.as_ref().unwrap());
+    assert!(
+        nc_siem_sb.contains("CYCLE977(103,0,1,14.,10.,0.05,0,0,0,0,0,1)"),
+        "Siemens internal slot missing CYCLE977(103,...):\n{nc_siem_sb}"
+    );
+    assert!(
+        nc_siem_sb.contains("CYCLE977(102,0,1,24.,10.,0.06,0,-6.,0,0,0,1)"),
+        "Siemens external boss must pass non-zero infeed depth _ID=-6.:\n{nc_siem_sb}"
+    );
+    certify_source(src, "siemens_828d_mill", "probe", true);
 }
 
 #[test]

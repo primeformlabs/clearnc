@@ -3268,7 +3268,7 @@ fn expand_expected_mill_events(
                             y: cy,
                             z: cz,
                         });
-                        cz = z_safe;
+                        cz = if is_siemens && is_internal { z_depth } else { z_safe };
                         out.push(MillReplayEvent::Rapid {
                             line: mv.source_line,
                             x: cx,
