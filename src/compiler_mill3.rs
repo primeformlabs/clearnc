@@ -66,6 +66,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
     let mut tools_used = Vec::new();
     let mut setups = Vec::new();
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
+    let mut published_datum_bounds: HashMap<String, (crate::motion::Mat3i, f64, f64, f64, f64)> = HashMap::new();
     let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
@@ -116,6 +117,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
         let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
         let mut setup_uses_g68 = false;
 
         // Track pocket->islands & island->pocket relationships in this setup so
@@ -140,6 +142,163 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Automatic pre-cut confirmation pause for Setup 2+ when cutting precedes
+        // `locate_datum` / `datum_pickup` (e.g. facing off a raw carrier tab before
+        // exposing datum slots/bores) and no explicit pause/reclamp precedes the first cut.
+        let is_subsequent_setup =
+            setup.index > 1 || setup.workholding.get("from_setup").is_some();
+        if is_subsequent_setup {
+            let mut saw_explicit_pause_before_cut = false;
+            let mut saw_cut_before_datum = false;
+            let mut first_later_datum_op: Option<&ExpandedOp> = None;
+            'scan_pre_cut: for st in &setup.steps {
+                for op in &st.ops {
+                    if !saw_cut_before_datum {
+                        if matches!(op.kind.as_str(), "locate_datum" | "datum_pickup") {
+                            break 'scan_pre_cut;
+                        }
+                        if matches!(
+                            op.kind.as_str(),
+                            "reclamp" | "clamp_swap" | "operator_stop" | "pause"
+                        ) {
+                            saw_explicit_pause_before_cut = true;
+                        } else if !matches!(op.kind.as_str(), "dwell" | "check_tool") {
+                            saw_cut_before_datum = true;
+                        }
+                    } else if matches!(op.kind.as_str(), "locate_datum" | "datum_pickup") {
+                        first_later_datum_op = Some(op);
+                        break 'scan_pre_cut;
+                    }
+                }
+            }
+            if saw_cut_before_datum && !saw_explicit_pause_before_cut {
+                if let Some(later_datum_op) = first_later_datum_op {
+                    let raw_flip = setup
+                        .workholding
+                        .get("flip")
+                        .and_then(EvalVal::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+                    let wh_type = setup
+                        .workholding
+                        .get("type")
+                        .and_then(EvalVal::as_str)
+                        .unwrap_or("");
+                    let (later_rot_kind, later_rot_datum) =
+                        match later_datum_op.fields.get("rotation") {
+                            Some(EvalVal::Call { name, kwargs, .. }) => (
+                                name.as_str(),
+                                kwargs
+                                    .get("datum")
+                                    .or_else(|| kwargs.get("datum_a"))
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or(""),
+                            ),
+                            Some(v) => (v.as_str().unwrap_or(""), ""),
+                            None => ("", ""),
+                        };
+                    let uses_fixed_jaw = later_rot_kind == "fixed_jaw";
+
+                    let flip_phrase = raw_flip.map(|f| {
+                        let clean = f.replace('_', " ").to_ascii_uppercase();
+                        if clean.starts_with("FLIP ") {
+                            clean
+                        } else {
+                            format!("FLIP {clean}")
+                        }
+                    });
+                    let seat_clause = if wh_type == "vise" || uses_fixed_jaw {
+                        if !later_rot_datum.is_empty() {
+                            format!(
+                                " in vise (seat {} flat against fixed jaw)",
+                                later_rot_datum
+                            )
+                        } else {
+                            " in vise (seat finished wall flat against fixed jaw)".to_string()
+                        }
+                    } else if !wh_type.is_empty() {
+                        format!(" in {}", wh_type.replace('_', " "))
+                    } else {
+                        String::new()
+                    };
+                    let step1_line = if let Some(fp) = flip_phrase {
+                        format!(
+                            "1. {fp} & clamp workpiece for Op {}{seat_clause}",
+                            setup.index
+                        )
+                    } else {
+                        format!(
+                            "1. Clamp workpiece for Op {}{seat_clause}",
+                            setup.index
+                        )
+                    };
+
+                    let (later_z_kind, later_z_kw) = match later_datum_op.fields.get("z") {
+                        Some(EvalVal::Call { name, kwargs, .. }) => (name.as_str(), Some(kwargs)),
+                        Some(v) => (v.as_str().unwrap_or(""), None),
+                        None => ("", None),
+                    };
+                    let later_uses_parallels = matches!(
+                        later_z_kind,
+                        "parallels" | "parallels_top" | "parallels_z" | "parallels_plus_height"
+                    ) || setup.workholding.get("parallels_top_z").is_some();
+                    let parallels_h = later_z_kw
+                        .and_then(|kw| {
+                            q_opt(kw.get("part_thickness"))
+                                .or_else(|| q_opt(kw.get("height")))
+                                .or_else(|| q_opt(kw.get("top_z")).map(f64::abs))
+                                .or_else(|| q_opt(kw.get("z")).map(f64::abs))
+                        })
+                        .or_else(|| q_opt(setup.datum.get("part_thickness")))
+                        .or_else(|| q_opt(setup.workholding.get("parallels_top_z")).map(f64::abs))
+                        .unwrap_or(0.0);
+                    let step2_line = if later_uses_parallels && parallels_h > 1e-3 {
+                        format!(
+                            "2. Set {setup_work_offset} Z0 BEFORE cutting: touch parallels top -> set {setup_work_offset} Z0 = parallels + {parallels_h:.3}mm"
+                        )
+                    } else {
+                        format!(
+                            "2. Set {setup_work_offset} Z0 BEFORE cutting (confirm Z0 = finished top face)"
+                        )
+                    };
+                    let step3_line = format!(
+                        "3. Rough-center {setup_work_offset} X0/Y0 on stock (precision XY pickup will pause after preliminary cut)"
+                    );
+                    let step4_line = format!(
+                        "4. Confirm {setup_work_offset} active and press Cycle Start to begin Step 1"
+                    );
+                    let pre_cut_checklist = vec![step1_line, step2_line, step3_line, step4_line];
+                    let pre_cut_reason = format!(
+                        "OP {} PRE-CUT SETUP: CLAMP & SET {} Z0 BEFORE STEP 1",
+                        setup.index, setup_work_offset
+                    );
+                    moves.push(Move {
+                        setup_title: setup.title.clone(),
+                        step_index: 0,
+                        step_title: format!("Op {} Pre-Cut Setup Confirmation", setup.index),
+                        op_kind: "setup_pre_cut_pause".into(),
+                        kind: "pause".into(),
+                        source_line: setup
+                            .steps
+                            .first()
+                            .and_then(|s| s.ops.first())
+                            .map(|o| o.span.line)
+                            .unwrap_or(0),
+                        meta: json!({
+                            "setup_pre_cut_pause": true,
+                            "work_offset": setup_work_offset,
+                            "reason": pre_cut_reason,
+                            "checklist": pre_cut_checklist,
+                        }),
+                        ..Default::default()
+                    });
+                    at_z_home = true;
+                    last_spindle_rpm = None;
+                    last_coolant = None;
                 }
             }
         }
@@ -430,12 +589,78 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| if !rot_datum.is_empty() { rot_datum.as_str() } else { "fixed_jaw" })
                         .to_string();
+                    let map_datum_bounds = |tag: &str| -> Option<(f64, f64, f64, f64)> {
+                        if tag.is_empty() {
+                            return None;
+                        }
+                        let &(src_rot, x0, x1, y0, y1) = published_datum_bounds.get(tag)?;
+                        let corners = [
+                            map_datum_pt(src_rot, x0, y0),
+                            map_datum_pt(src_rot, x1, y0),
+                            map_datum_pt(src_rot, x1, y1),
+                            map_datum_pt(src_rot, x0, y1),
+                        ];
+                        let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                        let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+                        let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                        let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+                        Some((min_x, max_x, min_y, max_y))
+                    };
+                    let slot_a_bounds = map_datum_bounds(&xy_datum);
+                    let slot_b_bounds = map_datum_bounds(&datum_b);
+
+                    let slot_w_each = xy_kw
+                        .and_then(|kw| q_opt(kw.get("slot_w")).or_else(|| q_opt(kw.get("width"))))
+                        .or_else(|| {
+                            if is_two_slots {
+                                slot_a_bounds
+                                    .or(slot_b_bounds)
+                                    .map(|(x0, x1, _, _)| (x1 - x0).abs())
+                                    .filter(|w| *w > 0.5)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(10.0);
                     let rect_w = xy_kw
                         .and_then(|kw| {
-                            q_opt(kw.get("w"))
-                                .or_else(|| q_opt(kw.get("width")))
-                                .or_else(|| q_opt(kw.get("x_span")))
-                                .or_else(|| q_opt(kw.get("slot_w")))
+                            if is_two_slots {
+                                q_opt(kw.get("x_span")).or_else(|| q_opt(kw.get("w")))
+                            } else {
+                                q_opt(kw.get("w"))
+                                    .or_else(|| q_opt(kw.get("width")))
+                                    .or_else(|| q_opt(kw.get("x_span")))
+                                    .or_else(|| q_opt(kw.get("slot_w")))
+                            }
+                        })
+                        .or_else(|| {
+                            if is_two_slots {
+                                match (slot_a_bounds, slot_b_bounds) {
+                                    (Some((ax0, ax1, _, _)), Some((bx0, bx1, _, _))) => {
+                                        let span = ax1.max(bx1) - ax0.min(bx0);
+                                        (span > 1.0).then_some(span)
+                                    }
+                                    _ => {
+                                        if let (Some(&(ra, ax, ay)), Some(&(rb, bx, by))) = (
+                                            published_datum_xy.get(&xy_datum),
+                                            published_datum_xy.get(&datum_b),
+                                        ) {
+                                            let pa = map_datum_pt(ra, ax, ay);
+                                            let pb = map_datum_pt(rb, bx, by);
+                                            let span = (pb.0 - pa.0).abs() + slot_w_each;
+                                            (span > 1.0).then_some(span)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else if is_x_web || matches!(xy_kind, "rect_web" | "rect_pocket") {
+                                slot_a_bounds
+                                    .map(|(x0, x1, _, _)| (x1 - x0).abs())
+                                    .filter(|w| *w > 1.0)
+                            } else {
+                                None
+                            }
                         })
                         .unwrap_or_else(|| {
                             if xy_kind == "slot_center" {
@@ -453,10 +678,17 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 .or_else(|| q_opt(kw.get("length")))
                                 .or_else(|| q_opt(kw.get("slot_len")))
                         })
+                        .or_else(|| {
+                            if is_two_slots || matches!(xy_kind, "rect_web" | "rect_pocket") {
+                                slot_a_bounds
+                                    .or(slot_b_bounds)
+                                    .map(|(_, _, y0, y1)| (y1 - y0).abs())
+                                    .filter(|h| *h > 1.0)
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or_else(|| if matches!(xy_kind, "slot_center" | "two_slots") { 40.0 } else { (sy * 0.5).max(20.0) });
-                    let slot_w_each = xy_kw
-                        .and_then(|kw| q_opt(kw.get("slot_w")).or_else(|| q_opt(kw.get("width"))))
-                        .unwrap_or(10.0);
                     let x_offset_mm = xy_kw
                         .and_then(|kw| q_opt(kw.get("x_offset")).or_else(|| q_opt(kw.get("x"))))
                         .unwrap_or_else(|| {
@@ -753,9 +985,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             "checklist": checklist,
                             "confirm_label": format!("Capture Position & Store {}", work_offset)
                         });
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: build_datum_meta(
@@ -771,114 +1012,123 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             ..base
                         });
                     } else if !use_probe {
-                        let mut checklist = Vec::new();
-                        if !manual_note.is_empty() {
-                            checklist.push(format!("1. {manual_note}"));
-                        } else if let Some(preset_line) = match manual_method.as_str() {
-                            "edge_finder" => Some(format!(
-                                "1. Edge-finder pickup on {work_offset} XY edges (add stylus radius) -> set {work_offset} X0/Y0"
-                            )),
-                            "vise_stop" => Some(format!(
-                                "1. Seat workpiece firmly against vise stop & fixed jaw -> confirm {work_offset} XY"
-                            )),
-                            "coaxial_indicator" => Some(format!(
-                                "1. Sweep {} with coaxial indicator (<= 0.01mm TIR) -> set {work_offset} X0/Y0",
-                                if from_datum.is_empty() { "datum bore/boss" } else { &from_datum }
-                            )),
-                            "parallel_z_touch" => Some(format!(
-                                "1. Seat workpiece flush on parallels & touch off {work_offset} Z0"
-                            )),
-                            "wiggler" => Some(format!(
-                                "1. Center wiggler on {work_offset} datum edge/center -> set {work_offset} X0/Y0"
-                            )),
-                            "zero_point_fixture" => Some(format!(
-                                "1. Lock workpiece into zero-point fixture receiver -> confirm {work_offset} active"
-                            )),
-                            _ => None,
-                        } {
-                            checklist.push(preset_line);
-                        } else if is_two_slots {
-                            checklist.push(format!(
-                                "1. Edge-finder inside {} & {} (tip radius cancels): touch outer X walls (verify span {:.2}mm + tip dia) -> midpoint = {} X0; touch both Y ends of {} (verify {:.2}mm + tip dia) -> midpoint = {} Y0",
-                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum },
-                                if datum_b.is_empty() { "SLOT_B" } else { &datum_b },
-                                rect_w,
-                                work_offset,
-                                if from_datum.is_empty() { "SLOT_A" } else { &from_datum },
-                                rect_h,
-                                work_offset
+                        let mut checklist: Vec<String> = Vec::new();
+                        let mut push_item = |text: String| {
+                            let idx = checklist.len() + 1;
+                            checklist.push(format!("{idx}. {text}"));
+                        };
+                        if is_two_slots {
+                            let slot_a = if from_datum.is_empty() { "SLOT_A" } else { &from_datum };
+                            let slot_b = if datum_b.is_empty() { "SLOT_B" } else { &datum_b };
+                            push_item(format!(
+                                "X0: Edge-finder outer X walls of {slot_a} & {slot_b} -> midpoint = {work_offset} X0 (check span + tip dia = {rect_w:.2}mm)"
+                            ));
+                            push_item(format!(
+                                "Y0: Edge-finder +Y & -Y ends of {slot_a} -> midpoint = {work_offset} Y0 (check span + tip dia = {rect_h:.2}mm)"
                             ));
                         } else if is_x_web {
-                            checklist.push(format!(
-                                "1. X0: edge-finder midpoint across full-depth Left & Right end walls ({}, W={:.2}mm) -> {} X0; Y0: touch fixed vise jaw ({}, shift {:+.2}mm) -> {} Y0",
-                                if from_datum.is_empty() { "END_WALLS" } else { &from_datum },
-                                rect_w,
-                                work_offset,
-                                y_datum,
-                                -y_offset_mm,
-                                work_offset
+                            let web_lbl = if from_datum.is_empty() { "END_WALLS" } else { &from_datum };
+                            push_item(format!(
+                                "X0: Edge-finder midpoint across Left & Right end walls ({web_lbl}, W={rect_w:.2}mm) -> {work_offset} X0"
+                            ));
+                            push_item(format!(
+                                "Y0: Touch fixed vise jaw ({y_datum}, shift {:+.2}mm) -> {work_offset} Y0",
+                                -y_offset_mm
                             ));
                         } else if is_end_wall {
-                            checklist.push(format!(
-                                "1. X0: edge-finder on full-depth {} end wall ({}, shift {:+.2}mm) -> {} X0; Y0: fixed vise jaw ({}, shift {:+.2}mm) -> {} Y0",
-                                end_side,
-                                if from_datum.is_empty() { "END_WALL" } else { &from_datum },
-                                -x_offset_mm,
-                                work_offset,
-                                y_datum,
-                                -y_offset_mm,
-                                work_offset
+                            let wall_lbl = if from_datum.is_empty() { "END_WALL" } else { &from_datum };
+                            push_item(format!(
+                                "X0: Edge-finder on {end_side} end wall ({wall_lbl}, shift {:+.2}mm) -> {work_offset} X0",
+                                -x_offset_mm
+                            ));
+                            push_item(format!(
+                                "Y0: Touch fixed vise jaw ({y_datum}, shift {:+.2}mm) -> {work_offset} Y0",
+                                -y_offset_mm
                             ));
                         } else if two_feature_mode {
-                            checklist.push(format!(
-                                "1. Pick up {} ({}) and {} ({}) centers -> set {} XY origin ({})",
+                            push_item(format!(
+                                "XY: Pick up {} ({}) & {} centers (span {:.2}mm) -> set {work_offset} XY ({origin_mode})",
                                 if from_datum.is_empty() { "Feature A" } else { &from_datum },
                                 xy_kind.replace('_', " "),
                                 if datum_b.is_empty() { "Feature B" } else { &datum_b },
-                                origin_mode,
-                                work_offset,
-                                origin_mode
+                                nom_span
+                            ));
+                        } else if let Some(preset_line) = match manual_method.as_str() {
+                            "edge_finder" => Some(format!(
+                                "Edge-finder pickup on {work_offset} XY edges (add stylus radius) -> set {work_offset} X0/Y0"
+                            )),
+                            "vise_stop" => Some(format!(
+                                "Seat workpiece firmly against vise stop & fixed jaw -> confirm {work_offset} XY"
+                            )),
+                            "coaxial_indicator" => Some(format!(
+                                "Sweep {} with coaxial indicator (<= 0.01mm TIR) -> set {work_offset} X0/Y0",
+                                if from_datum.is_empty() { "datum bore/boss" } else { &from_datum }
+                            )),
+                            "parallel_z_touch" => Some(format!(
+                                "Seat workpiece flush on parallels & touch off {work_offset} Z0"
+                            )),
+                            "wiggler" => Some(format!(
+                                "Center wiggler on {work_offset} datum edge/center -> set {work_offset} X0/Y0"
+                            )),
+                            "zero_point_fixture" => Some(format!(
+                                "Lock workpiece into zero-point fixture receiver -> confirm {work_offset} active"
+                            )),
+                            _ => None,
+                        } {
+                            push_item(preset_line);
+                        } else if !from_datum.is_empty() {
+                            push_item(format!(
+                                "Pick up {work_offset} XY origin via {} ({from_datum})",
+                                xy_kind.replace('_', " ")
                             ));
                         } else {
-                            checklist.push(format!(
-                                "1. Pick up {work_offset} XY origin via {} ({from_datum})",
+                            push_item(format!(
+                                "Pick up {work_offset} XY origin via {}",
                                 xy_kind.replace('_', " ")
                             ));
                         }
-                        let rot_line = match rot_kind {
+                        let rot_text = match rot_kind {
                             "edge_two_point" => format!(
-                                "2. Tram {} parallel to X-axis with dial test indicator (<= 0.01mm over {:.0}mm)",
+                                "Tram {} parallel to X-axis with dial test indicator (<= 0.01mm over {:.0}mm)",
                                 if rot_datum.is_empty() { "rear wall" } else { &rot_datum },
                                 edge_span
                             ),
                             "slot_angle" => format!(
-                                "2. Tram slot wall ({}) parallel to X-axis with dial test indicator",
+                                "Tram slot wall ({}) parallel to X-axis with dial test indicator",
                                 if rot_datum.is_empty() { "datum slot" } else { &rot_datum }
                             ),
                             "fixed_jaw" => format!(
-                                "2. Verify {} seated flat against fixed vise jaw (Z-rotation locked)",
+                                "Verify {} seated flat against fixed vise jaw (Z-rotation locked)",
                                 if rot_datum.is_empty() { "finished wall" } else { &rot_datum }
                             ),
-                            "dowel_pins" => "2. Verify workpiece seated flush on both subplate dowel pins (XY + θ locked)".to_string(),
-                            "soft_jaw_pocket" => "2. Verify workpiece seated flush inside machined soft-jaw pocket".to_string(),
+                            "dowel_pins" => "Verify workpiece seated flush on both subplate dowel pins (XY + angle locked)".to_string(),
+                            "soft_jaw_pocket" => "Verify workpiece seated flush inside machined soft-jaw pocket".to_string(),
                             "two_bores" | "two_bosses" | "two_features" => format!(
-                                "2. Indicate {} & {} (span {:.1}mm) to align X-axis angle",
+                                "Indicate {} & {} (span {:.1}mm) to align X-axis angle",
                                 if from_datum.is_empty() { "Feature A" } else { &from_datum },
                                 if datum_b.is_empty() { "Feature B" } else { &datum_b },
                                 nom_span
                             ),
-                            _ => "2. Axisymmetric part — verify concentric alignment".to_string(),
+                            _ => "Axisymmetric part - verify concentric alignment".to_string(),
                         };
-                        checklist.push(rot_line);
+                        push_item(rot_text);
                         if is_parallels_z && z_offset_mm > 1e-3 {
-                            checklist.push(format!(
-                                "3. Touch parallels top (under finished Op 1 face) -> set {work_offset} Z = -{z_offset_mm:.3}mm (so {work_offset} Z0 = exact finished top face, independent of raw carrier tab thickness)"
+                            push_item(format!(
+                                "Z0: Touch parallels top -> set {work_offset} Z = -{z_offset_mm:.3}mm ({work_offset} Z0 = parallels + {z_offset_mm:.3}mm finished top face)"
                             ));
                         } else {
-                            checklist.push(format!(
-                                "3. Set {work_offset} Z0 ({}) and verify {work_offset} active before Cycle Start",
+                            push_item(format!(
+                                "Set {work_offset} Z0 ({}) and verify {work_offset} active before Cycle Start",
                                 z_kind.replace('_', " ")
                             ));
+                        }
+                        drop(push_item);
+                        let trimmed_note = manual_note.trim();
+                        if !trimmed_note.is_empty()
+                            && !checklist.iter().any(|item| item.contains(trimmed_note))
+                        {
+                            let idx = checklist.len() + 1;
+                            checklist.push(format!("{idx}. NOTE: {trimmed_note}"));
                         }
                         let reason = format!(
                             "CONFIRM {} DATUM LOCATED BEFORE CUTTING OP {}",
@@ -892,9 +1142,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             "checklist": checklist,
                             "confirm_label": format!("Confirm {} Datum Set & Resume", work_offset)
                         });
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: build_datum_meta(
@@ -979,9 +1238,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             "confirm_label": cp_confirm
                         });
 
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: build_datum_meta(
@@ -1830,9 +2098,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             ),
                         ];
                         let reason = format!("GUIDED MACRO CAPTURE -> {work_offset} (G10 L2 P{p_num})");
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: json!({
@@ -1875,9 +2152,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             "CONFIRM {} DATUM PICKUP BEFORE CUTTING OP {}",
                             work_offset, setup.index
                         );
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: json!({
@@ -1912,9 +2198,18 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             "FLIP AND CLAMP FOR OP {} THEN CYCLE START TO AUTO-PROBE {}",
                             setup.index, work_offset
                         );
-                        moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                        moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
+                            }
+                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                            if last_spindle_rpm.is_some() {
+                                moves.push(Move { kind: "spindle".into(), spindle_dir: Some("stop".into()), ..base.clone() });
+                            }
+                        }
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                        at_z_home = true;
                         moves.push(Move {
                             kind: "pause".into(),
                             meta: json!({
@@ -2232,22 +2527,32 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                     }
                 }
                 if !pub_tags.is_empty() {
-                    let xy = if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
+                    let (xy, bounds_opt) = if let Some(EvalVal::LinePath { start, end }) = op.fields.get("path") {
                         let p1 = op.transform.apply_xy(start.0, start.1);
                         let p2 = op.transform.apply_xy(end.0, end.1);
-                        ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0)
+                        (
+                            ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0),
+                            Some((p1.0.min(p2.0), p1.0.max(p2.0), p1.1.min(p2.1), p1.1.max(p2.1))),
+                        )
                     } else {
-                        op.fields
+                        let cont_opt = op
+                            .fields
                             .get("boundary")
                             .or_else(|| op.fields.get("contour"))
                             .and_then(EvalVal::as_str)
-                            .and_then(|n| prog.contours.get(n))
+                            .and_then(|n| prog.contours.get(n));
+                        let cxy = cont_opt
                             .and_then(|c| contour_center_xy(c, &op.transform))
                             .or_else(|| resolve_op_points(op, prog).first().copied())
-                            .unwrap_or((0.0, 0.0))
+                            .unwrap_or((0.0, 0.0));
+                        let bnds = cont_opt.and_then(|c| contour_bounds_xy(c, &op.transform));
+                        (cxy, bnds)
                     };
                     for dtag in pub_tags {
-                        cur_setup_datums.insert(dtag, xy);
+                        cur_setup_datums.insert(dtag.clone(), xy);
+                        if let Some(b) = bounds_opt {
+                            cur_setup_datum_bounds.insert(dtag, b);
+                        }
                     }
                 }
 
@@ -3885,6 +4190,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
         for (k, (dx, dy)) in cur_setup_datums {
             published_datum_xy.insert(k, (cur_rot, dx, dy));
+        }
+        for (k, (x0, x1, y0, y1)) in cur_setup_datum_bounds {
+            published_datum_bounds.insert(k, (cur_rot, x0, x1, y0, y1));
         }
 
         setups.push(SetupMotion {
@@ -7338,6 +7646,43 @@ fn contour_center_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, 
     None
 }
 
+fn contour_bounds_xy(cont: &EvaluatedContour, tr: &Transform2D) -> Option<(f64, f64, f64, f64)> {
+    for it in &cont.items {
+        if it.kind == "rect" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            if let Some((w, h)) = tuple_xy(it.fields.get("size")) {
+                let hw = w.abs() * 0.5;
+                let hh = h.abs() * 0.5;
+                let pts = [
+                    tr.apply_xy(cx - hw, cy - hh),
+                    tr.apply_xy(cx + hw, cy - hh),
+                    tr.apply_xy(cx + hw, cy + hh),
+                    tr.apply_xy(cx - hw, cy + hh),
+                ];
+                let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                return Some((min_x, max_x, min_y, max_y));
+            }
+        } else if it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            if let Some(r) = q_opt(it.fields.get("dia"))
+                .map(|d| d.abs() * 0.5)
+                .or_else(|| q_opt(it.fields.get("rad")).map(f64::abs))
+            {
+                let (tx, ty) = tr.apply_xy(cx, cy);
+                return Some((tx - r, tx + r, ty - r, ty + r));
+            }
+        }
+    }
+    let poly: Vec<(f64, f64)> = contour_to_polygon(cont)?
+        .into_iter()
+        .map(|(x, y)| tr.apply_xy(x, y))
+        .collect();
+    polygon_bounds(&poly)
+}
+
 /// Parse polygon vertices when any vertex carries a non-zero bulge `(x, y, bulge)`.
 /// Returns `None` for ordinary unbulged polygons so existing paths stay untouched.
 fn extract_polygon_bulged(v: Option<&EvalVal>) -> Option<Vec<(f64, f64, f64)>> {
@@ -8286,5 +8631,204 @@ setup "Op 1" (axis: +Z) {
             flats_moves.iter().any(|m| m.meta.get("cad_event").and_then(|e| e.get("kind")).and_then(|k| k.as_str()) == Some("flat_cut")),
             "cylinder stock must keep flat_cut CAD events"
         );
+    }
+
+    #[test]
+    fn setup2_two_slots_edge_finder_checklist_precut_pause_and_no_post_m00_rapid_down() {
+        let src = r#"clearnc v1
+program "TwoSlots_Op2_Referencing" {
+  flavor: mill_3axis
+  units: metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (125mm, 104mm, 16mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 40mm, max_step_over: 75% }
+  tool em_12   { pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 28mm, center_cutting: true }
+  tool em_6    { pocket: 6, type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 16mm, reach: 20mm, center_cutting: true }
+}
+contour outer_profile { rect center: (0mm, 0mm), size: (114mm, 100mm), corner_rad: 10mm }
+contour left_slot     { rect center: (-45mm, 0mm), size: (9.05mm, 80mm), corner_rad: 4.525mm }
+contour right_slot    { rect center: (45mm, 0mm), size: (9.05mm, 80mm), corner_rad: 4.525mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -8mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  step "Face and slots" {
+    face_mill { tool: face_63, from_z: 0mm, to_z: -0.5mm, step_down: 0.5mm, step_over: 60%, speed: 480 rpm, feed: 320 mm/min, coolant: flood }
+    profile_outside { tool: em_12, contour: outer_profile, datum_tags: ["D_REAR_WALL"], z_top: -0.5mm, z_bottom: -7.0mm, step_down: 3.25mm, speed: 1850 rpm, feed: 440 mm/min, coolant: flood }
+    pocket { tool: em_6, boundary: left_slot, z_top: -0.5mm, z_bottom: -13.0mm, step_down: 2.5mm, step_over: 40%, entry: helix(dia: 2.4mm, ramp: 2deg), speed: 3600 rpm, feed: 360 mm/min, coolant: flood }
+    profile_inside { tool: em_6, contour: left_slot, datum_tag: "D_SLOT_L", z_top: -0.5mm, z_bottom: -13.0mm, step_down: 6.25mm, speed: 3600 rpm, feed: 420 mm/min, coolant: flood }
+    pocket { tool: em_6, boundary: right_slot, z_top: -0.5mm, z_bottom: -13.0mm, step_down: 2.5mm, step_over: 40%, entry: helix(dia: 2.4mm, ramp: 2deg), speed: 3600 rpm, feed: 360 mm/min, coolant: flood }
+    profile_inside { tool: em_6, contour: right_slot, datum_tag: "D_SLOT_R", z_top: -0.5mm, z_bottom: -13.0mm, step_down: 6.25mm, speed: 3600 rpm, feed: 420 mm/min, coolant: flood }
+  }
+}
+
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", parallels_top_z: -12mm, jaw_top_z: -7mm }
+  datum { work_offset: "G55", xy_from_datum: "D_SLOT_L", part_thickness: 12mm, x_zero: center, y_zero: center, z_zero: finished_top_face }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+  step "Deck 3.5mm carrier tab" {
+    face_mill { tool: face_63, from_z: 3.5mm, to_z: 0mm, step_down: 1.75mm, step_over: 60%, speed: 480 rpm, feed: 320 mm/min, coolant: flood }
+  }
+  step "Locate G55 via two thru-slots" {
+    locate_datum {
+      work_offset: "G55"
+      xy: two_slots(datum_a: "D_SLOT_L", datum_b: "D_SLOT_R", origin: midpoint, tol: 0.02mm)
+      rotation: fixed_jaw(datum: "D_REAR_WALL")
+      z: parallels(height: 12mm)
+      manual_method: edge_finder
+      manual_note: "Use small 4mm tip edge finder inside both slots."
+    }
+  }
+  step "Finish lower outer profile" {
+    profile_outside { tool: em_12, contour: outer_profile, z_top: 0mm, z_bottom: -6.0mm, step_down: 3.0mm, speed: 1850 rpm, feed: 440 mm/min, coolant: flood }
+  }
+}
+"#;
+        let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"));
+        assert!(res.ok, "compilation failed:\n{}", res.validation.format_human());
+        let sim = res.simulation.as_ref().expect("sim");
+        assert_eq!(sim.collision_count, 0, "unexpected collisions: {:?}", sim.collisions);
+
+        let op2_moves = &res.motion_plan.as_ref().expect("plan").setups[1].moves;
+
+        // 1. Automatic pre-cut Setup 2 confirmation pause at top of setup before Step 1
+        let first_mv = &op2_moves[0];
+        assert_eq!(first_mv.kind, "pause");
+        assert_eq!(first_mv.step_index, 0);
+        assert_eq!(first_mv.op_kind, "setup_pre_cut_pause");
+        assert_eq!(first_mv.meta["setup_pre_cut_pause"].as_bool(), Some(true));
+        let pre_cl: Vec<&str> = first_mv.meta["checklist"]
+            .as_array()
+            .expect("pre-cut checklist")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(pre_cl.len(), 4, "expected 4 pre-cut checklist items: {pre_cl:?}");
+        assert!(pre_cl[0].contains("FLIP 180DEG ABOUT X") && pre_cl[0].contains("fixed jaw"), "pre_cl[0]={}", pre_cl[0]);
+        assert!(pre_cl[1].contains("parallels + 12.000mm") && pre_cl[1].contains("G55 Z0"), "pre_cl[1]={}", pre_cl[1]);
+        assert!(pre_cl[2].contains("Rough-center G55 X0/Y0"), "pre_cl[2]={}", pre_cl[2]);
+        assert!(pre_cl[3].contains("Cycle Start"), "pre_cl[3]={}", pre_cl[3]);
+
+        // 2. locate_datum manual checklist does NOT short-circuit on manual_method: edge_finder or manual_note,
+        //    computes exact two_slots outer X span (99.05mm) and slot Y length (80.00mm), and keeps sequential numbering.
+        let loc_idx = op2_moves
+            .iter()
+            .position(|m| m.kind == "pause" && m.op_kind == "locate_datum")
+            .expect("locate_datum pause");
+        let loc_mv = &op2_moves[loc_idx];
+        assert!((loc_mv.meta["rect_w"].as_f64().unwrap() - 99.05).abs() < 1e-3, "rect_w={}", loc_mv.meta["rect_w"]);
+        assert!((loc_mv.meta["rect_h"].as_f64().unwrap() - 80.00).abs() < 1e-3, "rect_h={}", loc_mv.meta["rect_h"]);
+        let loc_cl: Vec<&str> = loc_mv.meta["checklist"]
+            .as_array()
+            .expect("locate_datum checklist")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(loc_cl.len(), 5, "expected X0 + Y0 + Rot + Z0 + NOTE checklist: {loc_cl:?}");
+        assert!(loc_cl[0].starts_with("1. X0:") && loc_cl[0].contains("D_SLOT_L") && loc_cl[0].contains("D_SLOT_R") && loc_cl[0].contains("99.05mm"), "loc_cl[0]={}", loc_cl[0]);
+        assert!(loc_cl[1].starts_with("2. Y0:") && loc_cl[1].contains("D_SLOT_L") && loc_cl[1].contains("80.00mm"), "loc_cl[1]={}", loc_cl[1]);
+        assert!(loc_cl[2].starts_with("3.") && loc_cl[2].contains("D_REAR_WALL") && loc_cl[2].contains("fixed vise jaw"), "loc_cl[2]={}", loc_cl[2]);
+        assert!(loc_cl[3].starts_with("4. Z0:") && loc_cl[3].contains("12.000mm"), "loc_cl[3]={}", loc_cl[3]);
+        assert!(loc_cl[4].starts_with("5. NOTE:") && loc_cl[4].contains("Use small 4mm tip edge finder"), "loc_cl[4]={}", loc_cl[4]);
+
+        // 3. ZERO stray rapid-down move between locate_datum pause and Step 3 tool_change
+        let next_tc_idx = op2_moves[loc_idx + 1..]
+            .iter()
+            .position(|m| m.kind == "tool_change")
+            .map(|off| loc_idx + 1 + off)
+            .expect("Step 3 tool_change after locate_datum");
+        let between = &op2_moves[loc_idx + 1..next_tc_idx];
+        assert!(
+            between.is_empty(),
+            "Expected NO moves (especially no stray rapid Z30.) between locate_datum pause and next tool_change, got: {:?}",
+            between.iter().map(|m| (&m.kind, m.z)).collect::<Vec<_>>()
+        );
+
+        let CompiledGcode::Setups(ref nc_map) = res.gcode.as_ref().unwrap() else {
+            panic!("expected setup map");
+        };
+        let op2_nc = &nc_map["setup_2"];
+        let after_loc_m00 = op2_nc
+            .split("M00 (CONFIRM G55 DATUM LOCATED BEFORE CUTTING OP 2)")
+            .nth(1)
+            .expect("locate_datum M00 line");
+        let before_t02 = after_loc_m00
+            .split("T02 M06")
+            .next()
+            .expect("T02 M06 after locate_datum M00");
+        assert!(
+            !before_t02.contains("G00 Z30."),
+            "Stray G00 Z30. rapid-down found between M00 and T02 M06:\n{before_t02}"
+        );
+    }
+
+    #[test]
+    fn setup2_no_precut_pause_when_locate_datum_is_first_and_x_web_edge_finder_structured() {
+        let src = r#"clearnc v1
+program "XWeb_FirstStep_Check" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6"
+}
+stock { form: block, size: (130mm, 80mm, 14mm) }
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 24mm, reach: 35mm, center_cutting: true }
+}
+contour outer_rect { rect center: (0mm, 0mm), size: (130mm, 80mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -8mm }
+  datum { work_offset: "G54", x_zero: center, y_zero: center, z_zero: top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Outer" {
+    profile_outside { tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -7mm, step_down: 3.5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+    profile_outside { tool: em10, contour: outer_rect, sides: x_ends, datum_tag: "D_X_ENDS", z_top: -7mm, z_bottom: -14mm, step_down: 3.5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+setup "Op 2" (axis: -Z) {
+  workholding { type: vise, from_setup: 1, flip: "180deg_about_x", parallels_top_z: -14mm, jaw_top_z: -8mm }
+  datum { work_offset: "G55", part_thickness: 14mm, x_zero: center, y_zero: center, z_zero: finished_top_face }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step "Locate First" {
+    locate_datum {
+      work_offset: "G55"
+      xy: x_web(datum: "D_X_ENDS", w: 130mm, y_wall: fixed_jaw, tol: 0.05mm)
+      rotation: fixed_jaw()
+      z: parallels(height: 14mm)
+      manual_method: edge_finder
+    }
+  }
+  step "Cut" {
+    profile_outside { tool: em10, contour: outer_rect, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#;
+        let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(false), Some("standard"));
+        assert!(res.ok, "compilation failed:\n{}", res.validation.format_human());
+        let op2_moves = &res.motion_plan.as_ref().unwrap().setups[1].moves;
+
+        // No auto pre-cut pause when locate_datum is already Step 1
+        assert!(
+            !op2_moves.iter().any(|m| m.op_kind == "setup_pre_cut_pause"),
+            "Should not emit setup_pre_cut_pause when locate_datum precedes all cuts"
+        );
+        // No spurious coolant/rapid/spindle emitted BEFORE Step 1 locate_datum pause
+        assert_eq!(op2_moves[0].kind, "pause");
+        assert_eq!(op2_moves[0].op_kind, "locate_datum");
+
+        // Structured x_web X0 + Y0 checklist preserved even with manual_method: edge_finder
+        let cl: Vec<&str> = op2_moves[0].meta["checklist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(cl.len(), 4, "expected X0 + Y0 + Rot + Z0 checklist: {cl:?}");
+        assert!(cl[0].starts_with("1. X0:") && cl[0].contains("130.00mm"), "cl[0]={}", cl[0]);
+        assert!(cl[1].starts_with("2. Y0:") && cl[1].contains("fixed vise jaw"), "cl[1]={}", cl[1]);
+        assert!(cl[2].starts_with("3."), "cl[2]={}", cl[2]);
+        assert!(cl[3].starts_with("4. Z0:") && cl[3].contains("14.000mm"), "cl[3]={}", cl[3]);
     }
 }
