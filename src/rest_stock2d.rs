@@ -1273,7 +1273,11 @@ pub fn plan_and_emit_rest_pocket(
             // order after nearest-neighbor sorting runs per-layer below!
             // (We'll sort per-layer right in the loop or via a quick helper.)
             let z_moves_start = moves.len();
-            let link_z = params.safe_link_z.max(params.z_top + params.clearance_z).min(params.retract_z);
+            let link_z = params
+                .safe_link_z
+                .max(params.clearance_z)
+                .max(params.z_top + params.clearance_z)
+                .min(params.retract_z);
 
             for (run_idx, run) in z_runs.iter().enumerate() {
                 let entry = run.entry_point();

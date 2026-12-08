@@ -1760,7 +1760,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     };
 
     let target_bot = z_bottom + leave_f;
-    let safe_link_z = (z_top + clearance_z).min(retract_z);
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
     let climb = cut_dir != "conventional";
     let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
     let climb_ccw = climb ^ (det < 0.0);

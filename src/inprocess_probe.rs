@@ -286,6 +286,7 @@ pub fn has_inline_probe(op: &ExpandedOp) -> bool {
         .or_else(|| op.fields.get("in_process_probe"));
     match raw {
         Some(EvalVal::Bool(b)) => *b,
+        Some(EvalVal::Qty(q)) if q.dimension == Dimension::Length => true,
         Some(EvalVal::Call { .. }) => true,
         _ => false,
     }
@@ -305,6 +306,15 @@ pub fn extract_inline_probe_config(op: &ExpandedOp) -> Option<Result<InlineProbe
     match raw {
         EvalVal::Bool(false) => None,
         EvalVal::Bool(true) => Some(Ok(InlineProbeConfig::default())),
+        EvalVal::Qty(q) if q.dimension == Dimension::Length => {
+            let tol_mm = q.value;
+            let max_adjust_mm = (tol_mm * 3.0).max(DEFAULT_MIN_MAX_ADJUST_MM);
+            Some(Ok(InlineProbeConfig {
+                tol_mm,
+                max_adjust_mm,
+                ..InlineProbeConfig::default()
+            }))
+        }
         EvalVal::Call { kwargs, args, .. } => {
             if !args.is_empty() {
                 return Some(Err(format!(
@@ -400,7 +410,7 @@ pub fn extract_inline_probe_config(op: &ExpandedOp) -> Option<Result<InlineProbe
             }))
         }
         _ => Some(Err(format!(
-            "'{field_name}' must be a boolean (`true`/`false`) or record (`{{ tol: 0.015mm, max_adjust: 0.05mm, recut: true }}`)."
+            "'{field_name}' must be a boolean (`true`/`false`), a length tolerance (`0.015mm`), or a record (`{{ tol: 0.015mm, max_adjust: 0.05mm, recut: true }}`)."
         ))),
     }
 }

@@ -1140,7 +1140,12 @@ fn check_mill_op_samples(
             continue;
         };
         let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + op.transform.dz;
-        let z_bottom = q_val(op.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(z_top - 5.0) + op.transform.dz;
+        let z_bottom = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+            .map(|zb| zb + op.transform.dz)
+            .or_else(|| {
+                q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs())
+            })
+            .unwrap_or(z_top - 5.0);
         let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
         let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
 
@@ -2326,7 +2331,13 @@ fn replay_mill3_gcode_gouges(
                             .iter()
                             .map(|o| {
                                 let zt = q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz;
-                                let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(zt - 5.0) + o.transform.dz;
+                                let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length])
+                                    .map(|z| z + o.transform.dz)
+                                    .or_else(|| {
+                                        q_val(o.fields.get("depth"), &[Dimension::Length])
+                                            .map(|d| zt - d.abs())
+                                    })
+                                    .unwrap_or(zt - 5.0);
                                 let lf = q_val(o.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
                                 zb + lf
                             })
@@ -3095,7 +3106,13 @@ fn replay_tilted_milling_gcode_gouges(
                                 .iter()
                                 .map(|o| {
                                     let zt = q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz;
-                                    let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(zt - 5.0) + o.transform.dz;
+                                    let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length])
+                                        .map(|z| z + o.transform.dz)
+                                        .or_else(|| {
+                                            q_val(o.fields.get("depth"), &[Dimension::Length])
+                                                .map(|d| zt - d.abs())
+                                        })
+                                        .unwrap_or(zt - 5.0);
                                     let lf = q_val(o.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
                                     zb + lf
                                 })

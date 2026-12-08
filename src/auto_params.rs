@@ -87,6 +87,7 @@ pub fn apply_milling_auto_params(
         .unwrap_or_else(|| if prog.flavor == "mill_turn" { 6000.0 } else { 12000.0 });
 
     // Immutable snapshots needed for geometric queries while mutating `prog.setups`.
+    let prog_snapshot = prog.clone();
     let flavor = prog.flavor.clone();
     let material = prog.material.clone();
     let tools = prog.tools.clone();
@@ -96,7 +97,8 @@ pub fn apply_milling_auto_params(
 
     let mut derived_ops: Vec<AutoDerivedOp> = Vec::new();
 
-    for setup in &mut prog.setups {
+    for (setup_idx, setup) in prog.setups.iter_mut().enumerate() {
+        let setup_snapshot = prog_snapshot.setups.get(setup_idx);
         let setup_max_rpm = q_val(setup.safety.get("max_spindle"), &[Dimension::SpindleSpeed])
             .unwrap_or(machine_max_rpm)
             .min(machine_max_rpm);
@@ -397,6 +399,13 @@ pub fn apply_milling_auto_params(
                 // -----------------------------------------------------------------
                 // 3. Radial step_over (computed before step_down for HEM coupling)
                 // -----------------------------------------------------------------
+                let pocket_strategy = if kind == "pocket" {
+                    crate::adaptive_mill::parse_pocket_strategy(op.fields.get("strategy"))
+                        .unwrap_or(crate::adaptive_mill::PocketStrategy::Auto)
+                } else {
+                    crate::adaptive_mill::PocketStrategy::Auto
+                };
+                let explicit_adaptive = pocket_strategy.is_explicit_low_ae();
                 let is_narrow_wh_troch_slot = kind == "pocket"
                     && env.work_hardening
                     && is_narrow_trochoidal_slot_eligible(op, &contours, tdia);
@@ -410,6 +419,33 @@ pub fn apply_milling_auto_params(
                 {
                     let mut pct = match kind.as_str() {
                         "face_mill" => 60.0,
+                        "pocket" if explicit_adaptive => {
+                            if let Some(cap_mm) = crate::adaptive_mill::max_engagement_to_ae_mm(
+                                op.fields.get("max_engagement"),
+                                tdia,
+                            ) {
+                                ((cap_mm / tdia) * 100.0).clamp(5.0, 35.0)
+                            } else if matches!(
+                                pocket_strategy,
+                                crate::adaptive_mill::PocketStrategy::Hem
+                                    | crate::adaptive_mill::PocketStrategy::Trochoidal
+                            ) {
+                                if env.work_hardening {
+                                    10.0
+                                } else if mech.name.contains("Steel") || mech.name.contains("Iron")
+                                {
+                                    15.0
+                                } else {
+                                    18.0
+                                }
+                            } else if env.work_hardening {
+                                12.0
+                            } else if mech.name.contains("Steel") || mech.name.contains("Iron") {
+                                15.0
+                            } else {
+                                20.0
+                            }
+                        }
                         "pocket" if is_narrow_wh_troch_slot => 10.0,
                         "pocket" => {
                             if env.work_hardening
@@ -454,7 +490,12 @@ pub fn apply_milling_auto_params(
                         "step_over".into(),
                         EvalVal::Qty(Quantity::new(pct_r, Dimension::Percent)),
                     );
-                    let reason = if is_narrow_wh_troch_slot {
+                    let reason = if explicit_adaptive {
+                        format!(
+                            "{pct_r:.0}% D low-engagement adaptive/HEM radial stepover in {}",
+                            mech.name
+                        )
+                    } else if is_narrow_wh_troch_slot {
                         format!(
                             "10% D HEM trochoidal peel for narrow work-hardening {} slot",
                             mech.name
@@ -525,15 +566,13 @@ pub fn apply_milling_auto_params(
                 // -----------------------------------------------------------------
                 // 5. Effective radial engagement `ae_mm` (exact parity with process_health)
                 // -----------------------------------------------------------------
-                let troch_peel_ae = if is_narrow_wh_troch_slot {
-                    let so_mm = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
-                        Some(q) if q.dimension == Dimension::Percent => {
-                            (tdia * q.value.clamp(10.0, 90.0) / 100.0).max(0.1)
-                        }
-                        Some(q) if q.dimension == Dimension::Length => q.value.max(0.1),
-                        _ => (tdia * 0.50).max(0.1),
-                    };
-                    Some(so_mm.min(tdia * 0.25).max(0.1))
+                let troch_peel_ae = if kind == "pocket" {
+                    crate::adaptive_mill::effective_pocket_ae_mm(
+                        &prog_snapshot,
+                        setup_snapshot,
+                        op,
+                        tdia,
+                    )
                 } else {
                     None
                 };
@@ -728,7 +767,11 @@ pub fn apply_milling_auto_params(
                     let flute_len = q_val(tool_map.get("flute_len"), &[Dimension::Length])
                         .unwrap_or(tdia * 2.0);
 
-                    let is_low_ae_hem = troch_peel_ae.is_some_and(|ae| ae <= tdia * 0.18)
+                    let hem_ae_thresh =
+                        tdia * if explicit_adaptive { 0.25 } else { 0.20 } + 1e-6;
+                    let is_pocket_low_ae_hem =
+                        troch_peel_ae.is_some_and(|ae| ae <= hem_ae_thresh);
+                    let is_low_ae_hem = is_pocket_low_ae_hem
                         || prior_inside_ae.is_some_and(|ae| ae <= tdia * 0.15);
 
                     if is_low_ae_hem {
@@ -775,6 +818,7 @@ pub fn apply_milling_auto_params(
                     }
                     if env.work_hardening
                         && matches!(kind.as_str(), "pocket" | "slot")
+                        && ae_mm > tdia * 0.22
                         && stickout_ld >= 3.5
                     {
                         ap_max = ap_max.min(tdia * 0.14);
@@ -805,8 +849,8 @@ pub fn apply_milling_auto_params(
                         } else {
                             ap_max
                         }
-                    } else if troch_peel_ae.is_some_and(|ae| ae <= tdia * 0.18) {
-                        // 10% D HEM blind slot: ~1.0xD for external flood, up to 1.5xD for TSC
+                    } else if is_pocket_low_ae_hem {
+                        // Low-ae adaptive / HEM pocket: ~1.0xD for external flood, up to 1.5xD for TSC
                         let hem_target = if is_tsc { tdia * 1.5 } else { tdia * 1.0 };
                         let base = hem_target.clamp(ap_min, ap_max);
                         if let Some(span) = cut_span_z {
@@ -919,7 +963,7 @@ pub fn apply_milling_auto_params(
                             "full-flute finish skim ({:.0}%D) on post-pocket wall stock",
                             (ap_out / tdia) * 100.0
                         )
-                    } else if troch_peel_ae.is_some_and(|ae| ae <= tdia * 0.18) {
+                    } else if is_pocket_low_ae_hem {
                         format!(
                             "HEM coupled ap ({:.2}xD) at low radial engagement in {}",
                             ap_out / tdia,
@@ -1095,7 +1139,11 @@ pub fn apply_milling_auto_params(
                         .get("spec")
                         .or_else(|| tool_map.get("spec"))
                         .and_then(EvalVal::as_str)
-                        .and_then(parse_iso_metric_pitch)
+                        .and_then(|s| {
+                            crate::thread_mill::parse_thread_mill_spec(s)
+                                .map(|sp| sp.pitch_mm)
+                                .or_else(|| parse_iso_metric_pitch(s))
+                        })
                         .unwrap_or(1.25);
                     if !op.fields.contains_key("passes") {
                         let base_passes: f64 = if env.work_hardening || mech.name.contains("Alloy") {
@@ -1147,7 +1195,12 @@ pub fn apply_milling_auto_params(
                     if let Some(cn) = contour_name {
                         let zt = q_val(op.fields.get("z_top"), &[Dimension::Length])
                             .unwrap_or(cur_top_z);
-                        if let Some(zb) = q_val(op.fields.get("z_bottom"), &[Dimension::Length]) {
+                        let zb_opt = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                            .or_else(|| {
+                                q_val(op.fields.get("depth"), &[Dimension::Length])
+                                    .map(|d| zt - d.abs())
+                            });
+                        if let Some(zb) = zb_opt {
                             prior_pockets.insert(
                                 (wp_key.clone(), cn),
                                 PriorPocketState {

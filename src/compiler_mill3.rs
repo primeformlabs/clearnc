@@ -2782,14 +2782,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let tdia = q_or(tool.get("dia"), 10.0);
                             let tr = tdia / 2.0;
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
-                            let z_bottom = q_or(op.fields.get("z_bottom"), -10.0);
+                            let z_bottom = q_opt(op.fields.get("z_bottom"))
+                                .or_else(|| q_opt(op.fields.get("depth")).map(|d| z_top - d.abs()))
+                                .unwrap_or(-10.0);
                             let step_down = q_or(op.fields.get("step_down"), 3.0).max(0.1);
                             let step_over_pct = q_or(op.fields.get("step_over"), 50.0).clamp(10.0, 90.0);
                             let step_over_mm = (tdia * step_over_pct / 100.0).max(0.1);
                             let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
                             let leave_f = q_or(op.fields.get("leave_floor"), 0.0);
                             let plunge_feed = (feed * 3.5).round() / 10.0;
-                            let safe_link_z = (z_top + clearance_z).min(retract_z);
+                            let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
                             let eff_inset = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
                             let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
                             // Full-slot engagement derating for opening passes (innermost clearing ring,
@@ -3051,7 +3053,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         let rest_safe_link_z = if setup_has_clamps {
                                             retract_z
                                         } else {
-                                            safe_link_z
+                                            safe_link_z.max(clearance_z)
                                         };
                                         let candidates = crate::rest_stock2d::RestCandidateLayers {
                                             wall_layers,
@@ -4253,7 +4255,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             (zf, zf - (sz + 0.5), sz + 0.5, ins, if ins { -(tip_r + 0.5) } else { tip_r + 0.5 }, 0.0)
                         } else {
                             let zt = q_or(op.fields.get("z_top"), 0.0);
-                            let zb = q_or(op.fields.get("z_bottom"), -10.0);
+                            let zb = q_opt(op.fields.get("z_bottom"))
+                                .or_else(|| q_opt(op.fields.get("depth")).map(|d| zt - d.abs()))
+                                .unwrap_or(-10.0);
                             let sd = q_or(op.fields.get("step_down"), 5.0).max(0.1);
                             let lw = q_or(op.fields.get("leave_wall"), 0.0);
                             let ins = op.kind == "profile_inside";
@@ -4485,7 +4489,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             let safe_link_z = if setup_has_clamps {
                                 retract_z
                             } else {
-                                (z_top + clearance_z).min(retract_z)
+                                (z_top + clearance_z).max(clearance_z).min(retract_z)
                             };
                             let mut z_cur = z_top;
                             let mut z_pass_idx = 0usize;
@@ -5076,7 +5080,9 @@ fn emit_level_rough_or_surface_finish(
     let tdia = q_or(tool.get("dia"), 10.0).max(0.5);
     let tr = tdia * 0.5;
     let z_top = q_or(op.fields.get("z_top"), 0.0);
-    let z_bottom = q_or(op.fields.get("z_bottom"), -5.0);
+    let z_bottom = q_opt(op.fields.get("z_bottom"))
+        .or_else(|| q_opt(op.fields.get("depth")).map(|d| z_top - d.abs()))
+        .unwrap_or(-5.0);
     let leave_s = q_or(op.fields.get("leave_stock"), 0.0);
     let leave_w = q_or(op.fields.get("leave_wall"), leave_s);
     let leave_f = q_or(op.fields.get("leave_floor"), leave_s);
@@ -5113,7 +5119,7 @@ fn emit_level_rough_or_surface_finish(
     };
 
     let plunge_feed = (feed * 4.0).round() / 10.0;
-    let safe_link_z = (z_top + clearance_z).min(retract_z);
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
     let entry_strategy = parse_entry_strategy(op, tdia);
 
     let bname = op
