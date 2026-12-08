@@ -186,11 +186,13 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_outside" => Some(&[
             "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
+            "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
+            "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "slot" => Some(&[
@@ -8399,6 +8401,21 @@ fn validate_mill3(
                 ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
                 }
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                    if let Some(hr_val) = op.fields.get("helix_ramp") {
+                        if hr_val.as_bool().is_none() {
+                            report.add_error(
+                                "CNC-VAL",
+                                "invalid_helix_ramp",
+                                format!("{} field 'helix_ramp' must be a boolean (true or false).", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use `helix_ramp: true` or `helix_ramp: false`."),
+                            );
+                        }
+                    }
+                }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, jaw_top_z, parallels_top_z, s_title, st_title, report);
                 }
@@ -10289,6 +10306,21 @@ fn validate_mill5(
                     "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
                 ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
+                }
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                    if let Some(hr_val) = op.fields.get("helix_ramp") {
+                        if hr_val.as_bool().is_none() {
+                            report.add_error(
+                                "CNC-VAL",
+                                "invalid_helix_ramp",
+                                format!("{} field 'helix_ramp' must be a boolean (true or false).", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use `helix_ramp: true` or `helix_ramp: false`."),
+                            );
+                        }
+                    }
                 }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, None, None, s_title, st_title, report);

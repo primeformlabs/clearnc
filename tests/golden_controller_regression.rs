@@ -33,16 +33,16 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after stock-aware 2D rest machining (eliminates straight-wall air-cutting on
-        // main_pocket rest_pocket with tangential R1.95 lead-in/out arcs, audited: 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xe982fbdc26f32f9f, 915),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xf085d0171322844d, 919),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x942da2008f03ec2e, 930),
-        // Updated after PR #31 A/C trunnion rotary home fix (`G00 A0. B0. C0.` -> `G00 A0. C0.`,
-        // same line counts 630/631, audited: 0 collisions / 0 gouges).
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xbbf85ce69514dcba, 630),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xcfc64ea9d7800063, 631),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x82ba945e3a7f6b48, 474),
+        // Updated after continuous helical profiling on multi-depth closed profiles + midpoint-of-longest-edge
+        // edge_break entry (-12 lines each: 915->903, 919->907, 930->918; audited: 0 collisions / 0 gouges).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xf53552605a3ff150, 903),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x20b329fc16e99e98, 907),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0xc8ee7f67e0fe4a55, 918),
+        // Updated after midpoint-of-longest-straight-edge entry on top_cavity edge_break (+1 split-edge line
+        // eliminating corner plunge witness mark: 630->631, 631->632, 474->475; audited: 0 collisions / 0 gouges).
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xe36d79cbe562c8ed, 631),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x6c25d1f7ee103da8, 632),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x1561e897b5c5cf4b, 475),
         // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
         // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),

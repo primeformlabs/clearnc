@@ -186,7 +186,11 @@ setup "Op 1" (axis: +Z) {
     // Bug 6: Multi-pass radial roughing on oversized outer profile (9.35mm corner stock in SUS304 -> >= 3 radial passes!)
     let rough_passes_z1 = moves
         .iter()
-        .filter(|m| m.op_kind == "profile_outside" && m.kind == "linear" && m.z == Some(-3.75))
+        .filter(|m| {
+            m.op_kind == "profile_outside"
+                && m.kind == "linear"
+                && m.z.is_some_and(|z| z >= -3.75 - 1e-4 && z < -0.5 - 1e-4)
+        })
         .count();
     assert!(
         rough_passes_z1 >= 12,
