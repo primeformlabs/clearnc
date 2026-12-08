@@ -923,7 +923,7 @@ fn emit_safe_retract_transfer(
         y: Some(to.1),
         ..base.clone()
     });
-    let z_app = (z_cur + clearance_z).min(safe_link_z);
+    let z_app = crate::cycle_opt::live_z_cleared_approach(z_cur, clearance_z, safe_link_z);
     if (safe_link_z - z_app).abs() > 0.05 {
         moves.push(Move {
             kind: "rapid".into(),
@@ -1904,6 +1904,20 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         keep: eff_inset,
     };
 
+    let adaptive_moves_start = moves.len();
+    let stamp_adaptive_rough = |ms: &mut [Move]| {
+        for mv in ms {
+            if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                let mut obj = match std::mem::take(&mut mv.meta) {
+                    serde_json::Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                obj.insert("adaptive_rough".into(), json!(true));
+                mv.meta = serde_json::Value::Object(obj);
+            }
+        }
+    };
+
     // =========================================================================
     // PATH 1: OPEN-POCKET OUTSIDE-IN ENTRY & PROGRESSIVE PEELING
     // =========================================================================
@@ -1935,6 +1949,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
                 base,
                 moves,
             ) {
+                stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
                 return true;
             }
         }
@@ -1973,6 +1988,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
             base,
             moves,
         );
+        stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
         return true;
     }
 
@@ -2013,6 +2029,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         base,
         moves,
     );
+    stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
     true
 }
 
@@ -2245,7 +2262,7 @@ fn compile_open_pocket_levels(
         });
         moves.push(Move {
             kind: "rapid".into(),
-            z: Some((z_cur + clearance_z).min(retract_z)),
+            z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)),
             ..base.clone()
         });
         let mut air_drop = Move {
@@ -2444,12 +2461,12 @@ fn compile_narrow_slot_trochoidal_levels(
                 opened_r = hr;
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
             }
         } else if pilot_clears_tool || !use_helix {
             moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-            moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
         }
 
@@ -2678,7 +2695,7 @@ fn compile_general_adaptive_levels(
                 hr
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(center_xy.0), y: Some(center_xy.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 0.0
             };
@@ -2797,7 +2814,7 @@ fn compile_general_adaptive_levels(
                         opened_r = hr;
                     } else {
                         moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                         moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                     }
                 } else if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
@@ -2814,7 +2831,7 @@ fn compile_general_adaptive_levels(
                     );
                 } else {
                     moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 }
 
@@ -3162,7 +3179,7 @@ fn compile_general_adaptive_levels(
                 hr
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(z_cur + clearance_z), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 0.0
             };

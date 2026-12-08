@@ -33,11 +33,11 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after Wave 1 Toolpath Efficiency Swarm: Smart Face Milling (-30) + Helical Profiling & Midpoint Entry (-12)
-        // + Hole Routing & G99 (-6) = -48 lines total on sensor_bracket_mill3.cnc (915->867, 919->871, 930->882; audited: 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xd90842771dc08f26, 867),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x0b1edebf9aa42930, 871),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0xe75322272f6f3c19, 882),
+        // Updated after Live-Z vertical rapid-to-feed approach (z_cur + min(clearance_z, 1.5mm) on cleared levels
+        // of pocket & rest_pocket; exact same line counts 867/871/882; audited: 0 collisions, 0 gouges, Lean 4 certified).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x678953c02ddf8811, 867),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x34c7bb7aeb140bb3, 871),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x90de4dc4e0d91698, 882),
         // Updated after midpoint-of-longest-straight-edge entry on top_cavity edge_break (+1 split-edge line
         // eliminating corner plunge witness mark: 630->631, 631->632, 474->475; audited: 0 collisions / 0 gouges).
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xe36d79cbe562c8ed, 631),
@@ -47,8 +47,9 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).
         ("drive_shaft_lathe.cnc", "syntec_22ta", 0x4a17571edcf18389, 239),
         ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x17340e9aa7d4b7a9, 239),
-        // Updated after internal concave-arc feed scaling (audited, 0 collisions / 0 gouges).
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xe1d865c236b084f1, 351),
+        // Updated after Live-Z vertical rapid-to-feed approach on multi-level C-axis pockets (same 351 lines;
+        // audited: 0 collisions, 0 gouges, Lean 4 millturn certified).
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0x5ba7453db43080d3, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");

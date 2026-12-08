@@ -36,6 +36,7 @@ enum SiemensMcallCycle {
         sdis: f64,
         dp: f64,
         peck: f64,
+        chip_break: bool,
     },
     Cycle84 {
         rtp: f64,
@@ -931,12 +932,15 @@ fn replay_and_verify_mill_setup(
                             .or_else(|| parse_cycle_arg_f64(cargs, 5).map(|fdep| (rfp - fdep).abs()))
                             .unwrap_or(3.0)
                             .max(0.5);
+                        let chip_break = parse_cycle_arg_f64(cargs, 11)
+                            .is_some_and(|v| v.round() as i32 == 0);
                         active_siemens_mcall = Some(SiemensMcallCycle::Cycle83 {
                             rtp,
                             rfp,
                             sdis,
                             dp,
                             peck,
+                            chip_break,
                         });
                     }
                     "CYCLE84" => {
@@ -1874,9 +1878,17 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
-        // ISO Canned Drilling / Peck Cycles (G81, G82, G83)
-        if pl.has_g(81) || pl.has_g(82) || pl.has_g(83) {
-            let cyc_g = if pl.has_g(83) { 83 } else if pl.has_g(82) { 82 } else { 81 };
+        // ISO Canned Drilling / Peck Cycles (G81, G82, G83, G73)
+        if pl.has_g(81) || pl.has_g(82) || pl.has_g(83) || pl.has_g(73) {
+            let cyc_g = if pl.has_g(83) {
+                83
+            } else if pl.has_g(73) {
+                73
+            } else if pl.has_g(82) {
+                82
+            } else {
+                81
+            };
             in_canned_cycle = true;
             if g05_active {
                 issues.push(GcodeVerifyIssue {
@@ -1944,15 +1956,15 @@ fn replay_and_verify_mill_setup(
                 });
             }
             let peck_q = pl.q.unwrap_or(0.0);
-            if cyc_g == 83 && peck_q <= 0.0 {
+            if matches!(cyc_g, 73 | 83) && peck_q <= 0.0 {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,
                     rule: "gcode_unsafe_modal_state".into(),
                     program_key: program_key.into(),
                     gcode_line: line_no,
-                    message: "Peck drilling cycle G83 requires a strictly positive Q peck increment.".into(),
-                    hint: Some("Provide positive Q<peck_mm> in G83.".into()),
+                    message: format!("Peck drilling cycle G{cyc_g} requires a strictly positive Q peck increment."),
+                    hint: Some(format!("Provide positive Q<peck_mm> in G{cyc_g}.")),
                     setup_index: Some(setup_idx),
                     source_line: None,
                 });
@@ -1984,13 +1996,18 @@ fn replay_and_verify_mill_setup(
                 source_line: line_no,
                 ..Default::default()
             });
-            if cyc_g == 83 {
+            if matches!(cyc_g, 73 | 83) {
                 let peck = peck_q.max(0.5);
                 let mut z_cur = r_plane;
                 while z_cur > tz + 1e-6 {
                     let z_next = (z_cur - peck).max(tz);
+                    let retract_step_z = if cyc_g == 73 && z_next > tz + 1e-6 {
+                        (z_next + 0.5).min(r_plane)
+                    } else {
+                        r_plane
+                    };
                     events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: z_next });
-                    events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                    events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: retract_step_z });
                     sim_moves.push(Move {
                         kind: "linear".into(),
                         x: Some(tx),
@@ -2009,7 +2026,7 @@ fn replay_and_verify_mill_setup(
                         kind: "rapid".into(),
                         x: Some(tx),
                         y: Some(ty),
-                        z: Some(r_plane),
+                        z: Some(retract_step_z),
                         tool_name: active_tool_name.clone(),
                         setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
                         step_index: cur_step_index,
@@ -2105,12 +2122,17 @@ fn replay_and_verify_mill_setup(
                     source_line: line_no,
                     ..Default::default()
                 });
-                if cyc_g == 83 {
+                if matches!(cyc_g, 73 | 83) {
                     let mut z_cur = r_plane;
                     while z_cur > tz + 1e-6 {
                         let z_next = (z_cur - peck).max(tz);
+                        let retract_step_z = if cyc_g == 73 && z_next > tz + 1e-6 {
+                            (z_next + 0.5).min(r_plane)
+                        } else {
+                            r_plane
+                        };
                         events.push(MillReplayEvent::Linear { line: line_no, x: tx, y: ty, z: z_next });
-                        events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: r_plane });
+                        events.push(MillReplayEvent::Rapid { line: line_no, x: tx, y: ty, z: retract_step_z });
                         sim_moves.push(Move {
                             kind: "linear".into(),
                             x: Some(tx),
@@ -2129,7 +2151,7 @@ fn replay_and_verify_mill_setup(
                             kind: "rapid".into(),
                             x: Some(tx),
                             y: Some(ty),
-                            z: Some(r_plane),
+                            z: Some(retract_step_z),
                             tool_name: active_tool_name.clone(),
                             setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
                             step_index: cur_step_index,
@@ -2430,7 +2452,7 @@ fn replay_and_verify_mill_setup(
                             });
                             cur_z = rtp;
                         }
-                        SiemensMcallCycle::Cycle83 { rtp, rfp, sdis, dp, peck } => {
+                        SiemensMcallCycle::Cycle83 { rtp, rfp, sdis, dp, peck, chip_break } => {
                             if feed.unwrap_or(0.0) <= 0.0 {
                                 issues.push(GcodeVerifyIssue {
                                     code: "CNC-GC02".into(),
@@ -2462,8 +2484,13 @@ fn replay_and_verify_mill_setup(
                             let mut z_cur = r_plane;
                             while z_cur > dp + 1e-6 {
                                 let z_next = (z_cur - peck).max(dp);
+                                let retract_step_z = if chip_break && z_next > dp + 1e-6 {
+                                    (z_next + 0.5).min(r_plane)
+                                } else {
+                                    r_plane
+                                };
                                 events.push(MillReplayEvent::Linear { line: line_no, x: next_x, y: next_y, z: z_next });
-                                events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: r_plane });
+                                events.push(MillReplayEvent::Rapid { line: line_no, x: next_x, y: next_y, z: retract_step_z });
                                 sim_moves.push(Move {
                                     kind: "linear".into(),
                                     x: Some(next_x),
@@ -2482,7 +2509,7 @@ fn replay_and_verify_mill_setup(
                                     kind: "rapid".into(),
                                     x: Some(next_x),
                                     y: Some(next_y),
-                                    z: Some(r_plane),
+                                    z: Some(retract_step_z),
                                     tool_name: active_tool_name.clone(),
                                     setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
                                     step_index: cur_step_index,
@@ -3492,12 +3519,18 @@ fn expand_expected_mill_events(
                 let siemens_high = mv.meta["next_hop_obstructed"].as_bool() == Some(true);
                 let z_bot = mv.z.unwrap_or(-10.0);
                 let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
+                let chip_break = crate::cycle_opt::peck_mode_from_move(mv) == crate::cycle_opt::PeckMode::ChipBreak;
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                 let mut z_cur = r_plane;
                 while z_cur > z_bot + 1e-6 {
                     let z_next = (z_cur - peck).max(z_bot);
+                    let retract_step_z = if chip_break && z_next > z_bot + 1e-6 {
+                        (z_next + 0.5).min(r_plane)
+                    } else {
+                        r_plane
+                    };
                     out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_next });
-                    out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
+                    out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: retract_step_z });
                     z_cur = z_next;
                 }
                 cz = if is_siemens {

@@ -318,6 +318,10 @@ pub struct MachineKinematics {
 pub struct MachineOptions {
     pub emit_g52_reset: bool,
     pub prestage_next_tool: bool,
+    /// True when the machine has a double-arm / side-mount swing-arm ATC capable of
+    /// concurrent next-tool pre-staging (`T{next}` right after `T{cur} M06`).
+    #[serde(default)]
+    pub has_double_arm_atc: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smoothing_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -385,6 +389,7 @@ impl Default for MachineOptions {
         Self {
             emit_g52_reset: false,
             prestage_next_tool: false,
+            has_double_arm_atc: false,
             smoothing_on: None,
             smoothing_off: None,
             tsc_on_mcode: None,
@@ -460,6 +465,12 @@ impl MachineProfile {
         } else {
             &self.file_extension
         }
+    }
+
+    /// Whether this machine has a double-arm / side-mount ATC capable of pre-staging
+    /// the next tool (`T{next}`) concurrently during cutting.
+    pub fn has_double_arm_atc(&self) -> bool {
+        self.options.has_double_arm_atc || self.options.prestage_next_tool
     }
 
     /// Rated spindle power (kW) for cutting-load and spindle-power verification.
