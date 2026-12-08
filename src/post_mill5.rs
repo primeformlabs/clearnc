@@ -573,6 +573,15 @@ pub fn post_mill5_with_tooling_map(
                 modal.reset();
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                if is_siemens {
+                    lines.push(format!("; AUTO: {}", comment(&body)));
+                } else {
+                    lines.push(format!("(AUTO: {})", comment(&body)));
+                }
+            }
+
             match mv.kind.as_str() {
                 "tool_change" => {
                     let tn = mv.tool_name.as_deref().unwrap_or("tool");

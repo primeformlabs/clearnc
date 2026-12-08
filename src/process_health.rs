@@ -109,6 +109,8 @@ pub struct ProcessHealthOp {
     pub flutes: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nose_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_derived: Vec<crate::auto_params::AutoDerivedField>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1230,6 +1232,7 @@ fn evaluate_lathe_op(
         tool_dia_mm: Some(round2(ref_dia)),
         flutes: None,
         nose_rad_mm: Some(round2(nose_rad)),
+        auto_derived: Vec::new(),
     })
 }
 
@@ -1922,6 +1925,7 @@ fn evaluate_milling_op(
         tool_dia_mm: Some(round2(tdia)),
         flutes: Some(flutes),
         nose_rad_mm: None,
+        auto_derived: Vec::new(),
     })
 }
 
@@ -2493,6 +2497,26 @@ pub(crate) fn mill_peck_window_for(
     let fam = MaterialFamily::from_mechanics_name(mech.name);
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
     fam.mill_peck_window(tdia_mm, sub, is_tsc)
+}
+
+pub(crate) fn mill_hole_fpr_window_for(
+    material: &str,
+    op_kind: &str,
+    tdia_mm: f64,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, tdia_mm)
+}
+
+pub(crate) fn mill_ap_window_for(
+    material: &str,
+    op_kind: &str,
+    tdia_mm: f64,
+) -> (f64, f64) {
+    let mech = turning_geom::material_mechanics(material);
+    let fam = MaterialFamily::from_mechanics_name(mech.name);
+    fam.mill_ap_window(op_kind, tdia_mm)
 }
 
 /// Computes `(effective_pass_ae_mm, raw_corner_overhang_mm)` for `profile_outside` against raw stock.

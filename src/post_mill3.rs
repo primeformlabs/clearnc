@@ -908,6 +908,15 @@ pub fn post_mill3_with_options(
                 modal.reset();
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(if is_siemens {
+                    format!("; AUTO: {}", comment(&body))
+                } else {
+                    format!("(AUTO: {})", comment(&body))
+                });
+            }
+
             // Siemens native MCALL hole grouping: arm MCALL CYCLE81/83/84 before the hole XY rapid
             if emit_siemens_native
                 && mv.kind == "rapid"
