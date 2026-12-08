@@ -2533,10 +2533,17 @@ export class ClearNCStudioElement extends HTMLElement {
           gouges: this._lastGouges,
           diagnostics: this._lastDiagnostics,
         });
-        if (this._pendingVisualizerJump && this._pendingVisualizerJump.type === 'step') {
-          const { setupIndex, stepIndex } = this._pendingVisualizerJump;
+        if (this._pendingVisualizerJump) {
+          const pending = this._pendingVisualizerJump;
           this._pendingVisualizerJump = null;
-          this.visualizer.jumpToStep(setupIndex, stepIndex);
+          if (pending.type === 'step') {
+            this.visualizer.jumpToStep(pending.setupIndex, pending.stepIndex);
+          } else if (pending.type === 'ref_axis') {
+            this.visualizer.focusReferencingAxis(pending.setupIndex, pending.axis, {
+              expandCard: true,
+              animateCamera: true,
+            });
+          }
         }
       }
     } else if (tabName === 'timeline') {
@@ -2697,12 +2704,26 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     const totalCycleS = this.lastCompile?.estimated_cycle_seconds || 0;
+    const simSetups = this.lastSimulation?.setups || [];
+
+    const refAxisShort = (ax) => {
+      const k = String(ax || '').toLowerCase();
+      if (k === 'rot') return 'θ';
+      if (k === 'z') return 'Z0';
+      if (k === 'x') return 'X0';
+      if (k === 'y') return 'Y0';
+      return k ? `${k.toUpperCase()}0` : 'REF';
+    };
 
     this.timelineListEl.innerHTML = setups
       .map((su, sIdx) => {
         const setupIndex = su.index || sIdx + 1;
         const mSetup = motionSetups.find((m) => m.index === setupIndex);
-        const workOffset = mSetup?.work_offset || `G${53 + setupIndex}`;
+        const simSetup = simSetups.find((s) => s.setup_index === setupIndex) || simSetups[sIdx] || null;
+        const refPlan = simSetup?.referencing && Array.isArray(simSetup.referencing.axes) && simSetup.referencing.axes.length > 0
+          ? simSetup.referencing
+          : null;
+        const workOffset = refPlan?.work_offset || mSetup?.work_offset || `G${53 + setupIndex}`;
         const orient = su.orientation || mSetup?.orientation || '';
         const timing = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
 
@@ -2777,6 +2798,25 @@ export class ClearNCStudioElement extends HTMLElement {
             ? `<span class="setup-pill setup-duration" title="Estimated setup cycle time">${formatCycleTime(timing.setupTotalS)}</span>`
             : '';
 
+        const refChipsHtml = refPlan
+          ? `
+            <div class="setup-ref-bar" role="group" aria-label="Setup referencing summary">
+              <button type="button" class="setup-ref-wo" data-ref-setup="${setupIndex}" data-ref-axis="" title="Inspect ${escapeHtml(workOffset)} setup referencing in 3D">
+                ${escapeHtml(workOffset)}${refPlan.has_preliminary_cut ? ' · 2-Phase' : ''}
+              </button>
+              ${refPlan.axes
+                .map((ax) => {
+                  const axKey = String(ax.axis || '').toLowerCase();
+                  const shortAx = refAxisShort(axKey);
+                  const chipTxt = ax.chip || ax.label || shortAx;
+                  const tip = `${ax.label || shortAx}: ${ax.summary || chipTxt} — Click to focus in Visualizer`;
+                  return `<button type="button" class="setup-ref-chip axis-${escapeHtml(axKey)}" data-ref-setup="${setupIndex}" data-ref-axis="${escapeHtml(axKey)}" title="${escapeHtml(tip)}"><span class="setup-ref-chip-k">${escapeHtml(shortAx)}:</span> ${escapeHtml(chipTxt)}</button>`;
+                })
+                .join('')}
+            </div>
+          `
+          : '';
+
         return `
           <div class="setup-group">
             <div class="setup-header" data-setup-line="${su.line || 1}">
@@ -2787,11 +2827,35 @@ export class ClearNCStudioElement extends HTMLElement {
                 <span class="setup-pill">${escapeHtml(workOffset)}</span>
               </div>
             </div>
+            ${refChipsHtml}
             <div class="step-cards">${stepsHtml}</div>
           </div>
         `;
       })
       .join('');
+
+    // Wire click events on setup referencing summary chips
+    this.timelineListEl.querySelectorAll('[data-ref-setup]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const setupIndex = Number(btn.dataset.refSetup);
+        const axis = btn.dataset.refAxis || null;
+        if (!Number.isFinite(setupIndex)) return;
+        if (this._layout === 'code') {
+          this._layout = 'both';
+          this._applyLayout({ save: true });
+        }
+        this._pendingVisualizerJump = { type: 'ref_axis', setupIndex, axis };
+        this._switchTab('visualize');
+        if (this._pendingVisualizerJump?.type === 'ref_axis' && this.visualizer) {
+          this._pendingVisualizerJump = null;
+          this.visualizer.focusReferencingAxis(setupIndex, axis, {
+            expandCard: true,
+            animateCamera: true,
+          });
+        }
+      });
+    });
 
     // Wire click events on step cards
     this.timelineListEl.querySelectorAll('.step-card').forEach((card) => {

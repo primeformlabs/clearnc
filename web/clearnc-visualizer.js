@@ -1594,7 +1594,12 @@ export class ClearNCVisualizer {
     this.showToolpaths = true;
     this.showRapids = true;
     this.showStockGhost = true;
+    this.showDatums = true;
     this.showProfiles = true;
+    this._focusedRefAxis = null;
+    this._refChecklistOpen = false;
+    this._refCardPhaseKey = '';
+    this._camAnim = null;
     this.hoveredProfileName = null;
     this._hitProfilePolys = [];
     this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
@@ -1707,6 +1712,7 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
+            <button type="button" class="viz-btn active" data-toggle="datums" data-el="datums-toggle-btn" title="Toggle 3D/2D work-offset &amp; setup referencing overlays">Datums</button>
             <button type="button" class="viz-btn active" data-toggle="profiles" data-el="profiles-toggle-btn" style="display:none;" title="Toggle declared program profile and contour outlines">Profiles</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
@@ -1737,10 +1743,13 @@ export class ClearNCVisualizer {
           </div>
 
           <div class="viz-handoff-card" data-el="handoff-card" style="display:none;">
-            <button type="button" class="viz-handoff-hdr" data-el="handoff-hdr">
-              <span data-el="handoff-title">DATUM PICKUP</span>
-              <span data-el="handoff-caret">&#9662;</span>
-            </button>
+            <div class="viz-handoff-hdr" data-el="handoff-hdr" role="button" tabindex="0">
+              <span class="viz-handoff-title-wrap" data-el="handoff-title">DATUM PICKUP</span>
+              <span class="viz-handoff-hdr-right">
+                <button type="button" class="viz-ref-reset-pill" data-ref-reset="1" style="display:none;" title="Show all referencing axes">All</button>
+                <span data-el="handoff-caret">&#9662;</span>
+              </span>
+            </div>
             <div class="viz-handoff-body" data-el="handoff-body"></div>
           </div>
 
@@ -1818,6 +1827,7 @@ export class ClearNCVisualizer {
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.gougePillEl = q('[data-el="gouge-pill"]');
     this.diagToggleBtnEl = q('[data-el="diag-toggle-btn"]');
+    this.datumsToggleBtnEl = q('[data-el="datums-toggle-btn"]');
     this.profilesToggleBtnEl = q('[data-el="profiles-toggle-btn"]');
     this.profileLegendEl = q('[data-el="profile-legend"]');
     this.diagTooltipEl = q('[data-el="diag-tooltip"]');
@@ -1825,6 +1835,7 @@ export class ClearNCVisualizer {
     this.handoffHdrEl = q('[data-el="handoff-hdr"]');
     this.handoffTitleEl = q('[data-el="handoff-title"]');
     this.handoffCaretEl = q('[data-el="handoff-caret"]');
+    this.handoffResetBtnEl = q('[data-ref-reset="1"]');
     this.handoffBodyEl = q('[data-el="handoff-body"]');
     this.cpPanelEl = q('[data-el="cp-panel"]');
     this.cpBadgeEl = q('[data-el="cp-badge"]');
@@ -2062,6 +2073,9 @@ export class ClearNCVisualizer {
         } else if (key === 'stock') {
           this.showStockGhost = !this.showStockGhost;
           btn.classList.toggle('active', this.showStockGhost);
+        } else if (key === 'datums') {
+          this.showDatums = !this.showDatums;
+          btn.classList.toggle('active', this.showDatums);
         } else if (key === 'profiles') {
           this.showProfiles = !this.showProfiles;
           btn.classList.toggle('active', this.showProfiles);
@@ -2160,9 +2174,80 @@ export class ClearNCVisualizer {
       this.onGougeClick(next);
     });
 
-    this.handoffHdrEl.addEventListener('click', () => {
+    this.handoffHdrEl.addEventListener('click', (e) => {
+      if (e.target.closest('[data-ref-reset]')) return;
       const collapsed = this.handoffCardEl.classList.toggle('collapsed');
       this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
+    });
+    this.handoffHdrEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const collapsed = this.handoffCardEl.classList.toggle('collapsed');
+        this.handoffCaretEl.innerHTML = collapsed ? '&#9656;' : '&#9662;';
+      }
+    });
+    this.handoffResetBtnEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._focusedRefAxis = null;
+      this._camAnim = null;
+      this._syncReferencingCardState();
+      this.render();
+    });
+    this.handoffBodyEl.addEventListener('click', (e) => {
+      const phaseBtn = e.target.closest('[data-ref-phase]');
+      if (phaseBtn) {
+        e.stopPropagation();
+        const setup = this._activeSetup();
+        const ref = setup?.referencing;
+        const total = setup?.segments?.length || 0;
+        if (!ref) return;
+        this.pause();
+        const which = phaseBtn.dataset.refPhase;
+        const targetPos = which === 'before'
+          ? 0
+          : clamp(Number(ref.locate_at_segment ?? total), 0, total);
+        this.playPos = targetPos;
+        if (this.playPos <= 0.01) this._confirmedCheckpoints.clear();
+        this.scrubberEl.value = String(Math.floor(this.playPos));
+        this._pendingNextSetupIdx = -1;
+        this._dismissedCheckpointSegIdx = -1;
+        this._glFixtureKey = '';
+        this._syncCheckpointPanel();
+        this._notifyCurrentStep();
+        this._syncReferencingCardState();
+        this.render();
+        return;
+      }
+
+      const axisBtn = e.target.closest('[data-ref-axis]');
+      if (axisBtn) {
+        e.stopPropagation();
+        const ax = axisBtn.dataset.refAxis;
+        if (!ax) return;
+        const nextFocus = this._focusedRefAxis === ax ? null : ax;
+        this._focusedRefAxis = nextFocus;
+        if (nextFocus) {
+          this.showDatums = true;
+          this.datumsToggleBtnEl?.classList.add('active');
+          this._animateCameraForRefAxis(nextFocus);
+        } else {
+          this._camAnim = null;
+        }
+        this._syncReferencingCardState();
+        this.render();
+        return;
+      }
+
+      const clBtn = e.target.closest('[data-ref-checklist-toggle]');
+      if (clBtn) {
+        e.stopPropagation();
+        this._refChecklistOpen = !this._refChecklistOpen;
+        const wrap = clBtn.closest('.viz-ref-checklist');
+        wrap?.classList.toggle('open', this._refChecklistOpen);
+        const caret = clBtn.querySelector('[data-ref-cl-caret]');
+        if (caret) caret.innerHTML = this._refChecklistOpen ? '&#9662;' : '&#9656;';
+        return;
+      }
     });
 
     // Pointer interaction on top overlay canvas
@@ -2191,6 +2276,7 @@ export class ClearNCVisualizer {
         return;
       }
       this._dragging = true;
+      this._camAnim = null;
       this._dragStartX = e.clientX;
       this._dragStartY = e.clientY;
       this._dragMoved = false;
@@ -2305,6 +2391,7 @@ export class ClearNCVisualizer {
 
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
+      this._camAnim = null;
       const rect = this.canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
@@ -2561,6 +2648,10 @@ export class ClearNCVisualizer {
     this.focusedGouge = null;
     this.focusedDiagnostic = null;
     this.hoveredDiagnostic = null;
+    this._camAnim = null;
+    if (!preservePosition) {
+      this._focusedRefAxis = null;
+    }
     this._hideDiagTooltip();
     this._syncDiagnosticToggle();
     this._carveCacheKey = '';
@@ -2616,6 +2707,7 @@ export class ClearNCVisualizer {
   }
 
   setCameraPreset(preset, { silent = false } = {}) {
+    this._camAnim = null;
     const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
     const isIntegrex = this._activeSetup()?.mill5?.kinematics === 'integrex_mill_turn_bc';
     if (is2DLathe) {
@@ -2659,10 +2751,78 @@ export class ClearNCVisualizer {
     this._activeCheckpointSegIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
     this._pendingNextSetupIdx = -1;
+    this._focusedRefAxis = null;
+    this._camAnim = null;
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
     this.render();
+  }
+
+  focusReferencingAxis(setupNumber, axis = null, { expandCard = true, animateCamera = true } = {}) {
+    if (!this.simulation?.setups) return;
+    const idx = this.simulation.setups.findIndex((s) => s.setup_index === setupNumber);
+    if (idx !== -1 && idx !== this.setupIdx) {
+      this.setupIdx = idx;
+      this._carveCacheKey = '';
+      this._glMeshKey = '';
+      this._glFixtureKey = '';
+      this._confirmedCheckpoints.clear();
+      this._activeCheckpointSegIdx = -1;
+      this._dismissedCheckpointSegIdx = -1;
+      this._pendingNextSetupIdx = -1;
+      const total = this._activeSetup()?.segments?.length || 0;
+      this.playPos = total;
+    }
+    const setup = this._activeSetup();
+    if (!setup) return;
+
+    const ref = setup.referencing || null;
+    const axObj = axis && ref?.axes ? ref.axes.find((a) => a.axis === axis) : null;
+    const total = setup.segments?.length || 0;
+    if (
+      axObj &&
+      ref?.has_preliminary_cut &&
+      ref?.locate_at_segment != null &&
+      axObj.active_from_segment > 0 &&
+      Math.floor(this.playPos) < axObj.active_from_segment
+    ) {
+      this.pause();
+      this.playPos = clamp(Number(ref.locate_at_segment), 0, total);
+      this._glFixtureKey = '';
+    }
+
+    this.showDatums = true;
+    this.datumsToggleBtnEl?.classList.add('active');
+    this._focusedRefAxis = axObj ? axObj.axis : null;
+
+    if (expandCard && this.handoffCardEl) {
+      this.handoffCardEl.classList.remove('collapsed');
+      if (this.handoffCaretEl) this.handoffCaretEl.innerHTML = '&#9662;';
+    }
+
+    this._updateChrome();
+    if (animateCamera && this._focusedRefAxis) {
+      this._animateCameraForRefAxis(this._focusedRefAxis);
+    }
+    this.render();
+  }
+
+  _animateCameraForRefAxis(axis) {
+    const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+    if (is2DLathe) return;
+    if (axis === 'x' || axis === 'y') {
+      // Top-down XY inspection angle
+      this._camAnim = { targetYaw: 0, targetPitch: 1.50, targetZoom: 1.04, targetPanX: 0, targetPanY: 0 };
+    } else if (axis === 'z') {
+      // Front-right side elevation for Z parallels / top height
+      this._camAnim = { targetYaw: -0.46, targetPitch: 0.22, targetZoom: 1.04, targetPanX: 0, targetPanY: 0 };
+    } else if (axis === 'rot') {
+      // Rear-isometric looking cleanly at the +Y fixed-jaw edge
+      this._camAnim = { targetYaw: -2.48, targetPitch: 0.50, targetZoom: 1.04, targetPanX: 0, targetPanY: 0 };
+    } else {
+      this._camAnim = { targetYaw: -0.66, targetPitch: 0.58, targetZoom: 1.0, targetPanX: 0, targetPanY: 0 };
+    }
   }
 
   jumpToStep(setupNumber, stepNumber) {
@@ -3339,6 +3499,38 @@ export class ClearNCVisualizer {
         }
       }
 
+      // Smooth camera transition for Click-to-Focus referencing axes
+      if (this._camAnim && this.hostEl.offsetParent !== null) {
+        const a = this._camAnim;
+        const t = 1 - Math.exp(-dt * 11.5);
+        const dYaw = ((a.targetYaw - this.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+        const dPitch = a.targetPitch - this.pitch;
+        const dZoom = a.targetZoom - this.millZoom;
+        const dPanX = a.targetPanX - this.millPanX;
+        const dPanY = a.targetPanY - this.millPanY;
+        if (
+          Math.abs(dYaw) < 0.002 &&
+          Math.abs(dPitch) < 0.002 &&
+          Math.abs(dZoom) < 0.002 &&
+          Math.abs(dPanX) < 0.5 &&
+          Math.abs(dPanY) < 0.5
+        ) {
+          this.yaw = a.targetYaw;
+          this.pitch = a.targetPitch;
+          this.millZoom = a.targetZoom;
+          this.millPanX = a.targetPanX;
+          this.millPanY = a.targetPanY;
+          this._camAnim = null;
+        } else {
+          this.yaw += dYaw * t;
+          this.pitch += dPitch * t;
+          this.millZoom += dZoom * t;
+          this.millPanX += dPanX * t;
+          this.millPanY += dPanY * t;
+        }
+        needsDraw = true;
+      }
+
       const hasLocDiags = this.showDiagnostics && (this.diagnostics || []).some((d) => d && d.location);
       if (!needsDraw && ((this.simulation?.collision_count > 0) || (this.gouges && this.gouges.length > 0) || hasLocDiags) && this.hostEl.offsetParent !== null) {
         needsDraw = true;
@@ -3443,6 +3635,8 @@ export class ClearNCVisualizer {
           this._activeCheckpointSegIdx = -1;
           this._dismissedCheckpointSegIdx = -1;
           this._pendingNextSetupIdx = -1;
+          this._focusedRefAxis = null;
+          this._camAnim = null;
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
           this.render();
@@ -3527,9 +3721,198 @@ export class ClearNCVisualizer {
       }
     }
 
-    // Datum Pickup Handoff Card (shown on multi-setup ops with M.handoff)
+    // Setup Referencing Card (4-axis card when setup.referencing is present; graceful fallback to mill.handoff)
+    this._renderReferencingCard(setup, colls);
+
+    this._syncCheckpointPanel();
+  }
+
+  _refAxisMeta(axis, isDark = this.theme === 'dark') {
+    const key = String(axis || '').toLowerCase();
+    if (key === 'rot') {
+      return {
+        short: 'θ',
+        color: isDark ? '#34d399' : '#059669',
+        glow: isDark ? 'rgba(16, 185, 129, 0.34)' : 'rgba(5, 150, 105, 0.28)',
+      };
+    }
+    if (key === 'z') {
+      return {
+        short: 'Z0',
+        color: isDark ? '#22d3ee' : '#0891b2',
+        glow: isDark ? 'rgba(34, 211, 238, 0.34)' : 'rgba(8, 145, 178, 0.28)',
+      };
+    }
+    if (key === 'x') {
+      return {
+        short: 'X0',
+        color: isDark ? '#fbbf24' : '#d97706',
+        glow: isDark ? 'rgba(245, 158, 11, 0.34)' : 'rgba(217, 119, 6, 0.28)',
+      };
+    }
+    if (key === 'y') {
+      return {
+        short: 'Y0',
+        color: isDark ? '#c084fc' : '#7c3aed',
+        glow: isDark ? 'rgba(168, 85, 247, 0.34)' : 'rgba(124, 58, 237, 0.28)',
+      };
+    }
+    return {
+      short: key ? `${key.toUpperCase()}0` : 'REF',
+      color: isDark ? '#f472b6' : '#db2777',
+      glow: isDark ? 'rgba(236, 72, 153, 0.34)' : 'rgba(219, 39, 119, 0.28)',
+    };
+  }
+
+  _refPickupLabel(mode) {
+    switch (mode) {
+      case 'setup_datum': return 'Setup Datum';
+      case 'manual': return 'Manual M00';
+      case 'guided_macro': return 'Guided Macro';
+      case 'probe': return 'Auto Probe';
+      case 'fixture': return 'Fixture';
+      default: return mode ? String(mode).replace(/_/g, ' ') : 'Referencing';
+    }
+  }
+
+  _refOwnerLabel(owner) {
+    switch (owner) {
+      case 'operator': return 'Operator';
+      case 'fixture': return 'Fixture';
+      case 'guided_macro': return 'Macro';
+      case 'machine_probe': return 'Probe';
+      case 'machine': return 'Machine';
+      default: return owner ? String(owner).replace(/_/g, ' ') : '';
+    }
+  }
+
+  _refPhaseLabel(phase) {
+    switch (phase) {
+      case 'pre_cut': return 'Pre-Cut';
+      case 'post_cut': return 'Post-Cut';
+      case 'both': return 'Pre+Verify';
+      default: return '';
+    }
+  }
+
+  _renderReferencingCard(setup, colls = []) {
+    if (!this.handoffCardEl) return;
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const ref = setup?.referencing || null;
     const handoff = setup?.mill?.handoff || null;
-    if (handoff && this.handoffCardEl) {
+
+    if (ref && Array.isArray(ref.axes) && ref.axes.length > 0) {
+      if (this._focusedRefAxis && !ref.axes.some((a) => a.axis === this._focusedRefAxis)) {
+        this._focusedRefAxis = null;
+      }
+      const mode = ref.pickup_mode || 'setup_datum';
+      const isProbe = mode === 'probe';
+      const isGuided = mode === 'guided_macro';
+      const isManual = mode === 'manual';
+      const wo = ref.work_offset || setup?.mill?.work_offset || `G${53 + (setup?.setup_index || 1)}`;
+      const has2Phase = Boolean(ref.has_preliminary_cut && ref.locate_at_segment != null);
+
+      this.handoffCardEl.style.display = 'block';
+      this.handoffCardEl.classList.add('is-ref-card');
+      this.handoffCardEl.classList.toggle('mode-probe', isProbe);
+      this.handoffCardEl.classList.toggle('mode-guided', isGuided);
+      this.handoffCardEl.classList.toggle('mode-manual', isManual);
+      this.handoffCardEl.classList.toggle('mode-datum', !isProbe && !isGuided && !isManual);
+      this.handoffCardEl.classList.toggle('has-crash', colls.length > 0);
+
+      const twoPhaseBadge = ref.has_preliminary_cut
+        ? `<span class="viz-ref-hdr-pill is-2phase" title="${esc(ref.preliminary_cut_label || 'Preliminary facing cut before XY datum pickup')}">2-Phase</span>`
+        : '';
+      this.handoffTitleEl.innerHTML = `
+        <span class="viz-ref-wo-pill">${esc(wo)}</span>
+        <span class="viz-ref-mode-pill">${esc(this._refPickupLabel(mode))}</span>
+        ${twoPhaseBadge}
+      `;
+
+      let html = '';
+
+      if (has2Phase) {
+        const preLabel = ref.preliminary_cut_label
+          ? `1. Before Facing`
+          : '1. Before Facing';
+        const preTitle = ref.preliminary_cut_label
+          ? `Jump to start (before ${ref.preliminary_cut_label})`
+          : 'Jump to segment 0 (raw stock / carrier tab intact)';
+        const postTitle = `Jump to segment ${ref.locate_at_segment} (after facing — precision XY pickup)`;
+        html += `
+          <div class="viz-ref-phase-bar" role="group" aria-label="Referencing Phase">
+            <button type="button" class="viz-ref-phase-btn" data-ref-phase="before" title="${esc(preTitle)}">${esc(preLabel)}</button>
+            <button type="button" class="viz-ref-phase-btn" data-ref-phase="after" title="${esc(postTitle)}">2. After Facing</button>
+          </div>
+        `;
+        if (ref.pre_cut_xy_note) {
+          html += `<div class="viz-ref-precut-note" data-el="ref-precut-note" style="display:none;">${esc(ref.pre_cut_xy_note)}</div>`;
+        }
+      }
+
+      html += `<div class="viz-ref-axes">`;
+      for (const ax of ref.axes) {
+        const axKey = String(ax.axis || '').toLowerCase();
+        const meta = this._refAxisMeta(axKey);
+        const ownerLabel = this._refOwnerLabel(ax.owner);
+        const phaseLabel = ref.has_preliminary_cut ? this._refPhaseLabel(ax.phase) : '';
+        const mathParts = [];
+        if (ax.formula) mathParts.push(ax.formula);
+        if (ax.check_note) {
+          mathParts.push(ax.check_note);
+        } else if (Number.isFinite(ax.check_span_mm)) {
+          const tolStr = Number.isFinite(ax.check_tol_mm) ? ` ±${ax.check_tol_mm}` : '';
+          mathParts.push(`Check ${Number(ax.check_span_mm).toFixed(3)} mm${tolStr}`);
+        }
+        const mathLine = mathParts.join(' · ');
+
+        html += `
+          <button type="button" class="viz-ref-row axis-${esc(axKey)}" data-ref-axis="${esc(axKey)}" data-ref-phase-tag="${esc(ax.phase || 'pre_cut')}" data-ref-active-from="${Number(ax.active_from_segment || 0)}" title="Click to isolate ${esc(ax.label || meta.short)} in viewport">
+            <div class="viz-ref-row-top">
+              <span class="viz-ref-axis-pill axis-${esc(axKey)}">${esc(meta.short)}</span>
+              <span class="viz-ref-axis-name">${esc(ax.chip || ax.label || meta.short)}</span>
+              <span class="viz-ref-row-tags">
+                ${phaseLabel ? `<span class="viz-ref-tag is-phase-${esc(ax.phase || 'pre_cut')}">${esc(phaseLabel)}</span>` : ''}
+                ${ownerLabel ? `<span class="viz-ref-tag is-owner">${esc(ownerLabel)}</span>` : ''}
+              </span>
+            </div>
+            ${ax.summary ? `<div class="viz-ref-row-summary">${esc(ax.summary)}</div>` : ''}
+            ${mathLine ? `<div class="viz-ref-row-math">${esc(mathLine)}</div>` : ''}
+          </button>
+        `;
+      }
+      html += `</div>`;
+
+      // Expandable Checklist drawer if legacy mill.handoff checklist exists
+      const clLines = handoff
+        ? (Array.isArray(handoff.checklist) && handoff.checklist.length > 0
+            ? handoff.checklist
+            : [handoff.flip_note, handoff.manual_note].filter(Boolean))
+        : [];
+      if (clLines.length > 0) {
+        html += `
+          <div class="viz-ref-checklist ${this._refChecklistOpen ? 'open' : ''}">
+            <button type="button" class="viz-ref-checklist-hdr" data-ref-checklist-toggle="1">
+              <span>Operator Checklist (${clLines.length})</span>
+              <span data-ref-cl-caret>${this._refChecklistOpen ? '&#9662;' : '&#9656;'}</span>
+            </button>
+            <div class="viz-ref-checklist-body">
+              <ol class="viz-handoff-list">${clLines.map((l) => `<li>${esc(String(l).replace(/^\d+\.\s*/, ''))}</li>`).join('')}</ol>
+            </div>
+          </div>
+        `;
+      }
+
+      this.handoffBodyEl.innerHTML = html;
+      this._refCardPhaseKey = '';
+      this._syncReferencingCardState();
+      return;
+    }
+
+    // Graceful fallback: legacy mill.handoff card when setup.referencing is absent
+    this.handoffCardEl.classList.remove('is-ref-card', 'mode-datum');
+    if (this.handoffResetBtnEl) this.handoffResetBtnEl.style.display = 'none';
+    if (handoff) {
       const isProbe = handoff.mode === 'probe';
       const isGuided = handoff.mode === 'guided_macro';
       const wo = handoff.work_offset || 'G55';
@@ -3548,15 +3931,50 @@ export class ClearNCVisualizer {
       const lines = Array.isArray(handoff.checklist) && handoff.checklist.length > 0
         ? handoff.checklist
         : [handoff.flip_note, handoff.manual_note].filter(Boolean);
-      const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       this.handoffBodyEl.innerHTML = lines.length > 0
         ? `<ol class="viz-handoff-list">${lines.map((l) => `<li>${esc(l.replace(/^\d+\.\s*/, ''))}</li>`).join('')}</ol>`
         : `<div>${esc(handoff.manual_method || 'Confirm work offset before cutting.')}</div>`;
-    } else if (this.handoffCardEl) {
+    } else {
       this.handoffCardEl.style.display = 'none';
     }
+  }
 
-    this._syncCheckpointPanel();
+  _syncReferencingCardState() {
+    if (!this.handoffCardEl || !this.handoffCardEl.classList.contains('is-ref-card')) return;
+    const setup = this._activeSetup();
+    const ref = setup?.referencing;
+    if (!ref) return;
+
+    const curIdx = Math.floor(this.playPos);
+    const has2Phase = Boolean(ref.has_preliminary_cut && ref.locate_at_segment != null);
+    const isBefore = has2Phase && curIdx < Number(ref.locate_at_segment);
+    const stateKey = `${this.setupIdx}:${isBefore ? 'before' : 'after'}:${this._focusedRefAxis || ''}`;
+    if (this._refCardPhaseKey === stateKey) return;
+    this._refCardPhaseKey = stateKey;
+
+    if (this.handoffResetBtnEl) {
+      this.handoffResetBtnEl.style.display = this._focusedRefAxis ? 'inline-flex' : 'none';
+    }
+
+    if (has2Phase) {
+      const beforeBtn = this.handoffBodyEl.querySelector('[data-ref-phase="before"]');
+      const afterBtn = this.handoffBodyEl.querySelector('[data-ref-phase="after"]');
+      beforeBtn?.classList.toggle('active', isBefore);
+      afterBtn?.classList.toggle('active', !isBefore);
+      const noteEl = this.handoffBodyEl.querySelector('[data-el="ref-precut-note"]');
+      if (noteEl) noteEl.style.display = isBefore ? 'block' : 'none';
+    }
+
+    this.handoffBodyEl.querySelectorAll('[data-ref-axis]').forEach((row) => {
+      const ax = row.dataset.refAxis;
+      const activeFrom = Number(row.dataset.refActiveFrom || 0);
+      const isPendingPostCut = has2Phase && activeFrom > 0 && curIdx < activeFrom;
+      const isFocused = Boolean(this._focusedRefAxis && this._focusedRefAxis === ax);
+      const isDimmed = Boolean(this._focusedRefAxis && this._focusedRefAxis !== ax);
+      row.classList.toggle('is-focused', isFocused);
+      row.classList.toggle('is-dimmed', isDimmed);
+      row.classList.toggle('is-pending-postcut', isPendingPostCut);
+    });
   }
 
   _notifyCurrentStep() {
@@ -3580,6 +3998,7 @@ export class ClearNCVisualizer {
   _updateHud(setup, seg, pos, total, extra5x = null, latheTs = null) {
     this.moveCounterEl.textContent = `${Math.floor(this.playPos)} / ${total}`;
     this.scrubberEl.value = String(Math.floor(this.playPos));
+    this._syncReferencingCardState();
 
     const hideTailstockHud = () => {
       if (this.hudTailstockEl) {
@@ -4471,6 +4890,7 @@ export class ClearNCVisualizer {
     const toY = (r) => originY - r * scale;
 
     // 1. Centerline & Z0 datum
+    const hasLatheRef = Boolean(this.showDatums && setup?.referencing?.axes?.length);
     ctx.save();
     ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(71, 85, 105, 0.35)';
     ctx.setLineDash([8, 4, 2, 4]);
@@ -4481,21 +4901,23 @@ export class ClearNCVisualizer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.38)' : 'rgba(2, 132, 199, 0.38)';
-    ctx.beginPath();
-    ctx.moveTo(toX(0), 50);
-    ctx.lineTo(toX(0), H - 30);
-    ctx.stroke();
-    ctx.fillStyle = isDark ? '#7dd3fc' : '#0369a1';
-    ctx.font = '600 11px monospace';
-    const z0Label = L.z_zero_mode === 'jaw_stop'
-      ? 'Z0 (JAW STOP)'
-      : L.z_zero_mode === 'back_face'
-        ? 'Z0 (BACK FACE)'
-        : L.z_zero_mode === 'chuck_face'
-          ? 'Z0 (CHUCK FACE)'
-          : 'Z0';
-    ctx.fillText(z0Label, toX(0) + 4, 62);
+    if (this.showDatums && !hasLatheRef) {
+      ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.38)' : 'rgba(2, 132, 199, 0.38)';
+      ctx.beginPath();
+      ctx.moveTo(toX(0), 50);
+      ctx.lineTo(toX(0), H - 30);
+      ctx.stroke();
+      ctx.fillStyle = isDark ? '#7dd3fc' : '#0369a1';
+      ctx.font = '600 11px monospace';
+      const z0Label = L.z_zero_mode === 'jaw_stop'
+        ? 'Z0 (JAW STOP)'
+        : L.z_zero_mode === 'back_face'
+          ? 'Z0 (BACK FACE)'
+          : L.z_zero_mode === 'chuck_face'
+            ? 'Z0 (CHUCK FACE)'
+            : 'Z0';
+      ctx.fillText(z0Label, toX(0) + 4, 62);
+    }
     ctx.restore();
 
     // 2. Raw bar stock ghost (or carried-over Op 2+ blank ghost, drawn behind machined solid & chuck jaws)
@@ -4923,6 +5345,7 @@ export class ClearNCVisualizer {
 
     // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    const latheRefFocusDim = Boolean(this._focusedRefAxis && hasLatheRef);
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
@@ -4937,6 +5360,7 @@ export class ClearNCVisualizer {
       const r1 = lerp(r0, Math.abs(s.to[0]), tEnd);
       const z1 = lerp(z0, s.to[2], tEnd);
 
+      ctx.globalAlpha = (!s.collision && latheRefFocusDim) ? 0.20 : 1.0;
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
@@ -5011,6 +5435,11 @@ export class ClearNCVisualizer {
         ctx.stroke();
       }
       ctx.restore();
+    }
+
+    // 6b. Lathe 2D Setup Referencing Overlays (X0 Spindle CL, Z0, C0)
+    if (hasLatheRef) {
+      this._drawLathe2DReferencingOverlays(ctx, W, H, toX, toY, originY, setup, L, isDark);
     }
 
     // 7. Pulsing Red Crash Callouts
@@ -5442,6 +5871,7 @@ export class ClearNCVisualizer {
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    const lathe3DRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
@@ -5458,6 +5888,7 @@ export class ClearNCVisualizer {
 
       const p0 = project(z0, 0, r0);
       const p1 = project(z1, 0, r1);
+      ctx.globalAlpha = (!s.collision && lathe3DRefFocusDim) ? 0.20 : 1.0;
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
@@ -5483,6 +5914,10 @@ export class ClearNCVisualizer {
     ctx.restore();
 
     // Pulsing red 3D crash markers
+    if (this.showDatums && setup?.referencing?.axes?.length) {
+      this._drawLathe3DReferencingOverlays(ctx, project, setup, L, isDark);
+    }
+
     const setupColls = (this.simulation.collisions || []).filter(
       (c) => c.setup_index === setup.setup_index
     );
@@ -5972,6 +6407,7 @@ export class ClearNCVisualizer {
         ) > 1e-3
       );
 
+      ctx.globalAlpha = (!s.collision && this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length) ? 0.18 : 1.0;
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
@@ -6001,7 +6437,12 @@ export class ClearNCVisualizer {
     ctx.restore();
 
     // 4. Workpiece G54 Origin & Active Tilted 3+2 Work Plane Overlay (rotates with workpiece!)
-    this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
+    if (this.showDatums) {
+      this._drawMill5WorkPlaneOverlay(ctx, projectPart, M5, activeWpName, isDark);
+      if (setup?.referencing?.axes?.length) {
+        this._drawMillReferencingOverlays(ctx, projectPart, M5, setup.referencing, fullCount, isDark);
+      }
+    }
 
     // 5. Oriented 3D 5-Axis / INTEGREX B-Axis Head + Stepped Collet / Tool Holder / Turning Insert
     //    - INTEGREX Machine View: tip & axis transformed by M_disp * Rz(-C) so upper B-head tilts in B while chuck spins in C!
@@ -6575,6 +7016,7 @@ export class ClearNCVisualizer {
 
     // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    const millRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
@@ -6591,6 +7033,7 @@ export class ClearNCVisualizer {
         lerp(s.from[2], s.to[2], tEnd)
       );
 
+      ctx.globalAlpha = (!s.collision && millRefFocusDim) ? 0.18 : 1.0;
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
@@ -6726,8 +7169,8 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 6b. 3D Work Offset Origin & Multi-Setup Datum Reference Markers (Bore, Edge/G68, Dowel Pin, Vise Stop, Soft Jaw)
-    this._drawMillDatumOverlays(ctx, project, M, fxCount, isDark);
+    // 6b. 3D Work Offset Origin & Multi-Setup Datum / Referencing Overlays
+    this._drawMillDatumOverlays(ctx, project, M, fxCount, isDark, setup, fullCount);
 
     // 7. Pulsing Red 3D Crash Markers
     const setupColls = (this.simulation.collisions || []).filter(
@@ -6782,15 +7225,23 @@ export class ClearNCVisualizer {
     ctx.restore();
   }
 
-  _drawMillDatumOverlays(ctx, project, M, fullCount, isDark) {
+  _drawMillDatumOverlays(ctx, project, M, fxCount, isDark, setup = null, fullCount = fxCount) {
+    if (!this.showDatums) return;
+
+    const ref = setup?.referencing || null;
+    const hasRefPlan = Boolean(ref && Array.isArray(ref.axes) && ref.axes.length > 0);
+
     // 1. Work Offset Origin Crosshairs + Badge (G54 / G55 / G56 at 0,0,0)
-    const wo = M.work_offset || M.handoff?.work_offset;
+    const wo = ref?.work_offset || M.work_offset || M.handoff?.work_offset;
     if (wo) {
       const p0 = project(0, 0, 0);
       const px = project(7, 0, 0);
       const py = project(0, 7, 0);
       const pz = project(0, 0, 7);
       ctx.save();
+      if (this._focusedRefAxis && hasRefPlan) {
+        ctx.globalAlpha = 0.72;
+      }
       ctx.lineWidth = 1.7;
       ctx.strokeStyle = '#f87171';
       ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(px[0], px[1]); ctx.stroke();
@@ -6808,11 +7259,25 @@ export class ClearNCVisualizer {
       ctx.stroke();
       ctx.restore();
 
-      this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
+      if (!this._focusedRefAxis || !hasRefPlan) {
+        this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
+      } else {
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        this._drawDatumPill(ctx, p0[0], p0[1], `${wo} (0,0,0)`, isDark ? '#38bdf8' : '#0284c7', isDark);
+        ctx.restore();
+      }
     }
 
-    // 2. Active 3D Universal Datum Reference Markers
+    // 2. Structured 4-Axis Setup Referencing Overlays (when sim.referencing is present)
+    if (hasRefPlan) {
+      this._drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark);
+      return;
+    }
+
+    // 3. Graceful fallback: Active 3D Universal Datum Reference Markers
     if (!Array.isArray(M.datum_markers) || M.datum_markers.length === 0) return;
+    const fullCountLegacy = fxCount;
 
     const drawRing3D = (cxR, cyR, czR, radius, accent, glow, segsN = 32) => {
       ctx.save();
@@ -6841,7 +7306,7 @@ export class ClearNCVisualizer {
     };
 
     for (const dm of M.datum_markers) {
-      if (dm.active_from_segment != null && fullCount < dm.active_from_segment) continue;
+      if (dm.active_from_segment != null && fullCountLegacy < dm.active_from_segment) continue;
       const x = Number(dm.x) || 0;
       const y = Number(dm.y) || 0;
       const z = Number(dm.z) || 0;
@@ -7062,6 +7527,569 @@ export class ClearNCVisualizer {
 
         this._drawDatumPill(ctx, p[0], p[1], dm.label || kind.replace(/_/g, ' '), accent, isDark);
       }
+    }
+  }
+
+  _drawMillReferencingOverlays(ctx, project, M, ref, fullCount, isDark) {
+    if (!ref || !Array.isArray(ref.axes) || ref.axes.length === 0) return;
+
+    const placedBoxes = [];
+    const placePill = (anchorX, anchorY, text, accentColor, { compact = false, centered = false, focused = false } = {}) => {
+      if (!text) return;
+      ctx.save();
+      ctx.font = compact ? '700 9.5px monospace' : (focused ? '700 10.5px monospace' : '700 10px monospace');
+      const padX = compact ? 5 : 6;
+      const h = compact ? 15 : 17;
+      const w = ctx.measureText(text).width + padX * 2;
+      let rx = centered ? anchorX - w * 0.5 : anchorX + 6;
+      let ry = centered ? anchorY - h * 0.5 : anchorY - h - 3;
+
+      // De-overlap vertically against already-placed referencing pills
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const hit = placedBoxes.find(
+          (b) => rx < b.x + b.w + 3 && rx + w + 3 > b.x && ry < b.y + b.h + 2 && ry + h + 2 > b.y
+        );
+        if (!hit) break;
+        ry = attempt % 2 === 0 ? hit.y - h - 3 : hit.y + hit.h + 3;
+      }
+      placedBoxes.push({ x: rx, y: ry, w, h });
+
+      ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = accentColor;
+      ctx.lineWidth = focused ? 1.5 : 1.1;
+      ctx.beginPath();
+      ctx.roundRect(rx, ry, w, h, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = accentColor;
+      ctx.fillText(text, rx + padX, ry + h - 4);
+      ctx.restore();
+    };
+
+    const drawArrowhead = (x0, y0, x1, y1, size, color) => {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-3) return;
+      const ux = dx / len;
+      const uy = dy / len;
+      const px = -uy;
+      const py = ux;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 - ux * size + px * size * 0.45, y1 - uy * size + py * size * 0.45);
+      ctx.lineTo(x1 - ux * size - px * size * 0.45, y1 - uy * size - py * size * 0.45);
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    const drawWitnessTick = (px, py, dx, dy, halfLen) => {
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-3) return;
+      const nx = -dy / len;
+      const ny = dx / len;
+      ctx.beginPath();
+      ctx.moveTo(px - nx * halfLen, py - ny * halfLen);
+      ctx.lineTo(px + nx * halfLen, py + ny * halfLen);
+      ctx.stroke();
+    };
+
+    // Painter's order: draw unfocused axes first, focused axis last so it pops on top
+    const orderedAxes = [...ref.axes].sort((a, b) => {
+      const aF = this._focusedRefAxis === String(a.axis || '').toLowerCase() ? 1 : 0;
+      const bF = this._focusedRefAxis === String(b.axis || '').toLowerCase() ? 1 : 0;
+      return aF - bF;
+    });
+
+    const wo = ref.work_offset || M?.work_offset || 'G54';
+
+    for (const ax of orderedAxes) {
+      const axKey = String(ax.axis || '').toLowerCase();
+      const meta = this._refAxisMeta(axKey, isDark);
+      const activeFrom = Number(ax.active_from_segment || 0);
+      const isPreActive = Boolean(ref.has_preliminary_cut && activeFrom > 0 && fullCount < activeFrom);
+      const isFocused = this._focusedRefAxis === axKey;
+      const isOtherDimmed = Boolean(this._focusedRefAxis && !isFocused);
+      const alpha = isOtherDimmed ? (isPreActive ? 0.12 : 0.18) : (isPreActive ? 0.28 : 1.0);
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // A. Reference Z plane hint (e.g. parallels top or stock top)
+      if (Number.isFinite(ax.highlight_plane_z) && Array.isArray(M?.stock_min) && Array.isArray(M?.stock_max)) {
+        const [xMin, yMin] = M.stock_min;
+        const [xMax, yMax] = M.stock_max;
+        const pad = 2.5;
+        const pz = Number(ax.highlight_plane_z);
+        const c0 = project(xMin - pad, yMin - pad, pz);
+        const c1 = project(xMax + pad, yMin - pad, pz);
+        const c2 = project(xMax + pad, yMax + pad, pz);
+        const c3 = project(xMin - pad, yMax + pad, pz);
+
+        ctx.save();
+        ctx.fillStyle = isDark
+          ? (isFocused ? 'rgba(34, 211, 238, 0.18)' : 'rgba(34, 211, 238, 0.09)')
+          : (isFocused ? 'rgba(8, 145, 178, 0.16)' : 'rgba(8, 145, 178, 0.08)');
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 1.8 : 1.1;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(c0[0], c0[1]);
+        ctx.lineTo(c1[0], c1[1]);
+        ctx.lineTo(c2[0], c2[1]);
+        ctx.lineTo(c3[0], c3[1]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // B. Highlighted Edge (typically Rotation θ against fixed jaw)
+      if (Array.isArray(ax.highlight_edge) && ax.highlight_edge.length === 2) {
+        const e0 = ax.highlight_edge[0];
+        const e1 = ax.highlight_edge[1];
+        const pA = project(e0[0], e0[1], e0[2]);
+        const pB = project(e1[0], e1[1], e1[2]);
+
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = meta.glow;
+        ctx.lineWidth = isFocused ? 9.5 : 6.5;
+        ctx.beginPath();
+        ctx.moveTo(pA[0], pA[1]);
+        ctx.lineTo(pB[0], pB[1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 3.2 : 2.4;
+        ctx.setLineDash(isPreActive ? [6, 4] : []);
+        ctx.beginPath();
+        ctx.moveTo(pA[0], pA[1]);
+        ctx.lineTo(pB[0], pB[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (const pt of [pA, pB]) {
+          ctx.fillStyle = meta.color;
+          ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], isFocused ? 4.2 : 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        if (!isOtherDimmed) {
+          const dTag = Array.isArray(ax.datum_tags) && ax.datum_tags.length > 0 ? ax.datum_tags[0] : '';
+          let rotLabel = dTag && ax.method === 'fixed_jaw'
+            ? `${meta.short}: ${dTag} ∥ FIXED JAW`
+            : dTag
+              ? `${meta.short}: ${dTag} · ${ax.chip || ax.label}`
+              : `${meta.short}: ${ax.chip || ax.label}`;
+          if (isPreActive) rotLabel += ' (after facing)';
+          placePill((pA[0] + pB[0]) * 0.5, (pA[1] + pB[1]) * 0.5 - 6, rotLabel, meta.color, {
+            centered: true,
+            focused: isFocused,
+          });
+        }
+      }
+
+      // C. Dimension Span Line (Z parallels height arrow, X/Y precision spans, or rot 2-hole span)
+      if (Array.isArray(ax.span_line) && ax.span_line.length === 2) {
+        const s0 = ax.span_line[0];
+        const s1 = ax.span_line[1];
+        const p0 = project(s0[0], s0[1], s0[2]);
+        const p1 = project(s1[0], s1[1], s1[2]);
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const lenPx = Math.hypot(dx, dy);
+
+        ctx.save();
+        if (isFocused) {
+          ctx.strokeStyle = meta.glow;
+          ctx.lineWidth = 6.5;
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.stroke();
+        }
+
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.4 : 1.75;
+        ctx.setLineDash(axKey === 'z' && !isPreActive ? [] : [6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Witness ticks at both endpoints
+        ctx.lineWidth = isFocused ? 1.8 : 1.3;
+        drawWitnessTick(p0[0], p0[1], dx, dy, isFocused ? 7.5 : 6.0);
+        drawWitnessTick(p1[0], p1[1], dx, dy, isFocused ? 7.5 : 6.0);
+
+        if (lenPx > 20) {
+          const arrowSz = isFocused ? 7.5 : 6.0;
+          drawArrowhead(p0[0], p0[1], p1[0], p1[1], arrowSz, meta.color);
+          if (lenPx > 34) {
+            drawArrowhead(p1[0], p1[1], p0[0], p0[1], arrowSz, meta.color);
+          }
+        }
+        ctx.restore();
+
+        if (!isOtherDimmed) {
+          const mx = (p0[0] + p1[0]) * 0.5;
+          const my = (p0[1] + p1[1]) * 0.5;
+          let spanLbl = '';
+          if (axKey === 'z') {
+            const dz = Math.abs(s1[2] - s0[2]);
+            spanLbl = dz > 0.001
+              ? `${s1[2] >= s0[2] ? '+' : '-'}${dz.toFixed(3)} mm → ${wo} Z0`
+              : `Z0: ${ax.chip || ax.label}`;
+            if (isPreActive) spanLbl += ' (after facing)';
+            placePill(mx + 8, my, spanLbl, meta.color, { focused: isFocused });
+          } else {
+            const rawSpan = Math.hypot(s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]);
+            const spanVal = Number.isFinite(ax.check_span_mm) ? Number(ax.check_span_mm) : rawSpan;
+            spanLbl = spanVal > 0.001
+              ? `${meta.short}: ${spanVal.toFixed(3)} mm`
+              : `${meta.short}: ${ax.chip || ax.label}`;
+            if (isPreActive) spanLbl += ' · after facing';
+            const offX = axKey === 'y' ? 14 : 0;
+            const offY = axKey === 'x' ? -12 : 10;
+            placePill(mx + offX, my + offY, spanLbl, meta.color, {
+              centered: true,
+              focused: isFocused,
+            });
+          }
+        }
+      } else if (Number.isFinite(ax.highlight_plane_z) && !isOtherDimmed && Array.isArray(M?.stock_max) && Array.isArray(M?.stock_min)) {
+        const pCorner = project(M.stock_max[0], M.stock_min[1], Number(ax.highlight_plane_z));
+        let lbl = `${meta.short}: ${ax.chip || ax.label}`;
+        if (isPreActive) lbl += ' (after facing)';
+        placePill(pCorner[0], pCorner[1], lbl, meta.color, { focused: isFocused });
+      }
+
+      // D. Midpoint marker + dashed projection line to (0,0,0) when distinct
+      if (Array.isArray(ax.midpoint) && ax.midpoint.length >= 3) {
+        const mp = ax.midpoint;
+        const pMid = project(mp[0], mp[1], mp[2]);
+        const distOrg = Math.hypot(mp[0], mp[1], mp[2]);
+
+        ctx.save();
+        if (distOrg > 0.4) {
+          const pOrg = project(0, 0, 0);
+          ctx.strokeStyle = meta.color;
+          ctx.lineWidth = isFocused ? 1.6 : 1.15;
+          ctx.setLineDash([3, 4]);
+          ctx.beginPath();
+          ctx.moveTo(pMid[0], pMid[1]);
+          ctx.lineTo(pOrg[0], pOrg[1]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (Math.hypot(pOrg[0] - pMid[0], pOrg[1] - pMid[1]) > 18) {
+            drawArrowhead(pMid[0], pMid[1], pOrg[0], pOrg[1], 5.5, meta.color);
+          }
+        }
+
+        // Crisp diamond at midpoint
+        const dr = isFocused ? 4.8 : 3.8;
+        ctx.fillStyle = meta.color;
+        ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(pMid[0], pMid[1] - dr);
+        ctx.lineTo(pMid[0] + dr, pMid[1]);
+        ctx.lineTo(pMid[0], pMid[1] + dr);
+        ctx.lineTo(pMid[0] - dr, pMid[1]);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // E. Numbered Touch-Point Pins ([1], [2], [3], [4]) + normal approach tick + coord tag
+      if (Array.isArray(ax.touch_points) && ax.touch_points.length > 0) {
+        for (const tp of ax.touch_points) {
+          if (!Array.isArray(tp?.xyz) || tp.xyz.length < 3) continue;
+          const [tx, ty, tz] = tp.xyz;
+          const pt = project(tx, ty, tz);
+
+          let outDx = 0;
+          let outDy = -1;
+          ctx.save();
+          if (Array.isArray(tp.normal) && tp.normal.length >= 3) {
+            const nLen = Math.hypot(tp.normal[0], tp.normal[1], tp.normal[2]) || 1;
+            const nx = tp.normal[0] / nLen;
+            const ny = tp.normal[1] / nLen;
+            const nz = tp.normal[2] / nLen;
+            const pApp = project(tx + nx * 6.5, ty + ny * 6.5, tz + nz * 6.5);
+            const adx = pApp[0] - pt[0];
+            const ady = pApp[1] - pt[1];
+            const aLen = Math.hypot(adx, ady);
+            if (aLen > 2) {
+              outDx = adx / aLen;
+              outDy = ady / aLen;
+              ctx.strokeStyle = meta.color;
+              ctx.lineWidth = isFocused ? 2.1 : 1.5;
+              ctx.setLineDash(isPreActive ? [3, 3] : []);
+              ctx.beginPath();
+              ctx.moveTo(pApp[0], pApp[1]);
+              ctx.lineTo(pt[0], pt[1]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              drawArrowhead(pApp[0], pApp[1], pt[0], pt[1], isFocused ? 6.5 : 5.0, meta.color);
+            }
+          }
+
+          // Contact dot at exact wall coordinate
+          ctx.fillStyle = meta.color;
+          ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], isFocused ? 3.2 : 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // Numbered badge [1]..[4]
+          const pinOffset = isFocused ? 16 : 13;
+          const pinX = pt[0] + outDx * pinOffset;
+          const pinY = pt[1] + outDy * pinOffset;
+          const pinR = isFocused ? 9.5 : 8.0;
+
+          if (isFocused) {
+            ctx.fillStyle = meta.glow;
+            ctx.beginPath();
+            ctx.arc(pinX, pinY, pinR + 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+          ctx.strokeStyle = meta.color;
+          ctx.lineWidth = isFocused ? 2.0 : 1.5;
+          ctx.beginPath();
+          ctx.arc(pinX, pinY, pinR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = meta.color;
+          ctx.font = isFocused ? '700 10.5px monospace' : '700 9.5px monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(tp.index ?? ''), pinX, pinY + 0.5);
+          ctx.restore();
+
+          // Coordinate tag cleanly placed outside pin when active or focused
+          if (tp.label && !isOtherDimmed && (!isPreActive || isFocused)) {
+            const tagX = pinX + outDx * 16;
+            const tagY = pinY + outDy * 14;
+            placePill(tagX, tagY, tp.label, meta.color, {
+              compact: true,
+              centered: true,
+              focused: isFocused,
+            });
+          }
+        }
+      }
+
+      ctx.restore();
+    }
+  }
+
+  _drawLathe2DReferencingOverlays(ctx, W, H, toX, toY, originY, setup, L, isDark) {
+    const ref = setup?.referencing;
+    if (!ref || !Array.isArray(ref.axes) || ref.axes.length === 0) return;
+
+    const wo = ref.work_offset || `G${53 + (setup?.setup_index || 1)}`;
+    const orderedAxes = [...ref.axes].sort((a, b) => {
+      const aF = this._focusedRefAxis === String(a.axis || '').toLowerCase() ? 1 : 0;
+      const bF = this._focusedRefAxis === String(b.axis || '').toLowerCase() ? 1 : 0;
+      return aF - bF;
+    });
+
+    const drawLatheBadge = (x, y, text, color, focused) => {
+      if (!text) return;
+      ctx.save();
+      ctx.font = focused ? '700 10.5px monospace' : '700 10px monospace';
+      const w = ctx.measureText(text).width + 12;
+      const h = 18;
+      const rx = clamp(x, 12, Math.max(12, W - w - 12));
+      const ry = clamp(y, 50, Math.max(50, H - h - 42));
+      ctx.fillStyle = isDark ? 'rgba(9, 14, 24, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = focused ? 1.6 : 1.15;
+      ctx.beginPath();
+      ctx.roundRect(rx, ry, w, h, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.fillText(text, rx + 6, ry + 12.5);
+      ctx.restore();
+    };
+
+    for (const ax of orderedAxes) {
+      const axKey = String(ax.axis || '').toLowerCase();
+      const meta = this._refAxisMeta(axKey, isDark);
+      const isFocused = this._focusedRefAxis === axKey;
+      const isOtherDimmed = Boolean(this._focusedRefAxis && !isFocused);
+      const alpha = isOtherDimmed ? 0.18 : 1.0;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      if (axKey === 'x') {
+        // X0 Spindle Centerline highlight + origin crosshair + callout badge
+        if (isFocused) {
+          ctx.strokeStyle = meta.glow;
+          ctx.lineWidth = 6.5;
+          ctx.beginPath();
+          ctx.moveTo(20, originY);
+          ctx.lineTo(W - 20, originY);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.2 : 1.35;
+        ctx.setLineDash([10, 4, 2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(20, originY);
+        ctx.lineTo(W - 20, originY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Centerline crosshair at Z=0, X=0
+        const ox = toX(0);
+        ctx.fillStyle = meta.color;
+        ctx.strokeStyle = isDark ? '#0f172a' : '#ffffff';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(ox, originY, isFocused ? 4.5 : 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        if (!isOtherDimmed) {
+          const badgeX = Math.min(toX(L.z_max_mm || 0) + 14, W - 165);
+          const lbl = `X0 · ${ax.chip || 'Spindle CL'}`;
+          drawLatheBadge(badgeX, originY - 24, lbl, meta.color, isFocused);
+        }
+      } else if (axKey === 'z') {
+        // Z0 datum face vertical plane + ticks + callout badge
+        const z0x = toX(0);
+        if (isFocused) {
+          ctx.strokeStyle = meta.glow;
+          ctx.lineWidth = 7.0;
+          ctx.beginPath();
+          ctx.moveTo(z0x, 52);
+          ctx.lineTo(z0x, H - 34);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.4 : 1.6;
+        ctx.beginPath();
+        ctx.moveTo(z0x, 52);
+        ctx.lineTo(z0x, H - 34);
+        ctx.stroke();
+
+        // Witness ticks at top and bottom of Z0 line
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(z0x - 6, 52); ctx.lineTo(z0x + 6, 52);
+        ctx.moveTo(z0x - 6, H - 34); ctx.lineTo(z0x + 6, H - 34);
+        ctx.stroke();
+
+        // Optional Z offset span (e.g. from jaw face / chuck face to Z0)
+        if (Array.isArray(ax.span_line) && ax.span_line.length === 2) {
+          const xA = toX(ax.span_line[0][2]);
+          const xB = toX(ax.span_line[1][2]);
+          if (Math.abs(xB - xA) > 10) {
+            const sy = 76;
+            ctx.strokeStyle = meta.color;
+            ctx.lineWidth = isFocused ? 1.8 : 1.25;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(xA, sy);
+            ctx.lineTo(xB, sy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(xA, sy - 5); ctx.lineTo(xA, sy + 5);
+            ctx.moveTo(xB, sy - 5); ctx.lineTo(xB, sy + 5);
+            ctx.stroke();
+          }
+        }
+
+        if (!isOtherDimmed) {
+          const lbl = `${wo} Z0 · ${ax.chip || ax.label || 'Part Face'}`;
+          drawLatheBadge(z0x + 6, 52, lbl, meta.color, isFocused);
+        }
+      } else if (axKey === 'c' || axKey === 'rot') {
+        const ox = toX(0);
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.0 : 1.3;
+        ctx.beginPath();
+        ctx.arc(ox, originY, isFocused ? 14 : 10, -Math.PI * 0.4, Math.PI * 0.4);
+        ctx.stroke();
+        if (!isOtherDimmed) {
+          drawLatheBadge(ox + 10, originY + 12, `${meta.short} · ${ax.chip || ax.label}`, meta.color, isFocused);
+        }
+      }
+
+      ctx.restore();
+    }
+  }
+
+  _drawLathe3DReferencingOverlays(ctx, project, setup, L, isDark) {
+    const ref = setup?.referencing;
+    if (!ref || !Array.isArray(ref.axes) || ref.axes.length === 0) return;
+
+    const wo = ref.work_offset || `G${53 + (setup?.setup_index || 1)}`;
+    const stockR = (L.stock_dia_mm || 40) * 0.5;
+    const zMin = Number.isFinite(L.z_min_mm) ? L.z_min_mm : -60;
+    const zMax = Number.isFinite(L.z_max_mm) ? L.z_max_mm : 0;
+
+    for (const ax of ref.axes) {
+      const axKey = String(ax.axis || '').toLowerCase();
+      const meta = this._refAxisMeta(axKey, isDark);
+      const isFocused = this._focusedRefAxis === axKey;
+      const isOtherDimmed = Boolean(this._focusedRefAxis && !isFocused);
+      ctx.save();
+      ctx.globalAlpha = isOtherDimmed ? 0.18 : 1.0;
+
+      if (axKey === 'x') {
+        const p0 = project(zMin - 8, 0, 0);
+        const p1 = project(zMax + 14, 0, 0);
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.4 : 1.4;
+        ctx.setLineDash([8, 4, 2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (!isOtherDimmed) {
+          this._drawDatumPill(ctx, p1[0], p1[1], `X0 · ${ax.chip || 'Spindle CL'}`, meta.color, isDark);
+        }
+      } else if (axKey === 'z') {
+        const ringR = stockR * 1.12;
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = isFocused ? 2.4 : 1.5;
+        ctx.beginPath();
+        const segsN = 32;
+        for (let k = 0; k <= segsN; k++) {
+          const ang = (k / segsN) * Math.PI * 2;
+          const pt = project(0, Math.sin(ang) * ringR, Math.cos(ang) * ringR);
+          if (k === 0) ctx.moveTo(pt[0], pt[1]);
+          else ctx.lineTo(pt[0], pt[1]);
+        }
+        ctx.stroke();
+        if (!isOtherDimmed) {
+          const topPt = project(0, 0, ringR);
+          this._drawDatumPill(ctx, topPt[0], topPt[1], `${wo} Z0 · ${ax.chip || 'Part Face'}`, meta.color, isDark);
+        }
+      }
+      ctx.restore();
     }
   }
 
