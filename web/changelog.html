@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.11" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.12" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.11</span>
+        <span class="brand-tag">v0.18.12</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.11
+            Release Notes &middot; ClearNC v0.18.12
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 33 of 33 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 34 of 34 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,38 @@
           </article>
           -->
 
-          <!-- ===== v0.18.11 (LATEST): 4-Axis Setup Referencing Visualization & Op 2 Pause Safety ===== -->
-          <article id="v0.18.11" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.18.12 (LATEST): Lean 4 Formal Proofs, Safety Fixes & Studio 3D Referencing Polish ===== -->
+          <article id="v0.18.12" class="release-entry latest" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.12" target="_blank" rel="noopener noreferrer">v0.18.12</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Formal Verification &amp; Studio Referencing Polish</span>
+                  <h2>Lean 4 Machining Proofs, Formal-Audit Safety Fixes &amp; 3D Referencing Polish</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Lean 4 Machining Proofs &amp; <code>clearnc certify</code> CLI:</strong> Added a standalone zero-dependency Lean 4 formal verification suite (226 theorems with zero <code>sorry</code>/axioms covering optimizer invariants, exact micron modal safety semantics, and 6-DOF/5-axis transforms) along with the built-in <code>clearnc certify</code> CLI gatekeeper.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Formal-Audit Safety &amp; Ordering Fixes:</strong> Fixed 5-axis/mill-turn hole-chain and <code>rest_pocket</code> dependency ordering, dwell barriers, Syntec/Fanuc <code>G50</code> max-RPM clamping and turret-index safety checks, <code>G68</code>/<code>G69</code> bracketing around <code>M06</code>, pure tool-axis (<code>+w</code>) 5-axis work-plane cancel retracts, and multi-setup datum invalidation/validation parity.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Setup Referencing Card Collapse/Expand Persistence:</strong> Fixed the Setup Referencing Card collapse/expand toggle so collapsing the card hides its body cleanly and preserves the collapsed state across timeline playback scrubbing and step updates.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>2D Screen-Space De-Overlap Layout for 3D Referencing Callouts &amp; Touch Pins:</strong> Added automatic screen-space collision avoidance for 3D referencing labels and <code>[1]</code>&ndash;<code>[4]</code> touch pins, maintaining clean separation between the <code>X0</code> span and <code>G55 (0,0,0)</code> badge, unobstructed touch pins with outward leader ticks, and a clear fixed-jaw rotation callout.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.11: 4-Axis Setup Referencing Visualization & Op 2 Pause Safety ===== -->
+          <article id="v0.18.11" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.11" target="_blank" rel="noopener noreferrer">v0.18.11</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -139,7 +169,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; 4-Axis Setup Referencing &amp; Op 2 Safety</span>
+                  <span class="release-kicker">4-Axis Setup Referencing &amp; Op 2 Safety</span>
                   <h2>ClearNC Studio 4-Axis Setup Referencing Visualization &amp; Op 2 Pause Safety</h2>
                 </div>
               </div>
@@ -1483,7 +1513,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.11 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.12 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1498,6 +1528,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.11"></script>
+  <script src="./landing.js?v=0.18.12"></script>
 </body>
 </html>
