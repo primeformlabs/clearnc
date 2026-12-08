@@ -75,7 +75,13 @@ pub fn emit_wide_od_groove_moves(
 ) -> bool {
     let radial_depth = (p.local_surface_dia - p.to_dia) * 0.5;
     let axial_span = p.width - p.tool_width;
-    if radial_depth <= 1e-3 || axial_span <= 1e-3 {
+    // Blade rigidity guardrail: never side-turn slender parting/grooving blades (< 2.5mm wide)
+    // or deep narrow grooves (depth / tool_width > 3.0) — fall back safely to radial peck plunging.
+    if radial_depth <= 1e-3
+        || axial_span <= 1e-3
+        || p.tool_width < 2.5 - 1e-6
+        || radial_depth > p.tool_width * 3.0 + 1e-6
+    {
         return false;
     }
 
@@ -94,9 +100,10 @@ pub fn emit_wide_od_groove_moves(
     let z_rf_prog = z_rf_phys + p.blade_z_shift;
     let z_rr_prog = z_rr_phys + p.blade_z_shift;
 
-    // Controlled radial DOC for lateral groove-turning passes (<= 45% of insert width, <= peck).
-    let ap_turn = (p.tool_width * 0.45).clamp(0.4, 1.5).min(p.peck.max(0.2));
-    let turn_feed = r3((p.feed * 1.25).max(p.feed));
+    // Conservative radial DOC & feed for lateral groove-turning passes (<= 35% of insert width,
+    // capped at 1.0mm and <= peck; never overspeed sideways beyond programmed groove feed).
+    let ap_turn = (p.tool_width * 0.35).clamp(0.3, 1.0).min(p.peck.max(0.2));
+    let turn_feed = r3(p.feed);
 
     // ---- Phase 1: Staged Zig-Zag Plunge-Then-Turn Roughing ----
     // Safe axis-separated approach above raw stock OD to front rough station.
@@ -364,7 +371,13 @@ pub fn emit_wide_id_groove_moves(
 ) -> bool {
     let radial_depth = (p.to_dia - p.local_surface_dia) * 0.5;
     let axial_span = p.width - p.tool_width;
-    if radial_depth <= 1e-3 || axial_span <= 1e-3 {
+    // Blade rigidity guardrail for ID grooving bars: avoid side-turning slender blades (< 2.5mm)
+    // or deep narrow grooves (depth / tool_width > 3.0).
+    if radial_depth <= 1e-3
+        || axial_span <= 1e-3
+        || p.tool_width < 2.5 - 1e-6
+        || radial_depth > p.tool_width * 3.0 + 1e-6
+    {
         return false;
     }
 
@@ -382,8 +395,8 @@ pub fn emit_wide_id_groove_moves(
     let z_rf_prog = z_rf_phys + p.blade_z_shift;
     let z_rr_prog = z_rr_phys + p.blade_z_shift;
 
-    let ap_turn = (p.tool_width * 0.45).clamp(0.4, 1.5).min(p.peck.max(0.2));
-    let turn_feed = r3((p.feed * 1.25).max(p.feed));
+    let ap_turn = (p.tool_width * 0.35).clamp(0.3, 1.0).min(p.peck.max(0.2));
+    let turn_feed = r3(p.feed);
 
     // ---- Phase 1: Staged Zig-Zag Plunge-Then-Turn Roughing ----
     moves.push(Move {

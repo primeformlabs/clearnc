@@ -541,28 +541,38 @@ setup "Op 1 - Adaptive + 3D + Bore + Tap" (axis: +Z) {
 }
 "#;
 
-    // 1. Fanuc generic (`fanuc_mill`): engages G05.1 Q1 on adaptive & 3D, cancels G05.1 Q0 before M06/G84/M30
+    // 1. Fanuc AICC II (`fanuc_robodrill_d21lib5`): engages G05.1 Q1 on adaptive & 3D, cancels G05.1 Q0 before M06/G84/M30
     {
-        let res = compile_program_full(src, Some("fanuc_mill"), None, None, Some(true), Some("standard"));
-        assert!(res.ok, "fanuc_mill failed:\n{}", res.validation.format_human());
+        let res = compile_program_full(
+            src,
+            Some("fanuc_robodrill_d21lib5"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        assert!(res.ok, "fanuc_robodrill_d21lib5 failed:\n{}", res.validation.format_human());
         let nc = extract_setup1(res.gcode.as_ref().unwrap());
-        assert!(nc.contains("G05.1 Q1"), "Fanuc must engage G05.1 Q1 during adaptive/3D roughing:\n{nc}");
-        assert!(nc.contains("G05.1 Q0"), "Fanuc must cancel G05.1 Q0 before M06/G84/M30:\n{nc}");
+        assert!(nc.contains("G05.1 Q1"), "Fanuc AICC II must engage G05.1 Q1 during adaptive/3D roughing:\n{nc}");
+        assert!(nc.contains("G05.1 Q0"), "Fanuc AICC II must cancel G05.1 Q0 before M06/G84/M30:\n{nc}");
         let gcv = res.gcode_verification.as_ref().unwrap();
-        assert!(gcv.ok && gcv.sim_collisions_total == 0, "fanuc_mill gcode_verify failed: {:?}", gcv.issues);
-        assert_lean4_certified(src, "fanuc_mill", None);
+        assert!(gcv.ok && gcv.sim_collisions_total == 0, "fanuc_robodrill_d21lib5 gcode_verify failed: {:?}", gcv.issues);
+        assert_lean4_certified(src, "fanuc_robodrill_d21lib5", None);
     }
 
-    // 2. Mitsubishi M80 (`mitsubishi_m80`): engages G05.1 Q1 on adaptive & 3D, cancels G05.1 Q0 cleanly
-    {
-        let res = compile_program_full(src, Some("mitsubishi_m80"), None, None, Some(true), Some("standard"));
-        assert!(res.ok, "mitsubishi_m80 failed:\n{}", res.validation.format_human());
+    // 2. Base un-optioned controls (`fanuc_mill` & `mitsubishi_m80`, where `smoothing_on: None`):
+    //    MUST NOT emit paid-option G05.1 Q1 that would trigger PS010 alarms on base controls!
+    for base_ctrl in ["fanuc_mill", "mitsubishi_m80"] {
+        let res = compile_program_full(src, Some(base_ctrl), None, None, Some(true), Some("standard"));
+        assert!(res.ok, "{base_ctrl} failed:\n{}", res.validation.format_human());
         let nc = extract_setup1(res.gcode.as_ref().unwrap());
-        assert!(nc.contains("G05.1 Q1"), "Mitsubishi M80 must engage G05.1 Q1 during adaptive/3D:\n{nc}");
-        assert!(nc.contains("G05.1 Q0"), "Mitsubishi M80 must cancel G05.1 Q0:\n{nc}");
+        assert!(
+            !nc.contains("G05.1 Q1"),
+            "{base_ctrl} (smoothing_on: None) must NOT emit unsolicited paid-option G05.1 Q1:\n{nc}"
+        );
         let gcv = res.gcode_verification.as_ref().unwrap();
-        assert!(gcv.ok && gcv.sim_collisions_total == 0, "mitsubishi_m80 gcode_verify failed: {:?}", gcv.issues);
-        assert_lean4_certified(src, "mitsubishi_m80", None);
+        assert!(gcv.ok && gcv.sim_collisions_total == 0, "{base_ctrl} gcode_verify failed: {:?}", gcv.issues);
+        assert_lean4_certified(src, base_ctrl, None);
     }
 
     // 3. Haas NGC (`haas_vf2ss`): G187 P1 for adaptive/level_rough, G187 P2 for surface_finish, bare G187 cancel
@@ -848,7 +858,7 @@ setup "Op 1 - Slot Live-Z & Probe Cancel" (axis: +Z) {
 }
 "#;
 
-    for ctrl in ["fanuc_mill", "haas_vf2ss", "siemens_828d_mill"] {
+    for ctrl in ["fanuc_robodrill_d21lib5", "fanuc_mill", "haas_vf2ss", "siemens_828d_mill"] {
         let res = compile_program_full(src, Some(ctrl), None, None, Some(true), Some("standard"));
         assert!(res.ok, "{ctrl} compile failed:\n{}", res.validation.format_human());
         let sim = res.simulation.as_ref().unwrap();
@@ -863,10 +873,14 @@ setup "Op 1 - Slot Live-Z & Probe Cancel" (axis: +Z) {
             "Expected Live-Z slot vertical rapids Z-2.5 and Z-6.5 on {ctrl}:\n{nc}"
         );
 
-        // Verify smoothing engaged and cancelled cleanly before probing & M30
+        // Verify smoothing engaged and cancelled cleanly on smoothing-capable machines,
+        // and NOT emitted on un-optioned base `fanuc_mill`
         match ctrl {
-            "fanuc_mill" => {
+            "fanuc_robodrill_d21lib5" => {
                 assert!(nc.contains("G05.1 Q1") && nc.contains("G05.1 Q0"));
+            }
+            "fanuc_mill" => {
+                assert!(!nc.contains("G05.1 Q1"));
             }
             "haas_vf2ss" => {
                 assert!(nc.contains("G187 P1") && nc.contains("G187 (RESET HAAS SMOOTHING)"));

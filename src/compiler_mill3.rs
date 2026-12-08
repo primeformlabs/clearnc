@@ -2699,6 +2699,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         compile_face_mill_op(
                             op,
                             tool,
+                            &prog.material,
                             sx,
                             sy,
                             retract_z,
@@ -10070,6 +10071,7 @@ fn compute_face_mill_cross_positions(
     is_one_way: bool,
     along_y: bool,
     cut_dir: &str,
+    cap_pass1_to_max_ae: bool,
 ) -> Vec<f64> {
     let tr = tdia * 0.5;
     let min_single_overhang = (tdia * 0.05).clamp(1.0, 3.0).min(tdia * 0.15);
@@ -10097,16 +10099,26 @@ fn compute_face_mill_cross_positions(
         };
     }
 
-    // Smart single-pass facing when stock width fits cleanly within one cutter pass.
-    if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
+    // Smart single-pass facing when stock width fits cleanly within one cutter pass
+    // (on heavy roughing cuts in tough alloys, require stock width <= max_ae so Pass 1 never
+    // exceeds rated step-over / spindle torque).
+    if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6
+        && (!cap_pass1_to_max_ae || cross_len <= max_ae + 1e-6)
+    {
         return vec![0.0];
     }
 
     // Smart multi-pass symmetric facing with tight outer edge overhang (~3–5mm on Ø50–80mm cutters).
-    let edge_overhang = (tdia * 0.08)
+    // On heavy roughing cuts in steels/stainless/titanium (`cap_pass1_to_max_ae == true`), keep
+    // Pass 1 radial engagement <= `max_ae` so insert rating & spindle power are never overloaded.
+    let mut edge_overhang = (tdia * 0.08)
         .clamp(2.0, 5.0)
         .min(tdia * 0.15)
         .max(min_single_overhang);
+    if cap_pass1_to_max_ae {
+        let min_oh_for_ae = (tdia - max_ae).max(edge_overhang).min(tr * 0.95);
+        edge_overhang = edge_overhang.max(min_oh_for_ae);
+    }
     let c_outer = (cross_len * 0.5 + edge_overhang - tr).max(0.5);
     let span = 2.0 * c_outer;
     let min_overlap = (tdia * 0.08).clamp(1.5, 5.0).min(tdia * 0.25);
@@ -10138,6 +10150,7 @@ fn compute_face_mill_cross_positions(
 fn compile_face_mill_op(
     op: &ExpandedOp,
     tool: &HashMap<String, EvalVal>,
+    material: &str,
     sx: f64,
     sy: f64,
     retract_z: f64,
@@ -10182,11 +10195,36 @@ fn compile_face_mill_op(
         .unwrap_or("zigzag");
     let is_one_way = pattern.eq_ignore_ascii_case("one_way");
 
+    // Heavy-cut power guardrail: on deep face-roughing cuts (`step_down > 1.25mm`) in high-force
+    // steels/stainless/titanium/superalloys, cap Pass 1 radial engagement to `max_ae` so spindle
+    // torque and rated insert step-over are never exceeded. Light/skin cuts (<= 1.25mm) and
+    // aluminum/brass/plastics use the tight ~5mm outer overhang for minimum pass count.
+    let mat_env = crate::turning_geom::material_cutting_envelope(material);
+    let actual_max_ap = step_down.min((from_z - to_z).abs());
+    let cap_pass1_to_max_ae = actual_max_ap > 1.25 + 1e-6
+        && (mat_env.work_hardening || mat_env.specific_cutting_force_n_mm2 >= 1600.0);
+
     // Orient passes along Y only when stock is taller in Y than X AND doing so strictly
     // reduces pass count & reversals.
-    let passes_x = compute_face_mill_cross_positions(sy, tdia, max_ae, is_one_way, false, cut_dir);
+    let passes_x = compute_face_mill_cross_positions(
+        sy,
+        tdia,
+        max_ae,
+        is_one_way,
+        false,
+        cut_dir,
+        cap_pass1_to_max_ae,
+    );
     let (along_y, long_len, pass_cross) = if sy > sx + 1e-6 {
-        let passes_y = compute_face_mill_cross_positions(sx, tdia, max_ae, is_one_way, true, cut_dir);
+        let passes_y = compute_face_mill_cross_positions(
+            sx,
+            tdia,
+            max_ae,
+            is_one_way,
+            true,
+            cut_dir,
+            cap_pass1_to_max_ae,
+        );
         if passes_y.len() < passes_x.len() {
             (true, sy, passes_y)
         } else {
@@ -10826,8 +10864,21 @@ setup "Op 2" (axis: -Z) {
                     let half_w = w * 0.5;
                     for &is_one_way in &[false, true] {
                         let ys = super::compute_face_mill_cross_positions(
-                            w, tdia, max_ae, is_one_way, false, "climb",
+                            w, tdia, max_ae, is_one_way, false, "climb", false,
                         );
+                        // Also verify heavy-cut Pass-1 max_ae guardrail covers 100% with zero uncut strips.
+                        let ys_heavy = super::compute_face_mill_cross_positions(
+                            w, tdia, max_ae, is_one_way, false, "climb", true,
+                        );
+                        let top_h = ys_heavy.iter().map(|&y| y + tr).fold(f64::NEG_INFINITY, f64::max);
+                        let bot_h = ys_heavy.iter().map(|&y| y - tr).fold(f64::INFINITY, f64::min);
+                        assert!(
+                            top_h >= half_w - 1e-6 && bot_h <= -half_w + 1e-6,
+                            "Heavy-cut incomplete coverage for D={tdia}, W={w}, so={so_pct}%"
+                        );
+                        for pair in ys_heavy.windows(2) {
+                            assert!((pair[0] - pair[1]).abs() <= tdia - 1.0 + 1e-6);
+                        }
                         assert!(!ys.is_empty());
                         // Coverage check: outer edges must strictly exceed [-half_w, +half_w]
                         let top_cov = ys.iter().map(|&y| y + tr).fold(f64::NEG_INFINITY, f64::max);

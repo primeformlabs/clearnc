@@ -393,6 +393,13 @@ pub fn desired_smoothing_for_move(
         return None;
     }
 
+    // Gate dynamic smoothing strictly to machines whose profile explicitly declares smoothing
+    // support (`smoothing_on` & `smoothing_off`). Paid controller options like Fanuc/Mitsubishi
+    // AICC (`G05.1 Q1`) will alarm (`PS010`) on base controls without the option installed.
+    if machine.options.smoothing_on.is_none() || machine.options.smoothing_off.is_none() {
+        return None;
+    }
+
     if is_adaptive_rough || op == "level_rough" {
         return Some(dialect_smoothing_commands(machine, SmoothingMode::Rough));
     }
@@ -583,7 +590,8 @@ mod tests {
 
     #[test]
     fn dynamic_smoothing_engages_for_adaptive_and_3d_and_cancels_for_precision_bores() {
-        let fanuc = resolve_machine("fanuc_mill").unwrap();
+        let fanuc_base = resolve_machine("fanuc_mill").unwrap();
+        let fanuc_aicc = resolve_machine("fanuc_robodrill_d21lib5").unwrap();
         let haas = resolve_machine("haas_vf2ss").unwrap();
         let siemens = resolve_machine("siemens_828d_mill").unwrap();
 
@@ -593,9 +601,13 @@ mod tests {
             meta: json!({ "adaptive_rough": true }),
             ..Default::default()
         };
-        assert_eq!(
-            desired_smoothing_for_move(&adaptive_mv, &fanuc).unwrap().on_cmd,
-            "G05.1 Q1 (AICC HIGH-SPEED SMOOTHING ON)"
+        // Un-optioned base Fanuc (`smoothing_on: None`) must NOT emit paid-option G05.1 Q1
+        assert!(desired_smoothing_for_move(&adaptive_mv, &fanuc_base).is_none());
+        assert!(
+            desired_smoothing_for_move(&adaptive_mv, &fanuc_aicc)
+                .unwrap()
+                .on_cmd
+                .starts_with("G05.1 Q1")
         );
         assert_eq!(
             desired_smoothing_for_move(&adaptive_mv, &haas).unwrap().on_cmd,
@@ -611,7 +623,8 @@ mod tests {
             op_kind: "level_rough".into(),
             ..Default::default()
         };
-        assert!(desired_smoothing_for_move(&level_rough_mv, &fanuc).is_some());
+        assert!(desired_smoothing_for_move(&level_rough_mv, &fanuc_base).is_none());
+        assert!(desired_smoothing_for_move(&level_rough_mv, &fanuc_aicc).is_some());
         assert_eq!(
             desired_smoothing_for_move(&level_rough_mv, &haas).unwrap().on_cmd,
             "G187 P1 (HAAS SMOOTHING ROUGH)"
