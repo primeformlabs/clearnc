@@ -127,7 +127,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "face" | "back_face" => Some(&["tool", "from_z", "to_z", "doc", "depth_of_cut", "speed", "feed", "coolant"]),
         "turn_rough" | "bore_rough" => Some(&[
             "tool", "profile", "doc", "depth_of_cut", "leave_dia", "leave_x", "leave_z",
-            "speed", "feed", "coolant",
+            "cleanup_pass", "speed", "feed", "coolant",
         ]),
         "turn_finish" | "bore_finish" => Some(&["tool", "profile", "comp_mode", "speed", "feed", "coolant"]),
         "groove" => Some(&[
