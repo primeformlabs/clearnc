@@ -883,12 +883,14 @@ structure Block where
   f               : Option Int := none
   t               : Option Int := none
   h               : Option Int := none
+  d               : Option Int := none
   r               : Option Micron := none
   p               : Option Int := none
   q               : Option Int := none
   e               : Option Micron := none
   cycle832On      : Bool := false
   cycle832Off     : Bool := false
+  supa            : Bool := false
   siemensTapCycle : Bool := false
   unknownCmds     : List String := []
   deriving Repr, DecidableEq
@@ -920,7 +922,7 @@ def allowedMill3GSub : List (Int × Int) :=
 
 /-- Fail-closed whitelist of recognized 3-axis VMC M-codes (excludes `M98`/`M99` unverified subprograms). -/
 def allowedMill3M : List Int :=
-  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 88, 89]
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 88, 89]
 
 /-- Mathematical predicate: every command, G-code, fractional G-subcode, M-code, and `G65` macro
     in a block belongs strictly to the explicitly verified whitelist (fail-closed gatekeeper). -/
@@ -1940,9 +1942,9 @@ def Mill3State.initial (cfg : Mill3Config) : Mill3State := {
 def isMill3EndBlock (b : Block) : Bool :=
   b.hasM 30 || b.hasM 2
 
-/-- Machine-home return (`G28` or `G53`). -/
+/-- Machine-home return (`G28`, `G53`, Okuma `G30`, or Siemens `SUPA`). -/
 def isMill3HomeBlock (b : Block) : Bool :=
-  b.hasG 28 || b.hasG 53
+  b.hasG 28 || b.hasG 53 || b.hasG 30 || b.supa
 
 /-- Non-motion control block (end/home/dwell/G52/G10/G65/G68/G69/standalone G43/M06/M00/M01/G05).
     Combined `G00 G43 H.. Z..` blocks carry an axis word and are verified as real rapid moves. -/
@@ -2018,8 +2020,10 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
     else if b.hasM 3 || b.hasM 4 || b.hasM 29 then true
     else st.spindleOn
   let tlcActive'  :=
-    if b.hasM 6 || b.hasG 49 then false
-    else if b.hasG 43 && (b.h.getD 0 > 0) then true
+    if b.hasM 6 || b.hasG 49 || (b.supa && b.d == some 0) then false
+    else if (b.hasG 43 && (b.h.getD 0 > 0)) || b.hasG 56 then true
+    else if b.d.isSome && b.gCodes.isEmpty && b.mCodes.isEmpty && !b.hasAxisWord then
+      decide (b.d.getD 0 > 0)
     else st.tlcActive
   let inCanned'   :=
     if b.hasG 80 then false
@@ -2035,8 +2039,8 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
       g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
       hasEnded := true }
   else if isMill3HomeBlock b then
-    let zHome' := if b.z.isSome then true else st.zAtHome
-    let curZ'  := if b.z.isSome then cfg.retractZ else st.curZ
+    let zHome' := if b.z.isSome || b.hasG 30 || b.supa then true else st.zAtHome
+    let curZ'  := if b.z.isSome || b.hasG 30 || b.supa then cfg.retractZ else st.curZ
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
       planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
@@ -3046,6 +3050,105 @@ def crashMill3HolderClipsClamp : List Block := [
 theorem mill3_rejects_holder_into_clamp :
     ∃ v, checkMill3Program mill3HolderClampConfig crashMill3HolderClipsClamp = .reject v ∧
          v.kind = .holderIntoKeepOut "left_strap" ∧ v.lineNo = 8 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Siemens 3-Axis Parity Witness**: `SUPA G00 Z0. D0` retracts Z to home and cancels TLC,
+    followed by `T4 M6`, standalone `D1` TLC activation, and `G01` cutting — ACCEPTED! -/
+def safeMill3SiemensWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 71, 40, 80] },
+  { lineNo := 2,  gCodes := [0], z := some 0, d := some 0, supa := true },
+  { lineNo := 3,  mCodes := [6], t := some 4 },
+  { lineNo := 4,  d := some 1 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 8000 },
+  { lineNo := 7,  gCodes := [0], x := some 10000, y := some 10000 },
+  { lineNo := 8,  gCodes := [0], z := some 2000 },
+  { lineNo := 9,  gCodes := [1], z := some (-5000), f := some 400000 },
+  { lineNo := 10, gCodes := [0], z := some 35000 },
+  { lineNo := 11, mCodes := [5] },
+  { lineNo := 12, gCodes := [0], z := some 0, d := some 0, supa := true },
+  { lineNo := 13, mCodes := [30] }
+]
+
+theorem mill3_accepts_siemens_supa_d1_witness :
+    checkMill3Program defaultMill3Config safeMill3SiemensWitness = .accept 13 := by
+  decide
+
+/-- **Okuma 3-Axis Parity Witness**: `G30 P1` retracts Z to home, followed by `T1 M06`,
+    `G00 G56 H01 Z35.` TLC activation, and `G01` cutting — ACCEPTED! -/
+def safeMill3OkumaWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 80] },
+  { lineNo := 2,  gCodes := [30], p := some 1 },
+  { lineNo := 3,  mCodes := [6], t := some 1 },
+  { lineNo := 4,  gCodes := [54] },
+  { lineNo := 5,  mCodes := [3], s := some 8000 },
+  { lineNo := 6,  gCodes := [0, 56], h := some 1, z := some 35000 },
+  { lineNo := 7,  gCodes := [0], x := some 10000, y := some 10000 },
+  { lineNo := 8,  gCodes := [0], z := some 2000 },
+  { lineNo := 9,  gCodes := [1], z := some (-5000), f := some 400000 },
+  { lineNo := 10, gCodes := [0], z := some 35000 },
+  { lineNo := 11, mCodes := [5] },
+  { lineNo := 12, gCodes := [30], p := some 1 },
+  { lineNo := 13, mCodes := [30] }
+]
+
+theorem mill3_accepts_okuma_g30_g56_witness :
+    checkMill3Program defaultMill3Config safeMill3OkumaWitness = .accept 13 := by
+  decide
+
+/-- **Helical Thread-Mill Safe Witness**: Tangential linear `G41` lead-in -> 360-deg helical
+    `G03` interpolation (`I=-1.25mm, J=0, dZ=+1.5mm`) -> linear `G40` lead-out — ACCEPTED! -/
+def safeMill3HelicalThreadMillWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 49, 80] },
+  { lineNo := 2,  gCodes := [91, 28], z := some 0 },
+  { lineNo := 3,  gCodes := [90] },
+  { lineNo := 4,  mCodes := [6], t := some 7 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 4000 },
+  { lineNo := 7,  gCodes := [0], x := some 0, y := some 0 },
+  { lineNo := 8,  gCodes := [0, 43], h := some 7, z := some 35000 },
+  { lineNo := 9,  gCodes := [0], z := some 2000 },
+  { lineNo := 10, gCodes := [1], z := some (-9000), f := some 400000 },
+  { lineNo := 11, gCodes := [1, 41], d := some 7, x := some 1250, y := some 0, f := some 250000 },
+  { lineNo := 12, gCodes := [3], x := some 1250, y := some 0, z := some (-7500), i := some (-1250), j := some 0, f := some 200000 },
+  { lineNo := 13, gCodes := [1, 40], x := some 0, y := some 0, f := some 300000 },
+  { lineNo := 14, gCodes := [0], z := some 35000 },
+  { lineNo := 15, mCodes := [5] },
+  { lineNo := 16, gCodes := [91, 28], z := some 0 },
+  { lineNo := 17, gCodes := [90] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem mill3_accepts_helical_thread_mill_witness :
+    checkMill3Program defaultMill3Config safeMill3HelicalThreadMillWitness = .accept 18 := by
+  decide
+
+/-- **Helical Thread-Mill Crash Witness**: Activating `G41` directly on the helical `G03`
+    thread interpolation move instead of a tangential linear lead-in is REJECTED (`compOnArc`)! -/
+def crashMill3HelicalThreadMillCompOnArc : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 49, 80] },
+  { lineNo := 2,  gCodes := [91, 28], z := some 0 },
+  { lineNo := 3,  gCodes := [90] },
+  { lineNo := 4,  mCodes := [6], t := some 7 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 4000 },
+  { lineNo := 7,  gCodes := [0], x := some 0, y := some 0 },
+  { lineNo := 8,  gCodes := [0, 43], h := some 7, z := some 35000 },
+  { lineNo := 9,  gCodes := [0], z := some 2000 },
+  { lineNo := 10, gCodes := [1], z := some (-9000), f := some 400000 },
+  { lineNo := 11, gCodes := [1], x := some 1250, y := some 0, f := some 250000 },
+  { lineNo := 12, gCodes := [3, 41], d := some 7, x := some 1250, y := some 0, z := some (-7500), i := some (-1250), j := some 0, f := some 200000 },
+  { lineNo := 13, gCodes := [1, 40], x := some 0, y := some 0, f := some 300000 },
+  { lineNo := 14, gCodes := [0], z := some 35000 },
+  { lineNo := 15, mCodes := [5] },
+  { lineNo := 16, gCodes := [91, 28], z := some 0 },
+  { lineNo := 17, gCodes := [90] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem mill3_rejects_helical_thread_mill_comp_on_arc :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3HelicalThreadMillCompOnArc = .reject v ∧
+         v.kind = .compOnArc ∧ v.lineNo = 12 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGate

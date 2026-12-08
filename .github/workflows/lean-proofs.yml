@@ -107,6 +107,10 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.arcConsistentIntB_eq_true_implies_consistent
           #print axioms ClearNCProofs.SafetyGate.KeepOutBox.arcIntersectsB_eq_false_implies_clears
           #print axioms ClearNCProofs.SafetyGate.KeepOutBox.holderIntersectsB_eq_false_implies_clears
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_siemens_supa_d1_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_okuma_g30_g56_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_helical_thread_mill_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_helical_thread_mill_comp_on_arc
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_master
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rotary_index_safety
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_clean_tool_change
@@ -173,6 +177,25 @@ jobs:
           #print axioms ClearNCProofs.ProcessGeometry.canonical_180_flips_are_SO3
           #print axioms ClearNCProofs.ProcessGeometry.turning_insert_relief_clears_backwall
           #print axioms ClearNCProofs.ProcessGeometry.subspindle_handoff_state_machine_safe
+          #print axioms ClearNCProofs.AdvancedCamSafety.wear_comp_sign_and_convergence
+          #print axioms ClearNCProofs.AdvancedCamSafety.max_adjust_exceeded_always_halts_before_offset_write
+          #print axioms ClearNCProofs.AdvancedCamSafety.scrap_guard_never_recuts_past_tolerance
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_bore_probe_0p015_closed_loop
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_kinematics_8cases_exact_handedness_and_cut_dir
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_mill_pilot_clearance
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_mill_helical_feed_scaling_exact
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_sus304_m10x1p5_d7p5_thread_mill
+          #print axioms ClearNCProofs.AdvancedCamSafety.auto_params_never_overrides_explicit
+          #print axioms ClearNCProofs.AdvancedCamSafety.auto_params_respects_rpm_power_deflection_and_rubbing_envelope
+          #print axioms ClearNCProofs.AdvancedCamSafety.live_top_z_never_overclaims_removed_stock
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_auto_params_and_live_top_z
+          #print axioms ClearNCProofs.AdvancedCamSafety.micro_lift_clears_machined_floor
+          #print axioms ClearNCProofs.AdvancedCamSafety.rct_feed_multiplier_bounded_and_light_ae_only
+          #print axioms ClearNCProofs.AdvancedCamSafety.open_pocket_outside_entry_clears_stock_face
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_adaptive_micro_lift_rct_open_entry
+          #print axioms ClearNCProofs.AdvancedCamSafety.conservative_rest_stock_never_treats_uncut_as_air
+          #print axioms ClearNCProofs.AdvancedCamSafety.corner_cusp_peeling_bounds_engagement
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_rest_machining_12mm_to_4mm
           EOF
           OUT=$(lake env lean /tmp/check_axioms.lean)
           echo "$OUT"
@@ -199,6 +222,7 @@ jobs:
           ./target/debug/clearnc certify examples/aerospace_rib_head_table_mill5.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc --controller okuma_multus_u3000
+          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |

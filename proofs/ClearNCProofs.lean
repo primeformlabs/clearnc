@@ -9,3 +9,4 @@ import ClearNCProofs.PocketEngagement
 import ClearNCProofs.FiveAxisKinematics
 import ClearNCProofs.TrochoidalHem
 import ClearNCProofs.ProcessGeometry
+import ClearNCProofs.AdvancedCamSafety

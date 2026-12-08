@@ -174,9 +174,10 @@ def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
     i := rb.i, j := rb.j, k := rb.k
     u := rb.u, w := rb.w
     s := rb.s, f := rb.f, t := rb.t
-    h := rb.h, r := rb.r, p := rb.p, q := rb.q, e := rb.e
+    h := rb.h, d := rb.d, r := rb.r, p := rb.p, q := rb.q, e := rb.e
     cycle832On := rb.cycle832On
     cycle832Off := rb.cycle832Off
+    supa := rb.supa
     siemensTapCycle := rb.siemensTapCycle
     unknownCmds := rb.unknownCmds }
 
