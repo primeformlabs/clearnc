@@ -169,7 +169,8 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "step_over", "entry", "leave_wall", "leave_floor", "plunge_feed",
+            "step_down", "step_over", "strategy", "micro_lift", "max_engagement", "chip_thinning",
+            "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "rest_pocket" => Some(&[
@@ -2840,9 +2841,40 @@ fn validate_common_op(
         ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("slow_feed_below", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
+        ("micro_lift", &[Dimension::Length][..], SignRule::NonNeg),
+        ("max_engagement", &[Dimension::Angle, Dimension::Percent][..], SignRule::Positive),
     ] {
         if let Some(v) = op.fields.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
+        }
+    }
+    if let Some(sv) = op.fields.get("strategy") {
+        if let Err(bad) = crate::adaptive_mill::parse_pocket_strategy(Some(sv)) {
+            report.add_error(
+                "CNC-U12",
+                "invalid_pocket_strategy",
+                format!(
+                    "Operation '{}' has unknown strategy '{bad}'. Expected 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'.",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Set strategy to 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'."),
+            );
+        }
+    }
+    if let Some(ct) = op.fields.get("chip_thinning") {
+        if ct.as_bool().is_none() {
+            report.add_error(
+                "CNC-U12",
+                "invalid_chip_thinning",
+                format!("Operation '{}' field 'chip_thinning' must be a boolean (true or false).", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Set `chip_thinning: true` or `chip_thinning: false`."),
+            );
         }
     }
 
@@ -4721,7 +4753,7 @@ fn validate_milling_cutting_load(
         }
     }
 
-    let troch_peel_ae = crate::process_health::pocket_trochoidal_peel_ae_mm(prog, op, tdia);
+    let troch_peel_ae = crate::adaptive_mill::effective_pocket_ae_mm(prog, Some(setup), op, tdia);
     let prior_inside_ae = crate::process_health::prior_internal_rough_ae_mm(prog, setup, op);
     let nominal_ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
@@ -4764,6 +4796,7 @@ fn validate_milling_cutting_load(
                 );
             } else if env.work_hardening
                 && matches!(op.kind.as_str(), "pocket" | "slot")
+                && ae_v > tdia * 0.22
                 && ld_ratio >= 3.5
                 && ap_v > tdia * 0.15
             {

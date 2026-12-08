@@ -1183,7 +1183,16 @@ fn check_mill_op_samples(
             "pocket" | "rest_pocket" => {
                 if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
                     if let Some(bcont) = prog.contours.get(bname) {
-                        if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                        let sd_opt = if mv.op_kind == "pocket" {
+                            if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                            } else {
+                                signed_dist_contour((sx, sy), bcont, &op.transform)
+                            }
+                        } else {
+                            signed_dist_contour((sx, sy), bcont, &op.transform)
+                        };
+                        if let Some(sd) = sd_opt {
                             let gouge = req_clear - sd;
                             if gouge > GOUGE_TOL_MM {
                                 record(
@@ -2430,7 +2439,16 @@ fn replay_mill3_gcode_gouges(
                                     let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                     if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                         if let Some(bcont) = prog.contours.get(bname) {
-                                            if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                                            let sd_opt = if op.kind == "pocket" {
+                                                if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                                    crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                                                } else {
+                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                }
+                                            } else {
+                                                signed_dist_contour((sx, sy), bcont, &op.transform)
+                                            };
+                                            if let Some(sd) = sd_opt {
                                                 let gouge = req_clear - sd;
                                                 if gouge > GOUGE_TOL_MM {
                                                     let rule = if op.kind == "profile_inside" {
@@ -3190,7 +3208,16 @@ fn replay_tilted_milling_gcode_gouges(
                                         let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                         if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                             if let Some(bcont) = prog.contours.get(bname) {
-                                                if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                                                let sd_opt = if op.kind == "pocket" {
+                                                    if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                                        crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                                                    } else {
+                                                        signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                    }
+                                                } else {
+                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                };
+                                                if let Some(sd) = sd_opt {
                                                     let gouge = req_clear - sd;
                                                     if gouge > GOUGE_TOL_MM {
                                                         let rule = if op.kind == "profile_inside" {

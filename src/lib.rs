@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(all(feature = "wasm", target_arch = "wasm32")), forbid(unsafe_code))]
 
+pub mod adaptive_mill;
 pub mod ast;
 pub mod builder;
 pub mod cad_csg3d;
