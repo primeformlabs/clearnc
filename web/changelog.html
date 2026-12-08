@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.13" />
+  <link rel="stylesheet" href="./landing.css?v=0.18.14" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.13</span>
+        <span class="brand-tag">v0.18.14</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.13
+            Release Notes &middot; ClearNC v0.18.14
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 35 of 35 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 36 of 36 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,36 @@
           </article>
           -->
 
-          <!-- ===== v0.18.13 (LATEST): Shop-Floor Slot Safety, Trochoidal Peeling, Concave-Arc Feed Scaling & Studio -Z Arc Fix ===== -->
-          <article id="v0.18.13" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.18.14 (LATEST): Tight Internal Lead-In Clamping & Zero-Gouge Narrow Slot Inset Fix ===== -->
+          <article id="v0.18.14" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.14" target="_blank" rel="noopener noreferrer">v0.18.14</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Tight Internal Contour Safety</span>
+                  <h2>Tight Internal Lead-In Clamping &amp; Exact Narrow-Slot Inset Geometry</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Tight Internal Lead-In &amp; Lead-Out Clamping (Issue #32):</strong> Honored small valid arc lead-ins in CAM/wear modes and clamped both arc and linear fallback lead-in/lead-out moves strictly inside the contour&rsquo;s available interior clearance so entries in tight slots never cross into the opposite finished wall.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Removed 0.50&nbsp;mm Internal Inset Floor:</strong> Eliminated the artificial 0.50&nbsp;mm half-width/radius floor and 0.25&nbsp;mm corner-radius cutoff on tight internal rectangles, slots, and circles, preserving exact wall allowances and smooth rounded slot ends down to tight clearances.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Lean 4 CI &amp; Full Suite Verification:</strong> Updated Lean 4 CI synthetic mutation anchors to match exact-center pocket entry and full-slot derated feeds; verified all 55 machines, 16 examples, and tight-slot regression certifications with zero gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.13: Shop-Floor Slot Safety, Trochoidal Peeling, Concave-Arc Feed Scaling & Studio -Z Arc Fix ===== -->
+          <article id="v0.18.13" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.13" target="_blank" rel="noopener noreferrer">v0.18.13</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -138,7 +166,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Milling Safety &amp; Studio Export Fix</span>
+                  <span class="release-kicker">Shop-Floor Milling Safety &amp; Studio Export Fix</span>
                   <h2>Trochoidal Slot Peeling, Pilot-Hole Snapping, Concave-Arc Feed Scaling &amp; Studio <code>-Z</code> Arc Fix</h2>
                 </div>
               </div>
@@ -1542,7 +1570,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.13 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.18.14 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1557,6 +1585,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.13"></script>
+  <script src="./landing.js?v=0.18.14"></script>
 </body>
 </html>

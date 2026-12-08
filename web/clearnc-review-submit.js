@@ -141,7 +141,7 @@ export function buildDefaultIssueTitle(payload = {}) {
  * Build a crisp, structured Markdown diagnostic report for a ClearNC program.
  *
  * @param {object} payload
- * @param {string} [payload.version='v0.18.13']
+ * @param {string} [payload.version='v0.18.14']
  * @param {string} [payload.fileName='untitled.cnc']
  * @param {string} [payload.flavor='mill_3axis']
  * @param {string} [payload.machineId]
@@ -159,7 +159,7 @@ export function buildDefaultIssueTitle(payload = {}) {
  */
 export function buildReviewReport(payload = {}) {
   const {
-    version = 'v0.18.13',
+    version = 'v0.18.14',
     fileName = 'untitled.cnc',
     flavor = 'mill_3axis',
     machineId = '',
