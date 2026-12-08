@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::compiler_mill3::PickupMode;
 use crate::expander::{EvalVal, EvaluatedProfile, EvaluatedProfileSeg, ExpandedOp, ExpandedProgram, ExpandedSetup};
+use crate::lathe_opt;
 use crate::lathe_path;
 use crate::machines::MachineProfile;
 use crate::motion::{MotionPlan, Move, SetupMotion};
@@ -1160,6 +1161,37 @@ pub fn compile_lathe_with_options(
                                         }
                                         cur_d = next_d;
                                     }
+                                    let run_cleanup = match op.fields.get("cleanup_pass").and_then(EvalVal::as_bool) {
+                                        Some(v) => v,
+                                        None => lathe_opt::profile_has_taper_chamfer_or_fillet(prof),
+                                    };
+                                    if run_cleanup {
+                                        let cleanup_params = lathe_opt::OdCleanupParams {
+                                            prof,
+                                            leave_dia,
+                                            leave_z,
+                                            stock_dia,
+                                            front_z,
+                                            front_clr_z,
+                                            clr_r,
+                                            jaw_face_z,
+                                            jaw_margin,
+                                            raw_nose_r,
+                                            tip_dir,
+                                            is_nose_centre: ref_pt == "nose_centre",
+                                            tool_env: tool_env.as_ref(),
+                                            headstock,
+                                            feed,
+                                            feed_mode: &fmode,
+                                        };
+                                        lathe_opt::emit_od_rough_cleanup_pass(
+                                            &cleanup_params,
+                                            &base,
+                                            &mut at_safe_od,
+                                            &mut at_front_clr_z,
+                                            &mut moves,
+                                        );
+                                    }
                                     if !at_safe_od {
                                         moves.push(Move {
                                             kind: "rapid".into(),
@@ -1392,6 +1424,35 @@ pub fn compile_lathe_with_options(
                                         moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(front_clr_z), ..base.clone() });
                                     }
                                 }
+                                let run_cleanup = match op.fields.get("cleanup_pass").and_then(EvalVal::as_bool) {
+                                    Some(v) => v,
+                                    None => lathe_opt::profile_has_taper_chamfer_or_fillet(prof),
+                                };
+                                if run_cleanup {
+                                    let id_tool_env = build_turning_envelope_on(tool, true, turret, default_mounting);
+                                    let tool_max_reach = tool
+                                        .get("max_reach")
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| q.value);
+                                    let cleanup_params = lathe_opt::IdCleanupParams {
+                                        prof,
+                                        leave_dia,
+                                        leave_z,
+                                        front_z,
+                                        front_clr_z,
+                                        clr_r,
+                                        start_d,
+                                        drilled_bore_depth,
+                                        jaw_face_z,
+                                        jaw_margin,
+                                        tool_max_reach,
+                                        tool_env: id_tool_env.as_ref(),
+                                        headstock,
+                                        feed,
+                                        feed_mode: &fmode,
+                                    };
+                                    lathe_opt::emit_id_rough_cleanup_pass(&cleanup_params, &base, &mut moves);
+                                }
                             }
                         }
                     }
@@ -1592,67 +1653,133 @@ pub fn compile_lathe_with_options(
                             let safe_id_dia = (throat_id - clr_gap).max(0.5);
                             let local_id = throat_id.min(to_dia);
 
-                            moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(front_clr_z), meta: blade_meta.clone(), ..base.clone() });
-                            for z_pos_phys in stations {
-                                let z_pos = z_pos_phys + blade_z_shift;
-                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                                let mut cur_d = local_id;
-                                if to_dia > cur_d + 1e-6 {
-                                    while cur_d < to_dia - 1e-6 {
-                                        let next_d = (cur_d + 2.0 * peck).min(to_dia);
-                                        moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                        if next_d < to_dia - 1e-6 {
-                                            let chip_retract = (next_d - 2.0).max(safe_id_dia);
-                                            moves.push(Move { kind: "rapid".into(), dia: Some(chip_retract), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                            let bore_min_z = turned_id_profile
+                                .map(|prof| {
+                                    sample_profile_polyline(prof)
+                                        .iter()
+                                        .map(|&(z, _)| z)
+                                        .fold(f64::INFINITY, f64::min)
+                                })
+                                .filter(|z| z.is_finite())
+                                .or_else(|| {
+                                    (drilled_bore_depth.is_finite() && drilled_bore_depth > 0.1)
+                                        .then_some(front_z - drilled_bore_depth)
+                                });
+
+                            let wide_handled = if lathe_opt::is_wide_groove(width, tw) {
+                                let wg = lathe_opt::WideGrooveParams {
+                                    z_start,
+                                    width,
+                                    tool_width: tw,
+                                    to_dia,
+                                    local_surface_dia: local_id,
+                                    clearance_dia: safe_id_dia,
+                                    safe_dia: safe_id_dia,
+                                    front_clr_z,
+                                    peck,
+                                    edge_chamfer,
+                                    blade_z_shift,
+                                    feed,
+                                    feed_mode: fmode.clone(),
+                                    jaw_face_z,
+                                    jaw_margin,
+                                    bore_min_z,
+                                };
+                                lathe_opt::emit_wide_id_groove_moves(&wg, &base, &blade_meta, &mut moves)
+                            } else {
+                                false
+                            };
+
+                            if !wide_handled {
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(front_clr_z), meta: blade_meta.clone(), ..base.clone() });
+                                for z_pos_phys in stations {
+                                    let z_pos = z_pos_phys + blade_z_shift;
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                    let mut cur_d = local_id;
+                                    if to_dia > cur_d + 1e-6 {
+                                        while cur_d < to_dia - 1e-6 {
+                                            let next_d = (cur_d + 2.0 * peck).min(to_dia);
+                                            moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                            if next_d < to_dia - 1e-6 {
+                                                let chip_retract = (next_d - 2.0).max(safe_id_dia);
+                                                moves.push(Move { kind: "rapid".into(), dia: Some(chip_retract), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                            }
+                                            cur_d = next_d;
                                         }
-                                        cur_d = next_d;
+                                    } else {
+                                        moves.push(Move { kind: "linear".into(), dia: Some(to_dia), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
                                     }
-                                } else {
-                                    moves.push(Move { kind: "linear".into(), dia: Some(to_dia), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
                                 }
-                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                            }
-                            if edge_chamfer > 1e-4 {
-                                let ec = edge_chamfer.min(((to_dia - local_id) * 0.5).max(0.0));
-                                if ec > 1e-4 {
-                                    let z_ch = z_start + ec + blade_z_shift;
-                                    let z_st_prog = z_start + blade_z_shift;
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), dia: Some(local_id), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), dia: Some(local_id + 2.0 * ec), z: Some(z_st_prog), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_st_prog), meta: blade_meta.clone(), ..base.clone() });
+                                if edge_chamfer > 1e-4 {
+                                    let ec = edge_chamfer.min(((to_dia - local_id) * 0.5).max(0.0));
+                                    if ec > 1e-4 {
+                                        let z_ch = z_start + ec + blade_z_shift;
+                                        let z_st_prog = z_start + blade_z_shift;
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "linear".into(), dia: Some(local_id), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "linear".into(), dia: Some(local_id + 2.0 * ec), z: Some(z_st_prog), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(z_st_prog), meta: blade_meta.clone(), ..base.clone() });
+                                    }
                                 }
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(front_clr_z), meta: blade_meta.clone(), ..base.clone() });
                             }
-                            moves.push(Move { kind: "rapid".into(), dia: Some(safe_id_dia), z: Some(front_clr_z), meta: blade_meta.clone(), ..base.clone() });
                         } else {
                             let local_od = od_dia_at_z(turned_od_profile, Some(z_start), stock_dia);
                             let start_dia = local_od + 2.0 * clr_r;
                             let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia);
-                            for z_pos_phys in stations {
-                                let z_pos = z_pos_phys + blade_z_shift;
-                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, meta: blade_meta.clone(), ..base.clone() });
-                                moves.push(Move { kind: "rapid".into(), dia: None, z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                                let mut cur_d = local_od;
-                                while cur_d > to_dia + 1e-6 {
-                                    let next_d = (cur_d - 2.0 * peck).max(to_dia);
-                                    moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some((next_d + 2.0).min(start_dia)), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                                    cur_d = next_d;
-                                }
-                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
-                            }
-                            if edge_chamfer > 1e-4 {
-                                let ec = edge_chamfer.min(((local_od - to_dia) * 0.5).max(0.0));
-                                if ec > 1e-4 {
-                                    let z_ch = z_start + ec + blade_z_shift;
-                                    let z_st_prog = z_start + blade_z_shift;
+
+                            let wide_handled = if lathe_opt::is_wide_groove(width, tw) {
+                                let wg = lathe_opt::WideGrooveParams {
+                                    z_start,
+                                    width,
+                                    tool_width: tw,
+                                    to_dia,
+                                    local_surface_dia: local_od,
+                                    clearance_dia: start_dia,
+                                    safe_dia: safe_od_dia,
+                                    front_clr_z,
+                                    peck,
+                                    edge_chamfer,
+                                    blade_z_shift,
+                                    feed,
+                                    feed_mode: fmode.clone(),
+                                    jaw_face_z,
+                                    jaw_margin,
+                                    bore_min_z: None,
+                                };
+                                lathe_opt::emit_wide_od_groove_moves(&wg, &base, &blade_meta, &mut moves)
+                            } else {
+                                false
+                            };
+
+                            if !wide_handled {
+                                for z_pos_phys in stations {
+                                    let z_pos = z_pos_phys + blade_z_shift;
                                     moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), dia: Some(local_od), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "linear".into(), dia: Some(local_od - 2.0 * ec), z: Some(z_st_prog), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
-                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_st_prog), meta: blade_meta.clone(), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: None, z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                    let mut cur_d = local_od;
+                                    while cur_d > to_dia + 1e-6 {
+                                        let next_d = (cur_d - 2.0 * peck).max(to_dia);
+                                        moves.push(Move { kind: "linear".into(), dia: Some(next_d), z: Some(z_pos), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), dia: Some((next_d + 2.0).min(start_dia)), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                        cur_d = next_d;
+                                    }
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_pos), meta: blade_meta.clone(), ..base.clone() });
+                                }
+                                if edge_chamfer > 1e-4 {
+                                    let ec = edge_chamfer.min(((local_od - to_dia) * 0.5).max(0.0));
+                                    if ec > 1e-4 {
+                                        let z_ch = z_start + ec + blade_z_shift;
+                                        let z_st_prog = z_start + blade_z_shift;
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_ch), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "linear".into(), dia: Some(local_od), z: Some(z_ch), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "linear".into(), dia: Some(local_od - 2.0 * ec), z: Some(z_st_prog), feed: Some(feed), feed_mode: Some(fmode.clone()), meta: blade_meta.clone(), ..base.clone() });
+                                        moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(z_st_prog), meta: blade_meta.clone(), ..base.clone() });
+                                    }
                                 }
                             }
                         }

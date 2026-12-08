@@ -43,10 +43,10 @@ fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
         ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xe36d79cbe562c8ed, 631),
         ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x6c25d1f7ee103da8, 632),
         ("manifold_5sided_mill5.cnc", "siemens_840d", 0x1561e897b5c5cf4b, 475),
-        // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
-        // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
-        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),
-        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0xe748531a847b3d15, 228),
+        // Updated after G71-style profile-following rough cleanup pass on chamfered/filleted `od_shaft`
+        // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).
+        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x4a17571edcf18389, 239),
+        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x17340e9aa7d4b7a9, 239),
         // Updated after internal concave-arc feed scaling (audited, 0 collisions / 0 gouges).
         ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xe1d865c236b084f1, 351),
     ];

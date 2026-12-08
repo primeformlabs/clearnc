@@ -19,6 +19,7 @@ pub mod gcode_verify;
 pub mod geom2d;
 pub mod gouge_verify;
 pub mod inprocess_probe;
+pub mod lathe_opt;
 pub mod lathe_path;
 pub mod lexer;
 pub mod machines;

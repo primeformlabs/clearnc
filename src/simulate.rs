@@ -2083,25 +2083,62 @@ fn simulate_lathe_setup(
                         if mv.op_kind == "part_off" && pre_partoff_state.is_none() {
                             pre_partoff_state = Some((od_r.clone(), id_r.clone(), phys_blade_front_z, tool_width));
                         }
-                        let z_lo = phys_blade_back_z - 0.05;
-                        let z_hi = phys_blade_front_z + bin_size * 0.6;
-                        if is_id_groove {
+                        if mv.op_kind == "groove" && (next_z - cur_z).abs() > 1e-4 {
+                            let phys_z0 = cur_z - blade_z_shift;
+                            let phys_z1 = phys_blade_front_z;
+                            let dz = phys_z1 - phys_z0;
+                            let z_span_lo = phys_z0.min(phys_z1) - tool_width - 0.05;
+                            let z_span_hi = phys_z0.max(phys_z1) + bin_size * 0.6;
                             for i in 0..n_bins {
-                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
-                                    id_r[i] = id_r[i].max(r1.min(od_r[i]));
-                                    if id_r[i] >= od_r[i] {
-                                        od_r[i] = 0.0;
-                                        id_r[i] = 0.0;
+                                let zb = z_bins[i];
+                                if zb < z_span_lo || zb > z_span_hi || od_r[i] <= 0.0 {
+                                    continue;
+                                }
+                                let t_a = (zb - bin_size * 0.6 - phys_z0) / dz;
+                                let t_b = (zb + tool_width + 0.05 - phys_z0) / dz;
+                                let t_lo = t_a.min(t_b).max(0.0);
+                                let t_hi = t_a.max(t_b).min(1.0);
+                                if t_lo <= t_hi + 1e-9 {
+                                    let ra = r0 + (r1 - r0) * t_lo;
+                                    let rb = r0 + (r1 - r0) * t_hi;
+                                    if is_id_groove {
+                                        let r_cut = ra.max(rb);
+                                        id_r[i] = id_r[i].max(r_cut.min(od_r[i]));
+                                        if id_r[i] >= od_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
+                                    } else {
+                                        let r_cut = ra.min(rb);
+                                        od_r[i] = od_r[i].min(r_cut);
+                                        if od_r[i] <= id_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
                                     }
                                 }
                             }
                         } else {
-                            for i in 0..n_bins {
-                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
-                                    od_r[i] = od_r[i].min(r1);
-                                    if od_r[i] <= id_r[i] {
-                                        od_r[i] = 0.0;
-                                        id_r[i] = 0.0;
+                            let z_lo = phys_blade_back_z - 0.05;
+                            let z_hi = phys_blade_front_z + bin_size * 0.6;
+                            if is_id_groove {
+                                for i in 0..n_bins {
+                                    if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                        id_r[i] = id_r[i].max(r1.min(od_r[i]));
+                                        if id_r[i] >= od_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for i in 0..n_bins {
+                                    if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                        od_r[i] = od_r[i].min(r1);
+                                        if od_r[i] <= id_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
                                     }
                                 }
                             }
