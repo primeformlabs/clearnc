@@ -314,7 +314,11 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         }
 
         for step in &setup.steps {
+            let mut skip_hole_ops_until: usize = 0;
             for (op_idx_in_step, op) in step.ops.iter().enumerate() {
+                if op_idx_in_step < skip_hole_ops_until {
+                    continue;
+                }
                 let base = Move {
                     setup_title: setup.title.clone(),
                     step_index: step.index,
@@ -4713,19 +4717,55 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         }
                     }
                     "thread_mill" => {
-                        crate::thread_mill::compile_thread_mill_op(
+                        let mut raw_pts = resolve_op_points(op, prog);
+                        let mut end_idx = op_idx_in_step + 1;
+                        while let Some(nop) = step.ops.get(end_idx) {
+                            if crate::hole_opt::can_coalesce_hole_ops(op, nop) {
+                                raw_pts.extend(resolve_op_points(nop, prog));
+                                end_idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        skip_hole_ops_until = end_idx;
+                        let strict = crate::hole_opt::is_hole_order_strict(prog, setup, step, op);
+                        let prior_xy = crate::hole_opt::last_tool_xy_since_change(&moves);
+                        let ordered_pts =
+                            crate::hole_opt::optimize_hole_order(&raw_pts, prior_xy, strict);
+                        let hole_ctx = crate::hole_opt::HoleClearanceContext::for_setup_at(
+                            prog,
+                            setup,
+                            step.index,
+                            op_idx_in_step,
+                        );
+                        crate::thread_mill::compile_thread_mill_op_with_points(
                             &mut moves,
                             &base,
                             op,
                             prog,
                             tool,
+                            &ordered_pts,
+                            Some(&hole_ctx),
                             retract_z,
                             clearance_z,
                             feed,
                         );
                     }
                     "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
-                        let pts = resolve_op_points(op, prog);
+                        let mut raw_pts = resolve_op_points(op, prog);
+                        let mut end_idx = op_idx_in_step + 1;
+                        while let Some(nop) = step.ops.get(end_idx) {
+                            if crate::hole_opt::can_coalesce_hole_ops(op, nop) {
+                                raw_pts.extend(resolve_op_points(nop, prog));
+                                end_idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        skip_hole_ops_until = end_idx;
+                        let strict = crate::hole_opt::is_hole_order_strict(prog, setup, step, op);
+                        let prior_xy = crate::hole_opt::last_tool_xy_since_change(&moves);
+                        let pts = crate::hole_opt::optimize_hole_order(&raw_pts, prior_xy, strict);
                         if !pts.is_empty() {
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
                             let depth = q_or(op.fields.get("depth"), 10.0);
@@ -4784,16 +4824,33 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             } else {
                                 depth
                             };
+                            let hole_ctx = crate::hole_opt::HoleClearanceContext::for_setup_at(
+                                prog,
+                                setup,
+                                step.index,
+                                op_idx_in_step,
+                            );
+                            let hop_plans = crate::hole_opt::plan_hole_hops(
+                                &pts,
+                                ckind == "cycle_tap",
+                                &hole_ctx,
+                                r_plane,
+                                retract_z,
+                                clearance_z,
+                                hole_dia * 0.5,
+                            );
                             let prev_was_same_hole_cycle = ckind != "cycle_tap"
                                 && moves.last().is_some_and(|m| {
                                     matches!(m.kind.as_str(), "cycle_drill" | "cycle_peck")
+                                        && m.meta["return_plane"].as_str() != Some("G99")
                                         && m.step_index == step.index
                                         && m.step_title == step.title
                                 });
                             if !prev_was_same_hole_cycle {
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             }
-                            for (px, py) in pts {
+                            for (hole_idx, (px, py)) in pts.into_iter().enumerate() {
+                                let hop = hop_plans[hole_idx];
                                 if op.kind == "drill" {
                                     drilled_pilots.push((px, py, hole_dia, z_top, z_top - depth));
                                 }
@@ -4804,6 +4861,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     "depth_mm": eff_depth,
                                     "peck_mm": peck,
                                     "retract_z_mm": retract_z,
+                                    "return_plane": hop.return_mode.as_gcode(),
                                     "pitch_mm": pitch_opt,
                                     "dwell_seconds": if dwell_s > 0.0 { Some(dwell_s) } else { None },
                                     "cad_event": {
@@ -4817,6 +4875,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         "tip_angle_deg": tip_angle_deg,
                                     }
                                 });
+                                if hop.next_hop_obstructed {
+                                    hole_meta["next_hop_obstructed"] = json!(true);
+                                }
                                 if let Some(dref) = explicit_dref {
                                     hole_meta["depth_ref"] = json!(dref.as_str());
                                     hole_meta["nominal_depth_mm"] = json!(depth);
@@ -4835,9 +4896,16 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     meta: hole_meta,
                                     ..base.clone()
                                 });
+                                if hop.emit_retract_after {
+                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                }
                             }
+                            let last_was_g99 = hop_plans.last().is_some_and(|h| {
+                                h.return_mode == crate::hole_opt::HoleReturnMode::LowPlaneG99
+                            });
                             let next_is_same_hole_tool = ckind != "cycle_tap"
-                                && step.ops.get(op_idx_in_step + 1).is_some_and(|nop| {
+                                && !last_was_g99
+                                && step.ops.get(end_idx).is_some_and(|nop| {
                                     matches!(
                                         nop.kind.as_str(),
                                         "spot_drill" | "drill" | "countersink" | "ream" | "bore"

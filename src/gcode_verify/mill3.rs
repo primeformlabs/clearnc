@@ -3468,11 +3468,19 @@ fn expand_expected_mill_events(
             "cycle_drill" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                 let ret_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                let siemens_high = mv.meta["next_hop_obstructed"].as_bool() == Some(true);
                 let z_bot = mv.z.unwrap_or(-5.0);
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                 out.push(MillReplayEvent::Linear { line: mv.source_line, x: cx, y: cy, z: z_bot });
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
-                cz = if is_siemens { r_plane } else { ret_z };
+                cz = if is_siemens {
+                    if siemens_high { ret_z.max(r_plane) } else { r_plane }
+                } else if use_g99 {
+                    r_plane
+                } else {
+                    ret_z
+                };
                 mx = None;
                 my = None;
                 mz = None;
@@ -3480,6 +3488,8 @@ fn expand_expected_mill_events(
             "cycle_peck" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                 let ret_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                let siemens_high = mv.meta["next_hop_obstructed"].as_bool() == Some(true);
                 let z_bot = mv.z.unwrap_or(-10.0);
                 let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
@@ -3490,13 +3500,21 @@ fn expand_expected_mill_events(
                     out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                     z_cur = z_next;
                 }
-                cz = if is_siemens { r_plane } else { ret_z };
+                cz = if is_siemens {
+                    if siemens_high { ret_z.max(r_plane) } else { r_plane }
+                } else if use_g99 {
+                    r_plane
+                } else {
+                    ret_z
+                };
                 mx = None;
                 my = None;
                 mz = None;
             }
             "cycle_tap" => {
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+                let ret_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                let siemens_high = mv.meta["next_hop_obstructed"].as_bool() == Some(true);
                 let z_bot = mv.z.unwrap_or(-10.0);
                 out.push(MillReplayEvent::Rapid { line: mv.source_line, x: cx, y: cy, z: r_plane });
                 out.push(MillReplayEvent::Tap {
@@ -3506,7 +3524,11 @@ fn expand_expected_mill_events(
                     z: z_bot,
                     r: r_plane,
                 });
-                cz = r_plane;
+                cz = if is_siemens && siemens_high {
+                    ret_z.max(r_plane)
+                } else {
+                    r_plane
+                };
                 mx = None;
                 my = None;
                 mz = None;
@@ -4475,7 +4497,7 @@ mod tests {
         let mut missing_g71 = nc_map.clone();
         missing_g71.insert(
             "setup_1".into(),
-            nc_map["setup_1"].replacen("G71 Z2.\n", "", 1),
+            nc_map["setup_1"].replacen("G71 Z2.\nG284 ", "G284 ", 1),
         );
         let rep = verify_mill_gcode(
             &opt_prog,

@@ -4088,7 +4088,11 @@ fn simulate_mill_setup(
         cur_x = next_x;
         cur_y = next_y;
         cur_z = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
-            mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
+            if mv.meta["return_plane"].as_str() == Some("G98") && mv.kind != "cycle_tap" {
+                mv.meta["retract_z_mm"].as_f64().unwrap_or(retract_z)
+            } else {
+                mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
+            }
         } else {
             next_z
         };

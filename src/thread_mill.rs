@@ -571,6 +571,35 @@ pub fn compile_thread_mill_op(
     periph_feed: f64,
 ) {
     let pts = resolve_op_points(op, prog);
+    compile_thread_mill_op_with_points(
+        moves,
+        base,
+        op,
+        prog,
+        tool,
+        &pts,
+        None,
+        retract_z,
+        clearance_z,
+        periph_feed,
+    );
+}
+
+/// Compile a `thread_mill` operation with pre-ordered hole coordinates and optional
+/// clamp/boss clearance context for smart low-plane hopping between internal threaded holes.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_thread_mill_op_with_points(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool: &HashMap<String, EvalVal>,
+    pts: &[(f64, f64)],
+    clearance_ctx: Option<&crate::hole_opt::HoleClearanceContext>,
+    retract_z: f64,
+    clearance_z: f64,
+    periph_feed: f64,
+) {
     if pts.is_empty() {
         return;
     }
@@ -629,31 +658,36 @@ pub fn compile_thread_mill_op(
     let z_approach = r3((z_top + clearance_z).max(z_entry + 0.5).max(z_exit + 0.5));
     let approach_feed = (periph_feed * 2.0).clamp(300.0, 1200.0).round();
 
+    let mut at_retract_z = true;
     moves.push(Move {
         kind: "rapid".into(),
         z: Some(retract_z),
         ..base.clone()
     });
 
-    for (px_raw, py_raw) in pts {
+    for (hole_idx, &(px_raw, py_raw)) in pts.iter().enumerate() {
         let cx = r3(px_raw);
         let cy = r3(py_raw);
         let mut emitted_cad = false;
 
         match side {
             ThreadSide::Inside => {
-                // Rapid to hole center at retract_z, then to clearance plane above hole
+                // Rapid to hole center at current safe Z (retract_z or unobstructed z_approach),
+                // then descend to z_approach if currently above it.
                 moves.push(Move {
                     kind: "rapid".into(),
                     x: Some(cx),
                     y: Some(cy),
                     ..base.clone()
                 });
-                moves.push(Move {
-                    kind: "rapid".into(),
-                    z: Some(z_approach),
-                    ..base.clone()
-                });
+                if at_retract_z {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(z_approach),
+                        ..base.clone()
+                    });
+                    at_retract_z = false;
+                }
 
                 for (pass_idx, &(rad_frac, is_spring)) in schedule.iter().enumerate() {
                     let r_cut = spec.minor_dia_internal_mm * 0.5
@@ -936,7 +970,8 @@ pub fn compile_thread_mill_op(
                     }
                 }
 
-                // Feed cleanly out of hole center to clearance Z (wear/cam), then rapid to retract_z
+                // Feed cleanly out of hole center to clearance Z (wear/cam), then hop low if
+                // unobstructed to the next hole or retract to full retract_z over obstacles/at end.
                 if comp_mode != MillCompMode::Controller {
                     moves.push(Move {
                         kind: "linear".into(),
@@ -948,11 +983,35 @@ pub fn compile_thread_mill_op(
                         ..base.clone()
                     });
                 }
-                moves.push(Move {
-                    kind: "rapid".into(),
-                    z: Some(retract_z),
-                    ..base.clone()
-                });
+                let can_hop_low = if let (Some(ctx), Some(&next_pt)) =
+                    (clearance_ctx, pts.get(hole_idx + 1))
+                {
+                    let env_r = (spec.major_dia_mm * 0.5).max(r_tool)
+                        + if comp_mode == MillCompMode::Controller {
+                            r_tool + 0.5
+                        } else {
+                            0.0
+                        };
+                    ctx.is_hop_unobstructed(
+                        (px_raw, py_raw),
+                        next_pt,
+                        z_approach,
+                        retract_z,
+                        clearance_z,
+                        env_r,
+                        true,
+                    )
+                } else {
+                    false
+                };
+                if !can_hop_low {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(retract_z),
+                        ..base.clone()
+                    });
+                    at_retract_z = true;
+                }
             }
             ThreadSide::Outside => {
                 let d_comp = if comp_mode == MillCompMode::Controller {
