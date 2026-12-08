@@ -1978,6 +1978,12 @@ struct GateReject {
     message: String,
 }
 
+fn in_cleared_bore(bores: &[(i64, i64)], cur_x: i64, next_x: i64, next_z: i64) -> bool {
+    bores.iter().any(|&(bore_dia, bore_bot_z)| {
+        cur_x < bore_dia && next_x < bore_dia && bore_bot_z <= next_z
+    })
+}
+
 fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateReject> {
     let blocks = parse_gcode_blocks(gcode);
     let mut motion = MotionMode::None;
@@ -1990,6 +1996,10 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
     let mut cur_z: i64 = env.safe_z_um;
     let mut at_home = true;
     let mut ended = false;
+    let mut has_center_pilot = false;
+    let mut pilot_depth_z: i64 = 0;
+    let mut pending_id_cut: Option<(i64, i64)> = None;
+    let mut cleared_bores: Vec<(i64, i64)> = Vec::new();
 
     for b in &blocks {
         if let Some(bad_cmd) =
@@ -2069,6 +2079,7 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
                     message: "Turret tool change T commanded while G41/G42 TNRC is still active (missing G40).".into(),
                 });
             }
+            pending_id_cut = None;
         }
 
         if b.has_m(30) || b.has_m(2) {
@@ -2086,6 +2097,7 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
                     message: "Program ended with lathe spindle still running (missing M05).".into(),
                 });
             }
+            pending_id_cut = None;
             ended = true;
         }
 
@@ -2108,6 +2120,7 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
             at_home = true;
             cur_x = env.safe_x_um;
             cur_z = env.safe_z_um;
+            pending_id_cut = None;
             continue;
         }
 
@@ -2132,47 +2145,91 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
                     message: format!("Lathe target (X={nx}um, Z={nz}um) exceeds machine travel limits."),
                 });
             }
-            if motion == MotionMode::Rapid && !is_cycle {
-                if cur_z <= env.chuck_jaw_z_um || nz <= env.chuck_jaw_z_um {
+            if is_cycle {
+                if nz <= env.chuck_jaw_z_um {
                     return Err(GateReject {
                         line: b.line_no,
                         code: "RAPID_INTO_CHUCK_KEEPOUT".into(),
                         message: format!(
-                            "Rapid G00 segment Z={cur_z}->{nz}um enters chuck jaw keep-out zone (Z <= {}um)!",
+                            "Cycle target Z={nz}um enters chuck jaw keep-out zone (Z <= {}um)!",
                             env.chuck_jaw_z_um
                         ),
                     });
                 }
-                if let Some(ko) =
-                    find_segment_keep_out_collision(&env.keep_outs, cur_x, 0, cur_z, nx, 0, nz)
-                {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
-                        message: format!(
-                            "Rapid G00 3D segment (X={cur_x}um, Z={cur_z}um) -> (X={nx}um, Z={nz}um) intersects keep-out box '{ko}'."
-                        ),
-                    });
+                if nx == 0 && nz < env.stock_front_z_um {
+                    has_center_pilot = true;
+                    pilot_depth_z = pilot_depth_z.min(nz);
                 }
-                if nz != cur_z
-                    && cur_z >= env.stock_front_z_um
+                pending_id_cut = None;
+            } else {
+                if motion == MotionMode::Rapid {
+                    if cur_z <= env.chuck_jaw_z_um || nz <= env.chuck_jaw_z_um {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "RAPID_INTO_CHUCK_KEEPOUT".into(),
+                            message: format!(
+                                "Rapid G00 segment Z={cur_z}->{nz}um enters chuck jaw keep-out zone (Z <= {}um)!",
+                                env.chuck_jaw_z_um
+                            ),
+                        });
+                    }
+                    if let Some(ko) =
+                        find_segment_keep_out_collision(&env.keep_outs, cur_x, 0, cur_z, nx, 0, nz)
+                    {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: format!("RAPID_INTO_KEEPOUT_BOX({ko})"),
+                            message: format!(
+                                "Rapid G00 3D segment (X={cur_x}um, Z={cur_z}um) -> (X={nx}um, Z={nz}um) intersects keep-out box '{ko}'."
+                            ),
+                        });
+                    }
+                    if nz < cur_z
+                        && nz < env.stock_front_z_um
+                        && !(cur_x >= env.stock_od_um && nx >= env.stock_od_um)
+                        && !in_cleared_bore(&cleared_bores, cur_x, nx, nz)
+                    {
+                        return Err(GateReject {
+                            line: b.line_no,
+                            code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
+                            message: format!(
+                                "Rapid G00 plunges axially into uncut bar stock (X={cur_x}->{nx}um < OD {}um, Z={cur_z}->{nz}um).",
+                                env.stock_od_um
+                            ),
+                        });
+                    }
+                }
+                let is_pilot_drill =
+                    motion == MotionMode::Linear && nx == 0 && nz < env.stock_front_z_um;
+                if is_pilot_drill {
+                    has_center_pilot = true;
+                    pilot_depth_z = pilot_depth_z.min(nz);
+                }
+                if let Some((cut_dia, cut_z)) = pending_id_cut {
+                    if nx < cut_dia && cur_z < env.stock_front_z_um && nz <= cut_z + 1000 {
+                        cleared_bores.push((cut_dia, cut_z));
+                    }
+                }
+                let is_candidate_id_bore = has_center_pilot
+                    && motion == MotionMode::Linear
+                    && nx == cur_x
+                    && nx > 0
+                    && nx < env.stock_od_um
+                    && nz < cur_z
                     && nz < env.stock_front_z_um
-                    && nx <= env.stock_od_um
-                    && cur_x <= env.stock_od_um
-                {
-                    return Err(GateReject {
-                        line: b.line_no,
-                        code: "RAPID_PLUNGE_INTO_UNCUT_STOCK".into(),
-                        message: format!(
-                            "Rapid G00 plunges axially into uncut bar stock (X={nx}um <= OD {}um, Z={nz}um).",
-                            env.stock_od_um
-                        ),
-                    });
-                }
+                    && nz >= pilot_depth_z
+                    && (cur_z >= env.stock_front_z_um || cur_z >= pilot_depth_z);
+                pending_id_cut = if is_candidate_id_bore {
+                    Some((nx, nz))
+                } else {
+                    None
+                };
+                cur_x = nx;
+                cur_z = nz;
+                at_home = false;
             }
-            cur_x = nx;
-            cur_z = nz;
-            at_home = false;
+        } else if is_cycle {
+            pending_id_cut = None;
         }
     }
 
@@ -4270,6 +4327,7 @@ mod tests {
     fn wasm_safety_gate_certifies_all_four_flavors() {
         let cases = [
             ("examples/drive_shaft_lathe.cnc", None),
+            ("examples/hb401_threaded_body_id_lathe.cnc", None),
             ("examples/large_plate_strap_g68_mill3.cnc", None),
             ("examples/manifold_5sided_mill5.cnc", Some("fanuc_5axis")),
             ("examples/manifold_5sided_mill5.cnc", Some("haas_umc750")),
@@ -4826,6 +4884,112 @@ mod tests {
             let lean_fail = parse_lean4_failure("setup_1", &stdout, &stderr, holder_crash_mill3);
             assert_eq!(lean_fail.code, "HOLDER_INTO_KEEPOUT_BOX(clamp)");
             assert_eq!(lean_fail.line, wasm_m5_holder_err.line);
+        }
+    }
+
+    #[test]
+    fn hb401_cleared_id_bore_certifies_and_rejects_crash_mutations() {
+        let src = load_example("examples/hb401_threaded_body_id_lathe.cnc");
+        let base_req = CertifyRequest {
+            source: src.clone(),
+            controller: None,
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: None,
+            optimize_tool_changes: None,
+            resolution: None,
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: None,
+            pickup_mode: None,
+            gcode_override: None,
+        };
+
+        // 1. Clean HB401 ID-grooving inside drilled & bored Ø21.95mm x Z-48mm cavity certifies on BOTH engines!
+        let wasm_ok = certify_program(
+            &base_req,
+            &CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            wasm_ok.ok && wasm_ok.status == "certified",
+            "Expected wasm_safety_gate to certify HB401 ID lathe program, got: {:?}",
+            wasm_ok.failures
+        );
+        assert_eq!(wasm_ok.engine, ENGINE_WASM);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if resolve_certifier_bin(None).is_some() {
+            let lean_ok = certify_program(&base_req, &CertifyExecOptions::default());
+            assert_eq!(lean_ok.engine, ENGINE_LEAN4);
+            assert!(
+                lean_ok.ok && lean_ok.status == "certified",
+                "Expected lean4_kernel to certify HB401 ID lathe program, got: {:?}",
+                lean_ok.failures
+            );
+        }
+
+        // Compile HB401 once to inject targeted crash mutations into the real emitted G-code.
+        let compiled = compile_program_with_config_and_pickup(
+            &src,
+            &CompileOptions::default(),
+            None,
+            None,
+        );
+        assert!(compiled.ok, "HB401 should compile cleanly");
+        let base_gcode = match compiled.gcode.expect("HB401 should produce G-code") {
+            CompiledGcode::Single(g) => g,
+            CompiledGcode::Setups(ms) => ms.into_iter().next().unwrap().1,
+        };
+
+        // 2. Crash mutation A: rapid plunge WIDER than Ø21.95mm cleared bore (X22.0 > 21.95)
+        assert!(base_gcode.contains("G00 X17.95 Z2."));
+        let wider_crash = base_gcode.replacen("G00 X17.95 Z2.", "G00 X22.0 Z2.", 1);
+
+        // 3. Crash mutation B: rapid plunge DEEPER than Z-48.0mm cleared bore (Z-50. < -48.)
+        assert!(base_gcode.contains("\nZ-40.\n"));
+        let deeper_crash = base_gcode.replacen("\nZ-40.\n", "\nZ-50.\n", 1);
+
+        for (label, mutated) in [("wider_than_bore", wider_crash), ("deeper_than_bore", deeper_crash)] {
+            let mut_req = CertifyRequest {
+                gcode_override: Some(GcodeOverride::Single(mutated)),
+                ..base_req.clone()
+            };
+            let wasm_res = certify_program(
+                &mut_req,
+                &CertifyExecOptions {
+                    force_wasm_engine: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !wasm_res.ok,
+                "WASM safety gate must reject {label} mutation!"
+            );
+            assert_eq!(
+                wasm_res.failures[0].code, "RAPID_PLUNGE_INTO_UNCUT_STOCK",
+                "WASM violation code mismatch for {label}"
+            );
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if resolve_certifier_bin(None).is_some() {
+                let lean_res = certify_program(&mut_req, &CertifyExecOptions::default());
+                assert_eq!(lean_res.engine, ENGINE_LEAN4);
+                assert!(
+                    !lean_res.ok,
+                    "Lean 4 kernel must reject {label} mutation!"
+                );
+                assert_eq!(
+                    lean_res.failures[0].code, "RAPID_PLUNGE_INTO_UNCUT_STOCK",
+                    "Lean violation code mismatch for {label}"
+                );
+                assert_eq!(
+                    wasm_res.failures[0].line, lean_res.failures[0].line,
+                    "Line parity mismatch between WASM and Lean for {label}"
+                );
+            }
         }
     }
 }

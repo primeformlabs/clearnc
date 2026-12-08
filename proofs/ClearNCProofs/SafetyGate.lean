@@ -1258,32 +1258,54 @@ def defaultLatheConfig : LatheConfig := {
 
 /-- Operational modal state of a 2-axis CNC lathe controller. -/
 structure LatheState where
-  motionMode  : MotionMode
-  spindleMode : SpindleMode
-  spindleOn   : Bool
-  g50Clamp    : Option Rpm
-  workOffset  : WorkOffset
-  compMode    : CompMode
-  inTapCycle  : Bool
-  curX        : Micron
-  curZ        : Micron
-  atSafeHome  : Bool
-  hasEnded    : Bool
+  motionMode     : MotionMode
+  spindleMode    : SpindleMode
+  spindleOn      : Bool
+  g50Clamp       : Option Rpm
+  workOffset     : WorkOffset
+  compMode       : CompMode
+  inTapCycle     : Bool
+  curX           : Micron
+  curZ           : Micron
+  atSafeHome     : Bool
+  hasEnded       : Bool
+  hasCenterPilot : Bool := false
+  pilotDepthZ    : Micron := 0
+  pendingIdCut   : Option (Micron × Micron) := none
+  clearedBores   : List (Micron × Micron) := []
   deriving Repr, DecidableEq
 
 def LatheState.initial (cfg : LatheConfig) : LatheState := {
-  motionMode  := .none
-  spindleMode := .stopped
-  spindleOn   := false
-  g50Clamp    := none
-  workOffset  := .none
-  compMode    := .offG40
-  inTapCycle  := false
-  curX        := cfg.safeIndexMinX
-  curZ        := cfg.safeIndexMinZ
-  atSafeHome  := true
-  hasEnded    := false
+  motionMode     := .none
+  spindleMode    := .stopped
+  spindleOn      := false
+  g50Clamp       := none
+  workOffset     := .none
+  compMode       := .offG40
+  inTapCycle     := false
+  curX           := cfg.safeIndexMinX
+  curZ           := cfg.safeIndexMinZ
+  atSafeHome     := true
+  hasEnded       := false
+  hasCenterPilot := false
+  pilotDepthZ    := 0
+  pendingIdCut   := none
+  clearedBores   := []
 }
+
+/-- Mathematical predicate: rapid move `(curX -> nextX, nextZ)` lies strictly inside a
+    previously confirmed cleared ID bore cylinder `[0 <= X < boreDia, boreBotZ <= Z <= stockFrontZ]`. -/
+def inClearedBore (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) : Prop :=
+  ∃ b ∈ bores, curX < b.1 ∧ nextX < b.1 ∧ b.2 ≤ nextZ
+
+/-- Executable boolean test for cleared ID bore containment. -/
+def inClearedBoreB (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) : Bool :=
+  bores.any (fun b => decide (curX < b.1) && decide (nextX < b.1) && decide (b.2 ≤ nextZ))
+
+theorem inClearedBoreB_eq_true_iff (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) :
+    inClearedBoreB bores curX nextX nextZ = true ↔ inClearedBore bores curX nextX nextZ := by
+  unfold inClearedBoreB inClearedBore
+  simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
 
 /-- Program-end block (`M30` or `M02`). -/
 def isLatheEndBlock (b : Block) : Bool :=
@@ -1299,9 +1321,9 @@ def isLatheNonMotionBlock (b : Block) : Bool :=
   b.hasG 4 || b.hasG 52 || b.hasG 65 || b.hasG 10 ||
   b.hasM 0 || b.hasM 1 || b.t.isSome
 
-/-- G92 single-point threading cycle block. -/
+/-- G92 / G76 single-point threading cycle block. -/
 def isLatheThreadG92 (b : Block) : Bool :=
-  !isLatheNonMotionBlock b && b.hasG 92
+  !isLatheNonMotionBlock b && (b.hasG 92 || b.hasG 76)
 
 /-- G74 peck-drill cutting block (second block with Z depth). -/
 def isLathePeckG74Cut (b : Block) : Bool :=
@@ -1313,7 +1335,7 @@ def isLatheTapG84 (b : Block) : Bool :=
 
 /-- Standard interpolated motion (`G00`/`G01`/`G02`/`G03`) with axis coordinates. -/
 def isLatheStdMotion (st : LatheState) (b : Block) : Bool :=
-  !isLatheNonMotionBlock b && !b.hasG 92 && !b.hasG 74 && !b.hasG 84 &&
+  !isLatheNonMotionBlock b && !b.hasG 92 && !b.hasG 76 && !b.hasG 74 && !b.hasG 84 &&
   b.hasAxisWord && (effectiveMotionMode st.motionMode b).isMove
 
 /-- `G00` rapid motion block. -/
@@ -1359,30 +1381,62 @@ def stepLathe (cfg : LatheConfig) (st : LatheState) (b : Block) : LatheState :=
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', hasEnded := true }
+      inTapCycle := inTapCycle', hasEnded := true, pendingIdCut := none }
   else if isLatheHomeBlock b then
     let nx := if b.u.isSome || b.x.isSome then cfg.safeIndexMinX else st.curX
     let nz := if b.w.isSome || b.z.isSome then cfg.safeIndexMinZ else st.curZ
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := true }
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := true, pendingIdCut := none }
   else if b.t.isSome then
     { st with
       motionMode := .none, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle' }
+      inTapCycle := inTapCycle', pendingIdCut := none }
   else if isLatheStdMotion st b then
     let (nx, nz) := latheTargetXZ st b
+    let isPilotDrill := (motionMode0 == .linear) && decide (nx == 0) && decide (nz < cfg.stockFrontZ)
+    let hasCenterPilot' := st.hasCenterPilot || isPilotDrill
+    let pilotDepthZ' := if isPilotDrill then min st.pilotDepthZ nz else st.pilotDepthZ
+    let clearedBores' :=
+      match st.pendingIdCut with
+      | some (cutDia, cutZ) =>
+        if decide (nx < cutDia) && decide (st.curZ < cfg.stockFrontZ) && decide (nz ≤ cutZ + 1000) then
+          st.clearedBores ++ [(cutDia, cutZ)]
+        else
+          st.clearedBores
+      | none => st.clearedBores
+    let isCandidateIdBore :=
+      st.hasCenterPilot &&
+      (motionMode0 == .linear) &&
+      decide (nx == st.curX) &&
+      decide (nx > 0) &&
+      decide (nx < cfg.stockOdDia) &&
+      decide (nz < st.curZ) &&
+      decide (nz < cfg.stockFrontZ) &&
+      decide (nz ≥ st.pilotDepthZ) &&
+      (decide (st.curZ ≥ cfg.stockFrontZ) || decide (st.curZ ≥ st.pilotDepthZ))
+    let pendingIdCut' := if isCandidateIdBore then some (nx, nz) else none
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := false }
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := false,
+      hasCenterPilot := hasCenterPilot', pilotDepthZ := pilotDepthZ',
+      pendingIdCut := pendingIdCut', clearedBores := clearedBores' }
   else
+    let isCycle := isLathePeckG74Cut b || isLatheTapG84 b || isLatheThreadG92 b
+    let (nx, nz) := latheTargetXZ st b
+    let isPilotCycle := isCycle && decide (nx == 0) && decide (nz < cfg.stockFrontZ)
+    let hasCenterPilot' := st.hasCenterPilot || isPilotCycle
+    let pilotDepthZ' := if isPilotCycle then min st.pilotDepthZ nz else st.pilotDepthZ
+    let pendingIdCut' := if isCycle then none else st.pendingIdCut
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle' }
+      inTapCycle := inTapCycle',
+      hasCenterPilot := hasCenterPilot', pilotDepthZ := pilotDepthZ',
+      pendingIdCut := pendingIdCut' }
 
 private theorem stepLathe_g50Clamp (cfg : LatheConfig) (st : LatheState) (b : Block) :
     (stepLathe cfg st b).g50Clamp = nextLatheG50 st b := by
@@ -1418,7 +1472,8 @@ def execLatheState (cfg : LatheConfig) (st : LatheState) : List Block → LatheS
 
 /-- Invariant 1 (Lathe — Swept-Path 3D Segment Clearance): No rapid (`G00`) move enters the
     chuck jaw keep-out zone or ANY 3D keep-out box ANYWHERE along its straight-line path `t ∈ [0, 1]`
-    mid-flight, nor plunges axially below `stockFrontZ` inside raw stock OD. -/
+    mid-flight, nor plunges axially below `stockFrontZ` inside raw stock OD unless strictly inside
+    a previously drilled & inward-retract-confirmed cleared ID bore cylinder. -/
 def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
   isLatheRapidMotion rec.pre rec.blk = true →
     rec.post.curZ > cfg.chuckJawFaceZ ∧
@@ -1426,7 +1481,8 @@ def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
     outsideAllKeepOuts cfg.keepOuts rec.post.curX 0 rec.post.curZ ∧
     segmentClearsAllKeepOuts cfg.keepOuts rec.pre.curX 0 rec.pre.curZ rec.post.curX 0 rec.post.curZ ∧
     ((rec.post.curZ < rec.pre.curZ ∧ rec.post.curZ < cfg.stockFrontZ) →
-      (rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia))
+      ((rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia) ∨
+       inClearedBore rec.pre.clearedBores rec.pre.curX rec.post.curX rec.post.curZ))
 
 /-- Invariant 7 (Lathe — Fail-Closed Gatekeeper): Every block contains ONLY explicitly
     verified lathe G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
@@ -1562,7 +1618,8 @@ def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except S
     | none =>
       requireBool
         (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
-           !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia))))
+           !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)) &&
+           !inClearedBoreB st.clearedBores st.curX st'.curX st'.curZ))
         { lineNo := b.lineNo, kind := .rapidPlungeIntoStock,
           detail := s!"Rapid G00 plunges axially into bar stock envelope (X={st.curX}->{st'.curX}um < OD {cfg.stockOdDia}um, Z={st.curZ}->{st'.curZ}um)." }
       pure st'
@@ -1609,7 +1666,8 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
       decide (st.curZ > cfg.chuckJawFaceZ) = true ∧
       findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ st'.curX 0 st'.curZ = none ∧
       (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
-         !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)))) = true) := by
+         !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)) &&
+         !inClearedBoreB st.clearedBores st.curX st'.curX st'.curZ)) = true) := by
   unfold checkLatheBlock at hok
   cases hfc : findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
       b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
@@ -1732,8 +1790,13 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
     intro ⟨hlt1, hlt2⟩
     have hd1 : decide (st'.curZ < st.curZ) = true := decide_eq_true hlt1
     have hd2 : decide (st'.curZ < cfg.stockFrontZ) = true := decide_eq_true hlt2
-    simp only [hd1, hd2, Bool.true_and, Bool.not_not, Bool.and_eq_true, decide_eq_true_eq] at hplunge
-    exact hplunge
+    simp only [hd1, hd2, Bool.true_and, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.not_eq_false'] at hplunge
+    rcases hplunge with hod | hbore
+    · left
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hod
+      exact hod
+    · right
+      exact (inClearedBoreB_eq_true_iff st.clearedBores st.curX st'.curX st'.curZ).mp hbore
   · -- LatheSafeToolIndex
     intro ht
     simp only [ht, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h3 h4
@@ -2792,6 +2855,132 @@ def unsafeLatheTurretIndex : List Block := [
 theorem lathe_rejects_unsafe_index :
     ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheTurretIndex = .reject v ∧
          v.kind = .unsafeTurretIndex ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Safe Witness**: Centerline pilot drill (`G74 Z-52.`) -> ID bore (`X21.95 Z-48.`)
+    -> inward retract (`X18.8`) -> ID groove rapid inside cleared bore (`X17.95 Z-40.`) is ACCEPTED! -/
+def safeLatheIdGrooveClearedBoreWitness : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 17950, z := some 2000 },
+  { lineNo := 19, z := some (-40000) },
+  { lineNo := 20, gCodes := [1], x := some 24400, f := some 60 },
+  { lineNo := 21, gCodes := [0], x := some 17950 },
+  { lineNo := 22, z := some 2000 },
+  { lineNo := 23, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 24, mCodes := [5] },
+  { lineNo := 25, mCodes := [30] }
+]
+
+theorem lathe_accepts_id_groove_rapid_inside_cleared_bore :
+    checkLatheProgram defaultLatheConfig safeLatheIdGrooveClearedBoreWitness = .accept 25 := by
+  decide
+
+/-- **Cleared-ID-Bore Crash Witness 1 (Wider than Bore)**: Rapid axial plunge at `X = 21.95 mm`
+    (`>= boreDia 21.95 mm`) into solid bore wall is REJECTED with `rapidPlungeIntoStock`! -/
+def unsafeLatheRapidWiderThanClearedBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 19, z := some (-40000) },
+  { lineNo := 20, mCodes := [5] },
+  { lineNo := 21, mCodes := [30] }
+]
+
+theorem lathe_rejects_rapid_wider_than_cleared_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheRapidWiderThanClearedBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 19 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Crash Witness 2 (Deeper than Bore)**: Rapid axial plunge to `Z = -50.0 mm`
+    (`< boreBotZ -48.0 mm`) hits uncut bore bottom and is REJECTED with `rapidPlungeIntoStock`! -/
+def unsafeLatheRapidDeeperThanClearedBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 17950, z := some 2000 },
+  { lineNo := 19, z := some (-50000) },
+  { lineNo := 20, mCodes := [5] },
+  { lineNo := 21, mCodes := [30] }
+]
+
+theorem lathe_rejects_rapid_deeper_than_cleared_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheRapidDeeperThanClearedBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 19 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Crash Witness 3 (OD Turn Never Treated as ID Bore)**: Even after a center
+    pilot drill exists, an OD turning pass at `X = 35 mm` with OUTWARD retract (`X39. Z-38.`)
+    NEVER adds to `clearedBores`, so a subsequent rapid plunge at `X = 30 mm` is REJECTED! -/
+def unsafeLatheOdTurnNotIdBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 101 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 12, gCodes := [0], x := some 35000, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-40000), f := some 250 },
+  { lineNo := 14, x := some 39000, z := some (-38000) },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 30000, z := some 2000 },
+  { lineNo := 17, z := some (-20000) },
+  { lineNo := 18, mCodes := [5] },
+  { lineNo := 19, mCodes := [30] }
+]
+
+theorem lathe_rejects_od_turn_not_treated_as_id_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheOdTurnNotIdBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 17 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 /-- Witness safe 3-axis mill program using G68 -> cut -> G69 -> M06 -> cut -> M30. -/

@@ -93,6 +93,11 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_safe_turret_index
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGate.inClearedBoreB_eq_true_iff
+          #print axioms ClearNCProofs.SafetyGate.lathe_accepts_id_groove_rapid_inside_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_rapid_wider_than_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_rapid_deeper_than_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_od_turn_not_treated_as_id_bore
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_master
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_rapid_safety
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_leak_tool_change
@@ -210,6 +215,7 @@ jobs:
       - name: Certify real ClearNC lathe, 3-axis, 5-axis & mill-turn examples end-to-end
         run: |
           ./target/debug/clearnc certify examples/drive_shaft_lathe.cnc
+          ./target/debug/clearnc certify examples/hb401_threaded_body_id_lathe.cnc
           ./target/debug/clearnc certify examples/large_plate_strap_g68_mill3.cnc
           ./target/debug/clearnc certify examples/bearing_plate_two_sided_mill3.cnc
           ./target/debug/clearnc certify examples/curved_arm_two_hole_g68_mill3.cnc
