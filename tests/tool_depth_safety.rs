@@ -442,5 +442,5 @@ fn all_fourteen_examples_pass_tool_depth_and_reach_validation_without_false_posi
         );
         count += 1;
     }
-    assert_eq!(count, 16, "Expected all 16 canonical examples in examples/");
+    assert_eq!(count, 18, "Expected all 18 canonical examples in examples/");
 }

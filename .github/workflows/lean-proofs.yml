@@ -222,7 +222,9 @@ jobs:
           ./target/debug/clearnc certify examples/aerospace_rib_head_table_mill5.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc --controller okuma_multus_u3000
-          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration
+          ./target/debug/clearnc certify examples/intent_only_manifold_mill3.cnc
+          ./target/debug/clearnc certify examples/intent_only_shaft_lathe.cnc
+          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |
