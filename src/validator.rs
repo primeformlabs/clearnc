@@ -7739,6 +7739,8 @@ fn validate_mill3(
         let mut circular_pockets: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
         // (round(x*100), round(y*100)) -> (spot_dia_at_top_mm, spot_angle_deg, spot_depth_mm, tool_name)
         let mut spotted_holes: HashMap<(i64, i64), (f64, f64, f64, String)> = HashMap::new();
+        // boundary contour name -> list of prior roughing tool diameters in this setup
+        let mut roughed_boundaries: HashMap<String, Vec<f64>> = HashMap::new();
         // Pre-scan tapped / internal thread-milled holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
         let mut tapped_hole_major: HashMap<(i64, i64), f64> = HashMap::new();
         for st in &setup.steps {
@@ -8790,9 +8792,29 @@ fn validate_mill3(
                         .or_else(|| op.fields.get("contour"))
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
+                    let cur_tdia_opt = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                    if op.kind == "rest_pocket" && !op.fields.contains_key("from_tool") && !bname.is_empty() {
+                        let cur_d = cur_tdia_opt.unwrap_or(0.0);
+                        let has_prior_larger = roughed_boundaries
+                            .get(bname)
+                            .is_some_and(|dias| dias.iter().any(|&d| d > cur_d + 1e-4));
+                        if !has_prior_larger {
+                            report.add_error(
+                                "CNC-M10",
+                                "rest_pocket_missing_from_tool",
+                                format!(
+                                    "Operation 'rest_pocket' on '{bname}' omits 'from_tool' and has no preceding larger roughing tool on '{bname}' in this setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Specify `from_tool: <rougher>` explicitly or rough the boundary with a larger cutter first."),
+                            );
+                        }
+                    }
                     if let (Some(cont), Some(tdia)) = (
                         prog.contours.get(bname),
-                        q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                        cur_tdia_opt,
                     ) {
                         if let Some(min_span) = contour_min_span_mm(cont) {
                             if tdia >= min_span - 1e-6 {
@@ -8810,6 +8832,24 @@ fn validate_mill3(
                     }
                     // Bug #20: Reject islands larger than pocket or leaving zero cutter room
                     validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
+                }
+
+                if matches!(
+                    op.kind.as_str(),
+                    "pocket" | "rest_pocket" | "profile_inside" | "level_rough" | "slot"
+                ) {
+                    if let (Some(bname), Some(tdia)) = (
+                        op.fields
+                            .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
+                            .and_then(EvalVal::as_str),
+                        q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                    ) {
+                        roughed_boundaries
+                            .entry(bname.to_string())
+                            .or_default()
+                            .push(tdia);
+                    }
                 }
 
                 if op.kind == "slot" {
