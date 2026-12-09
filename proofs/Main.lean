@@ -127,35 +127,49 @@ def skipDigits : List Char → List Char
 
 /-- Unified parsed block capturing all 4 ClearNC dialects (lathe, mill3, mill5, millturn). -/
 structure RichBlock where
-  lineNo       : Nat
-  gCodes       : List Int := []
-  gSubCodes    : List (Int × Int) := []
-  mCodes       : List Int := []
-  x            : Option Micron := none
-  y            : Option Micron := none
-  z            : Option Micron := none
-  u            : Option Micron := none
-  w            : Option Micron := none
-  a            : Option MilliDeg := none
-  b            : Option MilliDeg := none
-  c            : Option MilliDeg := none
-  s            : Option Rpm := none
-  f            : Option Int := none
-  t            : Option Int := none
-  h            : Option Int := none
-  d            : Option Int := none
-  r            : Option Micron := none
-  p            : Option Int := none
-  q            : Option Int := none
-  cycle800On   : Bool := false
-  cycle800Off  : Bool := false
-  traoriOn     : Bool := false
-  trafoof      : Bool := false
-  supa         : Bool := false
-  oo88On       : Bool := false
-  oo88Off      : Bool := false
-  siemensCycle : Bool := false
-  unknownCmds  : List String := []
+  lineNo            : Nat
+  gCodes            : List Int := []
+  gSubCodes         : List (Int × Int) := []
+  mCodes            : List Int := []
+  x                 : Option Micron := none
+  y                 : Option Micron := none
+  z                 : Option Micron := none
+  i                 : Option Micron := none
+  j                 : Option Micron := none
+  k                 : Option Micron := none
+  u                 : Option Micron := none
+  w                 : Option Micron := none
+  a                 : Option MilliDeg := none
+  b                 : Option MilliDeg := none
+  c                 : Option MilliDeg := none
+  s                 : Option Rpm := none
+  f                 : Option Int := none
+  t                 : Option Int := none
+  h                 : Option Int := none
+  d                 : Option Int := none
+  r                 : Option Micron := none
+  p                 : Option Int := none
+  q                 : Option Int := none
+  e                 : Option Micron := none
+  cycle800On        : Bool := false
+  cycle800Off       : Bool := false
+  cycle832On        : Bool := false
+  cycle832Off       : Bool := false
+  traoriOn          : Bool := false
+  trafoof           : Bool := false
+  supa              : Bool := false
+  oo88On            : Bool := false
+  oo88Off           : Bool := false
+  siemensCycle      : Bool := false
+  siemensDrillCycle : Bool := false
+  siemensTapCycle   : Bool := false
+  siemensMcallDrill : Bool := false
+  siemensMcallTap   : Bool := false
+  siemensMcallOff   : Bool := false
+  siemensCycleDepth : Option Micron := none
+  transOn           : Bool := false
+  transOff          : Bool := false
+  unknownCmds       : List String := []
   deriving Repr, DecidableEq
 
 def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
@@ -164,9 +178,27 @@ def RichBlock.toLatheMill3 (rb : RichBlock) : Block :=
     gSubCodes := rb.gSubCodes
     mCodes := rb.mCodes
     x := rb.x, y := rb.y, z := rb.z
+    i := rb.i, j := rb.j, k := rb.k
     u := rb.u, w := rb.w
     s := rb.s, f := rb.f, t := rb.t
-    h := rb.h, r := rb.r, p := rb.p, q := rb.q
+    h := rb.h, d := rb.d, r := rb.r, p := rb.p, q := rb.q, e := rb.e
+    cycle800On := rb.cycle800On
+    cycle800Off := rb.cycle800Off
+    cycle832On := rb.cycle832On
+    cycle832Off := rb.cycle832Off
+    traoriOn := rb.traoriOn
+    trafoof := rb.trafoof
+    supa := rb.supa
+    oo88On := rb.oo88On
+    oo88Off := rb.oo88Off
+    siemensDrillCycle := rb.siemensDrillCycle
+    siemensTapCycle := rb.siemensTapCycle
+    siemensMcallDrill := rb.siemensMcallDrill
+    siemensMcallTap := rb.siemensMcallTap
+    siemensMcallOff := rb.siemensMcallOff
+    siemensCycleDepth := rb.siemensCycleDepth
+    transOn := rb.transOn
+    transOff := rb.transOff
     unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
@@ -175,18 +207,29 @@ def RichBlock.toMill5 (rb : RichBlock) : Mill5Block :=
     gSubCodes := rb.gSubCodes
     mCodes := rb.mCodes
     x := rb.x, y := rb.y, z := rb.z
+    i := rb.i, j := rb.j, k := rb.k
     a := rb.a, b := rb.b, c := rb.c
     s := rb.s, f := rb.f, t := rb.t
     h := rb.h, d := rb.d, r := rb.r
-    p := rb.p, q := rb.q
+    p := rb.p, q := rb.q, e := rb.e
     cycle800On := rb.cycle800On
     cycle800Off := rb.cycle800Off
+    cycle832On := rb.cycle832On
+    cycle832Off := rb.cycle832Off
     traoriOn := rb.traoriOn
     trafoof := rb.trafoof
     supa := rb.supa
     oo88On := rb.oo88On
     oo88Off := rb.oo88Off
     siemensCycle := rb.siemensCycle
+    siemensDrillCycle := rb.siemensDrillCycle
+    siemensTapCycle := rb.siemensTapCycle
+    siemensMcallDrill := rb.siemensMcallDrill
+    siemensMcallTap := rb.siemensMcallTap
+    siemensMcallOff := rb.siemensMcallOff
+    siemensCycleDepth := rb.siemensCycleDepth
+    transOn := rb.transOn
+    transOff := rb.transOff
     unknownCmds := rb.unknownCmds }
 
 def RichBlock.toMillTurn (rb : RichBlock) : MillTurnBlock :=
@@ -195,6 +238,7 @@ def RichBlock.toMillTurn (rb : RichBlock) : MillTurnBlock :=
     gSubCodes := rb.gSubCodes
     mCodes := rb.mCodes
     x := rb.x, y := rb.y, z := rb.z
+    i := rb.i, j := rb.j, k := rb.k
     u := rb.u, w := rb.w
     b := rb.b, c := rb.c
     s := rb.s, f := rb.f, t := rb.t
@@ -232,7 +276,11 @@ def applyRichWord (blk : RichBlock) (letter : Char) (numChars : List Char) : Ric
   | 'R' => { blk with r := parseMicronsChars numChars }
   | 'P' => { blk with p := parseIntChars numChars }
   | 'Q' => { blk with q := parseIntChars numChars }
-  | 'I' | 'J' | 'K' | 'N' | 'L' | 'E' => blk
+  | 'I' => { blk with i := parseMicronsChars numChars }
+  | 'J' => { blk with j := parseMicronsChars numChars }
+  | 'K' => { blk with k := parseMicronsChars numChars }
+  | 'E' => { blk with e := parseMicronsChars numChars }
+  | 'N' | 'L' => blk
   | other => { blk with unknownCmds := blk.unknownCmds ++ [s!"{other}{String.ofList numChars}"] }
 
 /-- Consume an identifier token (letters/digits/underscore) for fail-closed reporting. -/
@@ -290,7 +338,7 @@ def isIsoProgramHeader (upper : String) : Bool :=
 /-- Check whether a Siemens `T="..."` tool-name call is cleanly formatted. -/
 def isSiemensNamedToolLine (upper : String) : Bool :=
   upper.startsWith "T=\"" || upper.startsWith "MSG(" ||
-  upper.startsWith "LIMS=" || upper.startsWith "SETMS" || upper == "MCALL"
+  upper.startsWith "LIMS=" || upper.startsWith "SETMS"
 
 /-- Extract substring between first `(` and last `)`. -/
 def extractParenInner (s : String) : String :=
@@ -323,6 +371,17 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
   let semiUpper := semiClean.toUpper
   if semiUpper.startsWith "MSG(" then
     { lineNo := lineNo }
+  else if semiUpper == "MCALL" then
+    { lineNo := lineNo, siemensMcallOff := true }
+  else if semiUpper == "TRANS" then
+    { lineNo := lineNo, transOff := true }
+  else if semiUpper.startsWith "TRANS " then
+    let rest := (semiClean.drop 5).toString.trimAscii.toString
+    if rest.isEmpty then
+      { lineNo := lineNo, transOff := true }
+    else
+      let chars := rest.toList
+      parseWordsFuel (chars.length + 1) chars { lineNo := lineNo, transOn := true }
   else if semiUpper.startsWith "TRAFOOF" then
     { lineNo := lineNo, trafoof := true }
   else if semiUpper.startsWith "TRAORI" then
@@ -338,11 +397,33 @@ def parseGcodeLine (lineNo : Nat) (raw : String) : RichBlock :=
       let bOpt := parts[8]?.bind parseMicrons
       let aOpt := parts[9]?.bind parseMicrons
       { lineNo := lineNo, cycle800On := true, a := aOpt, b := bOpt, c := cOpt }
-  else if semiUpper.startsWith "CYCLE81(" || semiUpper.startsWith "CYCLE83(" ||
-          semiUpper.startsWith "CYCLE84(" || semiUpper.startsWith "MCALL CYCLE81(" ||
-          semiUpper.startsWith "MCALL CYCLE83(" || semiUpper.startsWith "MCALL CYCLE84(" then
-    { lineNo := lineNo, siemensCycle := true }
-  else if semiUpper.startsWith "CYCLE832(" || semiUpper.startsWith "CYCLE971(" ||
+  else if semiUpper.startsWith "MCALL CYCLE84(" then
+    let parts := (extractParenInner semiClean).splitOn ","
+    let dpOpt := parts[3]?.bind parseMicrons
+    { lineNo := lineNo, siemensCycle := true, siemensTapCycle := true, siemensMcallTap := true, siemensCycleDepth := dpOpt }
+  else if semiUpper.startsWith "CYCLE84(" then
+    let parts := (extractParenInner semiClean).splitOn ","
+    let dpOpt := parts[3]?.bind parseMicrons
+    { lineNo := lineNo, siemensCycle := true, siemensTapCycle := true, siemensCycleDepth := dpOpt }
+  else if semiUpper.startsWith "MCALL CYCLE81(" || semiUpper.startsWith "MCALL CYCLE83(" then
+    let parts := (extractParenInner semiClean).splitOn ","
+    let dpOpt := parts[3]?.bind parseMicrons
+    { lineNo := lineNo, siemensCycle := true, siemensDrillCycle := true, siemensMcallDrill := true, siemensCycleDepth := dpOpt }
+  else if semiUpper.startsWith "CYCLE81(" || semiUpper.startsWith "CYCLE83(" then
+    let parts := (extractParenInner semiClean).splitOn ","
+    let dpOpt := parts[3]?.bind parseMicrons
+    { lineNo := lineNo, siemensCycle := true, siemensDrillCycle := true, siemensCycleDepth := dpOpt }
+  else if semiUpper.startsWith "CYCLE832(" then
+    let inner := extractParenInner semiClean
+    let isOff :=
+      inner.isEmpty ||
+      (inner.toUpper.splitOn "_OFF").length > 1 ||
+      match (inner.splitOn ",").head?.bind parseMicrons with
+      | some v => decide (v ≤ 0)
+      | none   => false
+    if isOff then { lineNo := lineNo, cycle832Off := true }
+    else { lineNo := lineNo, cycle832On := true }
+  else if semiUpper.startsWith "CYCLE971(" ||
           semiUpper.startsWith "CYCLE977(" || semiUpper.startsWith "CYCLE978(" ||
           semiUpper.startsWith "CYCLE982(" || semiUpper.startsWith "CYCLE998(" then
     { lineNo := lineNo }
@@ -449,21 +530,42 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
   | "--mode" :: other :: _ => .error s!"Unsupported mode '{other}' (expected 'lathe', 'mill3', 'mill5', or 'millturn')."
   | "--dialect" :: d :: rest =>
     match d.toLower with
+    | "iso" | "iso_generic" | "generic" =>
+      parseArgsLoop { cfg with mill3Cfg := { cfg.mill3Cfg with dialect := .isoGeneric } } rest
     | "fanuc" | "fanuc_iso" | "mitsubishi" | "mitsubishi_m80" =>
-      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .fanucIso } } rest
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with dialect := .fanucIso }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .fanucIso } }
+        rest
     | "haas" | "haas_ngc" =>
-      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .haasNgc } } rest
-    | "siemens" | "siemens_840d" =>
-      parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with dialect := .siemens840d } } rest
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with dialect := .haasNgc }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .haasNgc } }
+        rest
+    | "siemens" | "siemens_840d" | "siemens_828d" =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with dialect := .siemens840d }
+          mill5Cfg := { cfg.mill5Cfg with dialect := .siemens840d } }
+        rest
     | "okuma" | "okuma_osp" =>
       parseArgsLoop
         { cfg with
+          mill3Cfg := { cfg.mill3Cfg with dialect := .okumaOsp }
           mill5Cfg := { cfg.mill5Cfg with dialect := .okumaOsp }
           millTurnCfg := { cfg.millTurnCfg with dialect := .okumaMultus } }
         rest
     | "mazak" | "mazak_eia" | "integrex" =>
       parseArgsLoop { cfg with millTurnCfg := { cfg.millTurnCfg with dialect := .mazakIntegrex } } rest
     | other => .error s!"Unsupported --dialect '{other}'."
+  | "--forbid-a" :: rest =>
+    parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with allowA := false } } rest
+  | "--forbid-b" :: rest =>
+    parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with allowB := false } } rest
+  | "--forbid-c" :: rest =>
+    parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with allowC := false } } rest
   | "--chuck-z" :: v :: rest =>
     match parseMicrons v with
     | some z =>
@@ -634,6 +736,25 @@ def parseArgsLoop (cfg : CliConfig) : List String → Except String CliConfig
     | some deg =>
       parseArgsLoop { cfg with mill5Cfg := { cfg.mill5Cfg with maxPoleCStepMdeg := deg } } rest
     | none => .error s!"Invalid --max-pole-c-step value '{v}'."
+  | "--holder-dia" :: v :: rest =>
+    match parseMicrons v with
+    | some d =>
+      let rad := if d > 0 then (d + 1) / 2 else 0
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with holderRad := rad }
+          mill5Cfg := { cfg.mill5Cfg with holderRad := rad } }
+        rest
+    | none => .error s!"Invalid --holder-dia value '{v}'."
+  | "--flute-len" :: v :: rest =>
+    match parseMicrons v with
+    | some fl =>
+      parseArgsLoop
+        { cfg with
+          mill3Cfg := { cfg.mill3Cfg with fluteLen := fl }
+          mill5Cfg := { cfg.mill5Cfg with fluteLen := fl } }
+        rest
+    | none => .error s!"Invalid --flute-len value '{v}'."
   | "--keep-out" :: spec :: rest =>
     match parseKeepOutArg spec with
     | some box =>
@@ -674,6 +795,17 @@ def fmtViolationKind : ViolationKind → String
   | .missingProgramEnd          => "MISSING_M30_PROGRAM_END"
   | .threadingInCssG96          => "SYNC_THREADING_IN_CSS_G96"
   | .unrecognizedCommand cmd    => s!"UNRECOGNIZED_COMMAND({cmd})"
+  | .arcGeometryInconsistent    => "ARC_GEOMETRY_INCONSISTENT"
+  | .arcIntoKeepOut name        => s!"ARC_INTO_KEEPOUT_BOX({name})"
+  | .compOnArc                  => "COMP_ON_ARC_MOVE"
+  | .compActiveAtToolChangeOrEnd => "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END"
+  | .tappingModalConflict       => "TAPPING_MODAL_CONFLICT"
+  | .holderIntoKeepOut name     => s!"HOLDER_INTO_KEEPOUT_BOX({name})"
+  | .tapWithoutPriorDrill       => "TAP_WITHOUT_PRIOR_DRILL"
+  | .dialectCommandForbidden c  => s!"DIALECT_COMMAND_FORBIDDEN({c})"
+  | .transActiveAtToolChangeOrEnd => "TRANS_ACTIVE_AT_TOOL_CHANGE_OR_END"
+  | .degenerateFullCircleArc    => "DEGENERATE_FULL_CIRCLE_ARC"
+  | .missingSetupFlipStop       => "MISSING_SETUP_FLIP_STOP"
 
 def fmtMill5ViolationKind : Mill5ViolationKind → String
   | .rotaryIndexWithoutRetract     => "ROTARY_INDEX_WITHOUT_SAFE_RETRACT"
@@ -705,6 +837,17 @@ def fmtMill5ViolationKind : Mill5ViolationKind → String
   | .rotarySingularityJump         => "ROTARY_SINGULARITY_JUMP"
   | .gimbalLockPoleWhip            => "GIMBAL_LOCK_POLE_WHIP"
   | .rotaryInsideClearanceSphere   => "ROTARY_INSIDE_CLEARANCE_SPHERE"
+  | .arcGeometryInconsistent       => "ARC_GEOMETRY_INCONSISTENT"
+  | .arcIntoKeepOut name           => s!"ARC_INTO_KEEPOUT_BOX({name})"
+  | .compOnArc                     => "COMP_ON_ARC_MOVE"
+  | .compActiveAtToolChangeOrEnd   => "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END"
+  | .tappingModalConflict          => "TAPPING_MODAL_CONFLICT"
+  | .holderIntoKeepOut name        => s!"HOLDER_INTO_KEEPOUT_BOX({name})"
+  | .tapWithoutPriorDrill          => "TAP_WITHOUT_PRIOR_DRILL"
+  | .dialectCommandForbidden cmd   => s!"DIALECT_COMMAND_FORBIDDEN({cmd})"
+  | .forbiddenRotaryAxis axis      => s!"FORBIDDEN_ROTARY_AXIS({axis})"
+  | .transActiveAtToolChangeOrEnd  => "TRANS_ACTIVE_AT_TOOL_CHANGE_OR_END"
+  | .degenerateFullCircleArc       => "DEGENERATE_FULL_CIRCLE_ARC"
 
 def fmtMillTurnViolationKind : MillTurnViolationKind → String
   | .turnSpindleInMillMode             => "TURN_SPINDLE_IN_CAXIS_MILL_MODE"
@@ -736,6 +879,16 @@ def fmtMillTurnViolationKind : MillTurnViolationKind → String
   | .spindleRunningAtProgramEnd        => "SPINDLE_RUNNING_AT_PROGRAM_END"
   | .missingProgramEnd                 => "MISSING_PROGRAM_END"
   | .unrecognizedCommand cmd           => s!"UNRECOGNIZED_COMMAND({cmd})"
+  | .arcGeometryInconsistent           => "ARC_GEOMETRY_INCONSISTENT"
+  | .degenerateFullCircleArc           => "DEGENERATE_FULL_CIRCLE_ARC"
+  | .tapWithoutPriorDrill              => "TAP_WITHOUT_PRIOR_DRILL"
+
+def fmtMill3Dialect : Mill3Dialect → String
+  | .isoGeneric  => "ISO Generic (Mitsubishi M80 / Fanuc ISO)"
+  | .fanucIso    => "Fanuc / Mitsubishi ISO"
+  | .haasNgc     => "Haas NGC (G187)"
+  | .siemens840d => "Siemens SINUMERIK 840D / 828D (SUPA / CYCLE832 / TRANS)"
+  | .okumaOsp    => "Okuma OSP-M (G15 / G56 / G131 / G30)"
 
 def fmtMill5Dialect : Mill5Dialect → String
   | .fanucIso    => "Fanuc / Mitsubishi ISO (G68.2 / G43.4)"
@@ -763,7 +916,8 @@ def printUsage : IO Unit := do
   IO.println "  --max-rpm <rpm>        Machine spindle max RPM limit (default: 4000)"
   IO.println ""
   IO.println "Mill3 / Mill5 options (mm / deg):"
-  IO.println "  --dialect <name>       fanuc | haas | siemens | okuma | mazak"
+  IO.println "  --dialect <name>       iso | fanuc | haas | siemens | okuma | mazak"
+  IO.println "  --forbid-a / --forbid-b / --forbid-c  Forbid rotary axis word on 5-axis kinematics"
   IO.println "  --retract-z <mm>       Safe retract Z plane (default: 35.0 / 30.0)"
   IO.println "  --clearance-z <mm>     Minimum rapid clearance Z (default: 2.0)"
   IO.println "  --safe-rotary-z <mm>   Minimum safe Z for rotary indexing (default: 15.0)"
@@ -775,6 +929,8 @@ def printUsage : IO Unit := do
   IO.println "  --max-rotary-step <deg> Max single-block RTCP rotary jump (default: 45.0)"
   IO.println "  --pole-band <deg>       Gimbal-lock pole cone around A/B=0 (default: 5.0)"
   IO.println "  --max-pole-c-step <deg> Max C-axis step inside pole cone (default: 15.0)"
+  IO.println "  --holder-dia <mm>       Stepped tool-holder diameter for keep-out clearance (default: 0 = off)"
+  IO.println "  --flute-len <mm>        Flute/stickout length below holder for keep-out clearance (default: 0 = off)"
   IO.println ""
   IO.println "Shared options:"
   IO.println "  --keep-out <name:xmin,xmax,ymin,ymax,zmin,zmax>   Add 3D keep-out box (mm)"
@@ -885,9 +1041,10 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] lathe_soundness_safe_turret_index : Turret index T never occurs inside unsafe envelope or under TNRC"
     IO.println "  [PROVED] lathe_soundness_travel_bounds     : Every commanded move stays within machine axis travel limits"
     IO.println "  [PROVED] lathe_soundness_fail_closed       : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
+    IO.println "  [PROVED] lathe_soundness_flip_stop_and_tap : Multi-setup work-offset switch requires M00 flip stop; G84 requires pilot drill"
     IO.println "  [PROVED] lathe_soundness_master            : Sync cycles avoid G96 CSS; spindle/TNRC/tap clean at M30"
   | .mill3 =>
-    IO.println s!"Mode:             mill3 (3-Axis VMC: Mitsubishi M80 / Fanuc ISO)"
+    IO.println s!"Mode:             mill3 ({fmtMill3Dialect cfg.mill3Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
     IO.println s!"Safety Envelope:  retract_z={cfg.mill3Cfg.retractZ}um, clearance_z={cfg.mill3Cfg.clearanceZ}um, vise_z={cfg.mill3Cfg.viseJawTopZ}um, keep_outs={cfg.mill3Cfg.keepOuts.length}"
     IO.println "Proven Theorems (ClearNCProofs.SafetyGate, zero sorry, standard axioms):"
@@ -897,6 +1054,10 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] mill3_soundness_travel_bounds          : Every commanded move stays within VMC axis travel limits"
     IO.println "  [PROVED] mill3_soundness_cutting_modal_safety   : All cuts require active G43 TLC, spinning spindle, and G90"
     IO.println "  [PROVED] mill3_soundness_fail_closed            : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
+    IO.println "  [PROVED] mill3_soundness_arc_safety             : G17 I/J arcs satisfy 50um radial consistency, non-degenerate chord & keep-outs"
+    IO.println "  [PROVED] mill3_soundness_comp_and_tap_safety    : Cutter comp avoids arcs/leaks; rigid tapping excludes smoothing & comp"
+    IO.println "  [PROVED] mill3_soundness_holder_clearance       : Stepped tool-holder tier clears all configured 3D keep-out boxes"
+    IO.println "  [PROVED] mill3_soundness_pr26_31_guards         : Dialect isolation, TRANS cancel, tap-before-drill & degenerate-arc safety"
   | .mill5 =>
     IO.println s!"Mode:             mill5 ({fmtMill5Dialect cfg.mill5Cfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
@@ -911,6 +1072,10 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] mill5_soundness_cutting_modal_safety           : All cuts enforce G90, active TLC/RTCP, spinning spindle & G93 F"
     IO.println "  [PROVED] mill5_soundness_fail_closed                    : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
     IO.println "  [PROVED] mill5_soundness_singularity_and_clearance_sphere: RTCP rotary jumps & pole whip bounded; re-orientations clear sphere"
+    IO.println "  [PROVED] mill5_soundness_arc_safety                     : G17 I/J arcs satisfy 50um consistency, non-degenerate chord & keep-outs"
+    IO.println "  [PROVED] mill5_soundness_comp_and_tap_safety            : Cutter comp avoids arcs/leaks; rigid tapping excludes smoothing & comp"
+    IO.println "  [PROVED] mill5_soundness_holder_clearance               : Stepped tool-holder tier clears all configured 3D keep-out boxes"
+    IO.println "  [PROVED] mill5_soundness_pr26_31_guards                 : Dialect isolation, rotary mask, TRANS cancel, plane-keyed tap-before-drill"
   | .millturn =>
     IO.println s!"Mode:             millturn ({fmtMillTurnDialect cfg.millTurnCfg.dialect})"
     IO.println s!"Sections Checked: {sections.length} ({totalBlocks} NC blocks verified)"
@@ -922,5 +1087,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println "  [PROVED] millturn_soundness_clean_cancellations       : G12.1 polar, G68.2 TWP, canned cycles, TNRC & spindles clean at end"
     IO.println "  [PROVED] millturn_soundness_travel_bounds             : Every linear (X/Y/Z) & rotary (B/C) move stays within limits"
     IO.println "  [PROVED] millturn_soundness_fail_closed               : Fail-closed gatekeeper rejects unrecognized motion/macro/G/M commands"
+    IO.println "  [PROVED] millturn_soundness_arc_safety                : C-axis milling G17 I/J arcs satisfy 50um consistency & non-degenerate chord"
+    IO.println "  [PROVED] millturn_soundness_pr26_31_guards            : Turning & C-axis tap-before-drill prerequisite & degenerate-arc safety"
   IO.println "======================================================================"
   return 0

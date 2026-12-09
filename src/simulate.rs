@@ -1307,9 +1307,12 @@ fn simulate_lathe_setup(
         && (sm.flipped || crate::validator::lathe_setup_flipped(exp_setup));
     let flip_len: Option<f64> = if let Some((prev_exp_setup, prev_state)) = eff_prev_lathe {
         if flipped {
-            crate::validator::infer_lathe_flip_length(prog, prev_exp_setup, exp_setup)
+            // What the program declares, then the part the previous setup actually carried, and
+            // only then the stock/stick-out guess (which always answers, so it must come last).
+            crate::validator::infer_lathe_flip_length_declared(prog, prev_exp_setup, exp_setup)
                 .or_else(|| prev_state.part_off_z.map(|pz| (-pz - setup_face_alw).max(0.5)))
                 .or_else(|| prev_state.carried_part_len.map(|pl| (pl - setup_face_alw).max(0.5)))
+                .or_else(|| crate::validator::lathe_flip_length_fallback(prog, prev_exp_setup, exp_setup))
                 .or_else(|| Some(((-prev_state.z_min) - setup_face_alw).max(0.5)))
         } else {
             None
@@ -1413,8 +1416,15 @@ fn simulate_lathe_setup(
                 }
             };
             let zm_fin = zm.min(-gl);
-            let jfz_inferred = zm_fin + gl;
-            (zm_fin, gl, None, (-jfz_inferred).max(0.0))
+            if declared_grip_len.is_some() {
+                // The blank's far end (z = -clen) sits `gl` deep in the jaws: check against that
+                // jaw face instead of skipping the chuck collision check.
+                let jfz = (gl - clen).min(0.0);
+                (zm_fin.min(jfz - gl), gl, Some(jfz), (-jfz).max(0.0))
+            } else {
+                let jfz_inferred = zm_fin + gl;
+                (zm_fin, gl, None, (-jfz_inferred).max(0.0))
+            }
         }
     } else if let Some(rem_so) = remaining_stick_out_opt {
         let gl = declared_grip_len.unwrap_or(25.0).max(0.0);
@@ -2075,25 +2085,62 @@ fn simulate_lathe_setup(
                         if mv.op_kind == "part_off" && pre_partoff_state.is_none() {
                             pre_partoff_state = Some((od_r.clone(), id_r.clone(), phys_blade_front_z, tool_width));
                         }
-                        let z_lo = phys_blade_back_z - 0.05;
-                        let z_hi = phys_blade_front_z + bin_size * 0.6;
-                        if is_id_groove {
+                        if mv.op_kind == "groove" && (next_z - cur_z).abs() > 1e-4 {
+                            let phys_z0 = cur_z - blade_z_shift;
+                            let phys_z1 = phys_blade_front_z;
+                            let dz = phys_z1 - phys_z0;
+                            let z_span_lo = phys_z0.min(phys_z1) - tool_width - 0.05;
+                            let z_span_hi = phys_z0.max(phys_z1) + bin_size * 0.6;
                             for i in 0..n_bins {
-                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
-                                    id_r[i] = id_r[i].max(r1.min(od_r[i]));
-                                    if id_r[i] >= od_r[i] {
-                                        od_r[i] = 0.0;
-                                        id_r[i] = 0.0;
+                                let zb = z_bins[i];
+                                if zb < z_span_lo || zb > z_span_hi || od_r[i] <= 0.0 {
+                                    continue;
+                                }
+                                let t_a = (zb - bin_size * 0.6 - phys_z0) / dz;
+                                let t_b = (zb + tool_width + 0.05 - phys_z0) / dz;
+                                let t_lo = t_a.min(t_b).max(0.0);
+                                let t_hi = t_a.max(t_b).min(1.0);
+                                if t_lo <= t_hi + 1e-9 {
+                                    let ra = r0 + (r1 - r0) * t_lo;
+                                    let rb = r0 + (r1 - r0) * t_hi;
+                                    if is_id_groove {
+                                        let r_cut = ra.max(rb);
+                                        id_r[i] = id_r[i].max(r_cut.min(od_r[i]));
+                                        if id_r[i] >= od_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
+                                    } else {
+                                        let r_cut = ra.min(rb);
+                                        od_r[i] = od_r[i].min(r_cut);
+                                        if od_r[i] <= id_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
                                     }
                                 }
                             }
                         } else {
-                            for i in 0..n_bins {
-                                if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
-                                    od_r[i] = od_r[i].min(r1);
-                                    if od_r[i] <= id_r[i] {
-                                        od_r[i] = 0.0;
-                                        id_r[i] = 0.0;
+                            let z_lo = phys_blade_back_z - 0.05;
+                            let z_hi = phys_blade_front_z + bin_size * 0.6;
+                            if is_id_groove {
+                                for i in 0..n_bins {
+                                    if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                        id_r[i] = id_r[i].max(r1.min(od_r[i]));
+                                        if id_r[i] >= od_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for i in 0..n_bins {
+                                    if z_bins[i] >= z_lo && z_bins[i] <= z_hi && od_r[i] > 0.0 {
+                                        od_r[i] = od_r[i].min(r1);
+                                        if od_r[i] <= id_r[i] {
+                                            od_r[i] = 0.0;
+                                            id_r[i] = 0.0;
+                                        }
                                     }
                                 }
                             }
@@ -3482,11 +3529,65 @@ fn simulate_mill_setup(
             continue;
         }
 
+        if mv.kind == "inprocess_probe" {
+            let is_probe = mv.meta["mode"].as_str() == Some("probe");
+            let feat = mv.meta["feature"].as_str().unwrap_or("feature").to_ascii_uppercase();
+            let contour = mv.meta["contour"].as_str().unwrap_or("").to_ascii_uppercase();
+            let nom = mv.meta["nominal_mm"].as_f64().unwrap_or(0.0);
+            let tol = mv.meta["tol_mm"].as_f64().unwrap_or(0.015);
+            let reason = if is_probe {
+                None
+            } else {
+                Some(format!(
+                    "IN-PROCESS GAUGE CHECK: {feat} '{contour}' NOM {nom:.3}MM +/-{tol:.3}MM"
+                ))
+            };
+            segments.push(SimSegment {
+                index: seg_idx,
+                kind: if is_probe { "probe".into() } else { "pause".into() },
+                setup_index: sm.index,
+                step_index: mv.step_index,
+                step_title: mv.step_title.clone(),
+                op_kind: mv.op_kind.clone(),
+                tool_name: cur_tool.clone(),
+                source_line: mv.source_line,
+                from: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                to: [r2(cur_x), r2(cur_y), r2(cur_z)],
+                from_dia: None,
+                to_dia: None,
+                collision: false,
+                pause_reason: reason,
+                released_clamps: Vec::new(),
+                checkpoint: None,
+                tool_axis: None,
+                from_tool_axis: None,
+                rotary_deg: None,
+                work_plane: None,
+                tailstock_state: None,
+                tailstock_z: None,
+                mode: Some(if is_probe { "probe".into() } else { "manual".into() }),
+                controller_code: Some(if is_probe { "INPROCESS_PROBE".into() } else { "M00".into() }),
+                is_checkpoint: if is_probe { None } else { Some(true) },
+            });
+            continue;
+        }
+
+        if mv.kind == "inprocess_probe_end" {
+            continue;
+        }
+
         let tool_fields = cur_tool.as_deref().and_then(|n| prog.tools.get(n));
         let tool_dia = tool_fields
             .and_then(|tf| {
                 q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
                     .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+                    // A tap given only `spec: "M6x1"` is a 6 mm tool, not the 10 mm fallback.
+                    .or_else(|| {
+                        tf.get("spec")
+                            .and_then(EvalVal::as_str)
+                            .and_then(crate::validator::parse_iso_metric)
+                            .map(|(d, _)| d)
+                    })
             })
             .unwrap_or(10.0);
         let eff_cut_dia = if tool_fields.and_then(|tf| tf.get("type")).and_then(EvalVal::as_str) == Some("center_drill") {
@@ -4078,13 +4179,16 @@ fn simulate_mill_setup(
 
         cur_x = next_x;
         cur_y = next_y;
-        cur_z = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck") {
-            mv.meta["retract_z_mm"]
-                .as_f64()
-                .or_else(|| mv.meta["r_plane_mm"].as_f64())
-                .unwrap_or(retract_z)
-        } else if mv.kind == "cycle_tap" {
-            mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
+        cur_z = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+            let ret = mv.meta["return_plane"].as_str();
+            if mv.kind != "cycle_tap" && (ret == Some("G98") || ret.is_none()) {
+                mv.meta["retract_z_mm"]
+                    .as_f64()
+                    .or_else(|| mv.meta["r_plane_mm"].as_f64())
+                    .unwrap_or(retract_z)
+            } else {
+                mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
+            }
         } else {
             next_z
         };
@@ -4649,7 +4753,7 @@ fn summarize_finished_mill_geom(
                 hole_kind,
                 ..
             } => {
-                if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap") {
+                if matches!(hole_kind.as_str(), "drill" | "bore" | "ream" | "tap" | "thread_mill") {
                     let z_bot = *z_top - *depth;
                     let key = ((x * 100.0).round() as i64, (y * 100.0).round() as i64);
                     hole_map
@@ -7960,10 +8064,30 @@ setup "S1" (axis: +Z) {
   }
 }
 "#;
-        let res = compile_program_full(src, None, None, None, None, Some("standard"));
-        assert!(!res.ok, "Expected rapid crash to fail compile");
-        let sim = res.simulation.expect("simulation attached on crash");
-        assert!(!sim.ok);
+        // 1. After Issue #33, the compiler's cleared-depth rapid safety floor protects buried pockets cleanly.
+        let safe_res = compile_program_full(src, None, None, None, None, Some("standard"));
+        assert!(safe_res.ok, "Expected buried pocket to compile safely with cleared-depth rapid floor");
+
+        // 2. Inject a rapid G00 plunge straight into uncut stock (Z = -4mm) to verify CNC-SIM01 detection
+        //    reports exact source line and in-stock Z coordinates.
+        let ast = crate::parser::parse(src).expect("parse");
+        let mut rep = crate::ValidationReport::default();
+        let exp = crate::expander::expand_program(&ast, &mut rep);
+        let mut plan = safe_res.motion_plan.expect("motion plan");
+        let moves = &mut plan.setups[0].moves;
+        let xy_pos_idx = moves
+            .iter()
+            .position(|m| m.kind == "rapid" && (m.x.is_some() || m.y.is_some()))
+            .expect("initial XY rapid");
+        let mut bad_rapid = moves[xy_pos_idx].clone();
+        bad_rapid.x = None;
+        bad_rapid.y = None;
+        bad_rapid.z = Some(-4.0);
+        bad_rapid.source_line = 10;
+        moves.insert(xy_pos_idx + 1, bad_rapid);
+
+        let sim = super::simulate_program_with_resolution(&exp, &plan, super::SimResolution::Standard);
+        assert!(!sim.ok, "Expected injected rapid crash into stock to fail simulation");
         let hit = sim
             .collisions
             .iter()
@@ -7971,7 +8095,6 @@ setup "S1" (axis: +Z) {
             .expect("Expected CNC-SIM01 rapid-into-stock collision");
         assert_eq!(hit.source_line, 10);
         assert!(hit.z < 0.0, "Crash Z should be inside stock (< 0), got {}", hit.z);
-        assert!(res.validation.diagnostics.iter().any(|d| d.code == "CNC-SIM01" && d.span.unwrap().line == 10));
     }
 
     #[test]
@@ -8938,8 +9061,8 @@ setup "Op 2" (axis: -Z) {{
             ("flip_180_y", "flip_left_to_right"),
             ("-90deg_about_y", "stand_right_up"),
             ("90deg_about_y", "stand_left_up"),
-            ("90deg_about_x", "stand_front_up"),
-            ("-90deg_about_x", "stand_back_up"),
+            ("90deg_about_x", "stand_back_up"),
+            ("-90deg_about_x", "stand_front_up"),
             ("-90deg_about_z", "turn_90_cw"),
             ("90deg_about_z", "turn_90_ccw"),
             ("rotate_90_z", "turn_90_ccw"),
@@ -9113,9 +9236,9 @@ setup "Op 2 - Oriented" (axis: {op2_axis}) {{
             ("-X", "stand_left_up"),
             ("-X", "90deg_about_y"),
             ("-Y", "stand_front_up"),
-            ("-Y", "90deg_about_x"),
+            ("-Y", "-90deg_about_x"),
             ("+Y", "stand_back_up"),
-            ("+Y", "-90deg_about_x"),
+            ("+Y", "90deg_about_x"),
             ("+Z", "none"),
             ("+Z", "turn_90_cw"),
             ("+Z", "-90deg_about_z"),

@@ -1140,7 +1140,12 @@ fn check_mill_op_samples(
             continue;
         };
         let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + op.transform.dz;
-        let z_bottom = q_val(op.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(z_top - 5.0) + op.transform.dz;
+        let z_bottom = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+            .map(|zb| zb + op.transform.dz)
+            .or_else(|| {
+                q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs())
+            })
+            .unwrap_or(z_top - 5.0);
         let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
         let leave_floor = q_val(op.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
 
@@ -1183,7 +1188,16 @@ fn check_mill_op_samples(
             "pocket" | "rest_pocket" => {
                 if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
                     if let Some(bcont) = prog.contours.get(bname) {
-                        if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                        let sd_opt = if mv.op_kind == "pocket" {
+                            if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                            } else {
+                                signed_dist_contour((sx, sy), bcont, &op.transform)
+                            }
+                        } else {
+                            signed_dist_contour((sx, sy), bcont, &op.transform)
+                        };
+                        if let Some(sd) = sd_opt {
                             let gouge = req_clear - sd;
                             if gouge > GOUGE_TOL_MM {
                                 record(
@@ -2317,7 +2331,13 @@ fn replay_mill3_gcode_gouges(
                             .iter()
                             .map(|o| {
                                 let zt = q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz;
-                                let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(zt - 5.0) + o.transform.dz;
+                                let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length])
+                                    .map(|z| z + o.transform.dz)
+                                    .or_else(|| {
+                                        q_val(o.fields.get("depth"), &[Dimension::Length])
+                                            .map(|d| zt - d.abs())
+                                    })
+                                    .unwrap_or(zt - 5.0);
                                 let lf = q_val(o.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
                                 zb + lf
                             })
@@ -2430,7 +2450,16 @@ fn replay_mill3_gcode_gouges(
                                     let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                     if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                         if let Some(bcont) = prog.contours.get(bname) {
-                                            if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                                            let sd_opt = if op.kind == "pocket" {
+                                                if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                                    crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                                                } else {
+                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                }
+                                            } else {
+                                                signed_dist_contour((sx, sy), bcont, &op.transform)
+                                            };
+                                            if let Some(sd) = sd_opt {
                                                 let gouge = req_clear - sd;
                                                 if gouge > GOUGE_TOL_MM {
                                                     let rule = if op.kind == "profile_inside" {
@@ -2687,10 +2716,15 @@ fn select_plane_ops<'a>(
             score(a).total_cmp(&score(b))
         });
     }
-    let chosen_name = aligned[0].name.as_str();
+    let chosen_wp = aligned[0];
     tilted
         .into_iter()
-        .filter(|op| op.work_plane.as_ref().map(|w| w.name.as_str()) == Some(chosen_name))
+        .filter(|op| {
+            op.work_plane.as_ref().is_some_and(|w| {
+                w.name == chosen_wp.name
+                    || crate::surf3d_opt::work_planes_geometrically_same(Some(chosen_wp), Some(w))
+            })
+        })
         .collect()
 }
 
@@ -3077,7 +3111,13 @@ fn replay_tilted_milling_gcode_gouges(
                                 .iter()
                                 .map(|o| {
                                     let zt = q_val(o.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + o.transform.dz;
-                                    let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length]).unwrap_or(zt - 5.0) + o.transform.dz;
+                                    let zb = q_val(o.fields.get("z_bottom"), &[Dimension::Length])
+                                        .map(|z| z + o.transform.dz)
+                                        .or_else(|| {
+                                            q_val(o.fields.get("depth"), &[Dimension::Length])
+                                                .map(|d| zt - d.abs())
+                                        })
+                                        .unwrap_or(zt - 5.0);
                                     let lf = q_val(o.fields.get("leave_floor"), &[Dimension::Length]).unwrap_or(0.0);
                                     zb + lf
                                 })
@@ -3190,7 +3230,16 @@ fn replay_tilted_milling_gcode_gouges(
                                         let fname = if op.kind == "profile_inside" { "contour" } else { "boundary" };
                                         if let Some(bname) = op.fields.get(fname).and_then(EvalVal::as_str) {
                                             if let Some(bcont) = prog.contours.get(bname) {
-                                                if let Some(sd) = signed_dist_contour((sx, sy), bcont, &op.transform) {
+                                                let sd_opt = if op.kind == "pocket" {
+                                                    if let Some(st) = prog.setups.iter().find(|s| s.index == setup_idx) {
+                                                        crate::adaptive_mill::pocket_wall_signed_dist(prog, st, op, (sx, sy), bcont, tool_r * 2.0)
+                                                    } else {
+                                                        signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                    }
+                                                } else {
+                                                    signed_dist_contour((sx, sy), bcont, &op.transform)
+                                                };
+                                                if let Some(sd) = sd_opt {
                                                     let gouge = req_clear - sd;
                                                     if gouge > GOUGE_TOL_MM {
                                                         let rule = if op.kind == "profile_inside" {

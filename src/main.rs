@@ -11,7 +11,7 @@ use clearnc::certify::{
 use clearnc::schema::build_schema;
 #[cfg(feature = "serve")]
 use clearnc::serve::{load_examples, resolve_examples_dir, serve, ServerConfig};
-use clearnc::{compile_program_full, simulate_source_full, validate_source, CompiledGcode};
+use clearnc::{compile_program_full, simulate_source_full, validate_source_for_controller, CompiledGcode};
 
 fn print_usage() {
     eprintln!(
@@ -230,7 +230,8 @@ fn main() -> ExitCode {
 
     match cmd {
         "validate" => {
-            let (report, _) = validate_source(&source);
+            // Same machine-aware checks `compile --controller` runs (spindle, travel, dialect limits).
+            let (report, _) = validate_source_for_controller(&source, controller);
             println!("{}", report.format_human());
             if report.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }

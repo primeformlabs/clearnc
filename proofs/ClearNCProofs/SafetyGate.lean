@@ -397,6 +397,500 @@ theorem segment_clears_z_lt_of_endpoints (z0 z1 zCeil : Micron)
       Rat.mul_pos htpos (by grind)
     grind
 
+/-! ### Exact Pure-Integer Arc Consistency, Swept-Arc Keep-Out & Stepped Holder Clearance -/
+
+/-- Default radial consistency tolerance for G02/G03 I/J arcs: 50 microns (0.05 mm). -/
+def arcConsistencyTol : Micron := 50
+
+/-- Clamp integer `v` to `[lo, hi]`. -/
+def clampInt (v lo hi : Int) : Int :=
+  if v < lo then lo else if v > hi then hi else v
+
+/-- Pure-integer O(1) exact geometric consistency check for an XY circular arc from `(x0, y0)` to
+    `(x1, y1)` with center offset `(iOff, jOff)` and radial tolerance `tol >= 0`.
+    Verifies `rStartSq = iOff^2 + jOff^2 > 0` AND `|√rStartSq - √rEndSq| <= tol`
+    algebraically without `sqrt` or `Rat` division, catching corrupted or inverted arcs. -/
+def arcConsistentIntB (x0 y0 x1 y1 iOff jOff tol : Int) : Bool :=
+  let rStartSq := iOff * iOff + jOff * jOff
+  let dxEnd := x1 - (x0 + iOff)
+  let dyEnd := y1 - (y0 + jOff)
+  let rEndSq := dxEnd * dxEnd + dyEnd * dyEnd
+  let diff := if rStartSq ≥ rEndSq then rStartSq - rEndSq else rEndSq - rStartSq
+  let minSq := min rStartSq rEndSq
+  let tolSq := tol * tol
+  decide (0 < rStartSq) &&
+  (decide (diff ≤ tolSq) || decide ((diff - tolSq) * (diff - tolSq) ≤ 4 * tolSq * minSq))
+
+/-- Mathematical predicate: an XY arc has strictly positive start radius and any non-negative
+    rational radii `rStart, rEnd` matching `rStartSq, rEndSq` differ by at most `tol`. -/
+def ArcConsistentProp (x0 y0 x1 y1 iOff jOff tol : Int) : Prop :=
+  let rStartSq := iOff * iOff + jOff * jOff
+  let dxEnd := x1 - (x0 + iOff)
+  let dyEnd := y1 - (y0 + jOff)
+  let rEndSq := dxEnd * dxEnd + dyEnd * dyEnd
+  0 < rStartSq ∧
+  ∀ rStart rEnd : Rat,
+    0 ≤ rStart → 0 ≤ rEnd →
+    rStart * rStart = (rStartSq : Rat) →
+    rEnd * rEnd = (rEndSq : Rat) →
+    rStart - rEnd ≤ (tol : Rat) ∧ rEnd - rStart ≤ (tol : Rat)
+
+private theorem arc_rad_diff_le_of_sq_cond {aSq bSq tol : Int} (htol : 0 ≤ tol)
+    (hcond : (if aSq ≥ bSq then aSq - bSq else bSq - aSq) ≤ tol * tol ∨
+             ((if aSq ≥ bSq then aSq - bSq else bSq - aSq) - tol * tol) *
+             ((if aSq ≥ bSq then aSq - bSq else bSq - aSq) - tol * tol) ≤
+               4 * (tol * tol) * min aSq bSq)
+    {a b : Rat} (_ha0 : 0 ≤ a) (hb0 : 0 ≤ b)
+    (haSq : a * a = (aSq : Rat)) (hbSq : b * b = (bSq : Rat)) :
+    a - b ≤ (tol : Rat) := by
+  by_cases hle : a - b ≤ (tol : Rat)
+  · exact hle
+  · exfalso
+    have htolR : (0 : Rat) ≤ (tol : Rat) := by
+      have := Rat.intCast_le_intCast.mpr htol; grind
+    have hgt : b + (tol : Rat) < a := by grind
+    have hbt0 : (0 : Rat) ≤ b + (tol : Rat) := by grind
+    have hsqGt : (b + (tol : Rat)) * (b + (tol : Rat)) < a * a := by
+      have hdiffPos : (0 : Rat) < a - (b + (tol : Rat)) := by grind
+      have hsumPos : (0 : Rat) < a + (b + (tol : Rat)) := by grind
+      have hmul := Rat.mul_pos hdiffPos hsumPos
+      grind
+    have hgap : (2 : Rat) * (tol : Rat) * b + (tol : Rat) * (tol : Rat) < (aSq : Rat) - (bSq : Rat) := by
+      grind
+    have h2tb_nn : (0 : Rat) ≤ (2 : Rat) * (tol : Rat) * b := by
+      have := Rat.mul_nonneg htolR hb0; grind
+    have htolSq_nn : (0 : Rat) ≤ (tol : Rat) * (tol : Rat) := Rat.mul_nonneg htolR htolR
+    have hbaR : (bSq : Rat) < (aSq : Rat) := by grind
+    have hge : aSq ≥ bSq := by
+      have hltI : bSq < aSq := Rat.intCast_lt_intCast.mp hbaR
+      omega
+    have hmin : min aSq bSq = bSq := by
+      simp only [Int.min_def]
+      split <;> omega
+    have hdiff_gt_tolSq : (tol : Rat) * (tol : Rat) < ((aSq - bSq : Int) : Rat) := by
+      rw [Rat.intCast_sub]; grind
+    have hdiff_not_le : ¬ (aSq - bSq ≤ tol * tol) := by
+      intro hleI
+      have hleR := Rat.intCast_le_intCast.mpr hleI
+      rw [Rat.intCast_mul] at hleR
+      grind
+    simp only [hge, ↓reduceIte, hmin] at hcond
+    rcases hcond with h1 | h2
+    · exact hdiff_not_le h1
+    · have hdsub_gt : (2 : Rat) * (tol : Rat) * b < ((aSq - bSq - tol * tol : Int) : Rat) := by
+        rw [Rat.intCast_sub, Rat.intCast_sub, Rat.intCast_mul]; grind
+      have hsq2 : ((2 : Rat) * (tol : Rat) * b) * ((2 : Rat) * (tol : Rat) * b) <
+          (((aSq - bSq - tol * tol : Int) : Rat)) * (((aSq - bSq - tol * tol : Int) : Rat)) := by
+        have h1p : (0 : Rat) < ((aSq - bSq - tol * tol : Int) : Rat) - (2 : Rat) * (tol : Rat) * b := by grind
+        have h2p : (0 : Rat) < ((aSq - bSq - tol * tol : Int) : Rat) + (2 : Rat) * (tol : Rat) * b := by grind
+        have hmul := Rat.mul_pos h1p h2p
+        grind
+      have h2R := Rat.intCast_le_intCast.mpr h2
+      rw [Rat.intCast_mul, Rat.intCast_mul, Rat.intCast_mul, Rat.intCast_mul] at h2R
+      have h4eq : ((2 : Rat) * (tol : Rat) * b) * ((2 : Rat) * (tol : Rat) * b) =
+          ((4 : Int) : Rat) * ((tol : Rat) * (tol : Rat)) * (bSq : Rat) := by
+        rw [← hbSq]
+        have h4 : ((4 : Int) : Rat) = (4 : Rat) := rfl
+        rw [h4]
+        grind
+      grind
+
+/-- **Exact Pure-Integer Arc Consistency Soundness Theorem**:
+    Whenever `arcConsistentIntB x0 y0 x1 y1 iOff jOff tol = true` (with `tol >= 0`), the start
+    radius is strictly positive AND any non-negative rational start/end radii satisfy
+    `|rStart - rEnd| <= tol`. -/
+theorem arcConsistentIntB_eq_true_implies_consistent
+    (x0 y0 x1 y1 iOff jOff tol : Int) (htol : 0 ≤ tol)
+    (h : arcConsistentIntB x0 y0 x1 y1 iOff jOff tol = true) :
+    ArcConsistentProp x0 y0 x1 y1 iOff jOff tol := by
+  unfold arcConsistentIntB at h
+  unfold ArcConsistentProp
+  dsimp only at h ⊢
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  refine ⟨h.1, fun rStart rEnd hS0 hE0 hSSq hESq => ?_⟩
+  constructor
+  · exact arc_rad_diff_le_of_sq_cond htol h.2 hS0 hE0 hSSq hESq
+  · have hsym :
+        (if ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) ≥
+            (iOff * iOff + jOff * jOff)
+         then ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) -
+              (iOff * iOff + jOff * jOff)
+         else (iOff * iOff + jOff * jOff) -
+              ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))) =
+        (if (iOff * iOff + jOff * jOff) ≥
+            ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))
+         then (iOff * iOff + jOff * jOff) -
+              ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))
+         else ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) -
+              (iOff * iOff + jOff * jOff)) := by
+      split <;> split <;> omega
+    have hminSym :
+        min ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))
+            (iOff * iOff + jOff * jOff) =
+        min (iOff * iOff + jOff * jOff)
+            ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) := by
+      simp only [Int.min_def]; split <;> split <;> omega
+    have hcondSym :
+        (if ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) ≥
+            (iOff * iOff + jOff * jOff)
+         then ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) -
+              (iOff * iOff + jOff * jOff)
+         else (iOff * iOff + jOff * jOff) -
+              ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))) ≤ tol * tol ∨
+        ((if ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) ≥
+             (iOff * iOff + jOff * jOff)
+          then ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) -
+               (iOff * iOff + jOff * jOff)
+          else (iOff * iOff + jOff * jOff) -
+               ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))) - tol * tol) *
+        ((if ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) ≥
+             (iOff * iOff + jOff * jOff)
+          then ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff))) -
+               (iOff * iOff + jOff * jOff)
+          else (iOff * iOff + jOff * jOff) -
+               ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))) - tol * tol) ≤
+          4 * (tol * tol) *
+          min ((x1 - (x0 + iOff)) * (x1 - (x0 + iOff)) + (y1 - (y0 + jOff)) * (y1 - (y0 + jOff)))
+              (iOff * iOff + jOff * jOff) := by
+      rw [hsym, hminSym]
+      exact h.2
+    exact arc_rad_diff_le_of_sq_cond htol hcondSym hE0 hS0 hESq hSSq
+
+private theorem clampInt_sq_le (c lo hi : Int) (x : Rat)
+    (hlo : (lo : Rat) ≤ x) (hhi : x ≤ (hi : Rat)) :
+    (((clampInt c lo hi - c) * (clampInt c lo hi - c) : Int) : Rat) ≤
+      (x - (c : Rat)) * (x - (c : Rat)) := by
+  unfold clampInt
+  by_cases h1 : c < lo
+  · simp only [h1, ↓reduceIte]
+    rw [Rat.intCast_mul, Rat.intCast_sub]
+    have hcl : (0 : Rat) ≤ (lo : Rat) - (c : Rat) := by
+      have := Rat.intCast_lt_intCast.mpr h1; grind
+    have h1' : (0 : Rat) ≤ (x - (c : Rat)) - ((lo : Rat) - (c : Rat)) := by grind
+    have h2' : (0 : Rat) ≤ (x - (c : Rat)) + ((lo : Rat) - (c : Rat)) := by grind
+    have hmul := Rat.mul_nonneg h1' h2'
+    grind
+  · simp only [h1, ↓reduceIte]
+    by_cases h2 : c > hi
+    · simp only [h2, ↓reduceIte]
+      rw [Rat.intCast_mul, Rat.intCast_sub]
+      have hch : (0 : Rat) ≤ (c : Rat) - (hi : Rat) := by
+        have := Rat.intCast_lt_intCast.mpr h2; grind
+      have h1' : (0 : Rat) ≤ ((c : Rat) - x) - ((c : Rat) - (hi : Rat)) := by grind
+      have h2' : (0 : Rat) ≤ ((c : Rat) - x) + ((c : Rat) - (hi : Rat)) := by grind
+      have hmul := Rat.mul_nonneg h1' h2'
+      grind
+    · simp only [h2, ↓reduceIte]
+      have hsq : (0 : Rat) ≤ (x - (c : Rat)) * (x - (c : Rat)) := by
+        by_cases hx : (0 : Rat) ≤ x - (c : Rat)
+        · exact Rat.mul_nonneg hx hx
+        · have hneg : (0 : Rat) ≤ (c : Rat) - x := by grind
+          have := Rat.mul_nonneg hneg hneg; grind
+      have hzero : (((c - c) * (c - c) : Int) : Rat) = 0 := by simp
+      rw [hzero]; exact hsq
+
+private theorem sq_le_max_endpoints (c lo hi : Int) (x : Rat)
+    (hlo : (lo : Rat) ≤ x) (hhi : x ≤ (hi : Rat)) :
+    (x - (c : Rat)) * (x - (c : Rat)) ≤
+      ((max ((lo - c) * (lo - c)) ((hi - c) * (hi - c)) : Int) : Rat) := by
+  have hmax : ∀ a b : Int, (a : Rat) ≤ ((max a b : Int) : Rat) ∧ (b : Rat) ≤ ((max a b : Int) : Rat) := by
+    intro a b
+    constructor
+    · exact Rat.intCast_le_intCast.mpr (Int.le_max_left a b)
+    · exact Rat.intCast_le_intCast.mpr (Int.le_max_right a b)
+  have hm := hmax ((lo - c) * (lo - c)) ((hi - c) * (hi - c))
+  by_cases hpos : (0 : Rat) ≤ x - (c : Rat)
+  · have h1 : (0 : Rat) ≤ ((hi : Rat) - (c : Rat)) - (x - (c : Rat)) := by grind
+    have h2 : (0 : Rat) ≤ ((hi : Rat) - (c : Rat)) + (x - (c : Rat)) := by grind
+    have hmul := Rat.mul_nonneg h1 h2
+    have hhiSq : (((hi - c) * (hi - c) : Int) : Rat) = ((hi : Rat) - (c : Rat)) * ((hi : Rat) - (c : Rat)) := by
+      rw [Rat.intCast_mul, Rat.intCast_sub]
+    grind
+  · have hneg : (0 : Rat) ≤ (c : Rat) - x := by grind
+    have h1 : (0 : Rat) ≤ ((c : Rat) - (lo : Rat)) - ((c : Rat) - x) := by grind
+    have h2 : (0 : Rat) ≤ ((c : Rat) - (lo : Rat)) + ((c : Rat) - x) := by grind
+    have hmul := Rat.mul_nonneg h1 h2
+    have hloSq : (((lo - c) * (lo - c) : Int) : Rat) = ((lo : Rat) - (c : Rat)) * ((lo : Rat) - (c : Rat)) := by
+      rw [Rat.intCast_mul, Rat.intCast_sub]
+    grind
+
+/-- Pure-integer closest squared XY distance from `(tx, ty)` to `box`'s XY footprint. -/
+def KeepOutBox.closestXYDistSq (box : KeepOutBox) (tx ty : Micron) : Int :=
+  let px := clampInt tx box.xMin box.xMax
+  let py := clampInt ty box.yMin box.yMax
+  (px - tx) * (px - tx) + (py - ty) * (py - ty)
+
+/-- Mathematical predicate: EVERY 3D point `(x, y, z)` on the circular/helical arc cylinder
+    `(x - (x0 + iOff))^2 + (y - (y0 + jOff))^2 = iOff^2 + jOff^2` with `z ∈ [min z0 z1, max z0 z1]`
+    lies strictly outside `box`. -/
+def KeepOutBox.arcClears (box : KeepOutBox) (x0 y0 z0 _x1 _y1 z1 iOff jOff : Micron) : Prop :=
+  ∀ x y z : Rat,
+    (x - ((x0 + iOff : Int) : Rat)) * (x - ((x0 + iOff : Int) : Rat)) +
+    (y - ((y0 + jOff : Int) : Rat)) * (y - ((y0 + jOff : Int) : Rat)) =
+      ((iOff * iOff + jOff * jOff : Int) : Rat) →
+    ((min z0 z1 : Int) : Rat) ≤ z →
+    z ≤ ((max z0 z1 : Int) : Rat) →
+    ¬ box.containsR x y z
+
+/-- Mathematical predicate: the swept 3D circular/helical arc clears EVERY keep-out box. -/
+def arcClearsAllKeepOuts (boxes : List KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 iOff jOff : Micron) : Prop :=
+  ∀ box ∈ boxes, box.arcClears x0 y0 z0 x1 y1 z1 iOff jOff
+
+/-- Pure-integer O(1) swept-arc 3D keep-out intersection test (fast-path Z-interval disjoint check,
+    then exact full-circle vs AABB intersection via closest point and farthest corner). -/
+def KeepOutBox.arcIntersectsB (box : KeepOutBox)
+    (x0 y0 z0 _x1 _y1 z1 iOff jOff : Micron) : Bool :=
+  if !(decide (box.xMin ≤ box.xMax) && decide (box.yMin ≤ box.yMax) && decide (box.zMin ≤ box.zMax)) then
+    false
+  else
+    let zLo := min z0 z1
+    let zHi := max z0 z1
+    if decide (zHi < box.zMin) || decide (box.zMax < zLo) then
+      false
+    else
+      let cx := x0 + iOff
+      let cy := y0 + jOff
+      let rSq := iOff * iOff + jOff * jOff
+      let closestDistSq := box.closestXYDistSq cx cy
+      let dxMin := box.xMin - cx
+      let dxMax := box.xMax - cx
+      let dyMin := box.yMin - cy
+      let dyMax := box.yMax - cy
+      let farDistSq := max (dxMin * dxMin) (dxMax * dxMax) + max (dyMin * dyMin) (dyMax * dyMax)
+      decide (closestDistSq ≤ rSq) && decide (rSq ≤ farDistSq)
+
+/-- Find the first keep-out box intersected by a swept 3D XY circular/helical arc. -/
+def findArcKeepOutCollision (boxes : List KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 iOff jOff : Micron) : Option String :=
+  match boxes with
+  | [] => none
+  | box :: rest =>
+    if box.arcIntersectsB x0 y0 z0 x1 y1 z1 iOff jOff then some box.name
+    else findArcKeepOutCollision rest x0 y0 z0 x1 y1 z1 iOff jOff
+
+/-- **Exact Swept-Arc 3D Keep-Out Clearance Soundness Theorem**:
+    Whenever `box.arcIntersectsB x0 y0 z0 x1 y1 z1 iOff jOff = false`, EVERY 3D point `(x, y, z)`
+    with `(x - cx)^2 + (y - cy)^2 = rSq` and `z ∈ [min z0 z1, max z0 z1]` strictly clears `box`! -/
+theorem KeepOutBox.arcIntersectsB_eq_false_implies_clears (box : KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 iOff jOff : Micron)
+    (hfalse : box.arcIntersectsB x0 y0 z0 x1 y1 z1 iOff jOff = false) :
+    box.arcClears x0 y0 z0 x1 y1 z1 iOff jOff := by
+  intro x y z hcirc hzLo hzHi hcont
+  obtain ⟨hx0, hx1, hy0, hy1, hz0, hz1⟩ := hcont
+  have hbx : box.xMin ≤ box.xMax := Rat.intCast_le_intCast.mp (by grind)
+  have hby : box.yMin ≤ box.yMax := Rat.intCast_le_intCast.mp (by grind)
+  have hbz : box.zMin ≤ box.zMax := Rat.intCast_le_intCast.mp (by grind)
+  have hwf : (decide (box.xMin ≤ box.xMax) && decide (box.yMin ≤ box.yMax) && decide (box.zMin ≤ box.zMax)) = true := by
+    simp [hbx, hby, hbz]
+  have hzNotLt1 : ¬ (max z0 z1 < box.zMin) := by
+    intro hlt
+    have hltR := Rat.intCast_lt_intCast.mpr hlt
+    grind
+  have hzNotLt2 : ¬ (box.zMax < min z0 z1) := by
+    intro hlt
+    have hltR := Rat.intCast_lt_intCast.mpr hlt
+    grind
+  have hzDisj : (decide (max z0 z1 < box.zMin) || decide (box.zMax < min z0 z1)) = false := by
+    simp [hzNotLt1, hzNotLt2]
+  have hcx := clampInt_sq_le (x0 + iOff) box.xMin box.xMax x hx0 hx1
+  have hcy := clampInt_sq_le (y0 + jOff) box.yMin box.yMax y hy0 hy1
+  have hfx := sq_le_max_endpoints (x0 + iOff) box.xMin box.xMax x hx0 hx1
+  have hfy := sq_le_max_endpoints (y0 + jOff) box.yMin box.yMax y hy0 hy1
+  have hcloseR : ((box.closestXYDistSq (x0 + iOff) (y0 + jOff) : Int) : Rat) ≤
+      ((iOff * iOff + jOff * jOff : Int) : Rat) := by
+    unfold KeepOutBox.closestXYDistSq
+    rw [Rat.intCast_add]
+    grind
+  have hfarR : ((iOff * iOff + jOff * jOff : Int) : Rat) ≤
+      ((max ((box.xMin - (x0 + iOff)) * (box.xMin - (x0 + iOff)))
+            ((box.xMax - (x0 + iOff)) * (box.xMax - (x0 + iOff))) +
+        max ((box.yMin - (y0 + jOff)) * (box.yMin - (y0 + jOff)))
+            ((box.yMax - (y0 + jOff)) * (box.yMax - (y0 + jOff))) : Int) : Rat) := by
+    rw [Rat.intCast_add]
+    grind
+  have hcloseI : box.closestXYDistSq (x0 + iOff) (y0 + jOff) ≤ iOff * iOff + jOff * jOff :=
+    Rat.intCast_le_intCast.mp hcloseR
+  have hfarI : iOff * iOff + jOff * jOff ≤
+      max ((box.xMin - (x0 + iOff)) * (box.xMin - (x0 + iOff)))
+          ((box.xMax - (x0 + iOff)) * (box.xMax - (x0 + iOff))) +
+      max ((box.yMin - (y0 + jOff)) * (box.yMin - (y0 + jOff)))
+          ((box.yMax - (y0 + jOff)) * (box.yMax - (y0 + jOff))) :=
+    Rat.intCast_le_intCast.mp hfarR
+  unfold KeepOutBox.arcIntersectsB at hfalse
+  simp only [hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hzDisj] at hfalse
+  simp only [hcloseI, decide_true, hfarI, Bool.and_self] at hfalse
+  cases hfalse
+
+theorem findArcKeepOutCollision_eq_none_implies_clears (boxes : List KeepOutBox)
+    (x0 y0 z0 x1 y1 z1 iOff jOff : Micron)
+    (hnone : findArcKeepOutCollision boxes x0 y0 z0 x1 y1 z1 iOff jOff = none) :
+    arcClearsAllKeepOuts boxes x0 y0 z0 x1 y1 z1 iOff jOff := by
+  induction boxes with
+  | nil => intro _ hm; cases hm
+  | cons box rest ih =>
+    unfold findArcKeepOutCollision at hnone
+    cases hbox : box.arcIntersectsB x0 y0 z0 x1 y1 z1 iOff jOff with
+    | true => rw [hbox] at hnone; simp at hnone
+    | false =>
+      rw [hbox] at hnone
+      simp only [Bool.false_eq_true, ↓reduceIte] at hnone
+      intro b hb
+      rcases List.mem_cons.mp hb with rfl | hrest
+      · exact KeepOutBox.arcIntersectsB_eq_false_implies_clears b x0 y0 z0 x1 y1 z1 iOff jOff hbox
+      · exact ih hnone b hrest
+
+/-- Mathematical predicate: EVERY 3D point `(x, y, z)` on the cylindrical tool-holder volume
+    `z >= tipZ + fluteLen` and `(x - tx)^2 + (y - ty)^2 <= holderRad^2` strictly clears `box`. -/
+def KeepOutBox.holderClears (box : KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron) : Prop :=
+  ∀ x y z : Rat,
+    ((tipZ + fluteLen : Int) : Rat) ≤ z →
+    (x - (tx : Rat)) * (x - (tx : Rat)) + (y - (ty : Rat)) * (y - (ty : Rat)) ≤
+      ((holderRad * holderRad : Int) : Rat) →
+    ¬ box.containsR x y z
+
+/-- Mathematical predicate: the cylindrical tool-holder tier clears EVERY keep-out box. -/
+def holderClearsAllKeepOuts (boxes : List KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron) : Prop :=
+  ∀ box ∈ boxes, box.holderClears tx ty tipZ holderRad fluteLen
+
+/-- Pure-integer O(1) stepped tool-assembly holder keep-out intersection test:
+    checks whether the cylindrical holder `[tipZ + fluteLen, +∞)` of radius `holderRad`
+    intersects `box`. -/
+def KeepOutBox.holderIntersectsB (box : KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron) : Bool :=
+  if !(decide (box.xMin ≤ box.xMax) && decide (box.yMin ≤ box.yMax) && decide (box.zMin ≤ box.zMax)) then
+    false
+  else
+    decide (tipZ + fluteLen ≤ box.zMax) &&
+    decide (box.closestXYDistSq tx ty ≤ holderRad * holderRad)
+
+/-- Find the first keep-out box clipped by the stepped tool-holder tier. -/
+def findHolderKeepOutCollision (boxes : List KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron) : Option String :=
+  match boxes with
+  | [] => none
+  | box :: rest =>
+    if box.holderIntersectsB tx ty tipZ holderRad fluteLen then some box.name
+    else findHolderKeepOutCollision rest tx ty tipZ holderRad fluteLen
+
+/-- **Exact Stepped Tool-Holder 3D Keep-Out Clearance Soundness Theorem**:
+    Whenever `box.holderIntersectsB tx ty tipZ holderRad fluteLen = false`, EVERY 3D point
+    `(x, y, z)` on the cylindrical holder `[tipZ + fluteLen, +∞)` of radius `holderRad`
+    strictly clears `box`! -/
+theorem KeepOutBox.holderIntersectsB_eq_false_implies_clears (box : KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron)
+    (hfalse : box.holderIntersectsB tx ty tipZ holderRad fluteLen = false) :
+    box.holderClears tx ty tipZ holderRad fluteLen := by
+  intro x y z hz hrad hcont
+  obtain ⟨hx0, hx1, hy0, hy1, hz0, hz1⟩ := hcont
+  have hbx : box.xMin ≤ box.xMax := Rat.intCast_le_intCast.mp (by grind)
+  have hby : box.yMin ≤ box.yMax := Rat.intCast_le_intCast.mp (by grind)
+  have hbz : box.zMin ≤ box.zMax := Rat.intCast_le_intCast.mp (by grind)
+  have hwf : (decide (box.xMin ≤ box.xMax) && decide (box.yMin ≤ box.yMax) && decide (box.zMin ≤ box.zMax)) = true := by
+    simp [hbx, hby, hbz]
+  have hzI : tipZ + fluteLen ≤ box.zMax := Rat.intCast_le_intCast.mp (by grind)
+  have hcx := clampInt_sq_le tx box.xMin box.xMax x hx0 hx1
+  have hcy := clampInt_sq_le ty box.yMin box.yMax y hy0 hy1
+  have hcloseR : ((box.closestXYDistSq tx ty : Int) : Rat) ≤ ((holderRad * holderRad : Int) : Rat) := by
+    unfold KeepOutBox.closestXYDistSq
+    rw [Rat.intCast_add]
+    grind
+  have hcloseI : box.closestXYDistSq tx ty ≤ holderRad * holderRad :=
+    Rat.intCast_le_intCast.mp hcloseR
+  unfold KeepOutBox.holderIntersectsB at hfalse
+  simp only [hwf, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hzI, decide_true, hcloseI, Bool.and_self] at hfalse
+  cases hfalse
+
+theorem findHolderKeepOutCollision_eq_none_implies_clears (boxes : List KeepOutBox)
+    (tx ty tipZ holderRad fluteLen : Micron)
+    (hnone : findHolderKeepOutCollision boxes tx ty tipZ holderRad fluteLen = none) :
+    holderClearsAllKeepOuts boxes tx ty tipZ holderRad fluteLen := by
+  induction boxes with
+  | nil => intro _ hm; cases hm
+  | cons box rest ih =>
+    unfold findHolderKeepOutCollision at hnone
+    cases hbox : box.holderIntersectsB tx ty tipZ holderRad fluteLen with
+    | true => rw [hbox] at hnone; simp at hnone
+    | false =>
+      rw [hbox] at hnone
+      simp only [Bool.false_eq_true, ↓reduceIte] at hnone
+      intro b hb
+      rcases List.mem_cons.mp hb with rfl | hrest
+      · exact KeepOutBox.holderIntersectsB_eq_false_implies_clears b tx ty tipZ holderRad fluteLen hbox
+      · exact ih hnone b hrest
+
+/-- Pure-integer absolute difference `|a - b|`. -/
+def absDiffInt (a b : Int) : Int :=
+  if a ≥ b then a - b else b - a
+
+/-- Exact pure-integer degenerate near-zero-chord full-circle arc detector:
+    flags suspicious non-zero sub-20 um endpoint gaps (`0 < chord <= 20 um`, i.e., `0 < chordSq <= 400`)
+    on arcs with radius `R >= 100 um` (`rSq >= 10000`). Exact full circles (`chordSq == 0`) remain allowed! -/
+def degenerateArcIntB (x0 y0 x1 y1 iOff jOff : Micron) : Bool :=
+  let dx := x1 - x0
+  let dy := y1 - y0
+  let chordSq := dx * dx + dy * dy
+  let rSq := iOff * iOff + jOff * jOff
+  decide (0 < chordSq) && decide (chordSq ≤ 400) && decide (10000 ≤ rSq)
+
+/-- Mathematical predicate: an XY arc is NOT a degenerate near-zero-chord full-circle sweep. -/
+def DegenerateArcSafeProp (x0 y0 x1 y1 iOff jOff : Micron) : Prop :=
+  let dx := x1 - x0
+  let dy := y1 - y0
+  let chordSq := dx * dx + dy * dy
+  let rSq := iOff * iOff + jOff * jOff
+  ¬ (0 < chordSq ∧ chordSq ≤ 400 ∧ 10000 ≤ rSq)
+
+/-- **Exact Pure-Integer Degenerate Arc Soundness Theorem**:
+    Whenever `degenerateArcIntB x0 y0 x1 y1 iOff jOff = false`, the arc is guaranteed NOT to be
+    a degenerate near-zero-chord (`0 < chord <= 20 um`, `R >= 100 um`) accidental full-circle sweep! -/
+theorem degenerateArcIntB_eq_false_implies_safe (x0 y0 x1 y1 iOff jOff : Micron)
+    (h : degenerateArcIntB x0 y0 x1 y1 iOff jOff = false) :
+    DegenerateArcSafeProp x0 y0 x1 y1 iOff jOff := by
+  unfold degenerateArcIntB at h
+  unfold DegenerateArcSafeProp
+  dsimp only at h ⊢
+  intro ⟨h1, h2, h3⟩
+  simp [h1, h2, h3] at h
+
+/-- Mathematical predicate: a previously drilled hole `(hx, hy, hz)` exists within 0.5 mm (500 um)
+    of `(tx, ty)` and (when both depths are negative) reaches at least `tz + 500 um`. -/
+def hasPriorDrilledHole (holes : List (Micron × Micron × Micron)) (tx ty tz : Micron) : Prop :=
+  ∃ h ∈ holes,
+    absDiffInt h.1 tx ≤ 500 ∧
+    absDiffInt h.2.1 ty ≤ 500 ∧
+    ((h.2.2 < 0 ∧ tz < 0) → h.2.2 ≤ tz + 500)
+
+/-- Executable pure-integer check for a prior matching drilled hole. -/
+def hasPriorDrilledHoleB (holes : List (Micron × Micron × Micron)) (tx ty tz : Micron) : Bool :=
+  holes.any (fun h =>
+    decide (absDiffInt h.1 tx ≤ 500) &&
+    decide (absDiffInt h.2.1 ty ≤ 500) &&
+    (!(decide (h.2.2 < 0) && decide (tz < 0)) || decide (h.2.2 ≤ tz + 500)))
+
+theorem hasPriorDrilledHoleB_eq_true_iff (holes : List (Micron × Micron × Micron)) (tx ty tz : Micron) :
+    hasPriorDrilledHoleB holes tx ty tz = true ↔ hasPriorDrilledHole holes tx ty tz := by
+  unfold hasPriorDrilledHoleB hasPriorDrilledHole
+  simp only [List.any_eq_true, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+             Bool.and_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not]
+  constructor
+  · intro ⟨h, hmem, ⟨⟨hx, hy⟩, hdep⟩⟩
+    refine ⟨h, hmem, hx, hy, ?_⟩
+    intro ⟨hneg1, hneg2⟩
+    rcases hdep with (hn1 | hn2) | hle
+    · exact absurd hneg1 hn1
+    · exact absurd hneg2 hn2
+    · exact hle
+  · intro ⟨h, hmem, hx, hy, hdep⟩
+    refine ⟨h, hmem, ⟨⟨hx, hy⟩, ?_⟩⟩
+    by_cases hneg1 : h.2.2 < 0
+    · by_cases hneg2 : tz < 0
+      · exact Or.inr (hdep ⟨hneg1, hneg2⟩)
+      · exact Or.inl (Or.inr hneg2)
+    · exact Or.inl (Or.inl hneg1)
+
 /-! ## 2. CNC G-Code Block AST, Fail-Closed Whitelists & Modal Controller Enums -/
 
 /-- Active G-code motion group (Modal Group 1). -/
@@ -427,6 +921,13 @@ inductive WorkOffset where
   | g59
   deriving Repr, DecidableEq
 
+/-- Active interpolation plane (Modal Group 2: G17 XY, G18 XZ, G19 YZ). -/
+inductive PlaneMode where
+  | g17XY
+  | g18XZ
+  | g19YZ
+  deriving Repr, DecidableEq
+
 /-- Tool nose / cutter radius compensation mode (Modal Group 7). -/
 inductive CompMode where
   | offG40
@@ -434,26 +935,129 @@ inductive CompMode where
   | rightG42
   deriving Repr, DecidableEq
 
+/-- Supported 3-axis CNC controller dialect families (`isoGeneric` default preserves CLI compatibility). -/
+inductive Mill3Dialect where
+  | isoGeneric
+  | fanucIso
+  | haasNgc
+  | siemens840d
+  | okumaOsp
+  deriving Repr, DecidableEq
+
+/-- Active canned/modal hole cycle classification for tap-before-drill verification. -/
+inductive CannedKind where
+  | none
+  | drill
+  | tap
+  deriving Repr, DecidableEq
+
 /-- Parsed NC block in exact integer/micron units (with fail-closed subcode & unknown-command tracking). -/
 structure Block where
-  lineNo      : Nat
-  gCodes      : List Int := []
-  gSubCodes   : List (Int × Int) := []
-  mCodes      : List Int := []
-  x           : Option Micron := none
-  y           : Option Micron := none
-  z           : Option Micron := none
-  u           : Option Micron := none
-  w           : Option Micron := none
-  s           : Option Rpm := none
-  f           : Option Int := none
-  t           : Option Int := none
-  h           : Option Int := none
-  r           : Option Micron := none
-  p           : Option Int := none
-  q           : Option Int := none
-  unknownCmds : List String := []
+  lineNo            : Nat
+  gCodes            : List Int := []
+  gSubCodes         : List (Int × Int) := []
+  mCodes            : List Int := []
+  x                 : Option Micron := none
+  y                 : Option Micron := none
+  z                 : Option Micron := none
+  i                 : Option Micron := none
+  j                 : Option Micron := none
+  k                 : Option Micron := none
+  u                 : Option Micron := none
+  w                 : Option Micron := none
+  s                 : Option Rpm := none
+  f                 : Option Int := none
+  t                 : Option Int := none
+  h                 : Option Int := none
+  d                 : Option Int := none
+  r                 : Option Micron := none
+  p                 : Option Int := none
+  q                 : Option Int := none
+  e                 : Option Micron := none
+  cycle800On        : Bool := false
+  cycle800Off       : Bool := false
+  cycle832On        : Bool := false
+  cycle832Off       : Bool := false
+  traoriOn          : Bool := false
+  trafoof           : Bool := false
+  supa              : Bool := false
+  oo88On            : Bool := false
+  oo88Off           : Bool := false
+  siemensDrillCycle : Bool := false
+  siemensTapCycle   : Bool := false
+  siemensMcallDrill : Bool := false
+  siemensMcallTap   : Bool := false
+  siemensMcallOff   : Bool := false
+  siemensCycleDepth : Option Micron := none
+  transOn           : Bool := false
+  transOff          : Bool := false
+  unknownCmds       : List String := []
   deriving Repr, DecidableEq
+
+/-- Fail-closed per-dialect isolation check: finds the first command belonging to a FOREIGN
+    controller dialect (`none` iff the block contains no foreign-dialect commands).
+    Note: on `okumaOsp`, `G56 H<n>` is Okuma's native tool-length compensation and is allowed,
+    whereas bare `G56` (no `H`) and `G54`/`G55`/`G57`/`G58`/`G59` are forbidden Fanuc WCS codes. -/
+def findForbiddenDialectCmd (d : Mill3Dialect)
+    (gCodes : List Int) (gSubCodes : List (Int × Int)) (hWord : Option Int)
+    (cycle800On cycle800Off traoriOn trafoof supa oo88On oo88Off : Bool) : Option String :=
+  match d with
+  | .isoGeneric => none
+  | .siemens840d =>
+    if oo88On || oo88Off then some "CALL OO88"
+    else if gSubCodes.contains (43, 4) then some "G43.4"
+    else if gSubCodes.contains (43, 5) then some "G43.5"
+    else if gSubCodes.contains (68, 2) then some "G68.2"
+    else
+      let badG : List Int := [65, 43, 49, 69, 52, 28, 187, 234, 254, 255, 169, 170, 130, 131]
+      match gCodes.find? (fun g => badG.contains g) with
+      | some g => some s!"G{g}"
+      | none => none
+  | .okumaOsp =>
+    if cycle800On || cycle800Off then some "CYCLE800"
+    else if traoriOn then some "TRAORI"
+    else if trafoof then some "TRAFOOF"
+    else if supa then some "SUPA"
+    else if gSubCodes.contains (43, 4) then some "G43.4"
+    else if gSubCodes.contains (43, 5) then some "G43.5"
+    else if gSubCodes.contains (68, 2) then some "G68.2"
+    else
+      let badG : List Int := [54, 55, 57, 58, 59, 65, 43, 49, 52, 28, 234, 254, 255, 187]
+      match gCodes.find? (fun g => badG.contains g || (g == 56 && hWord.isNone)) with
+      | some g => some s!"G{g}"
+      | none => none
+  | .haasNgc =>
+    if cycle800On || cycle800Off then some "CYCLE800"
+    else if traoriOn then some "TRAORI"
+    else if trafoof then some "TRAFOOF"
+    else if supa then some "SUPA"
+    else if oo88On || oo88Off then some "CALL OO88"
+    else if gSubCodes.contains (68, 2) then some "G68.2"
+    else if gSubCodes.contains (43, 4) then some "G43.4"
+    else if gSubCodes.contains (43, 5) then some "G43.5"
+    else
+      let badG : List Int := [169, 170, 130, 131]
+      match gCodes.find? (fun g => badG.contains g) with
+      | some g => some s!"G{g}"
+      | none => none
+  | .fanucIso =>
+    if cycle800On || cycle800Off then some "CYCLE800"
+    else if traoriOn then some "TRAORI"
+    else if trafoof then some "TRAFOOF"
+    else if supa then some "SUPA"
+    else if oo88On || oo88Off then some "CALL OO88"
+    else
+      let badG : List Int := [234, 254, 255, 187, 169, 170, 130, 131]
+      match gCodes.find? (fun g => badG.contains g) with
+      | some g => some s!"G{g}"
+      | none => none
+
+/-- Mathematical predicate: a block contains ZERO foreign-dialect commands for dialect `d`. -/
+def DialectClean (d : Mill3Dialect)
+    (gCodes : List Int) (gSubCodes : List (Int × Int)) (hWord : Option Int)
+    (cycle800On cycle800Off traoriOn trafoof supa oo88On oo88Off : Bool) : Prop :=
+  findForbiddenDialectCmd d gCodes gSubCodes hWord
+    cycle800On cycle800Off traoriOn trafoof supa oo88On oo88Off = none
 
 /-- Explicitly verified Renishaw / Fanuc probe macro `G65 P...` program numbers. -/
 def allowedProbeMacroP : List Int :=
@@ -461,7 +1065,7 @@ def allowedProbeMacroP : List Int :=
 
 /-- Fail-closed whitelist of recognized 2-axis Lathe G-codes. -/
 def allowedLatheG : List Int :=
-  [0, 1, 2, 3, 4, 10, 18, 20, 21, 28, 32, 33, 40, 41, 42, 50, 52, 53, 54, 55, 56, 57, 58, 59,
+  [0, 1, 2, 3, 4, 10, 15, 18, 20, 21, 28, 32, 33, 40, 41, 42, 50, 52, 53, 54, 55, 56, 57, 58, 59,
    65, 70, 71, 74, 76, 80, 84, 90, 91, 92, 96, 97, 98, 99]
 
 def allowedLatheGSub : List (Int × Int) :=
@@ -473,15 +1077,16 @@ def allowedLatheM : List Int :=
 
 /-- Fail-closed whitelist of recognized 3-axis VMC G-codes. -/
 def allowedMill3G : List Int :=
-  [0, 1, 2, 3, 4, 5, 10, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
-   56, 57, 58, 59, 64, 65, 68, 69, 73, 74, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99, 187]
+  [0, 1, 2, 3, 4, 5, 10, 15, 17, 18, 19, 20, 21, 28, 30, 31, 40, 41, 42, 43, 49, 52, 53, 54, 55,
+   56, 57, 58, 59, 64, 65, 68, 69, 70, 71, 73, 74, 80, 81, 82, 83, 84, 90, 91, 94, 95, 98, 99,
+   130, 131, 187, 274, 284]
 
 def allowedMill3GSub : List (Int × Int) :=
   [(5, 1), (38, 2), (54, 1)]
 
 /-- Fail-closed whitelist of recognized 3-axis VMC M-codes (excludes `M98`/`M99` unverified subprograms). -/
 def allowedMill3M : List Int :=
-  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 88, 89]
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 29, 30, 50, 51, 53, 88, 89]
 
 /-- Mathematical predicate: every command, G-code, fractional G-subcode, M-code, and `G65` macro
     in a block belongs strictly to the explicitly verified whitelist (fail-closed gatekeeper). -/
@@ -616,14 +1221,52 @@ theorem findDisallowedCommand_eq_none_iff
 def Block.hasG (b : Block) (code : Int) : Bool :=
   b.gCodes.contains code
 
+def Block.hasGSub (b : Block) (major minor : Int) : Bool :=
+  b.gSubCodes.contains (major, minor)
+
 def Block.hasM (b : Block) (code : Int) : Bool :=
   b.mCodes.contains code
 
 def Block.hasAxisWord (b : Block) : Bool :=
   b.x.isSome || b.y.isSome || b.z.isSome
 
+def Block.hasIJ (b : Block) : Bool :=
+  b.i.isSome || b.j.isSome
+
+def Block.hasCompG (b : Block) : Bool :=
+  b.hasG 40 || b.hasG 41 || b.hasG 42
+
 def Block.hasMotionG (b : Block) : Bool :=
   b.hasG 0 || b.hasG 1 || b.hasG 2 || b.hasG 3
+
+/-- Last plane-selection G-code (`G17`/`G18`/`G19`) present in `gs`, if any. -/
+def lastPlaneMode : List Int → Option PlaneMode
+  | [] => none
+  | g :: gs =>
+    match lastPlaneMode gs with
+    | some p => some p
+    | none =>
+      if g == 17 then some .g17XY
+      else if g == 18 then some .g18XZ
+      else if g == 19 then some .g19YZ
+      else none
+
+/-- Update high-speed contour smoothing modal state across ISO/Fanuc/Haas/Okuma/Siemens dialects:
+    - ON:  `G05.1 Q>0`, `G05 P>0`, `G131`, `G187` with `P` or `E`, `CYCLE832(...)`
+    - OFF: `G05.1 Q0`, `G05 P0`, `G130`, bare `G187` (no `P`/`E`), `CYCLE832()` / `_OFF`. -/
+def updateSmoothing (cur : Bool) (gCodes : List Int) (gSubCodes : List (Int × Int))
+    (p q : Option Int) (e : Option Micron) (cycle832On cycle832Off : Bool) : Bool :=
+  if cycle832Off then false
+  else if cycle832On then true
+  else if gSubCodes.contains (5, 1) then
+    decide (q.getD 0 > 0)
+  else if gCodes.contains 5 then
+    decide (p.getD 0 > 0)
+  else if gCodes.contains 130 then false
+  else if gCodes.contains 131 then true
+  else if gCodes.contains 187 then
+    p.isSome || e.isSome
+  else cur
 
 /-- Last motion-group G-code (`G00`/`G01`/`G02`/`G03`/`G80`) present in `gs`, if any. -/
 def lastMotionG : List Int → Option MotionMode
@@ -706,6 +1349,17 @@ inductive ViolationKind where
   | missingProgramEnd
   | threadingInCssG96
   | unrecognizedCommand (cmd : String)
+  | arcGeometryInconsistent
+  | arcIntoKeepOut (boxName : String)
+  | compOnArc
+  | compActiveAtToolChangeOrEnd
+  | tappingModalConflict
+  | holderIntoKeepOut (boxName : String)
+  | tapWithoutPriorDrill
+  | dialectCommandForbidden (cmd : String)
+  | transActiveAtToolChangeOrEnd
+  | degenerateFullCircleArc
+  | missingSetupFlipStop
   deriving Repr, DecidableEq
 
 structure SafetyViolation where
@@ -737,6 +1391,14 @@ theorem bind_requireBool_ok {α : Type} {cond : Bool} {err : SafetyViolation}
   | false => simp [Bind.bind, Except.bind] at h
   | true => simp [Bind.bind, Except.bind] at h; exact ⟨rfl, h⟩
 
+theorem bind_unit_ok {α : Type} {m : Except SafetyViolation Unit}
+    {k : Unit → Except SafetyViolation α} {res : α}
+    (h : (m >>= k) = .ok res) :
+    m = .ok () ∧ k () = .ok res := by
+  cases m with
+  | error e => simp [Bind.bind, Except.bind] at h
+  | ok u => cases u; simp [Bind.bind, Except.bind] at h; exact ⟨rfl, h⟩
+
 /-! ## 4. 2-Axis CNC Lathe Modal State Machine & Soundness Proofs -/
 
 /-- Safety configuration for a 2-axis turning center (Syntec 22TA / Fanuc ISO). -/
@@ -765,32 +1427,78 @@ def defaultLatheConfig : LatheConfig := {
 
 /-- Operational modal state of a 2-axis CNC lathe controller. -/
 structure LatheState where
-  motionMode  : MotionMode
-  spindleMode : SpindleMode
-  spindleOn   : Bool
-  g50Clamp    : Option Rpm
-  workOffset  : WorkOffset
-  compMode    : CompMode
-  inTapCycle  : Bool
-  curX        : Micron
-  curZ        : Micron
-  atSafeHome  : Bool
-  hasEnded    : Bool
+  motionMode       : MotionMode
+  spindleMode      : SpindleMode
+  spindleOn        : Bool
+  g50Clamp         : Option Rpm
+  workOffset       : WorkOffset
+  compMode         : CompMode
+  inTapCycle       : Bool
+  curX             : Micron
+  curZ             : Micron
+  atSafeHome       : Bool
+  hasEnded         : Bool
+  hasCenterPilot   : Bool := false
+  pilotDepthZ      : Micron := 0
+  pendingIdCut     : Option (Micron × Micron) := none
+  clearedBores     : List (Micron × Micron) := []
+  activeWorkOffset : Option Int := none
+  hasCutInSetup    : Bool := false
+  sawM00SinceCut   : Bool := false
   deriving Repr, DecidableEq
 
 def LatheState.initial (cfg : LatheConfig) : LatheState := {
-  motionMode  := .none
-  spindleMode := .stopped
-  spindleOn   := false
-  g50Clamp    := none
-  workOffset  := .none
-  compMode    := .offG40
-  inTapCycle  := false
-  curX        := cfg.safeIndexMinX
-  curZ        := cfg.safeIndexMinZ
-  atSafeHome  := true
-  hasEnded    := false
+  motionMode       := .none
+  spindleMode      := .stopped
+  spindleOn        := false
+  g50Clamp         := none
+  workOffset       := .none
+  compMode         := .offG40
+  inTapCycle       := false
+  curX             := cfg.safeIndexMinX
+  curZ             := cfg.safeIndexMinZ
+  atSafeHome       := true
+  hasEnded         := false
+  hasCenterPilot   := false
+  pilotDepthZ      := 0
+  pendingIdCut     := none
+  clearedBores     := []
+  activeWorkOffset := none
+  hasCutInSetup    := false
+  sawM00SinceCut   := false
 }
+
+/-- Extract active lathe work-offset identifier (`54`..`59` for `G54`..`G59`, or `1000+h` for Okuma `G15 H<h>`). -/
+def latheBlockWorkOffset (b : Block) : Option Int :=
+  match lastWorkOffset b.gCodes with
+  | some .g54 => some 54
+  | some .g55 => some 55
+  | some .g56 => some 56
+  | some .g57 => some 57
+  | some .g58 => some 58
+  | some .g59 => some 59
+  | some .none | none =>
+    if b.hasG 15 then b.h.map (fun hv => 1000 + hv) else none
+
+/-- Whether block `b` switches to a DIFFERENT lathe work offset than the currently active setup offset. -/
+def isLatheWorkOffsetSwitch (st : LatheState) (b : Block) : Bool :=
+  match st.activeWorkOffset, latheBlockWorkOffset b with
+  | some oldW, some newW => oldW != newW
+  | _, _ => false
+
+/-- Mathematical predicate: rapid move `(curX -> nextX, nextZ)` lies strictly inside a
+    previously confirmed cleared ID bore cylinder `[0 <= X < boreDia, boreBotZ <= Z <= stockFrontZ]`. -/
+def inClearedBore (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) : Prop :=
+  ∃ b ∈ bores, curX < b.1 ∧ nextX < b.1 ∧ b.2 ≤ nextZ
+
+/-- Executable boolean test for cleared ID bore containment. -/
+def inClearedBoreB (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) : Bool :=
+  bores.any (fun b => decide (curX < b.1) && decide (nextX < b.1) && decide (b.2 ≤ nextZ))
+
+theorem inClearedBoreB_eq_true_iff (bores : List (Micron × Micron)) (curX nextX nextZ : Micron) :
+    inClearedBoreB bores curX nextX nextZ = true ↔ inClearedBore bores curX nextX nextZ := by
+  unfold inClearedBoreB inClearedBore
+  simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
 
 /-- Program-end block (`M30` or `M02`). -/
 def isLatheEndBlock (b : Block) : Bool :=
@@ -804,23 +1512,23 @@ def isLatheHomeBlock (b : Block) : Bool :=
 def isLatheNonMotionBlock (b : Block) : Bool :=
   isLatheEndBlock b || isLatheHomeBlock b ||
   b.hasG 4 || b.hasG 52 || b.hasG 65 || b.hasG 10 ||
-  b.hasM 0 || b.hasM 1 || b.t.isSome
+  b.hasM 0 || b.hasM 1 || b.t.isSome || b.transOn || b.transOff
 
-/-- G92 single-point threading cycle block. -/
+/-- G92 / G76 single-point threading cycle block. -/
 def isLatheThreadG92 (b : Block) : Bool :=
-  !isLatheNonMotionBlock b && b.hasG 92
+  !isLatheNonMotionBlock b && (b.hasG 92 || b.hasG 76)
 
 /-- G74 peck-drill cutting block (second block with Z depth). -/
 def isLathePeckG74Cut (b : Block) : Bool :=
   !isLatheNonMotionBlock b && b.hasG 74 && b.z.isSome
 
-/-- G84 tapping cycle block. -/
+/-- G84 / Siemens CYCLE84 centerline tapping cycle block. -/
 def isLatheTapG84 (b : Block) : Bool :=
-  !isLatheNonMotionBlock b && b.hasG 84
+  !isLatheNonMotionBlock b && (b.hasG 84 || b.siemensTapCycle || b.siemensMcallTap)
 
 /-- Standard interpolated motion (`G00`/`G01`/`G02`/`G03`) with axis coordinates. -/
 def isLatheStdMotion (st : LatheState) (b : Block) : Bool :=
-  !isLatheNonMotionBlock b && !b.hasG 92 && !b.hasG 74 && !b.hasG 84 &&
+  !isLatheNonMotionBlock b && !b.hasG 92 && !b.hasG 76 && !b.hasG 74 && !b.hasG 84 &&
   b.hasAxisWord && (effectiveMotionMode st.motionMode b).isMove
 
 /-- `G00` rapid motion block. -/
@@ -861,45 +1569,119 @@ def stepLathe (cfg : LatheConfig) (st : LatheState) (b : Block) : LatheState :=
     else if b.hasG 84 then true
     else st.inTapCycle
   let motionMode0  := effectiveMotionMode st.motionMode b
+  let woSwitch     := isLatheWorkOffsetSwitch st b
+  let activeWO'    := match latheBlockWorkOffset b with | some w => some w | none => st.activeWorkOffset
+  let isCutNow     :=
+    (isLatheStdMotion st b && motionMode0.isCut) ||
+    isLathePeckG74Cut b || isLatheTapG84 b || isLatheThreadG92 b
+  let hasCut'      := if woSwitch then isCutNow else (st.hasCutInSetup || isCutNow)
+  let sawM00'      :=
+    if woSwitch then false
+    else if isCutNow then false
+    else if b.hasM 0 then true
+    else st.sawM00SinceCut
+  let baseHasPilot := if woSwitch then false else st.hasCenterPilot
+  let basePilotZ   := if woSwitch then 0 else st.pilotDepthZ
+  let baseBores    := if woSwitch then [] else st.clearedBores
 
   if isLatheEndBlock b then
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', hasEnded := true }
+      inTapCycle := inTapCycle', hasEnded := true, pendingIdCut := none,
+      hasCenterPilot := baseHasPilot, pilotDepthZ := basePilotZ, clearedBores := baseBores,
+      activeWorkOffset := activeWO', hasCutInSetup := hasCut', sawM00SinceCut := sawM00' }
   else if isLatheHomeBlock b then
     let nx := if b.u.isSome || b.x.isSome then cfg.safeIndexMinX else st.curX
     let nz := if b.w.isSome || b.z.isSome then cfg.safeIndexMinZ else st.curZ
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := true }
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := true, pendingIdCut := none,
+      hasCenterPilot := baseHasPilot, pilotDepthZ := basePilotZ, clearedBores := baseBores,
+      activeWorkOffset := activeWO', hasCutInSetup := hasCut', sawM00SinceCut := sawM00' }
   else if b.t.isSome then
     { st with
       motionMode := .none, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle' }
+      inTapCycle := inTapCycle', pendingIdCut := none,
+      hasCenterPilot := baseHasPilot, pilotDepthZ := basePilotZ, clearedBores := baseBores,
+      activeWorkOffset := activeWO', hasCutInSetup := hasCut', sawM00SinceCut := sawM00' }
   else if isLatheStdMotion st b then
     let (nx, nz) := latheTargetXZ st b
+    let isPilotDrill := (motionMode0 == .linear) && decide (nx == 0) && decide (nz < cfg.stockFrontZ)
+    let hasCenterPilot' := baseHasPilot || isPilotDrill
+    let pilotDepthZ' := if isPilotDrill then min basePilotZ nz else basePilotZ
+    let clearedBores' :=
+      match st.pendingIdCut with
+      | some (cutDia, cutZ) =>
+        if !woSwitch && decide (nx < cutDia) && decide (st.curZ < cfg.stockFrontZ) && decide (nz ≤ cutZ + 1000) then
+          baseBores ++ [(cutDia, cutZ)]
+        else
+          baseBores
+      | none => baseBores
+    let isCandidateIdBore :=
+      baseHasPilot &&
+      (motionMode0 == .linear) &&
+      decide (nx == st.curX) &&
+      decide (nx > 0) &&
+      decide (nx < cfg.stockOdDia) &&
+      decide (nz < st.curZ) &&
+      decide (nz < cfg.stockFrontZ) &&
+      decide (nz ≥ basePilotZ) &&
+      (decide (st.curZ ≥ cfg.stockFrontZ) || decide (st.curZ ≥ basePilotZ))
+    let pendingIdCut' := if isCandidateIdBore then some (nx, nz) else none
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := false }
+      inTapCycle := inTapCycle', curX := nx, curZ := nz, atSafeHome := false,
+      hasCenterPilot := hasCenterPilot', pilotDepthZ := pilotDepthZ',
+      pendingIdCut := pendingIdCut', clearedBores := clearedBores',
+      activeWorkOffset := activeWO', hasCutInSetup := hasCut', sawM00SinceCut := sawM00' }
   else
+    let isCycle := isLathePeckG74Cut b || isLatheTapG84 b || isLatheThreadG92 b
+    let (nx, nz) := latheTargetXZ st b
+    let isPilotCycle := isLathePeckG74Cut b && decide (nx == 0) && decide (nz < cfg.stockFrontZ)
+    let hasCenterPilot' := baseHasPilot || isPilotCycle
+    let pilotDepthZ' := if isPilotCycle then min basePilotZ nz else basePilotZ
+    let pendingIdCut' := if isCycle || woSwitch then none else st.pendingIdCut
     { st with
       motionMode := motionMode0, spindleMode := spindleMode', spindleOn := spindleOn',
       g50Clamp := g50Clamp', workOffset := workOffset', compMode := compMode',
-      inTapCycle := inTapCycle' }
+      inTapCycle := inTapCycle',
+      hasCenterPilot := hasCenterPilot', pilotDepthZ := pilotDepthZ',
+      pendingIdCut := pendingIdCut', clearedBores := baseBores,
+      activeWorkOffset := activeWO', hasCutInSetup := hasCut', sawM00SinceCut := sawM00' }
 
 private theorem stepLathe_g50Clamp (cfg : LatheConfig) (st : LatheState) (b : Block) :
     (stepLathe cfg st b).g50Clamp = nextLatheG50 st b := by
   unfold stepLathe
-  repeat (split <;> try rfl)
+  dsimp only
+  by_cases h1 : isLatheEndBlock b = true
+  · simp [h1]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    by_cases h2 : isLatheHomeBlock b = true
+    · simp [h2]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : b.t.isSome = true
+      · simp [h3]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        by_cases h4 : isLatheStdMotion st b = true <;> simp [h4]
 
 private theorem stepLathe_spindleMode (cfg : LatheConfig) (st : LatheState) (b : Block) :
     (stepLathe cfg st b).spindleMode = nextLatheSpindleMode st b := by
   unfold stepLathe
-  repeat (split <;> try rfl)
+  dsimp only
+  by_cases h1 : isLatheEndBlock b = true
+  · simp [h1]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    by_cases h2 : isLatheHomeBlock b = true
+    · simp [h2]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : b.t.isSome = true
+      · simp [h3]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        by_cases h4 : isLatheStdMotion st b = true <;> simp [h4]
 
 /-- Single step record in a lathe controller execution trace. -/
 structure LatheStepRecord where
@@ -925,7 +1707,8 @@ def execLatheState (cfg : LatheConfig) (st : LatheState) : List Block → LatheS
 
 /-- Invariant 1 (Lathe — Swept-Path 3D Segment Clearance): No rapid (`G00`) move enters the
     chuck jaw keep-out zone or ANY 3D keep-out box ANYWHERE along its straight-line path `t ∈ [0, 1]`
-    mid-flight, nor plunges axially below `stockFrontZ` inside raw stock OD. -/
+    mid-flight, nor plunges axially below `stockFrontZ` inside raw stock OD unless strictly inside
+    a previously drilled & inward-retract-confirmed cleared ID bore cylinder. -/
 def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
   isLatheRapidMotion rec.pre rec.blk = true →
     rec.post.curZ > cfg.chuckJawFaceZ ∧
@@ -933,7 +1716,8 @@ def LatheSafeRapid (cfg : LatheConfig) (rec : LatheStepRecord) : Prop :=
     outsideAllKeepOuts cfg.keepOuts rec.post.curX 0 rec.post.curZ ∧
     segmentClearsAllKeepOuts cfg.keepOuts rec.pre.curX 0 rec.pre.curZ rec.post.curX 0 rec.post.curZ ∧
     ((rec.post.curZ < rec.pre.curZ ∧ rec.post.curZ < cfg.stockFrontZ) →
-      (rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia))
+      ((rec.pre.curX ≥ cfg.stockOdDia ∧ rec.post.curX ≥ cfg.stockOdDia) ∨
+       inClearedBore rec.pre.clearedBores rec.pre.curX rec.post.curX rec.post.curZ))
 
 /-- Invariant 7 (Lathe — Fail-Closed Gatekeeper): Every block contains ONLY explicitly
     verified lathe G-codes, fractional G-subcodes, M-codes, and approved probe macros. -/
@@ -978,12 +1762,32 @@ def LatheSafeEnd (rec : LatheStepRecord) : Prop :=
     rec.post.compMode = .offG40 ∧
     rec.post.inTapCycle = false
 
+/-- Invariant 8 (Lathe — Multi-Setup Flip Stop & Centerline Tap Prerequisite):
+    1. Switching to a different work offset (`G54`..`G59` / `G15 H<n>`) after cutting in the
+       current setup requires an intervening `M00` operator pause for chuck flip / re-chuck.
+    2. Centerline tapping (`G84` / `CYCLE84`) requires a previously drilled center pilot hole. -/
+def LatheFlipStopAndTapSafe (rec : LatheStepRecord) : Prop :=
+  (isLatheWorkOffsetSwitch rec.pre rec.blk = true → rec.pre.hasCutInSetup = true →
+    rec.pre.sawM00SinceCut = true ∨ rec.blk.hasM 0 = true) ∧
+  (isLatheTapG84 rec.blk = true → rec.pre.hasCenterPilot = true)
+
 /-- Inductive state invariant maintained across every step of an accepted lathe program. -/
 def LatheStateInv (cfg : LatheConfig) (st : LatheState) : Prop :=
   (∀ s : Rpm, st.g50Clamp = some s → 0 < s ∧ s ≤ cfg.maxMachineRpm) ∧
   (st.spindleMode = .cssG96 → ∃ s : Rpm, st.g50Clamp = some s ∧ 0 < s ∧ s ≤ cfg.maxMachineRpm)
 
 /-! ### Executable Lathe Safety Gatekeeper -/
+
+/-- Guard: Multi-setup `M00` flip-stop enforcement and centerline tap-before-drill prerequisite. -/
+def guardLatheFlipStopAndTap (st : LatheState) (b : Block) : Except SafetyViolation Unit := do
+  requireBool
+    (!(isLatheWorkOffsetSwitch st b && st.hasCutInSetup) || (st.sawM00SinceCut || b.hasM 0))
+    { lineNo := b.lineNo, kind := .missingSetupFlipStop,
+      detail := "Multi-setup lathe work offset switched after cutting without intervening M00 operator flip/re-chuck stop." }
+  requireBool
+    (!isLatheTapG84 b || st.hasCenterPilot)
+    { lineNo := b.lineNo, kind := .tapWithoutPriorDrill,
+      detail := "Lathe centerline tapping cycle G84 commanded without a prior drilled centerline pilot hole." }
 
 /-- Validate one lathe block against every safety rule sequentially (no rule can shadow another). -/
 def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except SafetyViolation LatheState := do
@@ -994,6 +1798,8 @@ def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except S
     .error { lineNo := b.lineNo, kind := .unrecognizedCommand badCmd,
              detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified lathe command '{badCmd}'." }
   | none =>
+  -- 0b. Multi-setup flip-stop M00 & centerline tap-before-drill prerequisite
+  guardLatheFlipStopAndTap st b
   let st' := stepLathe cfg st b
   -- 1. G50 spindle speed clamp range check
   requireBool
@@ -1069,7 +1875,8 @@ def checkLatheBlock (cfg : LatheConfig) (st : LatheState) (b : Block) : Except S
     | none =>
       requireBool
         (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
-           !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia))))
+           !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)) &&
+           !inClearedBoreB st.clearedBores st.curX st'.curX st'.curZ))
         { lineNo := b.lineNo, kind := .rapidPlungeIntoStock,
           detail := s!"Rapid G00 plunges axially into bar stock envelope (X={st.curX}->{st'.curX}um < OD {cfg.stockOdDia}um, Z={st.curZ}->{st'.curZ}um)." }
       pure st'
@@ -1093,11 +1900,27 @@ def checkLatheProgram (cfg : LatheConfig) (prog : List Block) : CheckResult :=
 
 /-! ### Lathe Soundness Lemmas & Machine-Checked Induction Theorems -/
 
+private theorem guardLatheFlipStopAndTap_sound {cfg : LatheConfig} {st : LatheState} {b : Block}
+    (hok : guardLatheFlipStopAndTap st b = .ok ()) :
+    LatheFlipStopAndTapSafe { lineNo := b.lineNo, pre := st, blk := b, post := stepLathe cfg st b } := by
+  unfold guardLatheFlipStopAndTap at hok
+  obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
+  have h2 := (requireBool_eq_ok_iff _ _).mp hok
+  dsimp only [LatheFlipStopAndTapSafe]
+  refine ⟨?_, ?_⟩
+  · intro hsw hcut
+    simp only [hsw, hcut, Bool.and_self, Bool.not_true, Bool.false_or, Bool.or_eq_true] at h1
+    exact h1
+  · intro htap
+    simp only [htap, Bool.not_true, Bool.false_or] at h2
+    exact h2
+
 private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState} {b : Block}
     (hok : checkLatheBlock cfg st b = .ok st') :
     st' = stepLathe cfg st b ∧
     findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
       b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p = none ∧
+    guardLatheFlipStopAndTap st b = .ok () ∧
     (!b.hasG 50 || match b.s with
       | some s => decide (0 < s) && decide (s ≤ cfg.maxMachineRpm)
       | none   => false) = true ∧
@@ -1116,7 +1939,8 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
       decide (st.curZ > cfg.chuckJawFaceZ) = true ∧
       findSegmentKeepOutCollision cfg.keepOuts st.curX 0 st.curZ st'.curX 0 st'.curZ = none ∧
       (!(decide (st'.curZ < st.curZ) && decide (st'.curZ < cfg.stockFrontZ) &&
-         !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)))) = true) := by
+         !(decide (st.curX ≥ cfg.stockOdDia) && decide (st'.curX ≥ cfg.stockOdDia)) &&
+         !inClearedBoreB st.clearedBores st.curX st'.curX st'.curZ)) = true) := by
   unfold checkLatheBlock at hok
   cases hfc : findDisallowedCommand allowedLatheG allowedLatheGSub allowedLatheM
       b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
@@ -1124,6 +1948,7 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
   | none =>
   rw [hfc] at hok
   dsimp only at hok
+  obtain ⟨hft, hok⟩ := bind_unit_ok hok
   obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h3, hok⟩ := bind_requireBool_ok hok
@@ -1147,12 +1972,12 @@ private theorem checkLatheBlock_extract {cfg : LatheConfig} {st st' : LatheState
       obtain ⟨h13, hok⟩ := bind_requireBool_ok hok
       simp only [pure, Except.pure, Except.ok.injEq] at hok
       subst hok
-      exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12,
+      exact ⟨rfl, rfl, hft, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12,
         fun _ => ⟨hpreZ, hko, h13⟩⟩
   · have hrapF : isLatheRapidMotion st b = false := Bool.eq_false_iff.mpr hrap
     simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
     subst hok
-    exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun h => absurd h hrap⟩
+    exact ⟨rfl, rfl, hft, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, fun h => absurd h hrap⟩
 
 private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheState} {b : Block}
     (hinv : LatheStateInv cfg st)
@@ -1165,8 +1990,9 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
     LatheWithinTravel cfg stepRec ∧
     LatheSafeSyncCycles stepRec ∧
     LatheSafeEnd stepRec ∧
-    LatheFailClosed stepRec := by
-  obtain ⟨hst', hfc, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hrap⟩ :=
+    LatheFailClosed stepRec ∧
+    LatheFlipStopAndTapSafe stepRec := by
+  obtain ⟨hst', hfc, hft, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hrap⟩ :=
     checkLatheBlock_extract hok
   -- Prove LatheStateInv cfg st'
   have hg50_valid : ∀ s, st'.g50Clamp = some s → 0 < s ∧ s ≤ cfg.maxMachineRpm := by
@@ -1220,8 +2046,11 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
           | some sv =>
             exact ⟨sv, rfl, hg50_valid sv hc⟩
   have hinv' : LatheStateInv cfg st' := ⟨hg50_valid, hcss_inv⟩
+  have hftSound : LatheFlipStopAndTapSafe { lineNo := b.lineNo, pre := st, blk := b, post := st' } := by
+    rw [hst']
+    exact guardLatheFlipStopAndTap_sound (cfg := cfg) hft
   dsimp only
-  refine ⟨hinv', ?_, hcss_inv, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨hinv', ?_, hcss_inv, ?_, ?_, ?_, ?_, ?_, hftSound⟩
   · -- LatheSafeRapid (full 3D swept-path clearance!)
     intro hr
     have hstd : isLatheStdMotion st b = true := by
@@ -1239,8 +2068,13 @@ private theorem checkLatheBlock_step_sound {cfg : LatheConfig} {st st' : LatheSt
     intro ⟨hlt1, hlt2⟩
     have hd1 : decide (st'.curZ < st.curZ) = true := decide_eq_true hlt1
     have hd2 : decide (st'.curZ < cfg.stockFrontZ) = true := decide_eq_true hlt2
-    simp only [hd1, hd2, Bool.true_and, Bool.not_not, Bool.and_eq_true, decide_eq_true_eq] at hplunge
-    exact hplunge
+    simp only [hd1, hd2, Bool.true_and, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.not_eq_false'] at hplunge
+    rcases hplunge with hod | hbore
+    · left
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hod
+      exact hod
+    · right
+      exact (inClearedBoreB_eq_true_iff st.clearedBores st.curX st'.curX st'.curZ).mp hbore
   · -- LatheSafeToolIndex
     intro ht
     simp only [ht, Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h3 h4
@@ -1285,7 +2119,8 @@ private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
       LatheWithinTravel cfg rec ∧
       LatheSafeSyncCycles rec ∧
       LatheSafeEnd rec ∧
-      LatheFailClosed rec) ∧
+      LatheFailClosed rec ∧
+      LatheFlipStopAndTapSafe rec) ∧
     (execLatheState cfg st prog).hasEnded = true := by
   induction prog generalizing st count with
   | nil =>
@@ -1301,14 +2136,14 @@ private theorem checkLatheLoop_sound (cfg : LatheConfig) (prog : List Block)
     | ok st' =>
       rw [hchk] at hacc
       have hst' := (checkLatheBlock_extract hchk).1
-      obtain ⟨hinv', hs1, hs2, hs3, hs4, hs5, hs6, hs7⟩ := checkLatheBlock_step_sound hinv hchk
+      obtain ⟨hinv', hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8⟩ := checkLatheBlock_step_sound hinv hchk
       obtain ⟨hrest, hend⟩ := ih st' (count + 1) hinv' hacc
       subst hst'
       constructor
       · intro rec hmem
         simp only [execLatheTrace, List.mem_cons] at hmem
         rcases hmem with rfl | htail
-        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6, hs7⟩
+        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8⟩
         · exact hrest rec htail
       · simpa [execLatheState] using hend
 
@@ -1322,8 +2157,8 @@ private theorem latheState_initial_inv (cfg : LatheConfig) :
     For EVERY lathe configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
     if `checkLatheProgram cfg prog = .accept n`, then EVERY step in the full execution trace
     satisfies 3D swept-path rapid safety, CSS G50 clamping, safe turret indexing, machine
-    travel limits, synchronized cycle safety, clean program termination, AND fail-closed
-    command/macro whitelisting. -/
+    travel limits, synchronized cycle safety, clean program termination, fail-closed
+    command/macro whitelisting, AND multi-setup flip-stop `M00` + centerline tap prerequisite. -/
 theorem lathe_soundness_master (cfg : LatheConfig) (prog : List Block) (n : Nat)
     (h : checkLatheProgram cfg prog = .accept n) :
     (∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog,
@@ -1333,7 +2168,8 @@ theorem lathe_soundness_master (cfg : LatheConfig) (prog : List Block) (n : Nat)
       LatheWithinTravel cfg rec ∧
       LatheSafeSyncCycles rec ∧
       LatheSafeEnd rec ∧
-      LatheFailClosed rec) ∧
+      LatheFailClosed rec ∧
+      LatheFlipStopAndTapSafe rec) ∧
     (execLatheState cfg (LatheState.initial cfg) prog).hasEnded = true :=
   checkLatheLoop_sound cfg prog (LatheState.initial cfg) 0 n (latheState_initial_inv cfg) h
 
@@ -1370,12 +2206,21 @@ theorem lathe_soundness_travel_bounds (cfg : LatheConfig) (prog : List Block) (n
 theorem lathe_soundness_fail_closed (cfg : LatheConfig) (prog : List Block) (n : Nat)
     (h : checkLatheProgram cfg prog = .accept n) :
     ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheFailClosed rec :=
-  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2.1
+
+/-- Soundness Theorem L6 (Multi-Setup Flip Stop & Centerline Tap Prerequisite):
+    Every work-offset switch after cutting in a lathe setup is preceded by an `M00` operator
+    flip/re-chuck stop, and every centerline `G84`/`CYCLE84` tap has a prior drilled pilot hole. -/
+theorem lathe_soundness_flip_stop_and_tap (cfg : LatheConfig) (prog : List Block) (n : Nat)
+    (h : checkLatheProgram cfg prog = .accept n) :
+    ∀ rec ∈ execLatheTrace cfg (LatheState.initial cfg) prog, LatheFlipStopAndTapSafe rec :=
+  fun rec hmem => ((lathe_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2.2
 
 /-! ## 5. 3-Axis VMC Milling Modal State Machine & Soundness Proofs -/
 
 /-- Safety configuration for a 3-axis vertical machining center (Mitsubishi M80 / Fanuc ISO). -/
 structure Mill3Config where
+  dialect       : Mill3Dialect := .isoGeneric
   bounds        : AxisBounds
   retractZ      : Micron             -- Safe Z retract height (um)
   clearanceZ    : Micron             -- Minimum clearance height for lateral XY rapid traverses (um)
@@ -1383,6 +2228,8 @@ structure Mill3Config where
   stockTopZ     : Micron             -- Initial uncut stock top Z (um, typically 0)
   viseJawTopZ   : Micron             -- Global vise/table keep-out Z ceiling (rapids must stay > viseJawTopZ)
   keepOuts      : List KeepOutBox := []
+  holderRad     : Micron := 0        -- Stepped tool-holder radius (um; 0 = disabled)
+  fluteLen      : Micron := 0        -- Flute/neck clearance length below holder (um; 0 = disabled)
   deriving Repr, DecidableEq
 
 /-- Default Mitsubishi M80 3-axis VMC profile matching `src/machines/mill3.rs`. -/
@@ -1398,66 +2245,93 @@ def defaultMill3Config : Mill3Config := {
 
 /-- Operational modal state of a 3-axis VMC controller. -/
 structure Mill3State where
-  motionMode     : MotionMode
-  absMode        : Bool          -- true = G90 absolute, false = G91 incremental
-  metricMode     : Bool          -- G21
-  planeG17       : Bool          -- G17
-  spindleOn      : Bool
-  tlcActive      : Bool          -- G43 H>0 active, cancelled by G49 or M06
-  g68Active      : Bool          -- G68 coordinate rotation active, cancelled by G69
-  workOffset     : WorkOffset
-  inCannedCycle  : Bool          -- G81/G82/G83/G84 active, cancelled by G80
-  cannedZ        : Micron        -- Modal canned cycle bottom Z depth
-  cannedRetractZ : Micron        -- Modal canned cycle return Z height (G98 initial Z or G99 R-plane)
-  zAtHome        : Bool          -- Z retracted to machine home via G28/G53
-  curX           : Micron
-  curY           : Micron
-  curZ           : Micron
-  deepestCutZ    : Micron        -- Deepest Z already machined (initialized to stockTopZ)
-  hasEnded       : Bool
+  motionMode       : MotionMode
+  absMode          : Bool          -- true = G90 absolute, false = G91 incremental
+  metricMode       : Bool          -- G21
+  planeG17         : Bool          -- G17
+  planeMode        : PlaneMode := .g17XY
+  compMode         : CompMode := .offG40
+  smoothingActive  : Bool := false
+  spindleOn        : Bool
+  tlcActive        : Bool          -- G43 H>0 active, cancelled by G49 or M06
+  g68Active        : Bool          -- G68 coordinate rotation active, cancelled by G69
+  transActive      : Bool := false -- Siemens `TRANS X.. Y.. Z..` local datum shift active
+  workOffset       : WorkOffset
+  inCannedCycle    : Bool          -- G81/G82/G83/G73/G84/G74/G284/G274 active, cancelled by G80
+  cannedKind       : CannedKind := .none
+  cannedZ          : Micron        -- Modal canned cycle bottom Z depth
+  cannedRetractZ   : Micron        -- Modal canned cycle return Z height (G98 initial Z or G99 R-plane)
+  siemensMcallKind : CannedKind := .none
+  siemensMcallZ    : Micron := 0
+  drilledHoles     : List (Micron × Micron × Micron) := []
+  zAtHome          : Bool          -- Z retracted to machine home via G28/G53
+  curX             : Micron
+  curY             : Micron
+  curZ             : Micron
+  deepestCutZ      : Micron        -- Deepest Z already machined (initialized to stockTopZ)
+  hasEnded         : Bool
   deriving Repr, DecidableEq
 
 def Mill3State.initial (cfg : Mill3Config) : Mill3State := {
-  motionMode     := .none
-  absMode        := true
-  metricMode     := false
-  planeG17       := false
-  spindleOn      := false
-  tlcActive      := false
-  g68Active      := false
-  workOffset     := .none
-  inCannedCycle  := false
-  cannedZ        := cfg.stockTopZ
-  cannedRetractZ := cfg.retractZ
-  zAtHome        := false
-  curX           := 0
-  curY           := 0
-  curZ           := cfg.retractZ
-  deepestCutZ    := cfg.stockTopZ
-  hasEnded       := false
+  motionMode       := .none
+  absMode          := true
+  metricMode       := false
+  planeG17         := false
+  planeMode        := .g17XY
+  compMode         := .offG40
+  smoothingActive  := false
+  spindleOn        := false
+  tlcActive        := false
+  g68Active        := false
+  transActive      := false
+  workOffset       := .none
+  inCannedCycle    := false
+  cannedKind       := .none
+  cannedZ          := cfg.stockTopZ
+  cannedRetractZ   := cfg.retractZ
+  siemensMcallKind := .none
+  siemensMcallZ    := 0
+  drilledHoles     := []
+  zAtHome          := false
+  curX             := 0
+  curY             := 0
+  curZ             := cfg.retractZ
+  deepestCutZ      := cfg.stockTopZ
+  hasEnded         := false
 }
 
 /-- Program-end block (`M30` or `M02`). -/
 def isMill3EndBlock (b : Block) : Bool :=
   b.hasM 30 || b.hasM 2
 
-/-- Machine-home return (`G28` or `G53`). -/
+/-- Machine-home return (`G28`, `G53`, Okuma `G30`, or Siemens `SUPA`). -/
 def isMill3HomeBlock (b : Block) : Bool :=
-  b.hasG 28 || b.hasG 53
+  b.hasG 28 || b.hasG 53 || b.hasG 30 || b.supa
 
-/-- Non-motion control block (end/home/dwell/G52/G10/G65/G68/G69/standalone G43/M06/M00/M01/G05).
+/-- Non-motion control block (end/home/dwell/G52/G10/G65/G68/G69/TRANS/MCALL/standalone G43/M06/M00/M01/G05).
     Combined `G00 G43 H.. Z..` blocks carry an axis word and are verified as real rapid moves. -/
 def isMill3NonMotionBlock (b : Block) : Bool :=
   isMill3EndBlock b || isMill3HomeBlock b ||
   b.hasG 4 || b.hasG 5 || b.hasG 10 || (b.hasG 43 && !b.hasAxisWord) || b.hasG 52 ||
   b.hasG 65 || b.hasG 68 || b.hasG 69 ||
-  b.hasM 0 || b.hasM 1 || b.hasM 6
+  b.hasM 0 || b.hasM 1 || b.hasM 6 ||
+  b.transOn || b.transOff ||
+  b.cycle800On || b.cycle800Off || b.traoriOn || b.trafoof || b.oo88On || b.oo88Off ||
+  b.siemensMcallDrill || b.siemensMcallTap || b.siemensMcallOff
 
-/-- ISO canned drilling / peck / rigid-tapping cycle start (`G81`/`G82`/`G83`/`G84`). -/
+/-- ISO canned drilling cycle start (`G81`/`G82`/`G83`/`G73`). -/
+def isMill3DrillStart (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && (b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 73)
+
+/-- ISO rigid tapping cycle start (`G84`/`G74`/`G284`/`G274`). -/
+def isMill3IsoTapStart (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && (b.hasG 84 || b.hasG 74 || b.hasG 284 || b.hasG 274)
+
+/-- ISO canned drilling / peck / rigid-tapping cycle start (`G81`/`G82`/`G83`/`G73`/`G84`/`G74`/`G284`/`G274`). -/
 def isMill3CannedStart (b : Block) : Bool :=
-  !isMill3NonMotionBlock b && (b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 84)
+  isMill3DrillStart b || isMill3IsoTapStart b
 
-/-- Modal hole XY continuation inside an active `G81`/`G82`/`G83`/`G84` canned cycle. -/
+/-- Modal hole XY continuation inside an active ISO canned cycle. -/
 def isMill3CannedCont (st : Mill3State) (b : Block) : Bool :=
   !isMill3NonMotionBlock b && !isMill3CannedStart b && !b.hasG 80 && !b.hasMotionG &&
   st.inCannedCycle && b.hasAxisWord
@@ -1475,6 +2349,27 @@ def isMill3RapidMotion (st : Mill3State) (b : Block) : Bool :=
 def isMill3CutMotion (st : Mill3State) (b : Block) : Bool :=
   isMill3StdMotion st b && (effectiveMotionMode st.motionMode b).isCut
 
+/-- Rigid tapping cycle block (`G84`, `G74`, `G284`, `G274`, or Siemens `CYCLE84` / `MCALL CYCLE84`). -/
+def isMill3TapBlock (b : Block) : Bool :=
+  (!isMill3NonMotionBlock b && (b.hasG 84 || b.hasG 74 || b.hasG 284 || b.hasG 274 || b.siemensTapCycle)) ||
+  b.siemensMcallTap
+
+/-- Whether block `b` executes a hole positioning move while a Siemens `MCALL CYCLE81/83/84` is armed. -/
+def isMill3SiemensMcallHole (b : Block) : Bool :=
+  !isMill3NonMotionBlock b && !isMill3CannedStart b && (b.x.isSome || b.y.isSome)
+
+/-- `G17` XY circular/helical arc move (`G02`/`G03`) with explicit `I`/`J` center offsets. -/
+def isMill3ArcIJ (st : Mill3State) (b : Block) : Bool :=
+  let mot := effectiveMotionMode st.motionMode b
+  let plane' := (lastPlaneMode b.gCodes).getD st.planeMode
+  !isMill3NonMotionBlock b && !isMill3CannedStart b && !isMill3CannedCont st b &&
+  (mot == .arcCW || mot == .arcCCW) && plane' == .g17XY && b.hasIJ
+
+/-- Whether block `b` executes on a circular arc (`G02`/`G03`) where cutter comp activation/cancel is illegal. -/
+def isMill3ArcForComp (st : Mill3State) (b : Block) : Bool :=
+  let mot := effectiveMotionMode st.motionMode b
+  b.hasG 2 || b.hasG 3 || ((mot == .arcCW || mot == .arcCCW) && (b.hasAxisWord || b.hasIJ))
+
 /-- Absolute/incremental target coordinates `(nx, ny, nz)` of a mill3 block. -/
 def mill3TargetXYZ (st : Mill3State) (absMode' : Bool) (b : Block) : Micron × Micron × Micron :=
   if absMode' then
@@ -1488,62 +2383,104 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
     if b.hasG 91 then false
     else if b.hasG 90 then true
     else st.absMode
-  let metricMode' := if b.hasG 21 then true else st.metricMode
-  let planeG17'   := if b.hasG 17 then true else st.planeG17
-  let workOffset' := (lastWorkOffset b.gCodes).getD st.workOffset
+  let metricMode'      := if b.hasG 21 then true else st.metricMode
+  let planeG17'        := if b.hasG 17 then true else st.planeG17
+  let planeMode'       := (lastPlaneMode b.gCodes).getD st.planeMode
+  let compMode'        := (lastCompMode b.gCodes).getD st.compMode
+  let smoothingActive' := updateSmoothing st.smoothingActive b.gCodes b.gSubCodes b.p b.q b.e b.cycle832On b.cycle832Off
+  let workOffset'      := (lastWorkOffset b.gCodes).getD st.workOffset
   let g68Active'  :=
     if b.hasG 69 then false
     else if b.hasG 68 then true
     else st.g68Active
+  let transActive' :=
+    if b.transOff then false
+    else if b.transOn then true
+    else st.transActive
   let spindleOn'  :=
     if b.hasM 5 then false
     else if b.hasM 3 || b.hasM 4 || b.hasM 29 then true
     else st.spindleOn
   let tlcActive'  :=
-    if b.hasM 6 || b.hasG 49 then false
-    else if b.hasG 43 && (b.h.getD 0 > 0) then true
+    if b.hasM 6 || b.hasG 49 || (b.supa && b.d == some 0) then false
+    else if (b.hasG 43 && (b.h.getD 0 > 0)) || b.hasG 56 then true
+    else if b.d.isSome && b.gCodes.isEmpty && b.mCodes.isEmpty && !b.hasAxisWord then
+      decide (b.d.getD 0 > 0)
     else st.tlcActive
   let inCanned'   :=
-    if b.hasG 80 then false
-    else if b.hasG 81 || b.hasG 82 || b.hasG 83 || b.hasG 84 then true
+    if b.hasG 80 || b.hasM 6 then false
+    else if isMill3CannedStart b then true
     else st.inCannedCycle
+  let cannedKind' :=
+    if b.hasG 80 || b.hasM 6 then CannedKind.none
+    else if isMill3DrillStart b then CannedKind.drill
+    else if isMill3IsoTapStart b then CannedKind.tap
+    else st.cannedKind
+  let (siemensMcallKind', siemensMcallZ') :=
+    if b.siemensMcallOff || b.hasM 6 || isMill3EndBlock b then
+      (CannedKind.none, st.siemensMcallZ)
+    else if b.siemensMcallDrill then
+      (CannedKind.drill, b.siemensCycleDepth.getD st.curZ)
+    else if b.siemensMcallTap then
+      (CannedKind.tap, b.siemensCycleDepth.getD st.curZ)
+    else
+      (st.siemensMcallKind, st.siemensMcallZ)
   let motionMode0 := effectiveMotionMode st.motionMode b
 
   if isMill3EndBlock b then
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := inCanned', cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
       hasEnded := true }
   else if isMill3HomeBlock b then
-    let zHome' := if b.z.isSome then true else st.zAtHome
-    let curZ'  := if b.z.isSome then cfg.retractZ else st.curZ
+    let zHome' := if b.z.isSome || b.hasG 30 || b.supa then true else st.zAtHome
+    let curZ'  := if b.z.isSome || b.hasG 30 || b.supa then cfg.retractZ else st.curZ
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := inCanned', cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
       zAtHome := zHome', curZ := curZ' }
   else if b.hasM 6 then
     { st with
       motionMode := .none, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := false,
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned' }
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := false,
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := inCanned', cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ' }
   else if isMill3CannedStart b then
     let (tx, ty, tz) := mill3TargetXYZ st absMode' b
     let retZ := if b.hasG 98 then st.curZ else b.r.getD st.curZ
+    let holes' := if isMill3DrillStart b then st.drilledHoles ++ [(tx, ty, tz)] else st.drilledHoles
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := true,
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := true, cannedKind := cannedKind',
       cannedZ := tz, cannedRetractZ := retZ,
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      drilledHoles := holes',
       zAtHome := false, curX := tx, curY := ty, curZ := retZ,
       deepestCutZ := min st.deepestCutZ tz }
   else if isMill3CannedCont st b then
     let (tx, ty, _) := mill3TargetXYZ st absMode' b
+    let holes' := if st.cannedKind == .drill then st.drilledHoles ++ [(tx, ty, st.cannedZ)] else st.drilledHoles
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := true,
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := true, cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      drilledHoles := holes',
       zAtHome := false, curX := tx, curY := ty, curZ := st.cannedRetractZ,
       deepestCutZ := min st.deepestCutZ st.cannedZ }
   else if isMill3StdMotion st b then
@@ -1552,16 +2489,35 @@ def stepMill3 (cfg : Mill3Config) (st : Mill3State) (b : Block) : Mill3State :=
     let deepest' :=
       if (effectiveMotionMode st.motionMode b).isCut then min st.deepestCutZ nz
       else st.deepestCutZ
+    let holes' :=
+      if st.siemensMcallKind == .drill && isMill3SiemensMcallHole b then
+        st.drilledHoles ++ [(nx, ny, st.siemensMcallZ)]
+      else st.drilledHoles
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned',
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := inCanned', cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      drilledHoles := holes',
       zAtHome := zHome', curX := nx, curY := ny, curZ := nz, deepestCutZ := deepest' }
   else
+    let (tx, ty, _) := mill3TargetXYZ st absMode' b
+    let holes' :=
+      if !isMill3NonMotionBlock b && b.siemensDrillCycle && !b.siemensMcallDrill then
+        st.drilledHoles ++ [(st.curX, st.curY, b.siemensCycleDepth.getD st.curZ)]
+      else if st.siemensMcallKind == .drill && isMill3SiemensMcallHole b then
+        st.drilledHoles ++ [(tx, ty, st.siemensMcallZ)]
+      else st.drilledHoles
     { st with
       motionMode := motionMode0, absMode := absMode', metricMode := metricMode',
-      planeG17 := planeG17', spindleOn := spindleOn', tlcActive := tlcActive',
-      g68Active := g68Active', workOffset := workOffset', inCannedCycle := inCanned' }
+      planeG17 := planeG17', planeMode := planeMode', compMode := compMode',
+      smoothingActive := smoothingActive', spindleOn := spindleOn', tlcActive := tlcActive',
+      g68Active := g68Active', transActive := transActive', workOffset := workOffset',
+      inCannedCycle := inCanned', cannedKind := cannedKind',
+      siemensMcallKind := siemensMcallKind', siemensMcallZ := siemensMcallZ',
+      drilledHoles := holes' }
 
 /-- Single step record in a 3-axis mill execution trace. -/
 structure Mill3StepRecord where
@@ -1645,11 +2601,176 @@ def Mill3CuttingModalSafety (rec : Mill3StepRecord) : Prop :=
     rec.post.spindleOn = true ∧
     rec.post.absMode = true
 
+/-- Invariant 7 (Mill3 — Arc Geometric Consistency, Degenerate-Chord Rejection & Swept-Arc Keep-Out):
+    Every `G17` XY circular/helical arc (`G02`/`G03` with `I`/`J`) has positive start radius,
+    radial endpoint discrepancy within `arcConsistencyTol` (50 um), is NOT a degenerate non-helical
+    near-zero-chord (`0 < chord <= 20 um`, `R >= 100 um`) sweep, and clears every 3D keep-out box. -/
+def Mill3ArcSafe (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
+  isMill3ArcIJ rec.pre rec.blk = true →
+    let (nx, ny, nz) := mill3TargetXYZ rec.pre rec.post.absMode rec.blk
+    let iOff := rec.blk.i.getD 0
+    let jOff := rec.blk.j.getD 0
+    ArcConsistentProp rec.pre.curX rec.pre.curY nx ny iOff jOff arcConsistencyTol ∧
+    (nz = rec.pre.curZ → DegenerateArcSafeProp rec.pre.curX rec.pre.curY nx ny iOff jOff) ∧
+    arcClearsAllKeepOuts cfg.keepOuts rec.pre.curX rec.pre.curY rec.pre.curZ nx ny nz iOff jOff
+
+/-- Invariant 8 (Mill3 — Cutter Comp `G41`/`G42` & Rigid Tapping / Smoothing Exclusion):
+    1. Cutter comp (`G40`/`G41`/`G42`) is never activated or cancelled on a circular arc (`G02`/`G03`).
+    2. Cutter comp is never left active across `M06` tool change or `M30`/`M02` program end.
+    3. Rigid tapping (`G84`/`G74`/`G284`/`G274`/`CYCLE84`) never runs while high-speed smoothing
+       (`G05`/`G05.1`/`G131`/`G187`/`CYCLE832`) or cutter comp (`G41`/`G42`) is active. -/
+def Mill3CompAndTapSafe (rec : Mill3StepRecord) : Prop :=
+  (rec.blk.hasCompG = true → isMill3ArcForComp rec.pre rec.blk = false) ∧
+  (rec.blk.hasM 6 = true → rec.pre.compMode = .offG40 ∧ rec.post.compMode = .offG40) ∧
+  (isMill3EndBlock rec.blk = true → rec.post.compMode = .offG40) ∧
+  (isMill3TapBlock rec.blk = true →
+    rec.pre.smoothingActive = false ∧ rec.post.smoothingActive = false ∧
+    rec.pre.compMode = .offG40 ∧ rec.post.compMode = .offG40)
+
+/-- Invariant 9 (Mill3 — Stepped Tool-Assembly Holder Keep-Out Clearance):
+    When `holderRad > 0 ∧ fluteLen > 0`, every motion and canned-cycle position guarantees that
+    the cylindrical holder tier `[tipZ + fluteLen, +∞)` of radius `holderRad` clears every keep-out box. -/
+def Mill3HolderSafe (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
+  cfg.holderRad > 0 → cfg.fluteLen > 0 →
+    (isMill3StdMotion rec.pre rec.blk = true →
+      holderClearsAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.post.curZ cfg.holderRad cfg.fluteLen) ∧
+    (isMill3CannedStart rec.blk = true →
+      let (tx, ty, tz) := mill3TargetXYZ rec.pre rec.post.absMode rec.blk
+      holderClearsAllKeepOuts cfg.keepOuts tx ty tz cfg.holderRad cfg.fluteLen) ∧
+    (isMill3CannedCont rec.pre rec.blk = true →
+      holderClearsAllKeepOuts cfg.keepOuts rec.post.curX rec.post.curY rec.pre.cannedZ cfg.holderRad cfg.fluteLen)
+
+/-- Invariant 10 (Mill3 — Per-Dialect Isolation, Siemens `TRANS` Cancellation & Tap-Before-Drill):
+    1. Every block contains ZERO foreign-dialect commands for `cfg.dialect`.
+    2. Siemens `TRANS` local datum shift is never left active at `M06` tool change or `M30`/`M02` program end.
+    3. Every rigid tapping hole (`G84`/`G74`/`G284`/`G274`, modal tap continuation, `CYCLE84`, or
+       `MCALL CYCLE84`) has a previously drilled matching hole within 0.5 mm (and sufficient depth). -/
+def Mill3Pr26_31Safe (cfg : Mill3Config) (rec : Mill3StepRecord) : Prop :=
+  let b := rec.blk
+  let pre := rec.pre
+  let post := rec.post
+  let (tx, ty, tz) := mill3TargetXYZ pre post.absMode b
+  DialectClean cfg.dialect b.gCodes b.gSubCodes b.h
+    b.cycle800On b.cycle800Off b.traoriOn b.trafoof b.supa b.oo88On b.oo88Off ∧
+  (b.hasM 6 = true → pre.transActive = false ∧ post.transActive = false) ∧
+  (isMill3EndBlock b = true → pre.transActive = false ∧ post.transActive = false) ∧
+  (isMill3IsoTapStart b = true → hasPriorDrilledHole pre.drilledHoles tx ty tz) ∧
+  (isMill3CannedCont pre b = true → pre.cannedKind = .tap → hasPriorDrilledHole pre.drilledHoles tx ty pre.cannedZ) ∧
+  ((!isMill3NonMotionBlock b && b.siemensTapCycle && !b.siemensMcallTap) = true →
+    hasPriorDrilledHole pre.drilledHoles pre.curX pre.curY (b.siemensCycleDepth.getD pre.curZ)) ∧
+  (pre.siemensMcallKind = .tap → isMill3SiemensMcallHole b = true →
+    hasPriorDrilledHole pre.drilledHoles tx ty pre.siemensMcallZ)
+
 /-! ### Executable 3-Axis Mill Safety Gatekeeper -/
+
+/-- Guard: Per-dialect command isolation (forbids foreign controller dialect codes). -/
+def guardMill3Dialect (cfg : Mill3Config) (b : Block) : Except SafetyViolation Unit :=
+  match findForbiddenDialectCmd cfg.dialect b.gCodes b.gSubCodes b.h
+          b.cycle800On b.cycle800Off b.traoriOn b.trafoof b.supa b.oo88On b.oo88Off with
+  | some badCmd =>
+    .error { lineNo := b.lineNo, kind := .dialectCommandForbidden badCmd,
+             detail := s!"Command '{badCmd}' is forbidden in the configured Mill3 controller dialect." }
+  | none => .ok ()
+
+/-- Guard: Siemens `TRANS` local datum shift must be cancelled before `M06` or `M30`/`M02`. -/
+def guardMill3Trans (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit := do
+  requireBool
+    (!b.hasM 6 || (!st.transActive && !st'.transActive))
+    { lineNo := b.lineNo, kind := .transActiveAtToolChangeOrEnd,
+      detail := "Siemens TRANS local datum shift still active at tool change M06 (cancel with bare TRANS first)." }
+  requireBool
+    (!isMill3EndBlock b || (!st.transActive && !st'.transActive))
+    { lineNo := b.lineNo, kind := .transActiveAtToolChangeOrEnd,
+      detail := "Siemens TRANS local datum shift still active at program end M30/M02 (cancel with bare TRANS first)." }
+
+/-- Guard: Tap-before-drill prerequisite across ISO `G84`/`G74`/`G284`/`G274`, modal tap continuations,
+    and Siemens `CYCLE84` / `MCALL CYCLE84`. -/
+def guardMill3TapBeforeDrill (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit := do
+  let (tx, ty, tz) := mill3TargetXYZ st st'.absMode b
+  requireBool
+    (!isMill3IsoTapStart b || hasPriorDrilledHoleB st.drilledHoles tx ty tz)
+    { lineNo := b.lineNo, kind := .tapWithoutPriorDrill,
+      detail := s!"Rigid tapping cycle at ({tx}um, {ty}um, Z={tz}um) has no matching prior drilled hole within 0.5mm." }
+  requireBool
+    (!(isMill3CannedCont st b && st.cannedKind == .tap) || hasPriorDrilledHoleB st.drilledHoles tx ty st.cannedZ)
+    { lineNo := b.lineNo, kind := .tapWithoutPriorDrill,
+      detail := s!"Modal tapping hole at ({tx}um, {ty}um, Z={st.cannedZ}um) has no matching prior drilled hole within 0.5mm." }
+  requireBool
+    (!(!isMill3NonMotionBlock b && b.siemensTapCycle && !b.siemensMcallTap) ||
+      hasPriorDrilledHoleB st.drilledHoles st.curX st.curY (b.siemensCycleDepth.getD st.curZ))
+    { lineNo := b.lineNo, kind := .tapWithoutPriorDrill,
+      detail := s!"Siemens CYCLE84 tapping at ({st.curX}um, {st.curY}um) has no matching prior drilled hole within 0.5mm." }
+  requireBool
+    (!(st.siemensMcallKind == .tap && isMill3SiemensMcallHole b) ||
+      hasPriorDrilledHoleB st.drilledHoles tx ty st.siemensMcallZ)
+    { lineNo := b.lineNo, kind := .tapWithoutPriorDrill,
+      detail := s!"Siemens MCALL CYCLE84 tapping hole at ({tx}um, {ty}um, Z={st.siemensMcallZ}um) has no matching prior drilled hole within 0.5mm." }
+
+/-- Guard: Cutter compensation (`G40`/`G41`/`G42`) & rigid tapping / smoothing exclusion. -/
+def guardMill3CompAndTap (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit := do
+  requireBool
+    (!b.hasCompG || !isMill3ArcForComp st b)
+    { lineNo := b.lineNo, kind := .compOnArc,
+      detail := "Cutter compensation G40/G41/G42 cannot be activated or cancelled on a circular arc (G02/G03)." }
+  requireBool
+    (!b.hasM 6 || (st.compMode == .offG40 && st'.compMode == .offG40))
+    { lineNo := b.lineNo, kind := .compActiveAtToolChangeOrEnd,
+      detail := "Cutter compensation G41/G42 still active at tool change M06 (cancel with G40 first)." }
+  requireBool
+    (!isMill3EndBlock b || st'.compMode == .offG40)
+    { lineNo := b.lineNo, kind := .compActiveAtToolChangeOrEnd,
+      detail := "Cutter compensation G41/G42 still active at program end (cancel with G40 first)." }
+  requireBool
+    (!isMill3TapBlock b || (!st.smoothingActive && !st'.smoothingActive &&
+      st.compMode == .offG40 && st'.compMode == .offG40))
+    { lineNo := b.lineNo, kind := .tappingModalConflict,
+      detail := "Rigid tapping (G84/G74/G284/G274) commanded while high-speed smoothing or G41/G42 cutter comp is active." }
+
+/-- Guard: Exact pure-integer `G17` I/J arc consistency, degenerate near-zero-chord detection & swept-arc keep-out. -/
+def guardMill3Arc (cfg : Mill3Config) (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit := do
+  if isMill3ArcIJ st b then
+    let (nx, ny, nz) := mill3TargetXYZ st st'.absMode b
+    let iOff := b.i.getD 0
+    let jOff := b.j.getD 0
+    requireBool
+      (arcConsistentIntB st.curX st.curY nx ny iOff jOff arcConsistencyTol)
+      { lineNo := b.lineNo, kind := .arcGeometryInconsistent,
+        detail := s!"Arc G02/G03 geometry inconsistent: start ({st.curX},{st.curY}) -> end ({nx},{ny}) with I={iOff}, J={jOff} exceeds {arcConsistencyTol}um radial tolerance." }
+    requireBool
+      (!(nz == st.curZ) || !degenerateArcIntB st.curX st.curY nx ny iOff jOff)
+      { lineNo := b.lineNo, kind := .degenerateFullCircleArc,
+        detail := s!"Degenerate near-zero-chord non-helical G02/G03 arc ({st.curX},{st.curY}) -> ({nx},{ny}) with I={iOff}, J={jOff} risks unintended 360-deg full-circle gouge." }
+    match findArcKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ nx ny nz iOff jOff with
+    | some boxName =>
+      .error { lineNo := b.lineNo, kind := .arcIntoKeepOut boxName,
+               detail := s!"Swept arc G02/G03 from ({st.curX}um,{st.curY}um,{st.curZ}um) to ({nx}um,{ny}um,{nz}um) intersects keep-out box '{boxName}'." }
+    | none => pure ()
+
+/-- Helper: check one position against stepped tool-holder keep-out boxes when `cond` holds. -/
+def guardMill3HolderWhen (cond : Bool) (cfg : Mill3Config) (lineNo : Nat)
+    (tx ty tipZ : Micron) (ctx : String) : Except SafetyViolation Unit :=
+  if cond then
+    match findHolderKeepOutCollision cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen with
+    | some boxName =>
+      .error { lineNo := lineNo, kind := .holderIntoKeepOut boxName,
+               detail := s!"Tool holder (R={cfg.holderRad}um above flute_len={cfg.fluteLen}um) at {ctx} ({tx}um,{ty}um,{tipZ}um) clips keep-out box '{boxName}'." }
+    | none => .ok ()
+  else .ok ()
+
+/-- Guard: Stepped tool-assembly cylindrical holder keep-out clearance (active when `holderRad > 0 && fluteLen > 0`). -/
+def guardMill3Holder (cfg : Mill3Config) (st st' : Mill3State) (b : Block) : Except SafetyViolation Unit :=
+  if decide (cfg.holderRad > 0) && decide (cfg.fluteLen > 0) then
+    let (tx, ty, tz) := mill3TargetXYZ st st'.absMode b
+    guardMill3HolderWhen (isMill3StdMotion st b) cfg b.lineNo st'.curX st'.curY st'.curZ "motion" >>= fun _ =>
+    guardMill3HolderWhen (isMill3CannedStart b) cfg b.lineNo tx ty tz "canned cycle" >>= fun _ =>
+    guardMill3HolderWhen (isMill3CannedCont st b) cfg b.lineNo st'.curX st'.curY st.cannedZ "modal hole"
+  else .ok ()
 
 /-- Validate one 3-axis milling block against every safety rule sequentially. -/
 def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except SafetyViolation Mill3State := do
-  -- 0. Fail-closed gatekeeper: reject any unrecognized command, G/M code, or unverified macro
+  -- 0a. Per-dialect isolation (runs before generic fail-closed so foreign-dialect codes get specific error)
+  guardMill3Dialect cfg b
+  -- 0b. Fail-closed gatekeeper: reject any unrecognized command, G/M code, or unverified macro
   match findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
           b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
   | some badCmd =>
@@ -1657,6 +2778,12 @@ def checkMill3Block (cfg : Mill3Config) (st : Mill3State) (b : Block) : Except S
              detail := s!"Fail-closed gatekeeper rejected unrecognized/unverified mill3 command '{badCmd}'." }
   | none =>
   let st' := stepMill3 cfg st b
+  -- 0c. Cutter comp, rigid tapping/smoothing exclusion, tap-before-drill, TRANS cancellation, arc & holder
+  guardMill3CompAndTap st st' b
+  guardMill3TapBeforeDrill st st' b
+  guardMill3Trans st st' b
+  guardMill3Arc cfg st st' b
+  guardMill3Holder cfg st st' b
   -- 1. Tool change M06 safety: no leaked G68 rotation & Z must be at machine home
   requireBool
     (!b.hasM 6 || (!st.g68Active && !st'.g68Active))
@@ -1765,11 +2892,129 @@ def checkMill3Program (cfg : Mill3Config) (prog : List Block) : CheckResult :=
 
 /-! ### Mill3 Soundness Lemmas & Machine-Checked Induction Theorems -/
 
+private theorem guardMill3CompAndTap_sound {st st' : Mill3State} {b : Block}
+    (hok : guardMill3CompAndTap st st' b = .ok ()) :
+    Mill3CompAndTapSafe { lineNo := b.lineNo, pre := st, blk := b, post := st' } := by
+  unfold guardMill3CompAndTap at hok
+  obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨h3, hok⟩ := bind_requireBool_ok hok
+  have h4 := (requireBool_eq_ok_iff _ _).mp hok
+  dsimp only [Mill3CompAndTapSafe]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hc
+    simp only [hc, Bool.not_true, Bool.false_or, Bool.not_eq_true'] at h1
+    exact h1
+  · intro hm6
+    simp only [hm6, Bool.not_true, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at h2
+    exact h2
+  · intro hend
+    simp only [hend, Bool.not_true, Bool.false_or, beq_iff_eq] at h3
+    exact h3
+  · intro htap
+    simp only [htap, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h4
+    exact ⟨h4.1.1.1, h4.1.1.2, h4.1.2, h4.2⟩
+
+private theorem guardMill3Arc_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
+    (hok : guardMill3Arc cfg st st' b = .ok ()) :
+    Mill3ArcSafe cfg { lineNo := b.lineNo, pre := st, blk := b, post := st' } := by
+  dsimp only [Mill3ArcSafe]
+  intro harc
+  unfold guardMill3Arc at hok
+  simp only [harc, ↓reduceIte] at hok
+  obtain ⟨hcons, hok⟩ := bind_requireBool_ok hok
+  obtain ⟨hdeg, hok⟩ := bind_requireBool_ok hok
+  cases hko : findArcKeepOutCollision cfg.keepOuts st.curX st.curY st.curZ
+                (mill3TargetXYZ st st'.absMode b).1 (mill3TargetXYZ st st'.absMode b).2.1
+                (mill3TargetXYZ st st'.absMode b).2.2 (b.i.getD 0) (b.j.getD 0) with
+  | some _ => rw [hko] at hok; cases hok
+  | none =>
+    refine ⟨arcConsistentIntB_eq_true_implies_consistent _ _ _ _ _ _ _ (by unfold arcConsistencyTol; omega) hcons,
+            ?_, findArcKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ _ _ _ hko⟩
+    intro hzeq
+    have hzb : ((mill3TargetXYZ st st'.absMode b).2.2 == st.curZ) = true := beq_iff_eq.mpr hzeq
+    simp only [hzb, Bool.not_true, Bool.false_or, Bool.not_eq_true'] at hdeg
+    exact degenerateArcIntB_eq_false_implies_safe _ _ _ _ _ _ hdeg
+
+private theorem guardMill3Pr26_31_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
+    (hdial : guardMill3Dialect cfg b = .ok ())
+    (htrans : guardMill3Trans st st' b = .ok ())
+    (htap : guardMill3TapBeforeDrill st st' b = .ok ()) :
+    Mill3Pr26_31Safe cfg { lineNo := b.lineNo, pre := st, blk := b, post := st' } := by
+  dsimp only [Mill3Pr26_31Safe]
+  have hd : DialectClean cfg.dialect b.gCodes b.gSubCodes b.h
+      b.cycle800On b.cycle800Off b.traoriOn b.trafoof b.supa b.oo88On b.oo88Off := by
+    unfold guardMill3Dialect at hdial
+    cases hfc : findForbiddenDialectCmd cfg.dialect b.gCodes b.gSubCodes b.h
+        b.cycle800On b.cycle800Off b.traoriOn b.trafoof b.supa b.oo88On b.oo88Off with
+    | some _ => rw [hfc] at hdial; cases hdial
+    | none => exact hfc
+  unfold guardMill3Trans at htrans
+  obtain ⟨htr1, htr2⟩ := bind_requireBool_ok htrans
+  have htr2' := (requireBool_eq_ok_iff _ _).mp htr2
+  unfold guardMill3TapBeforeDrill at htap
+  dsimp only at htap
+  obtain ⟨ht1, htap⟩ := bind_requireBool_ok htap
+  obtain ⟨ht2, htap⟩ := bind_requireBool_ok htap
+  obtain ⟨ht3, htap⟩ := bind_requireBool_ok htap
+  have ht4 := (requireBool_eq_ok_iff _ _).mp htap
+  refine ⟨hd, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro hm6
+    simp only [hm6, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true'] at htr1
+    exact htr1
+  · intro hend
+    simp only [hend, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true'] at htr2'
+    exact htr2'
+  · intro hiso
+    simp only [hiso, Bool.not_true, Bool.false_or] at ht1
+    exact (hasPriorDrilledHoleB_eq_true_iff _ _ _ _).mp ht1
+  · intro hcont hkind
+    have hc : (isMill3CannedCont st b && (st.cannedKind == .tap)) = true := by simp [hcont, hkind]
+    simp only [hc, Bool.not_true, Bool.false_or] at ht2
+    exact (hasPriorDrilledHoleB_eq_true_iff _ _ _ _).mp ht2
+  · intro hsiem
+    simp only [hsiem, Bool.not_true, Bool.false_or] at ht3
+    exact (hasPriorDrilledHoleB_eq_true_iff _ _ _ _).mp ht3
+  · intro hkind hhole
+    have hc : ((st.siemensMcallKind == .tap) && isMill3SiemensMcallHole b) = true := by simp [hkind, hhole]
+    simp only [hc, Bool.not_true, Bool.false_or] at ht4
+    exact (hasPriorDrilledHoleB_eq_true_iff _ _ _ _).mp ht4
+
+private theorem guardMill3HolderWhen_sound {cond : Bool} {cfg : Mill3Config} {lineNo : Nat}
+    {tx ty tipZ : Micron} {ctx : String}
+    (hok : guardMill3HolderWhen cond cfg lineNo tx ty tipZ ctx = .ok ())
+    (hc : cond = true) :
+    holderClearsAllKeepOuts cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen := by
+  unfold guardMill3HolderWhen at hok
+  simp only [hc, ↓reduceIte] at hok
+  cases hko : findHolderKeepOutCollision cfg.keepOuts tx ty tipZ cfg.holderRad cfg.fluteLen with
+  | some _ => rw [hko] at hok; cases hok
+  | none => exact findHolderKeepOutCollision_eq_none_implies_clears _ _ _ _ _ _ hko
+
+private theorem guardMill3Holder_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
+    (hok : guardMill3Holder cfg st st' b = .ok ()) :
+    Mill3HolderSafe cfg { lineNo := b.lineNo, pre := st, blk := b, post := st' } := by
+  dsimp only [Mill3HolderSafe]
+  intro hrad hflute
+  unfold guardMill3Holder at hok
+  have hact : (decide (cfg.holderRad > 0) && decide (cfg.fluteLen > 0)) = true := by
+    simp [hrad, hflute]
+  simp only [hact, ↓reduceIte] at hok
+  obtain ⟨hs1, hok⟩ := bind_unit_ok hok
+  obtain ⟨hs2, hs3⟩ := bind_unit_ok hok
+  exact ⟨guardMill3HolderWhen_sound hs1, guardMill3HolderWhen_sound hs2, guardMill3HolderWhen_sound hs3⟩
+
 private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
     (hok : checkMill3Block cfg st b = .ok st') :
     st' = stepMill3 cfg st b ∧
+    guardMill3Dialect cfg b = .ok () ∧
     findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
       b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p = none ∧
+    guardMill3CompAndTap st st' b = .ok () ∧
+    guardMill3TapBeforeDrill st st' b = .ok () ∧
+    guardMill3Trans st st' b = .ok () ∧
+    guardMill3Arc cfg st st' b = .ok () ∧
+    guardMill3Holder cfg st st' b = .ok () ∧
     (!b.hasM 6 || (!st.g68Active && !st'.g68Active)) = true ∧
     (!b.hasM 6 || st.zAtHome) = true ∧
     (!isMill3EndBlock b || !st'.g68Active) = true ∧
@@ -1797,12 +3042,18 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
         (decide (st.curZ ≥ cfg.clearanceZ) && decide (st'.curZ ≥ cfg.clearanceZ))) = true ∧
       (!decide (st'.curZ < st.curZ) || decide (st'.curZ ≥ st.deepestCutZ + cfg.plungeMarginZ)) = true) := by
   unfold checkMill3Block at hok
+  obtain ⟨hdial, hok⟩ := bind_unit_ok hok
   cases hfc : findDisallowedCommand allowedMill3G allowedMill3GSub allowedMill3M
       b.unknownCmds b.gCodes b.gSubCodes b.mCodes b.p with
   | some _ => rw [hfc] at hok; cases hok
   | none =>
   rw [hfc] at hok
   dsimp only at hok
+  obtain ⟨hct, hok⟩ := bind_unit_ok hok
+  obtain ⟨htbd, hok⟩ := bind_unit_ok hok
+  obtain ⟨htr, hok⟩ := bind_unit_ok hok
+  obtain ⟨harc, hok⟩ := bind_unit_ok hok
+  obtain ⟨hhld, hok⟩ := bind_unit_ok hok
   obtain ⟨h1, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h2, hok⟩ := bind_requireBool_ok hok
   obtain ⟨h3, hok⟩ := bind_requireBool_ok hok
@@ -1829,12 +3080,12 @@ private theorem checkMill3Block_extract {cfg : Mill3Config} {st st' : Mill3State
       obtain ⟨hr3, hok⟩ := bind_requireBool_ok hok
       simp only [pure, Except.pure, Except.ok.injEq] at hok
       subst hok
-      exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+      exact ⟨rfl, hdial, rfl, hct, htbd, htr, harc, hhld, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
         fun _ => ⟨hr1, hko, hr2, hr3⟩⟩
   · have hrapF : isMill3RapidMotion st b = false := Bool.eq_false_iff.mpr hrap
     simp only [hrapF, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hok
     subst hok
-    exact ⟨rfl, rfl, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
+    exact ⟨rfl, hdial, rfl, hct, htbd, htr, harc, hhld, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13,
       fun h => absurd h hrap⟩
 
 private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3State} {b : Block}
@@ -1845,11 +3096,16 @@ private theorem checkMill3Block_step_sound {cfg : Mill3Config} {st st' : Mill3St
     Mill3NoG68AtProgramEnd stepRec ∧
     Mill3WithinTravel cfg stepRec ∧
     Mill3CuttingModalSafety stepRec ∧
-    Mill3FailClosed stepRec := by
-  obtain ⟨_, hfc, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13, hrap⟩ :=
+    Mill3FailClosed stepRec ∧
+    Mill3ArcSafe cfg stepRec ∧
+    Mill3CompAndTapSafe stepRec ∧
+    Mill3HolderSafe cfg stepRec ∧
+    Mill3Pr26_31Safe cfg stepRec := by
+  obtain ⟨_, hdial, hfc, hct, htbd, htr, harc, hhld, h1, h2, h3, h4, h5, h6, h7, h8, h9, h9b, h10, h11, h12, h13, hrap⟩ :=
     checkMill3Block_extract hok
   dsimp only
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, guardMill3Arc_sound harc, guardMill3CompAndTap_sound hct,
+          guardMill3Holder_sound hhld, guardMill3Pr26_31_sound hdial htr htbd⟩
   · -- Mill3SafeRapid (full 3D swept-path clearance!)
     intro hr
     obtain ⟨hv, hko, hlat, hplunge⟩ := hrap hr
@@ -1918,7 +3174,11 @@ private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
       Mill3NoG68AtProgramEnd rec ∧
       Mill3WithinTravel cfg rec ∧
       Mill3CuttingModalSafety rec ∧
-      Mill3FailClosed rec) ∧
+      Mill3FailClosed rec ∧
+      Mill3ArcSafe cfg rec ∧
+      Mill3CompAndTapSafe rec ∧
+      Mill3HolderSafe cfg rec ∧
+      Mill3Pr26_31Safe cfg rec) ∧
     (execMill3State cfg st prog).hasEnded = true := by
   induction prog generalizing st count with
   | nil =>
@@ -1934,14 +3194,14 @@ private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
     | ok st' =>
       rw [hchk] at hacc
       have hst' := (checkMill3Block_extract hchk).1
-      obtain ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩ := checkMill3Block_step_sound hchk
+      obtain ⟨hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10⟩ := checkMill3Block_step_sound hchk
       obtain ⟨hrest, hend⟩ := ih st' (count + 1) hacc
       subst hst'
       constructor
       · intro rec hmem
         simp only [execMill3Trace, List.mem_cons] at hmem
         rcases hmem with rfl | htail
-        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6⟩
+        · exact ⟨hs1, hs2, hs3, hs4, hs5, hs6, hs7, hs8, hs9, hs10⟩
         · exact hrest rec htail
       · simpa [execMill3State] using hend
 
@@ -1949,8 +3209,10 @@ private theorem checkMill3Loop_sound (cfg : Mill3Config) (prog : List Block)
     For EVERY 3-axis VMC configuration `cfg` and EVERY G-code program `prog` of arbitrary length,
     if `checkMill3Program cfg prog = .accept n`, then EVERY step in the full execution trace
     satisfies 3D swept-path rapid safety, zero G68 rotation leaks across tool changes or at
-    program end, machine axis travel limits, cutting modal safety, clean program termination,
-    AND fail-closed command/macro whitelisting. -/
+    program end, machine axis travel limits, cutting modal safety, fail-closed command/macro
+    whitelisting, exact arc consistency / degenerate-chord rejection & swept-arc keep-out clearance,
+    cutter-comp & rigid-tapping modal safety, stepped holder keep-out clearance, per-dialect
+    isolation, Siemens `TRANS` cancellation, tap-before-drill prerequisite, AND clean termination. -/
 theorem mill3_soundness_master (cfg : Mill3Config) (prog : List Block) (n : Nat)
     (h : checkMill3Program cfg prog = .accept n) :
     (∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
@@ -1959,7 +3221,11 @@ theorem mill3_soundness_master (cfg : Mill3Config) (prog : List Block) (n : Nat)
       Mill3NoG68AtProgramEnd rec ∧
       Mill3WithinTravel cfg rec ∧
       Mill3CuttingModalSafety rec ∧
-      Mill3FailClosed rec) ∧
+      Mill3FailClosed rec ∧
+      Mill3ArcSafe cfg rec ∧
+      Mill3CompAndTapSafe rec ∧
+      Mill3HolderSafe cfg rec ∧
+      Mill3Pr26_31Safe cfg rec) ∧
     (execMill3State cfg (Mill3State.initial cfg) prog).hasEnded = true :=
   checkMill3Loop_sound cfg prog (Mill3State.initial cfg) 0 n h
 
@@ -2002,7 +3268,43 @@ theorem mill3_soundness_cutting_modal_safety (cfg : Mill3Config) (prog : List Bl
 theorem mill3_soundness_fail_closed (cfg : Mill3Config) (prog : List Block) (n : Nat)
     (h : checkMill3Program cfg prog = .accept n) :
     ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3FailClosed rec :=
-  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.1
+
+/-- Soundness Theorem M7 (Arc Consistency & Swept-Arc 3D Keep-Out Clearance):
+    Every `G17` XY `I`/`J` arc in an accepted mill3 program satisfies exact radial consistency
+    within 50 um AND clears every configured 3D keep-out box. -/
+theorem mill3_soundness_arc_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3ArcSafe cfg rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2.1
+
+/-- Soundness Theorem M8 (Cutter Comp & Rigid Tapping Modal Safety):
+    Cutter comp (`G40`/`G41`/`G42`) never changes on an arc or leaks across `M06`/`M30`,
+    and rigid tapping never runs while high-speed smoothing or cutter comp is active. -/
+theorem mill3_soundness_comp_and_tap_safety (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3CompAndTapSafe rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2.2.1
+
+/-- Soundness Theorem M9 (Stepped Tool-Assembly Holder Keep-Out Clearance):
+    Whenever `holderRad > 0` and `fluteLen > 0`, the cylindrical holder tier clears every
+    configured 3D keep-out box across all motion and canned-cycle steps. -/
+theorem mill3_soundness_holder_clearance (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog, Mill3HolderSafe cfg rec :=
+  fun rec hmem => ((mill3_soundness_master cfg prog n h).1 rec hmem).2.2.2.2.2.2.2.2.1
+
+/-- Soundness Theorem M10 (PR #26-#31 Live Guards — Per-Dialect Isolation, Siemens `TRANS`
+    Cancellation, Tap-Before-Drill Prerequisite & Degenerate Near-Zero-Chord Arc Rejection):
+    Every step of an accepted 3-axis program obeys dialect isolation, cancels Siemens `TRANS`
+    before `M06`/`M30`/`M02`, drills before tapping, and avoids degenerate full-circle arcs. -/
+theorem mill3_soundness_pr26_31_guards (cfg : Mill3Config) (prog : List Block) (n : Nat)
+    (h : checkMill3Program cfg prog = .accept n) :
+    ∀ rec ∈ execMill3Trace cfg (Mill3State.initial cfg) prog,
+      Mill3Pr26_31Safe cfg rec ∧ Mill3ArcSafe cfg rec :=
+  fun rec hmem =>
+    let hm := (mill3_soundness_master cfg prog n h).1 rec hmem
+    ⟨hm.2.2.2.2.2.2.2.2.2, hm.2.2.2.2.2.2.1⟩
 
 /-! ## 6. Non-Vacuity & Crash-Rejection Witness Theorems (Kernel-Verified) -/
 
@@ -2063,6 +3365,132 @@ def unsafeLatheTurretIndex : List Block := [
 theorem lathe_rejects_unsafe_index :
     ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheTurretIndex = .reject v ∧
          v.kind = .unsafeTurretIndex ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Safe Witness**: Centerline pilot drill (`G74 Z-52.`) -> ID bore (`X21.95 Z-48.`)
+    -> inward retract (`X18.8`) -> ID groove rapid inside cleared bore (`X17.95 Z-40.`) is ACCEPTED! -/
+def safeLatheIdGrooveClearedBoreWitness : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 17950, z := some 2000 },
+  { lineNo := 19, z := some (-40000) },
+  { lineNo := 20, gCodes := [1], x := some 24400, f := some 60 },
+  { lineNo := 21, gCodes := [0], x := some 17950 },
+  { lineNo := 22, z := some 2000 },
+  { lineNo := 23, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 24, mCodes := [5] },
+  { lineNo := 25, mCodes := [30] }
+]
+
+theorem lathe_accepts_id_groove_rapid_inside_cleared_bore :
+    checkLatheProgram defaultLatheConfig safeLatheIdGrooveClearedBoreWitness = .accept 25 := by
+  decide
+
+/-- **Cleared-ID-Bore Crash Witness 1 (Wider than Bore)**: Rapid axial plunge at `X = 21.95 mm`
+    (`>= boreDia 21.95 mm`) into solid bore wall is REJECTED with `rapidPlungeIntoStock`! -/
+def unsafeLatheRapidWiderThanClearedBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 19, z := some (-40000) },
+  { lineNo := 20, mCodes := [5] },
+  { lineNo := 21, mCodes := [30] }
+]
+
+theorem lathe_rejects_rapid_wider_than_cleared_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheRapidWiderThanClearedBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 19 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Crash Witness 2 (Deeper than Bore)**: Rapid axial plunge to `Z = -50.0 mm`
+    (`< boreBotZ -48.0 mm`) hits uncut bore bottom and is REJECTED with `rapidPlungeIntoStock`! -/
+def unsafeLatheRapidDeeperThanClearedBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 505 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 170 },
+  { lineNo := 12, gCodes := [0], x := some 21950, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-48000), f := some 80 },
+  { lineNo := 14, x := some 18800 },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, t := some 606 },
+  { lineNo := 18, gCodes := [0], x := some 17950, z := some 2000 },
+  { lineNo := 19, z := some (-50000) },
+  { lineNo := 20, mCodes := [5] },
+  { lineNo := 21, mCodes := [30] }
+]
+
+theorem lathe_rejects_rapid_deeper_than_cleared_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheRapidDeeperThanClearedBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 19 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cleared-ID-Bore Crash Witness 3 (OD Turn Never Treated as ID Bore)**: Even after a center
+    pilot drill exists, an OD turning pass at `X = 35 mm` with OUTWARD retract (`X39. Z-38.`)
+    NEVER adds to `clearedBores`, so a subsequent rapid plunge at `X = 30 mm` is REJECTED! -/
+def unsafeLatheOdTurnNotIdBore : List Block := [
+  { lineNo := 1,  gCodes := [21, 40, 99, 18] },
+  { lineNo := 2,  gCodes := [54] },
+  { lineNo := 3,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4,  t := some 404 },
+  { lineNo := 5,  gCodes := [97], mCodes := [3], s := some 900 },
+  { lineNo := 6,  gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7,  gCodes := [74], z := some (-52000), q := some 6000, f := some 150 },
+  { lineNo := 8,  gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 9,  t := some 101 },
+  { lineNo := 10, gCodes := [50], s := some 2500 },
+  { lineNo := 11, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 12, gCodes := [0], x := some 35000, z := some 2000 },
+  { lineNo := 13, gCodes := [1], z := some (-40000), f := some 250 },
+  { lineNo := 14, x := some 39000, z := some (-38000) },
+  { lineNo := 15, gCodes := [0], z := some 2000 },
+  { lineNo := 16, gCodes := [0], x := some 30000, z := some 2000 },
+  { lineNo := 17, z := some (-20000) },
+  { lineNo := 18, mCodes := [5] },
+  { lineNo := 19, mCodes := [30] }
+]
+
+theorem lathe_rejects_od_turn_not_treated_as_id_bore :
+    ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheOdTurnNotIdBore = .reject v ∧
+         v.kind = .rapidPlungeIntoStock ∧ v.lineNo = 17 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 /-- Witness safe 3-axis mill program using G68 -> cut -> G69 -> M06 -> cut -> M30. -/
@@ -2194,6 +3622,395 @@ def unsafeLatheM98Subprogram : List Block := [
 theorem lathe_rejects_unverified_subprogram_m98 :
     ∃ v, checkLatheProgram defaultLatheConfig unsafeLatheM98Subprogram = .reject v ∧
          v.kind = .unrecognizedCommand "M98" ∧ v.lineNo = 2 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Arc Consistency Witness**: Corrupted `G02` arc (`rStart = 10mm`, `rEnd = 15mm`) is REJECTED! -/
+def crashMill3BadArc : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [0], x := some 10000, y := some 0 },
+  { lineNo := 8, gCodes := [1], z := some (-2000), f := some 500000 },
+  { lineNo := 9, gCodes := [2], x := some 0, y := some 15000, i := some (-10000), j := some 0 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [30] }
+]
+
+theorem mill3_rejects_inconsistent_arc :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3BadArc = .reject v ∧
+         v.kind = .arcGeometryInconsistent ∧ v.lineNo = 9 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Swept-Arc 3D Keep-Out Witness**: Valid circular arc at clamp Z height (`Z = 5mm`) sweeping
+    through `left_strap` (`x ∈ [-132, -104], y ∈ [-22, 22], z ∈ [0, 16]`) is REJECTED! -/
+def crashMill3ArcIntoClamp : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [0], x := some (-90000), y := some 0 },
+  { lineNo := 8, gCodes := [1], z := some 5000, f := some 500000 },
+  { lineNo := 9, gCodes := [2], x := some (-130000), y := some 0, i := some (-20000), j := some 0 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [30] }
+]
+
+theorem mill3_rejects_arc_into_clamp :
+    ∃ v, checkMill3Program mill3StrapClampConfig crashMill3ArcIntoClamp = .reject v ∧
+         v.kind = .arcIntoKeepOut "left_strap" ∧ v.lineNo = 9 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cutter Comp on Arc Witness**: Activating `G41` on a `G02` arc is REJECTED! -/
+def crashMill3CompOnArc : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [0], x := some 10000, y := some 0 },
+  { lineNo := 8, gCodes := [1], z := some (-2000), f := some 500000 },
+  { lineNo := 9, gCodes := [2, 41], x := some 0, y := some 10000, i := some (-10000), j := some 0 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [30] }
+]
+
+theorem mill3_rejects_comp_on_arc :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3CompOnArc = .reject v ∧
+         v.kind = .compOnArc ∧ v.lineNo = 9 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Cutter Comp Leak Witness**: Leaving `G41` active at `M30` is REJECTED! -/
+def crashMill3CompLeakEnd : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [1, 41], x := some 10000, y := some 0, f := some 500000 },
+  { lineNo := 8, mCodes := [5] },
+  { lineNo := 9, mCodes := [30] }
+]
+
+theorem mill3_rejects_comp_active_at_end :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3CompLeakEnd = .reject v ∧
+         v.kind = .compActiveAtToolChangeOrEnd ∧ v.lineNo = 9 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Rigid Tapping Modal Conflict Witness**: `G84` rigid tap while `G05.1 Q1` smoothing is active is REJECTED! -/
+def crashMill3TapUnderSmoothing : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 1000 },
+  { lineNo := 7, gSubCodes := [(5, 1)], q := some 1 },
+  { lineNo := 8, gCodes := [99, 84], x := some 10000, y := some 10000, z := some (-12000), r := some 2000, f := some 1000000 },
+  { lineNo := 9, gCodes := [80] },
+  { lineNo := 10, gSubCodes := [(5, 1)], q := some 0 },
+  { lineNo := 11, mCodes := [5] },
+  { lineNo := 12, mCodes := [30] }
+]
+
+theorem mill3_rejects_tap_under_smoothing :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3TapUnderSmoothing = .reject v ∧
+         v.kind = .tappingModalConflict ∧ v.lineNo = 8 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Stepped Tool-Holder Keep-Out Witness**: Flutes at `(-95mm, 0, -5mm)` clear `left_strap`
+    (`x ∈ [-132, -104], z ∈ [0, 16]`), but a Ø32mm holder (`R=16mm`) starting `15mm` above the tip
+    (`z >= 10mm <= 16mm`) clips the clamp (`dist = 9mm <= 16mm`) — REJECTED! -/
+def mill3HolderClampConfig : Mill3Config := {
+  mill3StrapClampConfig with
+  holderRad := 16000  -- Ø32mm holder (R = 16mm)
+  fluteLen  := 15000  -- 15mm flute stickout
+}
+
+def crashMill3HolderClipsClamp : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [0], x := some (-95000), y := some 0, z := some 35000 },
+  { lineNo := 8, gCodes := [1], z := some (-5000), f := some 400000 },
+  { lineNo := 9, mCodes := [5] },
+  { lineNo := 10, mCodes := [30] }
+]
+
+theorem mill3_rejects_holder_into_clamp :
+    ∃ v, checkMill3Program mill3HolderClampConfig crashMill3HolderClipsClamp = .reject v ∧
+         v.kind = .holderIntoKeepOut "left_strap" ∧ v.lineNo = 8 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Siemens 3-Axis Parity Witness**: `SUPA G00 Z0. D0` retracts Z to home and cancels TLC,
+    followed by `T4 M6`, standalone `D1` TLC activation, and `G01` cutting — ACCEPTED! -/
+def safeMill3SiemensWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 71, 40, 80] },
+  { lineNo := 2,  gCodes := [0], z := some 0, d := some 0, supa := true },
+  { lineNo := 3,  mCodes := [6], t := some 4 },
+  { lineNo := 4,  d := some 1 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 8000 },
+  { lineNo := 7,  gCodes := [0], x := some 10000, y := some 10000 },
+  { lineNo := 8,  gCodes := [0], z := some 2000 },
+  { lineNo := 9,  gCodes := [1], z := some (-5000), f := some 400000 },
+  { lineNo := 10, gCodes := [0], z := some 35000 },
+  { lineNo := 11, mCodes := [5] },
+  { lineNo := 12, gCodes := [0], z := some 0, d := some 0, supa := true },
+  { lineNo := 13, mCodes := [30] }
+]
+
+theorem mill3_accepts_siemens_supa_d1_witness :
+    checkMill3Program defaultMill3Config safeMill3SiemensWitness = .accept 13 := by
+  decide
+
+/-- **Okuma 3-Axis Parity Witness**: `G30 P1` retracts Z to home, followed by `T1 M06`,
+    `G00 G56 H01 Z35.` TLC activation, and `G01` cutting — ACCEPTED! -/
+def safeMill3OkumaWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 80] },
+  { lineNo := 2,  gCodes := [30], p := some 1 },
+  { lineNo := 3,  mCodes := [6], t := some 1 },
+  { lineNo := 4,  gCodes := [54] },
+  { lineNo := 5,  mCodes := [3], s := some 8000 },
+  { lineNo := 6,  gCodes := [0, 56], h := some 1, z := some 35000 },
+  { lineNo := 7,  gCodes := [0], x := some 10000, y := some 10000 },
+  { lineNo := 8,  gCodes := [0], z := some 2000 },
+  { lineNo := 9,  gCodes := [1], z := some (-5000), f := some 400000 },
+  { lineNo := 10, gCodes := [0], z := some 35000 },
+  { lineNo := 11, mCodes := [5] },
+  { lineNo := 12, gCodes := [30], p := some 1 },
+  { lineNo := 13, mCodes := [30] }
+]
+
+theorem mill3_accepts_okuma_g30_g56_witness :
+    checkMill3Program defaultMill3Config safeMill3OkumaWitness = .accept 13 := by
+  decide
+
+/-- **Helical Thread-Mill Safe Witness**: Tangential linear `G41` lead-in -> 360-deg helical
+    `G03` interpolation (`I=-1.25mm, J=0, dZ=+1.5mm`) -> linear `G40` lead-out — ACCEPTED! -/
+def safeMill3HelicalThreadMillWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 49, 80] },
+  { lineNo := 2,  gCodes := [91, 28], z := some 0 },
+  { lineNo := 3,  gCodes := [90] },
+  { lineNo := 4,  mCodes := [6], t := some 7 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 4000 },
+  { lineNo := 7,  gCodes := [0], x := some 0, y := some 0 },
+  { lineNo := 8,  gCodes := [0, 43], h := some 7, z := some 35000 },
+  { lineNo := 9,  gCodes := [0], z := some 2000 },
+  { lineNo := 10, gCodes := [1], z := some (-9000), f := some 400000 },
+  { lineNo := 11, gCodes := [1, 41], d := some 7, x := some 1250, y := some 0, f := some 250000 },
+  { lineNo := 12, gCodes := [3], x := some 1250, y := some 0, z := some (-7500), i := some (-1250), j := some 0, f := some 200000 },
+  { lineNo := 13, gCodes := [1, 40], x := some 0, y := some 0, f := some 300000 },
+  { lineNo := 14, gCodes := [0], z := some 35000 },
+  { lineNo := 15, mCodes := [5] },
+  { lineNo := 16, gCodes := [91, 28], z := some 0 },
+  { lineNo := 17, gCodes := [90] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem mill3_accepts_helical_thread_mill_witness :
+    checkMill3Program defaultMill3Config safeMill3HelicalThreadMillWitness = .accept 18 := by
+  decide
+
+/-- **Helical Thread-Mill Crash Witness**: Activating `G41` directly on the helical `G03`
+    thread interpolation move instead of a tangential linear lead-in is REJECTED (`compOnArc`)! -/
+def crashMill3HelicalThreadMillCompOnArc : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 49, 80] },
+  { lineNo := 2,  gCodes := [91, 28], z := some 0 },
+  { lineNo := 3,  gCodes := [90] },
+  { lineNo := 4,  mCodes := [6], t := some 7 },
+  { lineNo := 5,  gCodes := [54] },
+  { lineNo := 6,  mCodes := [3], s := some 4000 },
+  { lineNo := 7,  gCodes := [0], x := some 0, y := some 0 },
+  { lineNo := 8,  gCodes := [0, 43], h := some 7, z := some 35000 },
+  { lineNo := 9,  gCodes := [0], z := some 2000 },
+  { lineNo := 10, gCodes := [1], z := some (-9000), f := some 400000 },
+  { lineNo := 11, gCodes := [1], x := some 1250, y := some 0, f := some 250000 },
+  { lineNo := 12, gCodes := [3, 41], d := some 7, x := some 1250, y := some 0, z := some (-7500), i := some (-1250), j := some 0, f := some 200000 },
+  { lineNo := 13, gCodes := [1, 40], x := some 0, y := some 0, f := some 300000 },
+  { lineNo := 14, gCodes := [0], z := some 35000 },
+  { lineNo := 15, mCodes := [5] },
+  { lineNo := 16, gCodes := [91, 28], z := some 0 },
+  { lineNo := 17, gCodes := [90] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem mill3_rejects_helical_thread_mill_comp_on_arc :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3HelicalThreadMillCompOnArc = .reject v ∧
+         v.kind = .compOnArc ∧ v.lineNo = 12 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Tap-Before-Drill Safe Witness (Mill3)**: Drill `G83` at `(20mm, 10mm, Z=-16mm)` -> tap `G84`
+    at `(20mm, 10mm, Z=-11mm)` is ACCEPTED! -/
+def safeMill3DrillThenTapWitness : List Block := [
+  { lineNo := 1,  gCodes := [90, 17, 21, 40, 49, 80, 94] },
+  { lineNo := 2,  gCodes := [91, 28], z := some 0 },
+  { lineNo := 3,  gCodes := [90] },
+  { lineNo := 4,  mCodes := [6], t := some 1 },
+  { lineNo := 5,  gCodes := [0, 43], h := some 1, z := some 35000 },
+  { lineNo := 6,  mCodes := [3], s := some 2500 },
+  { lineNo := 7,  gCodes := [98, 83], x := some 20000, y := some 10000, z := some (-16000), r := some 2000, q := some 5000, f := some 400000 },
+  { lineNo := 8,  gCodes := [80] },
+  { lineNo := 9,  mCodes := [5] },
+  { lineNo := 10, gCodes := [91, 28], z := some 0 },
+  { lineNo := 11, gCodes := [90] },
+  { lineNo := 12, mCodes := [6], t := some 2 },
+  { lineNo := 13, gCodes := [0, 43], h := some 2, z := some 35000 },
+  { lineNo := 14, mCodes := [3], s := some 600 },
+  { lineNo := 15, gCodes := [99, 84], x := some 20000, y := some 10000, z := some (-11000), r := some 2000, f := some 750000 },
+  { lineNo := 16, gCodes := [80] },
+  { lineNo := 17, mCodes := [5] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem mill3_accepts_drill_then_tap_witness :
+    checkMill3Program defaultMill3Config safeMill3DrillThenTapWitness = .accept 18 := by
+  decide
+
+/-- **Tap-Before-Drill Crash Witness (Mill3)**: Tapping `G84` at `(20mm, 10mm)` without any prior
+    drilling cycle is REJECTED with `tapWithoutPriorDrill`! -/
+def crashMill3TapWithoutDrill : List Block := [
+  { lineNo := 1, gCodes := [90, 17, 21, 40, 49, 80, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 2 },
+  { lineNo := 5, gCodes := [0, 43], h := some 2, z := some 35000 },
+  { lineNo := 6, mCodes := [3], s := some 600 },
+  { lineNo := 7, gCodes := [99, 84], x := some 20000, y := some 10000, z := some (-11000), r := some 2000, f := some 750000 },
+  { lineNo := 8, gCodes := [80] },
+  { lineNo := 9, mCodes := [5] },
+  { lineNo := 10, mCodes := [30] }
+]
+
+theorem mill3_rejects_tap_without_prior_drill :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3TapWithoutDrill = .reject v ∧
+         v.kind = .tapWithoutPriorDrill ∧ v.lineNo = 7 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Per-Dialect Isolation Crash Witness (Mill3 Siemens)**: Fanuc `G52` on `siemens840d` is REJECTED! -/
+def mill3SiemensConfig : Mill3Config := { defaultMill3Config with dialect := .siemens840d }
+
+def crashMill3SiemensG52 : List Block := [
+  { lineNo := 1, gCodes := [17, 40, 90, 71, 94] },
+  { lineNo := 2, gCodes := [52], x := some 10000, y := some 5000, z := some 0 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem mill3_rejects_siemens_g52_dialect_command :
+    ∃ v, checkMill3Program mill3SiemensConfig crashMill3SiemensG52 = .reject v ∧
+         v.kind = .dialectCommandForbidden "G52" ∧ v.lineNo = 2 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Siemens `TRANS` Leak Crash Witness (Mill3)**: Uncancelled `TRANS X10. Y5. Z0.` at `M30` is REJECTED! -/
+def crashMill3TransActiveAtEnd : List Block := [
+  { lineNo := 1, gCodes := [17, 40, 90, 71, 94] },
+  { lineNo := 2, transOn := true, x := some 10000, y := some 5000, z := some 0 },
+  { lineNo := 3, mCodes := [30] }
+]
+
+theorem mill3_rejects_trans_active_at_end :
+    ∃ v, checkMill3Program mill3SiemensConfig crashMill3TransActiveAtEnd = .reject v ∧
+         v.kind = .transActiveAtToolChangeOrEnd ∧ v.lineNo = 3 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Degenerate Near-Zero-Chord Full-Circle Arc Crash Witness (Mill3)**: Non-helical `G02` arc from
+    `(10.000, 0)` to `(10.005, 0)` (5 um gap, `R = 10mm`) passes 50 um radial tolerance yet risks a
+    full 360-deg controller sweep — REJECTED with `degenerateFullCircleArc`! -/
+def crashMill3DegenerateArc : List Block := [
+  { lineNo := 1, gCodes := [21, 17, 40, 49, 80, 90, 94] },
+  { lineNo := 2, gCodes := [91, 28], z := some 0 },
+  { lineNo := 3, gCodes := [90] },
+  { lineNo := 4, mCodes := [6], t := some 1 },
+  { lineNo := 5, gCodes := [43], h := some 1 },
+  { lineNo := 6, mCodes := [3], s := some 8000 },
+  { lineNo := 7, gCodes := [0], x := some 10000, y := some 0 },
+  { lineNo := 8, gCodes := [1], z := some (-2000), f := some 500000 },
+  { lineNo := 9, gCodes := [2], x := some 10005, y := some 0, i := some (-10000), j := some 0 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [30] }
+]
+
+theorem mill3_rejects_degenerate_full_circle_arc :
+    ∃ v, checkMill3Program defaultMill3Config crashMill3DegenerateArc = .reject v ∧
+         v.kind = .degenerateFullCircleArc ∧ v.lineNo = 9 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Multi-Setup Lathe Flip-Stop Crash Witness**: Switching `G54 -> G55` after Op 1 cutting
+    WITHOUT an intervening `M00` operator pause is REJECTED with `missingSetupFlipStop`! -/
+def crashLatheMissingFlipStop : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, gCodes := [54] },
+  { lineNo := 3, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4, t := some 101 },
+  { lineNo := 5, gCodes := [50], s := some 2500 },
+  { lineNo := 6, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 7, gCodes := [0], x := some 49000, z := some 2000 },
+  { lineNo := 8, gCodes := [1], x := some (-1000), f := some 220 },
+  { lineNo := 9, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, gCodes := [55] },
+  { lineNo := 12, mCodes := [30] }
+]
+
+theorem lathe_rejects_missing_setup_flip_stop :
+    ∃ v, checkLatheProgram defaultLatheConfig crashLatheMissingFlipStop = .reject v ∧
+         v.kind = .missingSetupFlipStop ∧ v.lineNo = 11 := by
+  refine ⟨_, rfl, rfl, rfl⟩
+
+/-- **Multi-Setup Lathe Flip-Stop Safe Witness**: `G54` cut -> `M00` -> `G55` cut -> `M30` is ACCEPTED! -/
+def safeLatheTwoSetupFlipWitness : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, gCodes := [54] },
+  { lineNo := 3, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4, t := some 101 },
+  { lineNo := 5, gCodes := [50], s := some 2500 },
+  { lineNo := 6, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 7, gCodes := [0], x := some 49000, z := some 2000 },
+  { lineNo := 8, gCodes := [1], x := some (-1000), f := some 220 },
+  { lineNo := 9, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 10, mCodes := [5] },
+  { lineNo := 11, mCodes := [0] },
+  { lineNo := 12, gCodes := [55] },
+  { lineNo := 13, gCodes := [96], mCodes := [3], s := some 180 },
+  { lineNo := 14, gCodes := [0], x := some 49000, z := some 2000 },
+  { lineNo := 15, gCodes := [1], x := some (-1000), f := some 220 },
+  { lineNo := 16, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 17, mCodes := [5] },
+  { lineNo := 18, mCodes := [30] }
+]
+
+theorem lathe_accepts_two_setup_with_m00_flip_stop :
+    checkLatheProgram defaultLatheConfig safeLatheTwoSetupFlipWitness = .accept 18 := by
+  decide
+
+/-- **Lathe Centerline Tap-Before-Drill Crash Witness**: `G84` centerline tapping without a prior
+    drilled center pilot hole is REJECTED with `tapWithoutPriorDrill`! -/
+def crashLatheTapWithoutPilot : List Block := [
+  { lineNo := 1, gCodes := [21, 40, 99, 18] },
+  { lineNo := 2, gCodes := [54] },
+  { lineNo := 3, gCodes := [0], x := some 160000, z := some 50000 },
+  { lineNo := 4, t := some 404 },
+  { lineNo := 5, gCodes := [97], mCodes := [3], s := some 500 },
+  { lineNo := 6, gCodes := [0], x := some 0, z := some 2000 },
+  { lineNo := 7, gCodes := [84], z := some (-15000), f := some 1250 },
+  { lineNo := 8, gCodes := [80] },
+  { lineNo := 9, mCodes := [5] },
+  { lineNo := 10, mCodes := [30] }
+]
+
+theorem lathe_rejects_tap_without_prior_drill :
+    ∃ v, checkLatheProgram defaultLatheConfig crashLatheTapWithoutPilot = .reject v ∧
+         v.kind = .tapWithoutPriorDrill ∧ v.lineNo = 7 := by
   refine ⟨_, rfl, rfl, rfl⟩
 
 end ClearNCProofs.SafetyGate

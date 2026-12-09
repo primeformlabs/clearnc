@@ -40,6 +40,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: false,
+                has_double_arm_atc: false,
                 smoothing_on: None,
                 smoothing_off: None,
                 tsc_on_mcode: None,
@@ -99,6 +100,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: false,
+                has_double_arm_atc: false,
                 smoothing_on: None,
                 smoothing_off: None,
                 tsc_on_mcode: None,
@@ -158,6 +160,7 @@ pub fn machines() -> Vec<MachineProfile> {
             options: MachineOptions {
                 emit_g52_reset: false,
                 prestage_next_tool: false,
+                has_double_arm_atc: false,
                 smoothing_on: None,
                 smoothing_off: None,
                 tsc_on_mcode: None,

@@ -93,14 +93,42 @@ jobs:
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_safe_turret_index
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGate.lathe_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGate.lathe_soundness_flip_stop_and_tap
+          #print axioms ClearNCProofs.SafetyGate.degenerateArcIntB_eq_false_implies_safe
+          #print axioms ClearNCProofs.SafetyGate.hasPriorDrilledHoleB_eq_true_iff
+          #print axioms ClearNCProofs.SafetyGate.inClearedBoreB_eq_true_iff
+          #print axioms ClearNCProofs.SafetyGate.lathe_accepts_id_groove_rapid_inside_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_rapid_wider_than_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_rapid_deeper_than_cleared_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_od_turn_not_treated_as_id_bore
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_missing_setup_flip_stop
+          #print axioms ClearNCProofs.SafetyGate.lathe_accepts_two_setup_with_m00_flip_stop
+          #print axioms ClearNCProofs.SafetyGate.lathe_rejects_tap_without_prior_drill
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_master
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_rapid_safety
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_leak_tool_change
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_no_g68_at_program_end
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_cutting_modal_safety
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_arc_safety
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_comp_and_tap_safety
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_holder_clearance
           #print axioms ClearNCProofs.SafetyGate.mill3_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGate.mill3_soundness_pr26_31_guards
           #print axioms ClearNCProofs.SafetyGate.KeepOutBox.segmentIntersectsB_eq_false_implies_clears
+          #print axioms ClearNCProofs.SafetyGate.arcConsistentIntB_eq_true_implies_consistent
+          #print axioms ClearNCProofs.SafetyGate.KeepOutBox.arcIntersectsB_eq_false_implies_clears
+          #print axioms ClearNCProofs.SafetyGate.KeepOutBox.holderIntersectsB_eq_false_implies_clears
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_siemens_supa_d1_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_okuma_g30_g56_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_helical_thread_mill_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_helical_thread_mill_comp_on_arc
+          #print axioms ClearNCProofs.SafetyGate.mill3_accepts_drill_then_tap_witness
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_tap_without_prior_drill
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_siemens_g52_dialect_command
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_trans_active_at_end
+          #print axioms ClearNCProofs.SafetyGate.mill3_rejects_degenerate_full_circle_arc
+          #print axioms ClearNCProofs.SafetyGateMill5.hasPriorMill5HoleB_eq_true_iff
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_master
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_rotary_index_safety
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_clean_tool_change
@@ -111,6 +139,15 @@ jobs:
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_cutting_modal_safety
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_fail_closed
           #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_singularity_and_clearance_sphere
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_arc_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_comp_and_tap_safety
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_holder_clearance
+          #print axioms ClearNCProofs.SafetyGateMill5.mill5_soundness_pr26_31_guards
+          #print axioms ClearNCProofs.SafetyGateMill5.crashMill5TapWrongPlane_rejected
+          #print axioms ClearNCProofs.SafetyGateMill5.crashMill5HaasOnFanuc_rejected
+          #print axioms ClearNCProofs.SafetyGateMill5.crashMill5ForbiddenBWord_rejected
+          #print axioms ClearNCProofs.SafetyGateMill5.crashMill5TransAtM06_rejected
+          #print axioms ClearNCProofs.SafetyGateMill5.crashMill5DegenerateArc_rejected
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_master
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_spindle_caxis_mutex
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_css_clamped_and_exclusive
@@ -118,6 +155,11 @@ jobs:
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_clean_cancellations
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_travel_bounds
           #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_fail_closed
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_arc_safety
+          #print axioms ClearNCProofs.SafetyGateMillTurn.millturn_soundness_pr26_31_guards
+          #print axioms ClearNCProofs.SafetyGateMillTurn.crashMtDegenerateCAxisArc_rejected
+          #print axioms ClearNCProofs.SafetyGateMillTurn.crashMtCAxisTapWithoutDrill_rejected
+          #print axioms ClearNCProofs.SafetyGateMillTurn.crashMtTurnTapWithoutPilot_rejected
           #print axioms ClearNCProofs.PocketEngagement.openingPass_ae_strictly_exceeds_nominal
           #print axioms ClearNCProofs.PocketEngagement.openingPass_force_amplification_exact
           #print axioms ClearNCProofs.PocketEngagement.openingPass_load_strictly_exceeds_nominal
@@ -137,6 +179,51 @@ jobs:
           #print axioms ClearNCProofs.Transforms.placeContour_preserves_cut_direction
           #print axioms ClearNCProofs.Transforms.reclamp_requires_datum_lock_before_cut
           #print axioms ClearNCProofs.Transforms.retract_strictly_increases_clearance
+          #print axioms ClearNCProofs.TrochoidalHem.trochoidal_stepAhead_bounds_engagement
+          #print axioms ClearNCProofs.TrochoidalHem.trochoidal_peel_force_le_scaled_slot
+          #print axioms ClearNCProofs.TrochoidalHem.corner_engagement_strictly_exceeds_straight
+          #print axioms ClearNCProofs.TrochoidalHem.trochoidal_corner_relief_caps_engagement
+          #print axioms ClearNCProofs.TrochoidalHem.chipThinningFactorSq_eq_one_sub_cosSq
+          #print axioms ClearNCProofs.TrochoidalHem.hem_chip_thinning_window_sound
+          #print axioms ClearNCProofs.TrochoidalHem.boost_required_when_unboosted_rubs
+          #print axioms ClearNCProofs.TrochoidalHem.concave_arc_feed_scaling_exact
+          #print axioms ClearNCProofs.TrochoidalHem.concave_arc_overload_monotone_tighter_arc
+          #print axioms ClearNCProofs.TrochoidalHem.helix_diameter_bounds_no_pin_no_plunge
+          #print axioms ClearNCProofs.TrochoidalHem.helix_and_ramp_slope_bound
+          #print axioms ClearNCProofs.TrochoidalHem.entryMotionAllowedB_iff_safe
+          #print axioms ClearNCProofs.TrochoidalHem.non_center_cutting_forbids_vertical_plunge
+          #print axioms ClearNCProofs.TrochoidalHem.witness_sus304_4mm_trochoidal_20pct_safe_window
+          #print axioms ClearNCProofs.ProcessGeometry.arcRadiusConsistentB_iff
+          #print axioms ClearNCProofs.ProcessGeometry.sweptArcBox_disjointB_implies_arc_clears_keepOut
+          #print axioms ClearNCProofs.ProcessGeometry.toolAssembly_clears_keepOut_sound
+          #print axioms ClearNCProofs.ProcessGeometry.witness_holder_clips_while_flutes_clear
+          #print axioms ClearNCProofs.ProcessGeometry.rigid_tap_pitch_sync_zero_lead_error
+          #print axioms ClearNCProofs.ProcessGeometry.blind_tap_clears_drill_cone
+          #print axioms ClearNCProofs.ProcessGeometry.concave_arc_gt_tool_radius_no_overcut
+          #print axioms ClearNCProofs.ProcessGeometry.clamped_tight_slot_lead_in_clears
+          #print axioms ClearNCProofs.ProcessGeometry.datum_survival_across_ops
+          #print axioms ClearNCProofs.ProcessGeometry.canonical_180_flips_are_SO3
+          #print axioms ClearNCProofs.ProcessGeometry.turning_insert_relief_clears_backwall
+          #print axioms ClearNCProofs.ProcessGeometry.subspindle_handoff_state_machine_safe
+          #print axioms ClearNCProofs.AdvancedCamSafety.wear_comp_sign_and_convergence
+          #print axioms ClearNCProofs.AdvancedCamSafety.max_adjust_exceeded_always_halts_before_offset_write
+          #print axioms ClearNCProofs.AdvancedCamSafety.scrap_guard_never_recuts_past_tolerance
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_bore_probe_0p015_closed_loop
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_kinematics_8cases_exact_handedness_and_cut_dir
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_mill_pilot_clearance
+          #print axioms ClearNCProofs.AdvancedCamSafety.thread_mill_helical_feed_scaling_exact
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_sus304_m10x1p5_d7p5_thread_mill
+          #print axioms ClearNCProofs.AdvancedCamSafety.auto_params_never_overrides_explicit
+          #print axioms ClearNCProofs.AdvancedCamSafety.auto_params_respects_rpm_power_deflection_and_rubbing_envelope
+          #print axioms ClearNCProofs.AdvancedCamSafety.live_top_z_never_overclaims_removed_stock
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_auto_params_and_live_top_z
+          #print axioms ClearNCProofs.AdvancedCamSafety.micro_lift_clears_machined_floor
+          #print axioms ClearNCProofs.AdvancedCamSafety.rct_feed_multiplier_bounded_and_light_ae_only
+          #print axioms ClearNCProofs.AdvancedCamSafety.open_pocket_outside_entry_clears_stock_face
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_adaptive_micro_lift_rct_open_entry
+          #print axioms ClearNCProofs.AdvancedCamSafety.conservative_rest_stock_never_treats_uncut_as_air
+          #print axioms ClearNCProofs.AdvancedCamSafety.corner_cusp_peeling_bounds_engagement
+          #print axioms ClearNCProofs.AdvancedCamSafety.witness_rest_machining_12mm_to_4mm
           EOF
           OUT=$(lake env lean /tmp/check_axioms.lean)
           echo "$OUT"
@@ -151,6 +238,7 @@ jobs:
       - name: Certify real ClearNC lathe, 3-axis, 5-axis & mill-turn examples end-to-end
         run: |
           ./target/debug/clearnc certify examples/drive_shaft_lathe.cnc
+          ./target/debug/clearnc certify examples/hb401_threaded_body_id_lathe.cnc
           ./target/debug/clearnc certify examples/large_plate_strap_g68_mill3.cnc
           ./target/debug/clearnc certify examples/bearing_plate_two_sided_mill3.cnc
           ./target/debug/clearnc certify examples/curved_arm_two_hole_g68_mill3.cnc
@@ -163,6 +251,9 @@ jobs:
           ./target/debug/clearnc certify examples/aerospace_rib_head_table_mill5.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc
           ./target/debug/clearnc certify examples/drive_hub_integrex_i200st.cnc --controller okuma_multus_u3000
+          ./target/debug/clearnc certify examples/intent_only_manifold_mill3.cnc
+          ./target/debug/clearnc certify examples/intent_only_shaft_lathe.cnc
+          CLEARNC_CERTIFY_BIN=./proofs/.lake/build/bin/clearnc-certify cargo test --test advanced_cam_integration --test turning_auto_params
 
       - name: Verify crash-injected G-code mutations are rejected
         run: |
@@ -383,4 +474,313 @@ jobs:
           cat /tmp/m14.out
           grep -q "ROTARY_INSIDE_CLEARANCE_SPHERE" /tmp/m14.out
 
-          echo "All 14 crash-mutation rejections verified across lathe, mill3, mill5, and millturn."
+          # 15. Corrupted G02/G03 I/J arc geometry (rStart=10mm, rEnd=15mm)
+          cat <<'EOF' > /tmp/m15_bad_arc.nc
+          %
+          O3015
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X10. Y0.
+          G43 H1 Z5.
+          G01 Z-2. F200.
+          G02 X0. Y15. I-10. J0. F400.
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m15_bad_arc.nc > /tmp/m15.out 2>&1; then
+            cat /tmp/m15.out
+            echo "ERROR: corrupted I/J arc was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m15.out
+          grep -q "ARC_GEOMETRY_INCONSISTENT" /tmp/m15.out
+
+          # 16. Swept circular arc intersects strap clamp keep-out box
+          cat <<'EOF' > /tmp/m16_arc_clamp.nc
+          %
+          O3016
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X-138. Y0.
+          G43 H1 Z10.
+          G02 X-98. Y0. I20. J0. F400.
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m16_arc_clamp.nc --keep-out "left_strap:-132,-104,-22,22,0,16" > /tmp/m16.out 2>&1; then
+            cat /tmp/m16.out
+            echo "ERROR: swept arc into strap clamp was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m16.out
+          grep -q "ARC_INTO_KEEPOUT_BOX(left_strap)" /tmp/m16.out
+
+          # 17. Cutter compensation G41 activated directly on circular arc G02
+          cat <<'EOF' > /tmp/m17_comp_arc.nc
+          %
+          O3017
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X10. Y0.
+          G43 H1 Z5.
+          G01 Z-2. F200.
+          G41 D1 G02 X0. Y10. I-10. J0. F400.
+          G40
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m17_comp_arc.nc > /tmp/m17.out 2>&1; then
+            cat /tmp/m17.out
+            echo "ERROR: cutter comp activation on arc was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m17.out
+          grep -q "COMP_ON_ARC_MOVE" /tmp/m17.out
+
+          # 18. Cutter compensation G41 leaked active to M30 program end
+          cat <<'EOF' > /tmp/m18_comp_end.nc
+          %
+          O3018
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X10. Y0.
+          G43 H1 Z5.
+          G41 D1 G01 X20. Y0. F400.
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m18_comp_end.nc > /tmp/m18.out 2>&1; then
+            cat /tmp/m18.out
+            echo "ERROR: cutter comp leaked to M30 was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m18.out
+          grep -q "COMP_ACTIVE_AT_TOOL_CHANGE_OR_END" /tmp/m18.out
+
+          # 19. Rigid tapping commanded while high-speed smoothing is active (G05.1 Q1 + G84, and Siemens CYCLE832 + CYCLE84)
+          cat <<'EOF' > /tmp/m19_tap_smooth.nc
+          %
+          O3019
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S600 M03
+          G05.1 Q1
+          G00 X10. Y10.
+          G43 H1 Z10.
+          M29 S600
+          G84 X10. Y10. Z-15. R3. F600.
+          G80
+          G05.1 Q0
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m19_tap_smooth.nc > /tmp/m19.out 2>&1; then
+            cat /tmp/m19.out
+            echo "ERROR: rigid tapping under G05.1 smoothing was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m19.out
+          grep -q "TAPPING_MODAL_CONFLICT" /tmp/m19.out
+
+          # 20. Stepped tool holder clips clamp keep-out box while flutes clear laterally
+          cat <<'EOF' > /tmp/m20_holder_clamp.nc
+          %
+          O3020
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X8. Y0.
+          G43 H1 Z10.
+          G01 Z-5. F200.
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 --holder-dia 40 --flute-len 20 --keep-out "clamp:20,40,-10,10,0,25" /tmp/m20_holder_clamp.nc > /tmp/m20.out 2>&1; then
+            cat /tmp/m20.out
+            echo "ERROR: stepped tool holder clamp collision was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m20.out
+          grep -q "HOLDER_INTO_KEEPOUT_BOX(clamp)" /tmp/m20.out
+
+          # 21. Rigid tapping G84 without prior drilled hole
+          cat <<'EOF' > /tmp/m21_tap_no_drill.nc
+          %
+          O3021
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T2 M06
+          G54
+          S600 M03
+          G00 X20. Y10.
+          G43 H2 Z10.
+          M29 S600
+          G99 G84 X20. Y10. Z-12. R3. F600.
+          G80
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 --dialect fanuc /tmp/m21_tap_no_drill.nc > /tmp/m21.out 2>&1; then
+            cat /tmp/m21.out
+            echo "ERROR: tapping without prior drill was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m21.out
+          grep -q "TAP_WITHOUT_PRIOR_DRILL" /tmp/m21.out
+
+          # 22. Foreign-dialect command (Fanuc G52 on Siemens 840D)
+          cat <<'EOF' > /tmp/m22_dialect_g52.nc
+          %_N_M22_MPF
+          G17 G40 G90 G71 G94
+          G52 X10. Y5. Z0.
+          M30
+          EOF
+          if "$CERT" --mode mill3 --dialect siemens /tmp/m22_dialect_g52.nc > /tmp/m22.out 2>&1; then
+            cat /tmp/m22.out
+            echo "ERROR: foreign dialect G52 on Siemens was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m22.out
+          grep -q "DIALECT_COMMAND_FORBIDDEN(G52)" /tmp/m22.out
+
+          # 23. Forbidden rotary axis word B0. on A/C trunnion (--forbid-b)
+          cat <<'EOF' > /tmp/m23_forbid_b.nc
+          %
+          O5023
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          G00 A0. B0. C0.
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill5 --dialect fanuc --forbid-b /tmp/m23_forbid_b.nc > /tmp/m23.out 2>&1; then
+            cat /tmp/m23.out
+            echo "ERROR: forbidden rotary axis B on A/C trunnion was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m23.out
+          grep -q "FORBIDDEN_ROTARY_AXIS(B)" /tmp/m23.out
+
+          # 24. Uncancelled Siemens TRANS active at program end M30
+          cat <<'EOF' > /tmp/m24_trans_end.nc
+          %_N_M24_MPF
+          G17 G40 G90 G71 G94
+          TRANS X10. Y5. Z0.
+          M30
+          EOF
+          if "$CERT" --mode mill3 --dialect siemens /tmp/m24_trans_end.nc > /tmp/m24.out 2>&1; then
+            cat /tmp/m24.out
+            echo "ERROR: uncancelled Siemens TRANS at M30 was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m24.out
+          grep -q "TRANS_ACTIVE_AT_TOOL_CHANGE_OR_END" /tmp/m24.out
+
+          # 25. Degenerate near-zero-chord non-helical full-circle arc (5um gap, R=10mm)
+          cat <<'EOF' > /tmp/m25_degen_arc.nc
+          %
+          O3025
+          G90 G17 G21 G40 G49 G80
+          G91 G28 Z0.
+          G90
+          T1 M06
+          G54
+          S6000 M03
+          G00 X10. Y0.
+          G43 H1 Z5.
+          G01 Z-2. F200.
+          G02 X10.005 Y0. I-10. J0. F400.
+          G00 Z35.
+          M05
+          G91 G28 Z0.
+          G90
+          M30
+          %
+          EOF
+          if "$CERT" --mode mill3 /tmp/m25_degen_arc.nc > /tmp/m25.out 2>&1; then
+            cat /tmp/m25.out
+            echo "ERROR: degenerate near-zero-chord arc was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m25.out
+          grep -q "DEGENERATE_FULL_CIRCLE_ARC" /tmp/m25.out
+
+          # 26. Multi-setup lathe work-offset switch G54 -> G55 after cutting without M00 flip stop
+          cat <<'EOF' > /tmp/m26_lathe_flip.nc
+          %
+          O1026
+          G21 G40 G99 G18
+          G54
+          G00 X160. Z50.
+          T0101
+          G50 S2500
+          G96 S180 M03
+          G00 X49. Z2.
+          G01 X-1. F0.22
+          G00 X160. Z50.
+          M05
+          G55
+          M30
+          %
+          EOF
+          if "$CERT" --mode lathe /tmp/m26_lathe_flip.nc > /tmp/m26.out 2>&1; then
+            cat /tmp/m26.out
+            echo "ERROR: lathe setup switch without M00 flip stop was not rejected!"
+            exit 1
+          fi
+          cat /tmp/m26.out
+          grep -q "MISSING_SETUP_FLIP_STOP" /tmp/m26.out
+
+          echo "All 26 crash-mutation rejections verified across lathe, mill3, mill5, and millturn."

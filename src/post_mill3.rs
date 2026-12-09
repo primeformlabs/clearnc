@@ -313,7 +313,7 @@ pub(crate) fn emit_mill_tool_referencing_summary(
         let ttype = mv.meta["tool_type"].as_str().unwrap_or("");
         if matches!(
             ttype,
-            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill"
+            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill" | "thread_mill"
         ) || cm != "cam"
         {
             let comp_lbl = match cm {
@@ -369,7 +369,7 @@ fn emit_safe_home(lines: &mut Vec<String>, style: SafeHomeStyle, cancel_siemens_
 }
 
 /// Build a canonical ISO canned drill/peck cycle signature for grouping consecutive holes
-/// (e.g. `apply bolt_circle`) into a single modal `G98 G81/G82/G83 ... G80` block.
+/// (e.g. `apply bolt_circle`) into a single modal `G98`/`G99 G81/G82/G83 ... G80` block.
 fn build_iso_drill_cycle_sig(
     mv: &Move,
     is_okuma: bool,
@@ -377,6 +377,8 @@ fn build_iso_drill_cycle_sig(
 ) -> Option<String> {
     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+    let ret_code = if use_g99 { "G99" } else { "G98" };
     let z_bot = mv.z?;
     let f = mv.feed.unwrap_or(300.0);
     match mv.kind.as_str() {
@@ -386,7 +388,7 @@ fn build_iso_drill_cycle_sig(
                 .map(|d| format_cycle_dwell_p(dialect, d))
                 .unwrap_or_default();
             Some(format!(
-                "{}:G81:Z{}:R{}:RET{}:P{p}:F{}",
+                "{}:{ret_code}:G81:Z{}:R{}:RET{}:P{p}:F{}",
                 if is_okuma { "OK" } else { "ISO" },
                 fmt_num(z_bot),
                 fmt_num(r_plane),
@@ -396,8 +398,9 @@ fn build_iso_drill_cycle_sig(
         }
         "cycle_peck" => {
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
+            let peck_gcode = crate::cycle_opt::peck_mode_from_move(mv).iso_gcode();
             Some(format!(
-                "{}:G83:Z{}:R{}:RET{}:Q{}:F{}",
+                "{}:{ret_code}:{peck_gcode}:Z{}:R{}:RET{}:Q{}:F{}",
                 if is_okuma { "OK" } else { "ISO" },
                 fmt_num(z_bot),
                 fmt_num(r_plane),
@@ -436,6 +439,14 @@ pub(crate) fn siemens_drill_cycle(
     active_rpm: i64,
 ) -> Option<(String, Option<f64>, f64)> {
     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
+    let rtp = if mv.meta["next_hop_obstructed"].as_bool() == Some(true) {
+        mv.meta["retract_z_mm"]
+            .as_f64()
+            .unwrap_or(r_plane)
+            .max(r_plane)
+    } else {
+        r_plane
+    };
     let z_top = mv.meta["depth_mm"]
         .as_f64()
         .map(|d| z_bot + d)
@@ -447,25 +458,26 @@ pub(crate) fn siemens_drill_cycle(
             let f = mv.feed.unwrap_or(300.0);
             let cmd = format!(
                 "CYCLE81({}, {}, {}, {}, )",
-                fmt_num(r_plane),
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
             );
-            Some((cmd, Some(f), r_plane))
+            Some((cmd, Some(f), rtp))
         }
         "cycle_peck" => {
             let f = mv.feed.unwrap_or(300.0);
             let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
+            let vari = crate::cycle_opt::peck_mode_from_move(mv).siemens_cycle83_vari();
             let cmd = format!(
-                "CYCLE83({}, {}, {}, {}, , , {}, 0., 0., 0., 1., 1)",
-                fmt_num(r_plane),
+                "CYCLE83({}, {}, {}, {}, , , {}, 0., 0., 0., 1., {vari})",
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
                 fmt_num(peck),
             );
-            Some((cmd, Some(f), r_plane))
+            Some((cmd, Some(f), rtp))
         }
         "cycle_tap" => {
             let rpm = mv.spindle_rpm.map(|r| r.round() as i64).unwrap_or(active_rpm);
@@ -474,13 +486,13 @@ pub(crate) fn siemens_drill_cycle(
                 .unwrap_or_else(|| mv.feed.unwrap_or(rpm as f64) / (rpm.max(1) as f64));
             let cmd = format!(
                 "CYCLE84({}, {}, {}, {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
-                fmt_num(r_plane),
+                fmt_num(rtp),
                 fmt_num(z_top),
                 fmt_num(sdis),
                 fmt_num(z_bot),
                 fmt_num(pitch),
             );
-            Some((cmd, None, r_plane))
+            Some((cmd, None, rtp))
         }
         _ => None,
     }
@@ -552,8 +564,6 @@ pub fn post_mill3_with_options(
     let emit_g52 = machine.options.emit_g52_reset;
     let machine_prestage = machine.options.prestage_next_tool;
     let prestage_next = machine_prestage || opts.prestage_next_tool;
-    let smooth_on = machine.options.smoothing_on.as_deref();
-    let smooth_off = machine.options.smoothing_off.as_deref();
     let tsc_on = machine.options.tsc_on_mcode.as_deref();
     let tsc_off = machine.options.tsc_off_mcode.as_deref();
     let rigid_tap_style = machine.options.rigid_tap_style;
@@ -616,6 +626,14 @@ pub fn post_mill3_with_options(
             }
             lines.push("G17 G40 G90 G71 G94 G64".into());
             lines.push(work_offset.clone());
+            if let Some([sx, sy, sz]) = g52_shift {
+                lines.push(format!(
+                    "TRANS X{} Y{} Z{} ; LOCAL WORK SHIFT",
+                    fmt_num(sx),
+                    fmt_num(sy),
+                    fmt_num(sz)
+                ));
+            }
             lines.push("CYCLE832() ; ENSURE HSC SMOOTHING OFF".into());
         } else if is_okuma {
             lines.push(format!(
@@ -747,7 +765,7 @@ pub fn post_mill3_with_options(
         let mut cur_step: Option<(usize, String, usize, usize, Vec<String>)> = None;
         let mut active_rpm: i64 = 800;
         let mut modal = Mill3ModalState::default();
-        let mut smoothing_active = false;
+        let mut active_smoothing: Option<crate::cycle_opt::SmoothingCommands> = None;
         let mut active_mcall: Option<String> = None;
         let mut mcall_consumed_next_cycle = false;
         let mut active_iso_cycle: Option<(String, f64)> = None;
@@ -846,7 +864,12 @@ pub fn post_mill3_with_options(
             {
                 mcall_consumed_next_cycle = false;
                 let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
-                modal.z = Some(fmt_num(r_plane));
+                let rtp = if mv.meta["next_hop_obstructed"].as_bool() == Some(true) {
+                    mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane).max(r_plane)
+                } else {
+                    r_plane
+                };
+                modal.z = Some(fmt_num(rtp));
                 z_at_home = false;
                 continue;
             }
@@ -908,6 +931,15 @@ pub fn post_mill3_with_options(
                 modal.reset();
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(if is_siemens {
+                    format!("; AUTO: {}", comment(&body))
+                } else {
+                    format!("(AUTO: {})", comment(&body))
+                });
+            }
+
             // Siemens native MCALL hole grouping: arm MCALL CYCLE81/83/84 before the hole XY rapid
             if emit_siemens_native
                 && mv.kind == "rapid"
@@ -928,11 +960,8 @@ pub fn post_mill3_with_options(
                                     lines.push("MCALL".into());
                                     modal.reset();
                                 }
-                                if smoothing_active {
-                                    if let Some(off) = smooth_off {
-                                        lines.push(off.into());
-                                    }
-                                    smoothing_active = false;
+                                if let Some(prev_sm) = active_smoothing.take() {
+                                    lines.push(prev_sm.off_cmd);
                                 }
                                 if let Some(f) = req_feed {
                                     let fs = fmt_num(f);
@@ -975,11 +1004,8 @@ pub fn post_mill3_with_options(
 
             match mv.kind.as_str() {
                 "tool_change" => {
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     if tsc_active {
                         if let Some(off_m) = tsc_off {
@@ -1164,11 +1190,8 @@ pub fn post_mill3_with_options(
                     lines.push(format_dwell(machine.dialect, secs));
                 }
                 "pause" => {
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     if tsc_active {
                         if let Some(off_m) = tsc_off {
@@ -1532,11 +1555,8 @@ pub fn post_mill3_with_options(
                     modal.reset();
                 }
                 "probe" => {
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     let cycle = mv.meta["probe_cycle"].as_str().unwrap_or("visual");
                     let wo_num = mv.meta["work_offset_num"].as_u64().unwrap_or(55);
@@ -1804,11 +1824,8 @@ pub fn post_mill3_with_options(
                     modal.reset();
                 }
                 "check_tool" => {
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     let tn = mv.meta["tool_name"].as_str().or(mv.tool_name.as_deref()).unwrap_or("TOOL");
                     let mode = mv.meta["mode"].as_str().unwrap_or("breakage");
@@ -1849,11 +1866,8 @@ pub fn post_mill3_with_options(
                     modal.reset();
                 }
                 "optional_stop" => {
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     let reason = mv.meta["reason"].as_str().unwrap_or("OPERATOR TOOL CHECK");
                     emit_safe_home(&mut lines, safe_home_style, is_siemens);
@@ -1862,6 +1876,34 @@ pub fn post_mill3_with_options(
                     if is_siemens && has_active_tool {
                         lines.push("D1".into());
                     }
+                    modal.reset();
+                }
+                "inprocess_probe" => {
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
+                    }
+                    crate::inprocess_probe::emit_inprocess_probe_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        &slot_map,
+                        active_slot,
+                        has_active_tool,
+                        &mut pending_g43_h,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
+                    modal.reset();
+                }
+                "inprocess_probe_end" => {
+                    crate::inprocess_probe::emit_inprocess_probe_end_gcode(
+                        mv,
+                        machine.dialect,
+                        safe_home_style,
+                        has_active_tool,
+                        &mut z_at_home,
+                        &mut lines,
+                    );
                     modal.reset();
                 }
                 "g69_cancel" => {
@@ -1996,16 +2038,22 @@ pub fn post_mill3_with_options(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
-                    if let Some(on) = smooth_on {
-                        if !smoothing_active
-                            && matches!(
-                                mv.op_kind.as_str(),
-                                "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "surface_finish"
-                            )
-                        {
-                            lines.push(on.into());
-                            smoothing_active = true;
+                    let desired_sm = crate::cycle_opt::desired_smoothing_for_move(mv, &machine);
+                    match (&active_smoothing, desired_sm) {
+                        (Some(_), None) => {
+                            if let Some(prev_sm) = active_smoothing.take() {
+                                lines.push(prev_sm.off_cmd);
+                            }
                         }
+                        (None, Some(cmd)) => {
+                            lines.push(cmd.on_cmd.clone());
+                            active_smoothing = Some(cmd);
+                        }
+                        (Some(cur), Some(cmd)) if cur.on_cmd != cmd.on_cmd => {
+                            lines.push(cmd.on_cmd.clone());
+                            active_smoothing = Some(cmd);
+                        }
+                        _ => {}
                     }
                     let crc_cmd = mv.meta["crc"].as_str();
                     let force_crc_xy = crc_cmd.is_some();
@@ -2067,6 +2115,23 @@ pub fn post_mill3_with_options(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
+                    let desired_sm = crate::cycle_opt::desired_smoothing_for_move(mv, &machine);
+                    match (&active_smoothing, desired_sm) {
+                        (Some(_), None) => {
+                            if let Some(prev_sm) = active_smoothing.take() {
+                                lines.push(prev_sm.off_cmd);
+                            }
+                        }
+                        (None, Some(cmd)) => {
+                            lines.push(cmd.on_cmd.clone());
+                            active_smoothing = Some(cmd);
+                        }
+                        (Some(cur), Some(cmd)) if cur.on_cmd != cmd.on_cmd => {
+                            lines.push(cmd.on_cmd.clone());
+                            active_smoothing = Some(cmd);
+                        }
+                        _ => {}
+                    }
                     let is_cw = (mv.kind == "arc_cw") ^ flip_arcs;
                     let code_num = if is_cw { 2u8 } else { 3u8 };
                     let code = if code_num == 2 { "G02" } else { "G03" };
@@ -2077,8 +2142,10 @@ pub fn post_mill3_with_options(
                     let x_changed = fx.as_ref().is_some_and(|s| modal.x.as_deref() != Some(s.as_str()));
                     let y_changed = fy.as_ref().is_some_and(|s| modal.y.as_deref() != Some(s.as_str()));
                     let z_changed = fz.as_ref().is_some_and(|s| modal.z.as_deref() != Some(s.as_str()));
-                    // On full 360-deg planar circles with unchanged X/Y/Z, emit X/Y explicitly
-                    let force_xy = !x_changed && !y_changed && !z_changed;
+                    // On full 360-deg planar circles (or explicit helical thread turns), emit X/Y explicitly
+                    let force_xy = !x_changed
+                        && !y_changed
+                        && (!z_changed || mv.meta["force_xy"].as_bool() == Some(true));
                     if let Some(s) = fx {
                         if x_changed || force_xy {
                             w.push(format!("X{s}"));
@@ -2116,11 +2183,8 @@ pub fn post_mill3_with_options(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     if emit_siemens_native {
                         if let Some((cycle_sig, req_feed, r_plane)) =
@@ -2141,6 +2205,9 @@ pub fn post_mill3_with_options(
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z };
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" };
                     let z_bot = mv.z.unwrap_or(-5.0);
                     let f = mv.feed.unwrap_or(300.0);
                     let dwell = mv.meta["dwell_seconds"].as_f64().filter(|&d| d > 0.0);
@@ -2148,7 +2215,7 @@ pub fn post_mill3_with_options(
                     let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
                     if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
                         if is_okuma {
-                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            lines.push(format!("G71 Z{}", fmt_num(cycle_ret_z)));
                             let gcode = if dwell.is_some() { "G82" } else { "G81" };
                             let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
                             lines.push(format!(
@@ -2161,16 +2228,16 @@ pub fn post_mill3_with_options(
                             let gcode = if dwell.is_some() { "G82" } else { "G81" };
                             let p_str = dwell.map(|d| format!(" {}", format_cycle_dwell_p(machine.dialect, d))).unwrap_or_default();
                             lines.push(format!(
-                                "G98 {gcode} X{gx} Y{gy} Z{} R{}{p_str} F{}",
+                                "{ret_gcode} {gcode} X{gx} Y{gy} Z{} R{}{p_str} F{}",
                                 fmt_num(z_bot),
                                 fmt_num(r_plane),
                                 fmt_num(f)
                             ));
                         }
-                        active_iso_cycle = Some((sig, retract_z));
+                        active_iso_cycle = Some((sig, cycle_ret_z));
                         modal.x = Some(gx);
                         modal.y = Some(gy);
-                        modal.z = Some(fmt_num(retract_z));
+                        modal.z = Some(fmt_num(cycle_ret_z));
                         modal.f = Some(fmt_num(f));
                         z_at_home = false;
                     } else {
@@ -2190,11 +2257,8 @@ pub fn post_mill3_with_options(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     if emit_siemens_native {
                         if let Some((cycle_sig, req_feed, r_plane)) =
@@ -2216,16 +2280,20 @@ pub fn post_mill3_with_options(
                     }
                     let r_plane = mv.meta["r_plane_mm"].as_f64().unwrap_or(2.0);
                     let retract_z = mv.meta["retract_z_mm"].as_f64().unwrap_or(r_plane);
+                    let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+                    let cycle_ret_z = if use_g99 { r_plane } else { retract_z };
+                    let ret_gcode = if use_g99 { "G99" } else { "G98" };
                     let z_bot = mv.z.unwrap_or(-10.0);
                     let peck = mv.meta["peck_mm"].as_f64().unwrap_or(3.0).max(0.5);
                     let f = mv.feed.unwrap_or(300.0);
                     let gx = mv.x.map(fmt_num).or_else(|| modal.x.clone()).unwrap_or_else(|| "0.".into());
                     let gy = mv.y.map(fmt_num).or_else(|| modal.y.clone()).unwrap_or_else(|| "0.".into());
+                    let peck_gcode = crate::cycle_opt::peck_mode_from_move(mv).iso_gcode();
                     if let Some(sig) = build_iso_drill_cycle_sig(mv, is_okuma, machine.dialect) {
                         if is_okuma {
-                            lines.push(format!("G71 Z{}", fmt_num(retract_z)));
+                            lines.push(format!("G71 Z{}", fmt_num(cycle_ret_z)));
                             lines.push(format!(
-                                "G83 X{gx} Y{gy} Z{} R{} Q{} F{} M53",
+                                "{peck_gcode} X{gx} Y{gy} Z{} R{} Q{} F{} M53",
                                 fmt_num(z_bot),
                                 fmt_num(r_plane),
                                 fmt_num(peck),
@@ -2233,17 +2301,17 @@ pub fn post_mill3_with_options(
                             ));
                         } else {
                             lines.push(format!(
-                                "G98 G83 X{gx} Y{gy} Z{} R{} Q{} F{}",
+                                "{ret_gcode} {peck_gcode} X{gx} Y{gy} Z{} R{} Q{} F{}",
                                 fmt_num(z_bot),
                                 fmt_num(r_plane),
                                 fmt_num(peck),
                                 fmt_num(f)
                             ));
                         }
-                        active_iso_cycle = Some((sig, retract_z));
+                        active_iso_cycle = Some((sig, cycle_ret_z));
                         modal.x = Some(gx);
                         modal.y = Some(gy);
-                        modal.z = Some(fmt_num(retract_z));
+                        modal.z = Some(fmt_num(cycle_ret_z));
                         modal.f = Some(fmt_num(f));
                         z_at_home = false;
                     } else {
@@ -2274,11 +2342,8 @@ pub fn post_mill3_with_options(
                         spindle_running = true;
                         spindle_needs_restart = false;
                     }
-                    if smoothing_active {
-                        if let Some(off) = smooth_off {
-                            lines.push(off.into());
-                        }
-                        smoothing_active = false;
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
                     }
                     if emit_siemens_native || rigid_tap_style == RigidTapStyle::SiemensCycle84 {
                         if let Some((cycle_sig, _, r_plane)) = build_siemens_mcall(mv, active_rpm) {
@@ -2389,10 +2454,8 @@ pub fn post_mill3_with_options(
             });
         }
 
-        if smoothing_active {
-            if let Some(off) = smooth_off {
-                lines.push(off.into());
-            }
+        if let Some(prev_sm) = active_smoothing.take() {
+            lines.push(prev_sm.off_cmd);
         }
         if tsc_active {
             if let Some(off_m) = tsc_off {
@@ -2419,6 +2482,9 @@ pub fn post_mill3_with_options(
         }
         if cancels_g52 {
             lines.push("G52 X0. Y0. Z0.".into());
+        }
+        if is_siemens && g52_shift.is_some() {
+            lines.push("TRANS ; CANCEL LOCAL WORK SHIFT".into());
         }
         for hook in &machine.hooks.program_footer_lines {
             lines.push(hook.clone());

@@ -1791,7 +1791,7 @@ pub fn apply_cad5_event(solid: &CsgSolid, ev: &Cad5Event) -> CsgSolid {
             tip_angle_deg,
         } => {
             // Skip redundant tap cylinder (pilot drill already cut the exact hole bore!)
-            if hole_kind == "tap" {
+            if matches!(hole_kind.as_str(), "tap" | "thread_mill") {
                 return solid.clone();
             }
             let tag = if matches!(hole_kind.as_str(), "spot" | "countersink") {

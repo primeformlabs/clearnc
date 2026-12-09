@@ -1,0 +1,15 @@
+{
+  "name": "clearnc-node-team",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Node.js 22+ self-hostable ClearNC Studio Team Workspace server (Microsoft Entra ID SSO + SQLite + WebSocket live sync)",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "DEV_AUTH=true node src/server.mjs",
+    "test": "node --test test/node-team.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

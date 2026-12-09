@@ -162,7 +162,8 @@ fn sus304_narrow_slot_enters_at_exact_center_uses_trochoidal_peel_scales_concave
         );
     }
 
-    // 5. Process Health must evaluate closed pocket at peak 100% engagement (elevated deflection)
+    // 5. Process Health recognizes the narrow SUS304 slot uses 25% D trochoidal peeling
+    // (cutting radial deflection ~4x vs 100% full-width slotting)
     let health = res.process_health.as_ref().expect("process_health missing");
     let pocket_h = health
         .ops
@@ -170,8 +171,8 @@ fn sus304_narrow_slot_enters_at_exact_center_uses_trochoidal_peel_scales_concave
         .find(|o| o.op_kind == "pocket")
         .expect("pocket health op");
     assert!(
-        pocket_h.deflection_um > 10.0,
-        "expected meaningful deflection for 4.5xD Ø4mm SUS304 pocket at peak engagement, got {} µm",
+        pocket_h.deflection_um > 2.0 && pocket_h.deflection_um < 10.0,
+        "expected trochoidal 25% D peeling deflection (~4.6 µm) for Ø4mm SUS304 narrow slot, got {} µm",
         pocket_h.deflection_um
     );
 }
@@ -383,6 +384,106 @@ setup "Op 1" (axis: +Z) {
         cert["status"],
         json!("certified"),
         "Issue #32 program must have certified status: {cert}"
+    );
+}
+
+#[test]
+fn hem_trochoidal_6mm_full_flute_slot_and_post_pocket_finish_pass_with_zero_warnings() {
+    let src = r#"clearnc v1
+program "HEM_Trochoidal_6mm_SUS304" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (125mm, 104mm, 16mm) }
+tools {
+  tool drill_85 { pocket: 8, type: twist_drill,   dia: 8.5mm, max_depth: 20mm, depth_ref: full_dia, material: hss_co }
+  tool em_6     { pocket: 5, type: flat_end_mill, dia: 6mm,   flutes: 4, flute_len: 14mm, reach: 16mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+}
+contour left_slot { rect center: (-45mm, 0mm), size: (9.10mm, 80mm), corner_rad: 4.55mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 7.5mm, jaw_top_z: -8.5mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 3mm, cut_direction: climb }
+
+  step "Drill pilot" {
+    drill { tool: drill_85, at: [(-45mm, 0mm)], z_top: -0.5mm, depth: 12.3mm, depth_ref: full_dia, peck: 1.7mm, speed: 390 rpm, feed: 42 mm/min, coolant: flood }
+  }
+
+  step "Full-flute 10% D HEM rough & 0.25mm finish" {
+    pocket         { tool: em_6, boundary: left_slot, z_top: -0.5mm, z_bottom: -13.0mm, step_down: 12.5mm, step_over: 10%, entry: helix(dia: 2.0mm, ramp: 2deg), leave_wall: 0.25mm, comp_mode: cam,  speed: 3300 rpm, feed: 450 mm/min, coolant: flood }
+    profile_inside { tool: em_6, contour:  left_slot, z_top: -0.5mm, z_bottom: -13.0mm, step_down: 12.5mm,                                                         comp_mode: wear, lead_in: arc(rad: 0.8mm), speed: 3400 rpm, feed: 360 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(res.ok, "HEM compile failed:\n{}", res.validation.format_human());
+    let warns: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .collect();
+    assert!(
+        warns.is_empty(),
+        "True 10% D HEM trochoidal pocket + 0.25mm post-pocket finish must have 0 warnings, got: {warns:?}"
+    );
+    let gv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification missing");
+    assert!(
+        gv.ok && gv.sim_collisions_total == 0 && gv.part_gouges_total == 0,
+        "HEM program verification failed: {:?}",
+        gv.issues
+    );
+
+    // Process Health must allow full-flute step_down on low-ae HEM & finish skim
+    let health = res.process_health.as_ref().expect("process_health missing");
+    let pocket_h = health.ops.iter().find(|o| o.op_kind == "pocket").expect("pocket health");
+    let finish_h = health.ops.iter().find(|o| o.op_kind == "profile_inside").expect("finish health");
+    assert_eq!(
+        pocket_h.doc.as_ref().unwrap().status,
+        "optimal",
+        "10% D HEM pocket step_down=12.5mm on 14mm flute should be optimal, got {:?}",
+        pocket_h.doc
+    );
+    assert_eq!(
+        finish_h.doc.as_ref().unwrap().status,
+        "optimal",
+        "0.25mm post-pocket finish step_down=12.5mm on 14mm flute should be optimal, got {:?}",
+        finish_h.doc
+    );
+
+    // Negative check: virgin profile_inside (no prior pocket) at step_down=10.5mm into solid SUS304 MUST still warn!
+    let virgin_src = src.replace(
+        "pocket         { tool: em_6, boundary: left_slot, z_top: -0.5mm, z_bottom: -13.0mm, step_down: 12.5mm, step_over: 10%, entry: helix(dia: 2.0mm, ramp: 2deg), leave_wall: 0.25mm, comp_mode: cam,  speed: 3300 rpm, feed: 450 mm/min, coolant: flood }\n",
+        "",
+    );
+    let virgin_res = compile_program_full(
+        &virgin_src,
+        Some("mitsubishi_m80"),
+        None,
+        None,
+        Some(false),
+        Some("standard"),
+    );
+    assert!(
+        virgin_res
+            .validation
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "mill_coupled_load_excessive"),
+        "Virgin full-depth profile_inside into solid SUS304 without prior pocket MUST still emit mill_coupled_load_excessive"
     );
 }
 

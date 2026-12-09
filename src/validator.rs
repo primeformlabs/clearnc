@@ -24,15 +24,15 @@ const LATHE_OPS: &[&str] = &[
 const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap",
+    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
+    "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
 ];
 
 const MILL5_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap",
+    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
     "sampled_5axis",
@@ -57,7 +57,7 @@ const KNOWN_TOOL_TYPES: &[&str] = &[
     "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
     "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
     "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
-    "countersink", "rigid_tap", "tap", "reamer", "bore_head", "touch_probe", "bar_stop",
+    "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head", "touch_probe", "bar_stop",
 ];
 
 const KNOWN_CHUCK_TYPES: &[&str] = &[
@@ -92,7 +92,7 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 const TOOL_ALLOWED_KEYS: &[&str] = &[
     "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
-    "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads",
+    "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pitch_range", "tip_offset",
     "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
@@ -128,7 +128,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "face" | "back_face" => Some(&["tool", "from_z", "to_z", "doc", "depth_of_cut", "speed", "feed", "coolant"]),
         "turn_rough" | "bore_rough" => Some(&[
             "tool", "profile", "doc", "depth_of_cut", "leave_dia", "leave_x", "leave_z",
-            "speed", "feed", "coolant",
+            "cleanup_pass", "speed", "feed", "coolant",
         ]),
         "turn_finish" | "bore_finish" => Some(&["tool", "profile", "comp_mode", "speed", "feed", "coolant"]),
         "groove" => Some(&[
@@ -153,25 +153,31 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
         "dwell" => Some(&["seconds", "dwell"]),
         "center_drill" | "spot_drill" | "countersink" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "ream" | "bore" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "tap" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "speed", "feed", "coolant",
+            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
+            "datum_tag", "datum_tags",
+        ]),
+        "thread_mill" => Some(&[
+            "tool", "at", "spec", "z_top", "z_bottom", "depth", "side", "hand", "direction",
+            "passes", "spring_pass", "comp_mode", "order", "speed", "feed", "coolant",
             "datum_tag", "datum_tags",
         ]),
         "face_mill" => Some(&[
-            "tool", "from_z", "to_z", "step_down", "step_over", "speed", "feed", "coolant",
+            "tool", "from_z", "to_z", "step_down", "step_over", "pattern", "speed", "feed", "coolant",
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "step_over", "entry", "leave_wall", "leave_floor", "plunge_feed",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "step_down", "step_over", "strategy", "micro_lift", "max_engagement", "chip_thinning",
+            "entry", "leave_wall", "leave_floor", "plunge_feed",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "rest_pocket" => Some(&[
             "tool", "from_tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
@@ -181,12 +187,14 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "profile_outside" => Some(&[
             "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "entry", "helix_ramp",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "profile_inside" => Some(&[
             "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
-            "comp_mode", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "entry", "helix_ramp",
+            "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "slot" => Some(&[
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
@@ -221,6 +229,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "bar_stop" => Some(&["tool", "z", "dia", "pause_note", "feed"]),
         "check_tool" => Some(&["tool", "mode", "tol", "manual_note"]),
+        "probe_adjust" => Some(crate::inprocess_probe::PROBE_ADJUST_KEYS),
         _ => None,
     }
 }
@@ -255,6 +264,7 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "ream" => Some(&["reamer"]),
         "bore" => Some(&["bore_head", "flat_end_mill", "id_bore"]),
         "tap" => Some(&["rigid_tap", "tap"]),
+        "thread_mill" => Some(&["thread_mill"]),
         "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
         "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough" => {
             Some(&["flat_end_mill", "ball_end_mill", "bull_nose_end_mill"])
@@ -267,7 +277,7 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
             "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
             "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
             "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
-            "countersink", "rigid_tap", "tap", "reamer", "bore_head",
+            "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head",
         ]),
         _ => None,
     }
@@ -388,6 +398,27 @@ pub fn validate_program_for_machine(
     let m_ref = resolved_machine.as_ref();
 
     validate_blocks_and_tools(prog, m_ref, report);
+
+    // Okuma OSP-M has no G52-style local shift that ClearNC posts, so a mill datum shift would be
+    // dropped from the program. Say so here instead of failing later as a G-code mismatch.
+    if prog.flavor == "mill_3axis" && m_ref.is_some_and(|m| m.dialect == crate::machines::ControllerDialect::OkumaOsp) {
+        for setup in &prog.setups {
+            if setup.datum.contains_key("g52_shift") || setup.datum.contains_key("shift") {
+                report.add_error(
+                    "CNC-GC07",
+                    "local_shift_unsupported_dialect",
+                    format!(
+                        "Setup '{}' declares a datum shift (G52), which the Okuma OSP-M post cannot emit.",
+                        setup.title
+                    ),
+                    Some(setup.span),
+                    Some(&setup.title),
+                    None,
+                    Some("Put the shift into the setup's work offset (G15 H<n>) instead of `g52_shift`."),
+                );
+            }
+        }
+    }
 
     if prog.flavor == "lathe" {
         validate_lathe(prog, m_ref, report);
@@ -1181,7 +1212,7 @@ pub(crate) fn program_uses_mill_referencing(prog: &ExpandedProgram) -> bool {
         }
         for st in &setup.steps {
             for op in &st.ops {
-                if op.kind == "check_tool" {
+                if op.kind == "check_tool" || op.kind == "probe_adjust" {
                     return true;
                 }
                 if prog.flavor == "mill_5axis" && op.kind == "locate_datum" {
@@ -1287,6 +1318,12 @@ pub(crate) fn infer_lathe_flip_length(
     prev_setup: &ExpandedSetup,
     cur_setup: &ExpandedSetup,
 ) -> Option<f64> {
+    infer_lathe_flip_length_declared(prog, prev_setup, cur_setup)
+        .or_else(|| lathe_flip_length_fallback(prog, prev_setup, cur_setup))
+}
+
+/// Facing allowance (`from_z - to_z`) of the setup's `face` ops, taken off a carried length.
+fn lathe_flip_face_allowance(cur_setup: &ExpandedSetup) -> f64 {
     let mut op2_face_from: Option<f64> = None;
     let mut op2_face_to: Option<f64> = None;
     for step in &cur_setup.steps {
@@ -1301,10 +1338,21 @@ pub(crate) fn infer_lathe_flip_length(
             }
         }
     }
-    let op2_face_alw = match (op2_face_from, op2_face_to) {
+    match (op2_face_from, op2_face_to) {
         (Some(f), Some(t)) if f > t => f - t,
         _ => 0.0,
-    };
+    }
+}
+
+/// The flip length from what the program states: `part_length`, the previous setup's `part_off`,
+/// or this setup's jaw face and grip. `None` when only a guess is left, so a caller that tracks
+/// the carried part (the simulator) can use that before [`lathe_flip_length_fallback`].
+pub(crate) fn infer_lathe_flip_length_declared(
+    prog: &ExpandedProgram,
+    prev_setup: &ExpandedSetup,
+    cur_setup: &ExpandedSetup,
+) -> Option<f64> {
+    let op2_face_alw = lathe_flip_face_allowance(cur_setup);
 
     // 1. Explicit part_length if declared on workholding or stock
     if let Some(pl) = q_val(cur_setup.workholding.get("part_length"), &[Dimension::Length])
@@ -1343,6 +1391,17 @@ pub(crate) fn infer_lathe_flip_length(
         }
     }
 
+    None
+}
+
+/// Last-resort flip length when nothing declares it: the stock length, the previous setup's
+/// workholding envelope, or the bar stick-out.
+pub(crate) fn lathe_flip_length_fallback(
+    prog: &ExpandedProgram,
+    prev_setup: &ExpandedSetup,
+    cur_setup: &ExpandedSetup,
+) -> Option<f64> {
+    let op2_face_alw = lathe_flip_face_allowance(cur_setup);
     // 4. Fallback when no part_off or Op 2 workholding length: declared stock length, prev workholding, or stick_out
     if let Some(sl) = q_val(prog.stock.get("length"), &[Dimension::Length]) {
         if sl > 1e-3 {
@@ -2898,9 +2957,61 @@ fn validate_common_op(
         ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("slow_feed_below", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
+        ("micro_lift", &[Dimension::Length][..], SignRule::NonNeg),
+        ("max_engagement", &[Dimension::Angle, Dimension::Percent][..], SignRule::Positive),
     ] {
         if let Some(v) = op.fields.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
+        }
+    }
+    if let Some(sv) = op.fields.get("strategy") {
+        if let Err(bad) = crate::adaptive_mill::parse_pocket_strategy(Some(sv)) {
+            report.add_error(
+                "CNC-U12",
+                "invalid_pocket_strategy",
+                format!(
+                    "Operation '{}' has unknown strategy '{bad}'. Expected 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'.",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Set strategy to 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'."),
+            );
+        }
+    }
+    if op.kind == "face_mill" {
+        if let Some(pv) = op.fields.get("pattern") {
+            let ok_pat = pv
+                .as_str()
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "zigzag" | "one_way"));
+            if !ok_pat {
+                let bad = pv.as_str().unwrap_or("<non-string>");
+                report.add_error(
+                    "CNC-U12",
+                    "invalid_face_mill_pattern",
+                    format!(
+                        "Operation 'face_mill' has unknown pattern '{bad}'. Expected 'zigzag' or 'one_way'."
+                    ),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Set `pattern: zigzag` (default bidirectional) or `pattern: one_way` (unidirectional climb)."),
+                );
+            }
+        }
+    }
+    if let Some(ct) = op.fields.get("chip_thinning") {
+        if ct.as_bool().is_none() {
+            report.add_error(
+                "CNC-U12",
+                "invalid_chip_thinning",
+                format!("Operation '{}' field 'chip_thinning' must be a boolean (true or false).", op.kind),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Set `chip_thinning: true` or `chip_thinning: false`."),
+            );
         }
     }
 
@@ -3040,7 +3151,7 @@ fn validate_common_op(
     // 8. Required parameters (Bug #19) — reject missing values rather than silently machining hardcoded defaults
     let is_hole_op = matches!(
         op.kind.as_str(),
-        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
     );
     if is_hole_op {
         let has_depth = op.fields.contains_key("depth") || op.fields.contains_key("z_bottom");
@@ -3718,10 +3829,13 @@ fn validate_lathe_cut_deflection(
     if steady_rest || candidates.is_empty() {
         return;
     }
+    // The tailstock centre sits in the front face (Z0), not at the last station cut: a single
+    // groove or thread station would otherwise be treated as sitting on the centre (no deflection).
     let total_span = candidates
         .iter()
         .map(|&(z, _, _)| (z - jaw_z).max(0.0))
-        .fold(0.0_f64, f64::max);
+        .fold(0.0_f64, f64::max)
+        .max((0.0 - jaw_z).max(0.0));
 
     let mut worst: Option<(f64, turning_geom::BeamDeflectionResult)> = None;
     for &(z_mm, live_od, bore_mm) in candidates {
@@ -3735,10 +3849,9 @@ fn validate_lathe_cut_deflection(
         let mut res = if tailstock_active && total_span > 1e-3 {
             // Fixed-pinned beam (fixed at chuck jaws, pinned at tailstock live center):
             // points right on the live center (u -> 1) are directly supported (zero deflection);
-            // peak compliance occurs near mid-span (u ≈ 0.586, S_max ≈ 0.0493).
+            // peak compliance occurs near mid-span (u ≈ 0.586).
             let u = (overhang / total_span).clamp(0.0, 1.0);
-            let s_u = (u.powi(3) * (1.0 - u).powi(2) * (3.0 + u)) / 4.0;
-            let pos_scale = (s_u / 0.0493).clamp(0.0, 1.0);
+            let pos_scale = turning_geom::tailstock_compliance_scale(u);
             // Use the full between-centers span for L/D at unsupported mid-span stations,
             // scaled by local compliance so a short thin nose pinned on the live center doesn't
             // masquerade as a uniform thin wire along the entire bar.
@@ -4203,12 +4316,24 @@ fn validate_turning_cutting_load(
         }
     }
     if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
-        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+        // Compare in mm/rev so `feed: 300 mm/min` is still checked against `max_feed: 0.25 mm/rev`.
+        let to_mm_rev = |q: &crate::units::Quantity| match q.dimension {
+            Dimension::FeedPerRev => Some(q.value),
+            Dimension::FeedPerMin => eff_rpm.filter(|&r| r > 1.0).map(|r| q.value / r),
+            _ => None,
+        };
+        let (f, mf) = if fq.dimension == mfq.dimension {
+            (Some(fq.value), Some(mfq.value))
+        } else {
+            (to_mm_rev(&fq), to_mm_rev(&mfq))
+        };
+        if let Some((f, mf)) = f.zip(mf).filter(|(f, mf)| *f > *mf + 1e-6) {
+            let conv = if fq.dimension == mfq.dimension { String::new() } else { format!(" ≈ {f:.3} mm/rev vs {mf:.3} mm/rev") };
             report.add_error(
                 "CNC-L16",
                 "lathe_tool_max_feed_exceeded",
                 format!(
-                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}){conv}.",
                     op.kind
                 ),
                 Some(op.span),
@@ -4439,6 +4564,7 @@ fn validate_turning_cutting_load(
 #[allow(clippy::too_many_arguments)]
 fn validate_milling_cutting_load(
     op: &ExpandedOp,
+    setup: &ExpandedSetup,
     prog: &ExpandedProgram,
     tool_name: &str,
     tool: &HashMap<String, EvalVal>,
@@ -4449,7 +4575,7 @@ fn validate_milling_cutting_load(
 ) {
     if matches!(
         op.kind.as_str(),
-        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "raw_toolpath" | "sampled_5axis"
+        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
     ) {
         return;
     }
@@ -4534,12 +4660,28 @@ fn validate_milling_cutting_load(
         }
     }
     if let (Some(fq), Some(mfq)) = (feed, tool_max_feed) {
-        if fq.dimension == mfq.dimension && fq.value > mfq.value + 1e-6 {
+        // Compare in mm/min so `feed: 1500 mm/min` is still checked against `max_feed: 0.15 mm/rev`.
+        let to_mm_min = |q: &crate::units::Quantity| {
+            let rpm = eff_rpm.filter(|&r| r > 1.0);
+            match q.dimension {
+                Dimension::FeedPerMin => Some(q.value),
+                Dimension::FeedPerRev => rpm.map(|r| q.value * r),
+                Dimension::FeedPerTooth => rpm.map(|r| q.value * r * flutes),
+                _ => None,
+            }
+        };
+        let (f, mf) = if fq.dimension == mfq.dimension {
+            (Some(fq.value), Some(mfq.value))
+        } else {
+            (to_mm_min(&fq), to_mm_min(&mfq))
+        };
+        if let Some((f, mf)) = f.zip(mf).filter(|(f, mf)| *f > *mf + 1e-6) {
+            let conv = if fq.dimension == mfq.dimension { String::new() } else { format!(" ≈ {f:.0} mm/min vs {mf:.0} mm/min") };
             report.add_error(
                 "CNC-M13",
                 "mill_tool_max_feed_exceeded",
                 format!(
-                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}).",
+                    "Operation '{}' feed ({fq}) exceeds tool '{tool_name}' rated max_feed ({mfq}){conv}.",
                     op.kind
                 ),
                 Some(op.span),
@@ -4778,6 +4920,8 @@ fn validate_milling_cutting_load(
         }
     }
 
+    let troch_peel_ae = crate::adaptive_mill::effective_pocket_ae_mm(prog, Some(setup), op, tdia);
+    let prior_inside_ae = crate::process_health::prior_internal_rough_ae_mm(prog, setup, op);
     let nominal_ae_v = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
         Some(q) if q.dimension == Dimension::Percent => tdia * (q.value / 100.0),
         Some(q) if q.dimension == Dimension::Length => q.value,
@@ -4786,13 +4930,16 @@ fn validate_milling_cutting_load(
         } else if op.kind == "profile_outside" {
             let (eff_ae, _) = crate::process_health::profile_outside_radial_engagement_mm(prog, op, tdia, Some(tool));
             eff_ae
+        } else if op.kind == "profile_inside" {
+            prior_inside_ae.unwrap_or(tdia * 0.45)
         } else {
             tdia * 0.45
         },
     };
-    // Closed pockets incur 100% full-width engagement on their opening pass unless trochoidally peeled.
+    // Closed pockets incur 100% full-width engagement on their opening pass EXCEPT narrow
+    // work-hardening slots automatically cleared with low-engagement trochoidal peeling.
     let ae_v = if op.kind == "pocket" {
-        tdia.max(nominal_ae_v)
+        troch_peel_ae.unwrap_or_else(|| tdia.max(nominal_ae_v))
     } else {
         nominal_ae_v
     };
@@ -4816,6 +4963,7 @@ fn validate_milling_cutting_load(
                 );
             } else if env.work_hardening
                 && matches!(op.kind.as_str(), "pocket" | "slot")
+                && ae_v > tdia * 0.22
                 && ld_ratio >= 3.5
                 && ap_v > tdia * 0.15
             {
@@ -5442,6 +5590,12 @@ fn validate_lathe(
                 }
             }),
         };
+        // A parted part re-chucked with a declared grip_len sits that deep in the jaws, so its jaw
+        // face is known without jaw_face_z. Without this every chuck-jaw check below was skipped.
+        let eff_jaw_face_z_opt = eff_jaw_face_z_opt.or(match (wp_mode, grip_len, carried_stick_out) {
+            (LatheWorkpieceMode::Parted, Some(_), Some(so)) => Some(-so),
+            _ => None,
+        });
         let stock_stick_out = carried_stick_out
             .or_else(|| q_val(prog.stock.get("stick_out"), &[Dimension::Length]))
             .or_else(|| q_val(prog.stock.get("length"), &[Dimension::Length]))
@@ -6305,6 +6459,12 @@ fn validate_lathe(
                                     let z_hi = a.z_mm.max(b.z_mm);
                                     let max_seg_id = a.dia_mm.max(b.dia_mm);
                                     if let Some((min_od, _)) = od_dia_range_on_z(turned_od_profile, z_lo, z_hi, stock_dia) {
+                                        // On hex bar the wall is thinnest at the flats, not the corners.
+                                        let min_od = if stock_spec.is_hex_bar && stock_spec.has_explicit_size {
+                                            min_od.min(stock_spec.across_flats_mm)
+                                        } else {
+                                            min_od
+                                        };
                                         if max_seg_id >= min_od - 1e-6 {
                                             report.add_error(
                                                 "CNC-L04",
@@ -7364,7 +7524,7 @@ fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> b
             }
             true
         }
-        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
             let pts = resolve_op_points(op, prog);
             !pts.is_empty() && pts.iter().all(|&(x, y)| x.hypot(y) <= 0.05)
         }
@@ -7479,7 +7639,17 @@ fn contour_xy_bbox(cont: &EvaluatedContour, tr: &crate::expander::Transform2D) -
             return Some((wcx - r, wcx + r, wcy - r, wcy + r));
         }
     }
-    None
+    // polygon, polyline, slot and start/line/arc contours
+    let poly = crate::geom2d::contour_to_polygon(cont)?;
+    let pts: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| tr.apply_xy(x, y)).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let x_min = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let x_max = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let y_min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let y_max = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    Some((x_min, x_max, y_min, y_max))
 }
 
 fn flip_bbox(b: &SetupPocketBBox, flip: &str) -> (f64, f64, f64, f64) {
@@ -7558,6 +7728,13 @@ fn validate_mill3(
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
         let s_title = setup.title.as_str();
         let resolved_ori = setup_orientations.get(setup_pos);
+        // Billet size as this setup sees it: a side setup's Z height is a side of the Op 1 block.
+        let stock_dims = stock_dims.map(|d| {
+            crate::motion::setup_local_extents(
+                resolved_ori.map_or(crate::motion::MAT3I_IDENTITY, |o| o.rot),
+                d,
+            )
+        });
         if setup.datum.is_empty() {
             report.add_error(
                 "CNC-M11",
@@ -7756,20 +7933,37 @@ fn validate_mill3(
         }
         // (round(x*100), round(y*100)) -> (dia_mm, depth_mm, tip_angle_deg)
         let mut drilled_holes: HashMap<(i64, i64), (f64, f64, f64)> = HashMap::new();
+        // (round(x*100), round(y*100)) -> (dia_mm, depth_mm) for circularly pocketed pilot bores
+        let mut circular_pockets: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
         // (round(x*100), round(y*100)) -> (spot_dia_at_top_mm, spot_angle_deg, spot_depth_mm, tool_name)
         let mut spotted_holes: HashMap<(i64, i64), (f64, f64, f64, String)> = HashMap::new();
-        // Pre-scan tapped holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
+        // boundary contour name -> list of prior roughing tool diameters in this setup
+        let mut roughed_boundaries: HashMap<String, Vec<f64>> = HashMap::new();
+        // Pre-scan tapped / internal thread-milled holes in this setup so intentional thread lead-in chamfers aren't falsely flagged
         let mut tapped_hole_major: HashMap<(i64, i64), f64> = HashMap::new();
         for st in &setup.steps {
             for o in &st.ops {
-                if o.kind == "tap" {
+                if o.kind == "tap" || o.kind == "thread_mill" {
+                    let is_outside_tm = o.kind == "thread_mill"
+                        && matches!(
+                            o.fields.get("side").and_then(EvalVal::as_str),
+                            Some("outside" | "od" | "external")
+                        );
+                    if is_outside_tm {
+                        continue;
+                    }
                     let t_nm = o.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
-                    let major = prog
-                        .tools
-                        .get(t_nm)
-                        .and_then(|tf| tf.get("spec").and_then(EvalVal::as_str))
-                        .and_then(parse_iso_metric)
-                        .map(|(d, _)| d)
+                    let major = o
+                        .fields
+                        .get("spec")
+                        .and_then(EvalVal::as_str)
+                        .or_else(|| {
+                            prog.tools
+                                .get(t_nm)
+                                .and_then(|tf| tf.get("spec").and_then(EvalVal::as_str))
+                        })
+                        .and_then(crate::thread_mill::parse_thread_mill_spec)
+                        .map(|s| s.major_dia_mm)
                         .or_else(|| {
                             prog.tools
                                 .get(t_nm)
@@ -7844,6 +8038,21 @@ fn validate_mill3(
 
                 if op.kind == "check_tool" {
                     validate_mill_check_tool_op(op, prog, s_title, st_title, report);
+                    continue;
+                }
+
+                if op.kind == "probe_adjust" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    crate::inprocess_probe::validate_probe_adjust_op(
+                        op,
+                        prog,
+                        setup,
+                        jaw_top_z,
+                        parallels_top_z,
+                        s_title,
+                        st_title,
+                        report,
+                    );
                     continue;
                 }
 
@@ -8279,9 +8488,27 @@ fn validate_mill3(
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_3axis", s_title, st_title, report);
-                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
-                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
+                if matches!(
+                    op.kind.as_str(),
+                    "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
+                ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
+                }
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                    if let Some(hr_val) = op.fields.get("helix_ramp") {
+                        if hr_val.as_bool().is_none() {
+                            report.add_error(
+                                "CNC-VAL",
+                                "invalid_helix_ramp",
+                                format!("{} field 'helix_ramp' must be a boolean (true or false).", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use `helix_ramp: true` or `helix_ramp: false`."),
+                            );
+                        }
+                    }
                 }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, jaw_top_z, parallels_top_z, s_title, st_title, report);
@@ -8292,6 +8519,21 @@ fn validate_mill3(
                 let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
                 let (mut cut_depth, eff_z_top, mut eff_z_bot, mut total_immersion) =
                     compute_op_depth_and_immersion(op, 10.0);
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                    crate::inprocess_probe::validate_inline_probe_on_op(
+                        op,
+                        prog,
+                        tool_name,
+                        tool,
+                        eff_z_top,
+                        eff_z_bot,
+                        jaw_top_z,
+                        parallels_top_z,
+                        s_title,
+                        st_title,
+                        report,
+                    );
+                }
                 if matches!(op.kind.as_str(), "sampled_surface" | "raw_toolpath") {
                     if let Some(op_rz) = q_val(op.fields.get("retract_z"), &[Dimension::Length]) {
                         for (cname, czone) in &active_clamps {
@@ -8405,6 +8647,22 @@ fn validate_mill3(
                 if op.kind == "pocket" {
                     let bname = op.fields.get("boundary").and_then(EvalVal::as_str).unwrap_or("");
                     if let Some(cont) = prog.contours.get(bname) {
+                        if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+                            if let Some((x0, x1, y0, y1)) = contour_xy_bbox(cont, &op.transform) {
+                                let cdia = ((x1 - x0).abs() + (y1 - y0).abs()) * 0.5;
+                                let ckey = (
+                                    (((x0 + x1) * 0.5) * 100.0).round() as i64,
+                                    (((y0 + y1) * 0.5) * 100.0).round() as i64,
+                                );
+                                circular_pockets
+                                    .entry(ckey)
+                                    .and_modify(|e| {
+                                        e.0 = e.0.max(cdia);
+                                        e.1 = e.1.max(cut_depth);
+                                    })
+                                    .or_insert((cdia, cut_depth));
+                            }
+                        }
                         if let Some((x_min, x_max, y_min, y_max)) = contour_xy_bbox(cont, &op.transform) {
                             let cur_bbox = SetupPocketBBox {
                                 name: bname.to_string(),
@@ -8571,16 +8829,22 @@ fn validate_mill3(
                         _ => None,
                     };
                     if let Some((feat_name, span)) = feature_span_opt {
+                        // These ops run the cutter along the feature wall, so a holder stage below
+                        // the top must fit inside the cutter radius (plus any wall stock left), not
+                        // just inside half the feature width.
+                        let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0).max(0.0);
+                        let wall_clearance = tool_dia_opt
+                            .map_or(span * 0.5, |td| (td * 0.5 + leave_wall).min(span * 0.5));
                         if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
                             &holder_stages,
                             total_immersion,
-                            span * 0.5,
+                            wall_clearance,
                         ) {
                             report.add_error(
                                 "CNC-M12",
                                 "mill_holder_clearance",
                                 format!(
-                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm; {:.2}mm radial interference).",
+                                    "Stepped tool holder collision: '{tool_name}' stage Ø{:.1}mm (at {:.1}mm from tip) immerses to {total_immersion:.2}mm inside {} '{feat_name}' (width {span:.1}mm) and reaches {:.2}mm into the wall the cutter runs along.",
                                     stage.dia_mm, stage.z_from_tip_mm, op.kind, pen
                                 ),
                                 Some(op.span),
@@ -8784,9 +9048,29 @@ fn validate_mill3(
                         .or_else(|| op.fields.get("contour"))
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
+                    let cur_tdia_opt = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
+                    if op.kind == "rest_pocket" && !op.fields.contains_key("from_tool") && !bname.is_empty() {
+                        let cur_d = cur_tdia_opt.unwrap_or(0.0);
+                        let has_prior_larger = roughed_boundaries
+                            .get(bname)
+                            .is_some_and(|dias| dias.iter().any(|&d| d > cur_d + 1e-4));
+                        if !has_prior_larger {
+                            report.add_error(
+                                "CNC-M10",
+                                "rest_pocket_missing_from_tool",
+                                format!(
+                                    "Operation 'rest_pocket' on '{bname}' omits 'from_tool' and has no preceding larger roughing tool on '{bname}' in this setup."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Specify `from_tool: <rougher>` explicitly or rough the boundary with a larger cutter first."),
+                            );
+                        }
+                    }
                     if let (Some(cont), Some(tdia)) = (
                         prog.contours.get(bname),
-                        q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                        cur_tdia_opt,
                     ) {
                         if let Some(min_span) = contour_min_span_mm(cont) {
                             if tdia >= min_span - 1e-6 {
@@ -8806,12 +9090,63 @@ fn validate_mill3(
                     validate_pocket_islands_clearance(op, prog, tool_name, tool, s_title, st_title, report);
                 }
 
+                if matches!(
+                    op.kind.as_str(),
+                    "pocket" | "rest_pocket" | "profile_inside" | "level_rough" | "slot"
+                ) {
+                    if let (Some(bname), Some(tdia)) = (
+                        op.fields
+                            .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
+                            .and_then(EvalVal::as_str),
+                        q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                    ) {
+                        roughed_boundaries
+                            .entry(bname.to_string())
+                            .or_default()
+                            .push(tdia);
+                    }
+                }
+
                 if op.kind == "slot" {
                     // Bug #20: Reject oversize slot cutter
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
 
-                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap") {
+                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill") {
+                    if let Some(ov) = op.fields.get("order") {
+                        let valid_order = ov.as_str().is_some_and(|s| {
+                            matches!(s.to_ascii_lowercase().as_str(), "auto" | "shortest" | "strict")
+                        });
+                        if !valid_order {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_hole_order",
+                                format!(
+                                    "Operation '{}' has unknown order '{}'. Expected 'auto' or 'strict'.",
+                                    op.kind,
+                                    ov.as_str().unwrap_or("<non-string>")
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'order: auto' (shortest-path routing) or 'order: strict' (preserve exact written order)."),
+                            );
+                        }
+                    }
+                    if op.kind == "drill" {
+                        if let Err(msg) = crate::cycle_opt::parse_peck_mode_val(op.fields.get("peck_mode")) {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_peck_mode",
+                                format!("Operation 'drill' has invalid peck_mode: {msg}"),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use 'peck_mode: chip_break' (G73) or 'peck_mode: full_retract' (G83), or omit for automatic selection."),
+                            );
+                        }
+                    }
                     let pts = resolve_op_points(op, prog);
                     for (px, py) in &pts {
                         for (cname, czone) in &active_clamps {
@@ -8951,6 +9286,21 @@ fn validate_mill3(
                                 })
                                 .or_insert((tdia, eff_tip_depth, tip_angle));
                         }
+                    } else if op.kind == "thread_mill" {
+                        crate::thread_mill::validate_thread_mill_op(
+                            op,
+                            prog,
+                            tool_name,
+                            tool,
+                            &pts,
+                            eff_z_top,
+                            cut_depth,
+                            &drilled_holes,
+                            &circular_pockets,
+                            s_title,
+                            st_title,
+                            report,
+                        );
                     } else if matches!(op.kind.as_str(), "tap" | "ream" | "bore") {
                         for (px, py) in pts {
                             let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
@@ -9756,6 +10106,21 @@ fn validate_mill5(
                     continue;
                 }
 
+                if op.kind == "probe_adjust" {
+                    validate_op_unknown_keys(op, s_title, st_title, report);
+                    crate::inprocess_probe::validate_probe_adjust_op(
+                        op,
+                        prog,
+                        setup,
+                        None,
+                        None,
+                        s_title,
+                        st_title,
+                        report,
+                    );
+                    continue;
+                }
+
                 if op.kind == "locate_datum" {
                     validate_op_unknown_keys(op, s_title, st_title, report);
                     let wp_key = op
@@ -10062,9 +10427,27 @@ fn validate_mill5(
                     continue;
                 };
                 validate_common_op(op, prog, tool_name, tool, "mill_5axis", s_title, st_title, report);
-                validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
-                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
+                validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
+                if matches!(
+                    op.kind.as_str(),
+                    "profile_outside" | "profile_inside" | "pocket" | "thread_mill"
+                ) {
                     validate_mill_comp_mode_op(op, tool, s_title, st_title, report);
+                }
+                if matches!(op.kind.as_str(), "profile_outside" | "profile_inside") {
+                    if let Some(hr_val) = op.fields.get("helix_ramp") {
+                        if hr_val.as_bool().is_none() {
+                            report.add_error(
+                                "CNC-VAL",
+                                "invalid_helix_ramp",
+                                format!("{} field 'helix_ramp' must be a boolean (true or false).", op.kind),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Use `helix_ramp: true` or `helix_ramp: false`."),
+                            );
+                        }
+                    }
                 }
                 if op.kind == "edge_break" {
                     validate_chamfer_clearance(op, prog, tool_name, tool, None, None, s_title, st_title, report);
@@ -11031,7 +11414,7 @@ fn validate_millturn(
                 if MILLTURN_TURN_OPS.contains(&op.kind.as_str()) {
                     validate_turning_cutting_load(op, prog, tool_name, tool, stock_dia, machine, s_title, st_title, report);
                 } else {
-                    validate_milling_cutting_load(op, prog, tool_name, tool, machine, s_title, st_title, report);
+                    validate_milling_cutting_load(op, setup, prog, tool_name, tool, machine, s_title, st_title, report);
                 }
 
                 // CNC-MT02: Turning CSS requires max_spindle; threading requires fixed RPM (G97)

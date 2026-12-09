@@ -1,0 +1,3418 @@
+//! 2D Constant-Engagement Adaptive Clearing, Open-Pocket Outside-In Entry,
+//! Floor Micro-Lift Return Chords, and Radial Chip-Thinning (RCT) Feed Optimization.
+//!
+//! Keeps all adaptive/HEM/open-pocket geometry and toolpath logic cleanly isolated
+//! from `compiler_mill3.rs`, `validator.rs`, `process_health.rs`, and `gouge_verify.rs`.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use serde_json::json;
+
+use crate::compiler_mill3::{
+    attach_cad_to_last_cut, build_concentric_pocket_paths, build_island_keepout, contour_paths,
+    contour_to_cad_json, emit_contour_path_moves_scaled, emit_crc_contour_pass, emit_helix_entry,
+    emit_path_ramp_entry, helix_spot, link_keeps_clear, parse_entry_strategy, parse_lead_arc_rad,
+    plain_polygon, point_clearance, point_inside_polygon, q_opt, q_or, r2,
+    tuple_xy, wall_loop_outside_island_refs, ContourPath2D, EntryStrategy, IslandKeepout2D,
+    PathSeg2D,
+};
+use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, ExpandedSetup, Transform2D};
+use crate::geom2d::{contour_is_pre_offset, contour_to_polygon, polygon_bounds};
+use crate::gouge_verify::signed_dist_contour;
+use crate::motion::{Mat3i, Move};
+use crate::units::Dimension;
+use crate::validator::{resolve_mill_comp_mode, MillCompMode};
+
+/// Default floor micro-lift (mm) on open-air return chords when adaptive/trochoidal is active.
+pub const DEFAULT_MICRO_LIFT_MM: f64 = 0.2;
+/// Maximum safe radial chip-thinning (RCT) feed multiplier.
+pub const MAX_RCT_FACTOR: f64 = 1.6;
+/// Tolerance (mm) for detecting that a pocket boundary reaches or crosses a stock X/Y face.
+const OPEN_FACE_TOL_MM: f64 = 0.25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PocketStrategy {
+    Auto,
+    Concentric,
+    Trochoidal,
+    Adaptive,
+    Hem,
+}
+
+impl PocketStrategy {
+    pub fn is_explicit_adaptive(self) -> bool {
+        matches!(self, Self::Adaptive | Self::Hem)
+    }
+
+    pub fn is_explicit_low_ae(self) -> bool {
+        matches!(self, Self::Adaptive | Self::Hem | Self::Trochoidal)
+    }
+}
+
+/// Parse optional `strategy` field on a `pocket` operation.
+pub fn parse_pocket_strategy(val: Option<&EvalVal>) -> Result<PocketStrategy, String> {
+    let Some(v) = val else {
+        return Ok(PocketStrategy::Auto);
+    };
+    let Some(s) = v.as_str() else {
+        return Err("non-string value".to_string());
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(PocketStrategy::Auto),
+        "concentric" => Ok(PocketStrategy::Concentric),
+        "trochoidal" => Ok(PocketStrategy::Trochoidal),
+        "adaptive" => Ok(PocketStrategy::Adaptive),
+        "hem" => Ok(PocketStrategy::Hem),
+        other => Err(other.to_string()),
+    }
+}
+
+/// Setup-space 2D stock X/Y bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct StockBox2D {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
+
+impl StockBox2D {
+    pub fn contains_pt(&self, p: (f64, f64), margin: f64) -> bool {
+        p.0 >= self.x_min - margin
+            && p.0 <= self.x_max + margin
+            && p.1 >= self.y_min - margin
+            && p.1 <= self.y_max + margin
+    }
+}
+
+/// Which stock X/Y faces a pocket boundary reaches or extends beyond.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenEdges {
+    pub neg_x: bool,
+    pub pos_x: bool,
+    pub neg_y: bool,
+    pub pos_y: bool,
+}
+
+impl OpenEdges {
+    pub fn any(self) -> bool {
+        self.neg_x || self.pos_x || self.neg_y || self.pos_y
+    }
+}
+
+/// Resolved adaptive/HEM pocket configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptivePocketConfig {
+    pub strategy: PocketStrategy,
+    pub effective_ae_mm: f64,
+    pub micro_lift_mm: f64,
+    pub chip_thinning: bool,
+    pub rct_factor: f64,
+    pub max_feed_mm_min: f64,
+    pub linear_cut_feed: f64,
+    pub reposition_feed: f64,
+    pub reentry_feed: f64,
+}
+
+/// Compute radial chip-thinning (RCT) feed multiplier when `ae < 0.5 * tdia`.
+///
+/// Exact formula: `1 / sqrt(1 - (1 - 2*ae/D)^2)`, safely capped at `<= 1.6x`.
+pub fn compute_rct_factor(ae_mm: f64, tdia: f64) -> f64 {
+    if tdia <= 1e-6 || ae_mm <= 1e-6 || ae_mm >= 0.5 * tdia {
+        return 1.0;
+    }
+    let u = 1.0 - (2.0 * ae_mm / tdia);
+    let sin_theta = (1.0 - u * u).max(1e-6).sqrt();
+    (1.0 / sin_theta).clamp(1.0, MAX_RCT_FACTOR)
+}
+
+/// Convert `max_engagement` (Angle or Percent) into maximum radial engagement `ae` in mm.
+pub fn max_engagement_to_ae_mm(val: Option<&EvalVal>, tdia: f64) -> Option<f64> {
+    let q = val?.as_qty()?;
+    if q.value <= 0.0 || tdia <= 0.1 {
+        return None;
+    }
+    match q.dimension {
+        Dimension::Percent => Some((tdia * q.value.clamp(2.0, 100.0) / 100.0).max(0.1)),
+        Dimension::Angle => {
+            let theta = q.value.clamp(5.0, 180.0).to_radians();
+            let ae = 0.5 * tdia * (1.0 - theta.cos());
+            Some(ae.max(0.1))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve setup-space 2D stock X/Y bounding box accounting for setup orientation and datum zeros.
+pub fn resolve_setup_stock_box_2d(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    setup_rot: Option<Mat3i>,
+) -> Option<StockBox2D> {
+    if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
+        if t.len() == 3 {
+            let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
+            let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
+            let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
+            let (sx, sy) = if let Some(rot) = setup_rot {
+                let raw = [raw_sx, raw_sy, raw_sz];
+                let mut dims = [raw_sx, raw_sy, raw_sz];
+                for k in 0..3 {
+                    for r in 0..3 {
+                        if rot[r][k] != 0 {
+                            dims[k] = raw[r];
+                            break;
+                        }
+                    }
+                }
+                (dims[0], dims[1])
+            } else {
+                let norm_flip = setup
+                    .workholding
+                    .get("flip")
+                    .and_then(EvalVal::as_str)
+                    .and_then(crate::motion::normalize_flip_mode);
+                match setup.orientation.as_str() {
+                    "+X" | "-X" => (raw_sz, raw_sy),
+                    "+Y" | "-Y" => (raw_sx, raw_sz),
+                    _ => {
+                        if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
+                            (raw_sy, raw_sx)
+                        } else {
+                            (raw_sx, raw_sy)
+                        }
+                    }
+                }
+            };
+            let x_zero = setup
+                .datum
+                .get("x_zero")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("stock_center")
+                .to_ascii_lowercase();
+            let y_zero = setup
+                .datum
+                .get("y_zero")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("stock_center")
+                .to_ascii_lowercase();
+            let (x_min, x_max) = match x_zero.as_str() {
+                "left_edge" | "left" | "min_x" => (0.0, sx),
+                "right_edge" | "right" | "max_x" => (-sx, 0.0),
+                _ => (-sx * 0.5, sx * 0.5),
+            };
+            let (y_min, y_max) = match y_zero.as_str() {
+                "front_edge" | "front" | "min_y" => (0.0, sy),
+                "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y" => (-sy, 0.0),
+                _ => (-sy * 0.5, sy * 0.5),
+            };
+            return Some(StockBox2D {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            });
+        }
+    }
+    if let Some(EvalVal::List(_)) = prog
+        .stock
+        .get("points")
+        .or_else(|| prog.stock.get("vertices"))
+    {
+        let verts = crate::geom2d::parse_eval_vertices(
+            prog.stock.get("points").or_else(|| prog.stock.get("vertices")),
+            prog.stock.get("bulges"),
+        );
+        let poly = crate::geom2d::tessellate_loop(&verts, crate::geom2d::DEFAULT_ARC_SEGS);
+        if let Some((x_min, x_max, y_min, y_max)) = polygon_bounds(&poly) {
+            return Some(StockBox2D {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            });
+        }
+    }
+    None
+}
+
+/// World-space bounding box of a contour under `tf`.
+fn contour_world_bounds(cont: &EvaluatedContour, tf: &Transform2D) -> Option<(f64, f64, f64, f64)> {
+    let poly = contour_to_polygon(cont)?;
+    if poly.is_empty() {
+        return None;
+    }
+    let wpts: Vec<(f64, f64)> = poly.into_iter().map(|(x, y)| tf.apply_xy(x, y)).collect();
+    polygon_bounds(&wpts)
+}
+
+/// Detect whether a pocket boundary extends to or past any stock X/Y face (open edge).
+pub fn detect_open_pocket(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    tdia: f64,
+    leave_w: f64,
+) -> OpenEdges {
+    let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, tf) else {
+        return OpenEdges::default();
+    };
+    // Pocket must overlap the stock in XY to be considered an open pocket on the stock
+    if bx1 <= stock.x_min + 0.5
+        || bx0 >= stock.x_max - 0.5
+        || by1 <= stock.y_min + 0.5
+        || by0 >= stock.y_max - 0.5
+    {
+        return OpenEdges::default();
+    }
+    let min_span = tdia + 2.0 * leave_w + 0.1;
+    let span_x = bx1 - bx0;
+    let span_y = by1 - by0;
+    let mut open = OpenEdges::default();
+    if bx0 <= stock.x_min + OPEN_FACE_TOL_MM && span_y >= min_span {
+        open.neg_x = true;
+    }
+    if bx1 >= stock.x_max - OPEN_FACE_TOL_MM && span_y >= min_span {
+        open.pos_x = true;
+    }
+    if by0 <= stock.y_min + OPEN_FACE_TOL_MM && span_x >= min_span {
+        open.neg_y = true;
+    }
+    if by1 >= stock.y_max - OPEN_FACE_TOL_MM && span_x >= min_span {
+        open.pos_y = true;
+    }
+    open
+}
+
+/// Build an open-extended signed-distance query for a pocket boundary.
+///
+/// Closed walls enforce full `signed_dist_contour(pt, cont, tf) >= keep`, while open edges
+/// that reach/cross a stock X/Y face are extended outward into open air so outside-in entry
+/// and sweep-off passes never falsely trigger wall-gouge violations — while closed walls
+/// adjacent to an open edge STILL strictly enforce wall clearance.
+pub fn open_pocket_signed_dist(
+    world_pt: (f64, f64),
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    open: OpenEdges,
+    tdia: f64,
+) -> Option<f64> {
+    if !open.any() {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
+    let ext = (tdia * 2.5 + 12.0).max(20.0);
+
+    // Fast exact analytic extension for axis-aligned `rect` contours without rotation
+    let is_axis_aligned = tf.b.abs() < 1e-6 && tf.c.abs() < 1e-6;
+    if is_axis_aligned && cont.items.len() == 1 && cont.items[0].kind == "rect" {
+        let it = &cont.items[0];
+        let ang = q_or(it.fields.get("angle"), 0.0);
+        if ang.abs() < 1e-6 {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((0.0, 0.0));
+            if w > 1e-6 && h > 1e-6 {
+                let p0 = tf.apply_xy(cx - w * 0.5, cy - h * 0.5);
+                let p1 = tf.apply_xy(cx + w * 0.5, cy + h * 0.5);
+                let mut rx0 = p0.0.min(p1.0);
+                let mut rx1 = p0.0.max(p1.0);
+                let mut ry0 = p0.1.min(p1.1);
+                let mut ry1 = p0.1.max(p1.1);
+                let cr = q_or(it.fields.get("corner_rad"), 0.0).clamp(0.0, (w.min(h) * 0.5) - 1e-6);
+                if open.neg_x {
+                    rx0 = rx0.min(stock.x_min) - ext;
+                }
+                if open.pos_x {
+                    rx1 = rx1.max(stock.x_max) + ext;
+                }
+                if open.neg_y {
+                    ry0 = ry0.min(stock.y_min) - ext;
+                }
+                if open.pos_y {
+                    ry1 = ry1.max(stock.y_max) + ext;
+                }
+                let ew = rx1 - rx0;
+                let eh = ry1 - ry0;
+                let ecx = 0.5 * (rx0 + rx1);
+                let ecy = 0.5 * (ry0 + ry1);
+                let qx = (world_pt.0 - ecx).abs() - (ew * 0.5 - cr);
+                let qy = (world_pt.1 - ecy).abs() - (eh * 0.5 - cr);
+                let out_d = qx.max(0.0).hypot(qy.max(0.0));
+                let in_d = qx.max(qy).min(0.0);
+                return Some(cr - (out_d + in_d));
+            }
+        }
+    }
+
+    // General contour (rounded rect, rotated rect, polygon, circle):
+    // Classify edges as open ONLY when BOTH endpoints lie on/beyond the same open stock face,
+    // and extrude ONLY open edges outward into open air so every closed or sloped wall edge
+    // remains 100% geometrically intact (never distorting diagonal walls).
+    let raw_poly = contour_to_polygon(cont)?;
+    let mut world_poly: Vec<(f64, f64)> = raw_poly
+        .into_iter()
+        .map(|(lx, ly)| tf.apply_xy(lx, ly))
+        .collect();
+    if world_poly.len() > 2 {
+        let first = world_poly[0];
+        if let Some(&last) = world_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                world_poly.pop();
+            }
+        }
+    }
+    let n = world_poly.len();
+    if n < 3 {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OpenFace {
+        None,
+        NegX,
+        PosX,
+        NegY,
+        PosY,
+    }
+
+    let mut edge_faces = Vec::with_capacity(n);
+    let mut any_open_edge = false;
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let face = if open.neg_x
+            && a.0 <= stock.x_min + OPEN_FACE_TOL_MM
+            && b.0 <= stock.x_min + OPEN_FACE_TOL_MM
+        {
+            OpenFace::NegX
+        } else if open.pos_x
+            && a.0 >= stock.x_max - OPEN_FACE_TOL_MM
+            && b.0 >= stock.x_max - OPEN_FACE_TOL_MM
+        {
+            OpenFace::PosX
+        } else if open.neg_y
+            && a.1 <= stock.y_min + OPEN_FACE_TOL_MM
+            && b.1 <= stock.y_min + OPEN_FACE_TOL_MM
+        {
+            OpenFace::NegY
+        } else if open.pos_y
+            && a.1 >= stock.y_max - OPEN_FACE_TOL_MM
+            && b.1 >= stock.y_max - OPEN_FACE_TOL_MM
+        {
+            OpenFace::PosY
+        } else {
+            OpenFace::None
+        };
+        if face != OpenFace::None {
+            any_open_edge = true;
+        }
+        edge_faces.push(face);
+    }
+    if !any_open_edge {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
+
+    let project_face = |p: (f64, f64), f: OpenFace| -> (f64, f64) {
+        match f {
+            OpenFace::NegX => (p.0.min(stock.x_min) - ext, p.1),
+            OpenFace::PosX => (p.0.max(stock.x_max) + ext, p.1),
+            OpenFace::NegY => (p.0, p.1.min(stock.y_min) - ext),
+            OpenFace::PosY => (p.0, p.1.max(stock.y_max) + ext),
+            OpenFace::None => p,
+        }
+    };
+
+    let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    let mut push_dedup = |p: (f64, f64)| {
+        if ext_poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6)
+        {
+            ext_poly.push(p);
+        }
+    };
+
+    for i in 0..n {
+        let v = world_poly[i];
+        let prev_f = edge_faces[(i + n - 1) % n];
+        let next_f = edge_faces[i];
+        match (prev_f, next_f) {
+            (OpenFace::None, OpenFace::None) => {
+                push_dedup(v);
+            }
+            (OpenFace::None, f) => {
+                // Closed edge ends at exact `v`, then steps outward into air on face `f`
+                push_dedup(v);
+                push_dedup(project_face(v, f));
+            }
+            (f, OpenFace::None) => {
+                // Open edge on face `f` returns to exact `v` where closed edge starts
+                push_dedup(project_face(v, f));
+                push_dedup(v);
+            }
+            (f1, f2) if f1 == f2 => {
+                push_dedup(project_face(v, f1));
+            }
+            (f1, f2) => {
+                let p1 = project_face(v, f1);
+                let corner = project_face(p1, f2);
+                // If orthogonal faces (e.g. NegY + PosX), collapse cleanly to extruded corner;
+                // if opposite faces on a degenerate sliver, emit both endpoints.
+                let is_opposite = matches!(
+                    (f1, f2),
+                    (OpenFace::NegX, OpenFace::PosX)
+                        | (OpenFace::PosX, OpenFace::NegX)
+                        | (OpenFace::NegY, OpenFace::PosY)
+                        | (OpenFace::PosY, OpenFace::NegY)
+                );
+                if is_opposite {
+                    push_dedup(p1);
+                    push_dedup(project_face(v, f2));
+                } else {
+                    push_dedup(corner);
+                }
+            }
+        }
+    }
+    if ext_poly.len() > 2 {
+        let first = ext_poly[0];
+        if let Some(&last) = ext_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                ext_poly.pop();
+            }
+        }
+    }
+    if ext_poly.len() < 3 {
+        return signed_dist_contour(world_pt, cont, tf);
+    }
+    Some(signed_dist_poly_world(world_pt, &ext_poly))
+}
+
+/// Shared pocket wall signed-distance helper for `gouge_verify.rs`.
+///
+/// For closed pockets, returns exact `signed_dist_contour`. For open pockets (boundary extending
+/// to or past a stock X/Y face), checks strict clearance against all CLOSED walls while allowing
+/// open-air entry/sweep-off across open stock edges.
+pub fn pocket_wall_signed_dist(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    op: &ExpandedOp,
+    world_pt: (f64, f64),
+    cont: &EvaluatedContour,
+    tdia: f64,
+) -> Option<f64> {
+    let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+    if let Some(stock) = resolve_setup_stock_box_2d(prog, setup, None) {
+        let open = detect_open_pocket(cont, &op.transform, stock, tdia, leave_w);
+        if open.any() {
+            return open_pocket_signed_dist(world_pt, cont, &op.transform, stock, open, tdia);
+        }
+    }
+    signed_dist_contour(world_pt, cont, &op.transform)
+}
+
+fn signed_dist_poly_world(p: (f64, f64), poly: &[(f64, f64)]) -> f64 {
+    let d = point_clearance(p, poly);
+    if point_inside_polygon(p, poly) {
+        d
+    } else {
+        -d
+    }
+}
+
+/// Narrow straight slot descriptor for fast center-out trochoidal peeling.
+#[derive(Debug, Clone, Copy)]
+struct TrochSlotSpec {
+    cx: f64,
+    cy: f64,
+    ux: f64,
+    uy: f64,
+    half_c: f64,
+    r_peel: f64,
+    det: f64,
+}
+
+fn detect_narrow_troch_slot(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    tdia: f64,
+    eff_inset: f64,
+) -> Option<TrochSlotSpec> {
+    let det = tf.a * tf.d - tf.b * tf.c;
+    if (det.abs() - 1.0).abs() >= 0.02 {
+        return None;
+    }
+    cont.items.iter().rev().find_map(|it| match it.kind.as_str() {
+        "rect" => {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((40.0, 40.0));
+            let (hx, hy) = (w * 0.5, h * 0.5);
+            let short_h = hx.min(hy);
+            let long_h = hx.max(hy);
+            let cr = q_or(it.fields.get("corner_rad"), 0.0).clamp(0.0, short_h);
+            let r_peel = short_h - eff_inset;
+            let half_c = (long_h - short_h).max(0.0);
+            if cr >= short_h * 0.85
+                && short_h * 2.0 <= tdia * 3.0
+                && long_h >= short_h * 2.0
+                && r_peel >= 0.4
+                && half_c > 0.5
+            {
+                let (ux, uy) = if hy >= hx { (0.0, 1.0) } else { (1.0, 0.0) };
+                Some(TrochSlotSpec {
+                    cx,
+                    cy,
+                    ux,
+                    uy,
+                    half_c,
+                    r_peel,
+                    det,
+                })
+            } else {
+                None
+            }
+        }
+        "polygon" => {
+            let p1 = tuple_xy(it.fields.get("from"))?;
+            let p2 = tuple_xy(it.fields.get("to"))?;
+            let width = q_opt(it.fields.get("width"))?;
+            let rad = width * 0.5;
+            let dx = p2.0 - p1.0;
+            let dy = p2.1 - p1.1;
+            let len = dx.hypot(dy);
+            let r_peel = rad - eff_inset;
+            if width <= tdia * 3.0 && len >= width && r_peel >= 0.4 && len > 1.0 {
+                Some(TrochSlotSpec {
+                    cx: (p1.0 + p2.0) * 0.5,
+                    cy: (p1.1 + p2.1) * 0.5,
+                    ux: dx / len,
+                    uy: dy / len,
+                    half_c: len * 0.5,
+                    r_peel,
+                    det,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Resolve raw programmed `step_over` in mm for a pocket operation.
+fn raw_step_over_mm(op: &ExpandedOp, tdia: f64, strategy: PocketStrategy) -> (f64, bool) {
+    match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => {
+            let min_pct = if strategy.is_explicit_low_ae() { 2.0 } else { 10.0 };
+            let pct = q.value.clamp(min_pct, 90.0);
+            ((tdia * pct / 100.0).max(0.1), true)
+        }
+        Some(q) if q.dimension == Dimension::Length => (q.value.max(0.1), true),
+        _ => {
+            let def_frac = if strategy.is_explicit_adaptive() {
+                0.15
+            } else if strategy == PocketStrategy::Trochoidal {
+                0.20
+            } else {
+                0.50
+            };
+            ((tdia * def_frac).max(0.1), false)
+        }
+    }
+}
+
+/// Determine whether a `pocket` uses low-engagement adaptive/trochoidal/open-pocket clearing,
+/// returning its true peak radial engagement `ae` (mm) for `validator.rs` and `process_health.rs`.
+///
+/// Returns `None` for classic closed concentric pockets (which incur 100% full-width opening).
+pub fn effective_pocket_ae_mm(
+    prog: &ExpandedProgram,
+    setup: Option<&ExpandedSetup>,
+    op: &ExpandedOp,
+    tdia: f64,
+) -> Option<f64> {
+    if op.kind != "pocket" || tdia <= 0.5 {
+        return None;
+    }
+    let strategy = parse_pocket_strategy(op.fields.get("strategy")).unwrap_or(PocketStrategy::Auto);
+    let (raw_ae, explicit_so) = raw_step_over_mm(op, tdia, strategy);
+    let max_eng_ae = max_engagement_to_ae_mm(op.fields.get("max_engagement"), tdia);
+    let capped_ae = match max_eng_ae {
+        Some(cap) => raw_ae.min(cap),
+        None => raw_ae,
+    };
+
+    // 1. Explicit `strategy: adaptive | hem | trochoidal` ALWAYS uses low-engagement peeling
+    if strategy.is_explicit_low_ae() {
+        let strat_cap = match strategy {
+            PocketStrategy::Hem | PocketStrategy::Trochoidal => tdia * 0.25,
+            PocketStrategy::Adaptive => {
+                if explicit_so {
+                    tdia * 0.35
+                } else {
+                    tdia * 0.20
+                }
+            }
+            _ => tdia * 0.50,
+        };
+        return Some(capped_ae.min(strat_cap).max(0.1));
+    }
+
+    if strategy == PocketStrategy::Concentric {
+        // Even with concentric, an open pocket enters from outside in open air (no 100% opening)
+        if let Some(st) = setup {
+            if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
+                if let Some(cont) = prog.contours.get(bname) {
+                    let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+                    if let Some(stock) = resolve_setup_stock_box_2d(prog, st, None) {
+                        if detect_open_pocket(cont, &op.transform, stock, tdia, leave_w).any() {
+                            return Some(capped_ae.max(0.1));
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // 2. `strategy: auto`:
+    let bname = op.fields.get("boundary").and_then(EvalVal::as_str)?;
+    let cont = prog.contours.get(bname)?;
+    let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+    let eff_inset = if contour_is_pre_offset(cont) {
+        0.0
+    } else {
+        tdia * 0.5 + leave_w
+    };
+
+    // 2a. Open pocket (extends to/past a stock X/Y face) enters from outside in open air
+    if let Some(st) = setup {
+        if let Some(stock) = resolve_setup_stock_box_2d(prog, st, None) {
+            if detect_open_pocket(cont, &op.transform, stock, tdia, leave_w).any() {
+                return Some(capped_ae.max(0.1));
+            }
+        }
+    }
+
+    let work_hardening = crate::turning_geom::material_cutting_envelope(&prog.material).work_hardening;
+    if !work_hardening {
+        return None;
+    }
+
+    // 2b. Automatic 2D adaptive clearing in work-hardening alloys when `step_over <= 20%` (or max_engagement <= 20% D)
+    if (explicit_so || max_eng_ae.is_some()) && capped_ae <= tdia * 0.20 + 1e-6 {
+        return Some(capped_ae.max(0.1));
+    }
+
+    // 2c. Automatic narrow-slot center-out trochoidal peeling in work-hardening alloys (no islands)
+    let has_islands = match op.fields.get("islands") {
+        Some(EvalVal::List(l)) => !l.is_empty(),
+        Some(_) => true,
+        None => false,
+    };
+    if !has_islands && detect_narrow_troch_slot(cont, &op.transform, tdia, eff_inset).is_some() {
+        return Some(capped_ae.min(tdia * 0.25).max(0.1));
+    }
+
+    None
+}
+
+/// Resolve maximum allowed cutting feed (mm/min) from tool/machine declarations.
+fn resolve_max_feed_mm_min(
+    prog: &ExpandedProgram,
+    tool: &HashMap<String, EvalVal>,
+    resolved_rpm: Option<f64>,
+) -> f64 {
+    let mut cap = 10000.0f64;
+    let flutes = q_or(tool.get("flutes"), 4.0).max(1.0);
+    let rpm = resolved_rpm.unwrap_or(4000.0).max(1.0);
+    if let Some(q) = tool.get("max_feed").and_then(EvalVal::as_qty) {
+        let mf = match q.dimension {
+            Dimension::FeedPerMin => q.value,
+            Dimension::FeedPerTooth => q.value * flutes * rpm,
+            Dimension::FeedPerRev => q.value * rpm,
+            _ => cap,
+        };
+        if mf > 10.0 {
+            cap = cap.min(mf);
+        }
+    }
+    if let Some(q) = prog.machine.get("max_feed").and_then(EvalVal::as_qty) {
+        if q.dimension == Dimension::FeedPerMin && q.value > 10.0 {
+            cap = cap.min(q.value);
+        }
+    }
+    cap
+}
+
+/// Build `AdaptivePocketConfig` for a pocket op, returning `None` if it should use classic concentric/raster.
+#[allow(clippy::too_many_arguments)]
+fn resolve_adaptive_config(
+    prog: &ExpandedProgram,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    tdia: f64,
+    nominal_feed: f64,
+    plunge_feed: f64,
+    resolved_rpm: Option<f64>,
+    work_hardening: bool,
+    is_open: bool,
+    is_narrow_slot: bool,
+) -> Option<AdaptivePocketConfig> {
+    let strategy = parse_pocket_strategy(op.fields.get("strategy")).unwrap_or(PocketStrategy::Auto);
+    let (raw_ae, explicit_so) = raw_step_over_mm(op, tdia, strategy);
+    let max_eng_ae = max_engagement_to_ae_mm(op.fields.get("max_engagement"), tdia);
+    let base_ae = match max_eng_ae {
+        Some(cap) => raw_ae.min(cap),
+        None => raw_ae,
+    };
+
+    let auto_low_ae_wh = strategy == PocketStrategy::Auto
+        && work_hardening
+        && (explicit_so || max_eng_ae.is_some())
+        && base_ae <= tdia * 0.20 + 1e-6;
+    let auto_narrow_slot = strategy == PocketStrategy::Auto && work_hardening && is_narrow_slot;
+    let activate = strategy.is_explicit_low_ae() || is_open || auto_low_ae_wh || auto_narrow_slot;
+    if !activate {
+        return None;
+    }
+
+    let effective_ae_mm = if strategy == PocketStrategy::Hem || strategy == PocketStrategy::Trochoidal {
+        base_ae.min(tdia * 0.25).max(0.1)
+    } else if strategy == PocketStrategy::Adaptive {
+        let cap = if explicit_so { tdia * 0.35 } else { tdia * 0.20 };
+        base_ae.min(cap).max(0.1)
+    } else if auto_narrow_slot && !is_open {
+        base_ae.min(tdia * 0.25).max(0.1)
+    } else {
+        base_ae.max(0.1)
+    };
+
+    // Floor micro-lift: default 0.2mm when adaptive/trochoidal/open peeling is active; 0mm disables.
+    let micro_lift_mm = match op.fields.get("micro_lift").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Length => q.value.max(0.0),
+        _ => DEFAULT_MICRO_LIFT_MM,
+    };
+
+    // Radial chip-thinning (RCT): default true on adaptive/hem or auto-adaptive <= 20% D;
+    // opt-in via `chip_thinning: true` on other modes; `chip_thinning: false` disables.
+    let default_rct = strategy.is_explicit_adaptive() || auto_low_ae_wh;
+    let chip_thinning = op
+        .fields
+        .get("chip_thinning")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(default_rct);
+
+    let rct_factor = if chip_thinning {
+        compute_rct_factor(effective_ae_mm, tdia)
+    } else {
+        1.0
+    };
+    let max_feed_mm_min = resolve_max_feed_mm_min(prog, tool, resolved_rpm);
+    let linear_cut_feed = (((nominal_feed * rct_factor).min(max_feed_mm_min)) * 10.0).round() / 10.0;
+    let reposition_feed = (((nominal_feed * 3.0)
+        .max(linear_cut_feed * 1.5)
+        .min(max_feed_mm_min)
+        .min(6000.0))
+        * 10.0)
+        .round()
+        / 10.0;
+    let reentry_feed = ((plunge_feed.max(nominal_feed).min(max_feed_mm_min).min(2500.0)) * 10.0).round() / 10.0;
+
+    Some(AdaptivePocketConfig {
+        strategy,
+        effective_ae_mm,
+        micro_lift_mm,
+        chip_thinning,
+        rct_factor,
+        max_feed_mm_min,
+        linear_cut_feed,
+        reposition_feed,
+        reentry_feed,
+    })
+}
+
+/// Emit a floor micro-lift return chord in open air from `from` to `to` at depth `z_next`.
+///
+/// - If `micro_lift_mm > 0.0`, lifts in Z by `micro_lift_mm` (using `G01`, never `G00` below
+///   clearance), repositions at high `reposition_feed`, and drops cleanly back to `z_next`.
+/// - If `micro_lift_mm == 0.0`, repositions directly at `z_next` at `reposition_feed`.
+#[allow(clippy::too_many_arguments)]
+fn emit_micro_lift_return(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    from: (f64, f64),
+    to: (f64, f64),
+    z_next: f64,
+    z_cap: f64,
+    cfg: &AdaptivePocketConfig,
+) {
+    let dist = (to.0 - from.0).hypot(to.1 - from.1);
+    if dist <= 1e-3 {
+        return;
+    }
+    if cfg.micro_lift_mm > 1e-4 {
+        let z_lift = (((z_next + cfg.micro_lift_mm).min(z_cap)) * 1000.0).round() / 1000.0;
+        let lift_feed = cfg.reposition_feed.min(3000.0);
+        let mut m_up = Move {
+            kind: "linear".into(),
+            z: Some(z_lift),
+            feed: Some(lift_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        };
+        m_up.meta = json!({ "micro_lift": true });
+        moves.push(m_up);
+
+        let mut m_xy = Move {
+            kind: "linear".into(),
+            x: Some(to.0),
+            y: Some(to.1),
+            z: Some(z_lift),
+            feed: Some(cfg.reposition_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        };
+        m_xy.meta = json!({ "micro_lift": true, "reposition_chord": true });
+        moves.push(m_xy);
+
+        let mut m_dn = Move {
+            kind: "linear".into(),
+            z: Some(z_next),
+            feed: Some(cfg.reentry_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        };
+        m_dn.meta = json!({ "micro_lift_reentry": true });
+        moves.push(m_dn);
+    } else {
+        moves.push(Move {
+            kind: "linear".into(),
+            x: Some(to.0),
+            y: Some(to.1),
+            z: Some(z_next),
+            feed: Some(cfg.reposition_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        });
+    }
+}
+
+/// Safe Z transfer above stock (`safe_link_z`) when a direct return chord would cross an island
+/// or concave wall.
+#[allow(clippy::too_many_arguments)]
+fn emit_safe_retract_transfer(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    to: (f64, f64),
+    z_cur: f64,
+    z_next: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    plunge_feed: f64,
+) {
+    moves.push(Move {
+        kind: "rapid".into(),
+        z: Some(safe_link_z),
+        ..base.clone()
+    });
+    moves.push(Move {
+        kind: "rapid".into(),
+        x: Some(to.0),
+        y: Some(to.1),
+        ..base.clone()
+    });
+    let z_app = crate::cycle_opt::live_z_cleared_approach(z_cur, clearance_z, safe_link_z);
+    if (safe_link_z - z_app).abs() > 0.05 {
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(z_app),
+            ..base.clone()
+        });
+    }
+    moves.push(Move {
+        kind: "linear".into(),
+        z: Some(z_next),
+        feed: Some(plunge_feed),
+        feed_mode: Some("mm_min".into()),
+        ..base.clone()
+    });
+}
+
+/// Inverse transform a world point back into contour-local coordinates.
+fn inv_tf(tf: &Transform2D, p: (f64, f64)) -> (f64, f64) {
+    let rx = p.0 - tf.tx;
+    let ry = p.1 - tf.ty;
+    let det = tf.a * tf.d - tf.b * tf.c;
+    if det.abs() < 1e-12 {
+        (rx, ry)
+    } else {
+        ((tf.d * rx - tf.b * ry) / det, (-tf.c * rx + tf.a * ry) / det)
+    }
+}
+
+/// Exact machinable tool-center region oracle (world space).
+struct PocketRegion<'a> {
+    cont: &'a EvaluatedContour,
+    tf: &'a Transform2D,
+    islands: &'a [&'a EvaluatedContour],
+    stock: Option<StockBox2D>,
+    open: OpenEdges,
+    tdia: f64,
+    keep: f64,
+}
+
+impl<'a> PocketRegion<'a> {
+    /// Clearance of a world-space tool-center point to all closed walls & islands (`>= 0` is valid).
+    fn clearance(&self, pt: (f64, f64)) -> f64 {
+        let wall_sd = if let Some(st) = self.stock.filter(|_| self.open.any()) {
+            open_pocket_signed_dist(pt, self.cont, self.tf, st, self.open, self.tdia)
+        } else {
+            signed_dist_contour(pt, self.cont, self.tf)
+        };
+        let mut clr = wall_sd.unwrap_or(-1e6) - self.keep;
+        for ic in self.islands {
+            if let Some(isd) = signed_dist_contour(pt, ic, self.tf) {
+                // Must stay outside island by at least `keep` (so `-isd - keep >= 0`)
+                clr = clr.min(-isd - self.keep);
+            }
+        }
+        clr
+    }
+
+    fn is_valid(&self, pt: (f64, f64)) -> bool {
+        self.clearance(pt) >= -1e-3
+    }
+
+    /// Verify every sample along segment `a -> b` stays strictly inside valid tool-center region.
+    fn segment_valid(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        let len = (b.0 - a.0).hypot(b.1 - a.1);
+        let steps = ((len / 0.5).ceil() as usize).clamp(4, 160);
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            if self.clearance(p) < -0.01 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Fast 2D in-process cleared-material bitmap for multi-lobe / island / open-pocket tracking.
+struct StockGrid {
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    /// `true` = uncut pocket stock still present at this cell.
+    material: Vec<bool>,
+}
+
+impl StockGrid {
+    fn new(region: &PocketRegion<'_>, x0: f64, x1: f64, y0: f64, y1: f64, ae_mm: f64) -> Self {
+        let w = (x1 - x0).max(1.0);
+        let h = (y1 - y0).max(1.0);
+        let target_cell = (ae_mm * 0.45).clamp(0.35, 0.85);
+        let max_dim = 180usize;
+        let cell = target_cell.max(w / max_dim as f64).max(h / max_dim as f64);
+        let nx = ((w / cell).ceil() as usize).clamp(4, max_dim);
+        let ny = ((h / cell).ceil() as usize).clamp(4, max_dim);
+        let mut material = vec![false; nx * ny];
+        for iy in 0..ny {
+            let cy = y0 + (iy as f64 + 0.5) * cell;
+            for ix in 0..nx {
+                let cx = x0 + (ix as f64 + 0.5) * cell;
+                // Only cells inside actual stock AND inside pocket boundary (outside islands) start as stock
+                if let Some(st) = region.stock {
+                    if !st.contains_pt((cx, cy), 0.05) {
+                        continue;
+                    }
+                }
+                let in_pocket = signed_dist_contour((cx, cy), region.cont, region.tf)
+                    .is_some_and(|sd| sd >= 0.0);
+                if !in_pocket {
+                    continue;
+                }
+                let in_island = region
+                    .islands
+                    .iter()
+                    .any(|ic| signed_dist_contour((cx, cy), ic, region.tf).is_some_and(|sd| sd > 0.0));
+                if !in_island {
+                    material[iy * nx + ix] = true;
+                }
+            }
+        }
+        Self {
+            x0,
+            y0,
+            cell,
+            nx,
+            ny,
+            material,
+        }
+    }
+
+    fn clear_disk(&mut self, c: (f64, f64), r: f64) {
+        let r_eff = r + self.cell * 0.35;
+        let r2 = r_eff * r_eff;
+        let ix0 = (((c.0 - r_eff - self.x0) / self.cell).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let ix1 = (((c.0 + r_eff - self.x0) / self.cell).ceil() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let iy0 = (((c.1 - r_eff - self.y0) / self.cell).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iy1 = (((c.1 + r_eff - self.y0) / self.cell).ceil() as isize).clamp(0, self.ny as isize - 1) as usize;
+        for iy in iy0..=iy1 {
+            let py = self.y0 + (iy as f64 + 0.5) * self.cell;
+            let dy2 = (py - c.1) * (py - c.1);
+            for ix in ix0..=ix1 {
+                let px = self.x0 + (ix as f64 + 0.5) * self.cell;
+                let dx = px - c.0;
+                if dx * dx + dy2 <= r2 {
+                    self.material[iy * self.nx + ix] = false;
+                }
+            }
+        }
+    }
+
+    fn clear_segment(&mut self, a: (f64, f64), b: (f64, f64), r: f64) {
+        let dist = (b.0 - a.0).hypot(b.1 - a.1);
+        let step = (r * 0.45).max(self.cell * 0.75).max(0.2);
+        let n = ((dist / step).ceil() as usize).max(1);
+        for k in 0..=n {
+            let t = (k as f64) / (n as f64);
+            self.clear_disk((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), r);
+        }
+    }
+
+    fn has_material_in_disk(&self, c: (f64, f64), r: f64) -> bool {
+        let r2 = r * r;
+        let ix0 = (((c.0 - r - self.x0) / self.cell).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let ix1 = (((c.0 + r - self.x0) / self.cell).ceil() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let iy0 = (((c.1 - r - self.y0) / self.cell).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let iy1 = (((c.1 + r - self.y0) / self.cell).ceil() as isize).clamp(0, self.ny as isize - 1) as usize;
+        for iy in iy0..=iy1 {
+            let py = self.y0 + (iy as f64 + 0.5) * self.cell;
+            let dy2 = (py - c.1) * (py - c.1);
+            for ix in ix0..=ix1 {
+                if !self.material[iy * self.nx + ix] {
+                    continue;
+                }
+                let px = self.x0 + (ix as f64 + 0.5) * self.cell;
+                let dx = px - c.0;
+                if dx * dx + dy2 <= r2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn segment_cuts_material(&self, a: (f64, f64), b: (f64, f64), r: f64) -> bool {
+        let dist = (b.0 - a.0).hypot(b.1 - a.1);
+        let step = (r * 0.6).max(self.cell).max(0.3);
+        let n = ((dist / step).ceil() as usize).max(1);
+        for k in 0..=n {
+            let t = (k as f64) / (n as f64);
+            if self.has_material_in_disk((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), r) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Find the roomiest valid tool-center point inside an uncut region (pole of inaccessibility).
+    fn find_best_uncut_entry(&self, region: &PocketRegion<'_>, tr: f64) -> Option<((f64, f64), f64)> {
+        let mut best: Option<((f64, f64), f64)> = None;
+        let stride = ((self.nx.max(self.ny)) / 36).max(1);
+        for iy in (0..self.ny).step_by(stride) {
+            let py = self.y0 + (iy as f64 + 0.5) * self.cell;
+            for ix in (0..self.nx).step_by(stride) {
+                if !self.material[iy * self.nx + ix] {
+                    continue;
+                }
+                let px = self.x0 + (ix as f64 + 0.5) * self.cell;
+                let clr = region.clearance((px, py));
+                if clr >= 0.05 && self.has_material_in_disk((px, py), tr * 0.9) {
+                    if best.is_none_or(|b| clr > b.1) {
+                        best = Some(((px, py), clr));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Emit a single 2D arc with combined RCT + concave-arc inverse-radius feed scaling.
+#[allow(clippy::too_many_arguments)]
+fn emit_scaled_arc(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    from: (f64, f64),
+    to: (f64, f64),
+    center: (f64, f64),
+    ccw: bool,
+    z_next: f64,
+    linear_cut_feed: f64,
+    tr: f64,
+    concave_ccw: bool,
+    max_feed: f64,
+) {
+    let r_path = (from.0 - center.0).hypot(from.1 - center.1);
+    let arc_feed = if ccw == concave_ccw && tr > 0.1 {
+        let scale = if r_path > 1e-4 {
+            (r_path / (r_path + tr)).clamp(0.25, 1.0)
+        } else {
+            0.25
+        };
+        if scale < 0.92 {
+            ((linear_cut_feed * scale).min(max_feed) * 10.0).round() / 10.0
+        } else {
+            linear_cut_feed
+        }
+    } else {
+        linear_cut_feed
+    };
+    moves.push(Move {
+        kind: if ccw { "arc_ccw".into() } else { "arc_cw".into() },
+        x: Some(to.0),
+        y: Some(to.1),
+        z: Some(z_next),
+        i: Some(center.0 - from.0),
+        j: Some(center.1 - from.1),
+        feed: Some(arc_feed),
+        feed_mode: Some("mm_min".into()),
+        ..base.clone()
+    });
+}
+
+/// Open a circular cavity around `entry_c` from `opened_r` up to `target_r` via concentric
+/// low-`ae` climb circles spaced by `<= ae_eff`. Returns final tool position.
+#[allow(clippy::too_many_arguments)]
+fn emit_spiral_circle_opening(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    entry_c: (f64, f64),
+    opened_r: f64,
+    target_r: f64,
+    z_next: f64,
+    tr: f64,
+    climb_ccw: bool,
+    cfg: &AdaptivePocketConfig,
+    grid: Option<&mut StockGrid>,
+) -> (f64, f64) {
+    let mut grid = grid;
+    let step = cfg.effective_ae_mm.max(0.15);
+    let mut cur_r = (opened_r + step).min(target_r);
+    let mut cur_pos = (entry_c.0 + opened_r, entry_c.1);
+    if target_r <= opened_r + 1e-3 {
+        if let Some(ref mut g) = grid {
+            g.clear_disk(entry_c, target_r + tr);
+        }
+        return cur_pos;
+    }
+    loop {
+        let p_pos = (entry_c.0 + cur_r, entry_c.1);
+        let p_neg = (entry_c.0 - cur_r, entry_c.1);
+        // Smooth radial step out at scaled concave feed
+        let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+        let r_feed = if r_scale < 0.92 {
+            ((cfg.linear_cut_feed * r_scale).min(cfg.max_feed_mm_min) * 10.0).round() / 10.0
+        } else {
+            cfg.linear_cut_feed
+        };
+        if (p_pos.0 - cur_pos.0).hypot(p_pos.1 - cur_pos.1) > 1e-4 {
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(p_pos.0),
+                y: Some(p_pos.1),
+                z: Some(z_next),
+                feed: Some(r_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+        }
+        emit_scaled_arc(
+            moves,
+            base,
+            p_pos,
+            p_neg,
+            entry_c,
+            climb_ccw,
+            z_next,
+            cfg.linear_cut_feed,
+            tr,
+            climb_ccw,
+            cfg.max_feed_mm_min,
+        );
+        emit_scaled_arc(
+            moves,
+            base,
+            p_neg,
+            p_pos,
+            entry_c,
+            climb_ccw,
+            z_next,
+            cfg.linear_cut_feed,
+            tr,
+            climb_ccw,
+            cfg.max_feed_mm_min,
+        );
+        cur_pos = p_pos;
+        if let Some(ref mut g) = grid {
+            g.clear_disk(entry_c, cur_r + tr);
+        }
+        if cur_r >= target_r - 1e-4 {
+            break;
+        }
+        cur_r = (cur_r + step).min(target_r);
+    }
+    cur_pos
+}
+
+/// Emit a closed offset ring WITH automatic **micro-trochoidal corner relief** at every sharp
+/// concave corner so cutter engagement angle never spikes to 90-180 deg.
+#[allow(clippy::too_many_arguments)]
+fn emit_ring_with_corner_relief(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    path: &ContourPath2D,
+    z_next: f64,
+    z_cap: f64,
+    tr: f64,
+    climb_ccw: bool,
+    cfg: &AdaptivePocketConfig,
+    region: &PocketRegion<'_>,
+) -> (f64, f64) {
+    let n = path.segs.len();
+    if n < 2 {
+        emit_contour_path_moves_scaled(
+            moves,
+            path,
+            z_next,
+            cfg.linear_cut_feed,
+            if tr > 0.1 { Some((tr, climb_ccw)) } else { None },
+            base,
+        );
+        return path.end();
+    }
+
+    // Collect start point of every segment
+    let mut seg_starts = Vec::with_capacity(n);
+    let mut pt = path.start;
+    for seg in &path.segs {
+        seg_starts.push(pt);
+        pt = match *seg {
+            PathSeg2D::Line { to } | PathSeg2D::Arc { to, .. } => to,
+        };
+    }
+
+    let ae = cfg.effective_ae_mm.max(0.15);
+    let mut cur = path.start;
+
+    for i in 0..n {
+        let seg = &path.segs[i];
+        let next_idx = (i + 1) % n;
+        let next_seg = &path.segs[next_idx];
+
+        match (seg, next_seg) {
+            // Two consecutive straight lines meeting at a sharp corner vertex `v`
+            (&PathSeg2D::Line { to: v }, &PathSeg2D::Line { to: b }) => {
+                let a = cur;
+                let d1x = v.0 - a.0;
+                let d1y = v.1 - a.1;
+                let len1 = d1x.hypot(d1y);
+                let d2x = b.0 - v.0;
+                let d2y = b.1 - v.1;
+                let len2 = d2x.hypot(d2y);
+                let mut did_relief = false;
+
+                if len1 > 0.4 && len2 > 0.4 {
+                    let u1 = (d1x / len1, d1y / len1);
+                    let u2 = (d2x / len2, d2y / len2);
+                    let cross = u1.0 * u2.1 - u1.1 * u2.0;
+                    let is_concave_turn = if climb_ccw { cross > 0.15 } else { cross < -0.15 };
+                    let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0);
+                    let beta = dot.acos(); // turn angle (PI/2 for 90 deg corner)
+                    if is_concave_turn && beta > 25.0_f64.to_radians() && beta < 170.0_f64.to_radians() {
+                        let sin_half_alpha = (0.5 * beta).cos().max(0.15);
+                        let tan_half_beta = (0.5 * beta).tan().max(0.15);
+                        let wedge_factor = (1.0 / sin_half_alpha) - 1.0;
+                        let d_corner = (tr + ae) * wedge_factor + ae;
+                        if d_corner > ae * 1.15 && wedge_factor > 0.05 {
+                            let max_trim = (len1 * 0.42).min(len2 * 0.42);
+                            let r_start = (d_corner / wedge_factor).min(max_trim / tan_half_beta);
+                            let actual_depth = r_start * wedge_factor;
+                            if r_start > 0.3 && actual_depth > ae * 0.75 {
+                                let n_bites = ((actual_depth / ae).ceil() as usize).clamp(2, 6);
+                                // Outward bisector pointing toward corner V
+                                let bx_raw = u1.0 - u2.0;
+                                let by_raw = u1.1 - u2.1;
+                                let blen = bx_raw.hypot(by_raw).max(1e-9);
+                                let bhat = (bx_raw / blen, by_raw / blen);
+
+                                // Emit progressive rounded corner-relief bites marching into corner V
+                                let mut all_valid = true;
+                                let mut bites: Vec<((f64, f64), (f64, f64), (f64, f64))> = Vec::new();
+                                for m in 1..n_bites {
+                                    let frac = 1.0 - (m as f64) / (n_bites as f64);
+                                    let r_m = r_start * frac;
+                                    if r_m < 0.15 {
+                                        continue;
+                                    }
+                                    let trim_m = r_m * tan_half_beta;
+                                    let t1 = (v.0 - u1.0 * trim_m, v.1 - u1.1 * trim_m);
+                                    let t2 = (v.0 + u2.0 * trim_m, v.1 + u2.1 * trim_m);
+                                    let ctr = (
+                                        v.0 - bhat.0 * (r_m / sin_half_alpha),
+                                        v.1 - bhat.1 * (r_m / sin_half_alpha),
+                                    );
+                                    let mid = (ctr.0 + bhat.0 * r_m, ctr.1 + bhat.1 * r_m);
+                                    if region.is_valid(t1) && region.is_valid(t2) && region.is_valid(mid) {
+                                        bites.push((t1, t2, ctr));
+                                    } else {
+                                        all_valid = false;
+                                        break;
+                                    }
+                                }
+                                if all_valid && !bites.is_empty() {
+                                    did_relief = true;
+                                    for &(t1, t2, ctr) in &bites {
+                                        if (t1.0 - cur.0).hypot(t1.1 - cur.1) > 1e-4 {
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                x: Some(t1.0),
+                                                y: Some(t1.1),
+                                                z: Some(z_next),
+                                                feed: Some(cfg.linear_cut_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                        }
+                                        // Smooth corner-relief peel arc
+                                        let mut pre_len = moves.len();
+                                        emit_scaled_arc(
+                                            moves,
+                                            base,
+                                            t1,
+                                            t2,
+                                            ctr,
+                                            climb_ccw,
+                                            z_next,
+                                            cfg.linear_cut_feed,
+                                            tr,
+                                            climb_ccw,
+                                            cfg.max_feed_mm_min,
+                                        );
+                                        if moves.len() > pre_len {
+                                            moves[pre_len].meta = json!({ "corner_relief": true });
+                                        }
+                                        let _ = &mut pre_len;
+                                        cur = t2;
+                                        // Micro-lift open-air return back toward incoming wall for deeper bite
+                                        let ret_pt = (
+                                            v.0 - u1.0 * (max_trim * 0.85).min((v.0 - t1.0).hypot(v.1 - t1.1) + 0.3),
+                                            v.1 - u1.1 * (max_trim * 0.85).min((v.0 - t1.0).hypot(v.1 - t1.1) + 0.3),
+                                        );
+                                        if region.segment_valid(cur, ret_pt) {
+                                            emit_micro_lift_return(moves, base, cur, ret_pt, z_next, z_cap, cfg);
+                                            cur = ret_pt;
+                                        } else {
+                                            emit_micro_lift_return(moves, base, cur, t1, z_next, z_cap, cfg);
+                                            cur = t1;
+                                        }
+                                    }
+                                    // Final bite right into the actual corner V
+                                    if (v.0 - cur.0).hypot(v.1 - cur.1) > 1e-4 {
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            x: Some(v.0),
+                                            y: Some(v.1),
+                                            z: Some(z_next),
+                                            feed: Some(cfg.linear_cut_feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
+                                        cur = v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !did_relief && (v.0 - cur.0).hypot(v.1 - cur.1) > 1e-4 {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(v.0),
+                        y: Some(v.1),
+                        z: Some(z_next),
+                        feed: Some(cfg.linear_cut_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    cur = v;
+                }
+            }
+            // Straight line followed by a tight concave corner fillet arc (e.g. rounded rect)
+            (&PathSeg2D::Line { to: arc_start }, &PathSeg2D::Arc { to: arc_end, center, ccw }) => {
+                let r_fillet = (arc_start.0 - center.0).hypot(arc_start.1 - center.1);
+                let is_tight_concave = ccw == climb_ccw && r_fillet < tr * 1.25 && r_fillet > 0.05;
+                let a = cur;
+                let d1x = arc_start.0 - a.0;
+                let d1y = arc_start.1 - a.1;
+                let len1 = d1x.hypot(d1y);
+
+                // Measure arc sweep angle
+                let a0 = (arc_start.1 - center.1).atan2(arc_start.0 - center.0);
+                let a1 = (arc_end.1 - center.1).atan2(arc_end.0 - center.0);
+                let mut sweep = a1 - a0;
+                if ccw {
+                    while sweep <= 0.0 {
+                        sweep += 2.0 * PI;
+                    }
+                } else {
+                    while sweep >= 0.0 {
+                        sweep -= 2.0 * PI;
+                    }
+                }
+                let beta = sweep.abs();
+
+                let mut did_relief = false;
+                if is_tight_concave && len1 > 0.5 && beta > 35.0_f64.to_radians() && beta < 150.0_f64.to_radians() {
+                    let sin_half_alpha = (0.5 * beta).cos().max(0.15);
+                    let wedge_factor = (1.0 / sin_half_alpha) - 1.0;
+                    let d_corner = (tr + ae - r_fillet).max(0.0) * wedge_factor + ae;
+                    if d_corner > ae * 1.25 {
+                        // Compute corner apex and outgoing tangent
+                        let u1 = (d1x / len1, d1y / len1);
+                        let tan_half = (0.5 * beta).tan().max(0.15);
+                        let v_sharp = (
+                            arc_start.0 + u1.0 * (r_fillet * tan_half),
+                            arc_start.1 + u1.1 * (r_fillet * tan_half),
+                        );
+                        let mid_ang = a0 + 0.5 * sweep;
+                        let bhat = (mid_ang.cos(), mid_ang.sin());
+                        let next_after = &path.segs[(next_idx + 1) % n];
+                        let len2 = match next_after {
+                            PathSeg2D::Line { to: p2 } => (p2.0 - arc_end.0).hypot(p2.1 - arc_end.1),
+                            _ => 0.0,
+                        };
+                        let max_extra = ((len1 * 0.4).min(len2 * 0.4)).max(0.0);
+                        let r_max = (r_fillet + d_corner / wedge_factor).min(r_fillet + max_extra / tan_half);
+                        let extra_depth = (r_max - r_fillet) * wedge_factor;
+                        if extra_depth > ae * 0.7 && r_max > r_fillet + 0.3 {
+                            let n_bites = ((extra_depth / ae).ceil() as usize).clamp(2, 5);
+                            let u2 = match next_after {
+                                PathSeg2D::Line { to: p2 } if len2 > 1e-4 => {
+                                    ((p2.0 - arc_end.0) / len2, (p2.1 - arc_end.1) / len2)
+                                }
+                                _ => (0.0, 0.0),
+                            };
+                            if u2.0.hypot(u2.1) > 0.5 {
+                                let mut bites = Vec::new();
+                                let mut all_ok = true;
+                                for m in 1..n_bites {
+                                    let frac = 1.0 - (m as f64) / (n_bites as f64);
+                                    let r_m = r_fillet + (r_max - r_fillet) * frac;
+                                    let trim_m = r_m * tan_half;
+                                    let t1 = (v_sharp.0 - u1.0 * trim_m, v_sharp.1 - u1.1 * trim_m);
+                                    let t2 = (v_sharp.0 + u2.0 * trim_m, v_sharp.1 + u2.1 * trim_m);
+                                    let ctr = (
+                                        v_sharp.0 - bhat.0 * (r_m / sin_half_alpha),
+                                        v_sharp.1 - bhat.1 * (r_m / sin_half_alpha),
+                                    );
+                                    let mid = (ctr.0 + bhat.0 * r_m, ctr.1 + bhat.1 * r_m);
+                                    if region.is_valid(t1) && region.is_valid(t2) && region.is_valid(mid) {
+                                        bites.push((t1, t2, ctr));
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                if all_ok && !bites.is_empty() {
+                                    did_relief = true;
+                                    for &(t1, t2, ctr) in &bites {
+                                        if (t1.0 - cur.0).hypot(t1.1 - cur.1) > 1e-4 {
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                x: Some(t1.0),
+                                                y: Some(t1.1),
+                                                z: Some(z_next),
+                                                feed: Some(cfg.linear_cut_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                        }
+                                        let pre_len = moves.len();
+                                        emit_scaled_arc(
+                                            moves,
+                                            base,
+                                            t1,
+                                            t2,
+                                            ctr,
+                                            ccw,
+                                            z_next,
+                                            cfg.linear_cut_feed,
+                                            tr,
+                                            climb_ccw,
+                                            cfg.max_feed_mm_min,
+                                        );
+                                        if moves.len() > pre_len {
+                                            moves[pre_len].meta = json!({ "corner_relief": true });
+                                        }
+                                        cur = t2;
+                                        emit_micro_lift_return(moves, base, cur, t1, z_next, z_cap, cfg);
+                                        cur = t1;
+                                    }
+                                    if (arc_start.0 - cur.0).hypot(arc_start.1 - cur.1) > 1e-4 {
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            x: Some(arc_start.0),
+                                            y: Some(arc_start.1),
+                                            z: Some(z_next),
+                                            feed: Some(cfg.linear_cut_feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
+                                        cur = arc_start;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !did_relief && (arc_start.0 - cur.0).hypot(arc_start.1 - cur.1) > 1e-4 {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(arc_start.0),
+                        y: Some(arc_start.1),
+                        z: Some(z_next),
+                        feed: Some(cfg.linear_cut_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    cur = arc_start;
+                }
+            }
+            (&PathSeg2D::Arc { to, center, ccw }, _) => {
+                emit_scaled_arc(
+                    moves,
+                    base,
+                    cur,
+                    to,
+                    center,
+                    ccw,
+                    z_next,
+                    cfg.linear_cut_feed,
+                    tr,
+                    climb_ccw,
+                    cfg.max_feed_mm_min,
+                );
+                cur = to;
+            }
+        }
+    }
+    cur
+}
+
+/// Sample valid 1D intervals along a scanline `origin + t * dir` (for `t in [t_min, t_max]`)
+/// where `region.clearance(pt) >= 0`.
+fn valid_scan_intervals(
+    region: &PocketRegion<'_>,
+    origin: (f64, f64),
+    dir: (f64, f64),
+    t_min: f64,
+    t_max: f64,
+    step: f64,
+) -> Vec<(f64, f64)> {
+    let span = t_max - t_min;
+    if span <= 0.1 {
+        return Vec::new();
+    }
+    let n = ((span / step).ceil() as usize).clamp(8, 512);
+    let dt = span / (n as f64);
+    let mut intervals = Vec::new();
+    let mut in_seg = false;
+    let mut seg_start = t_min;
+
+    let refine = |t_out: f64, t_in: f64| -> f64 {
+        let mut lo = t_out;
+        let mut hi = t_in;
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            let p = (origin.0 + dir.0 * mid, origin.1 + dir.1 * mid);
+            if region.clearance(p) >= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    };
+
+    for i in 0..=n {
+        let t = t_min + (i as f64) * dt;
+        let p = (origin.0 + dir.0 * t, origin.1 + dir.1 * t);
+        let ok = region.clearance(p) >= 0.0;
+        if ok && !in_seg {
+            seg_start = if i == 0 {
+                t
+            } else {
+                refine(t - dt, t)
+            };
+            in_seg = true;
+        } else if !ok && in_seg {
+            let seg_end = refine(t, t - dt);
+            if seg_end - seg_start >= 0.15 {
+                intervals.push((seg_start, seg_end));
+            }
+            in_seg = false;
+        }
+    }
+    if in_seg && t_max - seg_start >= 0.15 {
+        intervals.push((seg_start, t_max));
+    }
+    intervals
+}
+
+/// Emit climb-milled directional peel slices advancing along `n_dir` from `s_start` to `s_end`
+/// in steps of `<= ae_eff`, with floor micro-lift return chords (or safe Z transfer if an
+/// island/wall blocks the return chord).
+#[allow(clippy::too_many_arguments)]
+fn emit_directional_peel_slices(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    region: &PocketRegion<'_>,
+    grid: &mut StockGrid,
+    origin_ref: (f64, f64),
+    n_dir: (f64, f64),
+    s_start: f64,
+    s_end: f64,
+    t_min: f64,
+    t_max: f64,
+    z_cur: f64,
+    z_next: f64,
+    z_cap: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    plunge_feed: f64,
+    tr: f64,
+    climb: bool,
+    cfg: &AdaptivePocketConfig,
+    cur_pos: &mut Option<(f64, f64)>,
+) {
+    let total_s = s_end - s_start;
+    if total_s <= 0.05 {
+        return;
+    }
+    // Climb milling: uncut solid is ahead in +n_dir -> solid must be on RIGHT of travel vector `t_dir`.
+    // Rotate n_dir by +90 deg CCW -> (-n_y, n_x) puts n_dir on the RIGHT of travel!
+    let t_dir = if climb {
+        (-n_dir.1, n_dir.0)
+    } else {
+        (n_dir.1, -n_dir.0)
+    };
+    let ae = cfg.effective_ae_mm.max(0.15);
+    let n_steps = ((total_s / ae).ceil() as usize).max(1);
+    let ds = total_s / (n_steps as f64);
+    let disengage = (ae * 0.35).clamp(0.15, 0.5);
+    let scan_step = (ae * 0.4).clamp(0.25, 0.6);
+
+    for k in 1..=n_steps {
+        let s = s_start + (k as f64) * ds;
+        let slice_origin = (origin_ref.0 + n_dir.0 * s, origin_ref.1 + n_dir.1 * s);
+        let spans = valid_scan_intervals(region, slice_origin, t_dir, t_min, t_max, scan_step);
+        for (ta, tb) in spans {
+            let p_start = (slice_origin.0 + t_dir.0 * ta, slice_origin.1 + t_dir.1 * ta);
+            let p_end = (slice_origin.0 + t_dir.0 * tb, slice_origin.1 + t_dir.1 * tb);
+            // Skip air-only slices that have no uncut stock remaining
+            if !grid.segment_cuts_material(p_start, p_end, tr + 0.05) {
+                continue;
+            }
+            // Approach start point of this peel slice
+            if let Some(prev) = *cur_pos {
+                let d_link = (p_start.0 - prev.0).hypot(p_start.1 - prev.1);
+                if d_link > 1e-3 {
+                    // Prefer a slightly backed-off return point in already-cleared air
+                    let back_pt = (p_start.0 - n_dir.0 * disengage, p_start.1 - n_dir.1 * disengage);
+                    let ret_target = if region.is_valid(back_pt) { back_pt } else { p_start };
+                    if region.segment_valid(prev, ret_target) {
+                        emit_micro_lift_return(moves, base, prev, ret_target, z_next, z_cap, cfg);
+                        if (p_start.0 - ret_target.0).hypot(p_start.1 - ret_target.1) > 1e-4 {
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p_start.0),
+                                y: Some(p_start.1),
+                                z: Some(z_next),
+                                feed: Some(cfg.linear_cut_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                        }
+                    } else {
+                        emit_safe_retract_transfer(
+                            moves,
+                            base,
+                            p_start,
+                            z_cur,
+                            z_next,
+                            safe_link_z,
+                            clearance_z,
+                            plunge_feed,
+                        );
+                    }
+                }
+            } else {
+                // First positioning move at z_next (caller already positioned or needs plunge)
+                emit_safe_retract_transfer(
+                    moves,
+                    base,
+                    p_start,
+                    z_cur,
+                    z_next,
+                    safe_link_z,
+                    clearance_z,
+                    plunge_feed,
+                );
+            }
+
+            // Cutting peel stroke (climb milling, RCT-optimized feed!)
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(p_end.0),
+                y: Some(p_end.1),
+                z: Some(z_next),
+                feed: Some(cfg.linear_cut_feed),
+                feed_mode: Some("mm_min".into()),
+                ..base.clone()
+            });
+            grid.clear_segment(p_start, p_end, tr);
+
+            // Smooth disengage slightly back into cleared space so flutes clear the solid wall before lift
+            let dis_pt = (p_end.0 - n_dir.0 * disengage, p_end.1 - n_dir.1 * disengage);
+            if region.is_valid(dis_pt) && (dis_pt.0 - p_end.0).hypot(dis_pt.1 - p_end.1) > 1e-3 {
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(dis_pt.0),
+                    y: Some(dis_pt.1),
+                    z: Some(z_next),
+                    feed: Some(cfg.linear_cut_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                *cur_pos = Some(dis_pt);
+            } else {
+                *cur_pos = Some(p_end);
+            }
+        }
+    }
+}
+
+/// Entry point called by `compiler_mill3.rs` for `pocket` operations.
+///
+/// Returns `true` if this pocket was compiled via Open-Pocket Outside-In, Trochoidal, or
+/// 2D Constant-Engagement Adaptive Clearing; returns `false` to fall through to classic
+/// closed concentric / annular / raster pocketing (preserving 100% golden regression parity).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_compile_adaptive_or_open_pocket(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    setup_rot: Option<Mat3i>,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    cont: &EvaluatedContour,
+    island_contours: &[&EvaluatedContour],
+    drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    tdia: f64,
+    z_top: f64,
+    z_bottom: f64,
+    step_down: f64,
+    leave_w: f64,
+    leave_f: f64,
+    feed: f64,
+    plunge_feed: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    resolved_rpm: Option<f64>,
+    deepest_emitted_cut_z: f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) -> bool {
+    if op.kind != "pocket" {
+        return false;
+    }
+    let tr = tdia * 0.5;
+    let eff_inset = if contour_is_pre_offset(cont) {
+        0.0
+    } else {
+        tr + leave_w
+    };
+    let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
+    let stock = resolve_setup_stock_box_2d(prog, setup, setup_rot);
+    let open_edges = stock
+        .map(|st| detect_open_pocket(cont, &op.transform, st, tdia, leave_w))
+        .unwrap_or_default();
+    let troch_slot = if island_contours.is_empty() && !open_edges.any() {
+        detect_narrow_troch_slot(cont, &op.transform, tdia, eff_inset)
+    } else {
+        None
+    };
+
+    let Some(cfg) = resolve_adaptive_config(
+        prog,
+        op,
+        tool,
+        tdia,
+        feed,
+        plunge_feed,
+        resolved_rpm,
+        mat_env.work_hardening,
+        open_edges.any(),
+        troch_slot.is_some(),
+    ) else {
+        return false;
+    };
+
+    let target_bot = z_bottom + leave_f;
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
+    let climb = cut_dir != "conventional";
+    let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+    let climb_ccw = climb ^ (det < 0.0);
+    let concave_arc = if tr > 0.1 { Some((tr, climb_ccw)) } else { None };
+    let entry_strategy = parse_entry_strategy(op, tdia);
+    let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
+        EntryStrategy::Helix { req_r, ramp_deg } => (true, req_r, ramp_deg),
+        _ => (false, 0.0, 2.5),
+    };
+    let pocket_comp_mode = resolve_mill_comp_mode(op, tool);
+    let crc_code = if cut_dir == "conventional" { "G42" } else { "G41" };
+    let cad_boundary = contour_to_cad_json(cont, &op.transform);
+    let cad_islands: Vec<serde_json::Value> = island_contours
+        .iter()
+        .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+        .collect();
+
+    let region = PocketRegion {
+        cont,
+        tf: &op.transform,
+        islands: island_contours,
+        stock,
+        open: open_edges,
+        tdia,
+        keep: eff_inset,
+    };
+
+    let adaptive_moves_start = moves.len();
+    let stamp_adaptive_rough = |ms: &mut [Move]| {
+        for mv in ms {
+            if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                let mut obj = match std::mem::take(&mut mv.meta) {
+                    serde_json::Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                obj.insert("adaptive_rough".into(), json!(true));
+                mv.meta = serde_json::Value::Object(obj);
+            }
+        }
+    };
+
+    // =========================================================================
+    // PATH 1: OPEN-POCKET OUTSIDE-IN ENTRY & PROGRESSIVE PEELING
+    // =========================================================================
+    if open_edges.any() {
+        if let Some(st) = stock {
+            if compile_open_pocket_levels(
+                op,
+                cont,
+                island_contours,
+                &region,
+                st,
+                open_edges,
+                &cfg,
+                z_top,
+                target_bot,
+                step_down,
+                leave_w,
+                leave_f,
+                tr,
+                plunge_feed,
+                retract_z,
+                safe_link_z,
+                clearance_z,
+                cut_dir,
+                climb,
+                concave_arc,
+                cad_boundary.as_ref(),
+                &cad_islands,
+                deepest_emitted_cut_z,
+                base,
+                moves,
+            ) {
+                stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
+                return true;
+            }
+        }
+    }
+
+    // =========================================================================
+    // PATH 2: NARROW STRAIGHT SLOT CENTER-OUT TROCHOIDAL PEELING (+ MICRO-LIFT + RCT)
+    // =========================================================================
+    if let Some(ts) = troch_slot {
+        compile_narrow_slot_trochoidal_levels(
+            op,
+            cont,
+            drilled_pilots,
+            ts,
+            &cfg,
+            z_top,
+            target_bot,
+            step_down,
+            leave_w,
+            leave_f,
+            tdia,
+            tr,
+            eff_inset,
+            plunge_feed,
+            retract_z,
+            safe_link_z,
+            clearance_z,
+            cut_dir,
+            use_helix,
+            req_helix_r,
+            helix_ramp_deg,
+            pocket_comp_mode,
+            crc_code,
+            concave_arc,
+            cad_boundary.as_ref(),
+            deepest_emitted_cut_z,
+            base,
+            moves,
+        );
+        stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
+        return true;
+    }
+
+    // =========================================================================
+    // PATH 3: FULL 2D CONSTANT-ENGAGEMENT ADAPTIVE CLEARING (GENERAL SHAPES & ISLANDS)
+    // =========================================================================
+    compile_general_adaptive_levels(
+        op,
+        cont,
+        island_contours,
+        drilled_pilots,
+        &region,
+        &cfg,
+        z_top,
+        target_bot,
+        step_down,
+        leave_w,
+        leave_f,
+        tdia,
+        tr,
+        eff_inset,
+        plunge_feed,
+        retract_z,
+        safe_link_z,
+        clearance_z,
+        cut_dir,
+        climb,
+        climb_ccw,
+        entry_strategy,
+        use_helix,
+        req_helix_r,
+        helix_ramp_deg,
+        pocket_comp_mode,
+        crc_code,
+        concave_arc,
+        cad_boundary.as_ref(),
+        &cad_islands,
+        deepest_emitted_cut_z,
+        base,
+        moves,
+    );
+    stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
+    true
+}
+
+/// Compile an open pocket entering smoothly from outside the stock face in open air.
+#[allow(clippy::too_many_arguments)]
+fn compile_open_pocket_levels(
+    op: &ExpandedOp,
+    cont: &EvaluatedContour,
+    island_contours: &[&EvaluatedContour],
+    region: &PocketRegion<'_>,
+    stock: StockBox2D,
+    open: OpenEdges,
+    cfg: &AdaptivePocketConfig,
+    z_top: f64,
+    target_bot: f64,
+    step_down: f64,
+    leave_w: f64,
+    leave_f: f64,
+    tr: f64,
+    plunge_feed: f64,
+    retract_z: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    climb: bool,
+    concave_arc: Option<(f64, bool)>,
+    cad_boundary: Option<&serde_json::Value>,
+    cad_islands: &[serde_json::Value],
+    deepest_emitted_cut_z: f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) -> bool {
+    let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, &op.transform) else {
+        return false;
+    };
+    let lead_out_margin = tr + 2.0;
+
+    // Build candidate entry-face configurations (prefer ±X over ±Y so vise jaws on ±Y stay clear)
+    // and select the first face with a strictly valid outside-stock open-air entry point
+    // (critical for non-rectangular / sloped-wall open polygons where a bbox corner may cross a wall).
+    let mut candidates: Vec<((f64, f64), (f64, f64), f64, f64, f64, f64, (f64, f64))> = Vec::new();
+    if open.pos_x {
+        let x_wall_min = if open.neg_x {
+            stock.x_min - tr - 1.0
+        } else {
+            bx0 + region.keep
+        };
+        let s_end = ((stock.x_max + tr) - x_wall_min).max(0.5);
+        let y_lo = if open.neg_y {
+            stock.y_min - tr - 1.0
+        } else {
+            by0 + region.keep
+        };
+        let y_hi = if open.pos_y {
+            stock.y_max + tr + 1.0
+        } else {
+            by1 - region.keep
+        };
+        let (t0, t1) = if climb { (-y_hi, -y_lo) } else { (y_lo, y_hi) };
+        candidates.push((
+            (-1.0, 0.0),
+            (stock.x_max + tr, 0.0),
+            0.0,
+            s_end,
+            t0,
+            t1,
+            (stock.x_max + lead_out_margin, 0.0),
+        ));
+    }
+    if open.neg_x {
+        let x_wall_max = if open.pos_x {
+            stock.x_max + tr + 1.0
+        } else {
+            bx1 - region.keep
+        };
+        let s_end = (x_wall_max - (stock.x_min - tr)).max(0.5);
+        let y_lo = if open.neg_y {
+            stock.y_min - tr - 1.0
+        } else {
+            by0 + region.keep
+        };
+        let y_hi = if open.pos_y {
+            stock.y_max + tr + 1.0
+        } else {
+            by1 - region.keep
+        };
+        let (t0, t1) = if climb { (y_lo, y_hi) } else { (-y_hi, -y_lo) };
+        candidates.push((
+            (1.0, 0.0),
+            (stock.x_min - tr, 0.0),
+            0.0,
+            s_end,
+            t0,
+            t1,
+            (stock.x_min - lead_out_margin, 0.0),
+        ));
+    }
+    if open.pos_y {
+        let y_wall_min = if open.neg_y {
+            stock.y_min - tr - 1.0
+        } else {
+            by0 + region.keep
+        };
+        let s_end = ((stock.y_max + tr) - y_wall_min).max(0.5);
+        let x_lo = if open.neg_x {
+            stock.x_min - tr - 1.0
+        } else {
+            bx0 + region.keep
+        };
+        let x_hi = if open.pos_x {
+            stock.x_max + tr + 1.0
+        } else {
+            bx1 - region.keep
+        };
+        let (t0, t1) = if climb { (x_lo, x_hi) } else { (-x_hi, -x_lo) };
+        candidates.push((
+            (0.0, -1.0),
+            (0.0, stock.y_max + tr),
+            0.0,
+            s_end,
+            t0,
+            t1,
+            (0.0, stock.y_max + lead_out_margin),
+        ));
+    }
+    if open.neg_y {
+        let y_wall_max = if open.pos_y {
+            stock.y_max + tr + 1.0
+        } else {
+            by1 - region.keep
+        };
+        let s_end = (y_wall_max - (stock.y_min - tr)).max(0.5);
+        let x_lo = if open.neg_x {
+            stock.x_min - tr - 1.0
+        } else {
+            bx0 + region.keep
+        };
+        let x_hi = if open.pos_x {
+            stock.x_max + tr + 1.0
+        } else {
+            bx1 - region.keep
+        };
+        let (t0, t1) = if climb { (-x_hi, -x_lo) } else { (x_lo, x_hi) };
+        candidates.push((
+            (0.0, 1.0),
+            (0.0, stock.y_min - tr),
+            0.0,
+            s_end,
+            t0,
+            t1,
+            (0.0, stock.y_min - lead_out_margin),
+        ));
+    }
+
+    let mut chosen = None;
+    for (n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_origin) in candidates {
+        let t_dir = if climb {
+            (-n_dir.1, n_dir.0)
+        } else {
+            (n_dir.1, -n_dir.0)
+        };
+        let spans = valid_scan_intervals(region, entry_origin, t_dir, t_min, t_max, 0.5);
+        if let Some(&(ta, tb)) = spans.first() {
+            let t_pick = (ta + 0.25).min(0.5 * (ta + tb));
+            let cand_pt = (
+                entry_origin.0 + t_dir.0 * t_pick,
+                entry_origin.1 + t_dir.1 * t_pick,
+            );
+            if region.is_valid(cand_pt) {
+                chosen = Some((n_dir, origin_ref, s_start, s_end, t_min, t_max, cand_pt));
+                break;
+            }
+        }
+    }
+    let Some((n_dir, origin_ref, s_start, s_end, t_min, t_max, entry_air_pt)) = chosen else {
+        return false;
+    };
+
+    // Precompute island finish loops if islands exist
+    let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
+        .iter()
+        .map(|ic| {
+            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+            build_island_keepout(ic, exp, &op.transform, cut_dir)
+        })
+        .collect();
+    let island_paths: Vec<ContourPath2D> = island_contours
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, ic)| {
+            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+            let others: Vec<&IslandKeepout2D> = island_keepouts
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx)
+                .filter_map(|(_, ko)| ko.as_ref())
+                .collect();
+            contour_paths(ic, exp, &op.transform, false, cut_dir)
+                .into_iter()
+                .flat_map(|ip| {
+                    wall_loop_outside_island_refs(&ip, &others).unwrap_or_else(|| vec![ip])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut deepest_cut_z = deepest_emitted_cut_z;
+    let mut z_cur = z_top;
+    while z_cur > target_bot + 1e-6 {
+        let z_next = (z_cur - step_down).max(target_bot);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
+        let mut grid = StockGrid::new(
+            region,
+            bx0.min(stock.x_min),
+            bx1.max(stock.x_max),
+            by0.min(stock.y_min),
+            by1.max(stock.y_max),
+            cfg.effective_ae_mm,
+        );
+
+        // 1. Outside-in air entry: position outside open stock edge, drop in pure open air!
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+        moves.push(Move {
+            kind: "rapid".into(),
+            x: Some(entry_air_pt.0),
+            y: Some(entry_air_pt.1),
+            ..base.clone()
+        });
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)),
+            ..base.clone()
+        });
+        let mut air_drop = Move {
+            kind: "linear".into(),
+            z: Some(z_next),
+            feed: Some(cfg.reentry_feed),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        };
+        air_drop.meta = json!({ "open_pocket_outside_entry": true });
+        moves.push(air_drop);
+
+        let mut cur_pos = Some(entry_air_pt);
+
+        // 2. Progressive outside-in climb-milled peel slices (zero full-width slotting!)
+        emit_directional_peel_slices(
+            moves,
+            base,
+            region,
+            &mut grid,
+            origin_ref,
+            n_dir,
+            s_start,
+            s_end,
+            t_min,
+            t_max,
+            z_cur,
+            z_next,
+            z_cap,
+            safe_link_z,
+            clearance_z,
+            plunge_feed,
+            tr,
+            climb,
+            cfg,
+            &mut cur_pos,
+        );
+
+        // 3. Island boss finish loops (if any)
+        for ip in &island_paths {
+            let near = cur_pos.map_or_else(|| ip.clone(), |p| ip.starting_nearest(p));
+            if let Some(prev) = cur_pos {
+                if region.segment_valid(prev, near.start) {
+                    emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
+                } else {
+                    emit_safe_retract_transfer(
+                        moves,
+                        base,
+                        near.start,
+                        z_cur,
+                        z_next,
+                        safe_link_z,
+                        clearance_z,
+                        plunge_feed,
+                    );
+                }
+            }
+            emit_contour_path_moves_scaled(moves, &near, z_next, cfg.linear_cut_feed, concave_arc, base);
+            cur_pos = Some(near.end());
+        }
+
+        if let Some(cb) = cad_boundary {
+            attach_cad_to_last_cut(
+                moves,
+                json!({
+                    "kind": "pocket",
+                    "boundary": cb,
+                    "islands": cad_islands,
+                    "z_top": r2(z_top),
+                    "z_bottom": r2(z_next),
+                    "wall_alw": r2(leave_w),
+                    "floor_alw": r2(leave_f),
+                }),
+            );
+        }
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+        deepest_cut_z = deepest_cut_z.min(z_next);
+        z_cur = z_next;
+    }
+    true
+}
+
+/// Compile a narrow straight slot using fast center-out trochoidal peeling with floor micro-lift
+/// return chords and radial chip-thinning (RCT) + concave-arc feed compensation.
+#[allow(clippy::too_many_arguments)]
+fn compile_narrow_slot_trochoidal_levels(
+    op: &ExpandedOp,
+    cont: &EvaluatedContour,
+    drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    ts: TrochSlotSpec,
+    cfg: &AdaptivePocketConfig,
+    z_top: f64,
+    target_bot: f64,
+    step_down: f64,
+    leave_w: f64,
+    leave_f: f64,
+    tdia: f64,
+    tr: f64,
+    eff_inset: f64,
+    plunge_feed: f64,
+    retract_z: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    use_helix: bool,
+    req_helix_r: f64,
+    helix_ramp_deg: f64,
+    pocket_comp_mode: MillCompMode,
+    crc_code: &str,
+    concave_arc: Option<(f64, bool)>,
+    cad_boundary: Option<&serde_json::Value>,
+    deepest_emitted_cut_z: f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) {
+    let rings = build_concentric_pocket_paths(cont, eff_inset, cfg.effective_ae_mm, &op.transform, cut_dir);
+    let nominal_wall_paths: Vec<ContourPath2D> = if pocket_comp_mode == MillCompMode::Controller {
+        let nom_inset = if contour_is_pre_offset(cont) { 0.0 } else { leave_w };
+        contour_paths(cont, -nom_inset, &op.transform, true, cut_dir)
+    } else {
+        Vec::new()
+    };
+
+    let vx = -ts.uy;
+    let vy = ts.ux;
+    let to_world = |s: f64, t: f64| -> (f64, f64) {
+        op.transform
+            .apply_xy(ts.cx + s * ts.ux + t * vx, ts.cy + s * ts.uy + t * vy)
+    };
+    let step_s = cfg.effective_ae_mm.min(tdia * 0.25).max(0.4);
+    let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(0.25, 1.0);
+    let peel_arc_feed = if peel_scale < 0.92 {
+        ((cfg.linear_cut_feed * peel_scale).min(cfg.max_feed_mm_min) * 10.0).round() / 10.0
+    } else {
+        cfg.linear_cut_feed
+    };
+    let climb_ccw = (cut_dir != "conventional") ^ (ts.det < 0.0);
+    let arc_kind = if climb_ccw { "arc_ccw" } else { "arc_cw" };
+    let t_sign = if cut_dir != "conventional" { 1.0 } else { -1.0 };
+
+    let mut deepest_cut_z = deepest_emitted_cut_z;
+    let mut z_cur = z_top;
+    while z_cur > target_bot + 1e-6 {
+        let z_next = (z_cur - step_down).max(target_bot);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+
+        // Prefer a pre-drilled pilot hole on the slot centerline covering this Z pass
+        let mut s_entry = 0.0f64;
+        let mut pilot_dia: Option<f64> = None;
+        for &(px, py, pdia, pz_top, pz_bot) in drilled_pilots {
+            if pz_top < z_cur - 0.1 || pz_bot > z_next + 0.1 || pdia < tdia * 0.5 {
+                continue;
+            }
+            let (lx, ly) = inv_tf(&op.transform, (px, py));
+            let s_p = (lx - ts.cx) * ts.ux + (ly - ts.cy) * ts.uy;
+            let t_p = (lx - ts.cx) * vx + (ly - ts.cy) * vy;
+            if t_p.abs() <= 0.35 && s_p.abs() <= ts.half_c + 0.1 && pilot_dia.is_none_or(|d| pdia > d) {
+                s_entry = s_p.clamp(-ts.half_c, ts.half_c);
+                pilot_dia = Some(pdia);
+            }
+        }
+
+        // 1. Enter cleanly at (s_entry, 0) via pilot-safe helix or plunge
+        let entry_c = to_world(s_entry, 0.0);
+        let mut opened_r = 0.0f64;
+        let pilot_clears_tool = pilot_dia.is_some_and(|d| d >= tdia + 0.5);
+        if use_helix && req_helix_r > 0.2 {
+            let hr = if let Some(pdia) = pilot_dia.filter(|&d| d >= tdia + 0.5) {
+                let inside_p = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
+                if inside_p > 0.2 {
+                    req_helix_r.min(inside_p).min(ts.r_peel - 0.05)
+                } else {
+                    req_helix_r.min(ts.r_peel - 0.05)
+                }
+            } else {
+                req_helix_r.min(ts.r_peel - 0.05)
+            };
+            if hr > 0.2 {
+                emit_helix_entry(
+                    moves,
+                    base,
+                    (entry_c.0 + hr, entry_c.1),
+                    entry_c,
+                    entry_z_top,
+                    z_next,
+                    clearance_z,
+                    helix_ramp_deg,
+                    plunge_feed,
+                );
+                opened_r = hr;
+            } else {
+                moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            }
+        } else if pilot_clears_tool || !use_helix {
+            moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+            moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+        }
+
+        // 2. Concentrically open entry circle up to full peel radius r_peel
+        let mut cur_r = (opened_r + step_s).min(ts.r_peel);
+        loop {
+            let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+            let r_feed = if r_scale < 0.92 {
+                ((cfg.linear_cut_feed * r_scale).min(cfg.max_feed_mm_min) * 10.0).round() / 10.0
+            } else {
+                cfg.linear_cut_feed
+            };
+            let p_neg = to_world(s_entry, -cur_r * t_sign);
+            let p_pos = to_world(s_entry, cur_r * t_sign);
+            moves.push(Move { kind: "linear".into(), x: Some(p_neg.0), y: Some(p_neg.1), z: Some(z_next), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            moves.push(Move { kind: arc_kind.into(), x: Some(p_pos.0), y: Some(p_pos.1), z: Some(z_next), i: Some(entry_c.0 - p_neg.0), j: Some(entry_c.1 - p_neg.1), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            moves.push(Move { kind: arc_kind.into(), x: Some(p_neg.0), y: Some(p_neg.1), z: Some(z_next), i: Some(entry_c.0 - p_pos.0), j: Some(entry_c.1 - p_pos.1), feed: Some(r_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            if cur_r >= ts.r_peel - 1e-4 {
+                break;
+            }
+            cur_r = (cur_r + step_s).min(ts.r_peel);
+        }
+        let mut cur_pos = to_world(s_entry, -ts.r_peel * t_sign);
+
+        // 3. Peel +u side (s_entry -> +half_c) with floor micro-lift return chords
+        let mut s_prev = s_entry;
+        while s_prev < ts.half_c - 1e-4 {
+            let s_next = (s_prev + step_s).min(ts.half_c);
+            let p_back = to_world(s_prev, -ts.r_peel * t_sign);
+            if (p_back.0 - cur_pos.0).hypot(p_back.1 - cur_pos.1) > 1e-3 {
+                emit_micro_lift_return(moves, base, cur_pos, p_back, z_next, z_cap, cfg);
+            }
+            let p_start = to_world(s_next, -ts.r_peel * t_sign);
+            let p_end = to_world(s_next, ts.r_peel * t_sign);
+            let p_ctr = to_world(s_next, 0.0);
+            moves.push(Move { kind: "linear".into(), x: Some(p_start.0), y: Some(p_start.1), z: Some(z_next), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            moves.push(Move { kind: arc_kind.into(), x: Some(p_end.0), y: Some(p_end.1), z: Some(z_next), i: Some(p_ctr.0 - p_start.0), j: Some(p_ctr.1 - p_start.1), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+            cur_pos = p_end;
+            s_prev = s_next;
+        }
+
+        // 4. Peel -u side (s_entry -> -half_c) with floor micro-lift return chords
+        if s_entry > -ts.half_c + 1e-4 {
+            let p_mid = to_world(s_prev, 0.0);
+            emit_micro_lift_return(moves, base, cur_pos, p_mid, z_next, z_cap, cfg);
+            emit_micro_lift_return(moves, base, p_mid, entry_c, z_next, z_cap, cfg);
+            cur_pos = entry_c;
+            let mut s_prev_n = s_entry;
+            while s_prev_n > -ts.half_c + 1e-4 {
+                let s_next_n = (s_prev_n - step_s).max(-ts.half_c);
+                let p_back = to_world(s_prev_n, ts.r_peel * t_sign);
+                if (p_back.0 - cur_pos.0).hypot(p_back.1 - cur_pos.1) > 1e-3 {
+                    emit_micro_lift_return(moves, base, cur_pos, p_back, z_next, z_cap, cfg);
+                }
+                let p_start = to_world(s_next_n, ts.r_peel * t_sign);
+                let p_end = to_world(s_next_n, -ts.r_peel * t_sign);
+                let p_ctr = to_world(s_next_n, 0.0);
+                moves.push(Move { kind: "linear".into(), x: Some(p_start.0), y: Some(p_start.1), z: Some(z_next), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                moves.push(Move { kind: arc_kind.into(), x: Some(p_end.0), y: Some(p_end.1), z: Some(z_next), i: Some(p_ctr.0 - p_start.0), j: Some(p_ctr.1 - p_start.1), feed: Some(peel_arc_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                cur_pos = p_end;
+                s_prev_n = s_next_n;
+            }
+        }
+
+        // 5. Final perimeter wall cleanup pass
+        let mut at: Option<(f64, f64)> = Some(cur_pos);
+        if pocket_comp_mode == MillCompMode::Cam {
+            if let Some(outer_ring) = rings.last() {
+                let near_wall = outer_ring.starting_nearest(cur_pos);
+                emit_micro_lift_return(moves, base, cur_pos, near_wall.start, z_next, z_cap, cfg);
+                emit_contour_path_moves_scaled(moves, &near_wall, z_next, cfg.linear_cut_feed, concave_arc, base);
+            }
+        } else {
+            let finish_paths: Vec<ContourPath2D> =
+                if pocket_comp_mode == MillCompMode::Controller && !nominal_wall_paths.is_empty() {
+                    nominal_wall_paths.clone()
+                } else if let Some(outer_ring) = rings.last() {
+                    vec![outer_ring.clone()]
+                } else {
+                    Vec::new()
+                };
+            let lead_arc_r = parse_lead_arc_rad(op.fields.get("lead_in"));
+            let lead_d = if pocket_comp_mode == MillCompMode::Controller {
+                q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
+            } else {
+                q_opt(op.fields.get("lead_in")).unwrap_or(2.0).max(1.5)
+            };
+            let lead_out_d = if pocket_comp_mode == MillCompMode::Controller {
+                q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(tr + 1.5)
+            } else {
+                q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(1.5)
+            };
+            for fp in &finish_paths {
+                emit_crc_contour_pass(
+                    moves,
+                    fp,
+                    z_cur,
+                    z_next,
+                    safe_link_z,
+                    clearance_z,
+                    plunge_feed,
+                    cfg.linear_cut_feed,
+                    crc_code,
+                    pocket_comp_mode,
+                    lead_d,
+                    lead_out_d,
+                    lead_arc_r,
+                    true,
+                    tr,
+                    at.is_some(),
+                    base,
+                );
+                at = None;
+            }
+        }
+
+        if let Some(cb) = cad_boundary {
+            attach_cad_to_last_cut(
+                moves,
+                json!({
+                    "kind": "pocket",
+                    "boundary": cb,
+                    "islands": [],
+                    "z_top": r2(z_top),
+                    "z_bottom": r2(z_next),
+                    "wall_alw": r2(leave_w),
+                    "floor_alw": r2(leave_f),
+                }),
+            );
+        }
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+        deepest_cut_z = deepest_cut_z.min(z_next);
+        z_cur = z_next;
+    }
+}
+
+/// Compile a general closed 2D pocket (rect, rounded rect, circle, polygon, with or without
+/// islands) using true constant-engagement adaptive clearing, corner relief, floor micro-lift,
+/// and radial chip-thinning feed optimization.
+#[allow(clippy::too_many_arguments)]
+fn compile_general_adaptive_levels(
+    op: &ExpandedOp,
+    cont: &EvaluatedContour,
+    island_contours: &[&EvaluatedContour],
+    drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    region: &PocketRegion<'_>,
+    cfg: &AdaptivePocketConfig,
+    z_top: f64,
+    target_bot: f64,
+    step_down: f64,
+    leave_w: f64,
+    leave_f: f64,
+    tdia: f64,
+    tr: f64,
+    eff_inset: f64,
+    plunge_feed: f64,
+    retract_z: f64,
+    safe_link_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    climb: bool,
+    climb_ccw: bool,
+    entry_strategy: EntryStrategy,
+    use_helix: bool,
+    req_helix_r: f64,
+    helix_ramp_deg: f64,
+    pocket_comp_mode: MillCompMode,
+    crc_code: &str,
+    concave_arc: Option<(f64, bool)>,
+    cad_boundary: Option<&serde_json::Value>,
+    cad_islands: &[serde_json::Value],
+    deepest_emitted_cut_z: f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) {
+    // Detect simple closed circle (no islands): smooth outward spiral is exact constant-ae!
+    let simple_circle: Option<((f64, f64), f64)> = if island_contours.is_empty() && cont.items.len() == 1 {
+        let it = &cont.items[0];
+        if it.kind == "circle" {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let rad = q_opt(it.fields.get("dia"))
+                .map(|d| d * 0.5)
+                .or_else(|| q_opt(it.fields.get("rad")))
+                .unwrap_or(0.0);
+            let r_eff = rad - eff_inset;
+            if r_eff > 0.1 {
+                Some((op.transform.apply_xy(cx, cy), r_eff))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((center_xy, r_outer)) = simple_circle {
+        let mut deepest_cut_z = deepest_emitted_cut_z;
+        let mut z_cur = z_top;
+        while z_cur > target_bot + 1e-6 {
+            let z_next = (z_cur - step_down).max(target_bot);
+            let entry_z_top = z_cur.max(deepest_cut_z);
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(retract_z),
+                ..base.clone()
+            });
+            let hr = if use_helix && req_helix_r > 0.2 {
+                req_helix_r.min((r_outer - 0.05).max(0.0))
+            } else {
+                0.0
+            };
+            let opened_r = if hr > 0.2 {
+                emit_helix_entry(
+                    moves,
+                    base,
+                    (center_xy.0 + hr, center_xy.1),
+                    center_xy,
+                    entry_z_top,
+                    z_next,
+                    clearance_z,
+                    helix_ramp_deg,
+                    plunge_feed,
+                );
+                hr
+            } else {
+                moves.push(Move { kind: "rapid".into(), x: Some(center_xy.0), y: Some(center_xy.1), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                0.0
+            };
+            emit_spiral_circle_opening(
+                moves,
+                base,
+                center_xy,
+                opened_r,
+                r_outer,
+                z_next,
+                tr,
+                climb_ccw,
+                cfg,
+                None,
+            );
+            if let Some(cb) = cad_boundary {
+                attach_cad_to_last_cut(
+                    moves,
+                    json!({
+                        "kind": "pocket",
+                        "boundary": cb,
+                        "islands": [],
+                        "z_top": r2(z_top),
+                        "z_bottom": r2(z_next),
+                        "wall_alw": r2(leave_w),
+                        "floor_alw": r2(leave_f),
+                    }),
+                );
+            }
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(retract_z),
+                ..base.clone()
+            });
+            deepest_cut_z = deepest_cut_z.min(z_next);
+            z_cur = z_next;
+        }
+        return;
+    }
+
+    // Check if convex / simple closed pocket without islands -> Offset Rings + Corner Relief!
+    let is_convex_no_islands = island_contours.is_empty() && {
+        if let Some(raw) = plain_polygon(cont) {
+            crate::geom2d::is_convex(&raw)
+        } else {
+            cont.items.iter().all(|it| matches!(it.kind.as_str(), "rect" | "circle"))
+        }
+    };
+
+    if is_convex_no_islands {
+        let rings = build_concentric_pocket_paths(cont, eff_inset, cfg.effective_ae_mm, &op.transform, cut_dir);
+        if !rings.is_empty() {
+            let wall_poly: Option<Vec<(f64, f64)>> = plain_polygon(cont)
+                .map(|raw| raw.iter().map(|&(x, y)| op.transform.apply_xy(x, y)).collect());
+            let nominal_wall_paths: Vec<ContourPath2D> = if pocket_comp_mode == MillCompMode::Controller {
+                let nom_inset = if contour_is_pre_offset(cont) { 0.0 } else { leave_w };
+                contour_paths(cont, -nom_inset, &op.transform, true, cut_dir)
+            } else {
+                Vec::new()
+            };
+
+            let mut deepest_cut_z = deepest_emitted_cut_z;
+            let mut z_cur = z_top;
+            while z_cur > target_bot + 1e-6 {
+                let z_next = (z_cur - step_down).max(target_bot);
+                let entry_z_top = z_cur.max(deepest_cut_z);
+                let z_cap = (entry_z_top + clearance_z).min(retract_z);
+                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+
+                // Find best entry center: pre-drilled pilot inside pocket, else centroid of innermost ring
+                let inner_ring = &rings[0];
+                let inner_c = inner_ring.centroid();
+                let mut entry_c = inner_c;
+                let mut best_pilot_dia: Option<f64> = None;
+                for &(px, py, pdia, pz_top, pz_bot) in drilled_pilots {
+                    if pz_top < z_cur - 0.1 || pz_bot > z_next + 0.1 || pdia < tdia * 0.5 {
+                        continue;
+                    }
+                    if region.clearance((px, py)) > 0.25 && best_pilot_dia.is_none_or(|d| pdia > d) {
+                        entry_c = (px, py);
+                        best_pilot_dia = Some(pdia);
+                    }
+                }
+                let entry_clr = region.clearance(entry_c).max(0.0);
+                let entry_c = if entry_clr < 0.25 {
+                    let rp = inner_ring.outline();
+                    let (spot, _) = helix_spot(inner_ring, wall_poly.as_deref().unwrap_or(&rp));
+                    spot
+                } else {
+                    entry_c
+                };
+                let entry_clr = region.clearance(entry_c).max(0.0);
+
+                // 1. Safe helical / ramp / plunge entry at entry_c
+                let mut opened_r = 0.0f64;
+                if use_helix && req_helix_r > 0.2 {
+                    let hr = if let Some(pdia) = best_pilot_dia.filter(|&d| d >= tdia + 0.5) {
+                        let inside_p = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
+                        if inside_p > 0.2 {
+                            req_helix_r.min(inside_p).min((entry_clr - 0.05).max(0.0))
+                        } else {
+                            req_helix_r.min((entry_clr - 0.05).max(0.0))
+                        }
+                    } else {
+                        req_helix_r.min((entry_clr - 0.05).max(0.0))
+                    };
+                    if hr > 0.2 {
+                        emit_helix_entry(
+                            moves,
+                            base,
+                            (entry_c.0 + hr, entry_c.1),
+                            entry_c,
+                            entry_z_top,
+                            z_next,
+                            clearance_z,
+                            helix_ramp_deg,
+                            plunge_feed,
+                        );
+                        opened_r = hr;
+                    } else {
+                        moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+                        moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                    }
+                } else if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
+                    emit_path_ramp_entry(
+                        moves,
+                        base,
+                        inner_ring,
+                        entry_z_top,
+                        z_next,
+                        clearance_z,
+                        angle_deg,
+                        plunge_feed,
+                        cfg.linear_cut_feed,
+                    );
+                } else {
+                    moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+                    moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                }
+
+                // 2. Spiral-open circular bore up to inner ring radius (avoiding 100% full-width opening!)
+                let inner_pts = inner_ring.outline();
+                let inner_r_est = inner_pts
+                    .iter()
+                    .map(|p| (p.0 - entry_c.0).hypot(p.1 - entry_c.1))
+                    .fold(f64::INFINITY, f64::min)
+                    .min(entry_clr);
+                let mut cur_pos = if inner_r_est > opened_r + 0.2 {
+                    emit_spiral_circle_opening(
+                        moves,
+                        base,
+                        entry_c,
+                        opened_r,
+                        inner_r_est,
+                        z_next,
+                        tr,
+                        climb_ccw,
+                        cfg,
+                        None,
+                    )
+                } else {
+                    (entry_c.0 + opened_r, entry_c.1)
+                };
+
+                // If innermost ring is elongated (e.g. wide rectangle), open its spine with
+                // center-out trochoidal peels before expanding the outer rings so we never plow
+                // a 100% full-width slot!
+                if let Some((ix0, ix1, iy0, iy1)) = polygon_bounds(&inner_pts) {
+                    let sx = ix1 - ix0;
+                    let sy = iy1 - iy0;
+                    let (major_span, minor_span, u_axis) = if sx >= sy {
+                        (sx, sy, (1.0, 0.0))
+                    } else {
+                        (sy, sx, (0.0, 1.0))
+                    };
+                    let half_r = (minor_span * 0.5).max(0.35).min(entry_clr);
+                    if major_span > 2.0 * inner_r_est + cfg.effective_ae_mm && half_r >= 0.35 {
+                        let v_axis = (-u_axis.1, u_axis.0);
+                        let t_sign = if climb { 1.0 } else { -1.0 };
+                        let step_s = cfg.effective_ae_mm.max(0.3);
+                        let (s_lo, s_hi) = if sx >= sy {
+                            (ix0 - entry_c.0, ix1 - entry_c.0)
+                        } else {
+                            (iy0 - entry_c.1, iy1 - entry_c.1)
+                        };
+                        let to_spine = |s: f64, t: f64| -> (f64, f64) {
+                            (
+                                entry_c.0 + s * u_axis.0 + t * v_axis.0,
+                                entry_c.1 + s * u_axis.1 + t * v_axis.1,
+                            )
+                        };
+                        // Peel +u spine
+                        let mut s_prev = inner_r_est.min(s_hi);
+                        while s_prev < s_hi - 1e-3 {
+                            let s_next = (s_prev + step_s).min(s_hi);
+                            let p_back = to_spine(s_prev, -half_r * t_sign);
+                            let p_start = to_spine(s_next, -half_r * t_sign);
+                            let p_end = to_spine(s_next, half_r * t_sign);
+                            let p_ctr = to_spine(s_next, 0.0);
+                            if region.is_valid(p_back) && region.is_valid(p_start) && region.is_valid(p_end) {
+                                emit_micro_lift_return(moves, base, cur_pos, p_back, z_next, z_cap, cfg);
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(p_start.0),
+                                    y: Some(p_start.1),
+                                    z: Some(z_next),
+                                    feed: Some(cfg.linear_cut_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                emit_scaled_arc(
+                                    moves,
+                                    base,
+                                    p_start,
+                                    p_end,
+                                    p_ctr,
+                                    climb_ccw,
+                                    z_next,
+                                    cfg.linear_cut_feed,
+                                    tr,
+                                    climb_ccw,
+                                    cfg.max_feed_mm_min,
+                                );
+                                cur_pos = p_end;
+                            }
+                            s_prev = s_next;
+                        }
+                        // Peel -u spine
+                        let mut s_prev_n = (-inner_r_est).max(s_lo);
+                        while s_prev_n > s_lo + 1e-3 {
+                            let s_next_n = (s_prev_n - step_s).max(s_lo);
+                            let p_back = to_spine(s_prev_n, half_r * t_sign);
+                            let p_start = to_spine(s_next_n, half_r * t_sign);
+                            let p_end = to_spine(s_next_n, -half_r * t_sign);
+                            let p_ctr = to_spine(s_next_n, 0.0);
+                            if region.is_valid(p_back) && region.is_valid(p_start) && region.is_valid(p_end) {
+                                emit_micro_lift_return(moves, base, cur_pos, p_back, z_next, z_cap, cfg);
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(p_start.0),
+                                    y: Some(p_start.1),
+                                    z: Some(z_next),
+                                    feed: Some(cfg.linear_cut_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                emit_scaled_arc(
+                                    moves,
+                                    base,
+                                    p_start,
+                                    p_end,
+                                    p_ctr,
+                                    climb_ccw,
+                                    z_next,
+                                    cfg.linear_cut_feed,
+                                    tr,
+                                    climb_ccw,
+                                    cfg.max_feed_mm_min,
+                                );
+                                cur_pos = p_end;
+                            }
+                            s_prev_n = s_next_n;
+                        }
+                    }
+                }
+
+                // 3. Expand outward ring-by-ring with micro-trochoidal corner relief + micro-lift + RCT
+                let rough_end = if pocket_comp_mode != MillCompMode::Cam && rings.len() > 1 {
+                    rings.len() - 1
+                } else if pocket_comp_mode != MillCompMode::Cam {
+                    0
+                } else {
+                    rings.len()
+                };
+                for ring in &rings[..rough_end] {
+                    let near = ring.starting_nearest(cur_pos);
+                    let link_ok = wall_poly
+                        .as_deref()
+                        .map_or_else(|| region.segment_valid(cur_pos, near.start), |w| link_keeps_clear(cur_pos, near.start, w, eff_inset));
+                    if link_ok {
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(near.start.0),
+                            y: Some(near.start.1),
+                            z: Some(z_next),
+                            feed: Some(cfg.linear_cut_feed),
+                            feed_mode: Some("mm_min".into()),
+                            ..base.clone()
+                        });
+                    } else {
+                        emit_safe_retract_transfer(
+                            moves,
+                            base,
+                            near.start,
+                            z_cur,
+                            z_next,
+                            safe_link_z,
+                            clearance_z,
+                            plunge_feed,
+                        );
+                    }
+                    cur_pos = emit_ring_with_corner_relief(
+                        moves,
+                        base,
+                        &near,
+                        z_next,
+                        z_cap,
+                        tr,
+                        climb_ccw,
+                        cfg,
+                        region,
+                    );
+                }
+
+                // Optional CRC finish wall pass
+                if pocket_comp_mode != MillCompMode::Cam {
+                    let finish_paths: Vec<ContourPath2D> =
+                        if pocket_comp_mode == MillCompMode::Controller && !nominal_wall_paths.is_empty() {
+                            nominal_wall_paths.clone()
+                        } else {
+                            vec![rings.last().unwrap().clone()]
+                        };
+                    let lead_arc_r = parse_lead_arc_rad(op.fields.get("lead_in"));
+                    let lead_d = if pocket_comp_mode == MillCompMode::Controller {
+                        q_opt(op.fields.get("lead_in")).unwrap_or(tr + 2.0).max(tr + 1.5)
+                    } else {
+                        q_opt(op.fields.get("lead_in")).unwrap_or(2.0).max(1.5)
+                    };
+                    let lead_out_d = if pocket_comp_mode == MillCompMode::Controller {
+                        q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(tr + 1.5)
+                    } else {
+                        q_opt(op.fields.get("lead_out")).unwrap_or(lead_d).max(1.5)
+                    };
+                    let mut on_floor = true;
+                    for fp in &finish_paths {
+                        emit_crc_contour_pass(
+                            moves,
+                            fp,
+                            z_cur,
+                            z_next,
+                            safe_link_z,
+                            clearance_z,
+                            plunge_feed,
+                            cfg.linear_cut_feed,
+                            crc_code,
+                            pocket_comp_mode,
+                            lead_d,
+                            lead_out_d,
+                            lead_arc_r,
+                            true,
+                            tr,
+                            on_floor,
+                            base,
+                        );
+                        on_floor = false;
+                    }
+                }
+
+                if let Some(cb) = cad_boundary {
+                    attach_cad_to_last_cut(
+                        moves,
+                        json!({
+                            "kind": "pocket",
+                            "boundary": cb,
+                            "islands": [],
+                            "z_top": r2(z_top),
+                            "z_bottom": r2(z_next),
+                            "wall_alw": r2(leave_w),
+                            "floor_alw": r2(leave_f),
+                        }),
+                    );
+                }
+                moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                deepest_cut_z = deepest_cut_z.min(z_next);
+                z_cur = z_next;
+            }
+            return;
+        }
+    }
+
+    // =========================================================================
+    // GENERAL NON-CONVEX POLYGON OR ISLAND POCKET:
+    // Stock-aware multi-lobe outward directional constant-engagement peeling
+    // =========================================================================
+    let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, &op.transform) else {
+        return;
+    };
+    let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
+        .iter()
+        .map(|ic| {
+            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+            build_island_keepout(ic, exp, &op.transform, cut_dir)
+        })
+        .collect();
+    let all_island_keepouts: Vec<&IslandKeepout2D> = island_keepouts.iter().flatten().collect();
+    let wall_paths: Vec<ContourPath2D> = contour_paths(cont, -eff_inset, &op.transform, true, cut_dir)
+        .into_iter()
+        .flat_map(|wp| {
+            wall_loop_outside_island_refs(&wp, &all_island_keepouts).unwrap_or_else(|| vec![wp])
+        })
+        .collect();
+    let island_paths: Vec<ContourPath2D> = island_contours
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, ic)| {
+            let exp = if contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w };
+            let others: Vec<&IslandKeepout2D> = island_keepouts
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx)
+                .filter_map(|(_, ko)| ko.as_ref())
+                .collect();
+            contour_paths(ic, exp, &op.transform, false, cut_dir)
+                .into_iter()
+                .flat_map(|ip| {
+                    wall_loop_outside_island_refs(&ip, &others).unwrap_or_else(|| vec![ip])
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut deepest_cut_z = deepest_emitted_cut_z;
+    let mut z_cur = z_top;
+    while z_cur > target_bot + 1e-6 {
+        let z_next = (z_cur - step_down).max(target_bot);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
+        let mut grid = StockGrid::new(region, bx0, bx1, by0, by1, cfg.effective_ae_mm);
+        let mut cur_pos: Option<(f64, f64)> = None;
+
+        // Clear up to 6 disconnected pocket lobes/bays if islands or non-convex geometry splits the pocket
+        for lobe_iter in 0..6 {
+            let entry_opt = if lobe_iter == 0 {
+                // Check pre-drilled pilot first
+                let mut best_pilot: Option<((f64, f64), f64)> = None;
+                for &(px, py, pdia, pz_top, pz_bot) in drilled_pilots {
+                    if pz_top < z_cur - 0.1 || pz_bot > z_next + 0.1 || pdia < tdia * 0.5 {
+                        continue;
+                    }
+                    let clr = region.clearance((px, py));
+                    if clr >= 0.25 && best_pilot.is_none_or(|b| clr > b.1) {
+                        best_pilot = Some(((px, py), clr));
+                    }
+                }
+                best_pilot.or_else(|| grid.find_best_uncut_entry(region, tr))
+            } else {
+                grid.find_best_uncut_entry(region, tr)
+            };
+
+            let Some((entry_c, entry_clr)) = entry_opt else {
+                break;
+            };
+            if cur_pos.is_some() {
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(safe_link_z),
+                    ..base.clone()
+                });
+            } else {
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(retract_z),
+                    ..base.clone()
+                });
+            }
+
+            // Helical or plunge entry at lobe's roomiest valid spot
+            let hr = if use_helix && req_helix_r > 0.2 {
+                req_helix_r.min((entry_clr - 0.05).max(0.0))
+            } else {
+                0.0
+            };
+            let opened_r = if hr > 0.2 {
+                emit_helix_entry(
+                    moves,
+                    base,
+                    (entry_c.0 + hr, entry_c.1),
+                    entry_c,
+                    entry_z_top,
+                    z_next,
+                    clearance_z,
+                    helix_ramp_deg,
+                    plunge_feed,
+                );
+                hr
+            } else {
+                moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
+                0.0
+            };
+
+            // Outward low-ae circular opening up to local clearance (capped to keep opening compact)
+            let target_open_r = entry_clr.min(tr * 2.5);
+            let pos_after_open = emit_spiral_circle_opening(
+                moves,
+                base,
+                entry_c,
+                opened_r,
+                target_open_r,
+                z_next,
+                tr,
+                climb_ccw,
+                cfg,
+                Some(&mut grid),
+            );
+            cur_pos = Some(pos_after_open);
+
+            // Peel outward from opened cavity in +X, -X, +Y, -Y at <= ae_eff with micro-lift returns
+            let y_lo = by0 + eff_inset;
+            let y_hi = by1 - eff_inset;
+            let x_lo = bx0 + eff_inset;
+            let x_hi = bx1 - eff_inset;
+
+            // +X slices (t_dir = (0, +1) for climb)
+            let (ty0_px, ty1_px) = if climb { (y_lo, y_hi) } else { (-y_hi, -y_lo) };
+            emit_directional_peel_slices(
+                moves,
+                base,
+                region,
+                &mut grid,
+                (entry_c.0, 0.0),
+                (1.0, 0.0),
+                target_open_r.max(0.0),
+                (x_hi - entry_c.0).max(0.0),
+                ty0_px,
+                ty1_px,
+                z_cur,
+                z_next,
+                z_cap,
+                safe_link_z,
+                clearance_z,
+                plunge_feed,
+                tr,
+                climb,
+                cfg,
+                &mut cur_pos,
+            );
+            // -X slices (t_dir = (0, -1) for climb)
+            let (ty0_nx, ty1_nx) = if climb { (-y_hi, -y_lo) } else { (y_lo, y_hi) };
+            emit_directional_peel_slices(
+                moves,
+                base,
+                region,
+                &mut grid,
+                (entry_c.0, 0.0),
+                (-1.0, 0.0),
+                target_open_r.max(0.0),
+                (entry_c.0 - x_lo).max(0.0),
+                ty0_nx,
+                ty1_nx,
+                z_cur,
+                z_next,
+                z_cap,
+                safe_link_z,
+                clearance_z,
+                plunge_feed,
+                tr,
+                climb,
+                cfg,
+                &mut cur_pos,
+            );
+            // +Y slices (t_dir = (-1, 0) for climb)
+            let (tx0_py, tx1_py) = if climb { (-x_hi, -x_lo) } else { (x_lo, x_hi) };
+            emit_directional_peel_slices(
+                moves,
+                base,
+                region,
+                &mut grid,
+                (0.0, entry_c.1),
+                (0.0, 1.0),
+                target_open_r.max(0.0),
+                (y_hi - entry_c.1).max(0.0),
+                tx0_py,
+                tx1_py,
+                z_cur,
+                z_next,
+                z_cap,
+                safe_link_z,
+                clearance_z,
+                plunge_feed,
+                tr,
+                climb,
+                cfg,
+                &mut cur_pos,
+            );
+            // -Y slices (t_dir = (+1, 0) for climb)
+            let (tx0_ny, tx1_ny) = if climb { (x_lo, x_hi) } else { (-x_hi, -x_lo) };
+            emit_directional_peel_slices(
+                moves,
+                base,
+                region,
+                &mut grid,
+                (0.0, entry_c.1),
+                (0.0, -1.0),
+                target_open_r.max(0.0),
+                (entry_c.1 - y_lo).max(0.0),
+                tx0_ny,
+                tx1_ny,
+                z_cur,
+                z_next,
+                z_cap,
+                safe_link_z,
+                clearance_z,
+                plunge_feed,
+                tr,
+                climb,
+                cfg,
+                &mut cur_pos,
+            );
+        }
+
+        // Final perimeter wall cleanup pass (clipped around islands)
+        for wp in &wall_paths {
+            let near = cur_pos.map_or_else(|| wp.clone(), |p| wp.starting_nearest(p));
+            if let Some(prev) = cur_pos {
+                if region.segment_valid(prev, near.start) {
+                    emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
+                } else {
+                    emit_safe_retract_transfer(
+                        moves,
+                        base,
+                        near.start,
+                        z_cur,
+                        z_next,
+                        safe_link_z,
+                        clearance_z,
+                        plunge_feed,
+                    );
+                }
+            } else {
+                emit_safe_retract_transfer(
+                    moves,
+                    base,
+                    near.start,
+                    z_cur,
+                    z_next,
+                    safe_link_z,
+                    clearance_z,
+                    plunge_feed,
+                );
+            }
+            emit_contour_path_moves_scaled(moves, &near, z_next, cfg.linear_cut_feed, concave_arc, base);
+            cur_pos = Some(near.end());
+        }
+
+        // Final island boss cleanup passes
+        for ip in &island_paths {
+            let near = cur_pos.map_or_else(|| ip.clone(), |p| ip.starting_nearest(p));
+            if let Some(prev) = cur_pos {
+                if region.segment_valid(prev, near.start) {
+                    emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
+                } else {
+                    emit_safe_retract_transfer(
+                        moves,
+                        base,
+                        near.start,
+                        z_cur,
+                        z_next,
+                        safe_link_z,
+                        clearance_z,
+                        plunge_feed,
+                    );
+                }
+            } else {
+                emit_safe_retract_transfer(
+                    moves,
+                    base,
+                    near.start,
+                    z_cur,
+                    z_next,
+                    safe_link_z,
+                    clearance_z,
+                    plunge_feed,
+                );
+            }
+            emit_contour_path_moves_scaled(moves, &near, z_next, cfg.linear_cut_feed, concave_arc, base);
+            cur_pos = Some(near.end());
+        }
+
+        if let Some(cb) = cad_boundary {
+            attach_cad_to_last_cut(
+                moves,
+                json!({
+                    "kind": "pocket",
+                    "boundary": cb,
+                    "islands": cad_islands,
+                    "z_top": r2(z_top),
+                    "z_bottom": r2(z_next),
+                    "wall_alw": r2(leave_w),
+                    "floor_alw": r2(leave_f),
+                }),
+            );
+        }
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+        deepest_cut_z = deepest_cut_z.min(z_next);
+        z_cur = z_next;
+    }
+}

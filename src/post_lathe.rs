@@ -17,6 +17,25 @@ use crate::motion::{
     ToolSlot, ToolingMap, TraceEntry,
 };
 
+/// Controlled feed-per-rev used for sub-front-face flank-infeed Z shifts between threading passes.
+const THREAD_Z_SHIFT_FEED_MM_REV: f64 = 0.5;
+
+/// Emit a flank-infeed axial Z-shift between threading passes.
+/// When the target Z lies behind the raw bar front face (`zp < front_z`), use controlled linear
+/// feed (`G01`) rather than rapid (`G00`) so the tool never performs an axial rapid plunge inside
+/// the raw stock OD envelope (Issue #34 / Lean 4 `RAPID_PLUNGE_INTO_UNCUT_STOCK`).
+fn emit_thread_z_shift(lines: &mut Vec<String>, zp: f64, front_z: f64) {
+    if zp < front_z - 1e-6 {
+        lines.push(format!(
+            "G01 Z{} F{}",
+            fmt_num(zp),
+            fmt_num(THREAD_Z_SHIFT_FEED_MM_REV)
+        ));
+    } else {
+        lines.push(format!("G00 Z{}", fmt_num(zp)));
+    }
+}
+
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
     let trimmed = raw.trim_end_matches('0');
@@ -448,6 +467,10 @@ pub fn post_lathe_setups(
                     tools.push(tn.clone());
                 }
             }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
+            }
             emit_lathe_move_iso(&mut lines, mv, &slot_map, &mut modal, &machine, opts);
         }
         if let Some((si, st, src_ln, start_ln, tools)) = cur_step.take() {
@@ -488,6 +511,30 @@ pub fn post_lathe_setups(
 }
 
 /// Legacy golden-locked Syntec 22TA & Fanuc ISO lathe post-processor.
+/// The line written before every lathe setup after the first: an `M00` (or the `M01` / no stop
+/// the setup asked for with `pause:`) that tells the operator what to do with the part.
+/// Every controller gets one; a re-chucked part must never run on without a stop.
+fn inter_setup_stop(setup: &crate::motion::SetupMotion, semicolon_comments: bool) -> String {
+    let action = if setup.g52_shift.is_some() {
+        "CONTINUE ON REMAINING STOCK"
+    } else if setup.flipped {
+        "FLIP WORKPIECE"
+    } else {
+        "RELOAD WORKPIECE"
+    };
+    let text = format!("{action} FOR SETUP {}: {}", setup.index, comment(&setup.title));
+    let (stop, text) = match setup.setup_pause.as_deref() {
+        Some("none") => ("", text),
+        Some("m01") => ("M01 ", format!("OPTIONAL STOP - {text}")),
+        _ => ("M00 ", text),
+    };
+    if semicolon_comments {
+        format!("{stop}; {text}")
+    } else {
+        format!("{stop}({text})")
+    }
+}
+
 fn post_lathe_iso(
     plan: &MotionPlan,
     controller: &str,
@@ -522,37 +569,7 @@ fn post_lathe_iso(
                 lines.push("G28 U0.".into());
                 lines.push("G28 W0.".into());
             }
-            if setup.g52_shift.is_some() || setup.setup_pause.is_some() {
-                match setup.setup_pause.as_deref() {
-                    Some("none") => {
-                        lines.push(format!(
-                            "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                    Some("m01") => {
-                        lines.push(format!(
-                            "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                    _ => {
-                        lines.push(format!(
-                            "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                            setup.index,
-                            comment(&setup.title)
-                        ));
-                    }
-                }
-            } else {
-                lines.push(format!(
-                    "M00 (FLIP WORKPIECE FOR SETUP {}: {})",
-                    setup.index,
-                    comment(&setup.title)
-                ));
-            }
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -598,6 +615,10 @@ fn post_lathe_iso(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
             }
             emit_lathe_move_iso(&mut lines, mv, slot_map, &mut modal, machine, opts);
         }
@@ -932,13 +953,14 @@ fn emit_lathe_move_iso(
                     ));
                 }
                 ThreadCycleMode::G92 => {
+                    let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
                     let mut cur_tz = z_start;
                     if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                         for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
                                 if let Some(&zp) = pass_z_starts.get(idx) {
                                     if (zp - cur_tz).abs() > 1e-4 {
-                                        lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                        emit_thread_z_shift(lines, zp, front_z);
                                         cur_tz = zp;
                                     }
                                 }
@@ -991,30 +1013,8 @@ fn post_lathe_haas(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -1062,6 +1062,10 @@ fn post_lathe_haas(
                 }
             }
 
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
+            }
             let next_mv = setup.moves.get(mv_idx + 1);
             emit_lathe_move_haas(
                 &mut lines,
@@ -1353,13 +1357,14 @@ fn emit_lathe_move_haas(
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
                 .unwrap_or_default();
+            let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
             let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                 for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
                         if let Some(&zp) = pass_z_starts.get(idx) {
                             if (zp - cur_tz).abs() > 1e-4 {
-                                lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                emit_thread_z_shift(lines, zp, front_z);
                                 cur_tz = zp;
                             }
                         }
@@ -1408,30 +1413,8 @@ fn post_lathe_siemens(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 ; OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 ; CONTINUE ON REMAINING STOCK FOR SETUP {}: {}",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, true));
         }
         lines.push(format!("; SETUP {}: {}", setup.index, comment(&setup.title)));
         lines.push(setup.work_offset.clone());
@@ -1478,6 +1461,10 @@ fn post_lathe_siemens(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("; AUTO: {}", comment(&body)));
             }
             emit_lathe_move_siemens(
                 &mut lines,
@@ -1730,13 +1717,14 @@ fn emit_lathe_move_siemens(
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
                 .unwrap_or_default();
+            let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
             let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                 for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
                         let zp = pass_z_starts.get(idx).copied().unwrap_or(z_start);
                         if (zp - cur_tz).abs() > 1e-4 {
-                            lines.push(format!("G00 Z{}", fmt_num(zp)));
+                            emit_thread_z_shift(lines, zp, front_z);
                         }
                         let pass_dia = if side == "id" {
                             minor + 2.0 * dv
@@ -1790,30 +1778,8 @@ fn post_lathe_okuma(
 
     for (s_pos, setup) in plan.setups.iter().enumerate() {
         lines.push(String::new());
-        if s_pos > 0 && (setup.g52_shift.is_some() || setup.setup_pause.is_some()) {
-            match setup.setup_pause.as_deref() {
-                Some("none") => {
-                    lines.push(format!(
-                        "(CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                Some("m01") => {
-                    lines.push(format!(
-                        "M01 (OPTIONAL STOP - CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "M00 (CONTINUE ON REMAINING STOCK FOR SETUP {}: {})",
-                        setup.index,
-                        comment(&setup.title)
-                    ));
-                }
-            }
+        if s_pos > 0 {
+            lines.push(inter_setup_stop(setup, false));
         }
         lines.push(format!("(SETUP {}: {})", setup.index, comment(&setup.title)));
         emit_referencing_summary(&mut lines, setup, station_map, machine.dialect);
@@ -1860,6 +1826,10 @@ fn post_lathe_okuma(
                 if !tools.contains(tn) {
                     tools.push(tn.clone());
                 }
+            }
+            if let Some(auto_note) = mv.meta["auto_params_summary"].as_str() {
+                let body = auto_note.strip_prefix("AUTO: ").unwrap_or(auto_note).replace('%', "PCT");
+                lines.push(format!("(AUTO: {})", comment(&body)));
             }
             emit_lathe_move_okuma(
                 &mut lines,

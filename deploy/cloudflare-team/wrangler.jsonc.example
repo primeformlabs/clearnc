@@ -1,0 +1,66 @@
+// ClearNC Team Workspace — Cloudflare Workers Configuration Template
+//
+// Copy this file to `wrangler.jsonc` (gitignored) and replace the placeholder values
+// with your organization's Microsoft Entra ID tenant & app registration details.
+//
+// Secrets MUST be set via Wrangler (never commit secrets into wrangler.jsonc):
+//   npx wrangler secret put MS_CLIENT_SECRET
+//   npx wrangler secret put SESSION_SECRET
+{
+  "name": "clearnc-team-workspace",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-03-01",
+
+  // Serve ClearNC Studio static files directly from ../../web while always invoking
+  // the Worker first for authentication and team workspace API/WebSocket routes.
+  "assets": {
+    "directory": "../../web",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/auth/*"]
+  },
+
+  // Durable Object backed by embedded SQLite + WebSocket Hibernation API
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TEAM_WORKSPACE",
+        "class_name": "TeamWorkspaceDO"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TeamWorkspaceDO"]
+    }
+  ],
+
+  // Organization configuration (100% generic — replace with your own values)
+  "vars": {
+    "ORG_NAME": "Your Organization",
+    "MS_TENANT_ID": "00000000-0000-0000-0000-000000000000",
+    "MS_CLIENT_ID": "00000000-0000-0000-0000-000000000000",
+    // Optional comma-separated allowlist of email domains (e.g. "example.com,subsidiary.com").
+    // Leave empty to allow all accounts belonging to your single-tenant MS_TENANT_ID.
+    "ALLOWED_EMAIL_DOMAINS": "",
+    // Local development ONLY — NEVER set to "true" in production!
+    "DEV_AUTH": "false"
+  },
+
+  // Cloudflare Workers Logs + Traces observability
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+
+  // Optional: attach a custom domain on your Cloudflare zone
+  // "routes": [
+  //   {
+  //     "pattern": "clearnc.example.com",
+  //     "custom_domain": true
+  //   }
+  // ]
+}

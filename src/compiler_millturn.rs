@@ -21,7 +21,7 @@ use crate::compiler_lathe::{
     tip_vector, tnrc_code_for_tip,
 };
 use crate::compiler_mill3::{compile_mill3_with_pickup_mode, PickupMode};
-use crate::compiler_mill5::work_plane_basis;
+use crate::compiler_mill5::{op_spindle_rpm, work_plane_basis};
 use crate::expander::{EvalVal, EvaluatedProfile, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::lathe_path;
 use crate::motion::{MotionPlan, Move, SetupMotion};
@@ -2170,7 +2170,8 @@ pub fn compile_millturn_with_options(
                 if !tools_used.contains(&tool_name) {
                     tools_used.push(tool_name.clone());
                 }
-                let rpm = q_or(op.fields.get("speed"), 6000.0);
+                // `speed` may be rpm or surface speed (m/min); live tools need the rpm.
+                let rpm = op_spindle_rpm(prog, op, &tool_name);
                 let cool = op.fields.get("coolant").and_then(EvalVal::as_str).unwrap_or("flood");
 
                 let op_wp = op.work_plane.clone().unwrap_or(WorkPlaneSpec {

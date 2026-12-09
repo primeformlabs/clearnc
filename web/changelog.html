@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.18.14" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.18.14</span>
+        <span class="brand-tag">v0.20.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.18.14
+            Release Notes &middot; ClearNC v0.20.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 36 of 36 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 43 of 43 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,219 @@
           </article>
           -->
 
-          <!-- ===== v0.18.14 (LATEST): Tight Internal Lead-In Clamping & Zero-Gouge Narrow Slot Inset Fix ===== -->
-          <article id="v0.18.14" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.20.3 (LATEST): Self-Hostable Team Workspaces (Microsoft Entra ID SSO + Live Sync) & Issue #34 Lathe Fix ===== -->
+          <article id="v0.20.3" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.3" target="_blank" rel="noopener noreferrer">v0.20.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Studio &amp; Collaboration</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Organization Team Workspaces &amp; Lathe Threading Safety</span>
+                  <h2>Self-Hostable Team Workspaces (Microsoft Teams / Entra ID SSO + Live Shared Sync) &amp; Issue #34 Lathe Fix</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Self-Hostable Team Workspace Mode (Personal &amp; Shared Folders):</strong> Organizations can now self-host ClearNC Studio with single-tenant Microsoft Teams / Microsoft 365 (Entra ID) login, private <strong>My Personal</strong> folders, an organization-wide <strong>Shared Team</strong> folder, one-click &amp; drag-and-drop Move/Copy between folders, real-time WebSocket live sync, live teammate viewer presence, and non-destructive overwrite conflict protection &mdash; while public GitHub Pages stays 100% offline with zero changes.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Two Zero-Dependency Self-Hosting Backends:</strong> Includes ready-to-deploy generic backends for both <strong>Cloudflare Workers + Durable Objects (SQLite)</strong> and <strong>Linux / Node.js 22+ (SQLite + Nginx + systemd)</strong> with step-by-step setup guides and local dev mode.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #34 &mdash; Safe Sub-Z0 Lathe Threading Approaches &amp; Flank-Infeed Z-Shifts:</strong> Stepped OD threads behind a larger bar stock diameter now position Z outside stock OD before dropping radially in X, and sub-Z0 flank-infeed Z-shifts between <code>G92</code>/<code>G33</code> passes use controlled linear feed across Syntec, Fanuc, Haas, Siemens, and Okuma &mdash; fully certified by Lean 4 with zero golden controller drift.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.2: Universal Cleared-Depth Rapid Safety Floor (Issue #33) ===== -->
+          <article id="v0.20.2" class="release-entry" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.2" target="_blank" rel="noopener noreferrer">v0.20.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Shop-Floor Rapid Plunge Protection</span>
+                  <h2>Universal Cleared-Depth Rapid Safety Floor Across All 3-Axis &amp; 5-Axis Operations</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #33 — No Rapid Plunge Into Uncut Stock on Sub-Zero First Operations:</strong> Helical pocket, adaptive pocket, slot, and profile entries now respect the setup&rsquo;s actual deepest cleared cut depth across both Setup 1 and Setup 2 (as well as per-workplane 5-axis indexing), ensuring rapid descent always stops safely above uncut stock (at least <code>+0.5&nbsp;mm</code> margin) before starting controlled helical ramping or feed engagement.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Setup-Wide Rapid-Plunge Safety Guard:</strong> Added a deterministic setup-level rapid-plunge invariant matching Lean 4 formal safety semantics so no 3-axis milling operation can ever rapid downward below cleared depth plus safety margin.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Verified Across All 55 Machines, 18 Examples &amp; Lean 4:</strong> Zero golden controller drift across all 9 legacy controllers, zero 3D voxel rapid collisions, and full Lean 4 formal certification on sub-zero and stepped first operations.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.1: Monotonic Outer-Profile Radial Tracking & Corner-Only Raw-Stock Clipping ===== -->
+          <article id="v0.20.1" class="release-entry" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.1" target="_blank" rel="noopener noreferrer">v0.20.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Outer-Profile Air-Cut Elimination</span>
+                  <h2>Strictly Monotonic Outer-Profile Radial Tracking &amp; Corner-Only Raw-Stock Clipping</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Strictly Monotonic Sequential Outer Profiles:</strong> ClearNC now tracks the exact radial wall allowance and depth already cleared by prior outer-profile passes on the same contour, ensuring sequential roughing passes step strictly inward without ever jumping back outside into previously cleared space.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Open-Air Bidirectional Corner-Only Raw-Stock Clipping:</strong> When only the four raw rectangular stock corners protrude beyond the radial engagement limit (while all four straight walls are already clear), ClearNC clips only those protruding corner triangles with short bidirectional open-air arcs instead of running full-perimeter empty-air laps around the part.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Verified Across All 55 Machines, 18 Examples &amp; Lean 4:</strong> Zero collisions, zero gouges, zero mid-depth retracts, and full Lean 4 proof-kernel certification.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.0: 8 Compiler-Level Toolpath & Cycle-Time Optimizations ===== -->
+          <article id="v0.20.0" class="release-entry" data-categories="gcode sim 5axis language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.0" target="_blank" rel="noopener noreferrer">v0.20.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Zero-Syntax Compiler Toolpath Optimization</span>
+                  <h2>Smart Face Milling, Helical Profiling, Shortest-Path Holes, Wide Lathe Grooving, Path Smoothing, 3D/5-Axis Linking &amp; Stock-Aware Op 2</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Smart Face Milling:</strong> Full first-pass engagement with tight ~5&nbsp;mm outer edge overhang (single centered pass when stock fits; 2 passes instead of 3 on 140&times;100&nbsp;mm with &Oslash;63&nbsp;mm), default bidirectional zigzag at cut depth (optional <code>pattern: one_way</code>), tight entry/exit clearance, multi-level open-air Z chaining, automatic longer-axis orientation, and heavy-cut Pass-1 power protection in tough alloys.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Continuous Helical Profiling &amp; Zigzag Slotting:</strong> Multi-depth closed profiles spiral smoothly down to depth with zero mid-depth retracts or vertical entry witness marks, starting at the midpoint of the longest straight edge; multi-depth slots ramp continuously back and forth down to depth.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Shortest-Path Hole Routing &amp; Smart Hopping:</strong> Nearest-neighbor + 2-opt tour optimization across drilling, tapping, reaming, boring, and thread milling, paired with clamp- and boss-aware low-plane rapid hopping (<code>G99</code> when clear, automatic <code>G98</code> high retract over clamps).</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Wide Lathe Grooving &amp; Roughing Cleanup Pass:</strong> Staged plunge-and-turn wide grooving (with blade rigidity guardrails) followed by a single unbroken floor finish sweep, plus a profile-following rough cleanup pass with full circular-insert trailing-edge clearance on tapered/filleted shafts and bores.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Compiler Path Smoothing, 3D Steep-and-Shallow &amp; 5-Axis Short Linking:</strong> Exact chord-to-arc fitting (&le;5&nbsp;&mu;m deviation), smooth roughing corner feed modulation, overlap-free finish transitions, adaptive intermediate 3D Z slices, steep-and-shallow 3D finishing, clamp-safe 5-axis same-plane short linking, and minimum-angle rotary indexing.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Live-Z Rapid Approach, Smart Pecks, Gated Smoothing &amp; Stock-Aware Op 2:</strong> Vertical rapid-to-feed down to ~1.5&nbsp;mm above cleared floors, automatic chip-breaking (<code>G73</code>) vs. full-retract (<code>G83</code>) peck selection, machine-profile-gated dynamic smoothing, double-arm ATC metadata, and stock-aware Op 2 air-cut clipping for milling and turning.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Full-Matrix Lean 4 Certified:</strong> 173 core unit tests, all 8 new optimization suites, 55 machines, 18 Studio examples, and live Lean 4 proof-kernel certification across all four machining flavors verified green with zero errors, collisions, or gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_manifold_mill3">Try in ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.19.1: Shop-Floor Safety Hardening Across 5-Axis, Lathe, Side Setups, Contours & Dialects (PRs #26-#31) ===== -->
+          <article id="v0.19.1" class="release-entry" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.19.1" target="_blank" rel="noopener noreferrer">v0.19.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Shop-Floor Safety &amp; Controller Dialect Hardening</span>
+                  <h2>25 Cross-Flavor Safety Fixes Across 5-Axis, Lathe Carryover, Side Setups, Contours &amp; Controller Dialects</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>5-Axis &amp; Multi-Setup Safety (PR #26 &amp; #31):</strong> Enforced work-plane-keyed hole ordering on 5-axis and mill-turn setups, added mandatory inter-setup flip stops across all lathe controllers (Fanuc, Haas, Siemens, Okuma), converted mill-turn live-tool surface speeds (m/min) to RPM, fixed low <code>max_spindle</code> panics, removed phantom B-axis rotary homes on A/C trunnions, kept Fanuc pickup macros off Siemens/Okuma 3-axis mills, added Siemens local work shifts (<code>TRANS</code>), and honored <code>--controller</code> in CLI validation.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Contour Arcs, Units &amp; 6-Sided Setups (PR #27 &amp; #28):</strong> Eliminated full 360&deg; zero-length corner arcs on filleted regular polygons, unified undirected arc direction regardless of adjacent fillets, rejected diameter values passed for radii, used rotated setup-local stock extents on side setups, sized spec-only taps from thread nominal diameter in simulation, and aligned <code>&plusmn;90deg_about_x</code> flip aliases with the right-hand rule.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Lathe Carryover &amp; Validator Physics (PR #29 &amp; #30):</strong> Enforced Op 2 lathe jaw checks without an explicit jaw face, carried Op 1 through-bores and parted lengths into Op 2, preserved profile fillets/chamfers on lathe finish passes, checked hex-bar bore clearance across flats, fixed tailstock beam-deflection normalization and single-station groove/thread spans, caught stepped holders wider than the cutter along pocket walls, aligned chamfer tip geometry, compared mixed-unit feeds, and extended bounding-box checks to polygons, polylines, and slots.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Full Regression &amp; Lean 4 Certified:</strong> All 6 new PR test suites, 151 core tests, 55 machines, 18 Studio examples, and Lean 4 formal G-code certification verified green with zero errors, collisions, or gouges.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.19.0: Adaptive Clearing, Stock-Aware Rest, Helical Thread Milling, Closed-Loop Probing & Intent-Only Auto-Parameters ===== -->
+          <article id="v0.19.0" class="release-entry" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.19.0" target="_blank" rel="noopener noreferrer">v0.19.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Mature CAM Capabilities &amp; Intent-Only Programming</span>
+                  <h2>2D Adaptive Clearing, Stock-Aware Rest Machining, Helical Thread Milling, Closed-Loop Probing &amp; Intent-Only Auto-Parameters</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Full 2D Adaptive Clearing &amp; High-Efficiency Milling (HEM):</strong> Constant-engagement trochoidal/adaptive pocket clearing with outside-in air entry for open pockets (preserving sloped/angled walls), floor micro-lift on non-cutting return moves, and radial chip-thinning (RCT) feed optimization.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>True Stock-Aware Rest Machining:</strong> Computes exact uncut material remaining from prior roughing passes to peel only uncut corners with zero straight-wall air-cutting, and automatically infers the prior roughing tool when omitted.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Native Helical Thread Milling:</strong> Full single-point and multi-form carbide thread milling (ID/OD, RH/LH, metric &amp; imperial, multi-pass radial infeed, spring passes, wear/controller cutter compensation with open-air tangential lead-in) using the same hole-pattern syntax as tapping.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Closed-Loop In-Process Probing &amp; Adaptive Tool-Wear Compensation:</strong> Inline <code>verify_size</code> (including <code>verify_size: 0.015mm</code> shorthand) and standalone probe-and-adjust cycles across Fanuc, Mitsubishi M80, Haas, Mazak, Siemens, and Okuma controls — with clamped wear-offset adjustments, out-of-tolerance halts, and a manual operator-gauge fallback mode.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Intent-Only Auto-Parameters (Milling, Turning &amp; Mill-Turn):</strong> Automatically derives omitted speeds, feeds, CSS + safe max-RPM clamps, axial/radial cut depths, boring-bar L/D reach derating, threading pass schedules, entries, lead-ins, pecks, and coolant — cutting ~64% of milling parameter boilerplate with full G-code and Process Health transparency while never overriding explicit user values.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>118 Lean 4 Safety Proofs, Lathe ID-Bore &amp; G76 Parity &amp; 18 Verified Examples:</strong> Expanded formal verification to 118 standard-axiom Lean 4 theorems (zero shortcuts) covering advanced CAM safety, Siemens/Okuma 3-axis kernel parity, conservative lathe cleared-ID-bore tracking, and G76 multi-pass threading parity — plus two new Intent-Only showcase examples (SUS304 3-axis manifold &amp; EN8 lathe shaft) certified across all 55 machines.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_manifold_mill3">Try Intent-Only Milling <span class="arr" aria-hidden="true">&rarr;</span></a>
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_shaft_lathe">Try Intent-Only Turning <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.15: Lean 4 Swept-Path & 5-Axis Singularity Proofs, HEM/Trochoidal Health & Sub-1mm Stepover ===== -->
+          <article id="v0.18.15" class="release-entry" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.15" target="_blank" rel="noopener noreferrer">v0.18.15</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Formal Swept-Path Proofs &amp; True Full-Flute HEM</span>
+                  <h2>Lean 4 Swept-Path 3D Keep-Out &amp; 5-Axis Singularity Proofs, Fail-Closed Gatekeeper &amp; HEM-Aware Health</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Lean 4 Swept-Path 3D Keep-Out, Fail-Closed Gatekeeper &amp; 5-Axis Singularity Proofs:</strong> Upgraded the formal safety gatekeeper across all four machining flavors to verify full 3D straight-line rapid segments against every clamp and chuck keep-out box, reject unrecognized G/M/macro commands fail-closed, bound 5-axis RTCP rotary jumps / gimbal-lock pole whip and clearance-sphere safety, and formalize closed-pocket full-slot engagement &amp; cantilever deflection bounds.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Sub-1&nbsp;mm Pocket Step-Over &amp; Secondary Opening-Pass Derating:</strong> Removed the 1.0&nbsp;mm minimum pocket step-over floor so small end mills honor fine HEM radial step-overs (down to 10%&nbsp;D), and extended full-slot opening-pass feed derating to secondary multi-lobe pocket regions and concentric annular grooves.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>HEM/Trochoidal-Aware Load &amp; Health + Post-Pocket Finish Tracking:</strong> Validation and Load &amp; Health now score narrow stainless/titanium trochoidal slots at their real peel step-over (unlocking full-flute-length HEM passes) and evaluate internal finish profiles after a pocket or pilot drill at their true remaining wall allowance instead of a hardcoded 45%&nbsp;D.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.18.14: Tight Internal Lead-In Clamping & Zero-Gouge Narrow Slot Inset Fix ===== -->
+          <article id="v0.18.14" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.18.14" target="_blank" rel="noopener noreferrer">v0.18.14</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 08, 2026</span>
@@ -138,7 +349,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Tight Internal Contour Safety</span>
+                  <span class="release-kicker">Tight Internal Contour Safety</span>
                   <h2>Tight Internal Lead-In Clamping &amp; Exact Narrow-Slot Inset Geometry</h2>
                 </div>
               </div>
@@ -1570,7 +1781,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.18.14 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.20.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1585,6 +1796,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.18.14"></script>
+  <script src="./landing.js?v=0.20.3"></script>
 </body>
 </html>

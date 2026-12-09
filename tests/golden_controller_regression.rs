@@ -33,21 +33,24 @@ fn canonical_gcode(gc: &CompiledGcode) -> String {
 #[test]
 fn all_nine_legacy_controllers_match_exact_golden_gcode_bytes() {
     let cases: &[(&str, &str, u64, usize)] = &[
-        // Updated after pocket centering, nearest-point linking, full-slot opening feed derating,
-        // and internal concave-arc inverse-radius feed scaling (audited, 0 collisions / 0 gouges).
-        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0xcbd6277d634f74aa, 955),
-        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0xacdf23489d0348ac, 959),
-        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x713049eceac23dc7, 970),
-        // Updated after pocket nearest-point linking & concave-arc feed scaling (audited, 0 collisions).
-        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0x1534297f5a941b1e, 630),
-        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0x2fdd4ef65bdaf7f7, 631),
-        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x82ba945e3a7f6b48, 474),
-        // Updated in v0.13.0 (line-by-line audited): Issue #18 Bug #18 honors drive_shaft_lathe's
-        // groove edge_chamfer (0.3mm), thread flank_29deg Z-shifted infeed, and part_off back_chamfer (0.5mm)
-        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x20d410f9ccae9bf5, 228),
-        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0xe748531a847b3d15, 228),
-        // Updated after internal concave-arc feed scaling (audited, 0 collisions / 0 gouges).
-        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0xe1d865c236b084f1, 351),
+        // Updated after monotonic outer-profile tracking & open-air bidirectional corner-only raw-stock clipping
+        // (934/938/949 lines on sensor_bracket_mill3.cnc; -9 lines vs v0.20.0, zero mid-depth retracts,
+        // eliminates full-perimeter air laps on oversized raw corners; audited: 0 collisions / 0 gouges / Lean 4 certified).
+        ("sensor_bracket_mill3.cnc", "mitsubishi_m80", 0x487c868871602018, 934),
+        ("sensor_bracket_mill3.cnc", "fanuc_mill", 0x7e1e1a0381b64f16, 938),
+        ("sensor_bracket_mill3.cnc", "mazak_matrix_nexus2", 0x722b9eb0de7e44a3, 949),
+        // Updated after midpoint-of-longest-straight-edge entry (+1) + 5-axis direct plane-to-plane indexing (-6 on Fanuc/M80):
+        // 630->625 (fanuc_5axis), 631->626 (mitsubishi_m80_5axis), 474->475 (siemens_840d); audited: 0 collisions / 0 gouges / Lean 4 certified.
+        ("manifold_5sided_mill5.cnc", "fanuc_5axis", 0xd9567ba7676ddc91, 625),
+        ("manifold_5sided_mill5.cnc", "mitsubishi_m80_5axis", 0xbb39941ca0884690, 626),
+        ("manifold_5sided_mill5.cnc", "siemens_840d", 0x1561e897b5c5cf4b, 475),
+        // Updated after G71-style profile-following rough cleanup pass on chamfered/filleted `od_shaft`
+        // (+11 lines: 228->239; narrow 3.0mm/3.5mm grooves unchanged; audited: 0 collisions, 0 gouges, Lean 4 certified).
+        ("drive_shaft_lathe.cnc", "syntec_22ta", 0x4a17571edcf18389, 239),
+        ("drive_shaft_lathe.cnc", "fanuc_lathe", 0x17340e9aa7d4b7a9, 239),
+        // Updated after Live-Z vertical rapid-to-feed approach on multi-level C-axis pockets (same 351 lines;
+        // audited: 0 collisions, 0 gouges, Lean 4 millturn certified).
+        ("drive_hub_integrex_i200st.cnc", "mazak_integrex_i200st", 0x5ba7453db43080d3, 351),
     ];
 
     let ex_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");

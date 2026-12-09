@@ -3,7 +3,9 @@
 
 #![cfg_attr(not(all(feature = "wasm", target_arch = "wasm32")), forbid(unsafe_code))]
 
+pub mod adaptive_mill;
 pub mod ast;
+pub mod auto_params;
 pub mod builder;
 pub mod cad_csg3d;
 pub mod certify;
@@ -11,17 +13,23 @@ pub mod compiler_lathe;
 pub mod compiler_mill3;
 pub mod compiler_mill5;
 pub mod compiler_millturn;
+pub mod cycle_opt;
 pub mod diagnostics;
 pub mod expander;
 pub mod gcode_verify;
 pub mod geom2d;
 pub mod gouge_verify;
+pub mod hole_opt;
+pub mod inprocess_probe;
+pub mod lathe_opt;
 pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
 pub mod motion;
+pub mod op2_stock_clip;
 pub mod optimizer;
 pub mod parser;
+pub mod path_smoothing;
 pub mod post_lathe;
 pub mod post_mill3;
 pub mod post_mill5;
@@ -29,12 +37,16 @@ pub mod post_millturn;
 pub mod post_tool_setup;
 pub mod pretty;
 pub mod process_health;
+pub mod profile_opt;
+pub mod rest_stock2d;
 pub mod schema;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 pub mod serve;
 pub mod simulate;
 pub mod simulate_mill5;
 pub mod simulate_millturn;
+pub mod surf3d_opt;
+pub mod thread_mill;
 pub mod turning_geom;
 pub mod units;
 pub mod validator;
@@ -48,6 +60,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 pub use ast::ProgramAst;
+pub use auto_params::{AutoDerivedField, AutoDerivedOp};
 pub use builder::{
     expr, transform, OpBuilder, ProfileBuilder, ProgramBuilder, RawMove, SetupBuilder, StepBuilder,
     ToolBuilder,
@@ -123,6 +136,8 @@ pub struct CompileResult {
     pub gcode_verification: Option<GcodeVerificationReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_health: Option<ProcessHealthReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_derived_ops: Vec<AutoDerivedOp>,
 }
 
 /// Validate a [`ProgramAst`] directly in memory without reparsing text.
@@ -134,11 +149,20 @@ pub fn validate_ast_for_controller(
     ast: &ProgramAst,
     controller: Option<&str>,
 ) -> (ValidationReport, ExpandedProgram) {
-    let mut report = ValidationReport::default();
-    let expanded = expander::expand_program(ast, &mut report);
-    let machine = controller.and_then(machines::resolve_machine);
-    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    let (report, expanded, _) = validate_ast_for_controller_with_auto(ast, controller);
     (report, expanded)
+}
+
+fn validate_ast_for_controller_with_auto(
+    ast: &ProgramAst,
+    controller: Option<&str>,
+) -> (ValidationReport, ExpandedProgram, Vec<AutoDerivedOp>) {
+    let mut report = ValidationReport::default();
+    let mut expanded = expander::expand_program(ast, &mut report);
+    let machine = controller.and_then(machines::resolve_machine);
+    let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
+    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    (report, expanded, auto_ops)
 }
 
 pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgram>) {
@@ -149,18 +173,27 @@ pub fn validate_source_for_controller(
     source: &str,
     controller: Option<&str>,
 ) -> (ValidationReport, Option<ExpandedProgram>) {
+    let (report, expanded, _) = validate_source_for_controller_with_auto(source, controller);
+    (report, expanded)
+}
+
+fn validate_source_for_controller_with_auto(
+    source: &str,
+    controller: Option<&str>,
+) -> (ValidationReport, Option<ExpandedProgram>, Vec<AutoDerivedOp>) {
     let mut report = ValidationReport::default();
     let ast = match parse(source) {
         Ok(a) => a,
         Err(e) => {
             report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
-            return (report, None);
+            return (report, None, Vec::new());
         }
     };
-    let expanded = expander::expand_program(&ast, &mut report);
+    let mut expanded = expander::expand_program(&ast, &mut report);
     let machine = controller.and_then(machines::resolve_machine);
+    let auto_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
-    (report, Some(expanded))
+    (report, Some(expanded), auto_ops)
 }
 
 pub fn simulate_ast(
@@ -181,7 +214,7 @@ pub fn simulate_ast(
     }
     let staged = workholding_stages::distribute_multistage_program(&expanded);
     let (optimized, opt_summary) = optimizer::optimize_program(&staged, optimize_tool_changes);
-    let plan = if optimized.flavor == "lathe" {
+    let mut plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
     } else if optimized.flavor == "mill_5axis" {
         compiler_mill5::compile_mill5(&optimized)
@@ -190,6 +223,9 @@ pub fn simulate_ast(
     } else {
         compiler_mill3::compile_mill3(&optimized)
     };
+    if optimized.flavor == "mill_3axis" {
+        path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
+    }
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
     (report, Some(sim), optimized, Some(opt_summary))
@@ -262,7 +298,7 @@ pub fn simulate_source_with_pickup_mode(
     }
     let staged = workholding_stages::distribute_multistage_program(&expanded);
     let (optimized, opt_summary) = optimizer::optimize_program(&staged, optimize_tool_changes);
-    let plan = if optimized.flavor == "lathe" {
+    let mut plan = if optimized.flavor == "lathe" {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_lathe::compile_lathe_with_options(&optimized, None, mode)
     } else if optimized.flavor == "mill_5axis" {
@@ -275,6 +311,9 @@ pub fn simulate_source_with_pickup_mode(
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode)
     };
+    if optimized.flavor == "mill_3axis" {
+        path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
+    }
     let sim = simulate::simulate_program_with_resolution(&optimized, &plan, SimResolution::from_opt(resolution));
     sim.append_diagnostics(&mut report);
     (report, Some(sim), Some(optimized), Some(opt_summary))
@@ -350,8 +389,9 @@ pub fn compile_program_with_all_options(
 /// Compile a [`ProgramAst`] directly in memory with full v2 [`CompileOptions`]
 /// (decoupled T/H/D `ToolingMap`, `G52` shifts, `G76` threading, soft-jaw sub-programs, etc.).
 pub fn compile_ast(ast: &ProgramAst, options: &CompileOptions) -> CompileResult {
-    let (report, expanded) = validate_ast_for_controller(ast, options.controller.as_deref());
-    compile_expanded(expanded, report, options, None, None)
+    let (report, expanded, auto_ops) =
+        validate_ast_for_controller_with_auto(ast, options.controller.as_deref());
+    compile_expanded(expanded, report, auto_ops, options, None, None)
 }
 
 /// Compile ClearNC source text with full v2 [`CompileOptions`].
@@ -366,7 +406,8 @@ pub fn compile_program_with_config_and_pickup(
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
 ) -> CompileResult {
-    let (report, expanded_opt) = validate_source_for_controller(source, options.controller.as_deref());
+    let (report, expanded_opt, auto_ops) =
+        validate_source_for_controller_with_auto(source, options.controller.as_deref());
     let Some(expanded) = expanded_opt else {
         return CompileResult {
             ok: false,
@@ -383,9 +424,10 @@ pub fn compile_program_with_config_and_pickup(
             optimization: None,
             gcode_verification: None,
             process_health: None,
+            auto_derived_ops: Vec::new(),
         };
     };
-    compile_expanded(expanded, report, options, has_probe, pickup_mode)
+    compile_expanded(expanded, report, auto_ops, options, has_probe, pickup_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -414,9 +456,54 @@ pub fn compile_program_with_pickup_mode(
     compile_program_with_config_and_pickup(source, &opts, has_probe, pickup_mode)
 }
 
+/// The 3-axis post writes probe and guided-macro pickups as Fanuc Macro B (`#5021`, `G10 L2`,
+/// `G68 R#189`) and Renishaw `G65 P98xx` cycles for every dialect. Siemens and Okuma controls run
+/// neither (the 5-axis post has native CYCLE977 / CALL OO10 cycles; the 3-axis post does not), so
+/// when a mill3 plan holds such a pickup on those dialects this warns and returns the manual
+/// (M00 checklist) mode to recompile with.
+fn macro_free_pickup(
+    plan: &motion::MotionPlan,
+    mode: compiler_mill3::PickupMode,
+    machine: Option<&machines::MachineProfile>,
+    report: &mut ValidationReport,
+) -> Option<compiler_mill3::PickupMode> {
+    use compiler_mill3::PickupMode;
+    use machines::ControllerDialect;
+    if mode == PickupMode::Manual {
+        return None;
+    }
+    let m = machine?;
+    if !matches!(m.dialect, ControllerDialect::Siemens840d | ControllerDialect::OkumaOsp) {
+        return None;
+    }
+    let uses_macro = plan.setups.iter().flat_map(|s| &s.moves).any(|mv| {
+        mv.kind == "probe"
+            || (mv.kind == "pause" && matches!(mv.meta["mode"].as_str(), Some("guided_macro" | "probe")))
+    });
+    if !uses_macro {
+        return None;
+    }
+    let requested = if mode == PickupMode::Probe { "Probe" } else { "Guided-macro" };
+    report.add_warning(
+        "CNC-GC07",
+        "pickup_macro_unsupported_dialect",
+        format!(
+            "{requested} pickup posts Fanuc Macro B / Renishaw G65 cycles, which {} ({}) cannot run. Using the manual pickup (M00 checklist) instead.",
+            m.header_label(),
+            m.dialect.as_str()
+        ),
+        None,
+        None,
+        None,
+        Some("Set the work offset at the M00 by hand, or post probe and guided-macro pickups to a Fanuc-macro controller."),
+    );
+    Some(PickupMode::Manual)
+}
+
 fn compile_expanded(
     expanded: ExpandedProgram,
     mut report: ValidationReport,
+    auto_derived_ops: Vec<AutoDerivedOp>,
     options: &CompileOptions,
     has_probe: Option<bool>,
     pickup_mode: Option<&str>,
@@ -440,14 +527,17 @@ fn compile_expanded(
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
-            let plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
+            let mut plan = compiler_lathe::compile_lathe_with_options(&optimized, machine.as_ref(), mode);
+            auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
-            let health = Some(process_health::evaluate_process_health(
+            let mut health_report = process_health::evaluate_process_health(
                 &optimized,
                 machine.as_ref(),
                 Some(&plan),
-            ));
+            );
+            auto_params::attach_to_process_health(&auto_derived_ops, &mut health_report);
+            let health = Some(health_report);
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -477,6 +567,7 @@ fn compile_expanded(
                     optimization: Some(opt_summary),
                     gcode_verification: None,
                     process_health: health,
+                    auto_derived_ops,
                 };
             }
             let post_res = if options.lathe_post.split_setups {
@@ -537,6 +628,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
                 Err(msg) => {
@@ -556,6 +648,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: None,
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
             }
@@ -567,14 +660,21 @@ fn compile_expanded(
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&staged, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
-            let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
+            let mut plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
+            if let Some(m) = macro_free_pickup(&plan, mode, machine.as_ref(), &mut report) {
+                plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, m);
+            }
+            auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
+            path_smoothing::optimize_mill3_plan(&mut plan, &optimized);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
-            let health = Some(process_health::evaluate_process_health(
+            let mut health_report = process_health::evaluate_process_health(
                 &optimized,
                 machine.as_ref(),
                 Some(&plan),
-            ));
+            );
+            auto_params::attach_to_process_health(&auto_derived_ops, &mut health_report);
+            let health = Some(health_report);
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -604,6 +704,7 @@ fn compile_expanded(
                     optimization: Some(opt_summary),
                     gcode_verification: None,
                     process_health: health,
+                    auto_derived_ops,
                 };
             }
             match post_mill3::post_mill3_with_options(
@@ -652,6 +753,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
                 Err(msg) => {
@@ -671,6 +773,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: None,
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
             }
@@ -681,14 +784,17 @@ fn compile_expanded(
             let (optimized, opt_summary) =
                 optimizer::optimize_program(&expanded, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
-            let plan = compiler_mill5::compile_mill5_with_pickup_mode(&optimized, mode);
+            let mut plan = compiler_mill5::compile_mill5_with_pickup_mode(&optimized, mode);
+            auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
-            let health = Some(process_health::evaluate_process_health(
+            let mut health_report = process_health::evaluate_process_health(
                 &optimized,
                 machine.as_ref(),
                 Some(&plan),
-            ));
+            );
+            auto_params::attach_to_process_health(&auto_derived_ops, &mut health_report);
+            let health = Some(health_report);
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -718,6 +824,7 @@ fn compile_expanded(
                     optimization: Some(opt_summary),
                     gcode_verification: None,
                     process_health: health,
+                    auto_derived_ops,
                 };
             }
             match post_mill5::post_mill5_with_tooling_map(
@@ -765,6 +872,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
                 Err(msg) => {
@@ -784,6 +892,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: None,
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
             }
@@ -793,14 +902,17 @@ fn compile_expanded(
             let machine = machines::resolve_machine(ctrl);
             let (optimized, opt_summary) = optimizer::optimize_program(&expanded, Some(false));
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
-            let plan = compiler_millturn::compile_millturn_with_options(&optimized, mode);
+            let mut plan = compiler_millturn::compile_millturn_with_options(&optimized, mode);
+            auto_params::annotate_motion_plan(&auto_derived_ops, &mut plan);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
             let est = plan.estimate_cycle_seconds(15000.0, 6.0);
-            let health = Some(process_health::evaluate_process_health(
+            let mut health_report = process_health::evaluate_process_health(
                 &optimized,
                 machine.as_ref(),
                 Some(&plan),
-            ));
+            );
+            auto_params::attach_to_process_health(&auto_derived_ops, &mut health_report);
+            let health = Some(health_report);
             let sim = if optimized.setups.is_empty() {
                 None
             } else {
@@ -830,6 +942,7 @@ fn compile_expanded(
                     optimization: Some(opt_summary),
                     gcode_verification: None,
                     process_health: health,
+                    auto_derived_ops,
                 };
             }
             match post_millturn::post_millturn(
@@ -877,6 +990,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: Some(gc_verify),
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
                 Err(msg) => {
@@ -896,6 +1010,7 @@ fn compile_expanded(
                         optimization: Some(opt_summary),
                         gcode_verification: None,
                         process_health: health,
+                        auto_derived_ops,
                     }
                 }
             }
@@ -919,6 +1034,7 @@ fn compile_expanded(
                 optimization: None,
                 gcode_verification: None,
                 process_health: None,
+                auto_derived_ops,
             }
         }
     }

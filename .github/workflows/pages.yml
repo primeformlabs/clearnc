@@ -1,8 +1,8 @@
-name: Deploy ClearNC Studio to GitHub Pages
+name: Deploy ClearNC Studio to GitHub Pages (Manual)
 
+# Automatic Studio deployment now runs exclusively inside release.yml on `v*` release tags
+# so pushing to `main` only runs CI & Lean 4 proofs and never ships unversioned builds.
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
