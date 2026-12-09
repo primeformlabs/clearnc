@@ -105,6 +105,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
     "riser_height", "from_setup", "workpiece", "flip", "flipped", "pins", "keep_out",
+    "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
     "clamp_on_dia", "part_length", "size", "vise_stop_x", "soft_jaw_contour",
@@ -217,7 +218,7 @@ fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "sampled_5axis" => Some(&[
             "tool", "moves", "rtcp", "feed_mode", "speed", "feed", "coolant",
         ]),
-        "clamp_swap" => Some(&["pause_reason", "release_clamps"]),
+        "clamp_swap" => Some(&["pause_reason", "release_clamps", "install_clamps", "stage_name"]),
         "reclamp" => Some(&["action", "instruction", "release", "release_clamps", "seats"]),
         "datum_pickup" => Some(&[
             "feature_type", "flip_note", "from_datum", "manual_method", "manual_note",
@@ -2642,6 +2643,8 @@ fn validate_blocks_and_tools(
             ("chuck_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("trunnion_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("clamp_on_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+            ("clamp_clearance", &[Dimension::Length][..], SignRule::NonNeg),
+            ("blend_overlap", &[Dimension::Length][..], SignRule::NonNeg),
         ] {
             if let Some(v) = setup.workholding.get(k) {
                 check_qty_unit_and_sign(v, allowed, sign, &format!("workholding.{k}"), Some(setup.span), Some(s_title), None, report);
@@ -2693,6 +2696,61 @@ fn validate_blocks_and_tools(
                                         None,
                                         None,
                                     );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Validate multi-stage workholding stage clamps (same positive size / unit checks)
+        if let Some(EvalVal::List(stage_items)) = setup.workholding.get("stages") {
+            for (sidx, st) in stage_items.iter().enumerate() {
+                if let EvalVal::Call { name, kwargs, .. } = st {
+                    if name == "stage" {
+                        let st_name = kwargs
+                            .get("name")
+                            .and_then(EvalVal::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Stage {}", sidx + 1));
+                        if let Some(EvalVal::List(items)) = kwargs.get("keep_out") {
+                            for (idx, it) in items.iter().enumerate() {
+                                if let EvalVal::Call { name: cn, kwargs: ckw, .. } = it {
+                                    if cn == "clamp" || cn == "polygon_clamp" {
+                                        let cname = ckw
+                                            .get("name")
+                                            .and_then(EvalVal::as_str)
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| format!("{st_name}_clamp_{}", idx + 1));
+                                        if let Some(zt) = ckw.get("z_top") {
+                                            check_qty_unit_and_sign(zt, &[Dimension::Length], SignRule::Any, &format!("stage '{st_name}' clamp '{cname}'.z_top"), Some(setup.span), Some(s_title), None, report);
+                                        }
+                                        if let Some(EvalVal::Tuple(c)) = ckw.get("center") {
+                                            for (ci, cv) in c.iter().enumerate() {
+                                                check_qty_unit_and_sign(cv, &[Dimension::Length], SignRule::Any, &format!("stage '{st_name}' clamp '{cname}'.center[{ci}]"), Some(setup.span), Some(s_title), None, report);
+                                            }
+                                        }
+                                        if let Some(sz) = ckw.get("size") {
+                                            if let EvalVal::Tuple(t) = sz {
+                                                if t.len() == 2 {
+                                                    let sx = check_qty_unit_and_sign(&t[0], &[Dimension::Length], SignRule::Positive, &format!("stage '{st_name}' clamp '{cname}'.size.x"), Some(setup.span), Some(s_title), None, report);
+                                                    let sy = check_qty_unit_and_sign(&t[1], &[Dimension::Length], SignRule::Positive, &format!("stage '{st_name}' clamp '{cname}'.size.y"), Some(setup.span), Some(s_title), None, report);
+                                                    if sx.is_none() || sy.is_none() {
+                                                        report.add_error(
+                                                            "CNC-M06",
+                                                            "invalid_clamp_geometry",
+                                                            format!("Stage '{st_name}' clamp '{cname}' size must specify strictly positive (X mm, Y mm) dimensions."),
+                                                            Some(setup.span),
+                                                            Some(s_title),
+                                                            None,
+                                                            Some("Use positive width and depth for every keep_out clamp (e.g. size: (30mm, 40mm))."),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4147,7 +4205,7 @@ fn validate_slot_cutter_fit(
     }
 }
 
-fn parse_tool_holder_stages(
+pub(crate) fn parse_tool_holder_stages(
     tool: &HashMap<String, EvalVal>,
     reach: Option<f64>,
 ) -> Vec<turning_geom::SteppedHolderStage> {
@@ -7819,7 +7877,15 @@ fn validate_mill3(
             );
         }
 
-        let mut active_clamps = extract_clamps(&setup.workholding);
+        let multistage_cfg = crate::workholding_stages::extract_stage_config(&setup.workholding);
+        if let Some(ref cfg) = multistage_cfg {
+            crate::workholding_stages::validate_multistage_setup(prog, setup, cfg, report);
+        }
+        let mut active_clamps = if multistage_cfg.is_some() {
+            HashMap::new()
+        } else {
+            extract_clamps(&setup.workholding)
+        };
         if let Some(rz) = retract_z {
             for (cname, czone) in &active_clamps {
                 if rz <= czone.z_top() {
@@ -7954,6 +8020,13 @@ fn validate_mill3(
                         }
                     } else {
                         active_clamps.clear();
+                    }
+                    if let Some(EvalVal::List(new_items)) = op.fields.get("install_clamps") {
+                        let mut tmp = HashMap::new();
+                        tmp.insert("keep_out".into(), EvalVal::List(new_items.clone()));
+                        for (k, v) in extract_clamps(&tmp) {
+                            active_clamps.insert(k, v);
+                        }
                     }
                     continue;
                 }

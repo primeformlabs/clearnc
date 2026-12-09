@@ -1637,9 +1637,15 @@ fn replay_and_verify_mill_setup(
             }
             events.push(MillReplayEvent::Pause { line: line_no });
             let reason = pl.comments.first().cloned().unwrap_or_else(|| "M00".into());
-            let is_clamp_swap = setup_has_clamp_swap
-                || reason.to_ascii_uppercase().contains("CLAMP")
-                || cur_step_title.to_ascii_uppercase().contains("CLAMP");
+            let reason_u = reason.to_ascii_uppercase();
+            let step_u = cur_step_title.to_ascii_uppercase();
+            let is_non_swap_pause = reason_u.contains("PRE-CUT SETUP")
+                || reason_u.contains("LOCATE")
+                || reason_u.contains("RECLAMP");
+            let is_clamp_swap = reason_u.contains("CLAMP SWAP")
+                || step_u.contains("CLAMP SWAP")
+                || (!is_non_swap_pause
+                    && (setup_has_clamp_swap || reason_u.contains("CLAMP") || step_u.contains("CLAMP")));
             sim_moves.push(Move {
                 kind: "pause".into(),
                 setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),

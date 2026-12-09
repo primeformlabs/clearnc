@@ -698,7 +698,7 @@ fn all_18_examples_compile_zero_collisions_zero_gouges_and_preserve_metadata() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cnc"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 18, "expected 18 example programs, found {}", files.len());
+    assert_eq!(files.len(), 19, "expected 19 example programs, found {}", files.len());
 
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy();

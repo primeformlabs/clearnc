@@ -584,8 +584,9 @@ function buildFixtureSolidMesh(M, fullCount) {
   if (Array.isArray(M.clamps)) {
     const cr = 0.84, cg = 0.46, cb = 0.14;
     for (const cl of M.clamps) {
+      const notYetInstalled = cl.installed_at_segment != null && fullCount < cl.installed_at_segment;
       const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
-      if (released) continue;
+      if (notYetInstalled || released) continue;
       const zBot = cl.z_top > zMax + 0.25 ? zMax + 0.05 : zMax - 1.0;
       const zTop = Math.max(zBot + 0.5, cl.z_top);
       appendSolidBox3D(verts, cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, cr, cg, cb);
@@ -6916,10 +6917,10 @@ export class ClearNCVisualizer {
       // 1b. Hardware Depth-Buffered Workholding Solids + Crisp Dark Edges (all 5 multi-setup plans)
       // Uses fxCount so unconfirmed checkpoint transitions stay in their BEFORE state until confirmed!
       const activeClampMask = Array.isArray(M.clamps)
-        ? M.clamps.map((cl) => (cl.released_at_segment != null && fxCount >= cl.released_at_segment ? '0' : '1')).join('')
+        ? M.clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
         : '';
       const activeToeMask = Array.isArray(M.toe_clamps)
-        ? M.toe_clamps.map((cl) => (cl.released_at_segment != null && fxCount >= cl.released_at_segment ? '0' : '1')).join('')
+        ? M.toe_clamps.map((cl) => ((cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment) ? '0' : '1')).join('')
         : '';
       const reseatedFlag = M.reseat_at_segment != null && fxCount >= M.reseat_at_segment ? '1' : '0';
       const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
@@ -6989,8 +6990,8 @@ export class ClearNCVisualizer {
     // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
     if (Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
-        const released = cl.released_at_segment != null && fxCount >= cl.released_at_segment;
-        if (!useWebGL && !released) {
+        const inactive = (cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment);
+        if (!useWebGL && !inactive) {
           this._drawBox3D(
             ctx,
             project,
@@ -7000,7 +7001,7 @@ export class ClearNCVisualizer {
             '#fb923c'
           );
         }
-        if (!released) {
+        if (!inactive) {
           const lblPt = project((cl.x_min + cl.x_max) * 0.5, (cl.y_min + cl.y_max) * 0.5, cl.z_top + 2);
           ctx.save();
           ctx.fillStyle = '#fb923c';
@@ -7013,8 +7014,8 @@ export class ClearNCVisualizer {
 
     if (Array.isArray(M.toe_clamps)) {
       for (const tc of M.toe_clamps) {
-        const released = tc.released_at_segment != null && fxCount >= tc.released_at_segment;
-        if (released) continue;
+        const inactive = (tc.installed_at_segment != null && fxCount < tc.installed_at_segment) || (tc.released_at_segment != null && fxCount >= tc.released_at_segment);
+        if (inactive) continue;
         if (!useWebGL) {
           this._drawBox3D(
             ctx,

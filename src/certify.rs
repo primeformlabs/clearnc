@@ -453,6 +453,7 @@ struct Mill3Envelope {
     plunge_margin_z_um: i64,
     vise_z_um: i64,
     keep_outs: Vec<KeepOutBoxUm>,
+    stage_keep_outs: Vec<Vec<KeepOutBoxUm>>,
     holder_rad_um: i64,
     flute_len_um: i64,
 }
@@ -860,6 +861,7 @@ fn build_mill3_envelope(
     let mut retract_z = 35.0;
     let mut clearance_z = 2.0;
     let mut keep_outs = Vec::new();
+    let mut stage_keep_outs = Vec::new();
     if let Some(setup) = setup_opt {
         if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
             retract_z = rz;
@@ -867,7 +869,29 @@ fn build_mill3_envelope(
         if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
             clearance_z = cz;
         }
-        keep_outs = extract_keep_outs(setup);
+        if let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) {
+            for st in &cfg.stages {
+                let boxes: Vec<KeepOutBoxUm> = st
+                    .clamps
+                    .iter()
+                    .map(|c| KeepOutBoxUm {
+                        name: c.name.clone(),
+                        x_min: mm_to_um(c.x_min),
+                        x_max: mm_to_um(c.x_max),
+                        y_min: mm_to_um(c.y_min),
+                        y_max: mm_to_um(c.y_max),
+                        z_min: 0,
+                        z_max: mm_to_um(c.z_top),
+                    })
+                    .collect();
+                stage_keep_outs.push(boxes);
+            }
+            if let Some(first) = stage_keep_outs.first() {
+                keep_outs = first.clone();
+            }
+        } else {
+            keep_outs = extract_keep_outs(setup);
+        }
     }
     Mill3Envelope {
         dialect,
@@ -884,6 +908,7 @@ fn build_mill3_envelope(
         plunge_margin_z_um: 500,
         vise_z_um: -50_000,
         keep_outs,
+        stage_keep_outs,
         holder_rad_um: 0,
         flute_len_um: 0,
     }
@@ -2629,6 +2654,7 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
 
 fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateReject> {
     let blocks = parse_gcode_blocks(gcode);
+    let raw_lines: Vec<&str> = gcode.lines().collect();
     let mut motion = MotionMode::None;
     let mut is_abs = true;
     let mut plane_mode = PlaneMode::G17XY;
@@ -2651,6 +2677,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
     let mut cur_z: i64 = env.retract_z_um;
     let mut deepest_cut_z: i64 = 0;
     let mut ended = false;
+    let mut stage_idx: usize = 0;
 
     for b in &blocks {
         // 0a. Per-dialect isolation (before generic fail-closed)
@@ -2721,6 +2748,17 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
         } else {
             tlc_active
         };
+
+        if b.has_m(0) && !env.stage_keep_outs.is_empty() {
+            let line_txt = raw_lines
+                .get(b.line_no.saturating_sub(1))
+                .copied()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if line_txt.contains("CLAMP SWAP") && stage_idx + 1 < env.stage_keep_outs.len() {
+                stage_idx += 1;
+            }
+        }
 
         let is_end = b.has_m(30) || b.has_m(2);
         let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30) || b.supa;
@@ -2964,6 +3002,12 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
             });
         }
 
+        let active_keep_outs = env
+            .stage_keep_outs
+            .get(stage_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&env.keep_outs);
+
         if is_arc_ij {
             let i_off = b.i.unwrap_or(0);
             let j_off = b.j.unwrap_or(0);
@@ -2986,7 +3030,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                 });
             }
             if let Some(ko) = find_arc_keep_out_collision(
-                &env.keep_outs,
+                active_keep_outs,
                 cur_x,
                 cur_y,
                 cur_z,
@@ -3009,7 +3053,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
         if env.holder_rad_um > 0 && env.flute_len_um > 0 {
             if is_std_motion {
                 if let Some(ko) = find_holder_keep_out_collision(
-                    &env.keep_outs,
+                    active_keep_outs,
                     post_x,
                     post_y,
                     post_z,
@@ -3028,7 +3072,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
             }
             if is_canned_start {
                 if let Some(ko) = find_holder_keep_out_collision(
-                    &env.keep_outs,
+                    active_keep_outs,
                     tx,
                     ty,
                     tz,
@@ -3047,7 +3091,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
             }
             if is_canned_cont {
                 if let Some(ko) = find_holder_keep_out_collision(
-                    &env.keep_outs,
+                    active_keep_outs,
                     post_x,
                     post_y,
                     canned_z,
@@ -3195,8 +3239,13 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                     ),
                 });
             }
+            let active_keep_outs = env
+                .stage_keep_outs
+                .get(stage_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&env.keep_outs);
             if let Some(ko) = find_segment_keep_out_collision(
-                &env.keep_outs,
+                active_keep_outs,
                 cur_x,
                 cur_y,
                 cur_z,
@@ -5754,6 +5803,7 @@ mod tests {
                 z_min: 0,
                 z_max: 25_000,
             }],
+            stage_keep_outs: Vec::new(),
             holder_rad_um: 20_000,
             flute_len_um: 20_000,
         };
