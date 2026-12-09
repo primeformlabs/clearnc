@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.5" />
+  <link rel="stylesheet" href="./landing.css?v=0.21.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.5</span>
+        <span class="brand-tag">v0.21.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.5
+            Release Notes &middot; ClearNC v0.21.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 45 of 45 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 46 of 46 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,42 @@
           </article>
           -->
 
-          <!-- ===== v0.20.5 (LATEST): True Curved-Arc Simulation & Multi-Stage 3D Workholding Visualization ===== -->
-          <article id="v0.20.5" class="release-entry latest" data-categories="sim 5axis gcode">
+          <!-- ===== v0.21.0 (LATEST): Machine G-Code Viz, Multi-Stage Slot Splitting, 3D Tools/Clamps, Language & Cycle-Time ===== -->
+          <article id="v0.21.0" class="release-entry latest" data-categories="sim 5axis gcode language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.21.0" target="_blank" rel="noopener noreferrer">v0.21.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Language &amp; Editor</span>
+                <span class="release-tag tag-5axis">5-Axis &amp; Mill-Turn</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Machine G-Code Visualization, Multi-Stage Slot Splitting &amp; Cycle-Time Optimization</span>
+                  <h2>Machine G-Code Visualizer &amp; Compare, Auto-Split Multi-Stage Slots/Pockets, Realistic 3D Tools &amp; Clamps, Language Simplifications &amp; Cycle-Time Engine</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Machine G-Code Visualization &amp; Plan-vs-G-Code Compare:</strong> Switch instantaneously between <strong>Plan</strong>, <strong>G-Code</strong>, and <strong>Compare</strong> modes across 3-axis mill, 5-axis mill, mill-turn, and 2D/3D lathe &mdash; with live executing NC line HUD, 1:1 cyan G-Code panel highlight sync, exact <code>M00</code> multi-stage clamp swaps, equivalence badge, and divergence markers.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Automatic Multi-Stage Pocket &amp; Slot Splitting (Fixes #36):</strong> Narrow slots and general 2D pockets (including islands) now automatically split across N workholding stages with full cutter, shank, and holder clearance plus blend overlap, eliminating false <code>CNC-M17</code> obstruction errors and holder collisions.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Realistic Shape-Accurate Cutting Tool Visualization:</strong> Procedural 3D and 2D cutter rendering across all 4 machine classes &mdash; indexable face mills with gold carbide inserts, conical drills, spot drills, and chamfer/countersink mills, ball/bull/flat end mills, taps and thread mills, plus lathe diamond, V-threading, grooving, parting inserts, and boring bars.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Edge-Based Strap Clamps, Automatic Bite Validation (<code>CNC-M22</code>) &amp; Two-Part 3D Clamps:</strong> Define clamps directly by stock edge (<code>edge</code>, <code>at</code>, <code>width</code>, <code>bite</code>, <code>overhang</code>) with smart Op 2 finished-wall grip detection, two-part bronze toe + steel strap + gunmetal heel 3D meshes, and exact <code>M00</code> grip readouts.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>ClearNC Language Simplifications:</strong> Added orbital <code>countersink</code> and helical <code>bore</code>/<code>circle_mill</code> on <code>at: points</code>, multi-stage <code>profile_outside</code> <code>step_over:</code> roughing, <code>workholding { stages: inherit }</code>, top-level <code>safety</code>, <code>mirror</code> on <code>points</code> and <code>contour</code>, composite <code>at: [...]</code>, <code>coords { origin }</code>, scoped <code>defaults</code>, and collection <code>for-in</code> loops.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Compiler Cycle-Time Waste Reduction &amp; True Arc/Drill Time Estimator:</strong> Eliminated multi-stage face-mill air plunges and interior double-backs, narrow-slot centerline hairpins and diagonal links, micro-air corner slivers, and redundant pre-drilled pilot helices; unified true 360&deg; circular/helical arc lengths and drill/peck/tap retract models across compiler and Process Health.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Studio UX &amp; Developer API:</strong> Added <strong>Fixtures</strong> toggle with synced legend hiding, decluttered top bar with Auto-Format on <code>Ctrl+S</code>, collapsed default Setup Datum card, and <code>window.clearncDev</code> with WebMCP auto-registration.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try MOCHA-01 Bedplate in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.5: True Curved-Arc Simulation & Multi-Stage 3D Workholding Visualization ===== -->
+          <article id="v0.20.5" class="release-entry" data-categories="sim 5axis gcode">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.5" target="_blank" rel="noopener noreferrer">v0.20.5</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -139,7 +173,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; True Curved-Arc Toolpaths &amp; Multi-Stage 3D Clamp Handoff</span>
+                  <span class="release-kicker">True Curved-Arc Toolpaths &amp; Multi-Stage 3D Clamp Handoff</span>
                   <h2>True Curved-Arc Toolpath Rendering, 3D Multi-Stage Clamp Visibility &amp; Stage-Aware Path Dimming</h2>
                 </div>
               </div>
@@ -1839,7 +1873,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.20.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.21.0 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1854,6 +1888,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.20.5"></script>
+  <script src="./landing.js?v=0.21.0"></script>
 </body>
 </html>
