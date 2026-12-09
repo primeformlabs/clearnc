@@ -689,7 +689,7 @@ fn all_15_builtin_examples_pass_strict_validation() {
         );
         count += 1;
     }
-    assert_eq!(count, 18, "expected 18 built-in examples");
+    assert_eq!(count, 19, "expected 19 built-in examples");
 }
 
 // =========================================================================

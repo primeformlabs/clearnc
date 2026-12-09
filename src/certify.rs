@@ -5803,6 +5803,7 @@ mod tests {
                 z_min: 0,
                 z_max: 25_000,
             }],
+            stage_keep_outs: Vec::new(),
             holder_rad_um: 20_000,
             flute_len_um: 20_000,
         };
