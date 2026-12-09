@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.1</span>
+        <span class="brand-tag">v0.20.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.1
+            Release Notes &middot; ClearNC v0.20.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 41 of 41 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 42 of 42 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.20.1 (LATEST): Monotonic Outer-Profile Radial Tracking & Corner-Only Raw-Stock Clipping ===== -->
-          <article id="v0.20.1" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.20.2 (LATEST): Universal Cleared-Depth Rapid Safety Floor (Issue #33) ===== -->
+          <article id="v0.20.2" class="release-entry latest" data-categories="gcode sim 5axis">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.2" target="_blank" rel="noopener noreferrer">v0.20.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Rapid Plunge Protection</span>
+                  <h2>Universal Cleared-Depth Rapid Safety Floor Across All 3-Axis &amp; 5-Axis Operations</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #33 — No Rapid Plunge Into Uncut Stock on Sub-Zero First Operations:</strong> Helical pocket, adaptive pocket, slot, and profile entries now respect the setup&rsquo;s actual deepest cleared cut depth across both Setup 1 and Setup 2 (as well as per-workplane 5-axis indexing), ensuring rapid descent always stops safely above uncut stock (at least <code>+0.5&nbsp;mm</code> margin) before starting controlled helical ramping or feed engagement.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Setup-Wide Rapid-Plunge Safety Guard:</strong> Added a deterministic setup-level rapid-plunge invariant matching Lean 4 formal safety semantics so no 3-axis milling operation can ever rapid downward below cleared depth plus safety margin.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>Verified Across All 55 Machines, 18 Examples &amp; Lean 4:</strong> Zero golden controller drift across all 9 legacy controllers, zero 3D voxel rapid collisions, and full Lean 4 formal certification on sub-zero and stepped first operations.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.1: Monotonic Outer-Profile Radial Tracking & Corner-Only Raw-Stock Clipping ===== -->
+          <article id="v0.20.1" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.1" target="_blank" rel="noopener noreferrer">v0.20.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -138,7 +167,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Outer-Profile Air-Cut Elimination</span>
+                  <span class="release-kicker">Outer-Profile Air-Cut Elimination</span>
                   <h2>Strictly Monotonic Outer-Profile Radial Tracking &amp; Corner-Only Raw-Stock Clipping</h2>
                 </div>
               </div>
@@ -1723,7 +1752,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.20.1 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.20.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1738,6 +1767,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.20.1"></script>
+  <script src="./landing.js?v=0.20.2"></script>
 </body>
 </html>

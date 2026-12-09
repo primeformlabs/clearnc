@@ -1837,6 +1837,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     clearance_z: f64,
     cut_dir: &str,
     resolved_rpm: Option<f64>,
+    deepest_emitted_cut_z: f64,
     base: &Move,
     moves: &mut Vec<Move>,
 ) -> bool {
@@ -1946,6 +1947,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
                 concave_arc,
                 cad_boundary.as_ref(),
                 &cad_islands,
+                deepest_emitted_cut_z,
                 base,
                 moves,
             ) {
@@ -1985,6 +1987,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
             crc_code,
             concave_arc,
             cad_boundary.as_ref(),
+            deepest_emitted_cut_z,
             base,
             moves,
         );
@@ -2026,6 +2029,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         concave_arc,
         cad_boundary.as_ref(),
         &cad_islands,
+        deepest_emitted_cut_z,
         base,
         moves,
     );
@@ -2058,6 +2062,7 @@ fn compile_open_pocket_levels(
     concave_arc: Option<(f64, bool)>,
     cad_boundary: Option<&serde_json::Value>,
     cad_islands: &[serde_json::Value],
+    deepest_emitted_cut_z: f64,
     base: &Move,
     moves: &mut Vec<Move>,
 ) -> bool {
@@ -2235,10 +2240,12 @@ fn compile_open_pocket_levels(
         })
         .collect();
 
+    let mut deepest_cut_z = deepest_emitted_cut_z;
     let mut z_cur = z_top;
     while z_cur > target_bot + 1e-6 {
         let z_next = (z_cur - step_down).max(target_bot);
-        let z_cap = (z_cur + clearance_z).min(retract_z);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
         let mut grid = StockGrid::new(
             region,
             bx0.min(stock.x_min),
@@ -2262,7 +2269,7 @@ fn compile_open_pocket_levels(
         });
         moves.push(Move {
             kind: "rapid".into(),
-            z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)),
+            z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)),
             ..base.clone()
         });
         let mut air_drop = Move {
@@ -2343,6 +2350,7 @@ fn compile_open_pocket_levels(
             z: Some(retract_z),
             ..base.clone()
         });
+        deepest_cut_z = deepest_cut_z.min(z_next);
         z_cur = z_next;
     }
     true
@@ -2377,6 +2385,7 @@ fn compile_narrow_slot_trochoidal_levels(
     crc_code: &str,
     concave_arc: Option<(f64, bool)>,
     cad_boundary: Option<&serde_json::Value>,
+    deepest_emitted_cut_z: f64,
     base: &Move,
     moves: &mut Vec<Move>,
 ) {
@@ -2405,10 +2414,12 @@ fn compile_narrow_slot_trochoidal_levels(
     let arc_kind = if climb_ccw { "arc_ccw" } else { "arc_cw" };
     let t_sign = if cut_dir != "conventional" { 1.0 } else { -1.0 };
 
+    let mut deepest_cut_z = deepest_emitted_cut_z;
     let mut z_cur = z_top;
     while z_cur > target_bot + 1e-6 {
         let z_next = (z_cur - step_down).max(target_bot);
-        let z_cap = (z_cur + clearance_z).min(retract_z);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
         moves.push(Move {
             kind: "rapid".into(),
             z: Some(retract_z),
@@ -2452,7 +2463,7 @@ fn compile_narrow_slot_trochoidal_levels(
                     base,
                     (entry_c.0 + hr, entry_c.1),
                     entry_c,
-                    z_cur,
+                    entry_z_top,
                     z_next,
                     clearance_z,
                     helix_ramp_deg,
@@ -2461,12 +2472,12 @@ fn compile_narrow_slot_trochoidal_levels(
                 opened_r = hr;
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
             }
         } else if pilot_clears_tool || !use_helix {
             moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+            moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
             moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
         }
 
@@ -2602,6 +2613,7 @@ fn compile_narrow_slot_trochoidal_levels(
             z: Some(retract_z),
             ..base.clone()
         });
+        deepest_cut_z = deepest_cut_z.min(z_next);
         z_cur = z_next;
     }
 }
@@ -2641,6 +2653,7 @@ fn compile_general_adaptive_levels(
     concave_arc: Option<(f64, bool)>,
     cad_boundary: Option<&serde_json::Value>,
     cad_islands: &[serde_json::Value],
+    deepest_emitted_cut_z: f64,
     base: &Move,
     moves: &mut Vec<Move>,
 ) {
@@ -2667,9 +2680,11 @@ fn compile_general_adaptive_levels(
     };
 
     if let Some((center_xy, r_outer)) = simple_circle {
+        let mut deepest_cut_z = deepest_emitted_cut_z;
         let mut z_cur = z_top;
         while z_cur > target_bot + 1e-6 {
             let z_next = (z_cur - step_down).max(target_bot);
+            let entry_z_top = z_cur.max(deepest_cut_z);
             moves.push(Move {
                 kind: "rapid".into(),
                 z: Some(retract_z),
@@ -2686,7 +2701,7 @@ fn compile_general_adaptive_levels(
                     base,
                     (center_xy.0 + hr, center_xy.1),
                     center_xy,
-                    z_cur,
+                    entry_z_top,
                     z_next,
                     clearance_z,
                     helix_ramp_deg,
@@ -2695,7 +2710,7 @@ fn compile_general_adaptive_levels(
                 hr
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(center_xy.0), y: Some(center_xy.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 0.0
             };
@@ -2730,6 +2745,7 @@ fn compile_general_adaptive_levels(
                 z: Some(retract_z),
                 ..base.clone()
             });
+            deepest_cut_z = deepest_cut_z.min(z_next);
             z_cur = z_next;
         }
         return;
@@ -2756,10 +2772,12 @@ fn compile_general_adaptive_levels(
                 Vec::new()
             };
 
+            let mut deepest_cut_z = deepest_emitted_cut_z;
             let mut z_cur = z_top;
             while z_cur > target_bot + 1e-6 {
                 let z_next = (z_cur - step_down).max(target_bot);
-                let z_cap = (z_cur + clearance_z).min(retract_z);
+                let entry_z_top = z_cur.max(deepest_cut_z);
+                let z_cap = (entry_z_top + clearance_z).min(retract_z);
                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 
                 // Find best entry center: pre-drilled pilot inside pocket, else centroid of innermost ring
@@ -2805,7 +2823,7 @@ fn compile_general_adaptive_levels(
                             base,
                             (entry_c.0 + hr, entry_c.1),
                             entry_c,
-                            z_cur,
+                            entry_z_top,
                             z_next,
                             clearance_z,
                             helix_ramp_deg,
@@ -2814,7 +2832,7 @@ fn compile_general_adaptive_levels(
                         opened_r = hr;
                     } else {
                         moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                        moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+                        moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
                         moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                     }
                 } else if let EntryStrategy::Ramp { angle_deg } = entry_strategy {
@@ -2822,7 +2840,7 @@ fn compile_general_adaptive_levels(
                         moves,
                         base,
                         inner_ring,
-                        z_cur,
+                        entry_z_top,
                         z_next,
                         clearance_z,
                         angle_deg,
@@ -2831,7 +2849,7 @@ fn compile_general_adaptive_levels(
                     );
                 } else {
                     moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+                    moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
                     moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 }
 
@@ -3068,6 +3086,7 @@ fn compile_general_adaptive_levels(
                     );
                 }
                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                deepest_cut_z = deepest_cut_z.min(z_next);
                 z_cur = z_next;
             }
             return;
@@ -3115,10 +3134,12 @@ fn compile_general_adaptive_levels(
         })
         .collect();
 
+    let mut deepest_cut_z = deepest_emitted_cut_z;
     let mut z_cur = z_top;
     while z_cur > target_bot + 1e-6 {
         let z_next = (z_cur - step_down).max(target_bot);
-        let z_cap = (z_cur + clearance_z).min(retract_z);
+        let entry_z_top = z_cur.max(deepest_cut_z);
+        let z_cap = (entry_z_top + clearance_z).min(retract_z);
         let mut grid = StockGrid::new(region, bx0, bx1, by0, by1, cfg.effective_ae_mm);
         let mut cur_pos: Option<(f64, f64)> = None;
 
@@ -3170,7 +3191,7 @@ fn compile_general_adaptive_levels(
                     base,
                     (entry_c.0 + hr, entry_c.1),
                     entry_c,
-                    z_cur,
+                    entry_z_top,
                     z_next,
                     clearance_z,
                     helix_ramp_deg,
@@ -3179,7 +3200,7 @@ fn compile_general_adaptive_levels(
                 hr
             } else {
                 moves.push(Move { kind: "rapid".into(), x: Some(entry_c.0), y: Some(entry_c.1), ..base.clone() });
-                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(z_cur, z_top, clearance_z, retract_z)), ..base.clone() });
+                moves.push(Move { kind: "rapid".into(), z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top.max(deepest_cut_z), clearance_z, retract_z)), ..base.clone() });
                 moves.push(Move { kind: "linear".into(), z: Some(z_next), feed: Some(plunge_feed), feed_mode: Some("mm_min".into()), ..base.clone() });
                 0.0
             };
@@ -3391,6 +3412,7 @@ fn compile_general_adaptive_levels(
             z: Some(retract_z),
             ..base.clone()
         });
+        deepest_cut_z = deepest_cut_z.min(z_next);
         z_cur = z_next;
     }
 }

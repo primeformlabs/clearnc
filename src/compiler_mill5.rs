@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::json;
 
-use crate::compiler_mill3::{build_mill_tool_ref_meta, compile_mill3_with_pickup_mode, PickupMode};
+use crate::compiler_mill3::{build_mill_tool_ref_meta, compile_mill3_with_initial_cut_z, PickupMode};
 use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep, WorkPlaneSpec};
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::validator::{
@@ -466,6 +466,7 @@ pub fn compile_mill5_with_pickup_mode(
         let mut active_coolant: Option<String> = None;
         let mut active_wp: Option<WorkPlaneSpec> = None;
         let mut active_wp_idx = 0usize;
+        let mut wp_deepest_cut_z: HashMap<String, f64> = HashMap::new();
         let mut cur_global = [0.0, 0.0, retract_z.max(clr_sphere * 0.5)];
         let mut cur_axis = [0.0, 0.0, 1.0];
         let mut cur_rotary = [0.0, 0.0, 0.0];
@@ -1499,10 +1500,35 @@ pub fn compile_mill5_with_pickup_mode(
                 }
 
                 // Lower single op in local work-plane coords via compiler_mill3 (reusing lookahead cache if available)
+                let wp_depth_key = op_wp
+                    .as_ref()
+                    .map(|wp| wp.name.clone())
+                    .unwrap_or_else(|| "__top_z".into());
+                let cur_wp_deepest = *wp_deepest_cut_z.get(&wp_depth_key).unwrap_or(&0.0);
                 let raw_local = match cached_next_local.take() {
                     Some((ci, mv)) if ci == flat_idx => mv,
-                    _ => lower_single_op_local(prog, setup, step, op),
+                    _ => lower_single_op_local(prog, setup, step, op, cur_wp_deepest),
                 };
+                let mut updated_wp_deepest = cur_wp_deepest;
+                for mv in &raw_local {
+                    if matches!(
+                        mv.kind.as_str(),
+                        "linear"
+                            | "arc_cw"
+                            | "arc_ccw"
+                            | "cycle_drill"
+                            | "cycle_peck"
+                            | "cycle_bore"
+                            | "cycle_ream"
+                            | "cycle_tap"
+                            | "cycle_helix_thread"
+                    ) {
+                        if let Some(z) = mv.z {
+                            updated_wp_deepest = updated_wp_deepest.min(z);
+                        }
+                    }
+                }
+                wp_deepest_cut_z.insert(wp_depth_key, updated_wp_deepest);
                 let mut local_moves: Vec<Move> = raw_local
                     .into_iter()
                     .filter(|m| !matches!(m.kind.as_str(), "tool_change" | "spindle" | "coolant"))
@@ -1517,7 +1543,7 @@ pub fn compile_mill5_with_pickup_mode(
                         && (op_spindle_rpm(prog, next_op, &tname) - rpm).abs() <= 0.5
                         && op_coolant(next_op) == cool
                     {
-                        let next_raw = lower_single_op_local(prog, setup, next_step, next_op);
+                        let next_raw = lower_single_op_local(prog, setup, next_step, next_op, updated_wp_deepest);
                         let next_start = op_local_start_xy(&next_raw);
                         cached_next_local = Some((flat_idx + 1, next_raw));
                         if let Some(next_lxy) = next_start {
@@ -1784,6 +1810,7 @@ fn lower_single_op_local(
     setup: &ExpandedSetup,
     step: &ExpandedStep,
     op: &ExpandedOp,
+    initial_deepest_cut_z: f64,
 ) -> Vec<Move> {
     // Provide synthetic block stock size so face_mill / outer_profile work cleanly on any stock form
     let mut sub_stock = prog.stock.clone();
@@ -1847,7 +1874,7 @@ fn lower_single_op_local(
             span: setup.span,
         }],
     };
-    let sub_plan = compile_mill3_with_pickup_mode(&sub_prog, PickupMode::Manual);
+    let sub_plan = compile_mill3_with_initial_cut_z(&sub_prog, PickupMode::Manual, initial_deepest_cut_z);
     sub_plan
         .setups
         .into_iter()

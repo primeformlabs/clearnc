@@ -691,3 +691,120 @@ fn all_15_builtin_examples_pass_strict_validation() {
     }
     assert_eq!(count, 18, "expected 18 built-in examples");
 }
+
+// =========================================================================
+// Issue #33: Setup 1 operations starting below Z0 must never rapid into uncut stock
+// =========================================================================
+#[test]
+fn issue33_setup1_subzero_z_top_never_rapids_into_uncut_stock() {
+    use clearnc::certify::{certify_program, resolve_certifier_bin, CertifyExecOptions, CertifyRequest};
+
+    let mk = |body: &str| {
+        minimal_mill3(body, "", None)
+            .replace("retract_z: 35mm, clearance_z: 2mm", "retract_z: 30mm, clearance_z: 3mm")
+    };
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "issue33_helical_pocket_z_top_neg_0_5",
+            mk(r#"
+                pocket {
+                  tool: em6, boundary: pk,
+                  z_top: -0.5mm, z_bottom: -6mm,
+                  step_down: 2mm, step_over: 50%,
+                  entry: helix (dia: 8mm, ramp_angle: 2 deg),
+                  speed: 8000 rpm, feed: 600 mm/min, plunge_feed: 157.5 mm/min
+                }
+            "#),
+        ),
+        (
+            "issue33_adaptive_pocket_z_top_neg_5",
+            mk(r#"
+                pocket {
+                  tool: em12, boundary: pk,
+                  strategy: adaptive,
+                  z_top: -5mm, z_bottom: -12mm,
+                  step_down: 7mm, step_over: 15%,
+                  entry: helix (dia: 16mm, ramp_angle: 2 deg),
+                  speed: 8000 rpm, feed: 900 mm/min, plunge_feed: 200 mm/min
+                }
+            "#),
+        ),
+        (
+            "issue33_slot_and_profile_subzero_z_top",
+            mk(r#"
+                slot {
+                  tool: em6, path: pk,
+                  z_top: -0.5mm, z_bottom: -4mm,
+                  step_down: 1.5mm,
+                  speed: 8000 rpm, feed: 500 mm/min
+                }
+                profile_outside {
+                  tool: em6, contour: out,
+                  z_top: -5mm, z_bottom: -10mm,
+                  step_down: 2.5mm,
+                  speed: 8000 rpm, feed: 600 mm/min
+                }
+            "#),
+        ),
+    ];
+
+    let has_lean = resolve_certifier_bin(None).is_some();
+
+    for (label, src) in &cases {
+        let res = compile(src, Some("mitsubishi_m80"));
+        assert!(
+            res.ok,
+            "{label}: compile failed:\n{}",
+            res.validation.format_human()
+        );
+
+        let nc = gcode_text(&res);
+        if *label == "issue33_helical_pocket_z_top_neg_0_5" {
+            // Must never emit a rapid to Z0. before helical entry; must stop at Z0.5
+            assert!(
+                !nc.lines().any(|l| l.trim() == "Z0." || l.trim() == "G00 Z0."),
+                "{label}: emitted unsafe rapid Z0. into uncut stock!\n{nc}"
+            );
+            assert!(
+                nc.contains("Z0.5") && nc.contains("G03"),
+                "{label}: expected safe rapid to Z0.5 followed by G03 helical ramp!\n{nc}"
+            );
+        }
+
+        let req = CertifyRequest {
+            source: src.clone(),
+            controller: Some("mitsubishi_m80".into()),
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: None,
+            optimize_tool_changes: None,
+            resolution: None,
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: None,
+            pickup_mode: None,
+            gcode_override: None,
+        };
+        let wasm_cert = certify_program(
+            &req,
+            &CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            wasm_cert.ok,
+            "{label}: WASM Safety Gate rejected program: {:?}",
+            wasm_cert.failures
+        );
+
+        if has_lean {
+            let lean_cert = certify_program(&req, &CertifyExecOptions::default());
+            assert!(
+                lean_cert.ok,
+                "{label}: Lean 4 kernel rejected program: {:?}",
+                lean_cert.failures
+            );
+        }
+    }
+}

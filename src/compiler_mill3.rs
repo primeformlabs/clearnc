@@ -59,6 +59,14 @@ pub fn compile_mill3_with_options(prog: &ExpandedProgram, has_probe: bool) -> Mo
 }
 
 pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: PickupMode) -> MotionPlan {
+    compile_mill3_with_initial_cut_z(prog, pickup_mode, 0.0)
+}
+
+pub(crate) fn compile_mill3_with_initial_cut_z(
+    prog: &ExpandedProgram,
+    pickup_mode: PickupMode,
+    initial_deepest_cut_z: f64,
+) -> MotionPlan {
     let has_probe = pickup_mode == PickupMode::Probe;
     let is_guided = pickup_mode == PickupMode::GuidedMacro;
     let uses_phase3_ref = program_uses_mill_referencing(prog);
@@ -135,7 +143,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut op2_extra_cleared: Vec<crate::rest_stock2d::ClearedRecord> = Vec::new();
         let mut setup_face_from_max: Option<f64> = None;
         let mut setup_face_to_min: Option<f64> = None;
-        let mut deepest_emitted_cut_z: f64 = 0.0;
+        let mut deepest_emitted_cut_z: f64 = initial_deepest_cut_z;
         let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
@@ -2817,6 +2825,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                         clearance_z,
                                         cut_dir,
                                         resolved_rpm,
+                                        deepest_emitted_cut_z,
                                         &base,
                                         &mut moves,
                                     )
@@ -3402,11 +3411,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 continue;
                                             }
                                         }
-                                        let entry_z_top = if op2_stock_clip.is_some() {
-                                            z_cur.max(deepest_emitted_cut_z)
-                                        } else {
-                                            z_cur
-                                        };
+                                        let entry_z_top = z_cur.max(deepest_emitted_cut_z);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                         if let Some(ref ts) = troch_slot {
                                             // Center-out trochoidal peeling for narrow work-hardening slots:
@@ -3878,11 +3883,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 continue;
                                             }
                                         }
-                                        let entry_z_top = if op2_stock_clip.is_some() {
-                                            z_cur.max(deepest_emitted_cut_z)
-                                        } else {
-                                            z_cur
-                                        };
+                                        let entry_z_top = z_cur.max(deepest_emitted_cut_z);
                                         let first_r = ring_radii[0];
                                         let (sx0, sy0) = op.transform.apply_xy(acx + first_r, acy);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
@@ -4082,11 +4083,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                                 continue;
                                             }
                                         }
-                                        let entry_z_top = if op2_stock_clip.is_some() {
-                                            z_cur.max(deepest_emitted_cut_z)
-                                        } else {
-                                            z_cur
-                                        };
+                                        let entry_z_top = z_cur.max(deepest_emitted_cut_z);
                                         moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
 
                                         // 1. Island-safe entry plunge (helical or vertical; ramp enters along raster segments below)
@@ -5385,6 +5382,8 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                 cleared_records: setup_cleared,
             },
         );
+
+        enforce_setup_rapid_plunge_safety(&mut moves, retract_z, initial_deepest_cut_z);
 
         setups.push(SetupMotion {
             index: setup.index,
@@ -9084,7 +9083,7 @@ pub(crate) fn emit_helix_entry(
     let (hx, hy) = start_pt;
     let (cx, cy) = center;
     let hr = (hx - cx).hypot(hy - cy).max(0.2);
-    let z_clear = z_cur + clearance_z;
+    let z_clear = (z_cur + clearance_z).max(z_cur + 0.5);
     let z_ramp_start = (z_cur + 0.5).min(z_clear);
     moves.push(Move { kind: "rapid".into(), x: Some(hx), y: Some(hy), ..base.clone() });
     moves.push(Move { kind: "rapid".into(), z: Some(z_clear), ..base.clone() });
@@ -9126,6 +9125,146 @@ pub(crate) fn emit_helix_entry(
         feed_mode: Some("mm_min".into()),
         ..base.clone()
     });
+}
+
+/// Setup-wide rapid-plunge safety guard matching Lean 4 `SafetyGate.lean` (`RAPID_PLUNGE_INTO_UNCUT_STOCK`).
+///
+/// Tracks `deepest_cut_z` (initialized to `0.0mm` stock top per setup) across emitted moves.
+/// Any downward rapid (`G00 Z..`) targeting below `deepest_cut_z + 0.500mm` is clamped to stop
+/// at the safe rapid floor (`deepest_cut_z + 0.500mm`) and transitions the remaining depth at
+/// controlled linear feed (`G01`). Valid rapids above `deepest_cut_z + 0.500mm` are untouched.
+fn enforce_setup_rapid_plunge_safety(
+    moves: &mut Vec<Move>,
+    retract_z: f64,
+    initial_deepest_cut_z: f64,
+) {
+    let mut deepest_cut_z = initial_deepest_cut_z;
+    let mut cur_z = retract_z;
+    let mut needs_fix = false;
+
+    // Fast path: scan first to avoid allocating when all rapids are already safe.
+    for mv in moves.iter() {
+        match mv.kind.as_str() {
+            "tool_change" | "home" | "end" => {
+                cur_z = retract_z;
+            }
+            "cycle_drill" | "cycle_peck" | "cycle_bore" | "cycle_ream" | "cycle_tap"
+            | "cycle_helix_thread" => {
+                if let Some(z) = mv.z {
+                    deepest_cut_z = deepest_cut_z.min(z);
+                }
+            }
+            "linear" | "arc_cw" | "arc_ccw" => {
+                if let Some(z) = mv.z {
+                    cur_z = z;
+                    deepest_cut_z = deepest_cut_z.min(z);
+                }
+            }
+            "probe" => {
+                if let Some(z) = mv.z {
+                    cur_z = z;
+                }
+            }
+            "rapid" => {
+                if let Some(nz) = mv.z {
+                    let min_safe_z = ((deepest_cut_z * 1000.0).ceil() / 1000.0) + 0.5;
+                    if nz < cur_z - 1e-6 && nz < min_safe_z - 1e-6 {
+                        needs_fix = true;
+                        break;
+                    }
+                    cur_z = nz;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !needs_fix {
+        return;
+    }
+
+    let orig = std::mem::take(moves);
+    moves.reserve(orig.len() + 8);
+    deepest_cut_z = initial_deepest_cut_z;
+    cur_z = retract_z;
+
+    for (idx, mv) in orig.iter().enumerate() {
+        match mv.kind.as_str() {
+            "tool_change" | "home" | "end" => {
+                cur_z = retract_z;
+                moves.push(mv.clone());
+            }
+            "cycle_drill" | "cycle_peck" | "cycle_bore" | "cycle_ream" | "cycle_tap"
+            | "cycle_helix_thread" => {
+                if let Some(z) = mv.z {
+                    deepest_cut_z = deepest_cut_z.min(z);
+                }
+                moves.push(mv.clone());
+            }
+            "linear" | "arc_cw" | "arc_ccw" => {
+                if let Some(z) = mv.z {
+                    cur_z = z;
+                    deepest_cut_z = deepest_cut_z.min(z);
+                }
+                moves.push(mv.clone());
+            }
+            "probe" => {
+                if let Some(z) = mv.z {
+                    cur_z = z;
+                }
+                moves.push(mv.clone());
+            }
+            "rapid" => {
+                if let Some(nz) = mv.z {
+                    let min_safe_z = ((deepest_cut_z * 1000.0).ceil() / 1000.0) + 0.5;
+                    if nz < cur_z - 1e-6 && nz < min_safe_z - 1e-6 {
+                        let safe_feed = orig[idx + 1..]
+                            .iter()
+                            .take(6)
+                            .find_map(|m| {
+                                if matches!(m.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                                    m.feed
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(150.0)
+                            .clamp(50.0, 300.0);
+
+                        if mv.x.is_some() || mv.y.is_some() {
+                            let mut xy_mv = mv.clone();
+                            xy_mv.z = None;
+                            moves.push(xy_mv);
+                        }
+                        if min_safe_z < cur_z - 0.05 {
+                            let mut stop_mv = mv.clone();
+                            stop_mv.x = None;
+                            stop_mv.y = None;
+                            stop_mv.z = Some(min_safe_z);
+                            moves.push(stop_mv);
+                        }
+                        let mut feed_mv = mv.clone();
+                        feed_mv.kind = "linear".into();
+                        feed_mv.x = None;
+                        feed_mv.y = None;
+                        feed_mv.z = Some(nz);
+                        feed_mv.feed = Some(safe_feed);
+                        feed_mv.feed_mode = Some("mm_min".into());
+                        moves.push(feed_mv);
+                        cur_z = nz;
+                        deepest_cut_z = deepest_cut_z.min(nz);
+                    } else {
+                        cur_z = nz;
+                        moves.push(mv.clone());
+                    }
+                } else {
+                    moves.push(mv.clone());
+                }
+            }
+            _ => {
+                moves.push(mv.clone());
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

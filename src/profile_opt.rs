@@ -681,7 +681,9 @@ where
         }
     };
 
-    let z_clear = params.z_top + params.clearance_z;
+    let z_clear = (params.z_top + params.clearance_z)
+        .max(params.clearance_z)
+        .min(params.hop_z);
     // When cutter compensation is active (`controller` or `wear`), activate G41/G42 on a
     // planar linear move strictly in air (`z_air` above `z_top`) before rolling into the helix.
     let z_air = if comp_mode != MillCompMode::Cam {
@@ -1003,7 +1005,9 @@ where
         return false;
     }
 
-    let z_clear = params.z_top + params.clearance_z;
+    let z_clear = (params.z_top + params.clearance_z)
+        .max(params.clearance_z)
+        .min(params.hop_z);
 
     if is_closed_path(raw_path) {
         // Closed obround/polygon slot wider than cutter: continuous helical ramp around the loop!
