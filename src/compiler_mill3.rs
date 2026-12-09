@@ -132,10 +132,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let mut at_z_home = true;
         let mut last_spindle_rpm: Option<f64> = None;
         let mut last_coolant: Option<String> = None;
-        // Tracks `(leave_w_mm, z_bot_mm)` of completed `profile_outside` passes per contour
-        // so sequential radial roughing passes step strictly monotonically inward and never
-        // jump back outside an already-cleared allowance.
-        let mut outer_profile_cleared: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+        // Tracks `(leave_w_mm, z_bot_mm)` of completed `profile_outside` passes per
+        // `(contour_name, stage_index_opt)` so sequential radial roughing passes step strictly
+        // monotonically inward within each workholding stage and never jump back outside an
+        // already-cleared allowance, while Stage 1B still generates its own full radial roughing!
+        let mut outer_profile_cleared: HashMap<(String, Option<usize>), Vec<(f64, f64)>> =
+            HashMap::new();
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         // Per-setup exact 2D remaining-stock tracker for stock-aware rest machining
@@ -4621,7 +4623,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             let y_hi = max_y.max(stock_max_y) + tr + 3.0;
                                             let x_lo = min_x.min(stock_min_x) - tr - 3.0;
                                             let x_hi = max_x.max(stock_max_x) + tr + 3.0;
-                                            let step_r = (tdia * 0.65).max(1.0);
+                                            let step_r = op
+                                                .fields
+                                                .get("step_over")
+                                                .and_then(EvalVal::as_qty)
+                                                .map(|q| {
+                                                    if q.dimension == Dimension::Percent {
+                                                        (tdia * (q.value / 100.0)).max(0.25)
+                                                    } else {
+                                                        q.value.max(0.25)
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| (tdia * 0.65).max(1.0));
                                             let fin_off = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                             let cam_fin_off = if contour_is_pre_offset(c) { 0.0 } else { tr + leave_w };
                                             let flip_dir = (cut_dir == "conventional") ^ op.transform.is_reflected();
@@ -4682,18 +4695,55 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         let eff_offset = if contour_is_pre_offset(c) { 0.0 } else { offset };
                                         // For outer profile roughing on oversized stock (walls + raw corners),
                                         // add radial step-in passes from the current remaining stock inward
-                                        // (strictly monotonic: never jumping back outside a wall allowance
-                                        // already cleared to this depth, and clipping corner-only outer
-                                        // excess to short corner arcs instead of full-perimeter air laps).
+                                        // (strictly monotonic per stage: never jumping back outside a wall
+                                        // allowance already cleared in this stage or globally, and never
+                                        // letting Stage 1A's split roughing suppress Stage 1B's radial roughing!).
                                         if op.kind == "profile_outside" && !contour_is_pre_offset(c) {
                                             let cname_str = contour_name.unwrap_or("");
+                                            let ms_stage_mode = op
+                                                .fields
+                                                .get("_ms_stage_mode")
+                                                .and_then(EvalVal::as_str);
+                                            let ms_stage_idx = op
+                                                .fields
+                                                .get("_ms_stage_index")
+                                                .and_then(EvalVal::as_qty)
+                                                .map(|q| q.value.round() as usize);
+                                            let ms_emit_cad_here = op
+                                                .fields
+                                                .get("_ms_emit_cad")
+                                                .and_then(EvalVal::as_bool)
+                                                .unwrap_or(true);
+                                            let op_step_over_mm = op
+                                                .fields
+                                                .get("step_over")
+                                                .and_then(EvalVal::as_qty)
+                                                .map(|q| {
+                                                    if q.dimension == Dimension::Percent {
+                                                        (tdia * (q.value / 100.0)).max(0.25)
+                                                    } else {
+                                                        q.value.max(0.25)
+                                                    }
+                                                });
                                             let prev_cleared_lw = if !cname_str.is_empty() {
-                                                outer_profile_cleared.get(cname_str).and_then(|hist| {
-                                                    hist.iter()
-                                                        .filter(|&&(_, zb)| zb <= z_bot + 1e-6)
-                                                        .map(|&(lw, _)| lw)
-                                                        .reduce(f64::min)
-                                                })
+                                                let min_for_key = |stage_k: Option<usize>| -> Option<f64> {
+                                                    outer_profile_cleared
+                                                        .get(&(cname_str.to_string(), stage_k))
+                                                        .and_then(|hist| {
+                                                            hist.iter()
+                                                                .filter(|&&(_, zb)| zb <= z_bot + 1e-6)
+                                                                .map(|&(lw, _)| lw)
+                                                                .reduce(f64::min)
+                                                        })
+                                                };
+                                                let global_min = min_for_key(None);
+                                                let stage_min = ms_stage_idx.and_then(|si| min_for_key(Some(si)));
+                                                match (global_min, stage_min) {
+                                                    (Some(g), Some(s)) => Some(g.min(s)),
+                                                    (Some(g), None) => Some(g),
+                                                    (None, Some(s)) => Some(s),
+                                                    (None, None) => None,
+                                                }
                                             } else {
                                                 None
                                             };
@@ -4704,6 +4754,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 tr,
                                                 leave_w,
                                                 prev_cleared_lw,
+                                                op_step_over_mm,
                                                 &op.transform,
                                                 cut_dir,
                                                 &prog.material,
@@ -4713,10 +4764,32 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 rings.push((r, false));
                                             }
                                             if !cname_str.is_empty() {
-                                                outer_profile_cleared
-                                                    .entry(cname_str.to_string())
-                                                    .or_default()
-                                                    .push((leave_w, z_bot));
+                                                if ms_stage_mode == Some("split") {
+                                                    if let Some(si) = ms_stage_idx {
+                                                        outer_profile_cleared
+                                                            .entry((cname_str.to_string(), Some(si)))
+                                                            .or_default()
+                                                            .push((leave_w, z_bot));
+                                                    }
+                                                    // Only mark globally cleared once the final stage of this split op runs!
+                                                    if ms_emit_cad_here {
+                                                        outer_profile_cleared
+                                                            .entry((cname_str.to_string(), None))
+                                                            .or_default()
+                                                            .push((leave_w, z_bot));
+                                                    }
+                                                } else {
+                                                    outer_profile_cleared
+                                                        .entry((cname_str.to_string(), None))
+                                                        .or_default()
+                                                        .push((leave_w, z_bot));
+                                                    if let Some(si) = ms_stage_idx {
+                                                        outer_profile_cleared
+                                                            .entry((cname_str.to_string(), Some(si)))
+                                                            .or_default()
+                                                            .push((leave_w, z_bot));
+                                                    }
+                                                }
                                             }
                                         }
                                         for r in contour_paths(c, eff_offset, &op.transform, inside, cut_dir) {
@@ -5169,7 +5242,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             feed,
                         );
                     }
-                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" => {
                         let mut raw_pts = resolve_op_points(op, prog);
                         let mut end_idx = op_idx_in_step + 1;
                         while let Some(nop) = step.ops.get(end_idx) {
@@ -5184,7 +5257,52 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         let strict = crate::hole_opt::is_hole_order_strict(prog, setup, step, op);
                         let prior_xy = crate::hole_opt::last_tool_xy_since_change(&moves);
                         let pts = crate::hole_opt::optimize_hole_order(&raw_pts, prior_xy, strict);
-                        if !pts.is_empty() {
+                        if !pts.is_empty() && crate::validator::is_orbital_countersink_op(op, tool) {
+                            let hole_ctx = crate::hole_opt::HoleClearanceContext::for_setup_at(
+                                prog,
+                                setup,
+                                step.index,
+                                op_idx_in_step,
+                            );
+                            emit_orbital_countersink_op(
+                                &mut moves,
+                                &base,
+                                op,
+                                prog,
+                                tool,
+                                &pts,
+                                &drilled_pilots,
+                                &hole_ctx,
+                                setup_has_clamps,
+                                retract_z,
+                                clearance_z,
+                                cut_dir,
+                                feed,
+                            );
+                        } else if !pts.is_empty() && crate::validator::is_helical_bore_op(op, tool) {
+                            let hole_ctx = crate::hole_opt::HoleClearanceContext::for_setup_at(
+                                prog,
+                                setup,
+                                step.index,
+                                op_idx_in_step,
+                            );
+                            emit_helical_bore_op(
+                                &mut moves,
+                                &base,
+                                op,
+                                tool,
+                                &pts,
+                                &mut drilled_pilots,
+                                &hole_ctx,
+                                setup_has_clamps,
+                                retract_z,
+                                clearance_z,
+                                cut_dir,
+                                feed,
+                                resolved_rpm,
+                                &mut last_spindle_rpm,
+                            );
+                        } else if !pts.is_empty() {
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
                             let depth = q_or(op.fields.get("depth"), 10.0);
                             let peck = q_or(op.fields.get("peck"), 0.0);
@@ -5364,6 +5482,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         "spot_drill" | "drill" | "countersink" | "ream" | "bore"
                                     ) && nop.fields.get("tool").and_then(EvalVal::as_str)
                                         == Some(tool_name.as_str())
+                                        && !crate::validator::is_orbital_countersink_op(nop, tool)
+                                        && !crate::validator::is_helical_bore_op(nop, tool)
                                 });
                             if !next_is_same_hole_tool {
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
@@ -5421,7 +5541,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 // Update per-setup 2D remaining-stock tracker from actual emitted toolpath moves
                 if matches!(
                     op.kind.as_str(),
-                    "pocket" | "rest_pocket" | "profile_inside" | "slot" | "level_rough" | "drill" | "bore" | "ream"
+                    "pocket" | "rest_pocket" | "profile_inside" | "slot" | "level_rough" | "drill" | "bore" | "circle_mill" | "ream"
                 ) && op_moves_start < moves.len()
                 {
                     let init_x = moves[..op_moves_start]
@@ -9518,6 +9638,820 @@ fn enforce_setup_rapid_plunge_safety(
     }
 }
 
+fn r3(v: f64) -> f64 {
+    let x = (v * 1000.0).round() / 1000.0;
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Emit multi-pass orbital countersinking G02/G03 moves directly on `at: points`.
+#[allow(clippy::too_many_arguments)]
+fn emit_orbital_countersink_op(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    op: &ExpandedOp,
+    prog: &ExpandedProgram,
+    tool: &HashMap<String, EvalVal>,
+    pts: &[(f64, f64)],
+    drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    hole_ctx: &crate::hole_opt::HoleClearanceContext,
+    setup_has_clamps: bool,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    feed: f64,
+) {
+    let Some(first_g) = crate::validator::resolve_orbital_countersink_geom(op, tool, None, &prog.material) else {
+        return;
+    };
+    let z_approach_default = r3((first_g.z_top + clearance_z).min(retract_z));
+    let hop_plans = crate::hole_opt::plan_hole_hops(
+        pts,
+        false,
+        hole_ctx,
+        z_approach_default,
+        retract_z,
+        clearance_z,
+        first_g.csk_dia * 0.5,
+    );
+    let is_ccw = (cut_dir != "conventional") ^ op.transform.is_reflected();
+    let arc_kind = if is_ccw { "arc_ccw" } else { "arc_cw" };
+    let plunge_feed = r2((feed * 0.5).clamp(40.0, 400.0));
+    let lead_feed = r2((feed * 0.85).max(10.0));
+
+    moves.push(Move {
+        kind: "rapid".into(),
+        z: Some(retract_z),
+        ..base.clone()
+    });
+    let mut at_retract_z = true;
+
+    for (hole_idx, &(px, py)) in pts.iter().enumerate() {
+        let inferred_pilot = drilled_pilots
+            .iter()
+            .filter(|&&(hx, hy, _, _, _)| (hx - px).hypot(hy - py) < 0.15)
+            .map(|&(_, _, d, _, _)| d)
+            .reduce(f64::max);
+        let Some(g) = crate::validator::resolve_orbital_countersink_geom(
+            op,
+            tool,
+            inferred_pilot,
+            &prog.material,
+        ) else {
+            continue;
+        };
+
+        let cx = r3(px);
+        let cy = r3(py);
+        let z_approach = r3((g.z_top + clearance_z).min(retract_z));
+
+        moves.push(Move {
+            kind: "rapid".into(),
+            x: Some(cx),
+            y: Some(cy),
+            ..base.clone()
+        });
+        if at_retract_z {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(z_approach),
+                ..base.clone()
+            });
+        }
+
+        let r_orbit = r3(g.orbit_r);
+        let r_half = r3(r_orbit * 0.5);
+        let acx = r3(cx + r_half);
+        let p_engage = (r3(cx + r_orbit), cy);
+
+        for pass_i in 1..=g.passes {
+            let frac = (pass_i as f64) / (g.passes as f64);
+            let sz_pass = g.chamfer_axial * frac;
+            let z_pass = r3(g.z_top - (sz_pass + g.tip_offset));
+            let is_final_pass = pass_i == g.passes;
+
+            let cad_ev = if is_final_pass {
+                let cad_hole_dia = if g.hole_dia > 0.1 {
+                    g.hole_dia
+                } else {
+                    (g.csk_dia - 2.0 * g.chamfer_radial).max(0.5)
+                };
+                Some(json!({
+                    "kind": "edge_break",
+                    "contour": {
+                        "shape": "circle",
+                        "cx": r2(cx),
+                        "cy": r2(cy),
+                        "dia": r2(cad_hole_dia),
+                    },
+                    "side": "inside",
+                    "z_face": r2(g.z_top),
+                    "size": r2(g.chamfer_radial.max(0.15)),
+                }))
+            } else {
+                None
+            };
+
+            // Feed safely down the pilot center to pass Z depth (never G00 below z_approach)
+            let mut plunge_meta = json!({
+                "orbital_countersink": {
+                    "csk_dia_mm": r3(g.csk_dia),
+                    "hole_dia_mm": r3(g.hole_dia),
+                    "pass": pass_i,
+                    "passes": g.passes,
+                    "orbit_r_mm": r_orbit,
+                }
+            });
+            if r_orbit <= 0.02 {
+                if let Some(ev) = cad_ev {
+                    plunge_meta["cad_event"] = ev;
+                }
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cx),
+                    y: Some(cy),
+                    z: Some(z_pass),
+                    feed: Some(plunge_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: plunge_meta,
+                    ..base.clone()
+                });
+                continue;
+            }
+
+            moves.push(Move {
+                kind: "linear".into(),
+                x: Some(cx),
+                y: Some(cy),
+                z: Some(z_pass),
+                feed: Some(plunge_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: plunge_meta,
+                ..base.clone()
+            });
+
+            // Smooth semicircular tangential lead-in from hole center to orbital radius
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(p_engage.0),
+                y: Some(p_engage.1),
+                z: Some(z_pass),
+                i: Some(r3(acx - cx)),
+                j: Some(0.0),
+                feed: Some(lead_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: json!({ "arc_lead_in": true }),
+                ..base.clone()
+            });
+
+            // Full 360-deg orbital countersink pass
+            let mut orbit_meta = json!({
+                "force_xy": true,
+                "orbital_countersink_pass": pass_i,
+                "passes": g.passes,
+            });
+            if let Some(ev) = cad_ev {
+                orbit_meta["cad_event"] = ev;
+            }
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(p_engage.0),
+                y: Some(p_engage.1),
+                z: Some(z_pass),
+                i: Some(r3(cx - p_engage.0)),
+                j: Some(0.0),
+                feed: Some(feed),
+                feed_mode: Some("mm_min".into()),
+                meta: orbit_meta,
+                ..base.clone()
+            });
+
+            // Smooth semicircular tangential lead-out back to hole center
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(cx),
+                y: Some(cy),
+                z: Some(z_pass),
+                i: Some(r3(acx - p_engage.0)),
+                j: Some(0.0),
+                feed: Some(lead_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: json!({ "arc_lead_out": true }),
+                ..base.clone()
+            });
+        }
+
+        let hop = hop_plans[hole_idx];
+        let is_last = hole_idx + 1 == pts.len();
+        if setup_has_clamps || hop.emit_retract_after || is_last {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(retract_z),
+                ..base.clone()
+            });
+            at_retract_z = true;
+        } else {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(z_approach),
+                ..base.clone()
+            });
+            at_retract_z = false;
+        }
+    }
+
+    if !at_retract_z {
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+    }
+}
+
+/// Emit helical circular interpolation `bore` / `circle_mill` moves directly on `at: points`,
+/// supporting pre-drilled `pilot_dia`, optional radial roughing rings, `leave_wall`,
+/// combined rough + `finish_pass`, tangential arc lead-in/out, and `wear` / `controller` CRC.
+#[allow(clippy::too_many_arguments)]
+fn emit_helical_bore_op(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    pts: &[(f64, f64)],
+    drilled_pilots: &mut Vec<(f64, f64, f64, f64, f64)>,
+    hole_ctx: &crate::hole_opt::HoleClearanceContext,
+    setup_has_clamps: bool,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    rough_feed: f64,
+    resolved_rpm: Option<f64>,
+    last_spindle_rpm: &mut Option<f64>,
+) {
+    let Some(bg) = crate::validator::resolve_helical_bore_geom(op, tool) else {
+        return;
+    };
+    if bg.bore_dia <= bg.tool_dia + 1e-4 {
+        return;
+    }
+
+    let z_clear_top = r3((0.0_f64.max(bg.z_top) + clearance_z).min(retract_z));
+    let hop_plans = crate::hole_opt::plan_hole_hops(
+        pts,
+        false,
+        hole_ctx,
+        z_clear_top,
+        retract_z,
+        clearance_z,
+        bg.bore_dia * 0.5,
+    );
+
+    let is_ccw = (cut_dir != "conventional") ^ op.transform.is_reflected();
+    let s_ccw = if is_ccw { 1.0_f64 } else { -1.0_f64 };
+    let arc_kind = if is_ccw { "arc_ccw" } else { "arc_cw" };
+    let crc_code = if is_ccw { "G41" } else { "G42" };
+    let comp_mode = resolve_mill_comp_mode(op, tool);
+    let lead_arc_rad = parse_lead_arc_rad(op.fields.get("lead_in"));
+    let spring_pass = op
+        .fields
+        .get("spring_pass")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(false);
+
+    let flutes = q_or(tool.get("flutes"), 4.0).max(1.0);
+    let finish_rpm = op
+        .fields
+        .get("finish_speed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::SurfaceSpeed {
+                ((1000.0 * q.value) / (PI * bg.tool_dia.max(0.5))).round()
+            } else {
+                q.value
+            }
+        })
+        .or(resolved_rpm);
+    let finish_feed = op
+        .fields
+        .get("finish_feed")
+        .and_then(EvalVal::as_qty)
+        .map(|q| match q.dimension {
+            Dimension::FeedPerMin => q.value,
+            Dimension::FeedPerTooth => {
+                (q.value * flutes * finish_rpm.unwrap_or(4000.0) * 10.0).round() / 10.0
+            }
+            Dimension::FeedPerRev => (q.value * finish_rpm.unwrap_or(4000.0) * 10.0).round() / 10.0,
+            _ => rough_feed,
+        })
+        .unwrap_or(rough_feed);
+
+    let step_over_mm = op
+        .fields
+        .get("step_over")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::Percent {
+                (bg.tool_dia * (q.value / 100.0)).max(0.25)
+            } else {
+                q.value.max(0.25)
+            }
+        })
+        .unwrap_or_else(|| (bg.tool_dia * 0.35).max(0.25));
+
+    let r_tool = bg.tool_dia * 0.5;
+    let z_start = r3(bg.z_top);
+    let z_end = r3(bg.z_bottom);
+    let dz_total = (z_start - z_end).max(0.0);
+
+    moves.push(Move {
+        kind: "rapid".into(),
+        z: Some(retract_z),
+        ..base.clone()
+    });
+    let mut at_retract_z = true;
+
+    for (hole_idx, &(px, py)) in pts.iter().enumerate() {
+        let cx = r3(px);
+        let cy = r3(py);
+
+        let inferred_pilot = drilled_pilots
+            .iter()
+            .filter(|&&(hx, hy, _, _, zb)| {
+                (hx - px).hypot(hy - py) < 0.15 && (zb <= bg.z_bottom + 3.0 || bg.z_top < 0.0)
+            })
+            .map(|&(_, _, d, _, _)| d)
+            .reduce(f64::max);
+        let r_pilot = bg.pilot_dia.or(inferred_pilot).unwrap_or(0.0) * 0.5;
+
+        // Build ordered radial helical passes for this bore:
+        // (orbit_r, step_down, feed, rpm_opt, comp_mode, do_spring, is_final)
+        let mut radial_passes: Vec<(f64, f64, f64, Option<f64>, MillCompMode, bool, bool)> =
+            Vec::new();
+
+        let do_separate_finish = bg.finish_pass && bg.leave_wall > 1e-4;
+        let r_rough_target = if do_separate_finish {
+            bg.orbit_r_rough
+        } else {
+            bg.orbit_r_finish
+        };
+
+        let mut rough_radii: Vec<f64> = Vec::new();
+        if r_rough_target > 1e-4 {
+            let needs_inner_rings = (r_rough_target > r_tool + 0.05
+                && r_pilot < r_rough_target - r_tool + 0.05)
+                || ((r_rough_target + r_tool) - r_pilot > step_over_mm * 1.35
+                    && r_rough_target > step_over_mm + 0.05);
+            if needs_inner_rings {
+                let r_pilot_orbit = (r_pilot - r_tool).max(0.0);
+                let mut r_cur = if r_pilot > r_tool + 0.1 {
+                    (r_pilot_orbit + step_over_mm).min(r_rough_target)
+                } else {
+                    (r_tool * 0.45).min(r_rough_target)
+                };
+                while r_cur < r_rough_target - 0.05 && rough_radii.len() < 24 {
+                    rough_radii.push(r_cur);
+                    r_cur += step_over_mm;
+                }
+            }
+            rough_radii.push(r_rough_target);
+        }
+
+        if do_separate_finish {
+            for r_orb in rough_radii {
+                radial_passes.push((
+                    r_orb,
+                    bg.step_down,
+                    rough_feed,
+                    resolved_rpm,
+                    MillCompMode::Cam,
+                    false,
+                    false,
+                ));
+            }
+            radial_passes.push((
+                bg.orbit_r_finish,
+                bg.finish_step_down,
+                finish_feed,
+                finish_rpm,
+                comp_mode,
+                spring_pass,
+                true,
+            ));
+        } else {
+            let n_r = rough_radii.len();
+            for (idx, r_orb) in rough_radii.into_iter().enumerate() {
+                let is_last_r = idx + 1 == n_r;
+                radial_passes.push((
+                    r_orb,
+                    bg.step_down,
+                    rough_feed,
+                    resolved_rpm,
+                    if is_last_r { comp_mode } else { MillCompMode::Cam },
+                    is_last_r && spring_pass,
+                    is_last_r,
+                ));
+            }
+        }
+
+        // Rapid XY to hole center
+        moves.push(Move {
+            kind: "rapid".into(),
+            x: Some(cx),
+            y: Some(cy),
+            ..base.clone()
+        });
+        if at_retract_z {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(z_clear_top),
+                ..base.clone()
+            });
+        }
+
+        for (pass_idx, &(raw_r_orb, pass_sd, pass_feed, pass_rpm, pass_cm, do_spring, is_final)) in
+            radial_passes.iter().enumerate()
+        {
+            if let Some(rpm) = pass_rpm {
+                if last_spindle_rpm.is_none_or(|prev| (prev - rpm).abs() > 0.5) {
+                    moves.push(Move {
+                        kind: "spindle".into(),
+                        spindle_rpm: Some(rpm),
+                        ..base.clone()
+                    });
+                    *last_spindle_rpm = Some(rpm);
+                }
+            }
+
+            let r_orb_q = r3(raw_r_orb).max(0.05);
+            let r_half = r3(lead_arc_rad
+                .map(|r| r.clamp(0.05, r_orb_q * 0.5))
+                .unwrap_or(r_orb_q * 0.5))
+            .max(0.025);
+            let d_comp = if pass_cm == MillCompMode::Controller {
+                r_tool
+            } else {
+                0.0
+            };
+            let r_lead_prog = r3(r_half + d_comp);
+            let acx = r3(cx + r_orb_q - r_half);
+            let p_arc_start = (r3(acx - r_lead_prog), cy);
+            let p_engage = (r3(acx + r_lead_prog), cy);
+            let main_i = r3(cx - p_engage.0);
+
+            let approach_feed = r2((pass_feed * 2.0).clamp(200.0, 900.0));
+            let plunge_feed = r2((pass_feed * 0.6).clamp(40.0, 500.0));
+            let lead_feed = r2((pass_feed * 0.85).max(10.0));
+            let descend_feed = if bg.z_top < 0.0 {
+                approach_feed
+            } else {
+                plunge_feed
+            };
+
+            if pass_idx > 0 {
+                // Return to z_clear_top at bore center before starting next radial/finish pass
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(z_clear_top),
+                    ..base.clone()
+                });
+            }
+
+            // 1. Descend to z_start and activate CRC tangentially when applicable
+            if pass_cm == MillCompMode::Controller {
+                let d_lin = r3(r_tool + 0.5);
+                let pre_y = r3(cy + s_ccw * d_lin);
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(pre_y),
+                    z: Some(z_clear_top),
+                    feed: Some(approach_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(p_arc_start.1),
+                    z: Some(z_clear_top),
+                    feed: Some(lead_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: json!({
+                        "crc": crc_code,
+                        "comp_mode": "controller",
+                        "crc_lead_in": true,
+                    }),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(p_arc_start.1),
+                    z: Some(z_start),
+                    feed: Some(descend_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: json!({
+                        "comp_mode": "controller",
+                        "crc_active": crc_code,
+                    }),
+                    ..base.clone()
+                });
+            } else {
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cx),
+                    y: Some(cy),
+                    z: Some(z_start),
+                    feed: Some(descend_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+                if pass_cm == MillCompMode::Wear {
+                    let d_lin = r3((r_orb_q * 0.40).clamp(0.05, 0.35));
+                    let pre_y = r3(cy + s_ccw * d_lin);
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(p_arc_start.0),
+                        y: Some(pre_y),
+                        z: Some(z_start),
+                        feed: Some(approach_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(p_arc_start.0),
+                        y: Some(p_arc_start.1),
+                        z: Some(z_start),
+                        feed: Some(lead_feed),
+                        feed_mode: Some("mm_min".into()),
+                        meta: json!({
+                            "crc": crc_code,
+                            "comp_mode": "wear",
+                            "crc_lead_in": true,
+                        }),
+                        ..base.clone()
+                    });
+                } else if (p_arc_start.0 - cx).abs() > 1e-4 {
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(p_arc_start.0),
+                        y: Some(p_arc_start.1),
+                        z: Some(z_start),
+                        feed: Some(lead_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                }
+            }
+
+            // 2. Smooth tangential semicircular lead-in arc to orbit engagement point
+            let lead_in_meta = if pass_cm != MillCompMode::Cam {
+                json!({
+                    "comp_mode": pass_cm.as_str(),
+                    "crc_active": crc_code,
+                    "arc_lead_in": true,
+                })
+            } else {
+                json!({ "arc_lead_in": true })
+            };
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(p_engage.0),
+                y: Some(p_engage.1),
+                z: Some(z_start),
+                i: Some(r3(acx - p_arc_start.0)),
+                j: Some(0.0),
+                feed: Some(lead_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: lead_in_meta,
+                ..base.clone()
+            });
+
+            // 3. Helical turns from z_start down to z_end
+            let n_turns = ((dz_total / pass_sd.max(0.05)).ceil() as usize).max(1);
+            for t in 1..=n_turns {
+                let z_t = if t == n_turns {
+                    z_end
+                } else {
+                    r3(z_start - dz_total * (t as f64 / n_turns as f64))
+                };
+                let mut hmeta = json!({
+                    "force_xy": true,
+                    "helical_bore": true,
+                    "bore_dia_mm": r3(bg.bore_dia),
+                    "turn": t,
+                    "turns": n_turns,
+                    "pass": pass_idx + 1,
+                });
+                if pass_cm != MillCompMode::Cam {
+                    hmeta["comp_mode"] = json!(pass_cm.as_str());
+                    hmeta["crc_active"] = json!(crc_code);
+                }
+                moves.push(Move {
+                    kind: arc_kind.into(),
+                    x: Some(p_engage.0),
+                    y: Some(p_engage.1),
+                    z: Some(z_t),
+                    i: Some(main_i),
+                    j: Some(0.0),
+                    feed: Some(pass_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: hmeta,
+                    ..base.clone()
+                });
+            }
+
+            // 4. Flat bottom cleanup 360-deg circle at z_end (carries CAD solid hole event on final pass)
+            let mut flat_meta = json!({
+                "force_xy": true,
+                "helical_bore_floor_cleanup": true,
+                "bore_dia_mm": r3(bg.bore_dia),
+            });
+            if pass_cm != MillCompMode::Cam {
+                flat_meta["comp_mode"] = json!(pass_cm.as_str());
+                flat_meta["crc_active"] = json!(crc_code);
+            }
+            if is_final {
+                flat_meta["cad_event"] = json!({
+                    "kind": "hole",
+                    "x": r2(cx),
+                    "y": r2(cy),
+                    "z_top": r2(bg.z_top),
+                    "depth": r2(bg.depth),
+                    "dia": r2(bg.bore_dia),
+                    "hole_kind": "bore",
+                    "tip_angle_deg": 180.0,
+                });
+            }
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(p_engage.0),
+                y: Some(p_engage.1),
+                z: Some(z_end),
+                i: Some(main_i),
+                j: Some(0.0),
+                feed: Some(pass_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: flat_meta,
+                ..base.clone()
+            });
+
+            if do_spring {
+                let mut sp_meta = json!({
+                    "force_xy": true,
+                    "helical_bore_spring_pass": true,
+                });
+                if pass_cm != MillCompMode::Cam {
+                    sp_meta["comp_mode"] = json!(pass_cm.as_str());
+                    sp_meta["crc_active"] = json!(crc_code);
+                }
+                moves.push(Move {
+                    kind: arc_kind.into(),
+                    x: Some(p_engage.0),
+                    y: Some(p_engage.1),
+                    z: Some(z_end),
+                    i: Some(main_i),
+                    j: Some(0.0),
+                    feed: Some(pass_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: sp_meta,
+                    ..base.clone()
+                });
+            }
+
+            // 5. Smooth tangential semicircular lead-out arc back toward bore center
+            let lead_out_meta = if pass_cm != MillCompMode::Cam {
+                json!({
+                    "comp_mode": pass_cm.as_str(),
+                    "crc_active": crc_code,
+                    "arc_lead_out": true,
+                })
+            } else {
+                json!({ "arc_lead_out": true })
+            };
+            moves.push(Move {
+                kind: arc_kind.into(),
+                x: Some(p_arc_start.0),
+                y: Some(p_arc_start.1),
+                z: Some(z_end),
+                i: Some(r3(acx - p_engage.0)),
+                j: Some(0.0),
+                feed: Some(lead_feed),
+                feed_mode: Some("mm_min".into()),
+                meta: lead_out_meta,
+                ..base.clone()
+            });
+
+            // 6. Cancel CRC tangentially and return to bore center (cx, cy)
+            if pass_cm == MillCompMode::Wear {
+                let d_lin = r3((r_orb_q * 0.40).clamp(0.05, 0.35));
+                let post_y = r3(cy - s_ccw * d_lin);
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(post_y),
+                    z: Some(z_end),
+                    feed: Some(lead_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: json!({
+                        "crc": "G40",
+                        "comp_mode": "wear",
+                        "crc_lead_out": true,
+                    }),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cx),
+                    y: Some(cy),
+                    z: Some(z_end),
+                    feed: Some(approach_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            } else if pass_cm == MillCompMode::Controller {
+                let d_lin = r3(r_tool + 0.5);
+                let post_y = r3(cy - s_ccw * d_lin);
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(p_arc_start.1),
+                    z: Some(z_clear_top),
+                    feed: Some(approach_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: json!({
+                        "comp_mode": "controller",
+                        "crc_active": crc_code,
+                    }),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(p_arc_start.0),
+                    y: Some(post_y),
+                    z: Some(z_clear_top),
+                    feed: Some(lead_feed),
+                    feed_mode: Some("mm_min".into()),
+                    meta: json!({
+                        "crc": "G40",
+                        "comp_mode": "controller",
+                        "crc_lead_out": true,
+                    }),
+                    ..base.clone()
+                });
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cx),
+                    y: Some(cy),
+                    z: Some(z_clear_top),
+                    feed: Some(approach_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            } else if (p_arc_start.0 - cx).abs() > 1e-4 {
+                moves.push(Move {
+                    kind: "linear".into(),
+                    x: Some(cx),
+                    y: Some(cy),
+                    z: Some(z_end),
+                    feed: Some(approach_feed),
+                    feed_mode: Some("mm_min".into()),
+                    ..base.clone()
+                });
+            }
+        }
+
+        drilled_pilots.push((px, py, bg.bore_dia, bg.z_top, bg.z_bottom));
+
+        let hop = hop_plans[hole_idx];
+        let is_last = hole_idx + 1 == pts.len();
+        if setup_has_clamps || hop.emit_retract_after || is_last {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(retract_z),
+                ..base.clone()
+            });
+            at_retract_z = true;
+        } else {
+            moves.push(Move {
+                kind: "rapid".into(),
+                z: Some(z_clear_top),
+                ..base.clone()
+            });
+            at_retract_z = false;
+        }
+    }
+
+    if !at_retract_z {
+        moves.push(Move {
+            kind: "rapid".into(),
+            z: Some(retract_z),
+            ..base.clone()
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn outer_stock_rough_passes(
     cont: &EvaluatedContour,
@@ -9526,6 +10460,7 @@ fn outer_stock_rough_passes(
     tr: f64,
     leave_w: f64,
     prev_cleared_lw: Option<f64>,
+    op_step_over_mm: Option<f64>,
     transform: &Transform2D,
     cut_dir: &str,
     material: &str,
@@ -9551,7 +10486,11 @@ fn outer_stock_rough_passes(
                 (q.value / tdia.max(0.5)).clamp(0.10, 0.80)
             }
         });
-    let max_ae = (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5);
+    let max_ae = if let Some(ae) = op_step_over_mm {
+        ae.max(0.25)
+    } else {
+        (tdia * tool_ae_frac.map_or(default_ae_frac, |tf| tf.min(default_ae_frac))).max(0.5)
+    };
     let final_off = tr + leave_w;
 
     // Case 1: A prior `profile_outside` already cleared this contour down to `prev_lw` at this

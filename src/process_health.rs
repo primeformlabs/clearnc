@@ -1387,8 +1387,19 @@ fn evaluate_milling_op(
         .unwrap_or_else(|| turning_geom::default_milling_flutes(kind))
         .max(1.0);
 
-    // Effective diameter for chamfer/edge_break (cuts near ~75% of cone dia)
-    let eff_dia = if matches!(kind, "chamfer" | "edge_break") {
+    let is_orbital_csk = kind == "countersink"
+        && tool.is_some_and(|t| crate::validator::is_orbital_countersink_op(op, t));
+    let is_helical_bore = tool.is_some_and(|t| crate::validator::is_helical_bore_op(op, t));
+    let physics_kind = if is_orbital_csk {
+        "edge_break"
+    } else if is_helical_bore {
+        "profile_inside"
+    } else {
+        kind
+    };
+
+    // Effective diameter for chamfer/edge_break/orbital countersink (cuts near ~75% of cone dia)
+    let eff_dia = if matches!(physics_kind, "chamfer" | "edge_break") {
         (tdia * 0.75).max(1.5)
     } else {
         tdia
@@ -1408,7 +1419,7 @@ fn evaluate_milling_op(
         _ => return None,
     };
 
-    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(kind, substrate, is_tsc);
+    let (vc_opt_min, vc_opt_max) = fam.mill_vc_window(physics_kind, substrate, is_tsc);
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let mut rmin = (1000.0 * vc_opt_min) / (PI * eff_dia);
         let mut rmax = (1000.0 * vc_opt_max) / (PI * eff_dia);
@@ -1460,7 +1471,7 @@ fn evaluate_milling_op(
 
     // Feed & Chip Load (fz)
     let is_pitch_locked = kind == "tap";
-    let is_hole_op = matches!(kind, "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill");
+    let is_hole_op = matches!(physics_kind, "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill");
     let feed_qty = op.fields.get("feed").and_then(EvalVal::as_qty);
 
     let (
@@ -2839,7 +2850,15 @@ pub(crate) fn profile_outside_radial_engagement_mm(
                     (q.value / tdia.max(0.5)).clamp(0.10, 0.80)
                 }
             });
-        let step_cap = (tdia * tool_frac.map_or(default_frac, |tf| tf.min(default_frac))).max(0.5);
+        let step_cap = if let Some(q) = op.fields.get("step_over").and_then(EvalVal::as_qty) {
+            if q.dimension == Dimension::Percent {
+                (tdia * (q.value / 100.0)).max(0.25)
+            } else {
+                q.value.max(0.25)
+            }
+        } else {
+            (tdia * tool_frac.map_or(default_frac, |tf| tf.min(default_frac))).max(0.5)
+        };
         (raw_max_over.min(step_cap), raw_max_over)
     } else {
         let fin_ae = if leave_w > 0.05 { leave_w } else { (tdia * 0.08).clamp(0.25, 1.0) };
