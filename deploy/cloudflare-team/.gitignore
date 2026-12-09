@@ -1,0 +1,5 @@
+# Local organization config & secrets — never commit
+wrangler.jsonc
+.dev.vars
+.wrangler/
+node_modules/
