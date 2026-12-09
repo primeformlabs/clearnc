@@ -285,6 +285,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this.lastCertification = null;
     this._certifying = false;
     this._lastCompileError = null;
+    this._lastCompiledSource = null;
     this._lastDiagnostics = [];
     this._lastGouges = [];
     this.selectedTrace = null; // TraceEntry or { setup_index, step_index, source_line, ... }
@@ -527,7 +528,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.workspace?.isInitialized) {
       this.workspace.setActiveTab(null).catch(() => {});
     }
-    this.exampleSelectEl.value = ex.id;
+    if (this.exampleSelectEl) this.exampleSelectEl.value = ex.id;
     this.visualizer?.setTargetCadMesh?.(null);
     this.setSource(ex.source, { compile, keepHistory });
     this._restoreViewState(`ex:${ex.id}`);
@@ -630,6 +631,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._setCompileState('idle');
       this.online = true;
       this._lastCompileError = null;
+      this._lastCompiledSource = source;
       this.lastValidate = valJson;
       this.lastCompile = compJson;
       this.lastSimulation = sim;
@@ -750,6 +752,7 @@ export class ClearNCStudioElement extends HTMLElement {
       const isWasmFailure = this._backend === 'wasm';
       const errMsg = err && err.message ? String(err.message) : 'Unexpected compiler error';
       this._lastCompileError = isWasmFailure ? errMsg : null;
+      this._lastCompiledSource = source;
 
       if (isWasmFailure) {
         this.online = true;
@@ -811,12 +814,7 @@ export class ClearNCStudioElement extends HTMLElement {
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
-            <select class="ctrl-select" data-el="examples" aria-label="Load Example">
-              <option value="">Examples…</option>
-            </select>
-
             <button type="button" class="btn btn-ide" data-action="ide-find" title="Find &amp; Replace in program (Ctrl+F / Ctrl+H)">Find</button>
-            <button type="button" class="btn btn-ide" data-action="ide-format" title="Auto-Format ClearNC document (Shift+Alt+F)">Format</button>
             <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
           </div>
 
@@ -1256,14 +1254,9 @@ export class ClearNCStudioElement extends HTMLElement {
       this._syncSidebarVisibility();
     });
 
-    // IDE quick toolbar actions (Find & Format)
+    // IDE quick toolbar actions (Find & Tools/Setup; Format runs on Shift+Alt+F and Ctrl+S)
     sr.querySelector('[data-action="ide-find"]').addEventListener('click', () => {
       this.editor?.openFind?.();
-    });
-    sr.querySelector('[data-action="ide-format"]').addEventListener('click', () => {
-      if (this._mode === 'view') return;
-      this.editor?.formatDocument?.();
-      this._showToast('Formatted ClearNC document');
     });
     sr.querySelector('[data-action="open-tools-setup"]').addEventListener('click', () => {
       this._openToolsAndSetupModal('crib');
@@ -1298,19 +1291,21 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     });
 
-    // Example dropdown
-    this.exampleSelectEl.addEventListener('change', async () => {
-      const id = this.exampleSelectEl.value;
-      if (!id) return;
-      if (this._teamMode && this._activeTeamFile && this._teamDirty && !this._teamConflict) {
-        const ok = await this._saveActiveTeamFile({ explicit: false });
-        if (!ok) {
-          this.exampleSelectEl.value = '';
-          return;
+    // Legacy Examples dropdown (guarded if present; Built-in Examples live in the Programs sidebar)
+    if (this.exampleSelectEl) {
+      this.exampleSelectEl.addEventListener('change', async () => {
+        const id = this.exampleSelectEl.value;
+        if (!id) return;
+        if (this._teamMode && this._activeTeamFile && this._teamDirty && !this._teamConflict) {
+          const ok = await this._saveActiveTeamFile({ explicit: false });
+          if (!ok) {
+            this.exampleSelectEl.value = '';
+            return;
+          }
         }
-      }
-      this.loadExample(id);
-    });
+        this.loadExample(id);
+      });
+    }
 
     // Sidebar + New template popover
     sr.querySelector('[data-action="ws-new-toggle"]').addEventListener('click', (e) => {
@@ -1763,22 +1758,126 @@ export class ClearNCStudioElement extends HTMLElement {
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (this._teamMode && this._teamUser) {
-          if (this._activeTeamFile) {
-            this._saveActiveTeamFile({ explicit: true });
-          } else if (this._activeExampleId) {
-            this._forkCurrentExampleToTeam('personal');
-          }
-        } else {
-          this.workspace?.flush?.();
-          if (this.workspace?.getActiveTabId?.()) {
-            this._saveState = 'saved';
-            this._renderSaveIndicator();
-            this._showToast('Saved locally');
-          }
-        }
+        this._handleSaveShortcut();
       }
     });
+  }
+
+  _isStructurallyBalancedForFormat(source) {
+    const text = String(source ?? '');
+    let brace = 0;
+    let bracket = 0;
+    let paren = 0;
+    let inStr = false;
+    let inBlockComment = false;
+    let inLineComment = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (inLineComment) {
+        if (ch === '\n') inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (inStr) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === '\n') return false;
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        continue;
+      }
+      if (ch === '{') brace++;
+      else if (ch === '}') {
+        brace--;
+        if (brace < 0) return false;
+      } else if (ch === '[') bracket++;
+      else if (ch === ']') {
+        bracket--;
+        if (bracket < 0) return false;
+      } else if (ch === '(') paren++;
+      else if (ch === ')') {
+        paren--;
+        if (paren < 0) return false;
+      }
+    }
+    return !inStr && !inBlockComment && brace === 0 && bracket === 0 && paren === 0;
+  }
+
+  async _canSafelyAutoFormat(source) {
+    if (this._mode === 'view') return false;
+    if (!source || !source.trim()) return false;
+    if (!this._isStructurallyBalancedForFormat(source)) return false;
+
+    const hasSyntaxError = (diags) =>
+      Array.isArray(diags) &&
+      diags.some((d) => d && (d.code === 'CNC-SYN' || d.rule === 'syntax_error'));
+
+    if (this._lastCompiledSource === source) {
+      if (this._lastCompileError) return false;
+      return !hasSyntaxError(this._lastDiagnostics);
+    }
+
+    if (this._backend === 'wasm') {
+      try {
+        const valRes = await ClearNCWasm.validate({ source });
+        if (hasSyntaxError(valRes?.validation?.diagnostics)) return false;
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async _handleSaveShortcut() {
+    let didFormat = false;
+    const curSource = this.source;
+    if (this._mode !== 'view' && (await this._canSafelyAutoFormat(curSource))) {
+      // Only apply if user did not keep typing while async syntax check ran
+      if (this.source === curSource) {
+        didFormat = Boolean(this.editor?.formatDocument?.());
+      }
+    }
+
+    if (this._teamMode && this._teamUser) {
+      if (this._activeTeamFile) {
+        this._saveActiveTeamFile({ explicit: true });
+      } else if (this._activeExampleId) {
+        this._forkCurrentExampleToTeam('personal');
+      }
+      return;
+    }
+
+    this.workspace?.flush?.();
+    if (this.workspace?.getActiveTabId?.()) {
+      this._saveState = 'saved';
+      this._renderSaveIndicator();
+      this._showToast(didFormat ? 'Formatted & saved locally' : 'Saved locally');
+    } else if (didFormat) {
+      this._showToast('Formatted ClearNC document');
+    }
   }
 
   _initEditor() {
@@ -2307,6 +2406,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   _populateExamplesDropdown() {
     const sel = this.exampleSelectEl;
+    if (!sel) return;
     sel.innerHTML =
       '<option value="">Examples…</option>' +
       this.examples
@@ -2610,7 +2710,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (matchEx) {
       this.loadExample(matchEx.id, { keepHistory: true });
     } else {
-      this.exampleSelectEl.value = '';
+      if (this.exampleSelectEl) this.exampleSelectEl.value = '';
       this.setSource(NEW_TEMPLATES[targetFlavor] || NEW_TEMPLATES.mill_3axis, { compile: true, keepHistory: true });
     }
   }
@@ -4178,7 +4278,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._activeExampleId = null;
     this._exampleDirty = false;
     this._saveState = 'saved';
-    this.exampleSelectEl.value = '';
+    if (this.exampleSelectEl) this.exampleSelectEl.value = '';
     this.visualizer?.setTargetCadMesh?.(this._stepCadMeshes.get(id) || null);
 
     // Restore per-file machine, pickupMode, and tool-batching settings cleanly
@@ -6667,7 +6767,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamConflict = null;
     this._activeExampleId = null;
     this._exampleDirty = false;
-    this.exampleSelectEl.value = '';
+    if (this.exampleSelectEl) this.exampleSelectEl.value = '';
     this._openTeamTab(fullFile.scope, fullFile.id);
     this._saveTeamLastFile(fullFile.scope, fullFile.id);
 

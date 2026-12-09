@@ -1748,7 +1748,7 @@ export class ClearNCVisualizer {
     this.showProfiles = true;
     this._focusedRefAxis = null;
     this._refChecklistOpen = false;
-    this._handoffCollapsed = false;
+    this._handoffCollapsed = true;
     this._refCardPhaseKey = '';
     this._camAnim = null;
     this.hoveredProfileName = null;
@@ -1906,12 +1906,12 @@ export class ClearNCVisualizer {
             <div class="viz-step-match-card" data-el="step-match-card" style="display:none;"></div>
           </div>
 
-          <div class="viz-handoff-card" data-el="handoff-card" style="display:none;">
-            <div class="viz-handoff-hdr" data-el="handoff-hdr" role="button" tabindex="0">
+          <div class="viz-handoff-card collapsed" data-el="handoff-card" style="display:none;">
+            <div class="viz-handoff-hdr" data-el="handoff-hdr" role="button" tabindex="0" aria-expanded="false">
               <span class="viz-handoff-title-wrap" data-el="handoff-title">DATUM PICKUP</span>
               <span class="viz-handoff-hdr-right">
                 <button type="button" class="viz-ref-reset-pill" data-ref-reset="1" style="display:none;" title="Show all referencing axes">All</button>
-                <span data-el="handoff-caret">&#9662;</span>
+                <span data-el="handoff-caret">&#9656;</span>
               </span>
             </div>
             <div class="viz-handoff-body" data-el="handoff-body"></div>
