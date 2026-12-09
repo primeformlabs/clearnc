@@ -117,7 +117,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
         let mut roughed_outer_contours: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Pre-drilled pilot holes in this setup: (x, y, dia, z_top, full_dia_z_bottom)
         let mut drilled_pilots: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-        let setup_has_clamps = setup.workholding.get("clamps").is_some() || setup.workholding.get("keep_out").is_some();
+        let setup_has_clamps = setup.workholding.get("clamps").is_some()
+            || setup.workholding.get("keep_out").is_some()
+            || setup.workholding.get("stages").is_some();
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
         let mut setup_uses_g68 = false;
@@ -323,11 +325,36 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         .get("pause_reason")
                         .and_then(EvalVal::as_str)
                         .unwrap_or("Reposition strap clamps");
-                    let checklist = vec![
-                        format!("1. {reason}"),
-                        "2. Verify released clamps are completely removed from toolpath zone".to_string(),
-                        "3. Confirm remaining clamps are tight before pressing Cycle Start".to_string(),
-                    ];
+                    let rel_names = extract_string_list(op.fields.get("release_clamps"));
+                    let inst_names: Vec<String> = match op.fields.get("install_clamps") {
+                        Some(EvalVal::List(items)) => items
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ci, v)| {
+                                if let Some(s) = v.as_str() {
+                                    Some(s.to_string())
+                                } else {
+                                    crate::workholding_stages::parse_clamp_eval(v, ci).map(|c| c.name)
+                                }
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut checklist = vec![format!("1. {reason}")];
+                    if !inst_names.is_empty() {
+                        checklist.push(format!(
+                            "2. INSTALL & TIGHTEN new clamps FIRST: {} (keeps workpiece locked on {setup_work_offset})",
+                            inst_names.join(", ")
+                        ));
+                        checklist.push(format!(
+                            "3. THEN REMOVE released clamps completely from toolpath zone: {}",
+                            rel_names.join(", ")
+                        ));
+                        checklist.push("4. Confirm workpiece did NOT move and new clamps are tight before Cycle Start".to_string());
+                    } else {
+                        checklist.push("2. Verify released clamps are completely removed from toolpath zone".to_string());
+                        checklist.push("3. Confirm remaining clamps are tight before pressing Cycle Start".to_string());
+                    }
                     if !at_z_home {
                         if last_coolant.is_some() {
                             moves.push(Move { kind: "coolant".into(), coolant: Some("off".into()), ..base.clone() });
@@ -344,13 +371,15 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         kind: "pause".into(),
                         meta: json!({
                             "reason": reason,
+                            "release_clamps": rel_names,
+                            "install_clamps": inst_names,
                             "checkpoint": {
                                 "kind": "clamp_swap",
                                 "title": step.title,
                                 "work_offset": setup_work_offset,
                                 "action": "clamp_swap",
                                 "checklist": checklist,
-                                "confirm_label": "Confirm Clamps Moved & Resume"
+                                "confirm_label": "Confirm Clamps Swapped & Resume"
                             }
                         }),
                         ..base
@@ -2667,12 +2696,66 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 .map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each)
                                 .collect()
                         };
+                        let ms_stage_idx = op
+                            .fields
+                            .get("_ms_stage_index")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value.round() as usize);
+                        let ms_emit_cad = op
+                            .fields
+                            .get("_ms_emit_cad")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(true);
+                        let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
+                            crate::workholding_stages::extract_stage_config(&setup.workholding).and_then(|cfg| {
+                                let plan = crate::workholding_stages::plan_face_mill_stages(
+                                    &cfg, sx, sy, tool, to_z, &pass_ys, ae_each, x_left, x_right,
+                                );
+                                plan.stage_passes.get(s_idx).cloned()
+                            })
+                        });
+
                         let mut z_cur = from_z;
                         while z_cur > to_z + 1e-6 {
                             let z_next = (z_cur - step_down).max(to_z);
-                            let safe_hop_z = (z_cur + clearance_z).min(retract_z);
+                            let safe_hop_z = if setup_has_clamps {
+                                retract_z
+                            } else {
+                                (z_cur + clearance_z).min(retract_z)
+                            };
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                            if one_way_climb {
+                            if let Some(ref segs) = staged_segs_opt {
+                                // Multi-stage clamp-avoiding face milling: hop over clamps at retract_z
+                                // and approach over uncut stock at z_cur + clearance_z (zero rapid-into-stock).
+                                for (idx, seg) in segs.iter().enumerate() {
+                                    if idx > 0 {
+                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                    }
+                                    moves.push(Move { kind: "rapid".into(), x: Some(seg.x_start), y: Some(seg.y), ..base.clone() });
+                                    let approach_z = if seg.starts_in_air {
+                                        z_next + clearance_z
+                                    } else {
+                                        (z_cur + clearance_z).min(retract_z)
+                                    };
+                                    moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                    moves.push(Move {
+                                        kind: "linear".into(),
+                                        z: Some(z_next),
+                                        feed: Some((feed * 4.0).round() / 10.0),
+                                        feed_mode: Some("mm_min".into()),
+                                        ..base.clone()
+                                    });
+                                    moves.push(Move {
+                                        kind: "linear".into(),
+                                        x: Some(seg.x_end),
+                                        y: Some(seg.y),
+                                        z: Some(z_next),
+                                        feed: Some(feed),
+                                        feed_mode: Some("mm_min".into()),
+                                        ..base.clone()
+                                    });
+                                }
+                            } else if one_way_climb {
                                 for (idx, &y) in pass_ys.iter().enumerate() {
                                     if idx > 0 {
                                         moves.push(Move { kind: "rapid".into(), z: Some(safe_hop_z), ..base.clone() });
@@ -2734,13 +2817,15 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                     dir = -dir;
                                 }
                             }
-                            if let Some(last_mv) = moves.last_mut() {
-                                last_mv.meta = json!({
-                                    "cad_event": {
-                                        "kind": "face",
-                                        "z_new": r2(z_next)
-                                    }
-                                });
+                            if ms_emit_cad {
+                                if let Some(last_mv) = moves.last_mut() {
+                                    last_mv.meta = json!({
+                                        "cad_event": {
+                                            "kind": "face",
+                                            "z_new": r2(z_next)
+                                        }
+                                    });
+                                }
                             }
                             moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             z_cur = z_next;
@@ -4046,7 +4131,7 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                         let is_non_jaw_sides = op.kind == "profile_outside"
                             && matches!(profile_sides, "x_ends" | "left" | "right");
                         let mut slot_cad_boundary: Option<serde_json::Value> = None;
-                        let (passes, line_flat_info): (Vec<(ContourPath2D, bool)>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
+                        let (mut passes, line_flat_info): (Vec<(ContourPath2D, bool)>, Option<(f64, f64, f64)>) = match op.fields.get("path") {
                             Some(EvalVal::LinePath { start, end }) => {
                                 let p1 = op.transform.apply_xy(start.0, start.1);
                                 let p2 = op.transform.apply_xy(end.0, end.1);
@@ -4220,6 +4305,40 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             }
                         };
 
+                        let ms_emit_cad = op
+                            .fields
+                            .get("_ms_emit_cad")
+                            .and_then(EvalVal::as_bool)
+                            .unwrap_or(true);
+                        if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split") {
+                            if let (Some(s_idx), Some(cfg)) = (
+                                op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty).map(|q| q.value.round() as usize),
+                                crate::workholding_stages::extract_stage_config(&setup.workholding),
+                            ) {
+                                let min_stage = op
+                                    .fields
+                                    .get("_ms_min_stage")
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| q.value.round() as usize)
+                                    .unwrap_or(0);
+                                let mut clipped = Vec::new();
+                                for (ring, is_fin) in passes.into_iter() {
+                                    let prefer_whole = is_fin && (op.kind == "edge_break" || leave_w <= 1e-6);
+                                    let cplan = crate::workholding_stages::plan_contour_stages(
+                                        &cfg, &ring, tool, z_bot, min_stage, prefer_whole,
+                                    );
+                                    if let Some(spaths) = cplan.stage_paths.get(s_idx) {
+                                        for (sub_p, is_full_closed) in spaths {
+                                            // Keep CRC/arc lead-in ONLY for full closed loops; open split
+                                            // segments plunge cleanly at the trimmed boundary clear of clamps.
+                                            clipped.push((sub_p.clone(), is_fin && *is_full_closed));
+                                        }
+                                    }
+                                }
+                                passes = clipped;
+                            }
+                        }
+
                         if !passes.is_empty() {
                             let op_moves_start = moves.len();
                             let slot_entry = if op.kind == "slot" {
@@ -4317,7 +4436,9 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                                 }
 
                                 // Emit progressive CAD event on the final cutting move of this Z pass
-                                if op.kind == "edge_break" {
+                                if !ms_emit_cad {
+                                    // Deferred to the final stage that completes this contour
+                                } else if op.kind == "edge_break" {
                                     if z_next <= z_bot + 1e-6 {
                                         if let Some(c) = contour_name.and_then(|n| prog.contours.get(n)) {
                                             if let Some(cj) = contour_to_cad_json(c, &op.transform) {
@@ -4525,9 +4646,12 @@ pub fn compile_mill3_with_pickup_mode(prog: &ExpandedProgram, pickup_mode: Picku
                             if !prev_was_same_hole_cycle {
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                             }
-                            for (px, py) in pts {
+                            for (h_idx, (px, py)) in pts.into_iter().enumerate() {
                                 if op.kind == "drill" {
                                     drilled_pilots.push((px, py, hole_dia, z_top, z_top - depth));
+                                }
+                                if setup_has_clamps && h_idx > 0 {
+                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 }
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
                                 let mut hole_meta = json!({
@@ -5953,15 +6077,15 @@ fn segment_clear_of_islands(a: (f64, f64), b: (f64, f64), islands: &[IslandZone]
 }
 
 #[derive(Debug, Clone)]
-enum PathSeg2D {
+pub(crate) enum PathSeg2D {
     Line { to: (f64, f64) },
     Arc { to: (f64, f64), center: (f64, f64), ccw: bool },
 }
 
 #[derive(Debug, Clone)]
-struct ContourPath2D {
-    start: (f64, f64),
-    segs: Vec<PathSeg2D>,
+pub(crate) struct ContourPath2D {
+    pub(crate) start: (f64, f64),
+    pub(crate) segs: Vec<PathSeg2D>,
 }
 
 impl ContourPath2D {
@@ -7798,7 +7922,7 @@ fn contour_bulged_polygon(cont: &EvaluatedContour) -> Option<Vec<(f64, f64, f64)
 /// a polygon's narrow parts, or outward past a narrow notch or gap, its corners' path turns back
 /// across the walls it should keep clear of (or reverses an edge into a bow-tie): the exact offset
 /// is cut instead, a loop for each piece it separates into.
-fn contour_paths(
+pub(crate) fn contour_paths(
     cont: &EvaluatedContour,
     offset: f64,
     transform: &Transform2D,

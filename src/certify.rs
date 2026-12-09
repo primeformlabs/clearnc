@@ -292,6 +292,7 @@ struct Mill3Envelope {
     plunge_margin_z_um: i64,
     vise_z_um: i64,
     keep_outs: Vec<KeepOutBoxUm>,
+    stage_keep_outs: Vec<Vec<KeepOutBoxUm>>,
 }
 
 impl Mill3Envelope {
@@ -626,6 +627,7 @@ fn build_mill3_envelope(setup_opt: Option<&ExpandedSetup>) -> Mill3Envelope {
     let mut retract_z = 35.0;
     let mut clearance_z = 2.0;
     let mut keep_outs = Vec::new();
+    let mut stage_keep_outs = Vec::new();
     if let Some(setup) = setup_opt {
         if let Some(rz) = eval_qty_mm(setup.safety.get("retract_z")) {
             retract_z = rz;
@@ -633,7 +635,29 @@ fn build_mill3_envelope(setup_opt: Option<&ExpandedSetup>) -> Mill3Envelope {
         if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
             clearance_z = cz;
         }
-        keep_outs = extract_keep_outs(setup);
+        if let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) {
+            for st in &cfg.stages {
+                let boxes: Vec<KeepOutBoxUm> = st
+                    .clamps
+                    .iter()
+                    .map(|c| KeepOutBoxUm {
+                        name: c.name.clone(),
+                        x_min: mm_to_um(c.x_min),
+                        x_max: mm_to_um(c.x_max),
+                        y_min: mm_to_um(c.y_min),
+                        y_max: mm_to_um(c.y_max),
+                        z_min: 0,
+                        z_max: mm_to_um(c.z_top),
+                    })
+                    .collect();
+                stage_keep_outs.push(boxes);
+            }
+            if let Some(first) = stage_keep_outs.first() {
+                keep_outs = first.clone();
+            }
+        } else {
+            keep_outs = extract_keep_outs(setup);
+        }
     }
     Mill3Envelope {
         bounds: AxisBoundsUm {
@@ -649,6 +673,7 @@ fn build_mill3_envelope(setup_opt: Option<&ExpandedSetup>) -> Mill3Envelope {
         plunge_margin_z_um: 500,
         vise_z_um: -50_000,
         keep_outs,
+        stage_keep_outs,
     }
 }
 
@@ -1868,6 +1893,7 @@ fn check_lathe_wasm(env: &LatheEnvelope, gcode: &str) -> Result<usize, GateRejec
 
 fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateReject> {
     let blocks = parse_gcode_blocks(gcode);
+    let raw_lines: Vec<&str> = gcode.lines().collect();
     let mut motion = MotionMode::None;
     let mut is_abs = true;
     let mut spindle_on = false;
@@ -1879,6 +1905,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
     let mut cur_y: i64 = 0;
     let mut cur_z: i64 = env.retract_z_um;
     let mut ended = false;
+    let mut stage_idx: usize = 0;
 
     for b in &blocks {
         if let Some(bad_cmd) =
@@ -1900,6 +1927,17 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
             is_abs
         };
         let is_home = b.has_g(28) || b.has_g(53) || b.has_g(30);
+
+        if b.has_m(0) && !env.stage_keep_outs.is_empty() {
+            let line_txt = raw_lines
+                .get(b.line_no.saturating_sub(1))
+                .copied()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if line_txt.contains("CLAMP SWAP") && stage_idx + 1 < env.stage_keep_outs.len() {
+                stage_idx += 1;
+            }
+        }
 
         if b.has_m(6) {
             if g68_active {
@@ -1995,7 +2033,7 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
         let is_modal_canned_cont = canned_active && !b.has_g(80) && b.has_xy();
         let is_canned = b.is_canned_cycle() || is_modal_canned_cont;
 
-        if !b.has_g(68) && !b.has_g(69) && !b.has_g(65) && (b.has_xyz() || is_canned) {
+        if !b.has_g(68) && !b.has_g(69) && !b.has_g(65) && !b.has_g(52) && (b.has_xyz() || is_canned) {
             let nx = b.x.unwrap_or(cur_x);
             let ny = b.y.unwrap_or(cur_y);
             let nz = if is_canned {
@@ -2051,8 +2089,13 @@ fn check_mill3_wasm(env: &Mill3Envelope, gcode: &str) -> Result<usize, GateRejec
                         ),
                     });
                 }
+                let active_keep_outs = env
+                    .stage_keep_outs
+                    .get(stage_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&env.keep_outs);
                 if let Some(ko) = find_segment_keep_out_collision(
-                    &env.keep_outs,
+                    active_keep_outs,
                     cur_x,
                     cur_y,
                     cur_z,

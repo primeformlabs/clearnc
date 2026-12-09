@@ -1,0 +1,254 @@
+use clearnc::{
+    certify_program, compile_program_full, validate_source, CertifyExecOptions, CertifyRequest,
+    Severity,
+};
+
+#[test]
+fn mocha01_bedplate_4stage_compiles_simulates_verifies_and_certifies_with_zero_collisions() {
+    let src = std::fs::read_to_string("examples/mocha01_bedplate_multistage_mill3.cnc")
+        .expect("read mocha01_bedplate_multistage_mill3.cnc");
+
+    let res = compile_program_full(
+        &src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5010),
+        Some(true),
+        Some("high"),
+    );
+
+    let errors: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{} [{}]: {}", d.code, d.rule, d.message))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "Expected 0 validation/simulation errors on MOCHA-01 Bedplate, got:\n{}",
+        errors.join("\n")
+    );
+    assert!(res.ok, "CompileResult.ok must be true");
+
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(
+        sim.collisions.is_empty(),
+        "Expected ZERO tool/holder/fixture/stock collisions, got:\n{:#?}",
+        sim.collisions
+    );
+
+    // Verify 2 setups, each having 6 clamps total (4 Stage A corner clamps + 2 Stage B inner clamps)
+    assert_eq!(sim.setups.len(), 2, "Expected 2 setups (Op 1 + Op 2)");
+    for (i, s) in sim.setups.iter().enumerate() {
+        let ms = s.mill.as_ref().expect("mill sim data must exist");
+        assert_eq!(
+            ms.clamps.len(),
+            6,
+            "Setup {} should track 4 Stage A clamps + 2 Stage B clamps",
+            i + 1
+        );
+        let stage_a_released = ms
+            .clamps
+            .iter()
+            .filter(|c| c.installed_at_segment.is_none() && c.released_at_segment.is_some())
+            .count();
+        let stage_b_installed = ms
+            .clamps
+            .iter()
+            .filter(|c| c.installed_at_segment.is_some() && c.released_at_segment.is_none())
+            .count();
+        assert_eq!(stage_a_released, 4, "Setup {} must release 4 Stage A corner clamps at M00", i + 1);
+        assert_eq!(stage_b_installed, 2, "Setup {} must install 2 Stage B inner clamps at M00", i + 1);
+    }
+
+    // Verify G-code verification passed with 0 errors
+    let gcv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification must exist");
+    assert!(
+        gcv.ok,
+        "G-code verification failed:\n{:#?}",
+        gcv.issues
+    );
+
+    // Formal certification gate (stage-aware keep-out verification!)
+    let cert = certify_program(
+        &CertifyRequest {
+            source: src,
+            controller: Some("mitsubishi_m80".into()),
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: Some(5010),
+            optimize_tool_changes: Some(true),
+            resolution: Some("high".into()),
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: Some(false),
+            pickup_mode: Some("manual".into()),
+            gcode_override: None,
+        },
+        &CertifyExecOptions::default(),
+    );
+    assert!(
+        cert.ok,
+        "Formal certification failed:\n{:#?}",
+        cert.failures
+    );
+
+    println!(
+        "MOCHA-01 Bedplate VERIFIED: 2 setups x 2 stages (4 workholdings), {} blocks formally certified, 0 collisions, cycle={:.1}s",
+        cert.blocks_checked,
+        res.estimated_cycle_seconds.unwrap_or(0.0)
+    );
+}
+
+#[test]
+fn rejects_overlapping_consecutive_stages_cnc_m18() {
+    let src = r#"
+clearnc v1
+program "Overlap_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (200mm, 120mm, 20mm) }
+tools {
+  tool face_50 { pocket: 1, type: face_mill, dia: 50mm, flutes: 5, reach: 40mm }
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    stages: [
+      stage(name: "S1", keep_out: [clamp(name: "c1", center: (70mm, 0mm), size: (40mm, 40mm), z_top: 15mm, mirror: [x])]),
+      stage(name: "S2", keep_out: [clamp(name: "c2", center: (55mm, 0mm), size: (40mm, 40mm), z_top: 15mm, mirror: [x])])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Face" {
+    face_mill { tool: face_50, from_z: 1mm, to_z: 0mm, step_down: 1mm, step_over: 60%, speed: 3000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (report, _) = validate_source(src);
+    let errs: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errs.iter().any(|d| d.code == "CNC-M18"),
+        "Expected CNC-M18 overlapping_stage_clamps error, got: {:#?}",
+        errs
+    );
+}
+
+#[test]
+fn rejects_incomplete_coverage_when_hole_blocked_in_all_stages_cnc_m17() {
+    let src = r#"
+clearnc v1
+program "Blocked_Hole_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (200mm, 120mm, 20mm) }
+tools {
+  tool drill_8 { pocket: 1, type: twist_drill, dia: 8mm, max_depth: 35mm, reach: 40mm }
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    allow_overlapping_stages: true
+    stages: [
+      stage(name: "S1", keep_out: [clamp(name: "c1", center: (0mm, 0mm), size: (40mm, 40mm), z_top: 15mm), clamp(name: "c1b", center: (80mm, 0mm), size: (20mm, 20mm), z_top: 15mm)]),
+      stage(name: "S2", keep_out: [clamp(name: "c2", center: (0mm, 0mm), size: (30mm, 30mm), z_top: 15mm), clamp(name: "c2b", center: (-80mm, 0mm), size: (20mm, 20mm), z_top: 15mm)])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Drill center" {
+    drill { tool: drill_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 3000 rpm, feed: 300 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (report, _) = validate_source(src);
+    let errs: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errs.iter().any(|d| d.code == "CNC-M17"),
+        "Expected CNC-M17 incomplete_stage_coverage error, got: {:#?}",
+        errs
+    );
+}
+
+#[test]
+fn supports_three_stage_workholding_and_mid_profile_splitting() {
+    let src = r#"
+clearnc v1
+program "Three_Stage_Plate" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (420mm, 120mm, 22mm) }
+tools {
+  tool face_50  { pocket: 1, type: face_mill,     dia: 50mm, flutes: 5, reach: 40mm, holder_dia: 50mm }
+  tool rough_12 { pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 34mm, holder_dia: 36mm, center_cutting: true }
+  tool drill_8  { pocket: 3, type: twist_drill,   dia: 8mm,  max_depth: 35mm, reach: 40mm, holder_dia: 32mm }
+}
+contour plate_outer {
+  rect center: (0mm, 0mm), size: (400mm, 100mm), corner_rad: 8mm
+}
+setup "Op 1 - 3-Stage Strap Clamps" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A Ends",   keep_out: [clamp(name: "end", center: (195mm, 45mm), size: (30mm, 30mm), z_top: 15mm, mirror: [x, y])]),
+      stage(name: "1B Mid",    keep_out: [clamp(name: "mid", center: (110mm, 45mm), size: (30mm, 30mm), z_top: 15mm, mirror: [x, y])]),
+      stage(name: "1C Center", keep_out: [clamp(name: "ctr", center: (40mm, 0mm),   size: (30mm, 36mm), z_top: 15mm, mirror: [x])])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Face top" {
+    face_mill { tool: face_50, from_z: 2mm, to_z: 0mm, step_down: 2mm, step_over: 60%, speed: 4000 rpm, feed: 1600 mm/min, coolant: flood }
+  }
+  step "Profile outer" {
+    profile_outside { tool: rough_12, contour: plate_outer, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, leave_wall: 0.25mm, speed: 7000 rpm, feed: 1400 mm/min, coolant: flood }
+    profile_outside { tool: rough_12, contour: plate_outer, z_top: 0mm, z_bottom: -10mm, step_down: 10mm, speed: 7500 rpm, feed: 1200 mm/min, coolant: flood }
+  }
+  step "Drill across all 3 zones" {
+    drill { tool: drill_8, at: [(-185mm, 40mm), (-110mm, 40mm), (0mm, 0mm), (110mm, -40mm), (185mm, -40mm)], z_top: 0mm, depth: 12mm, peck: 4mm, speed: 4000 rpm, feed: 400 mm/min, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(src, Some("mitsubishi_m80"), None, Some(5020), Some(true), Some("high"));
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        res.ok,
+        "3-stage plate failed:\nerrors={:#?}\ngcv={:#?}",
+        errs,
+        res.gcode_verification
+    );
+    let sim = res.simulation.as_ref().unwrap();
+    assert!(sim.collisions.is_empty(), "3-stage collisions: {:#?}", sim.collisions);
+    let ms = sim.setups[0].mill.as_ref().unwrap();
+    // 4 (1A) + 4 (1B) + 2 (1C) = 10 clamps across 3 stages
+    assert_eq!(ms.clamps.len(), 10);
+}

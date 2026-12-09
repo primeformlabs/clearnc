@@ -347,7 +347,8 @@ impl Expander {
 
         let mut setups = Vec::new();
         for (s_idx, sdecl) in ast.setups.iter().enumerate() {
-            let wh = self.eval_fields(&sdecl.workholding, &self.global_env, Some(&sdecl.title), None, report);
+            let mut wh = self.eval_fields(&sdecl.workholding, &self.global_env, Some(&sdecl.title), None, report);
+            expand_workholding_mirrors(&mut wh);
             let datum = self.eval_fields(&sdecl.datum, &self.global_env, Some(&sdecl.title), None, report);
             let safety = self.eval_fields(&sdecl.safety, &self.global_env, Some(&sdecl.title), None, report);
             let orient = sdecl
@@ -2242,4 +2243,184 @@ fn kw_len(kw: &HashMap<String, EvalVal>, name: &str, span: SourceSpan) -> Result
         span,
     })?;
     as_length_mm(v, span)
+}
+
+/// Expand `mirror: [x] | [y] | [x, y]` (or `x`/`y`/`xy`/`horizontal`/`vertical`/`both`)
+/// on any `clamp(...)` or `polygon_clamp(...)` inside `workholding.keep_out` and
+/// `workholding.stages[*].keep_out`.
+pub(crate) fn expand_workholding_mirrors(wh: &mut HashMap<String, EvalVal>) {
+    if let Some(EvalVal::List(items)) = wh.get_mut("keep_out") {
+        let expanded = expand_clamp_list_mirrors(items);
+        *items = expanded;
+    }
+    if let Some(EvalVal::List(stages)) = wh.get_mut("stages") {
+        for st in stages.iter_mut() {
+            if let EvalVal::Call { name, kwargs, .. } = st {
+                if name == "stage" {
+                    if let Some(EvalVal::List(items)) = kwargs.get_mut("keep_out") {
+                        let expanded = expand_clamp_list_mirrors(items);
+                        *items = expanded;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_mirror_axes(val: &EvalVal) -> (bool, bool) {
+    let mut mx = false;
+    let mut my = false;
+    let mut handle_tok = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "x" | "mirror_x" | "horizontal" | "h" | "left_right" => mx = true,
+        "y" | "mirror_y" | "vertical" | "v" | "front_rear" => my = true,
+        "xy" | "yx" | "both" | "all" | "corners" | "4way" => {
+            mx = true;
+            my = true;
+        }
+        _ => {}
+    };
+    match val {
+        EvalVal::Str(s) | EvalVal::Ident(s) => handle_tok(s),
+        EvalVal::List(items) | EvalVal::Tuple(items) => {
+            for it in items {
+                if let Some(s) = it.as_str() {
+                    handle_tok(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    (mx, my)
+}
+
+pub(crate) fn expand_clamp_list_mirrors(items: &[EvalVal]) -> Vec<EvalVal> {
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, it) in items.iter().enumerate() {
+        let EvalVal::Call { name, args, kwargs } = it else {
+            out.push(it.clone());
+            continue;
+        };
+        if name != "clamp" && name != "polygon_clamp" {
+            out.push(it.clone());
+            continue;
+        }
+        let Some(mirror_val) = kwargs.get("mirror") else {
+            out.push(it.clone());
+            continue;
+        };
+        let (mx, my) = parse_mirror_axes(mirror_val);
+        if !mx && !my {
+            let mut kw = kwargs.clone();
+            kw.remove("mirror");
+            out.push(EvalVal::Call {
+                name: name.clone(),
+                args: args.clone(),
+                kwargs: kw,
+            });
+            continue;
+        }
+
+        let base_name = kwargs
+            .get("name")
+            .and_then(EvalVal::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("clamp_{}", idx + 1));
+
+        let x_signs: &[f64] = if mx { &[1.0, -1.0] } else { &[1.0] };
+        let y_signs: &[f64] = if my { &[1.0, -1.0] } else { &[1.0] };
+
+        // Detect on-axis centers so mirroring does not create duplicate overlapping clamps
+        let center_xy = match kwargs.get("center") {
+            Some(EvalVal::Tuple(t)) if t.len() == 2 => {
+                match (t[0].as_qty(), t[1].as_qty()) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        let mut seen_centers: Vec<(i64, i64)> = Vec::new();
+        for &sx in x_signs {
+            for &sy in y_signs {
+                if let Some((qx, qy)) = center_xy {
+                    let nx = qx.value * sx;
+                    let ny = qy.value * sy;
+                    let key = ((nx * 1000.0).round() as i64, (ny * 1000.0).round() as i64);
+                    if seen_centers.contains(&key) {
+                        continue;
+                    }
+                    seen_centers.push(key);
+                }
+
+                let mut kw = kwargs.clone();
+                kw.remove("mirror");
+
+                let mut suffix = String::new();
+                if mx {
+                    let eff_x = center_xy.map_or(sx, |(qx, _)| qx.value * sx);
+                    if eff_x.abs() > 1e-6 {
+                        suffix.push_str(if eff_x >= 0.0 { "_px" } else { "_mx" });
+                    }
+                }
+                if my {
+                    let eff_y = center_xy.map_or(sy, |(_, qy)| qy.value * sy);
+                    if eff_y.abs() > 1e-6 {
+                        suffix.push_str(if eff_y >= 0.0 { "_py" } else { "_my" });
+                    }
+                }
+                let final_name = if suffix.is_empty() {
+                    base_name.clone()
+                } else {
+                    format!("{base_name}{suffix}")
+                };
+                kw.insert("name".into(), EvalVal::Str(final_name));
+
+                if let Some((qx, qy)) = center_xy {
+                    let mut nqx = qx;
+                    nqx.value *= sx;
+                    let mut nqy = qy;
+                    nqy.value *= sy;
+                    kw.insert("center".into(), EvalVal::Tuple(vec![EvalVal::Qty(nqx), EvalVal::Qty(nqy)]));
+                }
+
+                // Also mirror polygon vertices if polygon_clamp
+                for pkey in ["polygon", "points"] {
+                    if let Some(EvalVal::List(pts)) = kwargs.get(pkey) {
+                        let mut mpts: Vec<EvalVal> = pts
+                            .iter()
+                            .map(|pt| {
+                                if let EvalVal::Tuple(t) = pt {
+                                    if t.len() >= 2 {
+                                        let mut nt = t.clone();
+                                        if let Some(mut qx) = t[0].as_qty() {
+                                            qx.value *= sx;
+                                            nt[0] = EvalVal::Qty(qx);
+                                        }
+                                        if let Some(mut qy) = t[1].as_qty() {
+                                            qy.value *= sy;
+                                            nt[1] = EvalVal::Qty(qy);
+                                        }
+                                        return EvalVal::Tuple(nt);
+                                    }
+                                }
+                                pt.clone()
+                            })
+                            .collect();
+                        if sx * sy < 0.0 {
+                            mpts.reverse();
+                        }
+                        kw.insert(pkey.into(), EvalVal::List(mpts));
+                    }
+                }
+
+                out.push(EvalVal::Call {
+                    name: name.clone(),
+                    args: args.clone(),
+                    kwargs: kw,
+                });
+            }
+        }
+    }
+    out
 }

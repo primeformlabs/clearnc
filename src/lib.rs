@@ -41,6 +41,7 @@ pub mod validator;
 pub mod volumetric_mill3;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+pub mod workholding_stages;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -178,7 +179,8 @@ pub fn simulate_ast(
     {
         return (report, None, expanded, None);
     }
-    let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+    let staged = workholding_stages::distribute_multistage_program(&expanded);
+    let (optimized, opt_summary) = optimizer::optimize_program(&staged, optimize_tool_changes);
     let plan = if optimized.flavor == "lathe" {
         compiler_lathe::compile_lathe(&optimized)
     } else if optimized.flavor == "mill_5axis" {
@@ -258,7 +260,8 @@ pub fn simulate_source_with_pickup_mode(
     {
         return (report, None, Some(expanded), None);
     }
-    let (optimized, opt_summary) = optimizer::optimize_program(&expanded, optimize_tool_changes);
+    let staged = workholding_stages::distribute_multistage_program(&expanded);
+    let (optimized, opt_summary) = optimizer::optimize_program(&staged, optimize_tool_changes);
     let plan = if optimized.flavor == "lathe" {
         let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
         compiler_lathe::compile_lathe_with_options(&optimized, None, mode)
@@ -560,8 +563,9 @@ fn compile_expanded(
         "mill_3axis" => {
             let ctrl = controller.unwrap_or("mitsubishi_m80");
             let machine = machines::resolve_machine(ctrl);
+            let staged = workholding_stages::distribute_multistage_program(&expanded);
             let (optimized, opt_summary) =
-                optimizer::optimize_program(&expanded, options.optimize_tool_changes);
+                optimizer::optimize_program(&staged, options.optimize_tool_changes);
             let mode = compiler_mill3::PickupMode::resolve(pickup_mode, has_probe);
             let plan = compiler_mill3::compile_mill3_with_pickup_mode(&optimized, mode);
             validator::validate_resolved_tool_slots(&plan, options.tooling_map.as_ref(), &mut report);
