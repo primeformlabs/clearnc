@@ -1737,7 +1737,7 @@ export function evalLatheThreadGrooveFactor(th, z) {
   return groove * env * progress;
 }
 
-export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null, activeThreads = []) {
+export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = null, activeThreads = [], showFixtures = true) {
   const ec = getEdgeColor(theme);
   const mb = new MeshBuilder(ec);
   const zBins = L.z_bins || [];
@@ -2221,7 +2221,7 @@ export function buildLathe3DCutawayMesh(L, od, id, theme = 'dark', stepDiff = nu
 
   // 3. Three solid shaded 3D chuck jaws gripping the bar/carried blank OD (seated cleanly on hex flats at AF/2 for hex_bar!)
   const gripLen = Math.max(0, L.grip_len_mm || 0);
-  if (gripLen > 0) {
+  if (showFixtures && gripLen > 0) {
     const jawZ1 = L.jaw_face_z_mm != null ? L.jaw_face_z_mm : (L.z_min_mm + gripLen);
     const jawZ0 = jawZ1 - gripLen;
     let jawBlankR = 0;

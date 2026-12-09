@@ -1742,6 +1742,7 @@ export class ClearNCVisualizer {
     // Display toggles
     this.showToolpaths = true;
     this.showRapids = true;
+    this.showFixtures = true;
     this.showStockGhost = true;
     this.showDatums = true;
     this.showProfiles = true;
@@ -1869,6 +1870,7 @@ export class ClearNCVisualizer {
             </div>
             <button type="button" class="viz-btn active" data-toggle="toolpaths" title="Show or hide toolpath lines to inspect the pure machined solid">Toolpaths</button>
             <button type="button" class="viz-btn active" data-toggle="rapids" title="Toggle amber rapid moves">Rapids</button>
+            <button type="button" class="viz-btn active" data-toggle="fixtures" title="Show or hide workholding fixtures, clamps, vise jaws, chuck &amp; tailstock">Fixtures</button>
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn active" data-toggle="datums" data-el="datums-toggle-btn" title="Toggle 3D/2D work-offset &amp; setup referencing overlays">Datums</button>
             <button type="button" class="viz-btn active" data-toggle="profiles" data-el="profiles-toggle-btn" style="display:none;" title="Toggle declared program profile and contour outlines">Profiles</button>
@@ -1930,17 +1932,17 @@ export class ClearNCVisualizer {
 
           <div class="viz-profile-legend" data-el="profile-legend" style="display:none;"></div>
 
-          <div class="viz-hud viz-hud-bl">
+          <div class="viz-hud viz-hud-bl" data-el="hud-legend">
             <span class="viz-leg" data-leg="cut"><i style="background:#22c55e"></i>Cut</span>
             <span class="viz-leg" data-leg="cmp-plan" style="display:none;"><i style="background:rgba(134, 239, 172, 0.65)"></i>Plan</span>
             <span class="viz-leg" data-leg="cmp-gcode" style="display:none;"><i style="background:#06b6d4"></i>G-Code</span>
             <span class="viz-leg" data-leg="cmp-div" style="display:none;"><i style="background:#f97316"></i>Divergence</span>
-            <span class="viz-leg"><i style="background:#f59e0b"></i>Rapid</span>
-            <span class="viz-leg"><i style="background:#38bdf8"></i>Cycle</span>
+            <span class="viz-leg" data-leg="rapid"><i style="background:#f59e0b"></i>Rapid</span>
+            <span class="viz-leg" data-leg="cycle"><i style="background:#38bdf8"></i>Cycle</span>
             <span class="viz-leg" data-leg="probe"><i style="background:#e879f9"></i>Probe</span>
             <span class="viz-leg" data-leg="rtcp" style="display:none;"><i style="background:#a78bfa"></i>5X RTCP</span>
-            <span class="viz-leg"><i style="background:#fb923c"></i>Clamp/Jaw</span>
-            <span class="viz-leg"><i style="background:#ef4444"></i>Crash</span>
+            <span class="viz-leg" data-leg="fixture"><i style="background:#fb923c"></i>Clamp/Jaw</span>
+            <span class="viz-leg" data-leg="crash" style="display:none;"><i style="background:#ef4444"></i>Crash</span>
             <span class="viz-leg" data-leg="gouge" style="display:none;"><i style="background:#ec4899"></i>Gouge</span>
             <span class="viz-leg" data-leg="targetcad" style="display:none;"><i style="background:#22d3ee"></i>STEP Overlay</span>
             <span class="viz-leg" data-leg="stepdiff-uncut" style="display:none;"><i style="background:#fa5738"></i>Uncut Stock</span>
@@ -1991,6 +1993,7 @@ export class ClearNCVisualizer {
     this.compareBadgeEl = q('[data-el="compare-badge"]');
     this.hudRotaryEl = q('[data-el="hud-rotary"]');
     this.hudTailstockEl = q('[data-el="hud-tailstock"]');
+    this.hudLegendEl = q('[data-el="hud-legend"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
     this.crashPillEl = q('[data-el="crash-pill"]');
     this.gougePillEl = q('[data-el="gouge-pill"]');
@@ -2268,9 +2271,15 @@ export class ClearNCVisualizer {
         if (key === 'toolpaths') {
           this.showToolpaths = !this.showToolpaths;
           btn.classList.toggle('active', this.showToolpaths);
+          this._syncLegend();
         } else if (key === 'rapids') {
           this.showRapids = !this.showRapids;
           btn.classList.toggle('active', this.showRapids);
+          this._syncLegend();
+        } else if (key === 'fixtures') {
+          this.showFixtures = !this.showFixtures;
+          btn.classList.toggle('active', this.showFixtures);
+          this._syncLegend();
         } else if (key === 'stock') {
           this.showStockGhost = !this.showStockGhost;
           btn.classList.toggle('active', this.showStockGhost);
@@ -2704,10 +2713,52 @@ export class ClearNCVisualizer {
       diffBtn.style.display = hasDev ? '' : 'none';
       diffBtn.classList.toggle('active', this.showStepDiff);
     }
-    if (legCad) legCad.style.display = hasMesh && this.showTargetCad ? '' : 'none';
-    if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? '' : 'none';
-    if (legOver) legOver.style.display = hasDev && this.showStepDiff ? '' : 'none';
+    if (legCad) legCad.style.display = hasMesh && this.showTargetCad ? 'inline-flex' : 'none';
+    if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
+    if (legOver) legOver.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
+    this._syncLegend();
     this._renderStepMatchHud();
+  }
+
+  _syncLegend() {
+    if (!this.hudLegendEl) return;
+    const sim = this.simulation;
+    const setup = this._activeSetup();
+    const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
+    const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
+    const isCompare = this.simSource === 'compare' && hasGcodeSim;
+    const setupDivCount = isCompare ? this._getSetupDivergences(setup).length : 0;
+    const hasCollisions = (sim?.collisions?.length || 0) > 0;
+    const hasGouges = (this.gouges || []).length > 0;
+    const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
+    const hasDev = Boolean(this.stepDeviation?.available);
+
+    const rules = {
+      cut: this.showToolpaths && !isCompare,
+      'cmp-plan': this.showToolpaths && isCompare,
+      'cmp-gcode': this.showToolpaths && isCompare,
+      'cmp-div': isCompare && setupDivCount > 0,
+      rapid: this.showToolpaths && this.showRapids,
+      cycle: this.showToolpaths,
+      probe: this.showToolpaths && !isMill5,
+      rtcp: this.showToolpaths && isMill5,
+      fixture: this.showFixtures,
+      crash: hasCollisions,
+      gouge: hasGouges,
+      targetcad: hasMesh && this.showTargetCad,
+      'stepdiff-uncut': hasDev && this.showStepDiff,
+      'stepdiff-over': hasDev && this.showStepDiff,
+    };
+
+    let visibleCount = 0;
+    for (const [key, show] of Object.entries(rules)) {
+      const el = this.hudLegendEl.querySelector(`[data-leg="${key}"]`);
+      if (el) {
+        el.style.display = show ? 'inline-flex' : 'none';
+        if (show) visibleCount++;
+      }
+    }
+    this.hudLegendEl.style.display = visibleCount > 0 ? 'flex' : 'none';
   }
 
   _renderStepMatchHud() {
@@ -4032,19 +4083,7 @@ export class ClearNCVisualizer {
     }
     this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
     this._syncProfilesChrome();
-    const legCut = this.hostEl.querySelector('[data-leg="cut"]');
-    const legCmpPlan = this.hostEl.querySelector('[data-leg="cmp-plan"]');
-    const legCmpGcode = this.hostEl.querySelector('[data-leg="cmp-gcode"]');
-    const legCmpDiv = this.hostEl.querySelector('[data-leg="cmp-div"]');
-    const setupDivCount = isCompare ? this._getSetupDivergences(setup).length : 0;
-    if (legCut) legCut.style.display = isCompare ? 'none' : 'inline-flex';
-    if (legCmpPlan) legCmpPlan.style.display = isCompare ? 'inline-flex' : 'none';
-    if (legCmpGcode) legCmpGcode.style.display = isCompare ? 'inline-flex' : 'none';
-    if (legCmpDiv) legCmpDiv.style.display = isCompare && setupDivCount > 0 ? 'inline-flex' : 'none';
-    const legProbe = this.hostEl.querySelector('[data-leg="probe"]');
-    const legRtcp = this.hostEl.querySelector('[data-leg="rtcp"]');
-    if (legProbe) legProbe.style.display = isMill5 ? 'none' : 'inline-flex';
-    if (legRtcp) legRtcp.style.display = isMill5 ? 'inline-flex' : 'none';
+    this._syncLegend();
 
     const usingCad = !isLathe && !isMill5 && this.renderMode === 'cad' && Boolean(setup?.mill?.cad);
     const usingMill5Cad = isMill5 && this.mill5Mode === 'cad' && Boolean(setup?.mill5?.cad);
@@ -4166,8 +4205,6 @@ export class ClearNCVisualizer {
     this._syncDiagnosticToggle();
 
     const gouges = this.gouges || [];
-    const legGouge = this.hostEl.querySelector('[data-leg="gouge"]');
-    if (legGouge) legGouge.style.display = gouges.length > 0 ? 'inline-flex' : 'none';
     if (this.gougePillEl) {
       if (gouges.length > 0) {
         const worst = Math.max(...gouges.map((g) => Number(g.depth_mm) || 0));
@@ -4178,6 +4215,7 @@ export class ClearNCVisualizer {
         this.gougePillEl.style.display = 'none';
       }
     }
+    this._syncLegend();
 
     // Setup Referencing Card (4-axis card when setup.referencing is present; graceful fallback to mill.handoff)
     this._renderReferencingCard(setup, colls);
@@ -5824,7 +5862,7 @@ export class ClearNCVisualizer {
     }
 
     // 4. Chuck jaws gripping the solid bar OD (seated at AF/2 hex flats for hex_bar)
-    if (gripLen > 0) {
+    if (this.showFixtures && gripLen > 0) {
       const drawJaw = (sign) => {
         const x1 = toX(jawZ0);
         const x2 = toX(jawZ1);
@@ -5921,7 +5959,7 @@ export class ClearNCVisualizer {
     }
 
     // 4b. Subtle Supported-Span Indicator while Tailstock is Engaged
-    if (ts && ts.state === 'engaged' && ts.supportedSpan && ts.supportedSpan.lengthMm > 2) {
+    if (this.showFixtures && ts && ts.state === 'engaged' && ts.supportedSpan && ts.supportedSpan.lengthMm > 2) {
       const spA = toX(ts.supportedSpan.zStart);
       const spB = toX(ts.supportedSpan.zEnd);
       const spY = toY(stockR) - 22;
@@ -5950,7 +5988,7 @@ export class ClearNCVisualizer {
     }
 
     // 4c. Dynamic Step-by-Step Animated Tailstock Assembly (60° live center + nose + quill + body)
-    if (ts) {
+    if (this.showFixtures && ts) {
       this._drawLatheTailstock2D(ctx, ts, toX, toY, originY, isDark);
     }
 
@@ -6465,9 +6503,9 @@ export class ClearNCVisualizer {
         : null;
     const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
     const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
-    const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
+    const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${this.showFixtures ? 1 : 0}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
     if (this._glMeshKey !== meshKey) {
-      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads);
+      const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads, this.showFixtures);
       const gl = this.gl;
       gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
       gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
@@ -6509,13 +6547,14 @@ export class ClearNCVisualizer {
       this._glFixtureKey = '';
     }
 
+    const showLatheTs = this.showFixtures && Boolean(ts);
     const ov = this._prepareTargetCadOverlay(true);
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
       this._glVbo, this._glVertexCount,
       this._glEdgeVbo, this._glEdgeCount,
-      ts ? this._glFixtureVbo : null, ts ? this._glFixtureVertexCount : 0,
-      ts ? this._glFixtureEdgeVbo : null, ts ? this._glFixtureEdgeCount : 0,
+      showLatheTs ? this._glFixtureVbo : null, showLatheTs ? this._glFixtureVertexCount : 0,
+      showLatheTs ? this._glFixtureEdgeVbo : null, showLatheTs ? this._glFixtureEdgeCount : 0,
       null, 0, null, 0,
       ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
     );
@@ -7012,14 +7051,16 @@ export class ClearNCVisualizer {
         this._glBaseKey = baseKey;
       }
 
+      const showM5Fx = this.showFixtures;
+      const showM5Base = this.showFixtures && isMachineView;
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span, partRot, partPivot },
         this._glVbo, this._glVertexCount,
         useMill5Cad ? this._glEdgeVbo : null, useMill5Cad ? this._glEdgeCount : 0,
-        this._glFixtureVbo, this._glFixtureVertexCount,
-        this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
-        isMachineView ? this._glBaseVbo : null, isMachineView ? this._glBaseVertexCount : 0,
-        isMachineView ? this._glBaseEdgeVbo : null, isMachineView ? this._glBaseEdgeCount : 0
+        showM5Fx ? this._glFixtureVbo : null, showM5Fx ? this._glFixtureVertexCount : 0,
+        showM5Fx ? this._glFixtureEdgeVbo : null, showM5Fx ? this._glFixtureEdgeCount : 0,
+        showM5Base ? this._glBaseVbo : null, showM5Base ? this._glBaseVertexCount : 0,
+        showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0
       );
     }
 
@@ -7650,8 +7691,8 @@ export class ClearNCVisualizer {
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
         this._glVbo, this._glVertexCount,
         this._glEdgeVbo, this._glEdgeCount,
-        this._glFixtureVbo, this._glFixtureVertexCount,
-        this._glFixtureEdgeVbo, this._glFixtureEdgeCount,
+        this.showFixtures ? this._glFixtureVbo : null, this.showFixtures ? this._glFixtureVertexCount : 0,
+        this.showFixtures ? this._glFixtureEdgeVbo : null, this.showFixtures ? this._glFixtureEdgeCount : 0,
         null, 0, null, 0,
         ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
       );
@@ -7659,7 +7700,7 @@ export class ClearNCVisualizer {
       // Graceful 2D Canvas fallback if WebGL is unavailable
       this._renderMill2DFallback(ctx, project, heights, M, cosY, sinY, isDark);
 
-      if (M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
+      if (this.showFixtures && M.jaw_top_z_mm != null && M.workholding_type === 'vise') {
         const jz = M.jaw_top_z_mm;
         const pad = 10;
         this._drawBox3D(ctx, project, xMin - 4, xMax + 4, yMax + 0.05, yMax + 0.05 + pad, zMin - 6, jz,
@@ -7682,7 +7723,7 @@ export class ClearNCVisualizer {
     }
 
     // 3. Strap Clamp & Toe Clamp labels (and 2D boxes ONLY in non-WebGL fallback)
-    if (Array.isArray(M.clamps)) {
+    if (this.showFixtures && Array.isArray(M.clamps)) {
       for (const cl of M.clamps) {
         const inactive = (cl.installed_at_segment != null && fxCount < cl.installed_at_segment) || (cl.released_at_segment != null && fxCount >= cl.released_at_segment);
         if (!useWebGL && !inactive) {
@@ -7706,7 +7747,7 @@ export class ClearNCVisualizer {
       }
     }
 
-    if (Array.isArray(M.toe_clamps)) {
+    if (this.showFixtures && Array.isArray(M.toe_clamps)) {
       for (const tc of M.toe_clamps) {
         const inactive = (tc.installed_at_segment != null && fxCount < tc.installed_at_segment) || (tc.released_at_segment != null && fxCount >= tc.released_at_segment);
         if (inactive) continue;

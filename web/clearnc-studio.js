@@ -58,6 +58,7 @@ import {
   formatByteSize,
   groupFilesByFolder,
 } from './clearnc-team.js?v=0.20.5';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.20.5';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -352,6 +353,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._initHealthPanel();
     this._initSplitter();
     this._initDropzone();
+    installClearNCDevApi(this);
     this._bootstrapFromServer();
 
     this._onBeforeUnload = (e) => {
@@ -504,7 +506,7 @@ export class ClearNCStudioElement extends HTMLElement {
     if (compile) this.compileNow();
   }
 
-  loadExample(id, { keepHistory = false } = {}) {
+  loadExample(id, { keepHistory = false, compile = true } = {}) {
     const ex = this.examples.find((e) => e.id === id);
     if (!ex) return;
     this._saveCurrentViewState();
@@ -527,7 +529,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     this.exampleSelectEl.value = ex.id;
     this.visualizer?.setTargetCadMesh?.(null);
-    this.setSource(ex.source, { compile: true, keepHistory });
+    this.setSource(ex.source, { compile, keepHistory });
     this._restoreViewState(`ex:${ex.id}`);
     this._renderEditorTabs();
     this._renderWorkspaceSidebar();
@@ -4166,7 +4168,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._showToast(`Created ${rec.name} in My Programs`);
   }
 
-  async _activateWorkspaceFile(id) {
+  async _activateWorkspaceFile(id, { compile = true } = {}) {
     const file = this.workspace.getFile(id);
     if (!file) return;
     this._saveCurrentViewState();
@@ -4190,7 +4192,7 @@ export class ClearNCStudioElement extends HTMLElement {
       this._syncOptimizeToggle();
     }
 
-    this.setSource(file.source, { compile: true });
+    this.setSource(file.source, { compile });
     this._restoreViewState(`file:${file.id}`);
     this._renderEditorTabs();
     this._renderWorkspaceSidebar();
