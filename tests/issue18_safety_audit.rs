@@ -808,3 +808,332 @@ fn issue33_setup1_subzero_z_top_never_rapids_into_uncut_stock() {
         }
     }
 }
+
+// =========================================================================
+// Issue #34: Lathe stepped / sub-Z0 OD & ID threading and flank-infeed Z-shifts
+// must never rapid-plunge into uncut stock (Syntec 22TA, Fanuc, Haas, G92/G76)
+// =========================================================================
+#[test]
+fn issue34_lathe_stepped_thread_and_flank_z_shift_never_rapid_plunge_into_stock() {
+    use clearnc::certify::{certify_program, resolve_certifier_bin, CertifyExecOptions, CertifyRequest};
+
+    // Exact Issue #34 geometry: 42mm A/F hex bar (envelope OD = 48.497mm),
+    // front spigot Ø20mm, M24x2 OD thread starting at z_start = -10.5mm (run_in = 4.0mm -> lead_z = -6.5mm),
+    // flank_29deg infeed (producing Z-6.67, Z-6.74, ... shifts), safe_index = (150, 50), jaw_face_z = -110mm.
+    let issue34_hex_thread = |cycle_line: &str, infeed: &str, z_start: &str| {
+        format!(
+            r#"clearnc v1
+program "Manual_Valve_Issue34" {{
+  flavor:   lathe
+  units:    metric
+  material: "304 Stainless"
+}}
+stock {{
+  form:      hex_bar
+  across_flats: 42mm
+  stick_out: 120mm
+}}
+tools {{
+  tool od_rough  {{ type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }}
+  tool od_finish {{ type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }}
+  tool od_groove {{ type: od_groove, width: 3.0mm, max_depth: 12mm }}
+  tool od_thread {{ type: od_thread, form: "ISO_60", pitch_range: 1.0mm..3.0mm, tip_offset: 3.0mm }}
+}}
+profile valve_od (side: od) {{
+  start dia 0mm,    z 0mm
+  line  dia 20mm,   z 0mm    chamfer 1.0mm
+  line  dia 20mm,   z -10.5mm
+  line  dia 24mm,   z -10.5mm
+  line  dia 24mm,   z -38.0mm
+  line  dia 40mm,   z -38.0mm
+  line  dia 40mm,   z -80.0mm
+}}
+setup "Op 1" {{
+  workholding {{
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -110mm
+  }}
+  datum {{ z_zero: finished_front_face }}
+  safety {{
+    safe_index:    (dia 150mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   4000 rpm
+  }}
+  step "Turn stepped OD" {{
+    turn_rough  {{ tool: od_rough,  profile: valve_od, doc: 2.0mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 150 m/min, feed: 0.25 mm/rev, coolant: flood }}
+    turn_finish {{ tool: od_finish, profile: valve_od, speed: 180 m/min, feed: 0.10 mm/rev, coolant: flood }}
+  }}
+  step "Thread relief groove" {{
+    groove {{ tool: od_groove, side: od, z_start: -34.0mm, width: 4.0mm, to_dia: dia 21.0mm, peck: 1.0mm, speed: 90 m/min, feed: 0.06 mm/rev, coolant: flood }}
+  }}
+  step "Stepped OD Thread M24x2" {{
+    thread {{
+      tool:          od_thread
+      side:          od
+      spec:          "M24x2"
+      {cycle_line}
+      z_start:       {z_start}
+      z_end:         -34.0mm
+      run_in:        4.0mm
+      infeed:        {infeed}
+      first_pass:    0.30mm
+      min_pass:      0.06mm
+      spring_passes: 2
+      speed:         700 rpm
+      coolant:       flood
+    }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Case: stepped OD with mid-shaft turn_finish (starting at Z=-12mm < 0),
+    // wide & narrow OD grooves at Z < 0, mid-shaft OD corner_break at Z=-12mm, and stepped OD thread!
+    let behind_flange_src = r#"clearnc v1
+program "Behind_Step_All_OD_Ops" {
+  flavor:   lathe
+  units:    metric
+  material: "EN8" (180 HB)
+}
+stock {
+  form:      round_bar
+  dia:       48.5mm
+  stick_out: 115mm
+}
+tools {
+  tool od_rough  { type: od_turn,   insert: "CNMG120408", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,   insert: "VNMG160404", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove { type: od_groove, width: 3.0mm, max_depth: 14mm }
+  tool od_thread { type: od_thread, form: "ISO_60", pitch_range: 1.0mm..3.0mm, tip_offset: 3.0mm }
+}
+profile full_stepped (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 20mm, z 0mm
+  line  dia 20mm, z -12.0mm
+  line  dia 24mm, z -12.0mm
+  line  dia 24mm, z -40.0mm
+  line  dia 46mm, z -40.0mm
+  line  dia 46mm, z -75.0mm
+}
+setup "Op 1" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -100mm
+  }
+  datum { z_zero: finished_front_face }
+  safety {
+    safe_index:    (dia 150mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   3000 rpm
+  }
+  step "Rough & finish stepped OD, corner_break & grooves" {
+    turn_rough   { tool: od_rough,  profile: full_stepped, doc: 2.0mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 160 m/min, feed: 0.22 mm/rev, coolant: flood }
+    turn_finish  { tool: od_finish, profile: full_stepped, speed: 200 m/min, feed: 0.10 mm/rev, coolant: flood }
+    corner_break { tool: od_finish, side: od, at_dia: dia 24mm, at_z: -12.0mm, kind: chamfer, size: 1.0mm, speed: 180 m/min, feed: 0.08 mm/rev, coolant: flood }
+    groove       { tool: od_groove, side: od, z_start: -34.0mm, width: 6.0mm, to_dia: dia 21.0mm, peck: 1.0mm, speed: 100 m/min, feed: 0.07 mm/rev, coolant: flood }
+    groove       { tool: od_groove, side: od, z_start: -52.0mm, width: 3.5mm, to_dia: dia 40.0mm, peck: 1.0mm, speed: 100 m/min, feed: 0.07 mm/rev, coolant: flood }
+  }
+  step "Thread behind step" {
+    thread {
+      tool:          od_thread
+      side:          od
+      spec:          "M24x2"
+      z_start:       -18.0mm
+      z_end:         -34.0mm
+      run_in:        4.0mm
+      infeed:        flank_29deg
+      first_pass:    0.30mm
+      min_pass:      0.06mm
+      spring_passes: 2
+      speed:         700 rpm
+      coolant:       flood
+    }
+  }
+}
+"#;
+
+    // Case: thread whose lead_z is barely positive (+0.2mm) so flank_29deg shifts zp across Z=0 into negative Z!
+    let zero_crossing_flank = issue34_hex_thread("cycle: g92", "flank_29deg", "-3.8mm")
+        .replace("line  dia 20mm,   z -10.5mm\n  line  dia 24mm,   z -10.5mm", "line  dia 24mm,   z 0mm");
+
+    // Case: deep stepped ID thread starting behind front face (lead_z = -12mm < 0) with flank_29deg
+    let deep_id_thread_src = r#"clearnc v1
+program "Deep_Stepped_ID_Thread" {
+  flavor:   lathe
+  units:    metric
+  material: "EN8" (180 HB)
+}
+stock {
+  form:      round_bar
+  dia:       48.5mm
+  stick_out: 95mm
+}
+tools {
+  tool drill20   { type: twist_drill, dia: 20mm, max_depth: 70mm }
+  tool bore_bar  { type: id_bore,     min_bore: 16mm, max_reach: 60mm, nose_rad: 0.4mm }
+  tool id_groove { type: id_groove,   width: 3.0mm, max_depth: 6mm, min_bore: 18mm, max_reach: 60mm }
+  tool id_thread { type: id_thread,   form: "ISO_60", pitch_range: 1.0mm..3.0mm, min_bore: 18mm, max_reach: 60mm, tip_offset: 3.0mm }
+}
+profile bore_prof (side: id) {
+  start dia 21.85mm, z 0mm
+  line  dia 21.85mm, z -46mm
+}
+setup "Op 1" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -80mm
+  }
+  datum { z_zero: finished_front_face }
+  safety {
+    safe_index:    (dia 150mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   3000 rpm
+  }
+  step "Drill, bore & relief groove" {
+    drill       { tool: drill20,  depth: 50mm, peck: 6mm, speed: 900 rpm, feed: 0.14 mm/rev, coolant: flood }
+    bore_rough  { tool: bore_bar, profile: bore_prof, doc: 0.8mm, leave_dia: 0.2mm, speed: 120 m/min, feed: 0.14 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: bore_prof, speed: 150 m/min, feed: 0.08 mm/rev, coolant: flood }
+    groove      { tool: id_groove, side: id, z_start: -36mm, width: 4.0mm, to_dia: dia 24.6mm, peck: 0.8mm, speed: 80 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }
+  step "Deep ID Thread M24x2" {
+    thread {
+      tool:          id_thread
+      side:          id
+      spec:          "M24x2"
+      class:         "6H"
+      z_start:       -16.0mm
+      z_end:         -36.0mm
+      run_in:        4.0mm
+      infeed:        flank_29deg
+      first_pass:    0.25mm
+      min_pass:      0.06mm
+      spring_passes: 2
+      speed:         650 rpm
+      coolant:       flood
+    }
+  }
+}
+"#;
+
+    let cases: Vec<(&str, &str, String)> = vec![
+        ("issue34_syntec_g92_flank", "syntec_22ta", issue34_hex_thread("cycle: g92", "flank_29deg", "-10.5mm")),
+        ("issue34_syntec_g92_alt", "syntec_22ta", issue34_hex_thread("cycle: g92", "alternating", "-10.5mm")),
+        ("issue34_fanuc_g92_flank", "fanuc_lathe", issue34_hex_thread("cycle: g92", "flank_29deg", "-10.5mm")),
+        ("issue34_fanuc_g76_two_line", "fanuc_lathe", issue34_hex_thread("cycle: g76", "flank_29deg", "-10.5mm")),
+        ("issue34_fanuc_g76_one_line", "fanuc_lathe", issue34_hex_thread("cycle: g76_one_line", "flank_29deg", "-10.5mm")),
+        ("issue34_haas_g92_flank", "haas_st20", issue34_hex_thread("cycle: g92", "flank_29deg", "-10.5mm")),
+        ("issue34_zero_crossing_flank", "syntec_22ta", zero_crossing_flank),
+        ("issue34_behind_flange_stepped", "syntec_22ta", behind_flange_src.to_string()),
+        ("issue34_deep_id_thread", "syntec_22ta", deep_id_thread_src.to_string()),
+    ];
+
+    let has_lean = resolve_certifier_bin(None).is_some();
+
+    for (label, ctrl, src) in &cases {
+        let res = compile(src, Some(ctrl));
+        assert!(
+            res.ok,
+            "{label} ({ctrl}): compile failed:\n{}",
+            res.validation.format_human()
+        );
+        let sim = res.simulation.as_ref().expect("simulation missing");
+        assert!(
+            sim.ok && sim.collision_count == 0,
+            "{label} ({ctrl}): 3D lathe simulator reported collisions: {:?}",
+            sim.collisions
+        );
+        let gcv = res.gcode_verification.as_ref().expect("gcode_verification missing");
+        assert!(
+            gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+            "{label} ({ctrl}): gcode_verify failed: {:?}",
+            gcv.issues
+        );
+
+        let nc = gcode_text(&res);
+        if *label == "issue34_syntec_g92_flank" {
+            // Must never emit diagonal rapid `G00 X28. Z-6.5` or sub-Z0 rapid Z-shift `G00 Z-6.67`!
+            assert!(
+                !nc.lines().any(|l| l.trim() == "G00 X28. Z-6.5"),
+                "{label}: emitted unsafe diagonal rapid G00 X28. Z-6.5!\n{nc}"
+            );
+            assert!(
+                !nc.lines().any(|l| l.trim().starts_with("G00 Z-6.6")),
+                "{label}: emitted unsafe rapid flank Z-shift G00 Z-6.67!\n{nc}"
+            );
+            assert!(
+                nc.lines().any(|l| l.trim().starts_with("G01 Z-6.67 F")),
+                "{label}: expected controlled linear feed G01 Z-6.67 F... for sub-Z0 flank shift!\n{nc}"
+            );
+        }
+
+        let req = CertifyRequest {
+            source: src.clone(),
+            controller: Some((*ctrl).into()),
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: None,
+            optimize_tool_changes: None,
+            resolution: None,
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: None,
+            pickup_mode: None,
+            gcode_override: None,
+        };
+        let wasm_cert = certify_program(
+            &req,
+            &CertifyExecOptions {
+                force_wasm_engine: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            wasm_cert.ok,
+            "{label} ({ctrl}): WASM Safety Gate rejected program: {:?}",
+            wasm_cert.failures
+        );
+
+        if has_lean {
+            let lean_cert = certify_program(&req, &CertifyExecOptions::default());
+            assert!(
+                lean_cert.ok,
+                "{label} ({ctrl}): Lean 4 kernel rejected program: {:?}",
+                lean_cert.failures
+            );
+            assert_eq!(
+                lean_cert.engine, "lean4_kernel",
+                "{label} ({ctrl}): expected live lean4_kernel engine"
+            );
+        }
+    }
+
+    // Also verify Siemens (G33) and Okuma (G71) compile, simulate, and pass gcode_verify cleanly
+    // on the exact Issue #34 stepped thread with flank_29deg infeed.
+    let hex_flank = issue34_hex_thread("cycle: g92", "flank_29deg", "-10.5mm");
+    for ctrl in ["siemens_828d_lathe", "okuma_lb3000_ex2"] {
+        let res = compile(&hex_flank, Some(ctrl));
+        assert!(res.ok, "issue34 ({ctrl}): compile failed:\n{}", res.validation.format_human());
+        let sim = res.simulation.as_ref().expect("simulation missing");
+        assert!(sim.ok && sim.collision_count == 0, "issue34 ({ctrl}) sim collisions: {:?}", sim.collisions);
+        let gcv = res.gcode_verification.as_ref().expect("gcode_verification missing");
+        assert!(
+            gcv.ok && gcv.sim_collisions_total == 0 && gcv.part_gouges_total == 0,
+            "issue34 ({ctrl}) gcode_verify failed: {:?}",
+            gcv.issues
+        );
+        if ctrl == "siemens_828d_lathe" {
+            let nc = gcode_text(&res);
+            assert!(
+                nc.lines().any(|l| l.trim().starts_with("G01 Z-6.67 F")),
+                "issue34 (siemens): expected G01 Z-6.67 F... for sub-Z0 flank shift!\n{nc}"
+            );
+        }
+    }
+}

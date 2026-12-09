@@ -2405,7 +2405,7 @@ fn replay_and_verify_lathe_program(
                     "touch_probe" => "locate_datum",
                     "part_off" => "part_off",
                     "od_groove" | "id_groove" => "groove",
-                    "id_bore" => "bore_rough",
+                    "id_bore" | "id_thread" => "bore_rough",
                     _ => {
                         let exp_setup_opt = prog.setups.get(cur_setup_idx.saturating_sub(1));
                         let front_z_cur = exp_setup_opt
@@ -2936,6 +2936,7 @@ fn expand_expected_lathe_events(
                             pitch,
                         });
                     } else if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
+                        let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
                         let mut cur_tz = z_start;
                         for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
@@ -2947,11 +2948,20 @@ fn expand_expected_lathe_events(
                                 };
                                 if is_siemens {
                                     if (zp - cur_tz).abs() > 1e-4 {
-                                        out.push(LatheReplayEvent::Rapid {
-                                            line: mv.source_line,
-                                            dia: clear_dia,
-                                            z: zp,
-                                        });
+                                        if zp < front_z - 1e-6 {
+                                            out.push(LatheReplayEvent::Linear {
+                                                line: mv.source_line,
+                                                dia: clear_dia,
+                                                z: zp,
+                                                feed_mode: Some("mm_rev"),
+                                            });
+                                        } else {
+                                            out.push(LatheReplayEvent::Rapid {
+                                                line: mv.source_line,
+                                                dia: clear_dia,
+                                                z: zp,
+                                            });
+                                        }
                                     }
                                     out.push(LatheReplayEvent::Rapid {
                                         line: mv.source_line,
@@ -2977,11 +2987,20 @@ fn expand_expected_lathe_events(
                                     cur_tz = z_start;
                                 } else {
                                     if (zp - cur_tz).abs() > 1e-4 {
-                                        out.push(LatheReplayEvent::Rapid {
-                                            line: mv.source_line,
-                                            dia: cd,
-                                            z: zp,
-                                        });
+                                        if zp < front_z - 1e-6 {
+                                            out.push(LatheReplayEvent::Linear {
+                                                line: mv.source_line,
+                                                dia: cd,
+                                                z: zp,
+                                                feed_mode: Some("mm_rev"),
+                                            });
+                                        } else {
+                                            out.push(LatheReplayEvent::Rapid {
+                                                line: mv.source_line,
+                                                dia: cd,
+                                                z: zp,
+                                            });
+                                        }
                                         cur_tz = zp;
                                     }
                                     out.push(LatheReplayEvent::ThreadPass {

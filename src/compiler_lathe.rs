@@ -772,7 +772,14 @@ pub fn compile_lathe_with_options(
                         }
                         let safe_od = stock_dia.max(probe_dia) + 2.0 * clr_r.max(5.0);
                         let app_z = expected_z + clr_z.max(5.0);
-                        if feature_kind == "shoulder" {
+                        if feature_kind == "shoulder" || app_z < front_z - 1e-6 {
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                dia: Some(safe_od),
+                                z: None,
+                                meta: json!({ "locate_datum": true }),
+                                ..base.clone()
+                            });
                             moves.push(Move {
                                 kind: "rapid".into(),
                                 dia: Some(safe_od),
@@ -1669,6 +1676,12 @@ pub fn compile_lathe_with_options(
                                 }
                                 dia_stations.push(end_d);
                             }
+                            let recessed_face = z_entry < front_z - 1e-6;
+                            let safe_od_dia = (stock_dia + 2.0 * clr_r).max(to_dia + 2.0 * clr_r);
+                            if recessed_face {
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(z_entry), ..base.clone() });
+                            }
                             for d_pos in dia_stations {
                                 moves.push(Move { kind: "rapid".into(), dia: Some(d_pos), z: Some(z_entry), ..base.clone() });
                                 let mut cur_z_p = z_face;
@@ -1681,6 +1694,9 @@ pub fn compile_lathe_with_options(
                                     cur_z_p = next_z_p;
                                 }
                                 moves.push(Move { kind: "rapid".into(), dia: Some(d_pos), z: Some(z_entry), ..base.clone() });
+                            }
+                            if recessed_face {
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(z_entry), ..base.clone() });
                             }
                         } else if is_id {
                             // Internal (ID) groove: enter axially inside the existing bore at a
@@ -1926,7 +1942,25 @@ pub fn compile_lathe_with_options(
                         } else {
                             (major + 2.0 * clr_r, minor)
                         };
-                        moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z), ..base.clone() });
+                        let behind_front_face = lead_z < front_z - 1e-6;
+                        let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia);
+                        if behind_front_face {
+                            if side == "id" {
+                                // Stepped / deep ID thread starting behind front face: align with
+                                // bore mouth at front clearance plane before entering axially.
+                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(front_clr_z), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z), ..base.clone() });
+                            } else {
+                                // Stepped / behind-shoulder OD thread starting behind front face:
+                                // clear radially above raw stock OD first, move axially to lead_z,
+                                // then drop purely radially to start_dia (never diagonal-plunge into stock!).
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(lead_z), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z), ..base.clone() });
+                            }
+                        } else {
+                            moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z), ..base.clone() });
+                        }
                         moves.push(Move {
                             kind: "cycle_thread".into(),
                             dia: Some(final_dia),
@@ -1941,6 +1975,7 @@ pub fn compile_lathe_with_options(
                                 "final_dia_mm": final_dia,
                                 "thread_depth_mm": (tdepth * 1000.0).round() / 1000.0,
                                 "pitch_mm": pitch,
+                                "front_z_mm": front_z,
                                 "raw_z_start_mm": z_start,
                                 "run_in_mm": run_in,
                                 "tip_offset_mm": tip_offset,
@@ -1961,7 +1996,18 @@ pub fn compile_lathe_with_options(
                             }),
                             ..base.clone()
                         });
-                        moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z + clr_z), ..base.clone() });
+                        if behind_front_face {
+                            if side == "id" {
+                                moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(front_clr_z), ..base.clone() });
+                            } else {
+                                // Retract purely radially above raw stock OD before any +Z move
+                                // so a larger front shoulder/flange is never clipped on exit.
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: None, ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_od_dia), z: Some(lead_z + clr_z), ..base.clone() });
+                            }
+                        } else {
+                            moves.push(Move { kind: "rapid".into(), dia: Some(start_dia), z: Some(lead_z + clr_z), ..base.clone() });
+                        }
                     }
                     "center_drill" | "drill" | "ream" | "tap" => {
                         let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
@@ -2053,6 +2099,10 @@ pub fn compile_lathe_with_options(
                                 let z_end = at_z - size;
                                 let safe_id = (corner_dia - 2.0 * clr_r).max(0.5);
                                 let z_app = at_z + clr_z;
+                                let deep_id = z_app < front_z - 1e-6;
+                                if deep_id {
+                                    moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(front_clr_z), ..base.clone() });
+                                }
                                 moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(z_app), ..base.clone() });
                                 if at_z >= -0.05 {
                                     moves.push(Move { kind: "rapid".into(), dia: Some(d_start), z: Some(z_app), ..base.clone() });
@@ -2066,7 +2116,7 @@ pub fn compile_lathe_with_options(
                                     moves.push(Move { kind: "linear".into(), dia: Some(corner_dia), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
                                 }
                                 moves.push(Move { kind: "linear".into(), dia: Some(safe_id), z: Some(z_end), feed: Some(feed), feed_mode: Some(fmode.clone()), ..base.clone() });
-                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(z_app), ..base.clone() });
+                                moves.push(Move { kind: "rapid".into(), dia: Some(safe_id), z: Some(if deep_id { front_clr_z } else { z_app }), ..base.clone() });
                             } else {
                                 let d_start = (corner_dia - 2.0 * size).max(0.0);
                                 let z_end = at_z - size;

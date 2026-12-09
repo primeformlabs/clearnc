@@ -17,6 +17,25 @@ use crate::motion::{
     ToolSlot, ToolingMap, TraceEntry,
 };
 
+/// Controlled feed-per-rev used for sub-front-face flank-infeed Z shifts between threading passes.
+const THREAD_Z_SHIFT_FEED_MM_REV: f64 = 0.5;
+
+/// Emit a flank-infeed axial Z-shift between threading passes.
+/// When the target Z lies behind the raw bar front face (`zp < front_z`), use controlled linear
+/// feed (`G01`) rather than rapid (`G00`) so the tool never performs an axial rapid plunge inside
+/// the raw stock OD envelope (Issue #34 / Lean 4 `RAPID_PLUNGE_INTO_UNCUT_STOCK`).
+fn emit_thread_z_shift(lines: &mut Vec<String>, zp: f64, front_z: f64) {
+    if zp < front_z - 1e-6 {
+        lines.push(format!(
+            "G01 Z{} F{}",
+            fmt_num(zp),
+            fmt_num(THREAD_Z_SHIFT_FEED_MM_REV)
+        ));
+    } else {
+        lines.push(format!("G00 Z{}", fmt_num(zp)));
+    }
+}
+
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
     let trimmed = raw.trim_end_matches('0');
@@ -934,13 +953,14 @@ fn emit_lathe_move_iso(
                     ));
                 }
                 ThreadCycleMode::G92 => {
+                    let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
                     let mut cur_tz = z_start;
                     if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                         for (idx, d) in arr.iter().enumerate() {
                             if let Some(dv) = d.as_f64() {
                                 if let Some(&zp) = pass_z_starts.get(idx) {
                                     if (zp - cur_tz).abs() > 1e-4 {
-                                        lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                        emit_thread_z_shift(lines, zp, front_z);
                                         cur_tz = zp;
                                     }
                                 }
@@ -1337,13 +1357,14 @@ fn emit_lathe_move_haas(
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
                 .unwrap_or_default();
+            let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
             let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                 for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
                         if let Some(&zp) = pass_z_starts.get(idx) {
                             if (zp - cur_tz).abs() > 1e-4 {
-                                lines.push(format!("G00 Z{}", fmt_num(zp)));
+                                emit_thread_z_shift(lines, zp, front_z);
                                 cur_tz = zp;
                             }
                         }
@@ -1696,13 +1717,14 @@ fn emit_lathe_move_siemens(
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
                 .unwrap_or_default();
+            let front_z = mv.meta["front_z_mm"].as_f64().unwrap_or(0.0).max(0.0);
             let mut cur_tz = z_start;
             if let Some(arr) = mv.meta["pass_depths_mm"].as_array() {
                 for (idx, d) in arr.iter().enumerate() {
                     if let Some(dv) = d.as_f64() {
                         let zp = pass_z_starts.get(idx).copied().unwrap_or(z_start);
                         if (zp - cur_tz).abs() > 1e-4 {
-                            lines.push(format!("G00 Z{}", fmt_num(zp)));
+                            emit_thread_z_shift(lines, zp, front_z);
                         }
                         let pass_dia = if side == "id" {
                             minor + 2.0 * dv
