@@ -18,6 +18,11 @@ import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
 } from './clearnc-step-preview.js?v=0.20.5';
+import {
+  drawMillingTool3D,
+  drawLatheTool2D,
+  drawLatheTool3D,
+} from './clearnc-tools-viz.js?v=0.20.5';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -6057,56 +6062,10 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Lathe Tool Insert + Holder (hidden during tailstock-only engage/retract moves)
+    // 6. Animated Realistic Shape-Accurate Lathe Tool Insert + Holder (hidden during tailstock-only engage/retract moves)
     if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
-      const tx = toX(toolPos[2]);
-      const ty = toY(Math.abs(toolPos[0]));
-      const toolType = setup.tools?.[activeSeg.tool_name]?.tool_type || 'od_turn';
-      ctx.save();
-      if (toolType === 'twist_drill' || toolType === 'center_drill') {
-        const dr = Math.max(4, ((setup.tools?.[activeSeg.tool_name]?.dia_mm || 10) * 0.5) * scale);
-        ctx.fillStyle = '#e2e8f0';
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(tx, originY);
-        ctx.lineTo(tx + 8, originY - dr);
-        ctx.lineTo(tx + 54, originY - dr);
-        ctx.lineTo(tx + 54, originY + dr);
-        ctx.lineTo(tx + 8, originY + dr);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      } else if (toolType === 'id_bore') {
-        ctx.fillStyle = '#94a3b8';
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.4;
-        ctx.fillRect(tx, ty + 2, 56, 8);
-        ctx.strokeRect(tx, ty + 2, 56, 8);
-        ctx.fillStyle = '#fbbf24';
-        ctx.beginPath();
-        ctx.moveTo(tx, ty);
-        ctx.lineTo(tx + 7, ty + 3);
-        ctx.lineTo(tx + 2, ty + 8);
-        ctx.closePath();
-        ctx.fill();
-      } else {
-        ctx.fillStyle = '#64748b';
-        ctx.strokeStyle = '#cbd5e1';
-        ctx.lineWidth = 1.2;
-        ctx.fillRect(tx - 5, ty - 42, 14, 34);
-        ctx.strokeRect(tx - 5, ty - 42, 14, 34);
-        ctx.fillStyle = '#fbbf24';
-        ctx.strokeStyle = '#92400e';
-        ctx.beginPath();
-        ctx.moveTo(tx, ty);
-        ctx.lineTo(tx - 6, ty - 11);
-        ctx.lineTo(tx + 6, ty - 11);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
+      const tInfo = setup.tools?.[activeSeg.tool_name];
+      drawLatheTool2D(ctx, toX, toY, originY, scale, toolPos, tInfo, activeSeg, isDark);
     }
 
     // 6b. Lathe 2D Setup Referencing Overlays (X0 Spindle CL, Z0, C0)
@@ -6623,6 +6582,18 @@ export class ClearNCVisualizer {
       ctx.stroke();
     }
     ctx.restore();
+
+    // Animated 3D Lathe Tool (Insert + Holder / Boring Bar / Grooving-Parting Blade / Coaxial Drill)
+    if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
+      const tInfo = setup.tools?.[activeSeg.tool_name];
+      const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
+      drawLatheTool3D(ctx, project, scale, tip3D, tInfo, activeSeg, {
+        isDark,
+        spindleDir: [1, 0, 0],
+        radialDir: [0, 0, 1],
+        tangentialDir: [0, 1, 0],
+      });
+    }
 
     // Pulsing red 3D crash markers
     if (this.showDatums && setup?.referencing?.axes?.length) {
@@ -7219,7 +7190,7 @@ export class ClearNCVisualizer {
           axisMachine = [0, 0, 1];
         }
       }
-      this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, tInfo, activeSeg, isDark, isMachineView, isIntegrex);
+      this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, tInfo, activeSeg, isDark, isMachineView, isIntegrex, scale);
     }
 
     // 6. Pulsing Red 3D Crash Markers (rotates with workpiece!)
@@ -7262,210 +7233,18 @@ export class ClearNCVisualizer {
   }
 
   /**
-   * Render a 3D oriented milling cutter + shank + tapered collet + stepped tool holder
+   * Render a 3D oriented milling cutter / drill / face mill / probe / turning tool
    * aligned strictly along unit vector `axis = [ax, ay, az]` (tip -> spindle).
    */
-  _drawOrientedTool5Axis(ctx, project, tipPos, axis, tInfo, activeSeg, isDark, showSpindleNose = false, isIntegrex = false) {
-    const [px, py, pz] = tipPos;
-    const [ax, ay, az] = axis;
-
-    // Build orthonormal frame (U, V, A)
-    let rx = 0, ry = 0, rz = 1;
-    if (Math.abs(az) > 0.9) { rx = 1; ry = 0; rz = 0; }
-    let ux = ry * az - rz * ay;
-    let uy = rz * ax - rx * az;
-    let uz = rx * ay - ry * ax;
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    ux /= uLen; uy /= uLen; uz /= uLen;
-    const vx = ay * uz - az * uy;
-    const vy = az * ux - ax * uz;
-    const vz = ax * uy - ay * ux;
-
-    const tType = tInfo?.tool_type || 'flat_end_mill';
-    const isTurnTool = isIntegrex && [
-      'od_turn', 'id_bore', 'od_groove', 'id_groove', 'od_thread', 'id_thread', 'part_off',
-    ].includes(tType);
-    const dia = isTurnTool ? 10 : (tInfo?.dia_mm || 10);
-    const fluteR = isTurnTool ? 4.2 : (dia * 0.5);
-    const shankR = isTurnTool ? 7.5 : ((tInfo?.shank_dia_mm || dia) * 0.5);
-    const holderR = (tInfo?.holder_dia_mm || Math.max(32, dia * 2.5)) * 0.5;
-    const fluteLen = isTurnTool ? 9 : Math.max(6, tInfo?.flute_len_mm || Math.min(26, dia * 2.6));
-    const reach = isTurnTool ? 32 : Math.max(fluteLen + 8, tInfo?.reach_mm || fluteLen + 14);
-    const holderLen = clamp(tInfo?.holder_len_mm || 40, 24, 52);
-
-    const ringPts = (h, rad, n = 18) => {
-      const ocx = px + h * ax;
-      const ocy = py + h * ay;
-      const ocz = pz + h * az;
-      const pts = [];
-      for (let i = 0; i < n; i++) {
-        const th = (i / n) * Math.PI * 2;
-        const ct = Math.cos(th), st = Math.sin(th);
-        pts.push(project(
-          ocx + (ux * ct + vx * st) * rad,
-          ocy + (uy * ct + vy * st) * rad,
-          ocz + (uz * ct + vz * st) * rad
-        ));
-      }
-      return pts;
-    };
-
-    const drawRingPoly = (pts, fill, stroke, lw = 1) => {
-      ctx.beginPath();
-      for (let i = 0; i < pts.length; i++) {
-        if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
-        else ctx.lineTo(pts[i][0], pts[i][1]);
-      }
-      ctx.closePath();
-      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
-    };
-
-    const drawFrustum = (sec) => {
-      const c0 = project(px + sec.h0 * ax, py + sec.h0 * ay, pz + sec.h0 * az);
-      const c1 = project(px + sec.h1 * ax, py + sec.h1 * ay, pz + sec.h1 * az);
-      const r0Pts = ringPts(sec.h0, sec.r0);
-      const r1Pts = ringPts(sec.h1, sec.r1);
-
-      const adx = c1[0] - c0[0];
-      const ady = c1[1] - c0[1];
-      const alen = Math.hypot(adx, ady);
-
-      const end0Closer = c0[2] < c1[2];
-      // Far cap first
-      drawRingPoly(end0Closer ? r1Pts : r0Pts, sec.capFar, sec.stroke, 0.8);
-
-      if (alen > 0.6) {
-        const nxS = -ady / alen;
-        const nyS = adx / alen;
-        let min0 = r0Pts[0], max0 = r0Pts[0], vMin0 = Infinity, vMax0 = -Infinity;
-        let min1 = r1Pts[0], max1 = r1Pts[0], vMin1 = Infinity, vMax1 = -Infinity;
-        for (const p of r0Pts) {
-          const d = (p[0] - c0[0]) * nxS + (p[1] - c0[1]) * nyS;
-          if (d < vMin0) { vMin0 = d; min0 = p; }
-          if (d > vMax0) { vMax0 = d; max0 = p; }
-        }
-        for (const p of r1Pts) {
-          const d = (p[0] - c1[0]) * nxS + (p[1] - c1[1]) * nyS;
-          if (d < vMin1) { vMin1 = d; min1 = p; }
-          if (d > vMax1) { vMax1 = d; max1 = p; }
-        }
-        const grad = ctx.createLinearGradient(min0[0], min0[1], max0[0], max0[1]);
-        grad.addColorStop(0, sec.bodyDark);
-        grad.addColorStop(0.38, sec.bodyLight);
-        grad.addColorStop(0.72, sec.bodyMid);
-        grad.addColorStop(1, sec.bodyDark);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.moveTo(min0[0], min0[1]);
-        ctx.lineTo(max0[0], max0[1]);
-        ctx.lineTo(max1[0], max1[1]);
-        ctx.lineTo(min1[0], min1[1]);
-        ctx.closePath();
-        ctx.fill();
-        ctx.strokeStyle = sec.stroke;
-        ctx.lineWidth = 1.0;
-        ctx.beginPath();
-        ctx.moveTo(min0[0], min0[1]); ctx.lineTo(min1[0], min1[1]);
-        ctx.moveTo(max0[0], max0[1]); ctx.lineTo(max1[0], max1[1]);
-        ctx.stroke();
-      }
-
-      // Near cap on top
-      drawRingPoly(end0Closer ? r0Pts : r1Pts, sec.capNear, sec.stroke, 1.0);
-    };
-
-    const tipStartR = (tType === 'twist_drill' || tType === 'spot_drill' || tType === 'chamfer_mill' || tType === 'countersink')
-      ? Math.max(0.4, fluteR * 0.14)
-      : tType === 'ball_end_mill'
-        ? fluteR * 0.65
-        : fluteR;
-    const tipConeH = (tType === 'twist_drill' || tType === 'spot_drill' || tType === 'chamfer_mill' || tType === 'countersink')
-      ? Math.min(fluteLen * 0.4, fluteR * 0.9)
-      : tType === 'ball_end_mill'
-        ? Math.min(fluteLen * 0.35, fluteR * 0.8)
-        : 0;
-
-    const sections = [];
-    if (tipConeH > 0.2) {
-      sections.push({
-        h0: 0, h1: tipConeH, r0: tipStartR, r1: fluteR,
-        bodyDark: '#b45309', bodyMid: '#f59e0b', bodyLight: '#fde68a',
-        capFar: '#d97706', capNear: '#fcd34d', stroke: 'rgba(120, 53, 15, 0.85)',
-      });
-    }
-    sections.push({
-      h0: tipConeH, h1: fluteLen, r0: fluteR, r1: fluteR,
-      bodyDark: '#b45309', bodyMid: '#f59e0b', bodyLight: '#fde68a',
-      capFar: '#d97706', capNear: '#fbbf24', stroke: 'rgba(120, 53, 15, 0.85)',
+  _drawOrientedTool5Axis(ctx, project, tipPos, axis, tInfo, activeSeg, isDark, showSpindleNose = false, isIntegrex = false, scale = 2.0) {
+    drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, {
+      scale,
+      isDark,
+      showSpindleNose,
+      isIntegrex,
+      showAxisGuide: true,
+      showTcpDot: true,
     });
-    if (reach > fluteLen + 0.5) {
-      sections.push({
-        h0: fluteLen, h1: reach, r0: shankR, r1: shankR,
-        bodyDark: '#475569', bodyMid: '#94a3b8', bodyLight: '#e2e8f0',
-        capFar: '#64748b', capNear: '#cbd5e1', stroke: isDark ? 'rgba(30,41,59,0.9)' : 'rgba(51,65,85,0.85)',
-      });
-    }
-    // Collet taper + collar ring
-    const colletEnd = reach + 9;
-    sections.push({
-      h0: reach, h1: colletEnd, r0: Math.max(shankR * 1.25, holderR * 0.48), r1: holderR * 0.84,
-      bodyDark: '#312e81', bodyMid: '#6366f1', bodyLight: '#a5b4fc',
-      capFar: '#3730a3', capNear: '#818cf8', stroke: 'rgba(30, 27, 75, 0.9)',
-    });
-    // Stepped tool holder body
-    sections.push({
-      h0: colletEnd, h1: reach + holderLen, r0: holderR, r1: holderR * 1.06,
-      bodyDark: '#0f172a', bodyMid: '#334155', bodyLight: '#64748b',
-      capFar: '#1e293b', capNear: '#475569', stroke: isDark ? 'rgba(148,163,184,0.65)' : 'rgba(15,23,42,0.85)',
-    });
-    // Machine spindle nose housing collar (or INTEGREX B-axis swivel head) above tool holder in Machine Kinematics View
-    if (showSpindleNose) {
-      const spStart = reach + holderLen;
-      sections.push({
-        h0: spStart, h1: spStart + (isIntegrex ? 24 : 18), r0: holderR * 1.48, r1: holderR * (isIntegrex ? 1.72 : 1.56),
-        bodyDark: '#0b1120', bodyMid: '#1e293b', bodyLight: '#475569',
-        capFar: '#0f172a', capNear: '#334155',
-        stroke: isIntegrex ? 'rgba(251,146,60,0.85)' : (isDark ? 'rgba(56,189,248,0.65)' : 'rgba(15,23,42,0.85)'),
-      });
-    }
-
-    // Depth-sort sections far-to-near so 3D tool occlusion is exact from every viewing angle!
-    for (const sec of sections) {
-      const midH = (sec.h0 + sec.h1) * 0.5;
-      sec._depth = project(px + midH * ax, py + midH * ay, pz + midH * az)[2];
-    }
-    sections.sort((a, b) => b._depth - a._depth);
-
-    ctx.save();
-    // Subtle dashed tool-axis guide line when tilted
-    if (Math.abs(az) < 0.995) {
-      const pTip = project(px, py, pz);
-      const pTop = project(px + (reach + holderLen + 14) * ax, py + (reach + holderLen + 14) * ay, pz + (reach + holderLen + 14) * az);
-      ctx.strokeStyle = 'rgba(167, 139, 250, 0.55)';
-      ctx.lineWidth = 1.1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(pTip[0], pTip[1]);
-      ctx.lineTo(pTop[0], pTop[1]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    for (const sec of sections) {
-      drawFrustum(sec);
-    }
-
-    // Highlighted TCP (Tool Center Point) dot
-    const pTip = project(px, py, pz);
-    ctx.fillStyle = activeSeg.collision ? '#ef4444' : activeSeg.op_kind === 'sampled_5axis' ? '#c084fc' : '#38bdf8';
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.arc(pTip[0], pTip[1], 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
   }
 
   _drawMill5WorkPlaneOverlay(ctx, project, M5, activeWpName, isDark) {
@@ -7883,104 +7662,17 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Cylindrical Cutter OR 3D Ruby-Tip Touch Probe (hidden during M00/#3006 operator pause)
+    // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe (hidden during M00/#3006 operator pause)
     if (activeSeg && activeSeg.kind !== 'pause' && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
-      const isProbeSeg = activeSeg.kind === 'probe' || tInfo?.tool_type === 'touch_probe';
-
-      if (isProbeSeg) {
-        // Realistic 3D Touch Probe (dark Renishaw body + slim ceramic stylus + glowing ruby-red ball tip)
-        const tipDia = Math.min(tInfo?.dia_mm || 6, 10);
-        const ballR = Math.max(4.5, (tipDia * 0.5) * scale);
-        const stylusLen = 34;
-        const bodyLen = 28;
-        const pTip = project(toolPos[0], toolPos[1], toolPos[2]);
-        const pStylusTop = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen);
-        const pBodyTop = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + bodyLen);
-
-        ctx.save();
-        // Slim ceramic/steel probe stem
-        ctx.strokeStyle = isDark ? '#e2e8f0' : '#475569';
-        ctx.lineWidth = 2.6;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(pTip[0], pTip[1]);
-        ctx.lineTo(pStylusTop[0], pStylusTop[1]);
-        ctx.stroke();
-
-        // Cylindrical Renishaw-style probe head body
-        ctx.strokeStyle = '#1e293b';
-        ctx.lineWidth = Math.max(14, ballR * 3.0);
-        ctx.lineCap = 'butt';
-        ctx.beginPath();
-        ctx.moveTo(pStylusTop[0], pStylusTop[1]);
-        ctx.lineTo(pBodyTop[0], pBodyTop[1]);
-        ctx.stroke();
-
-        // Magenta/cyan status ring on probe head
-        const pRingA = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + 5);
-        const pRingB = project(toolPos[0], toolPos[1], toolPos[2] + stylusLen + 9);
-        ctx.strokeStyle = '#e879f9';
-        ctx.lineWidth = Math.max(15, ballR * 3.1);
-        ctx.beginPath();
-        ctx.moveTo(pRingA[0], pRingA[1]);
-        ctx.lineTo(pRingB[0], pRingB[1]);
-        ctx.stroke();
-
-        // Ruby-red sphere stylus tip with specular highlight
-        ctx.fillStyle = '#f43f5e';
-        ctx.strokeStyle = '#fda4af';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(pTip[0], pTip[1], ballR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(pTip[0] - ballR * 0.3, pTip[1] - ballR * 0.3, Math.max(1.2, ballR * 0.28), 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      } else {
-        const dia = tInfo?.dia_mm || 10;
-        const fluteLen = tInfo?.flute_len_mm || Math.min(24, dia * 2.5);
-        const reach = tInfo?.reach_mm || Math.max(fluteLen + 14, 35);
-        const rPx = Math.max(3, (dia * 0.5) * scale);
-
-        const pTip = project(toolPos[0], toolPos[1], toolPos[2]);
-        const pFluteTop = project(toolPos[0], toolPos[1], toolPos[2] + fluteLen);
-        const pShankTop = project(toolPos[0], toolPos[1], toolPos[2] + reach);
-        const pHolderTop = project(toolPos[0], toolPos[1], toolPos[2] + reach + 16);
-
-        ctx.save();
-        ctx.strokeStyle = '#fbbf24';
-        ctx.lineWidth = Math.max(3, rPx * 1.8);
-        ctx.lineCap = 'butt';
-        ctx.beginPath();
-        ctx.moveTo(pTip[0], pTip[1]);
-        ctx.lineTo(pFluteTop[0], pFluteTop[1]);
-        ctx.stroke();
-
-        ctx.strokeStyle = isDark ? '#94a3b8' : '#475569';
-        ctx.lineWidth = Math.max(3, rPx * 1.7);
-        ctx.beginPath();
-        ctx.moveTo(pFluteTop[0], pFluteTop[1]);
-        ctx.lineTo(pShankTop[0], pShankTop[1]);
-        ctx.stroke();
-
-        ctx.strokeStyle = isDark ? '#334155' : '#1e293b';
-        ctx.lineWidth = Math.max(10, rPx * 2.8);
-        ctx.beginPath();
-        ctx.moveTo(pShankTop[0], pShankTop[1]);
-        ctx.lineTo(pHolderTop[0], pHolderTop[1]);
-        ctx.stroke();
-
-        ctx.fillStyle = activeSeg.collision ? '#ef4444' : '#38bdf8';
-        ctx.beginPath();
-        ctx.arc(pTip[0], pTip[1], 3.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
+      drawMillingTool3D(ctx, project, toolPos, [0, 0, 1], tInfo, activeSeg, {
+        scale,
+        isDark,
+        showSpindleNose: false,
+        isIntegrex: false,
+        showAxisGuide: false,
+        showTcpDot: true,
+      });
     }
 
     // 6b. 3D Work Offset Origin & Multi-Setup Datum / Referencing Overlays

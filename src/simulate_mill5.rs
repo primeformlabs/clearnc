@@ -2303,6 +2303,9 @@ mod tests {
                 holder_dia_mm: Some(44.0),
                 holder_len_mm: Some(45.0),
                 gauge_len_mm: Some(85.0),
+                angle_deg: None,
+                corner_rad_mm: None,
+                flutes: Some(4),
             },
         );
         (prog, setup, sim_tools)

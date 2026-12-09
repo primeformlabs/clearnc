@@ -1237,43 +1237,7 @@ fn record_work_plane(
 // ============================================================================
 
 fn build_tool_info_mt(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
-    let mut out = BTreeMap::new();
-    for (name, tf) in &prog.tools {
-        let tool_type = tf
-            .get("type")
-            .and_then(EvalVal::as_str)
-            .unwrap_or("tool")
-            .to_string();
-        let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
-            .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
-            .map(r2);
-        let flute_len_mm = q_val(tf.get("flute_len"), &[Dimension::Length]).map(r2);
-        let reach_mm = q_val(tf.get("reach"), &[Dimension::Length])
-            .or_else(|| q_val(tf.get("max_depth"), &[Dimension::Length]))
-            .or_else(|| q_val(tf.get("max_reach"), &[Dimension::Length]))
-            .map(r2);
-        let width_mm = q_val(tf.get("width"), &[Dimension::Length]).map(r2);
-        let shank_dia_mm = q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
-        let holder_dia_mm = q_val(tf.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
-        let holder_len_mm = q_val(tf.get("holder_len"), &[Dimension::Length]).map(r2);
-        let gauge_len_mm = q_val(tf.get("gauge_len"), &[Dimension::Length]).map(r2);
-        out.insert(
-            name.clone(),
-            SimToolInfo {
-                name: name.clone(),
-                tool_type,
-                dia_mm,
-                flute_len_mm,
-                reach_mm,
-                width_mm,
-                shank_dia_mm,
-                holder_dia_mm,
-                holder_len_mm,
-                gauge_len_mm,
-            },
-        );
-    }
-    out
+    crate::simulate::build_tool_info(prog)
 }
 
 pub fn simulate_millturn(
