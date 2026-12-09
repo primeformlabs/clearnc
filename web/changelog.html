@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.4" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.5" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.4</span>
+        <span class="brand-tag">v0.20.5</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.4
+            Release Notes &middot; ClearNC v0.20.5
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 44 of 44 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 45 of 45 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.20.4 (LATEST): Multi-Stage In-Place Workholding, Open-Air Face Entry & ClearNC Cloud v2 ===== -->
-          <article id="v0.20.4" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.20.5 (LATEST): True Curved-Arc Simulation & Multi-Stage 3D Workholding Visualization ===== -->
+          <article id="v0.20.5" class="release-entry latest" data-categories="sim 5axis gcode">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.5" target="_blank" rel="noopener noreferrer">v0.20.5</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-5axis">5-Axis &amp; Mill-Turn</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; True Curved-Arc Toolpaths &amp; Multi-Stage 3D Clamp Handoff</span>
+                  <h2>True Curved-Arc Toolpath Rendering, 3D Multi-Stage Clamp Visibility &amp; Stage-Aware Path Dimming</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge fixed">Fixed</span><span><strong>True Curved-Arc Toolpath Rendering &amp; Animated Cutter Motion:</strong> <code>SimSegment</code> now emits exact <code>arc_center</code> and <code>arc_sweep_rad</code> across 3-axis milling, 5-axis tilted planes, mill-turn, and 2D/3D lathe (including <code>R</code>-word, negative-<code>R</code> major arcs, and full 360&deg; circular/helical bores) &mdash; eliminating straight chords across rounded outer corners, rounded slot ends, circular holes, and lathe shoulder fillets.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>WebGL 3D Multi-Stage Clamp Visibility:</strong> 3D fixture mesh generation now honors <code>installed_at_segment</code> on both strap clamps and toe clamps so future-stage clamps no longer appear during earlier stages before the <code>M00</code> clamp-swap checkpoint.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Stage-Aware Prior-Stage Toolpath Dimming:</strong> In 3-axis 3D simulation, toolpaths from completed workholding stages softly dim after each <code>clamp_swap</code> <code>M00</code> checkpoint so active-stage toolpaths stand out clearly around the currently installed clamps.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try MOCHA-01 Bedplate in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.4: Multi-Stage In-Place Workholding, Open-Air Face Entry & ClearNC Cloud v2 ===== -->
+          <article id="v0.20.4" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.4" target="_blank" rel="noopener noreferrer">v0.20.4</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -139,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Multi-Stage Workholding &amp; Multi-Tenant ClearNC Cloud</span>
+                  <span class="release-kicker">Multi-Stage Workholding &amp; Multi-Tenant ClearNC Cloud</span>
                   <h2>Multi-Stage In-Place Workholding, Open-Air Face-Mill Entry &amp; ClearNC Cloud v2</h2>
                 </div>
               </div>
@@ -1810,7 +1839,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.20.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.20.5 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1825,6 +1854,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.20.3"></script>
+  <script src="./landing.js?v=0.20.5"></script>
 </body>
 </html>

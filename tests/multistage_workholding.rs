@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::Path;
+
 use clearnc::{
     certify_program, compile_program_full, validate_source, CertifyExecOptions, CertifyRequest,
     Severity,
@@ -274,4 +277,69 @@ setup "Op 1 - 3-Stage Strap Clamps" (axis: +Z) {
     let ms = sim.setups[0].mill.as_ref().unwrap();
     // 4 (1A) + 4 (1B) + 2 (1C) = 10 clamps across 3 stages
     assert_eq!(ms.clamps.len(), 10);
+}
+
+#[test]
+fn mocha01_simulation_exposes_curved_arcs_and_stage_clamp_handoff() {
+    let src = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mocha01_bedplate_multistage_mill3.cnc"),
+    )
+    .expect("read mocha01 example");
+    let res = compile_program_full(&src, Some("mitsubishi_m80"), None, Some(5021), Some(true), Some("standard"));
+    assert!(res.ok, "MOCHA-01 compile failed: {:#?}", res.validation.diagnostics);
+
+    let sim = res.simulation.as_ref().expect("simulation present");
+    let op1 = &sim.setups[0];
+
+    // 1. Curved arcs (R10 corners, rounded slots, 360° helical bores/countersinks) must carry arc_center + arc_sweep_rad
+    let profile_arcs: Vec<_> = op1
+        .segments
+        .iter()
+        .filter(|s| s.op_kind == "profile_outside" && s.arc_center.is_some() && s.arc_sweep_rad.is_some())
+        .collect();
+    assert!(
+        !profile_arcs.is_empty(),
+        "Expected rounded-corner profile_outside segments to carry arc_center + arc_sweep_rad"
+    );
+    let edge_break_arcs: Vec<_> = op1
+        .segments
+        .iter()
+        .filter(|s| s.op_kind == "edge_break" && s.arc_center.is_some() && s.arc_sweep_rad.is_some())
+        .collect();
+    assert!(
+        !edge_break_arcs.is_empty(),
+        "Expected rounded-corner edge_break segments to carry arc_center + arc_sweep_rad"
+    );
+    let full_circle_arcs: Vec<_> = op1
+        .segments
+        .iter()
+        .filter(|s| {
+            s.arc_center.is_some()
+                && s.arc_sweep_rad.map(|sw| sw.abs() > 6.0).unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        !full_circle_arcs.is_empty(),
+        "Expected full 360° circular/helical segments to carry ~2*PI arc_sweep_rad"
+    );
+
+    // 2. Multi-stage clamp handoff at M00 clamp_swap segment
+    let swap_idx = op1
+        .segments
+        .iter()
+        .find(|s| s.kind == "pause" && s.op_kind == "clamp_swap")
+        .expect("Op 1 clamp_swap pause segment")
+        .index;
+    let clamps = &op1.mill.as_ref().unwrap().clamps;
+    let stage_a: Vec<_> = clamps.iter().filter(|c| c.installed_at_segment.is_none()).collect();
+    let stage_b: Vec<_> = clamps.iter().filter(|c| c.installed_at_segment.is_some()).collect();
+    assert_eq!(stage_a.len(), 2, "Stage 1A should have 2 end clamps");
+    assert_eq!(stage_b.len(), 4, "Stage 1B should have 4 edge clamps");
+    for c in &stage_a {
+        assert_eq!(c.released_at_segment, Some(swap_idx));
+    }
+    for c in &stage_b {
+        assert_eq!(c.installed_at_segment, Some(swap_idx));
+        assert_eq!(c.released_at_segment, None);
+    }
 }

@@ -1603,8 +1603,9 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
     const baseCol = [0.30, 0.35, 0.42];
     const jawCol = [0.82, 0.48, 0.16];
     for (const tc of M.toe_clamps) {
+      const notYetInstalled = tc.installed_at_segment != null && fullCount < tc.installed_at_segment;
       const released = tc.released_at_segment != null && fullCount >= tc.released_at_segment;
-      if (released) continue;
+      if (notYetInstalled || released) continue;
       const zBot = zMin - 3.0;
       const zTop = Math.max(zBot + 4.0, tc.z_top ?? (zMin + 8));
       const zMid = zBot + (zTop - zBot) * 0.55;
@@ -1655,8 +1656,9 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
   if (Array.isArray(M.clamps)) {
     const col = [0.84, 0.46, 0.14];
     for (const cl of M.clamps) {
+      const notYetInstalled = cl.installed_at_segment != null && fullCount < cl.installed_at_segment;
       const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
-      if (released) continue;
+      if (notYetInstalled || released) continue;
       const zBot = cl.z_top > zMax + 0.25 ? zMax + 0.05 : zMax - 1.0;
       const zTop = Math.max(zBot + 0.5, cl.z_top);
       mb.addSolidBox(cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, col, true);

@@ -21,7 +21,7 @@ use crate::geom2d::{
     parse_eval_vertices, point_in_polygon, point_to_polygon_signed_dist, polygon_bounds,
     tessellate_loop, DEFAULT_ARC_SEGS,
 };
-use crate::motion::{MotionPlan, SetupMotion};
+use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::units::Dimension;
 
 pub const HEIGHT_SCALE_MM: f64 = 0.01;
@@ -238,6 +238,119 @@ pub struct SimSegment {
     pub controller_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_checkpoint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_center: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_sweep_rad: Option<f64>,
+}
+
+fn compute_mill3_arc_geom(
+    mv: &Move,
+    cur_x: f64,
+    cur_y: f64,
+    cur_z: f64,
+    next_x: f64,
+    next_y: f64,
+) -> Option<([f64; 3], f64)> {
+    if !matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+        return None;
+    }
+    if mv.i.is_none() && mv.j.is_none() && mv.r.is_none() {
+        return None;
+    }
+    let cw = mv.kind == "arc_cw";
+    let same_xy = (next_x - cur_x).hypot(next_y - cur_y) < 1e-4;
+    let (acx, acy, sweep) = if mv.i.is_some() || mv.j.is_some() {
+        let cx_a = cur_x + mv.i.unwrap_or(0.0);
+        let cy_a = cur_y + mv.j.unwrap_or(0.0);
+        let r_a = (cur_x - cx_a).hypot(cur_y - cy_a);
+        if r_a < 1e-4 {
+            return None;
+        }
+        let s0 = (cur_y - cy_a).atan2(cur_x - cx_a);
+        let sw = if same_xy {
+            if cw { -std::f64::consts::TAU } else { std::f64::consts::TAU }
+        } else {
+            let s1 = (next_y - cy_a).atan2(next_x - cx_a);
+            let mut d = s1 - s0;
+            if cw {
+                while d >= -1e-6 { d -= std::f64::consts::TAU; }
+            } else {
+                while d <= 1e-6 { d += std::f64::consts::TAU; }
+            }
+            d
+        };
+        (cx_a, cy_a, sw)
+    } else {
+        let r_raw = mv.r.unwrap_or(1.0);
+        let r_abs = r_raw.abs();
+        let dx_a = next_x - cur_x;
+        let dy_a = next_y - cur_y;
+        let chord = dx_a.hypot(dy_a);
+        if chord < 1e-5 {
+            return None;
+        }
+        let r_eff = r_abs.max(chord * 0.5);
+        let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt();
+        let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+        let sign = if left_c { 1.0 } else { -1.0 };
+        let cx_a = 0.5 * (cur_x + next_x) - sign * (dy_a / chord) * h;
+        let cy_a = 0.5 * (cur_y + next_y) + sign * (dx_a / chord) * h;
+        let s0 = (cur_y - cy_a).atan2(cur_x - cx_a);
+        let s1 = (next_y - cy_a).atan2(next_x - cx_a);
+        let mut d = s1 - s0;
+        if cw {
+            while d >= -1e-6 { d -= std::f64::consts::TAU; }
+        } else {
+            while d <= 1e-6 { d += std::f64::consts::TAU; }
+        }
+        (cx_a, cy_a, d)
+    };
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    Some(([r3(acx), r3(acy), r3(cur_z)], r4(sweep)))
+}
+
+pub(crate) fn compute_lathe_arc_geom(
+    mv: &Move,
+    r0: f64,
+    z0: f64,
+    r1: f64,
+    z1: f64,
+) -> Option<([f64; 3], f64)> {
+    if !matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+        return None;
+    }
+    let r_raw = mv.r?;
+    let cw = mv.kind == "arc_cw";
+    let r_abs = r_raw.abs();
+    let dz = z1 - z0;
+    let dr = r1 - r0;
+    let chord = dz.hypot(dr);
+    if chord < 1e-5 {
+        return None;
+    }
+    let r_eff = r_abs.max(chord * 0.5);
+    let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt();
+    let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+    let sign = if left_c { 1.0 } else { -1.0 };
+    let cz = 0.5 * (z0 + z1) - sign * (dr / chord) * h;
+    let cr = 0.5 * (r0 + r1) + sign * (dz / chord) * h;
+    let a0 = (r0 - cr).atan2(z0 - cz);
+    let a1 = (r1 - cr).atan2(z1 - cz);
+    let mut sweep = a1 - a0;
+    if cw {
+        while sweep >= -1e-6 {
+            sweep -= std::f64::consts::TAU;
+        }
+    } else {
+        while sweep <= 1e-6 {
+            sweep += std::f64::consts::TAU;
+        }
+    }
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    Some(([r3(cr), 0.0, r3(cz)], r4(sweep)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1694,6 +1807,8 @@ fn simulate_lathe_setup(
                 mode: Some(mode_str.into()),
                 controller_code: Some(controller_code),
                 is_checkpoint: Some(is_manual),
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -1734,6 +1849,8 @@ fn simulate_lathe_setup(
                 mode: None,
                 controller_code: Some(if mv.kind == "optional_stop" { "M01".into() } else { "M00".into() }),
                 is_checkpoint: Some(true),
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -1767,6 +1884,8 @@ fn simulate_lathe_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             cur_dia = next_d;
             cur_z = next_z_p;
@@ -2437,6 +2556,7 @@ fn simulate_lathe_setup(
         }
         }
 
+        let lathe_arc = compute_lathe_arc_geom(mv, cur_dia / 2.0, cur_z, next_dia / 2.0, next_z);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -2463,6 +2583,8 @@ fn simulate_lathe_setup(
             mode: None,
             controller_code: None,
             is_checkpoint: None,
+            arc_center: lathe_arc.map(|(c, _)| c),
+            arc_sweep_rad: lathe_arc.map(|(_, s)| s),
         });
 
         if mv.kind == "cycle_thread" {
@@ -3459,6 +3581,8 @@ fn simulate_mill_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -3494,6 +3618,8 @@ fn simulate_mill_setup(
                 mode: Some("manual".into()),
                 controller_code: Some("M01".into()),
                 is_checkpoint: Some(true),
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -3525,6 +3651,8 @@ fn simulate_mill_setup(
                 mode: Some("probe".into()),
                 controller_code: Some("CHECK_TOOL".into()),
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -3568,6 +3696,8 @@ fn simulate_mill_setup(
                 mode: Some(if is_probe { "probe".into() } else { "manual".into() }),
                 controller_code: Some(if is_probe { "INPROCESS_PROBE".into() } else { "M00".into() }),
                 is_checkpoint: if is_probe { None } else { Some(true) },
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -4149,6 +4279,7 @@ fn simulate_mill_setup(
             }
         }
 
+        let mill_arc = compute_mill3_arc_geom(mv, cur_x, cur_y, cur_z, next_x, next_y);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -4175,6 +4306,8 @@ fn simulate_mill_setup(
             mode: None,
             controller_code: None,
             is_checkpoint: None,
+            arc_center: mill_arc.map(|(c, _)| c),
+            arc_sweep_rad: mill_arc.map(|(_, s)| s),
         });
 
         cur_x = next_x;

@@ -1707,6 +1707,8 @@ pub fn simulate_millturn_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -1746,6 +1748,8 @@ pub fn simulate_millturn_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -2163,6 +2167,12 @@ pub fn simulate_millturn_setup(
                 "Turning (Main)".to_string()
             };
 
+            let (turn_arc_center, turn_arc_sweep) =
+                match crate::simulate::compute_lathe_arc_geom(mv, cur_dia * 0.5, cur_z, next_dia * 0.5, next_z) {
+                    Some((c, sw)) => (Some(c), Some(sw)),
+                    None => (None, None),
+                };
+
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: seg_kind.to_string(),
@@ -2189,6 +2199,8 @@ pub fn simulate_millturn_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: turn_arc_center,
+                arc_sweep_rad: turn_arc_sweep,
             });
 
             if mv.kind == "cycle_thread" {
@@ -2497,6 +2509,7 @@ pub fn simulate_millturn_setup(
                 mill_dirty_for_cad = true;
             }
 
+            let arc3d = crate::simulate_mill5::arc_geom_3d(mv, seg_from_pt, seg_to_pt, next_axis);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: seg_kind.to_string(),
@@ -2523,6 +2536,8 @@ pub fn simulate_millturn_setup(
                 mode: None,
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: arc3d.map(|(c, _)| c),
+                arc_sweep_rad: arc3d.map(|(_, s)| s),
             });
 
             cur_pos = if is_drill_cycle {

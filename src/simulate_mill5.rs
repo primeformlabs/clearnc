@@ -1309,6 +1309,49 @@ fn check_assembly_fixture_hit(
 // 3D ARC CHORD EXPANSION
 // ============================================================================
 
+pub(crate) fn arc_geom_3d(
+    mv: &Move,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    u: [f64; 3],
+) -> Option<([f64; 3], f64)> {
+    if !matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+        return None;
+    }
+    let center = meta_vec3(&mv.meta, "arc_center").or_else(|| {
+        if mv.i.is_none() && mv.j.is_none() {
+            return None;
+        }
+        let ii = mv.i.unwrap_or(0.0);
+        let jj = mv.j.unwrap_or(0.0);
+        if let (Some(pu), Some(pv)) = (meta_vec3(&mv.meta, "plane_u"), meta_vec3(&mv.meta, "plane_v")) {
+            Some(v_add(p0, v_add(v_scale(pu, ii), v_scale(pv, jj))))
+        } else {
+            Some([p0[0] + ii, p0[1] + jj, p0[2]])
+        }
+    })?;
+    let r0_raw = v_sub(p0, center);
+    let r0_perp = v_sub(r0_raw, v_scale(u, v_dot(r0_raw, u)));
+    let rad = v_len(r0_perp);
+    if rad < 1e-4 {
+        return None;
+    }
+    let ax_u = v_scale(r0_perp, 1.0 / rad);
+    let ax_v = v_cross(u, ax_u);
+    let r1_raw = v_sub(p1, center);
+    let r1_perp = v_sub(r1_raw, v_scale(u, v_dot(r1_raw, u)));
+    let mut sweep = v_dot(r1_perp, ax_v).atan2(v_dot(r1_perp, ax_u));
+    if mv.kind == "arc_ccw" {
+        if sweep <= 1e-4 {
+            sweep += std::f64::consts::TAU;
+        }
+    } else if sweep >= -1e-4 {
+        sweep -= std::f64::consts::TAU;
+    }
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    Some(([r3(center[0]), r3(center[1]), r3(center[2])], r4(sweep)))
+}
+
 fn expand_arc_3d(
     mv: &Move,
     p0: [f64; 3],
@@ -1623,6 +1666,8 @@ pub fn simulate_mill5_setup(
                 mode: None,
                 controller_code: ctrl_code,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -1654,6 +1699,8 @@ pub fn simulate_mill5_setup(
                 mode: Some("probe".into()),
                 controller_code: Some("CHECK_TOOL".into()),
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             continue;
         }
@@ -1750,6 +1797,8 @@ pub fn simulate_mill5_setup(
                 mode: Some("probe".into()),
                 controller_code: None,
                 is_checkpoint: None,
+                arc_center: None,
+                arc_sweep_rad: None,
             });
             cur_pos = next_pos;
             cur_axis = next_axis;
@@ -2052,6 +2101,7 @@ pub fn simulate_mill5_setup(
             cad_dirty = true;
         }
 
+        let arc3d = arc_geom_3d(mv, seg_from_pt, seg_to_pt, next_axis);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -2078,6 +2128,8 @@ pub fn simulate_mill5_setup(
             mode: None,
             controller_code: None,
             is_checkpoint: None,
+            arc_center: arc3d.map(|(c, _)| c),
+            arc_sweep_rad: arc3d.map(|(_, s)| s),
         });
 
         cur_pos = if is_drill_cycle {

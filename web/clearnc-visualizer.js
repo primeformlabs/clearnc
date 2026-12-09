@@ -13,11 +13,11 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.20.4';
+} from './clearnc-cad.js?v=0.20.5';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.20.4';
+} from './clearnc-step-preview.js?v=0.20.5';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -30,6 +30,142 @@ function lerp(a, b, t) {
 function smoothstep(t) {
   const c = clamp(t, 0, 1);
   return c * c * (3 - 2 * c);
+}
+
+/**
+ * Evaluate exact 3D position along a milling SimSegment at parameter t in [0, 1].
+ * Supports linear moves as well as 2.5D XY and 5-axis tilted-plane circular/helical arcs.
+ */
+function evalMillSegmentPoint(seg, t) {
+  const f = seg.from;
+  const to = seg.to;
+  const c = seg.arc_center;
+  const sw = seg.arc_sweep_rad;
+  if (Array.isArray(c) && typeof sw === 'number' && Math.abs(sw) > 1e-6) {
+    const nRaw = Array.isArray(seg.tool_axis) ? seg.tool_axis : [0, 0, 1];
+    const nLen = Math.hypot(nRaw[0], nRaw[1], nRaw[2]) || 1;
+    const nx = nRaw[0] / nLen;
+    const ny = nRaw[1] / nLen;
+    const nz = nRaw[2] / nLen;
+    const dx0 = f[0] - c[0];
+    const dy0 = f[1] - c[1];
+    const dz0 = f[2] - c[2];
+    const a0 = dx0 * nx + dy0 * ny + dz0 * nz;
+    const ux = dx0 - a0 * nx;
+    const uy = dy0 - a0 * ny;
+    const uz = dz0 - a0 * nz;
+    const wx = ny * uz - nz * uy;
+    const wy = nz * ux - nx * uz;
+    const wz = nx * uy - ny * ux;
+    const axialDelta = (to[0] - f[0]) * nx + (to[1] - f[1]) * ny + (to[2] - f[2]) * nz;
+    const theta = sw * t;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const axial = a0 + axialDelta * t;
+    return [
+      c[0] + axial * nx + ux * ct + wx * st,
+      c[1] + axial * ny + uy * ct + wy * st,
+      c[2] + axial * nz + uz * ct + wz * st,
+    ];
+  }
+  return [
+    lerp(f[0], to[0], t),
+    lerp(f[1], to[1], t),
+    lerp(f[2], to[2], t),
+  ];
+}
+
+/**
+ * Evaluate exact Lathe [r, 0, z] position along a turning SimSegment at parameter t in [0, 1].
+ */
+function evalLatheSegmentPoint(seg, t) {
+  const f = seg.from;
+  const to = seg.to;
+  const c = seg.arc_center;
+  const sw = seg.arc_sweep_rad;
+  if (Array.isArray(c) && typeof sw === 'number' && Math.abs(sw) > 1e-6) {
+    const r0 = Math.abs(f[0]);
+    const z0 = f[2];
+    const cr = c[0];
+    const cz = c[2];
+    const uz = z0 - cz;
+    const ur = r0 - cr;
+    const theta = sw * t;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const z = cz + uz * ct - ur * st;
+    const r = Math.max(0, cr + uz * st + ur * ct);
+    return [r, 0, z];
+  }
+  return [
+    lerp(f[0], to[0], t),
+    0,
+    lerp(f[2], to[2], t),
+  ];
+}
+
+/**
+ * Stroke a milling SimSegment (straight line or smooth curved/helical arc) up to tEnd in [0, 1].
+ * Returns the final projected screen point [sx, sy].
+ */
+function strokeMillSegment(ctx, projectFn, seg, tEnd) {
+  const c = seg.arc_center;
+  const sw = seg.arc_sweep_rad;
+  if (Array.isArray(c) && typeof sw === 'number' && Math.abs(sw) > 1e-6 && tEnd > 1e-6) {
+    const spanRad = Math.abs(sw * tEnd);
+    const steps = Math.max(4, Math.min(48, Math.ceil(spanRad / (Math.PI / 18))));
+    let lastPt = projectFn(seg.from[0], seg.from[1], seg.from[2]);
+    ctx.moveTo(lastPt[0], lastPt[1]);
+    for (let k = 1; k <= steps; k++) {
+      const pt = (k === steps && tEnd >= 1 - 1e-6)
+        ? seg.to
+        : evalMillSegmentPoint(seg, (tEnd * k) / steps);
+      lastPt = projectFn(pt[0], pt[1], pt[2]);
+      ctx.lineTo(lastPt[0], lastPt[1]);
+    }
+    return lastPt;
+  }
+  const p0 = projectFn(seg.from[0], seg.from[1], seg.from[2]);
+  const p1 = projectFn(
+    lerp(seg.from[0], seg.to[0], tEnd),
+    lerp(seg.from[1], seg.to[1], tEnd),
+    lerp(seg.from[2], seg.to[2], tEnd)
+  );
+  ctx.moveTo(p0[0], p0[1]);
+  ctx.lineTo(p1[0], p1[1]);
+  return p1;
+}
+
+/**
+ * Stroke a lathe SimSegment (straight line or smooth circular fillet arc) up to tEnd in [0, 1].
+ * mapPt(z, r) returns [screenX, screenY].
+ */
+function strokeLatheSegment(ctx, mapPt, seg, tEnd) {
+  const c = seg.arc_center;
+  const sw = seg.arc_sweep_rad;
+  if (Array.isArray(c) && typeof sw === 'number' && Math.abs(sw) > 1e-6 && tEnd > 1e-6) {
+    const spanRad = Math.abs(sw * tEnd);
+    const steps = Math.max(4, Math.min(36, Math.ceil(spanRad / (Math.PI / 18))));
+    let lastPt = mapPt(seg.from[2], Math.abs(seg.from[0]));
+    ctx.moveTo(lastPt[0], lastPt[1]);
+    for (let k = 1; k <= steps; k++) {
+      const pt = (k === steps && tEnd >= 1 - 1e-6)
+        ? seg.to
+        : evalLatheSegmentPoint(seg, (tEnd * k) / steps);
+      lastPt = mapPt(pt[2], Math.abs(pt[0]));
+      ctx.lineTo(lastPt[0], lastPt[1]);
+    }
+    return lastPt;
+  }
+  const r0 = Math.abs(seg.from[0]);
+  const z0 = seg.from[2];
+  const r1 = lerp(r0, Math.abs(seg.to[0]), tEnd);
+  const z1 = lerp(z0, seg.to[2], tEnd);
+  const p0 = mapPt(z0, r0);
+  const p1 = mapPt(z1, r1);
+  ctx.moveTo(p0[0], p0[1]);
+  ctx.lineTo(p1[0], p1[1]);
+  return p1;
 }
 
 /**
@@ -4848,11 +4984,7 @@ export class ClearNCVisualizer {
     let toolPos = [L.stock_dia_mm * 0.5 + 15, 0, L.z_max_mm + 10];
     if (activeSeg) {
       const t = fullCount < total ? frac : 1;
-      toolPos = [
-        lerp(activeSeg.from[0], activeSeg.to[0], t),
-        0,
-        lerp(activeSeg.from[2], activeSeg.to[2], t),
-      ];
+      toolPos = evalLatheSegmentPoint(activeSeg, t);
     }
 
     const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
@@ -5376,10 +5508,6 @@ export class ClearNCVisualizer {
 
       const isCurrent = i === fullCount && fullCount < total;
       const tEnd = isCurrent ? frac : 1;
-      const r0 = Math.abs(s.from[0]);
-      const z0 = s.from[2];
-      const r1 = lerp(r0, Math.abs(s.to[0]), tEnd);
-      const z1 = lerp(z0, s.to[2], tEnd);
 
       ctx.globalAlpha = (!s.collision && latheRefFocusDim) ? 0.20 : 1.0;
       ctx.beginPath();
@@ -5400,8 +5528,7 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.8;
         ctx.setLineDash([]);
       }
-      ctx.moveTo(toX(z0), toY(r0));
-      ctx.lineTo(toX(z1), toY(r1));
+      strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, tEnd);
       ctx.stroke();
     }
     ctx.restore();
@@ -5785,11 +5912,7 @@ export class ClearNCVisualizer {
     let toolPos = [L.stock_dia_mm * 0.5 + 15, 0, L.z_max_mm + 10];
     if (activeSeg) {
       const t = fullCount < total ? frac : 1;
-      toolPos = [
-        lerp(activeSeg.from[0], activeSeg.to[0], t),
-        0,
-        lerp(activeSeg.from[2], activeSeg.to[2], t),
-      ];
+      toolPos = evalLatheSegmentPoint(activeSeg, t);
     }
     const { od, id } = this._getLatheProfileAt(setup, fullCount, this.playPos);
     const ts = this._getLatheTailstockState(setup, this.playPos, od, id);
@@ -5902,13 +6025,7 @@ export class ClearNCVisualizer {
 
       const isCurrent = i === fullCount && fullCount < total;
       const tEnd = isCurrent ? frac : 1;
-      const r0 = Math.abs(s.from[0]);
-      const z0 = s.from[2];
-      const r1 = lerp(r0, Math.abs(s.to[0]), tEnd);
-      const z1 = lerp(z0, s.to[2], tEnd);
 
-      const p0 = project(z0, 0, r0);
-      const p1 = project(z1, 0, r1);
       ctx.globalAlpha = (!s.collision && lathe3DRefFocusDim) ? 0.20 : 1.0;
       ctx.beginPath();
       if (s.collision) {
@@ -5928,8 +6045,7 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.7;
         ctx.setLineDash([]);
       }
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
+      strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, tEnd);
       ctx.stroke();
     }
     ctx.restore();
@@ -6202,11 +6318,9 @@ export class ClearNCVisualizer {
 
     if (activeSeg) {
       const t = fullCount < total ? frac : 1;
-      toolPos = [
-        lerp(activeSeg.from[0], activeSeg.to[0], t),
-        lerp(activeSeg.from[1], activeSeg.to[1], t),
-        lerp(activeSeg.from[2], activeSeg.to[2], t),
-      ];
+      toolPos = activeSeg.from_dia != null
+        ? evalLatheSegmentPoint(activeSeg, t)
+        : evalMillSegmentPoint(activeSeg, t);
       const a0 = activeSeg.from_tool_axis || activeSeg.tool_axis || [0, 0, 1];
       const a1 = activeSeg.tool_axis || a0;
       const ax = lerp(a0[0], a1[0], t);
@@ -6412,12 +6526,6 @@ export class ClearNCVisualizer {
 
       const isCurrent = i === fullCount && fullCount < total;
       const tEnd = isCurrent ? frac : 1;
-      const p0 = projectPart(s.from[0], s.from[1], s.from[2]);
-      const p1 = projectPart(
-        lerp(s.from[0], s.to[0], tEnd),
-        lerp(s.from[1], s.to[1], tEnd),
-        lerp(s.from[2], s.to[2], tEnd)
-      );
 
       const isSimul5x = s.op_kind === 'sampled_5axis' || (
         s.from_tool_axis && s.tool_axis &&
@@ -6451,8 +6559,11 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.55;
         ctx.setLineDash([]);
       }
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
+      if (s.from_dia != null) {
+        strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, tEnd);
+      } else {
+        strokeMillSegment(ctx, projectPart, s, tEnd);
+      }
       ctx.stroke();
     }
     ctx.restore();
@@ -6824,11 +6935,7 @@ export class ClearNCVisualizer {
     let toolPos = [cx, cy, zMax + 25];
     if (activeSeg) {
       const t = fullCount < total ? frac : 1;
-      toolPos = [
-        lerp(activeSeg.from[0], activeSeg.to[0], t),
-        lerp(activeSeg.from[1], activeSeg.to[1], t),
-        lerp(activeSeg.from[2], activeSeg.to[2], t),
-      ];
+      toolPos = evalMillSegmentPoint(activeSeg, t);
     }
 
     this._updateHud(setup, activeSeg, toolPos, total);
@@ -7036,8 +7143,19 @@ export class ClearNCVisualizer {
     }
 
     // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons!)
+    // For multi-stage workholding (clamp_swap M00 checkpoints), softly dim prior-stage
+    // toolpaths once the active fixture has moved past the swap so current-stage paths
+    // clearly stand out around the active clamps.
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const millRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    let activeStageStartSeg = 0;
+    const stageScanLimit = Math.min(total, fxCount + 1);
+    for (let i = 0; i < stageScanLimit; i++) {
+      const s = segs[i];
+      if (s.kind === 'pause' && (s.op_kind === 'clamp_swap' || s.checkpoint?.kind === 'clamp_swap')) {
+        activeStageStartSeg = i + 1;
+      }
+    }
     ctx.save();
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
@@ -7047,14 +7165,17 @@ export class ClearNCVisualizer {
 
       const isCurrent = i === fullCount && fullCount < total;
       const tEnd = isCurrent ? frac : 1;
-      const p0 = project(s.from[0], s.from[1], s.from[2]);
-      const p1 = project(
-        lerp(s.from[0], s.to[0], tEnd),
-        lerp(s.from[1], s.to[1], tEnd),
-        lerp(s.from[2], s.to[2], tEnd)
-      );
+      const isPriorStage = activeStageStartSeg > 0 && i < activeStageStartSeg;
 
-      ctx.globalAlpha = (!s.collision && millRefFocusDim) ? 0.18 : 1.0;
+      if (s.collision) {
+        ctx.globalAlpha = 1.0;
+      } else if (millRefFocusDim) {
+        ctx.globalAlpha = 0.18;
+      } else if (isPriorStage) {
+        ctx.globalAlpha = s.kind === 'rapid' ? 0.12 : 0.22;
+      } else {
+        ctx.globalAlpha = 1.0;
+      }
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
@@ -7077,8 +7198,7 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 1.5;
         ctx.setLineDash([]);
       }
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
+      const p1 = strokeMillSegment(ctx, project, s, tEnd);
       ctx.stroke();
 
       if (s.kind === 'probe') {
