@@ -1645,8 +1645,56 @@ pub fn plan_face_mill_stages(
             }
         }
 
-        // Convert raw segments into open-air-entering / smoothly linked passes (ZERO axial plunge into steel!)
-        for (y, xa, xb) in raw_segs {
+        // Cluster raw segments by contiguous X-region so multi-patch stages (e.g. Stage B
+        // with left/center/right patches around clamps) zigzag-link smoothly across adjacent
+        // Y rows instead of retracting and feeding from ±Y open air on every single row.
+        let mut ordered_segs: Vec<(f64, f64, f64)> = Vec::with_capacity(raw_segs.len());
+        let mut used = vec![false; raw_segs.len()];
+        for start_idx in 0..raw_segs.len() {
+            if used[start_idx] {
+                continue;
+            }
+            let mut cur_idx = start_idx;
+            used[cur_idx] = true;
+            ordered_segs.push(raw_segs[cur_idx]);
+            loop {
+                let (cy, cxa, cxb) = raw_segs[cur_idx];
+                let mut best: Option<(usize, f64)> = None;
+                for j in 0..raw_segs.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    let (ny, nxa, nxb) = raw_segs[j];
+                    let dy = (ny - cy).abs();
+                    if dy <= 1e-3 || dy > ae_each * 1.45 {
+                        continue;
+                    }
+                    // Prefer segments in the same X-region whose nearest endpoint can link directly
+                    let d_end = (cxb - nxb)
+                        .abs()
+                        .min((cxb - nxa).abs())
+                        .min((cxa - nxa).abs())
+                        .min((cxa - nxb).abs());
+                    let x_overlap = cxb.min(nxb) - cxa.max(nxa);
+                    if d_end <= tdia * 1.25 || x_overlap > 1.0 {
+                        let score = d_end + dy * 0.1;
+                        if best.is_none_or(|(_, bs)| score < bs) {
+                            best = Some((j, score));
+                        }
+                    }
+                }
+                if let Some((next_idx, _)) = best {
+                    used[next_idx] = true;
+                    ordered_segs.push(raw_segs[next_idx]);
+                    cur_idx = next_idx;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Convert ordered segments into open-air-entering / smoothly linked passes (ZERO axial plunge into steel!)
+        for (y, xa, xb) in ordered_segs {
             let left_in_air = xa + tr <= -half_x - 0.5;
             let right_in_air = xb - tr >= half_x + 0.5;
             let y_in_air = (y - tr >= half_y + 0.5) || (y + tr <= -half_y - 0.5);
@@ -1690,6 +1738,7 @@ pub fn plan_face_mill_stages(
                 }
             }
 
+            let mut split_second_half: Option<FaceMillPassSeg> = None;
             let seg = if let Some(ls) = linked_seg {
                 ls
             } else if left_in_air || y_in_air {
@@ -1738,7 +1787,9 @@ pub fn plan_face_mill_stages(
                         starts_in_air: true,
                     }
                 } else {
-                    // Search interior X coordinates along `[xa, xb]` for a clear ±Y open-air entry corridor
+                    // Search interior X coordinates along `[xa, xb]` for a clear ±Y open-air entry corridor.
+                    // Split into two non-overlapping halves (`ex -> xa` then rapid back to cleared `ex -> xb`)
+                    // so we NEVER double-back and re-cut `[ex, xa]` twice!
                     let mut interior_chosen = None;
                     let y_order = if (y_pos_air - y).abs() <= (y_neg_air - y).abs() {
                         [y_pos_air, y_neg_air]
@@ -1750,8 +1801,9 @@ pub fn plan_face_mill_stages(
                             let ex = xa + (xb - xa) * frac;
                             if segment_clear_of_stage(ex, ey, ex, y, stage, tool, to_z, cfg.clamp_clearance_mm)
                                 && segment_clear_of_stage(ex, y, xa, y, stage, tool, to_z, cfg.clamp_clearance_mm)
+                                && segment_clear_of_stage(ex, y, xb, y, stage, tool, to_z, cfg.clamp_clearance_mm)
                             {
-                                interior_chosen = Some((xa, xb, ex, ey));
+                                interior_chosen = Some((ex, ey));
                                 break;
                             }
                         }
@@ -1759,14 +1811,38 @@ pub fn plan_face_mill_stages(
                             break;
                         }
                     }
-                    if let Some((xs, xe, ex, ey)) = interior_chosen {
-                        FaceMillPassSeg {
-                            y,
-                            x_start: xs,
-                            x_end: xe,
-                            entry_xy: Some((ex, ey)),
-                            link_from_prev: false,
-                            starts_in_air: true,
+                    if let Some((ex, ey)) = interior_chosen {
+                        if (ex - xa).abs() > 1.0 && (xb - ex).abs() > 1.0 {
+                            split_second_half = Some(FaceMillPassSeg {
+                                y,
+                                x_start: ex,
+                                x_end: xb,
+                                entry_xy: None,
+                                link_from_prev: false,
+                                starts_in_air: true,
+                            });
+                            FaceMillPassSeg {
+                                y,
+                                x_start: ex,
+                                x_end: xa,
+                                entry_xy: Some((ex, ey)),
+                                link_from_prev: false,
+                                starts_in_air: true,
+                            }
+                        } else {
+                            let (xs, xe) = if (ex - xa).abs() <= (xb - ex).abs() {
+                                (xa, xb)
+                            } else {
+                                (xb, xa)
+                            };
+                            FaceMillPassSeg {
+                                y,
+                                x_start: xs,
+                                x_end: xe,
+                                entry_xy: Some((ex, ey)),
+                                link_from_prev: false,
+                                starts_in_air: true,
+                            }
                         }
                     } else {
                         FaceMillPassSeg {
@@ -1783,6 +1859,9 @@ pub fn plan_face_mill_stages(
 
             mark_swept(&mut covered, &mut cell_stage, s_idx, y, xa, xb);
             passes_out.push(seg);
+            if let Some(second) = split_second_half {
+                passes_out.push(second);
+            }
         }
 
         stage_passes.push(passes_out);

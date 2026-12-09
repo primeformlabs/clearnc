@@ -2817,16 +2817,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         }
                                         let (start_x, start_y) = seg.entry_xy.unwrap_or((seg.x_start, seg.y));
                                         moves.push(Move { kind: "rapid".into(), x: Some(start_x), y: Some(start_y), ..base.clone() });
-                                        let approach_z = if seg.starts_in_air {
-                                            (z_next + clearance_z).min(retract_z)
+                                        let (approach_z, drop_feed) = if seg.starts_in_air {
+                                            // Cutter is strictly over open air (or already-cleared cut):
+                                            // rapid down to z_next + 1.0mm and short-feed to depth at entry_feed.
+                                            ((z_next + 1.0).min(z_next + clearance_z).min(retract_z), entry_feed)
                                         } else {
-                                            (z_cur + clearance_z).min(retract_z)
+                                            ((z_cur + clearance_z).min(retract_z), plunge_feed)
                                         };
                                         moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
                                         moves.push(Move {
                                             kind: "linear".into(),
                                             z: Some(z_next),
-                                            feed: Some(plunge_feed),
+                                            feed: Some(drop_feed),
                                             feed_mode: Some("mm_min".into()),
                                             ..base.clone()
                                         });
@@ -3609,6 +3611,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         Vec::new()
                                     };
                                     let mut z_cur = z_top;
+                                    let mut first_z_level = true;
                                     while z_cur > target_bot + 1e-6 {
                                         let z_next = (z_cur - step_down).max(target_bot);
                                         if let Some(ref clip) = op2_stock_clip {
@@ -3618,7 +3621,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             }
                                         }
                                         let entry_z_top = z_cur.max(deepest_emitted_cut_z);
-                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        let level_retract_z = if first_z_level { retract_z } else { safe_link_z };
+                                        first_z_level = false;
+                                        moves.push(Move { kind: "rapid".into(), z: Some(level_retract_z), ..base.clone() });
                                         if let Some(ref ts) = troch_slot {
                                             // Center-out trochoidal peeling for narrow work-hardening slots:
                                             // never exceeds min(step_over, 25% D) radial engagement.
@@ -3859,26 +3864,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                         }
                                                     }
                                                 }
-                                                // Along the floor from `p` to the ring's start, or to
-                                                // its point nearest `p` where the start is much further,
-                                                // when that keeps clear of the walls.
+                                                // Always step to the nearest point on the next concentric ring
+                                                // instead of traversing diagonally across the pocket to ring.start.
                                                 let reach = |p: (f64, f64)| {
                                                     let near = ring.starting_nearest(p);
                                                     let far = |q: (f64, f64)| {
                                                         (q.0 - p.0).hypot(q.1 - p.1)
                                                     };
+                                                    let prefer_orig = far(ring.start) <= far(near.start) + 0.5;
                                                     let Some(w) = wall else {
-                                                        if far(ring.start)
-                                                            <= far(near.start) + 1.5 * step_over_mm
-                                                        {
-                                                            return Some(ring.clone());
-                                                        }
-                                                        return Some(near);
+                                                        return Some(if prefer_orig { ring.clone() } else { near });
                                                     };
-                                                    if far(ring.start)
-                                                        <= far(near.start) + 2.0 * step_over_mm
-                                                        && link_keeps_clear(p, ring.start, w, keep)
-                                                    {
+                                                    if prefer_orig && link_keeps_clear(p, ring.start, w, keep) {
                                                         return Some(ring.clone());
                                                     }
                                                     link_keeps_clear(p, near.start, w, keep)
@@ -3899,7 +3896,40 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                     if at.is_some() {
                                                         moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
                                                     }
-                                                    if let Some(((cx, cy), hr)) = helix(ring, entry_z_top, z_next) {
+                                                    // If a pre-drilled pilot hole wider than the cutter covers
+                                                    // entry_z_top..z_next inside this pocket, drop directly down
+                                                    // the open pilot instead of burning solid-stock helical turns!
+                                                    let open_pilot_xy = drilled_pilots
+                                                        .iter()
+                                                        .filter(|&&(px, py, pdia, pz_top, pz_bot)| {
+                                                            pdia >= tdia + 0.1
+                                                                && pz_top >= entry_z_top - 0.1
+                                                                && pz_bot <= z_next + 0.1
+                                                                && point_wall_clearance((px, py), None)
+                                                                    .is_some_and(|c| c >= keep - 0.05)
+                                                        })
+                                                        .max_by(|a, b| a.2.total_cmp(&b.2))
+                                                        .map(|&(px, py, pdia, _, _)| (px, py, pdia));
+                                                    if let Some((px, py, pdia)) = open_pilot_xy {
+                                                        entered_helix_r = pdia * 0.5;
+                                                        moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
+                                                        moves.push(Move {
+                                                            kind: "rapid".into(),
+                                                            z: Some(crate::cycle_opt::live_z_approach(entry_z_top, z_top, clearance_z, retract_z)),
+                                                            ..base.clone()
+                                                        });
+                                                        moves.push(Move {
+                                                            kind: "linear".into(),
+                                                            z: Some(z_next),
+                                                            feed: Some(plunge_feed),
+                                                            feed_mode: Some("mm_min".into()),
+                                                            ..base.clone()
+                                                        });
+                                                        path = reach((px, py));
+                                                        if path.is_none() {
+                                                            moves.push(Move { kind: "rapid".into(), z: Some(safe_link_z), ..base.clone() });
+                                                        }
+                                                    } else if let Some(((cx, cy), hr)) = helix(ring, entry_z_top, z_next) {
                                                         entered_helix_r = hr;
                                                         emit_helix_entry(
                                                             &mut moves,
@@ -4040,7 +4070,12 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 );
                                             }
                                         }
-                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        let end_z = if z_next > target_bot + 1e-6 {
+                                            safe_link_z
+                                        } else {
+                                            retract_z
+                                        };
+                                        moves.push(Move { kind: "rapid".into(), z: Some(end_z), ..base.clone() });
                                         deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
                                         z_cur = z_next;
                                     }
@@ -9383,10 +9418,69 @@ pub(crate) fn build_concentric_pocket_paths(
         .into_iter()
         .map(|ins| contour_paths(cont, -ins, transform, true, cut_dir))
         .collect();
-    if levels.iter().all(|ls| ls.len() <= 1) {
-        return levels.into_iter().flatten().collect();
+    let mut ordered = if levels.iter().all(|ls| ls.len() <= 1) {
+        levels.into_iter().flatten().collect::<Vec<_>>()
+    } else {
+        nested_cutting_order(levels)
+    };
+    // Collapse degenerate 0-width hairpin inner offset rings (e.g. narrow slot centerlines)
+    // into a single one-way centerline pass so the cutter does not backtrack 100% through air.
+    let n_rings = ordered.len();
+    for (idx, ring) in ordered.iter_mut().enumerate() {
+        let is_inner_or_degenerate_only = idx + 1 < n_rings || max_half < 0.08;
+        if is_inner_or_degenerate_only {
+            if let Some(collapsed) = collapse_degenerate_centerline_ring(ring) {
+                *ring = collapsed;
+            }
+        }
     }
-    nested_cutting_order(levels)
+    ordered
+}
+
+/// If a closed pocket offset ring has collapsed to a 0-width hairpin (all outline vertices
+/// lie within `<= 0.08 mm` of the axis between its two farthest endpoints), collapse it to a
+/// single one-way straight pass so we never re-cut 100% air on the return leg.
+fn collapse_degenerate_centerline_ring(ring: &ContourPath2D) -> Option<ContourPath2D> {
+    if ring.segs.len() < 2 {
+        return None;
+    }
+    let pts = ring.outline();
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut best_a = pts[0];
+    let mut best_b = pts[0];
+    let mut best_d2 = 0.0f64;
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            let dx = pts[j].0 - pts[i].0;
+            let dy = pts[j].1 - pts[i].1;
+            let d2 = dx * dx + dy * dy;
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best_a = pts[i];
+                best_b = pts[j];
+            }
+        }
+    }
+    let span = best_d2.sqrt();
+    if span < 0.5 {
+        return None;
+    }
+    let ux = (best_b.0 - best_a.0) / span;
+    let uy = (best_b.1 - best_a.1) / span;
+    let max_perp = pts
+        .iter()
+        .map(|&(px, py)| ((px - best_a.0) * (-uy) + (py - best_a.1) * ux).abs())
+        .fold(0.0f64, f64::max);
+    if max_perp <= 0.08 {
+        Some(ContourPath2D {
+            start: best_a,
+            segs: vec![PathSeg2D::Line { to: best_b }],
+        })
+    } else {
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -10550,6 +10644,11 @@ fn outer_stock_rough_passes(
             offs.reverse();
 
             let mut out = Vec::new();
+            // Group corner-only peeling arcs by corner (NE, SE, SW, NW) so all radial corner
+            // passes finish consecutively at one corner instead of rapiding 650mm across the
+            // plate between every 5mm corner arc.
+            let mut corner_groups: [Vec<ContourPath2D>; 4] = Default::default();
+            let mut full_rings: Vec<ContourPath2D> = Vec::new();
             for off in offs {
                 let extra_lw = off - tr;
                 // When ALL FOUR straight walls of this offset ring sit completely outside the raw
@@ -10574,11 +10673,17 @@ fn outer_stock_rough_passes(
                         transform,
                         cut_dir,
                     );
-                    out.extend(clips);
+                    for (ci, path) in clips {
+                        corner_groups[ci].push(path);
+                    }
                 } else {
-                    out.extend(contour_paths(cont, off, transform, false, cut_dir));
+                    full_rings.extend(contour_paths(cont, off, transform, false, cut_dir));
                 }
             }
+            for grp in corner_groups {
+                out.extend(grp);
+            }
+            out.extend(full_rings);
             return out;
         }
     }
@@ -10602,7 +10707,7 @@ fn rect_corner_clip_paths(
     sy: f64,
     transform: &Transform2D,
     cut_dir: &str,
-) -> Vec<ContourPath2D> {
+) -> Vec<(usize, ContourPath2D)> {
     let r_path = cr + off;
     if r_path <= 0.5 {
         return Vec::new();
@@ -10633,9 +10738,9 @@ fn rect_corner_clip_paths(
 
     let mut out = Vec::new();
     let samples = 180usize;
-    for (acx, acy, a_lo, a_hi) in corners {
-        // Check whether this corner arc actually engages raw stock at all
-        let mut touches_stock = false;
+    for (ci, (acx, acy, a_lo, a_hi)) in corners.into_iter().enumerate() {
+        // Check whether this corner arc has meaningful radial engagement (>= 0.30 mm) into stock
+        let mut max_engage = 0.0f64;
         let mut first_in: Option<usize> = None;
         let mut last_in: Option<usize> = None;
         for s in 0..=samples {
@@ -10643,8 +10748,9 @@ fn rect_corner_clip_paths(
             let px = acx + r_path * a.cos();
             let py = acy + r_path * a.sin();
             let d = dist_to_stock(px, py);
-            if d < tr - 0.05 {
-                touches_stock = true;
+            let eng = (tr - d).max(0.0);
+            if eng > max_engage {
+                max_engage = eng;
             }
             if d <= tr + air_pad {
                 if first_in.is_none() {
@@ -10653,7 +10759,7 @@ fn rect_corner_clip_paths(
                 last_in = Some(s);
             }
         }
-        if !touches_stock {
+        if max_engage < 0.30 {
             continue;
         }
         let (Some(s0), Some(s1)) = (first_in, last_in) else {
@@ -10676,14 +10782,17 @@ fn rect_corner_clip_paths(
         let p_start = transform.apply_xy(acx + r_path * a_start.cos(), acy + r_path * a_start.sin());
         let p_end = transform.apply_xy(acx + r_path * a_end.cos(), acy + r_path * a_end.sin());
         let p_ctr = transform.apply_xy(acx, acy);
-        out.push(ContourPath2D {
-            start: p_start,
-            segs: vec![PathSeg2D::Arc {
-                to: p_end,
-                center: p_ctr,
-                ccw,
-            }],
-        });
+        out.push((
+            ci,
+            ContourPath2D {
+                start: p_start,
+                segs: vec![PathSeg2D::Arc {
+                    to: p_end,
+                    center: p_ctr,
+                    ccw,
+                }],
+            },
+        ));
     }
     out
 }
@@ -12199,16 +12308,24 @@ fn try_compile_multistage_split_pocket(
                     }
                 };
 
+            let safe_slot_link_z = (z_top + clearance_z).min(retract_z);
             let mut z_cur = z_top;
+            let mut first_slot_z = true;
             while z_cur > target_bot + 1e-6 {
                 let z_next = (z_cur - step_down).max(target_bot);
                 let entry_z_top = z_cur.max(*deepest_emitted_cut_z);
                 let z_cap = (entry_z_top + clearance_z).min(retract_z);
 
-                for seg in segs {
+                for (seg_idx, seg) in segs.iter().enumerate() {
+                    let ret_z = if first_slot_z || segs.len() > 1 || seg_idx > 0 {
+                        retract_z
+                    } else {
+                        safe_slot_link_z
+                    };
+                    first_slot_z = false;
                     moves.push(Move {
                         kind: "rapid".into(),
-                        z: Some(retract_z),
+                        z: Some(ret_z),
                         ..base.clone()
                     });
 
@@ -12239,7 +12356,9 @@ fn try_compile_multistage_split_pocket(
                         // 1. Clean helical or open-cavity entry at (s_entry, 0)
                         let entry_c = to_world(s_entry, 0.0);
                         let mut opened_r = 0.0f64;
-                        if use_helix && req_helix_r > 0.2 {
+                        let direct_open_entry = seg.entry_in_cleared
+                            || pilot_dia.is_some_and(|d| d >= tdia + 0.1);
+                        if !direct_open_entry && use_helix && req_helix_r > 0.2 {
                             let hr = if let Some(pdia) = pilot_dia.filter(|&d| d >= tdia + 0.5) {
                                 let inside_p = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
                                 if inside_p > 0.2 {
@@ -12250,6 +12369,11 @@ fn try_compile_multistage_split_pocket(
                             } else {
                                 req_helix_r.min(axis.r_peel - 0.05)
                             };
+                            let eff_ramp_deg = if pilot_dia.is_some_and(|d| d >= tdia * 0.70) {
+                                helix_ramp_deg.max(5.0).min(10.0)
+                            } else {
+                                helix_ramp_deg
+                            };
                             if hr > 0.2 {
                                 emit_helix_entry(
                                     moves,
@@ -12259,7 +12383,7 @@ fn try_compile_multistage_split_pocket(
                                     entry_z_top,
                                     z_next,
                                     clearance_z,
-                                    helix_ramp_deg,
+                                    eff_ramp_deg,
                                     plunge_feed,
                                 );
                                 opened_r = hr;
@@ -12453,16 +12577,23 @@ fn try_compile_multistage_split_pocket(
                             cur_pos = wp.end();
                         }
                     } else {
-                        // Ultra-narrow slot (tool diameter ≈ slot width): centerline cut + clipped wall pass
+                        // Ultra-narrow slot (tool diameter ≈ slot width): one-way centerline cut + clipped wall pass
                         let p0 = to_world(seg.s_start, 0.0);
                         let p1 = to_world(seg.s_end, 0.0);
-                        if !seg.entry_in_cleared {
+                        let wall_paths = build_clipped_wall_paths(seg);
+                        let prefer_end_at_p1 = wall_paths.first().is_none_or(|wp| {
+                            let wp_p0 = (wp.start.0 - p0.0).hypot(wp.start.1 - p0.1);
+                            let wp_p1 = (wp.start.0 - p1.0).hypot(wp.start.1 - p1.1);
+                            wp_p1 <= wp_p0
+                        });
+                        let entry_pos = if !seg.entry_in_cleared {
+                            let (p_enter, p_far) = if prefer_end_at_p1 { (p0, p1) } else { (p1, p0) };
                             if let EntryStrategy::Ramp { angle_deg } = *entry_strategy {
                                 emit_zigzag_ramp(
                                     moves,
                                     base,
-                                    p0,
-                                    p1,
+                                    p_enter,
+                                    p_far,
                                     entry_z_top,
                                     z_next,
                                     clearance_z,
@@ -12473,8 +12604,8 @@ fn try_compile_multistage_split_pocket(
                             } else {
                                 moves.push(Move {
                                     kind: "rapid".into(),
-                                    x: Some(p0.0),
-                                    y: Some(p0.1),
+                                    x: Some(p_enter.0),
+                                    y: Some(p_enter.1),
                                     ..base.clone()
                                 });
                                 moves.push(Move {
@@ -12495,6 +12626,7 @@ fn try_compile_multistage_split_pocket(
                                     ..base.clone()
                                 });
                             }
+                            p_enter
                         } else {
                             let pe = to_world(seg.entry_s, 0.0);
                             moves.push(Move {
@@ -12520,49 +12652,65 @@ fn try_compile_multistage_split_pocket(
                                 feed_mode: Some("mm_min".into()),
                                 ..base.clone()
                             });
+                            pe
+                        };
+                        let mut cur_pos = entry_pos;
+                        let d_to_p0 = (p0.0 - cur_pos.0).hypot(p0.1 - cur_pos.1);
+                        let d_to_p1 = (p1.0 - cur_pos.0).hypot(p1.1 - cur_pos.1);
+                        let mut emit_cl_to = |target: (f64, f64), cur: &mut (f64, f64)| {
+                            if (target.0 - cur.0).hypot(target.1 - cur.1) > 1e-3 {
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(target.0),
+                                    y: Some(target.1),
+                                    z: Some(z_next),
+                                    feed: Some(cut_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                *cur = target;
+                            }
+                        };
+                        if d_to_p0 <= 1e-3 {
+                            // Entered at s_start: single one-way centerline pass p0 -> p1 (no air backtrack)
+                            emit_cl_to(p1, &mut cur_pos);
+                        } else if d_to_p1 <= 1e-3 {
+                            // Entered at s_end: single one-way centerline pass p1 -> p0 (no air backtrack)
+                            emit_cl_to(p0, &mut cur_pos);
+                        } else if prefer_end_at_p1 {
+                            emit_cl_to(p0, &mut cur_pos);
+                            emit_cl_to(p1, &mut cur_pos);
+                        } else {
+                            emit_cl_to(p1, &mut cur_pos);
+                            emit_cl_to(p0, &mut cur_pos);
                         }
-                        let mut cur_pos = to_world(seg.entry_s, 0.0);
-                        if (p1.0 - cur_pos.0).hypot(p1.1 - cur_pos.1) > 1e-3 {
-                            moves.push(Move {
-                                kind: "linear".into(),
-                                x: Some(p1.0),
-                                y: Some(p1.1),
-                                z: Some(z_next),
-                                feed: Some(cut_feed),
-                                feed_mode: Some("mm_min".into()),
-                                ..base.clone()
-                            });
-                            cur_pos = p1;
-                        }
-                        if (p0.0 - cur_pos.0).hypot(p0.1 - cur_pos.1) > 1e-3 {
-                            moves.push(Move {
-                                kind: "linear".into(),
-                                x: Some(p0.0),
-                                y: Some(p0.1),
-                                z: Some(z_next),
-                                feed: Some(cut_feed),
-                                feed_mode: Some("mm_min".into()),
-                                ..base.clone()
-                            });
-                            cur_pos = p0;
-                        }
-                        for wp in build_clipped_wall_paths(seg) {
-                            emit_return(moves, cur_pos, wp.start, z_next, z_cap);
+                        for wp in wall_paths {
+                            let wp_aligned = if seg.has_neg_cap && seg.has_pos_cap {
+                                wp.starting_nearest(cur_pos)
+                            } else {
+                                wp
+                            };
+                            emit_return(moves, cur_pos, wp_aligned.start, z_next, z_cap);
                             emit_contour_path_moves_scaled(
                                 moves,
-                                &wp,
+                                &wp_aligned,
                                 z_next,
                                 cut_feed,
                                 concave_arc,
                                 base,
                             );
-                            cur_pos = wp.end();
+                            cur_pos = wp_aligned.end();
                         }
                     }
 
+                    let end_slot_z = if segs.len() == 1 && z_next > target_bot + 1e-6 {
+                        safe_slot_link_z
+                    } else {
+                        retract_z
+                    };
                     moves.push(Move {
                         kind: "rapid".into(),
-                        z: Some(retract_z),
+                        z: Some(end_slot_z),
                         ..base.clone()
                     });
                 }

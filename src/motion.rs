@@ -398,14 +398,6 @@ impl MotionPlan {
             let mut cur_feed = 300.0;
             let mut cur_rpm = 1000.0;
             for mv in &setup.moves {
-                if mv.kind == "tool_change" {
-                    total_s += tool_change_s;
-                    continue;
-                }
-                if mv.kind == "dwell" {
-                    total_s += mv.meta["seconds"].as_f64().unwrap_or(0.0).max(0.0);
-                    continue;
-                }
                 if mv.kind == "spindle" {
                     if let Some(rpm) = mv.spindle_rpm {
                         cur_rpm = rpm;
@@ -421,27 +413,17 @@ impl MotionPlan {
                         f
                     };
                 }
-                let nx = mv.dia.map(|d| d / 2.0).or(mv.x).unwrap_or(cx);
-                let ny = mv.y.unwrap_or(cy);
-                let nz = mv.z.unwrap_or(cz);
-                let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
-                match mv.kind.as_str() {
-                    "rapid" => total_s += (dist / rapid_mm_min.max(1.0)) * 60.0,
-                    "linear" | "arc_cw" | "arc_ccw" => total_s += (dist / cur_feed.max(1.0)) * 60.0,
-                    "probe" => total_s += (dist / 1500.0) * 60.0 + 0.5,
-                    "cycle_drill" | "cycle_peck" | "cycle_tap" => {
-                        let d = mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs();
-                        total_s += (2.0 * d / cur_feed.max(1.0)) * 60.0;
-                    }
-                    "cycle_thread" => {
-                        let passes = mv.meta["passes"].as_u64().unwrap_or(6) as f64;
-                        let len = mv.meta["length_mm"].as_f64().unwrap_or(20.0).abs();
-                        let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
-                        let tfeed = (cur_rpm * pitch).max(1.0);
-                        total_s += passes * ((len / tfeed) * 60.0 + 0.4);
-                    }
-                    _ => {}
-                }
+                let (dt, nx, ny, nz) = estimate_move_seconds(
+                    mv,
+                    cx,
+                    cy,
+                    cz,
+                    cur_feed,
+                    cur_rpm,
+                    rapid_mm_min,
+                    tool_change_s,
+                );
+                total_s += dt;
                 cx = nx;
                 cy = ny;
                 cz = nz;
@@ -449,6 +431,192 @@ impl MotionPlan {
         }
         (total_s * 100.0).round() / 100.0
     }
+}
+
+/// True circular / helical arc length for an `arc_cw` / `arc_ccw` move from `(cx, cy, cz)`
+/// to `(nx, ny, nz)`, properly handling full 360° circles & helices where start XY == end XY.
+pub fn estimate_arc_length_mm(mv: &Move, cx: f64, cy: f64, cz: f64, nx: f64, ny: f64, nz: f64) -> f64 {
+    let chord_3d = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+    let cw = mv.kind == "arc_cw";
+
+    // Lathe XZ plane arc (cx/nx = radius, cz/nz = Z)
+    if mv.dia.is_some() {
+        if let Some(r_raw) = mv.r {
+            let r_abs = r_raw.abs();
+            let chord_2d = (nx - cx).hypot(nz - cz);
+            if r_abs > 1e-6 && chord_2d > 1e-6 {
+                let half = (chord_2d * 0.5).min(r_abs);
+                let minor = 2.0 * (half / r_abs).asin();
+                let theta = if r_raw < 0.0 { std::f64::consts::TAU - minor } else { minor };
+                return r_abs * theta;
+            }
+        }
+        return chord_3d;
+    }
+
+    // Mill XY / helical arc via I/J incremental center offset
+    if mv.i.is_some() || mv.j.is_some() {
+        let iv = mv.i.unwrap_or(0.0);
+        let jv = mv.j.unwrap_or(0.0);
+        let rad = iv.hypot(jv);
+        if rad > 1e-6 {
+            let acx = cx + iv;
+            let acy = cy + jv;
+            let same_xy = (nx - cx).hypot(ny - cy) < 1e-4;
+            let sweep = if same_xy {
+                std::f64::consts::TAU
+            } else {
+                let a0 = (cy - acy).atan2(cx - acx);
+                let a1 = (ny - acy).atan2(nx - acx);
+                let mut d = a1 - a0;
+                if cw {
+                    while d >= -1e-6 {
+                        d -= std::f64::consts::TAU;
+                    }
+                } else {
+                    while d <= 1e-6 {
+                        d += std::f64::consts::TAU;
+                    }
+                }
+                d.abs()
+            };
+            return (rad * sweep).hypot(nz - cz);
+        }
+    }
+
+    // Mill XY / helical arc via R radius
+    if let Some(r_raw) = mv.r {
+        let r_abs = r_raw.abs();
+        let chord_xy = (nx - cx).hypot(ny - cy);
+        if r_abs > 1e-6 && chord_xy > 1e-6 {
+            let half = (chord_xy * 0.5).min(r_abs);
+            let minor = 2.0 * (half / r_abs).asin();
+            let theta = if r_raw < 0.0 { std::f64::consts::TAU - minor } else { minor };
+            return (r_abs * theta).hypot(nz - cz);
+        }
+    }
+
+    // 5-axis / tilted-plane 3D arc via meta["arc_center"]
+    if let Some(arr) = mv.meta.get("arc_center").and_then(|v| v.as_array()) {
+        if arr.len() == 3 {
+            if let (Some(ax), Some(ay), Some(az)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64()) {
+                let r0 = [cx - ax, cy - ay, cz - az];
+                let r1 = [nx - ax, ny - ay, nz - az];
+                let l0 = (r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]).sqrt();
+                let l1 = (r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]).sqrt();
+                if l0 > 1e-6 && l1 > 1e-6 {
+                    let same_pt = chord_3d < 1e-4;
+                    let theta = if same_pt {
+                        std::f64::consts::TAU
+                    } else {
+                        let dot = ((r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2]) / (l0 * l1)).clamp(-1.0, 1.0);
+                        dot.acos()
+                    };
+                    return l0 * theta;
+                }
+            }
+        }
+    }
+
+    chord_3d
+}
+
+/// Estimate execution time (seconds) and resulting `(next_x, next_y, next_z)` for a single `Move`.
+/// Shared by `MotionPlan::estimate_cycle_seconds` and `process_health::estimate_op_cycle_times`.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_move_seconds(
+    mv: &Move,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    cur_feed: f64,
+    cur_rpm: f64,
+    rapid_mm_min: f64,
+    tool_change_s: f64,
+) -> (f64, f64, f64, f64) {
+    if mv.kind == "tool_change" {
+        return (tool_change_s, cx, cy, cz);
+    }
+    if mv.kind == "dwell" {
+        let secs = mv.meta["seconds"].as_f64().unwrap_or(0.0).max(0.0);
+        return (secs, cx, cy, cz);
+    }
+    let nx = mv.dia.map(|d| d / 2.0).or(mv.x).unwrap_or(cx);
+    let ny = mv.y.unwrap_or(cy);
+    let nz = mv.z.unwrap_or(cz);
+    let feed = cur_feed.max(1.0);
+    let rapid = rapid_mm_min.max(1.0);
+
+    let (dt, out_z) = match mv.kind.as_str() {
+        "rapid" => {
+            let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+            ((dist / rapid) * 60.0, nz)
+        }
+        "linear" => {
+            let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+            ((dist / feed) * 60.0, nz)
+        }
+        "arc_cw" | "arc_ccw" => {
+            let arc_len = estimate_arc_length_mm(mv, cx, cy, cz, nx, ny, nz);
+            ((arc_len / feed) * 60.0, nz)
+        }
+        "probe" => {
+            let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
+            ((dist / 1500.0) * 60.0 + 0.5, nz)
+        }
+        "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+            let xy_rapid = (nx - cx).hypot(ny - cy);
+            let r_plane = mv.meta["r_plane_mm"].as_f64();
+            let z_bot = mv.meta["z_bottom_mm"].as_f64().or(mv.z);
+            let cut_depth = match (r_plane, z_bot) {
+                (Some(rp), Some(zb)) => (rp - zb).abs(),
+                _ => mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs(),
+            };
+            let return_z = if mv.meta["return_plane"].as_str() == Some("G99") {
+                r_plane.unwrap_or(cz)
+            } else {
+                mv.meta["retract_z_mm"].as_f64().or(r_plane).unwrap_or(cz)
+            };
+            let z_pre_rapid = r_plane.map(|rp| (cz - rp).abs()).unwrap_or(0.0);
+            let retract_dist = z_bot.map(|zb| (return_z - zb).abs()).unwrap_or(cut_depth);
+
+            let cycle_s = if mv.kind == "cycle_tap" {
+                // Rigid/floating tap feeds down AND reverses out at cutting feedrate
+                let extra_ret = (return_z - r_plane.unwrap_or(return_z)).abs();
+                ((xy_rapid + z_pre_rapid + extra_ret) / rapid) * 60.0 + (2.0 * cut_depth / feed) * 60.0
+            } else if mv.kind == "cycle_peck" {
+                let peck = mv.meta["peck_mm"].as_f64().unwrap_or(0.0);
+                let is_chip_break = mv.meta["cycle_code"].as_str() == Some("G73")
+                    || mv.meta["peck_mode"].as_str() == Some("chip_break");
+                let mut peck_rapid_mm = retract_dist;
+                if peck > 0.1 && cut_depth > peck + 1e-4 {
+                    let n_pecks = (cut_depth / peck).ceil() as usize;
+                    if is_chip_break {
+                        peck_rapid_mm += (n_pecks.saturating_sub(1) as f64) * 2.0;
+                    } else {
+                        for k in 1..n_pecks {
+                            let d_k = (k as f64) * peck;
+                            peck_rapid_mm += 2.0 * d_k;
+                        }
+                    }
+                }
+                ((xy_rapid + z_pre_rapid + peck_rapid_mm) / rapid) * 60.0 + (cut_depth / feed) * 60.0
+            } else {
+                // G81: feed R -> Z_bottom, rapid retract Z_bottom -> return_z
+                ((xy_rapid + z_pre_rapid + retract_dist) / rapid) * 60.0 + (cut_depth / feed) * 60.0
+            };
+            (cycle_s, return_z)
+        }
+        "cycle_thread" => {
+            let passes = mv.meta["passes"].as_u64().unwrap_or(6) as f64;
+            let len = mv.meta["length_mm"].as_f64().unwrap_or(20.0).abs();
+            let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
+            let tfeed = (cur_rpm * pitch).max(1.0);
+            (passes * ((len / tfeed) * 60.0 + 0.4), nz)
+        }
+        _ => (0.0, nz),
+    };
+    (dt, nx, ny, out_z)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

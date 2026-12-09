@@ -2259,17 +2259,13 @@ fn estimate_op_cycle_times(
         let mut cur_feed = 300.0;
         let mut cur_rpm = 1000.0;
         for mv in &setup.moves {
-            let mut dt = 0.0;
-            if mv.kind == "tool_change" {
-                dt = tool_change_s;
-            } else if mv.kind == "dwell" {
-                dt = mv.meta["seconds"].as_f64().unwrap_or(0.0).max(0.0);
-            } else if mv.kind == "spindle" {
+            let dt = if mv.kind == "spindle" {
                 if let Some(rpm) = mv.spindle_rpm {
                     cur_rpm = rpm;
                 } else if mv.surface_speed_m_min.is_some() {
                     cur_rpm = mv.max_rpm.unwrap_or(2500.0).min(1200.0);
                 }
+                0.0
             } else {
                 if let Some(f) = mv.feed {
                     cur_feed = if mv.feed_mode.as_deref() == Some("mm_rev") {
@@ -2278,31 +2274,21 @@ fn estimate_op_cycle_times(
                         f
                     };
                 }
-                let nx = mv.dia.map(|d| d / 2.0).or(mv.x).unwrap_or(cx);
-                let ny = mv.y.unwrap_or(cy);
-                let nz = mv.z.unwrap_or(cz);
-                let dist = ((nx - cx).powi(2) + (ny - cy).powi(2) + (nz - cz).powi(2)).sqrt();
-                match mv.kind.as_str() {
-                    "rapid" => dt = (dist / rapid_mm_min.max(1.0)) * 60.0,
-                    "linear" | "arc_cw" | "arc_ccw" => dt = (dist / cur_feed.max(1.0)) * 60.0,
-                    "probe" => dt = (dist / 1500.0) * 60.0 + 0.5,
-                    "cycle_drill" | "cycle_peck" | "cycle_tap" => {
-                        let d = mv.meta["depth_mm"].as_f64().unwrap_or(10.0).abs();
-                        dt = (2.0 * d / cur_feed.max(1.0)) * 60.0;
-                    }
-                    "cycle_thread" => {
-                        let passes = mv.meta["passes"].as_u64().unwrap_or(6) as f64;
-                        let len = mv.meta["length_mm"].as_f64().unwrap_or(20.0).abs();
-                        let pitch = mv.meta["pitch_mm"].as_f64().unwrap_or(1.5);
-                        let tfeed = (cur_rpm * pitch).max(1.0);
-                        dt = passes * ((len / tfeed) * 60.0 + 0.4);
-                    }
-                    _ => {}
-                }
+                let (step_s, nx, ny, nz) = crate::motion::estimate_move_seconds(
+                    mv,
+                    cx,
+                    cy,
+                    cz,
+                    cur_feed,
+                    cur_rpm,
+                    rapid_mm_min,
+                    tool_change_s,
+                );
                 cx = nx;
                 cy = ny;
                 cz = nz;
-            }
+                step_s
+            };
 
             if dt > 0.0 && !mv.op_kind.is_empty() {
                 if mv.source_line > 0 {
