@@ -165,24 +165,31 @@ pub fn apply_milling_auto_params(
                     op.fields.contains_key("z_bottom") || op.fields.contains_key("depth");
                 let has_from_z = op.fields.contains_key("from_z");
 
-                let is_hole_op = matches!(
-                    kind.as_str(),
-                    "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill"
-                );
+                let is_orbital_csk = kind == "countersink"
+                    && tool.is_some_and(|t| crate::validator::is_orbital_countersink_op(op, t));
+                let is_helical_bore =
+                    tool.is_some_and(|t| crate::validator::is_helical_bore_op(op, t));
+                let is_hole_op = !is_orbital_csk
+                    && !is_helical_bore
+                    && matches!(
+                        kind.as_str(),
+                        "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill"
+                    );
                 let is_pitch_locked = kind == "tap";
-                let uses_step_down = matches!(
-                    kind.as_str(),
-                    "face_mill"
-                        | "pocket"
-                        | "rest_pocket"
-                        | "profile_inside"
-                        | "profile_outside"
-                        | "slot"
-                        | "keyway"
-                        | "level_rough"
-                        | "mill_flat"
-                        | "polygon"
-                );
+                let uses_step_down = is_helical_bore
+                    || matches!(
+                        kind.as_str(),
+                        "face_mill"
+                            | "pocket"
+                            | "rest_pocket"
+                            | "profile_inside"
+                            | "profile_outside"
+                            | "slot"
+                            | "keyway"
+                            | "level_rough"
+                            | "mill_flat"
+                            | "polygon"
+                    );
 
                 let wants_auto_secondary = if is_pitch_locked {
                     !has_speed
@@ -2540,6 +2547,7 @@ fn is_auto_milling_op(
             | "countersink"
             | "ream"
             | "bore"
+            | "circle_mill"
             | "tap"
             | "cross_drill"
             | "axial_drill"

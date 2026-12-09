@@ -1167,6 +1167,9 @@ fn op_top_z(op: &ExpandedOp) -> f64 {
     match op.kind.as_str() {
         "face_mill" => eval_mm(op.fields.get("from_z")).unwrap_or(1.0),
         "edge_break" => eval_mm(op.fields.get("z_face")).unwrap_or(0.0),
+        "countersink" => eval_mm(op.fields.get("z_top"))
+            .or_else(|| eval_mm(op.fields.get("z_face")))
+            .unwrap_or(0.0),
         _ => eval_mm(op.fields.get("z_top")).unwrap_or(0.0),
     }
 }
@@ -1180,7 +1183,31 @@ fn op_bottom_z(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
             let tip_off = eval_mm(op.fields.get("tip_offset")).unwrap_or(0.5);
             zf - (sz + tip_off)
         }
-        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+        "countersink" => {
+            if let Some(g) = crate::validator::resolve_orbital_countersink_geom(op, tool, None, "") {
+                return g.z_bottom;
+            }
+            let zt = op_top_z(op);
+            if let Some(zb) = eval_mm(op.fields.get("z_bottom")) {
+                zb
+            } else {
+                let dep = eval_mm(op.fields.get("depth")).unwrap_or(5.0);
+                zt - dep
+            }
+        }
+        "bore" | "circle_mill" => {
+            if let Some(bg) = crate::validator::resolve_helical_bore_geom(op, tool) {
+                return bg.z_bottom;
+            }
+            let zt = eval_mm(op.fields.get("z_top")).unwrap_or(0.0);
+            if let Some(zb) = eval_mm(op.fields.get("z_bottom")) {
+                zb
+            } else {
+                let dep = eval_mm(op.fields.get("depth")).unwrap_or(10.0);
+                zt - dep
+            }
+        }
+        "spot_drill" | "drill" | "ream" | "tap" => {
             let zt = eval_mm(op.fields.get("z_top")).unwrap_or(0.0);
             let dep = eval_mm(op.fields.get("depth")).unwrap_or(10.0);
             let _ = tool;
@@ -1188,6 +1215,24 @@ fn op_bottom_z(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
         }
         _ => eval_mm(op.fields.get("z_bottom")).unwrap_or(-10.0),
     }
+}
+
+/// Returns `(face_footprint_radius_mm, orbital_excursion_radius_mm)` for point-based hole ops.
+/// Orbital `countersink` and helical `bore`/`circle_mill` sweep larger diameters than the cutter,
+/// so both surface-readiness checks and clamp/holder clearance checks must include the orbit!
+fn hole_op_footprint_and_orbit(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    material: &str,
+) -> (f64, f64) {
+    let tool_r = eval_mm(tool.get("dia")).unwrap_or(6.0) * 0.5;
+    if let Some(g) = crate::validator::resolve_orbital_countersink_geom(op, tool, None, material) {
+        return ((g.csk_dia * 0.5).max(tool_r), g.orbit_r);
+    }
+    if let Some(bg) = crate::validator::resolve_helical_bore_geom(op, tool) {
+        return ((bg.bore_dia * 0.5).max(tool_r), bg.orbit_r_finish);
+    }
+    (tool_r, 0.0)
 }
 
 // =============================================================================
@@ -3328,13 +3373,13 @@ pub fn validate_multistage_setup(
             let op_z_bot = op_bottom_z(op, tool);
 
             match op.kind.as_str() {
-                "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
+                "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
                     let pts = resolve_op_points(op, prog);
-                    let hole_r = eval_mm(tool.get("dia")).unwrap_or(6.0) * 0.5;
+                    let (hole_r, orbit_r) = hole_op_footprint_and_orbit(op, tool, &prog.material);
                     for (px, py) in pts {
                         let req_face_s = required_face_stage(px, py, hole_r, op_z_top, &active_face_plans);
                         let any_clear = cfg.stages.iter().skip(req_face_s).any(|st| {
-                            point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm)
+                            point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm + orbit_r)
                         });
                         if !any_clear {
                             report.add_error(
@@ -3674,9 +3719,9 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                         active_face_plans.push((op_z_bot, plan));
                     }
 
-                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
+                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
                         let pts = resolve_op_points(op, prog);
-                        let hole_r = eval_mm(tool.get("dia")).unwrap_or(6.0) * 0.5;
+                        let (hole_r, orbit_r) = hole_op_footprint_and_orbit(op, tool, &prog.material);
                         let mut per_stage: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_stages];
                         for (px, py) in pts {
                             let hk = hole_key(px, py);
@@ -3684,7 +3729,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             let min_s = hole_min_stage.get(&hk).copied().unwrap_or(0).max(face_req);
                             let chosen = (min_s..n_stages)
                                 .find(|&s| {
-                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
+                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm + orbit_r)
                                 })
                                 .unwrap_or(min_s.min(n_stages - 1));
                             per_stage[chosen].push((px, py));

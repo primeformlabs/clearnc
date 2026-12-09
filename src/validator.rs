@@ -24,7 +24,7 @@ const LATHE_OPS: &[&str] = &[
 const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
+    "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
 ];
@@ -32,7 +32,7 @@ const MILL3_OPS: &[&str] = &[
 const MILL5_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "drill", "countersink", "ream", "bore", "tap", "thread_mill",
+    "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
     "sampled_5axis",
@@ -46,7 +46,7 @@ const MILLTURN_TURN_OPS: &[&str] = &[
 const MILLTURN_MILL_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
     "profile_outside", "profile_inside", "slot",
-    "spot_drill", "countersink", "edge_break", "surface_finish", "bore",
+    "spot_drill", "countersink", "edge_break", "surface_finish", "bore", "circle_mill",
 ];
 
 const MILLTURN_HOLE_OPS: &[&str] = &[
@@ -152,14 +152,26 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
         "dwell" => Some(&["seconds", "dwell"]),
-        "center_drill" | "spot_drill" | "countersink" => Some(&[
+        "center_drill" | "spot_drill" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "countersink" => Some(&[
+            "tool", "at", "z_top", "z_face", "z_bottom", "depth",
+            "dia", "csk_dia", "hole_dia", "tip_offset", "passes", "max_step", "angle", "comp_mode",
+            "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "drill" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
-        "ream" | "bore" => Some(&[
+        "ream" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "bore" | "circle_mill" => Some(&[
+            "tool", "at", "dia", "z_top", "z_bottom", "depth",
+            "step_down", "step_over", "pilot_dia", "leave_wall",
+            "finish_pass", "finish_feed", "finish_step_down", "finish_speed",
+            "lead_in", "lead_out", "comp_mode", "entry", "helix_ramp", "spring_pass",
+            "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "tap" => Some(&[
             "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
@@ -185,7 +197,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "profile_outside" => Some(&[
-            "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down",
+            "tool", "contour", "path", "sides", "z_top", "z_bottom", "depth", "step_down", "step_over",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -262,7 +274,8 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "drill" => Some(&["twist_drill", "center_drill", "spot_drill", "indexable_drill", "u_drill"]),
         "countersink" => Some(&["countersink", "spot_drill", "chamfer_mill"]),
         "ream" => Some(&["reamer"]),
-        "bore" => Some(&["bore_head", "flat_end_mill", "id_bore"]),
+        "bore" => Some(&["bore_head", "flat_end_mill", "bull_nose_end_mill", "id_bore"]),
+        "circle_mill" => Some(&["flat_end_mill", "bull_nose_end_mill"]),
         "tap" => Some(&["rigid_tap", "tap"]),
         "thread_mill" => Some(&["thread_mill"]),
         "face_mill" => Some(&["face_mill", "flat_end_mill", "bull_nose_end_mill"]),
@@ -301,6 +314,251 @@ pub fn iso_metric_minor_band(spec: &str) -> Option<(f64, f64, f64)> {
     let d1 = d - 1.082532 * p;
     let td1 = (0.25 * p.powf(0.7)).max(0.15);
     Some((d, d1 - 0.05, d1 + td1 + 0.05))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrbitalCountersinkGeom {
+    pub z_top: f64,
+    pub csk_dia: f64,
+    pub hole_dia: f64,
+    pub chamfer_radial: f64,
+    pub chamfer_axial: f64,
+    pub tip_offset: f64,
+    pub z_imm_final: f64,
+    pub z_bottom: f64,
+    pub orbit_r: f64,
+    pub angle_deg: f64,
+    pub max_bevel: f64,
+    pub passes: usize,
+}
+
+/// Returns true when a `countersink` op should execute as an orbital multi-pass chamfer
+/// interpolation (finished `dia`/`csk_dia` > tool diameter, or explicit `hole_dia` + `dia`
+/// with a `chamfer_mill` / `countersink` / `spot_drill`) rather than a plunge-only `G81`.
+pub(crate) fn is_orbital_countersink_op(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> bool {
+    if op.kind != "countersink" {
+        return false;
+    }
+    let Some(csk_dia) = q_val(
+        op.fields.get("dia").or_else(|| op.fields.get("csk_dia")),
+        &[Dimension::Length, Dimension::Diameter],
+    ) else {
+        return false;
+    };
+    let tool_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+    let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    if !matches!(tool_type, "chamfer_mill" | "countersink" | "spot_drill") {
+        return false;
+    }
+    let explicit_hole_dia = q_val(op.fields.get("hole_dia"), &[Dimension::Length, Dimension::Diameter]);
+    if csk_dia > tool_dia + 1e-6 {
+        return true;
+    }
+    if let Some(hd) = explicit_hole_dia {
+        return csk_dia > hd + 1e-6;
+    }
+    false
+}
+
+/// Resolve exact orbital countersink cone geometry shared across validator,
+/// multi-stage workholding planner, and 3-axis compiler.
+pub(crate) fn resolve_orbital_countersink_geom(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    inferred_hole_dia: Option<f64>,
+    material: &str,
+) -> Option<OrbitalCountersinkGeom> {
+    if !is_orbital_countersink_op(op, tool) {
+        return None;
+    }
+    let csk_dia = q_val(
+        op.fields.get("dia").or_else(|| op.fields.get("csk_dia")),
+        &[Dimension::Length, Dimension::Diameter],
+    )?;
+    let tool_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+    let r_tool = tool_dia * 0.5;
+    let tip_r = tool
+        .get("tip_dia")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value * 0.5)
+        .unwrap_or_else(|| {
+            tool.get("tip_rad")
+                .and_then(EvalVal::as_qty)
+                .map(|q| q.value)
+                .unwrap_or(0.2)
+        })
+        .max(0.0);
+    let angle_deg = q_val(op.fields.get("angle"), &[Dimension::Angle])
+        .or_else(|| q_val(tool.get("angle"), &[Dimension::Angle]))
+        .unwrap_or(90.0)
+        .clamp(10.0, 170.0);
+    let half_tan = (angle_deg * 0.5).to_radians().tan().max(1e-3);
+    let max_bevel = ((r_tool - tip_r).max(0.0)) / half_tan;
+    let raw_tip_offset = q_val(op.fields.get("tip_offset"), &[Dimension::Length])
+        .unwrap_or(0.5)
+        .max(0.0);
+    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length])
+        .or_else(|| q_val(op.fields.get("z_face"), &[Dimension::Length]))
+        .unwrap_or(0.0)
+        + op.transform.dz;
+    let r_target = csk_dia * 0.5;
+
+    let hole_dia = if let Some(hd) =
+        q_val(op.fields.get("hole_dia"), &[Dimension::Length, Dimension::Diameter])
+    {
+        hd.max(0.0)
+    } else if let Some(hd) = inferred_hole_dia {
+        hd.max(0.0)
+    } else {
+        let default_imm = ((max_bevel - raw_tip_offset).max(0.5) * 0.85).min(r_target / half_tan);
+        let default_r_hole = (r_target - default_imm * half_tan)
+            .max(tip_r + raw_tip_offset * half_tan + 0.25);
+        (default_r_hole * 2.0).min((csk_dia - 0.2).max(0.0)).max(0.0)
+    };
+    let r_hole = hole_dia * 0.5;
+    let chamfer_radial = (r_target - r_hole).max(0.0);
+    let chamfer_axial = chamfer_radial / half_tan;
+
+    let mut tip_offset = raw_tip_offset;
+    let mut center_off = tip_r + tip_offset * half_tan;
+    if r_hole < center_off + 0.05 && r_target > r_tool + 1e-6 {
+        tip_offset = ((r_hole - tip_r - 0.05) / half_tan).max(0.0);
+        center_off = tip_r + tip_offset * half_tan;
+    }
+    let z_imm_final = chamfer_axial + tip_offset;
+    let orbit_r = (r_target - (tip_r + z_imm_final * half_tan))
+        .max(r_hole - center_off)
+        .max(0.0);
+    let z_bottom = z_top - z_imm_final;
+
+    let passes = if let Some(p) = q_val(op.fields.get("passes"), &[Dimension::Count]) {
+        (p.round() as usize).clamp(1, 20)
+    } else if let Some(ms) = q_val(op.fields.get("max_step"), &[Dimension::Length]) {
+        ((chamfer_axial / ms.max(0.1)).ceil() as usize).clamp(1, 20)
+    } else {
+        let mech = turning_geom::material_mechanics(material);
+        let ml = mech.name.to_ascii_lowercase();
+        let auto_step = if ml.contains("stainless") || ml.contains("titanium") {
+            1.55
+        } else if ml.contains("steel") || ml.contains("iron") {
+            2.0
+        } else {
+            3.5
+        };
+        if chamfer_axial > auto_step + 1e-4 {
+            ((chamfer_axial / auto_step).ceil() as usize).clamp(1, 20)
+        } else {
+            1
+        }
+    };
+
+    Some(OrbitalCountersinkGeom {
+        z_top,
+        csk_dia,
+        hole_dia,
+        chamfer_radial,
+        chamfer_axial,
+        tip_offset,
+        z_imm_final,
+        z_bottom,
+        orbit_r,
+        angle_deg,
+        max_bevel,
+        passes,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HelicalBoreGeom {
+    pub z_top: f64,
+    pub z_bottom: f64,
+    pub depth: f64,
+    pub bore_dia: f64,
+    pub tool_dia: f64,
+    pub pilot_dia: Option<f64>,
+    pub leave_wall: f64,
+    pub finish_pass: bool,
+    pub step_down: f64,
+    pub finish_step_down: f64,
+    pub orbit_r_finish: f64,
+    pub orbit_r_rough: f64,
+}
+
+/// Returns true when a `bore` or `circle_mill` op should execute via helical circular
+/// interpolation with an end mill (flat or bull-nose) rather than a single-point canned cycle.
+pub(crate) fn is_helical_bore_op(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> bool {
+    if op.kind == "circle_mill" {
+        return true;
+    }
+    if op.kind != "bore" {
+        return false;
+    }
+    let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
+    if !matches!(tool_type, "flat_end_mill" | "bull_nose_end_mill") {
+        return false;
+    }
+    op.fields.contains_key("dia")
+}
+
+/// Resolve exact helical bore / circle_mill geometry shared across validator,
+/// multi-stage workholding planner, and 3-axis compiler.
+pub(crate) fn resolve_helical_bore_geom(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+) -> Option<HelicalBoreGeom> {
+    if !is_helical_bore_op(op, tool) {
+        return None;
+    }
+    let bore_dia = q_val(op.fields.get("dia"), &[Dimension::Length, Dimension::Diameter])?;
+    let tool_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(6.0);
+    let z_top = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0) + op.transform.dz;
+    let z_bottom = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+        .map(|zb| zb + op.transform.dz)
+        .or_else(|| {
+            q_val(op.fields.get("depth"), &[Dimension::Length]).map(|d| z_top - d.abs())
+        })
+        .unwrap_or(z_top - 10.0);
+    let depth = (z_top - z_bottom).max(0.0);
+    let pilot_dia = q_val(op.fields.get("pilot_dia"), &[Dimension::Length, Dimension::Diameter]);
+    let leave_wall = q_val(op.fields.get("leave_wall"), &[Dimension::Length])
+        .unwrap_or(0.0)
+        .max(0.0);
+    let finish_pass = op
+        .fields
+        .get("finish_pass")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(false)
+        || op.fields.contains_key("finish_feed")
+        || op.fields.contains_key("finish_step_down");
+    let step_down = q_val(op.fields.get("step_down"), &[Dimension::Length])
+        .unwrap_or_else(|| (tool_dia * 0.25).clamp(0.5, 3.0))
+        .max(0.05);
+    let finish_step_down = q_val(op.fields.get("finish_step_down"), &[Dimension::Length])
+        .unwrap_or_else(|| depth.min((tool_dia * 1.0).max(step_down)))
+        .max(0.05);
+    let orbit_r_finish = ((bore_dia - tool_dia) * 0.5).max(0.0);
+    let orbit_r_rough = (((bore_dia - 2.0 * leave_wall) - tool_dia) * 0.5).max(0.0);
+
+    Some(HelicalBoreGeom {
+        z_top,
+        z_bottom,
+        depth,
+        bore_dia,
+        tool_dia,
+        pilot_dia,
+        leave_wall,
+        finish_pass,
+        step_down,
+        finish_step_down,
+        orbit_r_finish,
+        orbit_r_rough,
+    })
 }
 
 pub fn validate_program(prog: &ExpandedProgram, report: &mut ValidationReport) {
@@ -2955,6 +3213,14 @@ fn validate_common_op(
         ("to_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("at_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
         ("dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("csk_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("hole_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("pilot_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
+        ("max_step", &[Dimension::Length][..], SignRule::Positive),
+        ("tip_offset", &[Dimension::Length][..], SignRule::NonNeg),
+        ("finish_step_down", &[Dimension::Length][..], SignRule::Positive),
+        ("finish_feed", &[Dimension::FeedPerMin, Dimension::FeedPerTooth, Dimension::FeedPerRev][..], SignRule::Positive),
+        ("finish_speed", &[Dimension::SpindleSpeed, Dimension::SurfaceSpeed][..], SignRule::Positive),
         ("slow_feed_below", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
         ("micro_lift", &[Dimension::Length][..], SignRule::NonNeg),
@@ -3166,10 +3432,12 @@ fn validate_common_op(
     // 8. Required parameters (Bug #19) — reject missing values rather than silently machining hardcoded defaults
     let is_hole_op = matches!(
         op.kind.as_str(),
-        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
+        "center_drill" | "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill"
     );
     if is_hole_op {
-        let has_depth = op.fields.contains_key("depth") || op.fields.contains_key("z_bottom");
+        let has_csk_dia = op.kind == "countersink"
+            && (op.fields.contains_key("dia") || op.fields.contains_key("csk_dia"));
+        let has_depth = op.fields.contains_key("depth") || op.fields.contains_key("z_bottom") || has_csk_dia;
         if !has_depth {
             report.add_error(
                 "CNC-U14",
@@ -3179,6 +3447,17 @@ fn validate_common_op(
                 Some(s_title),
                 Some(st_title),
                 Some("Add an explicit `depth: <N>mm` instead of relying on defaults."),
+            );
+        }
+        if op.kind == "circle_mill" && !op.fields.contains_key("dia") {
+            report.add_error(
+                "CNC-U14",
+                "missing_required_parameter",
+                "Operation 'circle_mill' must explicitly specify target bore diameter 'dia'.".to_string(),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Add an explicit `dia: <N>mm` larger than the end mill diameter."),
             );
         }
         if matches!(flavor, "mill_3axis" | "mill_5axis") && !op.fields.contains_key("at") {
@@ -4588,10 +4867,13 @@ fn validate_milling_cutting_load(
     st_title: &str,
     report: &mut ValidationReport,
 ) {
+    let is_orbital_csk = is_orbital_countersink_op(op, tool);
+    let is_helical_bore = is_helical_bore_op(op, tool);
     if matches!(
         op.kind.as_str(),
-        "tap" | "ream" | "bore" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
-    ) {
+        "tap" | "ream" | "dwell" | "clamp_swap" | "datum_pickup" | "reclamp" | "locate_datum" | "probe_adjust" | "raw_toolpath" | "sampled_5axis"
+    ) || (op.kind == "bore" && !is_helical_bore)
+    {
         return;
     }
 
@@ -4616,7 +4898,7 @@ fn validate_milling_cutting_load(
     let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
     let feed = op.fields.get("feed").and_then(EvalVal::as_qty);
 
-    let eff_dia_vc = if matches!(op.kind.as_str(), "chamfer" | "edge_break") {
+    let eff_dia_vc = if matches!(op.kind.as_str(), "chamfer" | "edge_break") || is_orbital_csk {
         (tdia * 0.75).max(1.5)
     } else {
         tdia
@@ -4754,7 +5036,14 @@ fn validate_milling_cutting_load(
     // Tier 1 & Tier 2: Tool substrate + coolant-aware surface speed check (applies to BOTH drilling and milling!)
     let is_tsc = crate::process_health::is_tsc_coolant(op, Some(tool));
     let substrate = crate::process_health::tool_substrate_class(tool);
-    let (vc_opt_min, vc_opt_max) = crate::process_health::mill_vc_window_for(&prog.material, &op.kind, Some(tool), is_tsc);
+    let vc_op_kind = if is_orbital_csk {
+        "edge_break"
+    } else if is_helical_bore {
+        "profile_inside"
+    } else {
+        op.kind.as_str()
+    };
+    let (vc_opt_min, vc_opt_max) = crate::process_health::mill_vc_window_for(&prog.material, vc_op_kind, Some(tool), is_tsc);
     if tool_vc_max.is_none() {
         if let Some(vc) = vc_m_min {
             if vc > vc_opt_max * 1.15 {
@@ -4787,7 +5076,9 @@ fn validate_milling_cutting_load(
     }
 
     // Tier 1: Physically impossible drill feed-per-rev, rubbing floor, and peck depth checks
-    if matches!(op.kind.as_str(), "drill" | "spot_drill" | "countersink") {
+    if matches!(op.kind.as_str(), "drill" | "spot_drill")
+        || (op.kind == "countersink" && !is_orbital_csk)
+    {
         if let (Some(vf), Some(rpm)) = (vf_mm_min, eff_rpm) {
             if rpm > 1.0 && tdia > 0.5 && tool_max_feed.is_none() {
                 let fpr = vf / rpm;
@@ -7539,7 +7830,7 @@ fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> b
             }
             true
         }
-        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
+        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
             let pts = resolve_op_points(op, prog);
             !pts.is_empty() && pts.iter().all(|&(x, y)| x.hypot(y) <= 0.05)
         }
@@ -7696,7 +7987,7 @@ fn compute_op_depth_and_immersion(
     let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
     let is_hole_op = matches!(
         op.kind.as_str(),
-        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream" | "bore" | "tap"
+        "spot_drill" | "center_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap"
     );
 
     if op.kind == "face_mill" {
@@ -8536,6 +8827,11 @@ fn validate_mill3(
                 let depth_f = q_val(op.fields.get("depth"), &[Dimension::Length]);
                 let (mut cut_depth, eff_z_top, mut eff_z_bot, mut total_immersion) =
                     compute_op_depth_and_immersion(op, 10.0);
+                if let Some(csk_g) = resolve_orbital_countersink_geom(op, tool, None, &prog.material) {
+                    cut_depth = csk_g.z_imm_final;
+                    eff_z_bot = csk_g.z_bottom;
+                    total_immersion = (0.0 - eff_z_bot).max(cut_depth);
+                }
                 if matches!(op.kind.as_str(), "profile_outside" | "profile_inside" | "pocket") {
                     crate::inprocess_probe::validate_inline_probe_on_op(
                         op,
@@ -9130,7 +9426,7 @@ fn validate_mill3(
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
                 }
 
-                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill") {
+                if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill") {
                     if let Some(ov) = op.fields.get("order") {
                         let valid_order = ov.as_str().is_some_and(|s| {
                             matches!(s.to_ascii_lowercase().as_str(), "auto" | "shortest" | "strict")
@@ -9318,6 +9614,145 @@ fn validate_mill3(
                             st_title,
                             report,
                         );
+                    } else if op.kind == "countersink" && is_orbital_countersink_op(op, tool) {
+                        // Validate orbital countersink cone geometry, bevel capacity, and floor/wall clearance
+                        let first_pilot_dia = pts.first().and_then(|&(px, py)| {
+                            let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);
+                            drilled_holes.get(&key).map(|&(d, _, _)| d)
+                        });
+                        if let Some(g) = resolve_orbital_countersink_geom(op, tool, first_pilot_dia, &prog.material) {
+                            let major_dia = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(10.0);
+                            let tip_dia = q_val(tool.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]).unwrap_or(0.0);
+                            if g.chamfer_axial > g.max_bevel + 1e-4 {
+                                report.add_error(
+                                    "CNC-M15",
+                                    "mill_chamfer_exceeds_bevel",
+                                    format!(
+                                        "Orbital countersink Ø{:.2}mm on Ø{:.2}mm hole (bevel {:.2}mm) exceeds cutting bevel capacity ({:.2}mm) of '{tool_name}' (Ø{major_dia:.1}mm, tip Ø{tip_dia:.1}mm, {:.0}°).",
+                                        g.csk_dia, g.hole_dia, g.chamfer_axial, g.max_bevel, g.angle_deg
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use a larger-diameter chamfer/countersink mill or reduce target `dia`."),
+                                );
+                            }
+                            let res = turning_geom::evaluate_chamfer_cone_clearance(
+                                g.z_top,
+                                g.chamfer_axial,
+                                g.tip_offset,
+                                tip_dia,
+                                major_dia,
+                                g.angle_deg,
+                                parallels_top_z,
+                                if g.hole_dia > 0.1 { Some(g.hole_dia) } else { None },
+                            );
+                            if res.floor_penetration_mm > 1e-3 {
+                                if let Some(ptz) = parallels_top_z {
+                                    report.add_error(
+                                        "CNC-M15",
+                                        "mill_chamfer_tip_floor_collision",
+                                        format!(
+                                            "Orbital countersink '{tool_name}' tip reaches Z={:.2}mm, colliding {:.2}mm into parallels top at Z={ptz:.2}mm.",
+                                            res.tip_z_mm, res.floor_penetration_mm
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Reduce `tip_offset` or verify parallels clear the hole openings."),
+                                    );
+                                }
+                            }
+                            if res.wall_penetration_mm > 1e-3 {
+                                report.add_error(
+                                    "CNC-M15",
+                                    "mill_chamfer_wall_collision",
+                                    format!(
+                                        "Orbital countersink '{tool_name}' upper cone (Ø{major_dia:.1}mm) collides {:.2}mm with opposite wall of Ø{:.2}mm pilot hole.",
+                                        res.wall_penetration_mm, g.hole_dia
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use a smaller-diameter chamfer mill so its upper cone clears inside the pilot hole."),
+                                );
+                            }
+                        }
+                    } else if is_helical_bore_op(op, tool) {
+                        if let Some(bg) = resolve_helical_bore_geom(op, tool) {
+                            if bg.bore_dia <= bg.tool_dia + 1e-4 {
+                                report.add_error(
+                                    "CNC-M01",
+                                    "mill_bore_tool_too_large",
+                                    format!(
+                                        "Operation '{}' target bore Ø{:.2}mm must be strictly larger than end mill '{tool_name}' diameter (Ø{:.2}mm).",
+                                        op.kind, bg.bore_dia, bg.tool_dia
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Use an end mill smaller than the target bore diameter (typically <= 75% of bore dia)."),
+                                );
+                            }
+                            if bg.leave_wall > 0.0 && bg.bore_dia - 2.0 * bg.leave_wall <= bg.tool_dia + 1e-4 {
+                                report.add_error(
+                                    "CNC-M01",
+                                    "mill_bore_leave_wall_too_large",
+                                    format!(
+                                        "Operation '{}' leave_wall ({:.2}mm) leaves roughing bore Ø{:.2}mm <= tool '{tool_name}' Ø{:.2}mm.",
+                                        op.kind, bg.leave_wall, bg.bore_dia - 2.0 * bg.leave_wall, bg.tool_dia
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Reduce `leave_wall` or use a smaller-diameter end mill."),
+                                );
+                            }
+                            if let Some(pd) = bg.pilot_dia {
+                                if pd > bg.bore_dia + 1e-4 {
+                                    report.add_error(
+                                        "CNC-M01",
+                                        "mill_bore_pilot_exceeds_dia",
+                                        format!(
+                                            "Operation '{}' pilot_dia (Ø{pd:.2}mm) exceeds target bore dia (Ø{:.2}mm).",
+                                            op.kind, bg.bore_dia
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Verify `pilot_dia` <= target `dia`."),
+                                    );
+                                }
+                            }
+                            let center_cutting = tool.get("center_cutting").and_then(EvalVal::as_bool).unwrap_or(true);
+                            for (px, py) in &pts {
+                                let key = ((*px * 100.0).round() as i64, (*py * 100.0).round() as i64);
+                                let has_pilot = bg.pilot_dia.is_some_and(|pd| pd >= bg.tool_dia - 0.1)
+                                    || drilled_holes.get(&key).is_some_and(|&(pd, _, _)| pd >= bg.tool_dia - 0.1);
+                                if !center_cutting && !has_pilot {
+                                    report.add_error(
+                                        "CNC-M02",
+                                        "mill_non_center_cutting_bore",
+                                        format!(
+                                            "Helical '{}' with non-center-cutting tool '{tool_name}' at ({px:.2}mm, {py:.2}mm) requires a pre-drilled pilot hole >= Ø{:.2}mm.",
+                                            op.kind, bg.tool_dia
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Pre-drill a pilot hole or use a center-cutting end mill."),
+                                    );
+                                }
+                                drilled_holes
+                                    .entry(key)
+                                    .and_modify(|e| {
+                                        if bg.bore_dia >= e.0 {
+                                            *e = (bg.bore_dia, bg.depth.max(e.1), 180.0);
+                                        }
+                                    })
+                                    .or_insert((bg.bore_dia, bg.depth, 180.0));
+                            }
+                        }
                     } else if matches!(op.kind.as_str(), "tap" | "ream" | "bore") {
                         for (px, py) in pts {
                             let key = ((px * 100.0).round() as i64, (py * 100.0).round() as i64);

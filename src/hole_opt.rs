@@ -813,7 +813,7 @@ pub fn can_coalesce_hole_ops(a: &ExpandedOp, b: &ExpandedOp) -> bool {
     }
     if !matches!(
         a.kind.as_str(),
-        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
+        "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill"
     ) {
         return false;
     }
@@ -840,8 +840,12 @@ pub fn can_coalesce_hole_ops(a: &ExpandedOp, b: &ExpandedOp) -> bool {
     };
 
     let common_keys_str = ["tool", "coolant", "depth_ref", "order", "peck_mode", "spec", "side", "hand", "direction", "comp_mode"];
-    let common_keys_qty = ["z_top", "z_bottom", "depth", "peck", "dwell", "speed", "feed", "passes"];
-    let common_keys_bool = ["through", "spring_pass"];
+    let common_keys_qty = [
+        "z_top", "z_face", "z_bottom", "depth", "peck", "dwell", "speed", "feed", "passes",
+        "dia", "csk_dia", "hole_dia", "tip_offset", "max_step", "angle",
+        "pilot_dia", "step_down", "step_over", "leave_wall", "finish_feed", "finish_step_down", "finish_speed",
+    ];
+    let common_keys_bool = ["through", "spring_pass", "finish_pass"];
 
     common_keys_str.iter().all(|k| same_str(k))
         && common_keys_qty.iter().all(|k| same_qty(k))

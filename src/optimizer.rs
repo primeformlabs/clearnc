@@ -263,7 +263,7 @@ fn extract_meta(op: &ExpandedOp, prog: &ExpandedProgram) -> OpMeta {
     if matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis" | "mill_turn")
         && matches!(
             op.kind.as_str(),
-            "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill"
+            "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill"
         )
     {
         for (px, py) in resolve_op_points(op, prog) {

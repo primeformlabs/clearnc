@@ -378,6 +378,7 @@ pub fn desired_smoothing_for_move(
     if matches!(
         op,
         "bore"
+            | "circle_mill"
             | "ream"
             | "thread_mill"
             | "spot_drill"
