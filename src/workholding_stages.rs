@@ -3594,11 +3594,15 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
 
         // Precedence trackers so intra-hole, intra-contour, and face-readiness ordering is strictly preserved
         let mut hole_min_stage: HashMap<(i64, i64), usize> = HashMap::new();
-        let mut contour_min_stage: HashMap<String, usize> = HashMap::new();
+        let mut contour_min_stage: HashMap<(String, [i64; 7]), usize> = HashMap::new();
         let mut tool_last_stage: HashMap<String, usize> = HashMap::new();
         let mut active_face_plans: Vec<(f64, FaceMillStagePlan)> = Vec::new();
 
         let hole_key = |x: f64, y: f64| -> (i64, i64) { ((x * 100.0).round() as i64, (y * 100.0).round() as i64) };
+        let transform_sig = |t: &crate::expander::Transform2D| -> [i64; 7] {
+            let q = |v: f64| (v * 10000.0).round() as i64;
+            [q(t.a), q(t.b), q(t.tx), q(t.c), q(t.d), q(t.ty), q(t.dz)]
+        };
 
         let mut seen_any_cut = false;
 
@@ -3733,8 +3737,9 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                         let rings = contour_paths(cont, eff_off, &op.transform, inside, cut_dir);
 
                         // Respect prior hole/contour dependencies (e.g. drill -> profile_inside -> edge_break)
+                        let op_xsig = transform_sig(&op.transform);
                         let mut min_s = cname
-                            .and_then(|n| contour_min_stage.get(n).copied())
+                            .and_then(|n| contour_min_stage.get(&(n.to_string(), op_xsig)).copied())
                             .unwrap_or(0);
                         // Also check if this contour is a circle centered on a previously drilled hole!
                         if let Some(item) = cont.items.first() {
@@ -3834,7 +3839,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             stage_buckets[s_idx].push((step.title.clone(), sop));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                             if let Some(cn) = cname {
-                                let entry = contour_min_stage.entry(cn.to_string()).or_insert(0);
+                                let entry = contour_min_stage.entry((cn.to_string(), op_xsig)).or_insert(0);
                                 if s_idx > *entry {
                                     *entry = s_idx;
                                 }
@@ -3860,7 +3865,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             }
                             if let Some(cn) = cname {
                                 if leave_w <= 1e-6 && last_active > 0 {
-                                    let entry = contour_min_stage.entry(cn.to_string()).or_insert(0);
+                                    let entry = contour_min_stage.entry((cn.to_string(), op_xsig)).or_insert(0);
                                     if last_active > *entry {
                                         *entry = last_active;
                                     }
@@ -3875,8 +3880,9 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             .get("contour")
                             .or_else(|| op.fields.get("boundary"))
                             .and_then(EvalVal::as_str);
+                        let op_xsig = transform_sig(&op.transform);
                         let min_s = bname
-                            .and_then(|n| contour_min_stage.get(n).copied())
+                            .and_then(|n| contour_min_stage.get(&(n.to_string(), op_xsig)).copied())
                             .unwrap_or(0);
                         let rings = extract_slot_op_paths(prog, op, tool, cut_dir);
                         if rings.is_empty() {
@@ -3945,7 +3951,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             stage_buckets[s_idx].push((step.title.clone(), op.clone()));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                             if let Some(bn) = bname {
-                                let entry = contour_min_stage.entry(bn.to_string()).or_insert(0);
+                                let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                 if s_idx > *entry {
                                     *entry = s_idx;
                                 }
@@ -3975,7 +3981,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                     tool_last_stage.insert(tool_name.clone(), s_idx);
                                 }
                                 if let Some(bn) = bname {
-                                    let entry = contour_min_stage.entry(bn.to_string()).or_insert(0);
+                                    let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                     if last_active > *entry {
                                         *entry = last_active;
                                     }
@@ -3990,8 +3996,9 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             .get("boundary")
                             .or_else(|| op.fields.get("contour"))
                             .and_then(EvalVal::as_str);
+                        let op_xsig = transform_sig(&op.transform);
                         let mut min_s = bname
-                            .and_then(|n| contour_min_stage.get(n).copied())
+                            .and_then(|n| contour_min_stage.get(&(n.to_string(), op_xsig)).copied())
                             .unwrap_or(0);
                         // Preserve pilot -> pocket ordering when a pilot sits at the contour center
                         if let Some(cont) = bname.and_then(|n| prog.contours.get(n)) {
@@ -4035,7 +4042,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                 stage_buckets[chosen].push((step.title.clone(), op.clone()));
                                 tool_last_stage.insert(tool_name.clone(), chosen);
                                 if let Some(bn) = bname {
-                                    let entry = contour_min_stage.entry(bn.to_string()).or_insert(0);
+                                    let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                     if chosen > *entry {
                                         *entry = chosen;
                                     }
@@ -4073,7 +4080,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                         tool_last_stage.insert(tool_name.clone(), s_idx);
                                     }
                                     if let Some(bn) = bname {
-                                        let entry = contour_min_stage.entry(bn.to_string()).or_insert(0);
+                                        let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                         if last_active > *entry {
                                             *entry = last_active;
                                         }
@@ -4116,7 +4123,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                         tool_last_stage.insert(tool_name.clone(), s_idx);
                                     }
                                     if let Some(bn) = bname {
-                                        let entry = contour_min_stage.entry(bn.to_string()).or_insert(0);
+                                        let entry = contour_min_stage.entry((bn.to_string(), op_xsig)).or_insert(0);
                                         if last_active > *entry {
                                             *entry = last_active;
                                         }

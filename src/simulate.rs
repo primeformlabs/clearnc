@@ -5622,13 +5622,7 @@ fn collect_setup_published_datums(
                 let (cxy, bnds) = cont_opt
                     .map(|c| contour_center_and_bounds_xy(c, &op.transform))
                     .unwrap_or((None, None));
-                let pt_xy = cxy.or_else(|| {
-                    if let Some(EvalVal::List(pts)) = op.fields.get("at") {
-                        pts.first().and_then(|v| eval_tuple_xy(Some(v))).map(|(x, y)| op.transform.apply_xy(x, y))
-                    } else {
-                        eval_tuple_xy(op.fields.get("at")).map(|(x, y)| op.transform.apply_xy(x, y))
-                    }
-                });
+                let pt_xy = cxy.or_else(|| crate::validator::resolve_op_points(op, prog).first().copied());
                 (pt_xy.unwrap_or((0.0, 0.0)), bnds)
             };
             for tag in pub_tags {

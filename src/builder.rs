@@ -251,6 +251,9 @@ impl ProgramBuilder {
                 tool_order: None,
                 params: Vec::new(),
                 asserts: Vec::new(),
+                coords: Vec::new(),
+                safety: Vec::new(),
+                defaults: Vec::new(),
                 machine: Vec::new(),
                 stock: Vec::new(),
                 tools: Vec::new(),
@@ -392,6 +395,8 @@ impl ProgramBuilder {
         }
         self.ast.contours.push(ContourDecl {
             name: name.into(),
+            mirror: None,
+            coords: None,
             items: vec![ContourItem {
                 kind: "rect".into(),
                 fields,
@@ -405,6 +410,8 @@ impl ProgramBuilder {
     pub fn contour_circle(&mut self, name: impl Into<String>, cx: f64, cy: f64, dia: f64) -> &mut Self {
         self.ast.contours.push(ContourDecl {
             name: name.into(),
+            mirror: None,
+            coords: None,
             items: vec![ContourItem {
                 kind: "circle".into(),
                 fields: vec![
@@ -435,6 +442,8 @@ impl ProgramBuilder {
         }
         self.ast.contours.push(ContourDecl {
             name: name.into(),
+            mirror: None,
+            coords: None,
             items: vec![ContourItem {
                 kind: "polygon".into(),
                 fields,
@@ -448,6 +457,8 @@ impl ProgramBuilder {
     pub fn points(&mut self, name: impl Into<String>, pts: &[(f64, f64)]) -> &mut Self {
         self.ast.points.push(PointsDecl {
             name: name.into(),
+            mirror: None,
+            coords: None,
             points: pts.iter().map(|&(x, y)| expr::xy(x, y)).collect(),
             span: ZERO_SPAN,
         });
@@ -482,6 +493,7 @@ impl ProgramBuilder {
             workholding: Vec::new(),
             datum: Vec::new(),
             safety: Vec::new(),
+            defaults: Vec::new(),
             steps: Vec::new(),
         };
         f(&mut sb);
@@ -491,6 +503,7 @@ impl ProgramBuilder {
             workholding: sb.workholding,
             datum: sb.datum,
             safety: sb.safety,
+            defaults: sb.defaults,
             steps: sb.steps,
             span: ZERO_SPAN,
         });
@@ -650,6 +663,7 @@ pub struct SetupBuilder {
     workholding: Vec<(String, Expr)>,
     datum: Vec<(String, Expr)>,
     safety: Vec<(String, Expr)>,
+    defaults: Vec<(String, Expr)>,
     steps: Vec<StepDecl>,
 }
 

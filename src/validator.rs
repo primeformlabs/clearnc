@@ -123,7 +123,7 @@ const SAFETY_ALLOWED_KEYS: &[&str] = &[
     "clearance_rad", "clearance_sphere_rad", "jaw_margin", "tool_order",
 ];
 
-fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
     match kind {
         "face" | "back_face" => Some(&["tool", "from_z", "to_z", "doc", "depth_of_cut", "speed", "feed", "coolant"]),
         "turn_rough" | "bore_rough" => Some(&[
@@ -3109,43 +3109,58 @@ fn validate_common_op(
         }
     }
     if let Some(av) = op.fields.get("at") {
-        match av {
-            EvalVal::Ident(pname) | EvalVal::Str(pname) => {
-                if !prog.points.contains_key(pname) {
-                    report.add_error(
-                        "CNC-U13",
-                        "unknown_points",
-                        format!("Operation '{}' references unknown points list '{pname}' in 'at'.", op.kind),
-                        Some(op.span),
-                        Some(s_title),
-                        Some(st_title),
-                        Some("Declare `points {name} { ... }` or check the spelling of `at:`."),
-                    );
-                } else if prog.points[pname].is_empty() {
+        fn validate_at_val(
+            v: &EvalVal,
+            op: &ExpandedOp,
+            prog: &ExpandedProgram,
+            s_title: &str,
+            st_title: &str,
+            report: &mut ValidationReport,
+        ) {
+            match v {
+                EvalVal::Ident(pname) | EvalVal::Str(pname) => {
+                    if !prog.points.contains_key(pname) {
+                        report.add_error(
+                            "CNC-U13",
+                            "unknown_points",
+                            format!("Operation '{}' references unknown points list '{pname}' in 'at'.", op.kind),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("Declare `points {name} { ... }` or check the spelling of `at:`."),
+                        );
+                    } else if prog.points[pname].is_empty() {
+                        report.add_error(
+                            "CNC-U13",
+                            "empty_points",
+                            format!("Points list '{pname}' referenced by '{}' is empty.", op.kind),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            None,
+                        );
+                    }
+                }
+                EvalVal::List(items) if items.is_empty() => {
                     report.add_error(
                         "CNC-U13",
                         "empty_points",
-                        format!("Points list '{pname}' referenced by '{}' is empty.", op.kind),
+                        format!("Operation '{}' 'at' point list cannot be empty.", op.kind),
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
                         None,
                     );
                 }
+                EvalVal::List(items) => {
+                    for it in items {
+                        validate_at_val(it, op, prog, s_title, st_title, report);
+                    }
+                }
+                _ => {}
             }
-            EvalVal::List(items) if items.is_empty() => {
-                report.add_error(
-                    "CNC-U13",
-                    "empty_points",
-                    format!("Operation '{}' 'at' point list cannot be empty.", op.kind),
-                    Some(op.span),
-                    Some(s_title),
-                    Some(st_title),
-                    None,
-                );
-            }
-            _ => {}
         }
+        validate_at_val(av, op, prog, s_title, st_title, report);
     }
 
     // 8. Required parameters (Bug #19) — reject missing values rather than silently machining hardcoded defaults
@@ -9580,31 +9595,31 @@ fn contour_min_span_mm(cont: &EvaluatedContour) -> Option<f64> {
     polygon_min_span(&poly)
 }
 
-pub fn resolve_op_points(op: &ExpandedOp, prog: &ExpandedProgram) -> Vec<(f64, f64)> {
-    let mut raw = Vec::new();
-    match op.fields.get("at") {
-        Some(EvalVal::Ident(name)) | Some(EvalVal::Str(name)) => {
+fn flatten_at_eval_val(val: &EvalVal, prog: &ExpandedProgram, out: &mut Vec<(f64, f64)>) {
+    match val {
+        EvalVal::Ident(name) | EvalVal::Str(name) => {
             if let Some(pts) = prog.points.get(name) {
-                raw.extend_from_slice(pts);
+                out.extend_from_slice(pts);
             }
         }
-        Some(EvalVal::List(items)) => {
-            for it in items {
-                if let EvalVal::Tuple(t) = it {
-                    if t.len() == 2 {
-                        if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
-                            raw.push((x.value, y.value));
-                        }
-                    }
-                }
-            }
-        }
-        Some(EvalVal::Tuple(t)) if t.len() == 2 => {
+        EvalVal::Tuple(t) if t.len() == 2 => {
             if let (Some(x), Some(y)) = (t[0].as_qty(), t[1].as_qty()) {
-                raw.push((x.value, y.value));
+                out.push((x.value, y.value));
+            }
+        }
+        EvalVal::List(items) => {
+            for it in items {
+                flatten_at_eval_val(it, prog, out);
             }
         }
         _ => {}
+    }
+}
+
+pub fn resolve_op_points(op: &ExpandedOp, prog: &ExpandedProgram) -> Vec<(f64, f64)> {
+    let mut raw = Vec::new();
+    if let Some(av) = op.fields.get("at") {
+        flatten_at_eval_val(av, prog, &mut raw);
     }
     raw.into_iter().map(|(x, y)| op.transform.apply_xy(x, y)).collect()
 }

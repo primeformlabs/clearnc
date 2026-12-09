@@ -170,6 +170,9 @@ impl Parser {
 
         let mut params = Vec::new();
         let mut asserts = Vec::new();
+        let mut coords = Vec::new();
+        let mut safety = Vec::new();
+        let mut defaults = Vec::new();
         let mut machine = Vec::new();
         let mut stock = Vec::new();
         let mut tools = Vec::new();
@@ -190,6 +193,18 @@ impl Parser {
             match tok.value.as_str() {
                 "params" => self.parse_params(&mut params)?,
                 "assert" => asserts.push(self.parse_assert()?),
+                "coords" => {
+                    self.advance();
+                    coords.extend(self.parse_field_block()?);
+                }
+                "safety" => {
+                    self.advance();
+                    safety.extend(self.parse_field_block()?);
+                }
+                "defaults" => {
+                    self.advance();
+                    defaults.extend(self.parse_field_block()?);
+                }
                 "machine" => {
                     self.advance();
                     machine.extend(self.parse_field_block()?);
@@ -232,6 +247,9 @@ impl Parser {
             tool_order,
             params,
             asserts,
+            coords,
+            safety,
+            defaults,
             machine,
             stock,
             tools,
@@ -408,9 +426,45 @@ impl Parser {
     fn parse_contour(&mut self) -> Result<ContourDecl, ParseError> {
         let c = self.expect_ident("contour")?;
         let name = self.expect(TokenKind::Ident)?.value;
+        let mut mirror: Option<Expr> = None;
+        let mut coords: Option<String> = None;
+        if self.match_kind(TokenKind::LParen).is_some() {
+            while self.match_kind(TokenKind::RParen).is_none() {
+                let mk = self.expect(TokenKind::Ident)?;
+                self.expect(TokenKind::Colon)?;
+                match mk.value.as_str() {
+                    "mirror" => mirror = Some(self.parse_expr()?),
+                    "coords" => coords = Some(self.expect_str_or_ident()?),
+                    other => {
+                        return Err(ParseError {
+                            message: format!("Unknown contour modifier '{other}'"),
+                            span: mk.span,
+                        });
+                    }
+                }
+                self.match_kind(TokenKind::Comma);
+            }
+        }
         self.expect(TokenKind::LBrace)?;
         let mut items = Vec::new();
         while self.match_kind(TokenKind::RBrace).is_none() {
+            if self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                let mk = self.advance();
+                self.advance();
+                match mk.value.as_str() {
+                    "mirror" => mirror = Some(self.parse_expr()?),
+                    "coords" => coords = Some(self.expect_str_or_ident()?),
+                    other => {
+                        return Err(ParseError {
+                            message: format!("Unknown contour directive '{other}'"),
+                            span: mk.span,
+                        });
+                    }
+                }
+                self.match_kind(TokenKind::Comma);
+                self.match_kind(TokenKind::Semi);
+                continue;
+            }
             let k_tok = self.expect(TokenKind::Ident)?;
             let mut fields = Vec::new();
             match k_tok.value.as_str() {
@@ -479,6 +533,8 @@ impl Parser {
         }
         Ok(ContourDecl {
             name,
+            mirror,
+            coords,
             items,
             span: c.span,
         })
@@ -487,15 +543,53 @@ impl Parser {
     fn parse_points(&mut self) -> Result<PointsDecl, ParseError> {
         let tok = self.expect_ident("points")?;
         let name = self.expect(TokenKind::Ident)?.value;
+        let mut mirror: Option<Expr> = None;
+        let mut coords: Option<String> = None;
+        if self.match_kind(TokenKind::LParen).is_some() {
+            while self.match_kind(TokenKind::RParen).is_none() {
+                let mk = self.expect(TokenKind::Ident)?;
+                self.expect(TokenKind::Colon)?;
+                match mk.value.as_str() {
+                    "mirror" => mirror = Some(self.parse_expr()?),
+                    "coords" => coords = Some(self.expect_str_or_ident()?),
+                    other => {
+                        return Err(ParseError {
+                            message: format!("Unknown points modifier '{other}'"),
+                            span: mk.span,
+                        });
+                    }
+                }
+                self.match_kind(TokenKind::Comma);
+            }
+        }
         self.expect(TokenKind::LBrace)?;
         let mut pts = Vec::new();
         while self.match_kind(TokenKind::RBrace).is_none() {
+            if self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
+                let mk = self.advance();
+                self.advance();
+                match mk.value.as_str() {
+                    "mirror" => mirror = Some(self.parse_expr()?),
+                    "coords" => coords = Some(self.expect_str_or_ident()?),
+                    other => {
+                        return Err(ParseError {
+                            message: format!("Unknown points directive '{other}'"),
+                            span: mk.span,
+                        });
+                    }
+                }
+                self.match_kind(TokenKind::Comma);
+                self.match_kind(TokenKind::Semi);
+                continue;
+            }
             pts.push(self.parse_expr()?);
             self.match_kind(TokenKind::Comma);
             self.match_kind(TokenKind::Semi);
         }
         Ok(PointsDecl {
             name,
+            mirror,
+            coords,
             points: pts,
             span: tok.span,
         })
@@ -539,6 +633,7 @@ impl Parser {
         let mut workholding = Vec::new();
         let mut datum = Vec::new();
         let mut safety = Vec::new();
+        let mut defaults = Vec::new();
         let mut steps = Vec::new();
 
         while self.match_kind(TokenKind::RBrace).is_none() {
@@ -547,6 +642,7 @@ impl Parser {
                 "workholding" => workholding.extend(self.parse_field_block()?),
                 "datum" => datum.extend(self.parse_field_block()?),
                 "safety" => safety.extend(self.parse_field_block()?),
+                "defaults" => defaults.extend(self.parse_field_block()?),
                 "step" => {
                     let st_title = self.expect(TokenKind::Str)?.value;
                     let mut st_order = None;
@@ -664,6 +760,7 @@ impl Parser {
             workholding,
             datum,
             safety,
+            defaults,
             steps,
             span: tok.span,
         })
@@ -714,32 +811,64 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            "defaults" => {
+                self.advance();
+                let fields = self.parse_field_block()?;
+                Ok(Stmt::Defaults {
+                    fields,
+                    span: tok.span,
+                })
+            }
             "for" => {
                 self.advance();
                 let var_name = self.expect(TokenKind::Ident)?.value;
                 self.expect_ident("in")?;
-                let start = self.parse_expr()?;
-                if self.match_kind(TokenKind::DotDot).is_none() && self.match_ident("to").is_none() {
-                    return Err(ParseError {
-                        message: "Expected '..' or 'to' in 'for' loop".into(),
-                        span: self.peek(0).span,
-                    });
-                }
-                let end = self.parse_expr()?;
-                let step = if self.match_ident("step").is_some() {
-                    Some(self.parse_expr()?)
+                let first = self.parse_expr()?;
+                if let Expr::Range { start, end, .. } = first {
+                    let step = if self.match_ident("step").is_some() {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    let body = self.parse_stmt_block()?;
+                    Ok(Stmt::For {
+                        var_name,
+                        start: *start,
+                        end: *end,
+                        step,
+                        body,
+                        span: tok.span,
+                    })
+                } else if self.match_kind(TokenKind::DotDot).is_some() || self.match_ident("to").is_some() {
+                    let end = self.parse_expr()?;
+                    let step = if self.match_ident("step").is_some() {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    let body = self.parse_stmt_block()?;
+                    Ok(Stmt::For {
+                        var_name,
+                        start: first,
+                        end,
+                        step,
+                        body,
+                        span: tok.span,
+                    })
+                } else if self.peek(0).kind == TokenKind::LBrace {
+                    let body = self.parse_stmt_block()?;
+                    Ok(Stmt::ForIn {
+                        var_name,
+                        iterable: first,
+                        body,
+                        span: tok.span,
+                    })
                 } else {
-                    None
-                };
-                let body = self.parse_stmt_block()?;
-                Ok(Stmt::For {
-                    var_name,
-                    start,
-                    end,
-                    step,
-                    body,
-                    span: tok.span,
-                })
+                    Err(ParseError {
+                        message: "Expected '..', 'to', or '{' after 'for' iterable".into(),
+                        span: self.peek(0).span,
+                    })
+                }
             }
             "apply" => {
                 self.advance();

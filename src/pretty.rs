@@ -54,6 +54,30 @@ pub fn format_program(ast: &ProgramAst) -> String {
         }
     }
 
+    if !ast.coords.is_empty() {
+        out.push_str("\ncoords {\n");
+        for (k, v) in &ast.coords {
+            out.push_str(&format!("  {k}: {}\n", fmt_expr(v)));
+        }
+        out.push_str("}\n");
+    }
+
+    if !ast.safety.is_empty() {
+        out.push_str("\nsafety {\n");
+        for (k, v) in &ast.safety {
+            out.push_str(&format!("  {k}: {}\n", fmt_expr(v)));
+        }
+        out.push_str("}\n");
+    }
+
+    if !ast.defaults.is_empty() {
+        out.push_str("\ndefaults {\n");
+        for (k, v) in &ast.defaults {
+            out.push_str(&format!("  {k}: {}\n", fmt_expr(v)));
+        }
+        out.push_str("}\n");
+    }
+
     if !ast.machine.is_empty() {
         out.push_str("\nmachine {\n");
         for (k, v) in &ast.machine {
@@ -112,7 +136,18 @@ pub fn format_program(ast: &ProgramAst) -> String {
     }
 
     for c in &ast.contours {
-        out.push_str(&format!("\ncontour {} {{\n", c.name));
+        let mut mods = Vec::new();
+        if let Some(ref cm) = c.coords {
+            mods.push(format!("coords: {cm}"));
+        }
+        if let Some(ref m) = c.mirror {
+            mods.push(format!("mirror: {}", fmt_expr(m)));
+        }
+        if mods.is_empty() {
+            out.push_str(&format!("\ncontour {} {{\n", c.name));
+        } else {
+            out.push_str(&format!("\ncontour {} ({}) {{\n", c.name, mods.join(", ")));
+        }
         for it in &c.items {
             match it.kind.as_str() {
                 "start" | "line" | "arc" => {
@@ -145,7 +180,18 @@ pub fn format_program(ast: &ProgramAst) -> String {
     }
 
     for pt in &ast.points {
-        out.push_str(&format!("\npoints {} {{\n", pt.name));
+        let mut mods = Vec::new();
+        if let Some(ref cm) = pt.coords {
+            mods.push(format!("coords: {cm}"));
+        }
+        if let Some(ref m) = pt.mirror {
+            mods.push(format!("mirror: {}", fmt_expr(m)));
+        }
+        if mods.is_empty() {
+            out.push_str(&format!("\npoints {} {{\n", pt.name));
+        } else {
+            out.push_str(&format!("\npoints {} ({}) {{\n", pt.name, mods.join(", ")));
+        }
         for p in &pt.points {
             out.push_str(&format!("  {}\n", fmt_expr(p)));
         }
@@ -184,6 +230,13 @@ pub fn format_program(ast: &ProgramAst) -> String {
         if !su.safety.is_empty() {
             out.push_str("  safety {\n");
             for (k, v) in &su.safety {
+                out.push_str(&format!("    {k}: {}\n", fmt_expr(v)));
+            }
+            out.push_str("  }\n");
+        }
+        if !su.defaults.is_empty() {
+            out.push_str("  defaults {\n");
+            for (k, v) in &su.defaults {
                 out.push_str(&format!("    {k}: {}\n", fmt_expr(v)));
             }
             out.push_str("  }\n");
@@ -288,6 +341,26 @@ fn fmt_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             }
             for s in body {
                 fmt_stmt(s, indent + 1, out);
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        Stmt::ForIn {
+            var_name,
+            iterable,
+            body,
+            ..
+        } => {
+            out.push_str(&format!("{pad}for {var_name} in {} {{\n", fmt_expr(iterable)));
+            for s in body {
+                fmt_stmt(s, indent + 1, out);
+            }
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        Stmt::Defaults { fields, .. } => {
+            out.push_str(&format!("{pad}defaults {{\n"));
+            let inner = "  ".repeat(indent + 1);
+            for (k, v) in fields {
+                out.push_str(&format!("{inner}{k}: {}\n", fmt_expr(v)));
             }
             out.push_str(&format!("{pad}}}\n"));
         }

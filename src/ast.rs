@@ -88,6 +88,8 @@ pub struct ContourItem {
 #[derive(Debug, Clone)]
 pub struct ContourDecl {
     pub name: String,
+    pub mirror: Option<Expr>,
+    pub coords: Option<String>,
     pub items: Vec<ContourItem>,
     pub span: SourceSpan,
 }
@@ -95,6 +97,8 @@ pub struct ContourDecl {
 #[derive(Debug, Clone)]
 pub struct PointsDecl {
     pub name: String,
+    pub mirror: Option<Expr>,
+    pub coords: Option<String>,
     pub points: Vec<Expr>,
     pub span: SourceSpan,
 }
@@ -149,6 +153,16 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: SourceSpan,
     },
+    ForIn {
+        var_name: String,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    Defaults {
+        fields: Vec<(String, Expr)>,
+        span: SourceSpan,
+    },
     Apply {
         transforms: Vec<TransformSpec>,
         body: Vec<Stmt>,
@@ -185,6 +199,7 @@ pub struct SetupDecl {
     pub workholding: Vec<(String, Expr)>,
     pub datum: Vec<(String, Expr)>,
     pub safety: Vec<(String, Expr)>,
+    pub defaults: Vec<(String, Expr)>,
     pub steps: Vec<StepDecl>,
     pub span: SourceSpan,
 }
@@ -201,6 +216,9 @@ pub struct ProgramAst {
     pub tool_order: Option<String>,
     pub params: Vec<(String, Expr)>,
     pub asserts: Vec<AssertStmt>,
+    pub coords: Vec<(String, Expr)>,
+    pub safety: Vec<(String, Expr)>,
+    pub defaults: Vec<(String, Expr)>,
     pub machine: Vec<(String, Expr)>,
     pub stock: Vec<(String, Expr)>,
     pub tools: Vec<ToolDecl>,

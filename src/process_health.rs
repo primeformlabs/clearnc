@@ -2747,18 +2747,9 @@ pub(crate) fn prior_internal_rough_ae_mm(
                             .and_then(|t| q_val(t.get("dia"), &[Dimension::Length, Dimension::Diameter]))
                             .unwrap_or(0.0);
                         if ddia > 0.1 && ddia < cdia {
-                            let matched_pt = match cand.fields.get("at") {
-                                Some(EvalVal::List(pts)) => pts.iter().any(|pv| match pv {
-                                    EvalVal::Tuple(t) if t.len() >= 2 => {
-                                        let lx = t[0].as_qty().map(|q| q.value).unwrap_or(0.0);
-                                        let ly = t[1].as_qty().map(|q| q.value).unwrap_or(0.0);
-                                        let (wx, wy) = cand.transform.apply_xy(lx, ly);
-                                        (wx - ccx).hypot(wy - ccy) <= 0.15
-                                    }
-                                    _ => false,
-                                }),
-                                _ => false,
-                            };
+                            let matched_pt = crate::validator::resolve_op_points(cand, prog)
+                                .into_iter()
+                                .any(|(wx, wy)| (wx - ccx).hypot(wy - ccy) <= 0.15);
                             if matched_pt {
                                 let rem = ((cdia - ddia) * 0.5).max(0.05);
                                 remaining_wall = Some(remaining_wall.map_or(rem, |p| p.min(rem)));

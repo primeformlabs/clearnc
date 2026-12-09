@@ -220,6 +220,8 @@ pub fn expand_program(ast: &ProgramAst, report: &mut ValidationReport) -> Expand
     let mut exp = Expander {
         global_env: HashMap::new(),
         macros,
+        points: HashMap::new(),
+        contour_mirrors: HashMap::new(),
         op_counter: 0,
     };
     exp.run(ast, report)
@@ -228,6 +230,8 @@ pub fn expand_program(ast: &ProgramAst, report: &mut ValidationReport) -> Expand
 struct Expander {
     global_env: HashMap<String, EvalVal>,
     macros: HashMap<String, MacroDecl>,
+    points: HashMap<String, Vec<(f64, f64)>>,
+    contour_mirrors: HashMap<String, Vec<Transform2D>>,
     op_counter: usize,
 }
 
@@ -244,6 +248,11 @@ impl Expander {
         for a in &ast.asserts {
             self.check_assert(a, &self.global_env, None, None, report);
         }
+
+        let coords_fields = self.eval_fields(&ast.coords, &self.global_env, None, None, report);
+        let coord_origin = resolve_coord_origin(&coords_fields, ast.span, report);
+        let global_safety = self.eval_fields(&ast.safety, &self.global_env, None, None, report);
+        let global_defaults = self.eval_fields(&ast.defaults, &self.global_env, None, None, report);
 
         let machine = self.eval_fields(&ast.machine, &self.global_env, None, None, report);
         let stock = self.eval_fields(&ast.stock, &self.global_env, None, None, report);
@@ -317,40 +326,129 @@ impl Expander {
 
         let mut contours = HashMap::new();
         for c in &ast.contours {
+            let use_shift = !is_centered_coords_mode(c.coords.as_deref(), c.span, report);
+            let (ox, oy) = if use_shift { coord_origin } else { (0.0, 0.0) };
             let mut items = Vec::new();
             for it in &c.items {
-                let f = self.eval_fields(&it.fields, &self.global_env, None, None, report);
+                let mut f = self.eval_fields(&it.fields, &self.global_env, None, None, report);
+                if ox.abs() > 1e-9 || oy.abs() > 1e-9 {
+                    shift_contour_item_fields(&mut f, ox, oy);
+                }
                 items.push(normalize_contour_item(&c.name, &it.kind, f, it.span, report));
             }
             let items = blend_path_contour_if_needed(&c.name, items, c.span, report);
-            contours.insert(
-                c.name.clone(),
-                EvaluatedContour {
-                    name: c.name.clone(),
-                    items,
-                    span: c.span,
-                },
-            );
+            let evaluated = EvaluatedContour {
+                name: c.name.clone(),
+                items,
+                span: c.span,
+            };
+            if let Some(ref mirror_expr) = c.mirror {
+                match self.eval_expr(mirror_expr, &self.global_env) {
+                    Ok(mv) => {
+                        let (mx, my) = parse_mirror_axes(&mv);
+                        if mx || my {
+                            let variants = build_contour_mirror_variants(&evaluated, mx, my);
+                            if variants.len() > 1 {
+                                self.contour_mirrors.insert(c.name.clone(), variants);
+                            }
+                        }
+                    }
+                    Err(e) => report.add_error(e.code, e.rule, e.msg, Some(e.span), None, None, None),
+                }
+            }
+            contours.insert(c.name.clone(), evaluated);
         }
 
         let mut points = HashMap::new();
         for pd in &ast.points {
+            let use_shift = !is_centered_coords_mode(pd.coords.as_deref(), pd.span, report);
+            let (ox, oy) = if use_shift { coord_origin } else { (0.0, 0.0) };
             let mut pts = Vec::new();
             for pe in &pd.points {
                 match self.eval_expr(pe, &self.global_env).and_then(|v| as_xy_mm(&v, pe.span())) {
-                    Ok(xy) => pts.push(xy),
+                    Ok((x, y)) => pts.push((x - ox, y - oy)),
+                    Err(e) => report.add_error(e.code, e.rule, e.msg, Some(e.span), None, None, None),
+                }
+            }
+            if let Some(ref mirror_expr) = pd.mirror {
+                match self.eval_expr(mirror_expr, &self.global_env) {
+                    Ok(mv) => {
+                        let (mx, my) = parse_mirror_axes(&mv);
+                        if mx || my {
+                            pts = expand_points_mirrors(&pts, mx, my);
+                        }
+                    }
                     Err(e) => report.add_error(e.code, e.rule, e.msg, Some(e.span), None, None, None),
                 }
             }
             points.insert(pd.name.clone(), pts);
         }
+        self.points = points.clone();
 
-        let mut setups = Vec::new();
+        let mut setups: Vec<ExpandedSetup> = Vec::new();
         for (s_idx, sdecl) in ast.setups.iter().enumerate() {
             let mut wh = self.eval_fields(&sdecl.workholding, &self.global_env, Some(&sdecl.title), None, report);
+            if wh.get("stages").and_then(EvalVal::as_str) == Some("inherit") {
+                let from_idx = wh
+                    .get("from_setup")
+                    .and_then(EvalVal::as_qty)
+                    .and_then(|q| q.as_int().ok())
+                    .filter(|&n| n >= 1)
+                    .map(|n| n as usize);
+                match from_idx.and_then(|n| setups.get(n - 1)) {
+                    Some(src_setup) => {
+                        if let Some(src_stages @ EvalVal::List(_)) = src_setup.workholding.get("stages") {
+                            wh.insert("stages".into(), src_stages.clone());
+                            for inherit_key in ["type", "clamp_clearance", "blend_overlap", "allow_overlapping_stages"] {
+                                if !wh.contains_key(inherit_key) {
+                                    if let Some(v) = src_setup.workholding.get(inherit_key) {
+                                        wh.insert(inherit_key.into(), v.clone());
+                                    }
+                                }
+                            }
+                        } else {
+                            report.add_error(
+                                "CNC-M06",
+                                "invalid_stages_inherit",
+                                format!(
+                                    "Setup '{}' specifies `stages: inherit` from Setup {}, but Setup {} does not define `stages`.",
+                                    sdecl.title, src_setup.index, src_setup.index
+                                ),
+                                Some(sdecl.span),
+                                Some(&sdecl.title),
+                                None,
+                                Some("Define `stages: [...]` in the referenced setup, or declare explicit stages here."),
+                            );
+                        }
+                    }
+                    None => {
+                        report.add_error(
+                            "CNC-M06",
+                            "invalid_stages_inherit",
+                            format!(
+                                "Setup '{}' specifies `stages: inherit`, which requires a valid `from_setup: N` referencing an earlier setup.",
+                                sdecl.title
+                            ),
+                            Some(sdecl.span),
+                            Some(&sdecl.title),
+                            None,
+                            Some("Add `from_setup: 1` (referencing an earlier setup that defines `stages`) in `workholding { ... }`."),
+                        );
+                    }
+                }
+            }
             expand_workholding_mirrors(&mut wh);
             let datum = self.eval_fields(&sdecl.datum, &self.global_env, Some(&sdecl.title), None, report);
-            let safety = self.eval_fields(&sdecl.safety, &self.global_env, Some(&sdecl.title), None, report);
+            let mut safety = global_safety.clone();
+            let setup_safety = self.eval_fields(&sdecl.safety, &self.global_env, Some(&sdecl.title), None, report);
+            for (k, v) in setup_safety {
+                safety.insert(k, v);
+            }
+            let mut setup_defaults = global_defaults.clone();
+            let local_defaults = self.eval_fields(&sdecl.defaults, &self.global_env, Some(&sdecl.title), None, report);
+            for (k, v) in local_defaults {
+                setup_defaults.insert(k, v);
+            }
             let orient = sdecl
                 .orientation
                 .clone()
@@ -363,6 +461,7 @@ impl Expander {
                 self.expand_stmts(
                     &st.body,
                     &env,
+                    &setup_defaults,
                     &Transform2D::default(),
                     None,
                     &[],
@@ -531,6 +630,7 @@ impl Expander {
         &mut self,
         stmts: &[Stmt],
         env: &HashMap<String, EvalVal>,
+        defaults: &HashMap<String, EvalVal>,
         transform: &Transform2D,
         work_plane: Option<&WorkPlaneSpec>,
         macro_stack: &[String],
@@ -540,24 +640,102 @@ impl Expander {
         out_ops: &mut Vec<ExpandedOp>,
         report: &mut ValidationReport,
     ) {
+        let mut scope_defaults = defaults.clone();
         for stmt in stmts {
             match stmt {
                 Stmt::Assert(a) => self.check_assert(a, env, Some(setup_title), Some(step_title), report),
-                Stmt::Op { kind, fields, span } => {
+                Stmt::Defaults { fields, .. } => {
                     let ev = self.eval_fields(fields, env, Some(setup_title), Some(step_title), report);
-                    self.op_counter += 1;
-                    out_ops.push(ExpandedOp {
-                        kind: kind.clone(),
-                        fields: ev,
-                        setup_title: setup_title.to_string(),
-                        step_title: step_title.to_string(),
-                        step_index,
-                        op_index: self.op_counter,
-                        transform: transform.clone(),
-                        work_plane: work_plane.cloned(),
-                        macro_trace: macro_stack.to_vec(),
-                        span: *span,
-                    });
+                    for (k, v) in ev {
+                        scope_defaults.insert(k, v);
+                    }
+                }
+                Stmt::Op { kind, fields, span } => {
+                    let mut ev = self.eval_fields(fields, env, Some(setup_title), Some(step_title), report);
+                    if !scope_defaults.is_empty() {
+                        let allowed = crate::validator::allowed_op_keys(kind);
+                        for (k, v) in &scope_defaults {
+                            if !ev.contains_key(k)
+                                && allowed.map_or(true, |keys| keys.contains(&k.as_str()))
+                            {
+                                ev.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+
+                    // Expand multi-contour ops (`contours: [a, b]` or `contour: [a, b]` or `boundary: [a, b]`)
+                    let mut op_variants: Vec<HashMap<String, EvalVal>> = Vec::new();
+                    if let Some(EvalVal::List(c_items)) = ev.remove("contours") {
+                        let target_key = if matches!(
+                            kind.as_str(),
+                            "pocket" | "rest_pocket" | "level_rough" | "surface_finish"
+                        ) {
+                            "boundary"
+                        } else {
+                            "contour"
+                        };
+                        for item in c_items {
+                            let mut sub = ev.clone();
+                            sub.insert(target_key.into(), item);
+                            op_variants.push(sub);
+                        }
+                    } else if matches!(ev.get("contour"), Some(EvalVal::List(_))) {
+                        if let Some(EvalVal::List(c_items)) = ev.remove("contour") {
+                            for item in c_items {
+                                let mut sub = ev.clone();
+                                sub.insert("contour".into(), item);
+                                op_variants.push(sub);
+                            }
+                        }
+                    } else if matches!(ev.get("boundary"), Some(EvalVal::List(_))) {
+                        if let Some(EvalVal::List(c_items)) = ev.remove("boundary") {
+                            for item in c_items {
+                                let mut sub = ev.clone();
+                                sub.insert("boundary".into(), item);
+                                op_variants.push(sub);
+                            }
+                        }
+                    } else {
+                        op_variants.push(ev);
+                    }
+
+                    for op_ev in op_variants {
+                        let cname = op_ev
+                            .get("contour")
+                            .or_else(|| op_ev.get("boundary"))
+                            .and_then(EvalVal::as_str);
+                        if let Some(mirror_xforms) = cname.and_then(|n| self.contour_mirrors.get(n)).cloned() {
+                            for mxform in &mirror_xforms {
+                                self.op_counter += 1;
+                                out_ops.push(ExpandedOp {
+                                    kind: kind.clone(),
+                                    fields: op_ev.clone(),
+                                    setup_title: setup_title.to_string(),
+                                    step_title: step_title.to_string(),
+                                    step_index,
+                                    op_index: self.op_counter,
+                                    transform: transform.compose(mxform),
+                                    work_plane: work_plane.cloned(),
+                                    macro_trace: macro_stack.to_vec(),
+                                    span: *span,
+                                });
+                            }
+                        } else {
+                            self.op_counter += 1;
+                            out_ops.push(ExpandedOp {
+                                kind: kind.clone(),
+                                fields: op_ev,
+                                setup_title: setup_title.to_string(),
+                                step_title: step_title.to_string(),
+                                step_index,
+                                op_index: self.op_counter,
+                                transform: transform.clone(),
+                                work_plane: work_plane.cloned(),
+                                macro_trace: macro_stack.to_vec(),
+                                span: *span,
+                            });
+                        }
+                    }
                 }
                 Stmt::Repeat {
                     count,
@@ -598,6 +776,7 @@ impl Expander {
                                 self.expand_stmts(
                                     body,
                                     &loop_env,
+                                    &scope_defaults,
                                     transform,
                                     work_plane,
                                     macro_stack,
@@ -692,6 +871,7 @@ impl Expander {
                                 self.expand_stmts(
                                     body,
                                     &loop_env,
+                                    &scope_defaults,
                                     transform,
                                     work_plane,
                                     macro_stack,
@@ -702,6 +882,55 @@ impl Expander {
                                     report,
                                 );
                                 cur += stq.value;
+                            }
+                        }
+                        Err(e) => report.add_error(
+                            e.code,
+                            e.rule,
+                            e.msg,
+                            Some(e.span),
+                            Some(setup_title),
+                            Some(step_title),
+                            None,
+                        ),
+                    }
+                }
+                Stmt::ForIn {
+                    var_name,
+                    iterable,
+                    body,
+                    span,
+                } => {
+                    match self.eval_for_in_items(iterable, env, *span) {
+                        Ok(items) => {
+                            if items.len() > MAX_LOOP_ITERATIONS {
+                                report.add_error(
+                                    "CNC-U03",
+                                    "bounded_loop",
+                                    format!("for-in loop exceeded safe iteration cap ({MAX_LOOP_ITERATIONS})"),
+                                    Some(*span),
+                                    Some(setup_title),
+                                    Some(step_title),
+                                    None,
+                                );
+                            } else {
+                                for item in items {
+                                    let mut loop_env = env.clone();
+                                    loop_env.insert(var_name.clone(), item);
+                                    self.expand_stmts(
+                                        body,
+                                        &loop_env,
+                                        &scope_defaults,
+                                        transform,
+                                        work_plane,
+                                        macro_stack,
+                                        setup_title,
+                                        step_title,
+                                        step_index,
+                                        out_ops,
+                                        report,
+                                    );
+                                }
                             }
                         }
                         Err(e) => report.add_error(
@@ -831,6 +1060,7 @@ impl Expander {
                         self.expand_stmts(
                             &mdecl.body,
                             &call_env,
+                            &scope_defaults,
                             transform,
                             work_plane,
                             &next_stack,
@@ -876,6 +1106,7 @@ impl Expander {
                             self.expand_stmts(
                                 body,
                                 env,
+                                &scope_defaults,
                                 inst,
                                 work_plane,
                                 macro_stack,
@@ -944,6 +1175,7 @@ impl Expander {
                     self.expand_stmts(
                         body,
                         env,
+                        &scope_defaults,
                         transform,
                         Some(&spec),
                         macro_stack,
@@ -955,6 +1187,44 @@ impl Expander {
                     );
                 }
             }
+        }
+    }
+
+    fn eval_for_in_items(
+        &self,
+        iterable: &Expr,
+        env: &HashMap<String, EvalVal>,
+        span: SourceSpan,
+    ) -> Result<Vec<EvalVal>, EvalErr> {
+        let val = self.eval_expr(iterable, env)?;
+        match val {
+            EvalVal::List(items) => Ok(items),
+            EvalVal::Ident(name) | EvalVal::Str(name) => {
+                if let Some(pts) = self.points.get(&name) {
+                    Ok(pts
+                        .iter()
+                        .map(|&(x, y)| {
+                            EvalVal::Tuple(vec![
+                                EvalVal::Qty(Quantity::mm(x)),
+                                EvalVal::Qty(Quantity::mm(y)),
+                            ])
+                        })
+                        .collect())
+                } else {
+                    Err(EvalErr {
+                        code: "CNC-U13",
+                        rule: "unknown_points",
+                        msg: format!("for-in loop references unknown points list '{name}'."),
+                        span,
+                    })
+                }
+            }
+            _ => Err(EvalErr {
+                code: "CNC-U03",
+                rule: "invalid_for_iterable",
+                msg: "for-in loop expects a literal list `[...]` or a declared `points` name.".into(),
+                span,
+            }),
         }
     }
 
@@ -2341,6 +2611,208 @@ fn parse_mirror_axes(val: &EvalVal) -> (bool, bool) {
         _ => {}
     }
     (mx, my)
+}
+
+fn resolve_coord_origin(
+    fields: &HashMap<String, EvalVal>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) -> (f64, f64) {
+    if fields.is_empty() {
+        return (0.0, 0.0);
+    }
+    for k in fields.keys() {
+        if !matches!(k.as_str(), "origin" | "size") {
+            report.add_error(
+                "CNC-U00",
+                "unknown_coords_field",
+                format!("Unknown field '{k}' in `coords` block. Expected 'origin' or 'size'."),
+                Some(span),
+                None,
+                None,
+                None,
+            );
+        }
+    }
+    match fields.get("origin") {
+        None => (0.0, 0.0),
+        Some(v @ EvalVal::Tuple(_)) => match as_xy_mm(v, span) {
+            Ok((ox, oy)) => (ox, oy),
+            Err(e) => {
+                report.add_error(e.code, e.rule, e.msg, Some(e.span), None, None, None);
+                (0.0, 0.0)
+            }
+        },
+        Some(EvalVal::Ident(s) | EvalVal::Str(s)) => match s.to_ascii_lowercase().as_str() {
+            "center" | "centered" | "stock_center" => (0.0, 0.0),
+            "bottom_left" | "lower_left" => match fields.get("size").map(|v| as_xy_mm(v, span)) {
+                Some(Ok((w, h))) if w > 0.0 && h > 0.0 => (w * 0.5, h * 0.5),
+                _ => {
+                    report.add_error(
+                        "CNC-U01",
+                        "invalid_coords_origin",
+                        "`coords { origin: bottom_left }` requires positive `size: (part_x, part_y)` (or use `origin: (cx, cy)` directly).",
+                        Some(span),
+                        None,
+                        None,
+                        Some("Add `size: (part_x, part_y)` inside `coords { ... }`, or write `origin: (part_x / 2, part_y / 2)`."),
+                    );
+                    (0.0, 0.0)
+                }
+            },
+            other => {
+                report.add_error(
+                    "CNC-U00",
+                    "invalid_coords_origin",
+                    format!(
+                        "Unknown `coords.origin` value '{other}'. Expected `(cx, cy)`, `bottom_left`, or `center`."
+                    ),
+                    Some(span),
+                    None,
+                    None,
+                    None,
+                );
+                (0.0, 0.0)
+            }
+        },
+        Some(_) => {
+            report.add_error(
+                "CNC-U01",
+                "invalid_coords_origin",
+                "`coords.origin` must be a `(x mm, y mm)` tuple or `bottom_left` / `center`.",
+                Some(span),
+                None,
+                None,
+                None,
+            );
+            (0.0, 0.0)
+        }
+    }
+}
+
+fn is_centered_coords_mode(
+    mode: Option<&str>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) -> bool {
+    let Some(m) = mode else {
+        return false;
+    };
+    match m.to_ascii_lowercase().as_str() {
+        "centered" | "center" | "stock_center" => true,
+        "drawing" | "part" | "origin" => false,
+        other => {
+            report.add_error(
+                "CNC-U00",
+                "invalid_coords_mode",
+                format!("Unknown `coords:` mode '{other}'. Expected `centered` or `drawing`."),
+                Some(span),
+                None,
+                None,
+                None,
+            );
+            false
+        }
+    }
+}
+
+fn shift_xy_tuple(val: &mut EvalVal, ox: f64, oy: f64) {
+    if let EvalVal::Tuple(items) = val {
+        if items.len() >= 2 {
+            if let (Some(mut qx), Some(mut qy)) = (items[0].as_qty(), items[1].as_qty()) {
+                if qx.dimension == Dimension::Length && qy.dimension == Dimension::Length {
+                    qx.value -= ox;
+                    qy.value -= oy;
+                    items[0] = EvalVal::Qty(qx);
+                    items[1] = EvalVal::Qty(qy);
+                }
+            }
+        }
+    }
+}
+
+fn shift_contour_item_fields(fields: &mut HashMap<String, EvalVal>, ox: f64, oy: f64) {
+    for key in [
+        "center", "p1", "p2", "p3", "through", "from", "to", "corner", "origin", "point",
+    ] {
+        if let Some(v) = fields.get_mut(key) {
+            shift_xy_tuple(v, ox, oy);
+        }
+    }
+    for list_key in ["points", "vertices"] {
+        if let Some(EvalVal::List(pts)) = fields.get_mut(list_key) {
+            for pt in pts.iter_mut() {
+                shift_xy_tuple(pt, ox, oy);
+            }
+        }
+    }
+}
+
+fn expand_points_mirrors(pts: &[(f64, f64)], mx: bool, my: bool) -> Vec<(f64, f64)> {
+    let x_signs: &[f64] = if mx { &[1.0, -1.0] } else { &[1.0] };
+    let y_signs: &[f64] = if my { &[1.0, -1.0] } else { &[1.0] };
+    let mut out = Vec::with_capacity(pts.len() * x_signs.len() * y_signs.len());
+    let mut seen: Vec<(i64, i64)> = Vec::new();
+    for &(x, y) in pts {
+        for &sx in x_signs {
+            for &sy in y_signs {
+                let nx = if (x * sx).abs() < 1e-9 { 0.0 } else { x * sx };
+                let ny = if (y * sy).abs() < 1e-9 { 0.0 } else { y * sy };
+                let key = ((nx * 10000.0).round() as i64, (ny * 10000.0).round() as i64);
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                out.push((nx, ny));
+            }
+        }
+    }
+    out
+}
+
+fn build_contour_mirror_variants(
+    cont: &EvaluatedContour,
+    mx: bool,
+    my: bool,
+) -> Vec<Transform2D> {
+    let x_signs: &[f64] = if mx { &[1.0, -1.0] } else { &[1.0] };
+    let y_signs: &[f64] = if my { &[1.0, -1.0] } else { &[1.0] };
+    let base_poly = crate::geom2d::contour_to_polygon(cont);
+    let mut out = Vec::new();
+    let mut seen_sigs: Vec<Vec<(i64, i64)>> = Vec::new();
+    for &sx in x_signs {
+        for &sy in y_signs {
+            let label = match (sx < 0.0, sy < 0.0) {
+                (false, false) => "orig".to_string(),
+                (true, false) => "mirror_x".to_string(),
+                (false, true) => "mirror_y".to_string(),
+                (true, true) => "mirror_xy".to_string(),
+            };
+            let xf = Transform2D {
+                a: sx,
+                d: sy,
+                label,
+                ..Default::default()
+            };
+            if let Some(ref poly) = base_poly {
+                let mut sig: Vec<(i64, i64)> = poly
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (tx, ty) = xf.apply_xy(x, y);
+                        ((tx * 100.0).round() as i64, (ty * 100.0).round() as i64)
+                    })
+                    .collect();
+                sig.sort_unstable();
+                sig.dedup();
+                if seen_sigs.contains(&sig) {
+                    continue;
+                }
+                seen_sigs.push(sig);
+            }
+            out.push(xf);
+        }
+    }
+    out
 }
 
 pub(crate) fn expand_clamp_list_mirrors(items: &[EvalVal]) -> Vec<EvalVal> {
