@@ -360,6 +360,17 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         .and_then(EvalVal::as_str)
                         .unwrap_or("Reposition strap clamps");
                     let rel_names = extract_string_list(op.fields.get("release_clamps"));
+                    let inst_clamps: Vec<crate::workholding_stages::StageClamp> =
+                        match op.fields.get("install_clamps") {
+                            Some(EvalVal::List(items)) => items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(ci, v)| {
+                                    crate::workholding_stages::parse_clamp_eval(v, ci)
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
                     let inst_names: Vec<String> = match op.fields.get("install_clamps") {
                         Some(EvalVal::List(items)) => items
                             .iter()
@@ -374,12 +385,25 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .collect(),
                         _ => Vec::new(),
                     };
+                    let wp_bounds =
+                        crate::workholding_stages::setup_workpiece_xy_bounds(prog, setup);
+                    let grip_note = crate::workholding_stages::format_clamp_group_grip_summary(
+                        &inst_clamps,
+                        &wp_bounds,
+                    );
                     let mut checklist = vec![format!("1. {reason}")];
                     if !inst_names.is_empty() {
-                        checklist.push(format!(
-                            "2. INSTALL & TIGHTEN new clamps FIRST: {} (keeps workpiece locked on {setup_work_offset})",
-                            inst_names.join(", ")
-                        ));
+                        let install_line = match grip_note {
+                            Some(gn) => format!(
+                                "2. INSTALL & TIGHTEN new clamps FIRST: {} ({gn}; keeps workpiece locked on {setup_work_offset})",
+                                inst_names.join(", ")
+                            ),
+                            None => format!(
+                                "2. INSTALL & TIGHTEN new clamps FIRST: {} (keeps workpiece locked on {setup_work_offset})",
+                                inst_names.join(", ")
+                            ),
+                        };
+                        checklist.push(install_line);
                         checklist.push(format!(
                             "3. THEN REMOVE released clamps completely from toolpath zone: {}",
                             rel_names.join(", ")

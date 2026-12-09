@@ -1652,16 +1652,86 @@ export function buildFixtureSolidAndEdgeMesh(M, fullCount, theme = 'dark') {
     }
   }
 
-  // 6. Active Strap Clamps (Plan 3 / Clamp Swap)
+  // 6. Active Strap Clamps (Plan 3 / Clamp Swap — Two-Part Clamping Toe + Outboard Strap & Heel Block)
   if (Array.isArray(M.clamps)) {
-    const col = [0.84, 0.46, 0.14];
+    const fallbackCol = [0.84, 0.46, 0.14];
+    const toeCol = [0.86, 0.48, 0.14];   // warm bronze/copper clamping nose on workpiece
+    const strapCol = [0.52, 0.56, 0.62]; // brushed steel strap bar outboard of workpiece edge
+    const heelCol = [0.32, 0.37, 0.44];  // dark gunmetal heel/step block dropping to table zMin
     for (const cl of M.clamps) {
       const notYetInstalled = cl.installed_at_segment != null && fullCount < cl.installed_at_segment;
       const released = cl.released_at_segment != null && fullCount >= cl.released_at_segment;
       if (notYetInstalled || released) continue;
       const zBot = cl.z_top > zMax + 0.25 ? zMax + 0.05 : zMax - 1.0;
       const zTop = Math.max(zBot + 0.5, cl.z_top);
-      mb.addSolidBox(cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, col, true);
+      const isThroughHole = typeof cl.mount === 'string' && cl.mount.toLowerCase() === 'through_hole';
+      const wb = Array.isArray(cl.workpiece_bounds) && cl.workpiece_bounds.length === 4
+        ? cl.workpiece_bounds
+        : [xMin, xMax, yMin, yMax];
+      const [wx0, wx1, wy0, wy1] = wb;
+      const outPY = Math.max(0, cl.y_max - wy1);
+      const outMY = Math.max(0, wy0 - cl.y_min);
+      const outPX = Math.max(0, cl.x_max - wx1);
+      const outMX = Math.max(0, wx0 - cl.x_min);
+      const straddlesOutside = !isThroughHole && Math.max(outPY, outMY, outPX, outMX) > 0.5;
+
+      if (!straddlesOutside) {
+        mb.addSolidBox(cl.x_min, cl.x_max, cl.y_min, cl.y_max, zBot, zTop, fallbackCol, true);
+        continue;
+      }
+
+      const ix0 = Math.max(cl.x_min, wx0);
+      const ix1 = Math.min(cl.x_max, wx1);
+      const iy0 = Math.max(cl.y_min, wy0);
+      const iy1 = Math.min(cl.y_max, wy1);
+      const hasInboard = (ix1 - ix0) > 0.25 && (iy1 - iy0) > 0.25;
+
+      if (hasInboard) {
+        // Clamping Toe sitting squarely on the workpiece (visualizes exact bite overlap)
+        mb.addSolidBox(ix0, ix1, iy0, iy1, zBot, zTop, toeCol, true);
+      }
+
+      // Exact non-overlapping outboard strips (steel strap bar + gunmetal heel block)
+      const strips = [];
+      if (!hasInboard) {
+        strips.push({ x0: cl.x_min, x1: cl.x_max, y0: cl.y_min, y1: cl.y_max, dir: 'none' });
+      } else {
+        if (cl.y_max - iy1 > 0.25) strips.push({ x0: cl.x_min, x1: cl.x_max, y0: iy1, y1: cl.y_max, dir: '+y' });
+        if (iy0 - cl.y_min > 0.25) strips.push({ x0: cl.x_min, x1: cl.x_max, y0: cl.y_min, y1: iy0, dir: '-y' });
+        if (cl.x_max - ix1 > 0.25) strips.push({ x0: ix1, x1: cl.x_max, y0: iy0, y1: iy1, dir: '+x' });
+        if (ix0 - cl.x_min > 0.25) strips.push({ x0: cl.x_min, x1: ix0, y0: iy0, y1: iy1, dir: '-x' });
+      }
+
+      for (const s of strips) {
+        // Steel strap bar bridging cleanly from the bronze clamping toe outward over the edge
+        mb.addSolidBox(s.x0, s.x1, s.y0, s.y1, zBot, zTop, strapCol, true);
+        // Dark gunmetal heel/step block dropping down to zMin under the outboard strap arm
+        if (zBot > zMin + 0.5) {
+          let hx0 = s.x0, hx1 = s.x1, hy0 = s.y0, hy1 = s.y1;
+          const dxS = hx1 - hx0;
+          const dyS = hy1 - hy0;
+          if (s.dir === '+y') {
+            hy0 += Math.min(3.5, dyS * 0.22);
+            const ins = Math.min(0.6, dxS * 0.04);
+            hx0 += ins; hx1 -= ins;
+          } else if (s.dir === '-y') {
+            hy1 -= Math.min(3.5, dyS * 0.22);
+            const ins = Math.min(0.6, dxS * 0.04);
+            hx0 += ins; hx1 -= ins;
+          } else if (s.dir === '+x') {
+            hx0 += Math.min(3.5, dxS * 0.22);
+            const ins = Math.min(0.6, dyS * 0.04);
+            hy0 += ins; hy1 -= ins;
+          } else if (s.dir === '-x') {
+            hx1 -= Math.min(3.5, dxS * 0.22);
+            const ins = Math.min(0.6, dyS * 0.04);
+            hy0 += ins; hy1 -= ins;
+          }
+          if (hx1 - hx0 > 0.5 && hy1 - hy0 > 0.5) {
+            mb.addSolidBox(hx0, hx1, hy0, hy1, zMin, zBot, heelCol, true);
+          }
+        }
+      }
     }
   }
 

@@ -376,7 +376,17 @@ impl Expander {
                     index: st_idx + 1,
                     title: st.title.clone(),
                     order: st.order.clone(),
-                    ops,
+                    ops: ops
+                        .into_iter()
+                        .map(|mut op| {
+                            if op.kind == "clamp_swap" {
+                                if let Some(EvalVal::List(items)) = op.fields.get_mut("install_clamps") {
+                                    *items = expand_clamp_list_mirrors(items);
+                                }
+                            }
+                            op
+                        })
+                        .collect(),
                     span: st.span,
                 });
             }
@@ -392,7 +402,7 @@ impl Expander {
             });
         }
 
-        ExpandedProgram {
+        let mut prog = ExpandedProgram {
             spec_version: ast.spec_version.clone(),
             name: ast.name.clone(),
             flavor: ast.flavor.clone(),
@@ -411,7 +421,9 @@ impl Expander {
             contours,
             points,
             setups,
-        }
+        };
+        crate::workholding_stages::resolve_edge_clamps_in_program(&mut prog, report);
+        prog
     }
 
     fn eval_profile_seg(&self, pname: &str, seg: &ProfileSegment) -> Result<EvaluatedProfileSeg, EvalErr> {
@@ -2366,6 +2378,67 @@ pub(crate) fn expand_clamp_list_mirrors(items: &[EvalVal]) -> Vec<EvalVal> {
 
         let x_signs: &[f64] = if mx { &[1.0, -1.0] } else { &[1.0] };
         let y_signs: &[f64] = if my { &[1.0, -1.0] } else { &[1.0] };
+
+        // Detect edge-relative clamps (`edge: "+y", at: ...`) so mirroring flips the edge
+        // cleanly (`+y` <-> `-y`, `+x` <-> `-x`) while preserving exact inward `bite` & outward `overhang`.
+        let edge_spec = kwargs
+            .get("edge")
+            .and_then(EvalVal::as_str)
+            .and_then(crate::workholding_stages::ClampEdge::parse);
+        if let Some(edge) = edge_spec {
+            let at_qty = kwargs
+                .get("at")
+                .and_then(EvalVal::as_qty)
+                .unwrap_or(Quantity::new(0.0, Dimension::Length));
+            let mut seen_edges: Vec<(crate::workholding_stages::ClampEdge, i64)> = Vec::new();
+            for &sx in x_signs {
+                for &sy in y_signs {
+                    let (new_edge, new_at, eff_x, eff_y) = if edge.is_x_edge() {
+                        let ne = if sx < 0.0 { edge.flip_x() } else { edge };
+                        let na = at_qty.value * sy;
+                        let ex = if ne == crate::workholding_stages::ClampEdge::PosX { 1.0 } else { -1.0 };
+                        (ne, na, ex, na)
+                    } else {
+                        let ne = if sy < 0.0 { edge.flip_y() } else { edge };
+                        let na = at_qty.value * sx;
+                        let ey = if ne == crate::workholding_stages::ClampEdge::PosY { 1.0 } else { -1.0 };
+                        (ne, na, na, ey)
+                    };
+                    let key = (new_edge, (new_at * 1000.0).round() as i64);
+                    if seen_edges.contains(&key) {
+                        continue;
+                    }
+                    seen_edges.push(key);
+
+                    let mut kw = kwargs.clone();
+                    kw.remove("mirror");
+                    let mut suffix = String::new();
+                    if mx && eff_x.abs() > 1e-6 {
+                        suffix.push_str(if eff_x >= 0.0 { "_px" } else { "_mx" });
+                    }
+                    if my && eff_y.abs() > 1e-6 {
+                        suffix.push_str(if eff_y >= 0.0 { "_py" } else { "_my" });
+                    }
+                    let final_name = if suffix.is_empty() {
+                        base_name.clone()
+                    } else {
+                        format!("{base_name}{suffix}")
+                    };
+                    kw.insert("name".into(), EvalVal::Str(final_name));
+                    kw.insert("edge".into(), EvalVal::Str(new_edge.canonical_str().into()));
+                    let mut nat_q = at_qty;
+                    nat_q.value = new_at;
+                    kw.insert("at".into(), EvalVal::Qty(nat_q));
+
+                    out.push(EvalVal::Call {
+                        name: name.clone(),
+                        args: args.clone(),
+                        kwargs: kw,
+                    });
+                }
+            }
+            continue;
+        }
 
         // Detect on-axis centers so mirroring does not create duplicate overlapping clamps
         let center_xy = match kwargs.get("center") {

@@ -33,6 +33,93 @@ use crate::validator::{parse_tool_holder_stages, resolve_op_points};
 pub const DEFAULT_CLAMP_CLEARANCE_MM: f64 = 2.5;
 /// Default XY overlap where split `face_mill` or contour segments rejoin across stages.
 pub const DEFAULT_BLEND_OVERLAP_MM: f64 = 4.0;
+/// Default outward overhang past the workpiece edge toward the T-slot for edge-relative clamps.
+pub const DEFAULT_CLAMP_OVERHANG_MM: f64 = 40.0;
+/// Minimum recommended strap-clamp bite on ferrous/work-hardening alloys (steels, stainless, titanium, cast iron).
+pub const MIN_CLAMP_BITE_FERROUS_MM: f64 = 10.0;
+/// Minimum recommended strap-clamp bite on non-ferrous/polymer materials (aluminum, brass, copper, plastics).
+pub const MIN_CLAMP_BITE_NONFERROUS_MM: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClampEdge {
+    PosX,
+    NegX,
+    PosY,
+    NegY,
+}
+
+impl ClampEdge {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "+x" | "x+" | "pos_x" | "right" => Some(Self::PosX),
+            "-x" | "x-" | "neg_x" | "left" => Some(Self::NegX),
+            "+y" | "y+" | "pos_y" | "rear" | "back" => Some(Self::PosY),
+            "-y" | "y-" | "neg_y" | "front" => Some(Self::NegY),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_str(self) -> &'static str {
+        match self {
+            Self::PosX => "+x",
+            Self::NegX => "-x",
+            Self::PosY => "+y",
+            Self::NegY => "-y",
+        }
+    }
+
+    pub fn flip_x(self) -> Self {
+        match self {
+            Self::PosX => Self::NegX,
+            Self::NegX => Self::PosX,
+            other => other,
+        }
+    }
+
+    pub fn flip_y(self) -> Self {
+        match self {
+            Self::PosY => Self::NegY,
+            Self::NegY => Self::PosY,
+            other => other,
+        }
+    }
+
+    pub fn is_x_edge(self) -> bool {
+        matches!(self, Self::PosX | Self::NegX)
+    }
+}
+
+/// Active workpiece XY bounding box for a milling setup (`[x_min, x_max, y_min, y_max]`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorkpieceXyBounds {
+    /// Raw stock XY bounds in this setup's local XY frame.
+    pub raw_stock: [f64; 4],
+    /// Effective workpiece XY bounds in this setup's local XY frame.
+    /// Equals `raw_stock` unless a prior setup cut `profile_outside` deep enough to establish
+    /// a smaller finished outer perimeter on the face being clamped.
+    pub effective: [f64; 4],
+    /// True if a prior setup's outer profile reduced `effective` relative to `raw_stock`.
+    pub reduced_from_prior: bool,
+    /// 1-based setup index of the prior setup that established the reduced outer perimeter.
+    pub prior_setup_index: Option<usize>,
+}
+
+/// Measured grip geometry of a strap clamp against both effective workpiece and raw stock bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct ClampGrip {
+    /// Inward overlap onto the effective workpiece bounds (mm). `0.0` if no part contact.
+    pub bite_mm: f64,
+    /// Inward overlap onto the raw stock bounds (mm). `0.0` if outside raw stock.
+    pub stock_bite_mm: f64,
+    /// Outward overhang distance past the effective workpiece edge toward the T-slot (mm).
+    pub overhang_mm: f64,
+    /// Outward overhang distance past the raw stock edge (mm).
+    pub stock_overhang_mm: f64,
+    /// Dominant clamping axis (`Some('x')` for ±X edge, `Some('y')` for ±Y edge, `None` for interior).
+    pub axis: Option<char>,
+    /// True if clamp sits strictly inside the effective workpiece bounds (2.0mm edge tolerance).
+    pub strictly_inside: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct StageClamp {
@@ -223,6 +310,693 @@ pub fn parse_clamp_eval(it: &EvalVal, fallback_idx: usize) -> Option<StageClamp>
         polygon: None,
         raw_eval: it.clone(),
     })
+}
+
+/// Returns true if a clamp declares `mount: through_hole` (bolted through a part hole into a subplate).
+pub fn is_through_hole_clamp(c: &StageClamp) -> bool {
+    match &c.raw_eval {
+        EvalVal::Call { kwargs, .. } => kwargs
+            .get("mount")
+            .and_then(EvalVal::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("through_hole")),
+        _ => false,
+    }
+}
+
+/// Minimum recommended strap-clamp bite (mm) based on workpiece material family:
+/// - `10.0 mm` for work-hardening / ferrous steels, stainless, titanium, cast iron
+/// - `8.0 mm` for aluminum, brass/copper, and engineering plastics
+pub fn min_recommended_clamp_bite_mm(material: &str) -> f64 {
+    let mech = crate::turning_geom::material_mechanics(material);
+    match mech.name {
+        "Aluminum Alloy" | "Brass / Copper Alloy" | "Engineering Polymer (Acetal/Delrin)" => {
+            MIN_CLAMP_BITE_NONFERROUS_MM
+        }
+        _ => MIN_CLAMP_BITE_FERROUS_MM,
+    }
+}
+
+/// Compute raw stock XY bounds and effective active workpiece XY bounds for `setup`.
+///
+/// For Op 1 (or when no prior full-depth outer perimeter cut exists), `effective == raw_stock`.
+/// For flipped setups (`from_setup` > 0) where the prior setup cut `profile_outside` deep enough
+/// to establish the finished perimeter wall on the face being clamped (e.g. `z_bottom <= -(part_h - 1.0)`),
+/// `effective` reflects the flipped finished outer contour bounds!
+pub fn setup_workpiece_xy_bounds(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+) -> WorkpieceXyBounds {
+    let (raw_sx, raw_sy, raw_sz) = match prog.stock.get("size") {
+        Some(EvalVal::Tuple(t)) if t.len() >= 3 => (
+            eval_mm(t.first()).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(1)).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(2)).unwrap_or(20.0).abs().max(1.0),
+        ),
+        Some(EvalVal::Tuple(t)) if t.len() == 2 => (
+            eval_mm(t.first()).unwrap_or(100.0).abs().max(1.0),
+            eval_mm(t.get(1)).unwrap_or(100.0).abs().max(1.0),
+            20.0,
+        ),
+        _ => (100.0, 100.0, 20.0),
+    };
+
+    let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+    let resolved_ori = resolved_oris.iter().find(|o| o.setup_index == setup.index);
+    let rot = resolved_ori
+        .map(|o| o.rot)
+        .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&setup.orientation));
+    let (local_sx, local_sy, local_sz) =
+        crate::motion::setup_local_extents(rot, (raw_sx, raw_sy, raw_sz));
+
+    let raw_stock = if let Some(poly_raw) = prog
+        .stock
+        .get("points")
+        .or_else(|| prog.stock.get("vertices"))
+    {
+        let verts = parse_eval_vertices(Some(poly_raw), prog.stock.get("bulges"));
+        let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+        if let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) {
+            [x0, x1, y0, y1]
+        } else {
+            [-local_sx * 0.5, local_sx * 0.5, -local_sy * 0.5, local_sy * 0.5]
+        }
+    } else {
+        [-local_sx * 0.5, local_sx * 0.5, -local_sy * 0.5, local_sy * 0.5]
+    };
+
+    let mut bounds = WorkpieceXyBounds {
+        raw_stock,
+        effective: raw_stock,
+        reduced_from_prior: false,
+        prior_setup_index: None,
+    };
+
+    let Some(from_idx) = resolved_ori.and_then(|o| o.from_setup) else {
+        return bounds;
+    };
+    let Some(prev_setup) = prog.setups.iter().find(|s| s.index == from_idx) else {
+        return bounds;
+    };
+
+    let is_opp = crate::motion::is_opposite_axis(&prev_setup.orientation, &setup.orientation);
+    let is_same = crate::motion::is_same_axis(&prev_setup.orientation, &setup.orientation);
+    if !is_opp && !is_same {
+        return bounds;
+    }
+
+    let flip_mode = resolved_ori
+        .map(|o| o.flip_mode)
+        .unwrap_or(if is_same { "none" } else { "flip_front_to_back" });
+
+    // Compute prior setup's top facing removal and faced Z plane
+    let mut prev_max_from_z: Option<f64> = None;
+    let mut prev_min_to_z: Option<f64> = None;
+    for st in &prev_setup.steps {
+        for op in &st.ops {
+            if op.kind == "face_mill" {
+                let fz = eval_mm(op.fields.get("from_z")).unwrap_or(0.0);
+                let tz = eval_mm(op.fields.get("to_z")).unwrap_or(0.0);
+                prev_max_from_z = Some(prev_max_from_z.map_or(fz, |m| m.max(fz)));
+                prev_min_to_z = Some(prev_min_to_z.map_or(tz, |m| m.min(tz)));
+            }
+        }
+    }
+    let prev_removed_top_alw = match (prev_max_from_z, prev_min_to_z) {
+        (Some(fz), Some(tz)) => (fz - tz).max(0.0),
+        _ => 0.0,
+    };
+    let prev_faced_to_z = prev_min_to_z.unwrap_or(0.0);
+
+    // Part thickness in this setup
+    let part_h = eval_mm(setup.datum.get("part_thickness"))
+        .or_else(|| {
+            eval_mm(setup.workholding.get("parallels_top_z"))
+                .filter(|&z| z < 0.0)
+                .map(f64::abs)
+        })
+        .unwrap_or_else(|| (local_sz - prev_removed_top_alw).max(1.0));
+
+    // Z threshold in prev_setup where profile_outside reaches the face clamped in `setup`
+    let depth_threshold = if is_opp {
+        prev_faced_to_z.min(0.0) - (part_h - 1.0)
+    } else {
+        prev_faced_to_z - 1.0
+    };
+
+    // Scan prev_setup for deep profile_outside ops and find the finished outer contour bounds
+    // Keyed by contour name -> (min_leave_wall, transformed_bounds)
+    let mut best_by_contour: HashMap<String, (f64, [f64; 4])> = HashMap::new();
+    for st in &prev_setup.steps {
+        for op in &st.ops {
+            if op.kind != "profile_outside" {
+                continue;
+            }
+            let z_bot = eval_mm(op.fields.get("z_bottom")).unwrap_or(0.0);
+            if z_bot > depth_threshold {
+                continue;
+            }
+            let Some(cname) = op.fields.get("contour").and_then(EvalVal::as_str) else {
+                continue;
+            };
+            let Some(cont) = prog.contours.get(cname) else {
+                continue;
+            };
+            let Some(raw_poly) = contour_to_polygon(cont) else {
+                continue;
+            };
+            let flipped_pts: Vec<(f64, f64)> = raw_poly
+                .into_iter()
+                .map(|(x, y)| {
+                    let (tx, ty) = op.transform.apply_xy(x, y);
+                    crate::motion::transform_xy_for_flip(tx, ty, flip_mode)
+                })
+                .collect();
+            let Some((px0, px1, py0, py1)) = polygon_bounds(&flipped_pts) else {
+                continue;
+            };
+            let leave_w = eval_mm(op.fields.get("leave_wall")).unwrap_or(0.0).max(0.0);
+            let entry = best_by_contour
+                .entry(cname.to_string())
+                .or_insert((leave_w, [px0, px1, py0, py1]));
+            if leave_w < entry.0 {
+                entry.0 = leave_w;
+                entry.1 = [px0, px1, py0, py1];
+            }
+        }
+    }
+
+    // Pick the largest-area deep outer contour (the workpiece perimeter)
+    let mut best_outer: Option<(f64, [f64; 4])> = None;
+    for (_, (leave_w, [px0, px1, py0, py1])) in best_by_contour {
+        let ex0 = (px0 - leave_w).max(raw_stock[0]);
+        let ex1 = (px1 + leave_w).min(raw_stock[1]);
+        let ey0 = (py0 - leave_w).max(raw_stock[2]);
+        let ey1 = (py1 + leave_w).min(raw_stock[3]);
+        if ex1 <= ex0 + 0.5 || ey1 <= ey0 + 0.5 {
+            continue;
+        }
+        let area = (ex1 - ex0) * (ey1 - ey0);
+        if best_outer.map_or(true, |(best_a, _)| area > best_a) {
+            best_outer = Some((area, [ex0, ex1, ey0, ey1]));
+        }
+    }
+
+    if let Some((_, eff)) = best_outer {
+        let reduced = eff[0] > raw_stock[0] + 0.1
+            || eff[1] < raw_stock[1] - 0.1
+            || eff[2] > raw_stock[2] + 0.1
+            || eff[3] < raw_stock[3] - 0.1;
+        if reduced {
+            bounds.effective = eff;
+            bounds.reduced_from_prior = true;
+            bounds.prior_setup_index = Some(from_idx);
+        }
+    }
+
+    bounds
+}
+
+/// Resolve edge-relative `clamp(edge: ..., at: ..., width: ..., bite: ..., overhang: ...)` calls
+/// into concrete `(center, size)` tuples across all setups (`workholding.keep_out`,
+/// `workholding.stages[*].keep_out`, and `clamp_swap.install_clamps`), automatically using
+/// Op 2 effective workpiece bounds when Op 1 established the finished outer wall.
+pub fn resolve_edge_clamps_in_program(prog: &mut ExpandedProgram, report: &mut ValidationReport) {
+    if !matches!(prog.flavor.as_str(), "mill_3axis" | "mill_5axis") {
+        return;
+    }
+
+    // Precompute setup bounds from immutable view of `prog` so Op 2 sees Op 1's contours/ops cleanly
+    let setup_bounds: Vec<WorkpieceXyBounds> = prog
+        .setups
+        .iter()
+        .map(|s| setup_workpiece_xy_bounds(prog, s))
+        .collect();
+
+    for (s_idx, setup) in prog.setups.iter_mut().enumerate() {
+        let bounds = setup_bounds[s_idx];
+        let s_title = setup.title.clone();
+        let span = setup.span;
+
+        if let Some(EvalVal::List(items)) = setup.workholding.get_mut("keep_out") {
+            resolve_edge_clamp_list(items, &bounds, &s_title, None, span, report);
+        }
+        if let Some(EvalVal::List(stages)) = setup.workholding.get_mut("stages") {
+            for (st_idx, st) in stages.iter_mut().enumerate() {
+                if let EvalVal::Call { name, kwargs, .. } = st {
+                    if name == "stage" {
+                        let st_name = kwargs
+                            .get("name")
+                            .and_then(EvalVal::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Stage {}", st_idx + 1));
+                        if let Some(EvalVal::List(items)) = kwargs.get_mut("keep_out") {
+                            resolve_edge_clamp_list(
+                                items,
+                                &bounds,
+                                &s_title,
+                                Some(&st_name),
+                                span,
+                                report,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for step in &mut setup.steps {
+            for op in &mut step.ops {
+                if op.kind == "clamp_swap" {
+                    if let Some(EvalVal::List(items)) = op.fields.get_mut("install_clamps") {
+                        resolve_edge_clamp_list(
+                            items,
+                            &bounds,
+                            &s_title,
+                            Some(&step.title),
+                            op.span,
+                            report,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_edge_clamp_list(
+    items: &mut [EvalVal],
+    bounds: &WorkpieceXyBounds,
+    setup_title: &str,
+    stage_name: Option<&str>,
+    span: crate::diagnostics::SourceSpan,
+    report: &mut ValidationReport,
+) {
+    let [wx0, wx1, wy0, wy1] = bounds.effective;
+    for (idx, it) in items.iter_mut().enumerate() {
+        let EvalVal::Call { name, kwargs, .. } = it else {
+            continue;
+        };
+        if name != "clamp" {
+            continue;
+        }
+        let Some(edge_val) = kwargs.get("edge") else {
+            continue;
+        };
+        if kwargs.contains_key("center") && kwargs.contains_key("size") {
+            continue;
+        }
+        let cname = kwargs
+            .get("name")
+            .and_then(EvalVal::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("clamp_{}", idx + 1));
+        let label = match stage_name {
+            Some(sn) => format!("Stage '{sn}' clamp '{cname}'"),
+            None => format!("Clamp '{cname}'"),
+        };
+
+        let Some(edge) = edge_val.as_str().and_then(ClampEdge::parse) else {
+            report.add_error(
+                "CNC-M06",
+                "invalid_clamp_geometry",
+                format!(
+                    "{label} has invalid edge specification. Expected one of \"+x\", \"-x\", \"+y\", \"-y\" (or right, left, rear/back, front)."
+                ),
+                Some(span),
+                Some(setup_title),
+                None,
+                Some("Specify e.g. edge: \"+y\", at: 150mm, width: 50mm, bite: 18mm, overhang: 40mm."),
+            );
+            continue;
+        };
+
+        let at = match kwargs.get("at") {
+            Some(v) => match eval_mm(Some(v)) {
+                Some(mm) if mm.is_finite() => mm,
+                _ => {
+                    report.add_error(
+                        "CNC-M06",
+                        "invalid_clamp_geometry",
+                        format!("{label} 'at' parameter must be a valid length in mm."),
+                        Some(span),
+                        Some(setup_title),
+                        None,
+                        None,
+                    );
+                    continue;
+                }
+            },
+            None => 0.0,
+        };
+
+        let width = match eval_mm(kwargs.get("width")) {
+            Some(w) if w.is_finite() && w > 0.0 => w,
+            _ => {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_clamp_geometry",
+                    format!("{label} using `edge:` syntax must specify a strictly positive `width` in mm."),
+                    Some(span),
+                    Some(setup_title),
+                    None,
+                    Some("Add e.g. `width: 50mm`."),
+                );
+                continue;
+            }
+        };
+
+        let bite = match eval_mm(kwargs.get("bite")) {
+            Some(b) if b.is_finite() => b,
+            _ => {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_clamp_geometry",
+                    format!("{label} using `edge:` syntax must specify `bite` (inward overlap onto workpiece in mm)."),
+                    Some(span),
+                    Some(setup_title),
+                    None,
+                    Some("Add e.g. `bite: 18mm`."),
+                );
+                continue;
+            }
+        };
+
+        let overhang = match kwargs.get("overhang") {
+            Some(v) => match eval_mm(Some(v)) {
+                Some(o) if o.is_finite() => o,
+                _ => {
+                    report.add_error(
+                        "CNC-M06",
+                        "invalid_clamp_geometry",
+                        format!("{label} 'overhang' parameter must be a valid length in mm."),
+                        Some(span),
+                        Some(setup_title),
+                        None,
+                        None,
+                    );
+                    continue;
+                }
+            },
+            None => DEFAULT_CLAMP_OVERHANG_MM,
+        };
+
+        let depth = bite + overhang;
+        if depth <= 0.0 {
+            report.add_error(
+                "CNC-M06",
+                "invalid_clamp_geometry",
+                format!("{label} total clamp length (`bite + overhang` = {depth:.1}mm) must be strictly positive."),
+                Some(span),
+                Some(setup_title),
+                None,
+                Some("Ensure `bite` and `overhang` sum to a positive length (e.g. `bite: 18mm, overhang: 40mm`)."),
+            );
+            continue;
+        }
+
+        let (cx, cy, sx, sy) = match edge {
+            ClampEdge::PosY => {
+                let y_min = wy1 - bite;
+                let y_max = wy1 + overhang;
+                (at, 0.5 * (y_min + y_max), width, depth)
+            }
+            ClampEdge::NegY => {
+                let y_max = wy0 + bite;
+                let y_min = wy0 - overhang;
+                (at, 0.5 * (y_min + y_max), width, depth)
+            }
+            ClampEdge::PosX => {
+                let x_min = wx1 - bite;
+                let x_max = wx1 + overhang;
+                (0.5 * (x_min + x_max), at, depth, width)
+            }
+            ClampEdge::NegX => {
+                let x_max = wx0 + bite;
+                let x_min = wx0 - overhang;
+                (0.5 * (x_min + x_max), at, depth, width)
+            }
+        };
+
+        kwargs.insert(
+            "center".into(),
+            EvalVal::Tuple(vec![
+                EvalVal::Qty(Quantity::new(cx, Dimension::Length)),
+                EvalVal::Qty(Quantity::new(cy, Dimension::Length)),
+            ]),
+        );
+        kwargs.insert(
+            "size".into(),
+            EvalVal::Tuple(vec![
+                EvalVal::Qty(Quantity::new(sx, Dimension::Length)),
+                EvalVal::Qty(Quantity::new(sy, Dimension::Length)),
+            ]),
+        );
+    }
+}
+
+fn clamp_grip_against_rect(c: &StageClamp, rect: [f64; 4]) -> (f64, f64, Option<char>, bool) {
+    let [rx0, rx1, ry0, ry1] = rect;
+    let ov_x = (c.x_max.min(rx1) - c.x_min.max(rx0)).max(0.0);
+    let ov_y = (c.y_max.min(ry1) - c.y_min.max(ry0)).max(0.0);
+    let out_x = (c.x_max - rx1).max(0.0).max((rx0 - c.x_min).max(0.0));
+    let out_y = (c.y_max - ry1).max(0.0).max((ry0 - c.y_min).max(0.0));
+    let overhang = out_x.max(out_y);
+    let strictly_inside =
+        c.x_min > rx0 + 2.0 && c.x_max < rx1 - 2.0 && c.y_min > ry0 + 2.0 && c.y_max < ry1 - 2.0;
+
+    if ov_x <= 1e-6 || ov_y <= 1e-6 {
+        let axis = if out_y >= out_x { Some('y') } else { Some('x') };
+        return (0.0, overhang, axis, false);
+    }
+    if out_y > 1e-4 && out_x <= 1e-4 {
+        (ov_y, overhang, Some('y'), strictly_inside)
+    } else if out_x > 1e-4 && out_y <= 1e-4 {
+        (ov_x, overhang, Some('x'), strictly_inside)
+    } else if out_x > 1e-4 && out_y > 1e-4 {
+        let axis = if out_y >= out_x { Some('y') } else { Some('x') };
+        (ov_x.min(ov_y), overhang, axis, strictly_inside)
+    } else {
+        (ov_x.min(ov_y), overhang, None, strictly_inside)
+    }
+}
+
+/// Measure exact clamp bite, raw-stock bite, and outward overhang for `c` against `bounds`.
+pub fn compute_clamp_grip(c: &StageClamp, bounds: &WorkpieceXyBounds) -> ClampGrip {
+    let (bite_mm, overhang_mm, axis, strictly_inside) =
+        clamp_grip_against_rect(c, bounds.effective);
+    let (stock_bite_mm, stock_overhang_mm, _, _) = clamp_grip_against_rect(c, bounds.raw_stock);
+    ClampGrip {
+        bite_mm,
+        stock_bite_mm,
+        overhang_mm,
+        stock_overhang_mm,
+        axis,
+        strictly_inside,
+    }
+}
+
+/// Validate physical strap-clamp bite (`CNC-M22`) and table edge reach (`CNC-M21`) for a single clamp.
+pub fn validate_strap_clamp_bite_and_overhang(
+    c: &StageClamp,
+    bounds: &WorkpieceXyBounds,
+    material: &str,
+    setup_title: &str,
+    stage_label: Option<&str>,
+    span: crate::diagnostics::SourceSpan,
+    report: &mut ValidationReport,
+) {
+    if is_through_hole_clamp(c) {
+        return;
+    }
+    let grip = compute_clamp_grip(c, bounds);
+    let min_bite = min_recommended_clamp_bite_mm(material);
+    let prefix = match stage_label {
+        Some(st) => format!("Stage '{st}' strap clamp '{}'", c.name),
+        None => format!("Strap clamp '{}'", c.name),
+    };
+    let wall_span = match grip.axis {
+        Some('x') => (bounds.effective[1] - bounds.effective[0]).abs(),
+        Some('y') => (bounds.effective[3] - bounds.effective[2]).abs(),
+        _ => (bounds.effective[1] - bounds.effective[0])
+            .abs()
+            .min((bounds.effective[3] - bounds.effective[2]).abs()),
+    };
+
+    if grip.bite_mm <= 1e-3 {
+        let detail = if bounds.reduced_from_prior && grip.stock_bite_mm > 0.1 {
+            let prior_n = bounds.prior_setup_index.unwrap_or(1);
+            format!(
+                "{prefix} has ZERO contact on the finished workpiece ({:.1}mm on raw stock -> 0.0mm on finished {:.0}mm wall after Op {prior_n} outer profile).",
+                grip.stock_bite_mm, wall_span
+            )
+        } else {
+            format!(
+                "{prefix} ({:.1}..{:.1}mm X, {:.1}..{:.1}mm Y) does not overlap the workpiece at all (0.0mm bite).",
+                c.x_min, c.x_max, c.y_min, c.y_max
+            )
+        };
+        report.add_error(
+            "CNC-M22",
+            "clamp_no_part_contact",
+            detail,
+            Some(span),
+            Some(setup_title),
+            None,
+            Some("Move the clamp inward onto the workpiece or use edge-relative syntax (e.g. `clamp(edge: \"+y\", at: ..., width: 50mm, bite: 18mm, overhang: 40mm)`)."),
+        );
+        return;
+    }
+
+    if grip.bite_mm < min_bite - 1e-6 {
+        let detail = if bounds.reduced_from_prior && grip.stock_bite_mm > grip.bite_mm + 0.5 {
+            let prior_n = bounds.prior_setup_index.unwrap_or(1);
+            format!(
+                "{prefix} has insufficient workpiece bite: {:.1}mm on raw stock -> only {:.1}mm on finished {:.0}mm wall after Op {prior_n} outer profile (recommended >= {:.0}mm for {material}).",
+                grip.stock_bite_mm, grip.bite_mm, wall_span, min_bite
+            )
+        } else {
+            format!(
+                "{prefix} has insufficient workpiece bite ({:.1}mm < recommended {:.0}mm for {material}).",
+                grip.bite_mm, min_bite
+            )
+        };
+        report.add_warning(
+            "CNC-M22",
+            "clamp_insufficient_bite",
+            detail,
+            Some(span),
+            Some(setup_title),
+            None,
+            Some("Increase clamp overlap onto the workpiece or use edge-relative syntax (e.g. `clamp(edge: \"+y\", at: ..., width: 50mm, bite: 18mm, overhang: 40mm)`) so Op 2 automatically grips the finished wall."),
+        );
+    }
+
+    if grip.strictly_inside {
+        report.add_warning(
+            "CNC-M21",
+            "floating_strap_clamp",
+            format!(
+                "{prefix} ({:.1}..{:.1}mm X, {:.1}..{:.1}mm Y) sits completely inside the stock without reaching a table edge; real table strap clamps must extend past a stock edge to a T-slot (or set `mount: through_hole` if bolted through a hole into a subplate).",
+                c.x_min, c.x_max, c.y_min, c.y_max
+            ),
+            Some(span),
+            Some(setup_title),
+            None,
+            Some("Extend the clamp keep-out box across the nearest stock edge onto the T-slot, or mark `mount: through_hole` for subplate through-bolts."),
+        );
+    }
+}
+
+/// Validate strap-clamp bite (`CNC-M22`) and overhang (`CNC-M21`) for a single-stage setup
+/// (`workholding.keep_out` and any manual `clamp_swap.install_clamps`).
+pub fn validate_single_stage_strap_clamps(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    report: &mut ValidationReport,
+) {
+    let wh_type = setup
+        .workholding
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("");
+    if wh_type != "strap_clamps" {
+        return;
+    }
+    let bounds = setup_workpiece_xy_bounds(prog, setup);
+    if let Some(EvalVal::List(items)) = setup.workholding.get("keep_out") {
+        for (ci, item) in items.iter().enumerate() {
+            if let Some(c) = parse_clamp_eval(item, ci) {
+                validate_strap_clamp_bite_and_overhang(
+                    &c,
+                    &bounds,
+                    &prog.material,
+                    &setup.title,
+                    None,
+                    setup.span,
+                    report,
+                );
+            }
+        }
+    }
+    for step in &setup.steps {
+        for op in &step.ops {
+            if op.kind == "clamp_swap" {
+                if let Some(EvalVal::List(items)) = op.fields.get("install_clamps") {
+                    for (ci, item) in items.iter().enumerate() {
+                        if let Some(c) = parse_clamp_eval(item, ci) {
+                            validate_strap_clamp_bite_and_overhang(
+                                &c,
+                                &bounds,
+                                &prog.material,
+                                &setup.title,
+                                Some(&step.title),
+                                op.span,
+                                report,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn strip_mirror_suffix(name: &str) -> &str {
+    let mut s = name;
+    for suf in ["_px_py", "_px_my", "_mx_py", "_mx_my", "_px", "_mx", "_py", "_my"] {
+        if let Some(base) = s.strip_suffix(suf) {
+            if !base.is_empty() {
+                s = base;
+                break;
+            }
+        }
+    }
+    s
+}
+
+/// Format a concise operator-checklist grip summary for a list of installed clamps
+/// (e.g. `~18.0mm bite on part, ~37.0mm outside edge`).
+pub fn format_clamp_group_grip_summary(
+    clamps: &[StageClamp],
+    bounds: &WorkpieceXyBounds,
+) -> Option<String> {
+    if clamps.is_empty() {
+        return None;
+    }
+    // Preserve declaration order per base clamp group name
+    let mut groups: Vec<(String, f64, f64, bool)> = Vec::new();
+    for c in clamps {
+        let base = strip_mirror_suffix(&c.name).to_string();
+        let through = is_through_hole_clamp(c);
+        let grip = compute_clamp_grip(c, bounds);
+        if let Some(existing) = groups.iter_mut().find(|g| g.0 == base) {
+            existing.1 = existing.1.min(grip.bite_mm);
+            existing.2 = existing.2.min(grip.overhang_mm);
+            existing.3 = existing.3 && through;
+        } else {
+            groups.push((base, grip.bite_mm, grip.overhang_mm, through));
+        }
+    }
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|(base, bite, over, through)| {
+            if *through {
+                if groups.len() == 1 {
+                    "through-hole subplate mount".to_string()
+                } else {
+                    format!("{base}: through-hole mount")
+                }
+            } else if groups.len() == 1 {
+                format!("~{bite:.1}mm bite on part, ~{over:.1}mm outside edge")
+            } else {
+                format!("{base}: ~{bite:.1}mm bite on part, ~{over:.1}mm outside edge")
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 /// Extract multi-stage workholding configuration from `setup.workholding`, if declared.
@@ -2452,14 +3226,13 @@ pub fn validate_multistage_setup(
         .unwrap_or("climb");
     let retract_z = eval_mm(setup.safety.get("retract_z")).unwrap_or(25.0);
 
-    // 1. Validate minimum stages, clamp stability, physical edge-reach, and retract_z above ALL stage clamps
+    // 1. Validate minimum stages, clamp stability, physical edge-reach/bite, and retract_z above ALL stage clamps
     let wh_type = setup
         .workholding
         .get("type")
         .and_then(EvalVal::as_str)
         .unwrap_or("");
-    let half_x = sx * 0.5;
-    let half_y = sy * 0.5;
+    let wp_bounds = setup_workpiece_xy_bounds(prog, setup);
     let mut max_clamp_z = f64::NEG_INFINITY;
     for st in &cfg.stages {
         if st.clamps.len() < 2 {
@@ -2494,31 +3267,15 @@ pub fn validate_multistage_setup(
                 );
             }
             if wh_type == "strap_clamps" {
-                let is_through_hole = match &c.raw_eval {
-                    EvalVal::Call { kwargs, .. } => kwargs
-                        .get("mount")
-                        .and_then(EvalVal::as_str)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("through_hole")),
-                    _ => false,
-                };
-                let strictly_inside = c.x_min > -half_x + 2.0
-                    && c.x_max < half_x - 2.0
-                    && c.y_min > -half_y + 2.0
-                    && c.y_max < half_y - 2.0;
-                if strictly_inside && !is_through_hole {
-                    report.add_warning(
-                        "CNC-M21",
-                        "floating_strap_clamp",
-                        format!(
-                            "Stage '{}' strap clamp '{}' ({:.1}..{:.1}mm X, {:.1}..{:.1}mm Y) sits completely inside the stock without reaching a table edge; real table strap clamps must extend past a stock edge to a T-slot (or set `mount: through_hole` if bolted through a hole into a subplate).",
-                            st.name, c.name, c.x_min, c.x_max, c.y_min, c.y_max
-                        ),
-                        Some(setup.span),
-                        Some(s_title),
-                        None,
-                        Some("Extend the clamp keep-out box across the nearest stock edge onto the T-slot, or mark `mount: through_hole` for subplate through-bolts."),
-                    );
-                }
+                validate_strap_clamp_bite_and_overhang(
+                    c,
+                    &wp_bounds,
+                    &prog.material,
+                    s_title,
+                    Some(&st.name),
+                    setup.span,
+                    report,
+                );
             }
         }
     }

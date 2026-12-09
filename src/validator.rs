@@ -7880,6 +7880,8 @@ fn validate_mill3(
         let multistage_cfg = crate::workholding_stages::extract_stage_config(&setup.workholding);
         if let Some(ref cfg) = multistage_cfg {
             crate::workholding_stages::validate_multistage_setup(prog, setup, cfg, report);
+        } else {
+            crate::workholding_stages::validate_single_stage_strap_clamps(prog, setup, report);
         }
         let mut active_clamps = if multistage_cfg.is_some() {
             HashMap::new()

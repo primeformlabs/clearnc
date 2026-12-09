@@ -449,6 +449,14 @@ pub struct SimClampBox {
     pub released_at_segment: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bite_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workpiece_bounds: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3194,7 +3202,8 @@ fn simulate_mill_setup(
         .and_then(EvalVal::as_str)
         .map(str::to_string);
 
-    let mut clamps = extract_sim_clamps(&exp_setup.workholding);
+    let wp_bounds = crate::workholding_stages::setup_workpiece_xy_bounds(prog, exp_setup);
+    let mut clamps = extract_sim_clamps(&exp_setup.workholding, Some(&wp_bounds));
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
     let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>)> = Vec::new();
@@ -3214,7 +3223,7 @@ fn simulate_mill_setup(
                     Some(EvalVal::List(items)) => {
                         let mut tmp = HashMap::new();
                         tmp.insert("keep_out".into(), EvalVal::List(items.clone()));
-                        extract_sim_clamps(&tmp)
+                        extract_sim_clamps(&tmp, Some(&wp_bounds))
                     }
                     _ => Vec::new(),
                 };
@@ -5078,12 +5087,23 @@ fn extract_stock_polygon(prog: &ExpandedProgram) -> Option<Vec<(f64, f64)>> {
     if pts.len() >= 3 { Some(pts) } else { None }
 }
 
-fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
+fn extract_sim_clamps(
+    wh: &HashMap<String, EvalVal>,
+    wp_bounds: Option<&crate::workholding_stages::WorkpieceXyBounds>,
+) -> Vec<SimClampBox> {
     let mut out = Vec::new();
     let Some(EvalVal::List(items)) = wh.get("keep_out") else {
         return out;
     };
-    for it in items {
+    let wb_arr = wp_bounds.map(|b| {
+        [
+            r2(b.effective[0]),
+            r2(b.effective[1]),
+            r2(b.effective[2]),
+            r2(b.effective[3]),
+        ]
+    });
+    for (ci, it) in items.iter().enumerate() {
         if let EvalVal::Call { name, kwargs, .. } = it {
             if name != "clamp" && name != "polygon_clamp" {
                 continue;
@@ -5094,6 +5114,14 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                 .unwrap_or("clamp")
                 .to_string();
             let z_top = q_val(kwargs.get("z_top"), &[Dimension::Length]).unwrap_or(15.0);
+            let mount = kwargs
+                .get("mount")
+                .and_then(EvalVal::as_str)
+                .map(str::to_string);
+            let grip = wp_bounds.and_then(|b| {
+                crate::workholding_stages::parse_clamp_eval(it, ci)
+                    .map(|sc| crate::workholding_stages::compute_clamp_grip(&sc, b))
+            });
             if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
                 let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
                 let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
@@ -5108,6 +5136,10 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                         installed_at_segment: None,
                         released_at_segment: None,
                         polygon: Some(pts.into_iter().map(|(x, y)| [r2(x), r2(y)]).collect()),
+                        bite_mm: grip.map(|g| r2(g.bite_mm)),
+                        overhang_mm: grip.map(|g| r2(g.overhang_mm)),
+                        workpiece_bounds: wb_arr,
+                        mount,
                     });
                     continue;
                 }
@@ -5139,6 +5171,10 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                     installed_at_segment: None,
                     released_at_segment: None,
                     polygon: None,
+                    bite_mm: grip.map(|g| r2(g.bite_mm)),
+                    overhang_mm: grip.map(|g| r2(g.overhang_mm)),
+                    workpiece_bounds: wb_arr,
+                    mount,
                 });
             }
         }
