@@ -7966,10 +7966,30 @@ setup "S1" (axis: +Z) {
   }
 }
 "#;
-        let res = compile_program_full(src, None, None, None, None, Some("standard"));
-        assert!(!res.ok, "Expected rapid crash to fail compile");
-        let sim = res.simulation.expect("simulation attached on crash");
-        assert!(!sim.ok);
+        // 1. After Issue #33, the compiler's cleared-depth rapid safety floor protects buried pockets cleanly.
+        let safe_res = compile_program_full(src, None, None, None, None, Some("standard"));
+        assert!(safe_res.ok, "Expected buried pocket to compile safely with cleared-depth rapid floor");
+
+        // 2. Inject a rapid G00 plunge straight into uncut stock (Z = -4mm) to verify CNC-SIM01 detection
+        //    reports exact source line and in-stock Z coordinates.
+        let ast = crate::parser::parse(src).expect("parse");
+        let mut rep = crate::ValidationReport::default();
+        let exp = crate::expander::expand_program(&ast, &mut rep);
+        let mut plan = safe_res.motion_plan.expect("motion plan");
+        let moves = &mut plan.setups[0].moves;
+        let xy_pos_idx = moves
+            .iter()
+            .position(|m| m.kind == "rapid" && (m.x.is_some() || m.y.is_some()))
+            .expect("initial XY rapid");
+        let mut bad_rapid = moves[xy_pos_idx].clone();
+        bad_rapid.x = None;
+        bad_rapid.y = None;
+        bad_rapid.z = Some(-4.0);
+        bad_rapid.source_line = 10;
+        moves.insert(xy_pos_idx + 1, bad_rapid);
+
+        let sim = super::simulate_program_with_resolution(&exp, &plan, super::SimResolution::Standard);
+        assert!(!sim.ok, "Expected injected rapid crash into stock to fail simulation");
         let hit = sim
             .collisions
             .iter()
@@ -7977,7 +7997,6 @@ setup "S1" (axis: +Z) {
             .expect("Expected CNC-SIM01 rapid-into-stock collision");
         assert_eq!(hit.source_line, 10);
         assert!(hit.z < 0.0, "Crash Z should be inside stock (< 0), got {}", hit.z);
-        assert!(res.validation.diagnostics.iter().any(|d| d.code == "CNC-SIM01" && d.span.unwrap().line == 10));
     }
 
     #[test]
