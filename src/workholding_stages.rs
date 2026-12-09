@@ -345,6 +345,31 @@ pub fn point_clear_of_stage(
     true
 }
 
+/// Returns true if every sample along the 2D line segment `(x0, y0) -> (x1, y1)` is clear
+/// of every active clamp in `stage` for `tool` cutting to `op_z_bot`.
+pub fn segment_clear_of_stage(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    stage: &WorkholdingStage,
+    tool: &HashMap<String, EvalVal>,
+    op_z_bot: f64,
+    base_clearance: f64,
+) -> bool {
+    let dist = (x1 - x0).hypot(y1 - y0);
+    let steps = ((dist / 2.0).ceil() as usize).clamp(1, 200);
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let x = x0 + (x1 - x0) * t;
+        let y = y0 + (y1 - y0) * t;
+        if !point_clear_of_stage(x, y, stage, tool, op_z_bot, base_clearance) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns true if the entire `stage` is below `op_z_bot - 1.0` (so no clamp can interfere).
 pub fn stage_vertically_cleared(stage: &WorkholdingStage, op_z_bot: f64) -> bool {
     stage.clamps.iter().all(|c| op_z_bot > c.z_top + 1.0)
@@ -359,6 +384,14 @@ fn stock_xy_dims(prog: &ExpandedProgram) -> (f64, f64) {
         }
     }
     (100.0, 100.0)
+}
+
+fn op_top_z(op: &ExpandedOp) -> f64 {
+    match op.kind.as_str() {
+        "face_mill" => eval_mm(op.fields.get("from_z")).unwrap_or(1.0),
+        "edge_break" => eval_mm(op.fields.get("z_face")).unwrap_or(0.0),
+        _ => eval_mm(op.fields.get("z_top")).unwrap_or(0.0),
+    }
 }
 
 fn op_bottom_z(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
@@ -437,11 +470,79 @@ fn intersect_intervals_1d(a_list: &[(f64, f64)], b_list: &[(f64, f64)], min_len:
 // =============================================================================
 
 #[derive(Debug, Clone)]
+pub struct FaceMillPassLayout {
+    pub pass_ys: Vec<f64>,
+    pub ae_each: f64,
+    pub x_left: f64,
+    pub x_right: f64,
+}
+
+/// Unified raster pass layout shared by validator, multi-stage distributor, and 3-axis compiler.
+/// Correctly handles both percentage (`step_over: 55%`) and length (`step_over: 30mm`) quantities.
+pub fn compute_face_mill_pass_layout(
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    sx: f64,
+    sy: f64,
+    cut_dir: &str,
+) -> FaceMillPassLayout {
+    let tdia = eval_mm(tool.get("dia")).unwrap_or(50.0);
+    let tr = tdia * 0.5;
+    let default_so_pct = tool
+        .get("max_step_over")
+        .and_then(EvalVal::as_qty)
+        .map(|q| {
+            if q.dimension == Dimension::Percent {
+                q.value
+            } else if q.dimension == Dimension::Length && tdia > 0.5 {
+                (q.value / tdia) * 100.0
+            } else {
+                65.0
+            }
+        })
+        .map(|m| m.clamp(10.0, 90.0).min(75.0))
+        .unwrap_or(65.0);
+    let max_ae = match op.fields.get("step_over").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
+        Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
+        Some(q) => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
+        None => tdia * (default_so_pct / 100.0),
+    }
+    .max(1.0);
+    let x_left = -sx * 0.5 - tr - 2.5;
+    let x_right = sx * 0.5 + tr + 2.5;
+    let cover_y = sy + 0.5;
+    let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
+    let ae_each = sy / (n_passes as f64);
+    let pass_ys: Vec<f64> = if cut_dir != "conventional" {
+        (0..n_passes)
+            .map(|k| (sy * 0.5) - ((k as f64) + 0.5) * ae_each)
+            .collect()
+    } else {
+        (0..n_passes)
+            .map(|k| (-sy * 0.5) + ((k as f64) + 0.5) * ae_each)
+            .collect()
+    };
+    FaceMillPassLayout {
+        pass_ys,
+        ae_each,
+        x_left,
+        x_right,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FaceMillPassSeg {
     pub y: f64,
     pub x_start: f64,
     pub x_end: f64,
-    /// True if `x_start` is outside the stock boundary (safe to plunge in air to `z_next`).
+    /// Optional open-air `(entry_x, entry_y)` coordinate to plunge in open air and roll laterally
+    /// into `(entry_x, y)` -> `(x_start, y)` at `z_next` when both `x_start` and `x_end` lie over stock.
+    pub entry_xy: Option<(f64, f64)>,
+    /// True if this pass can step directly at `z_next` from the end of the previous pass
+    /// without retracting (zigzag linking, clear of clamps).
+    pub link_from_prev: bool,
+    /// True if the plunge point is strictly in open air.
     pub starts_in_air: bool,
 }
 
@@ -451,11 +552,114 @@ pub struct FaceMillStagePlan {
     pub stage_passes: Vec<Vec<FaceMillPassSeg>>,
     /// Any stock points `(x, y)` that remained uncovered after all stages (must be empty!).
     pub uncovered_samples: Vec<(f64, f64)>,
+    /// Earliest stage index that faced each grid cell (`iy * grid_nx + ix`).
+    pub cell_stage: Vec<Option<usize>>,
+    pub grid_nx: usize,
+    pub grid_ny: usize,
+    pub stock_sx: f64,
+    pub stock_sy: f64,
+}
+
+impl FaceMillStagePlan {
+    /// Returns the earliest stage index by which the stock region within radius `r` of `(x, y)`
+    /// has been completely faced. Returns `0` if `(x, y)` lies outside the stock rectangle.
+    pub fn ready_stage_for_point(&self, x: f64, y: f64, r: f64) -> usize {
+        if self.grid_nx == 0 || self.grid_ny == 0 || self.cell_stage.is_empty() {
+            return 0;
+        }
+        let half_x = self.stock_sx * 0.5;
+        let half_y = self.stock_sy * 0.5;
+        let dx = self.stock_sx / (self.grid_nx as f64);
+        let dy = self.stock_sy / (self.grid_ny as f64);
+        let rad = r.max(0.5);
+        if x + rad < -half_x || x - rad > half_x || y + rad < -half_y || y - rad > half_y {
+            return 0;
+        }
+        let ix_min = (((x - rad + half_x) / dx).floor() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let ix_max = (((x + rad + half_x) / dx).ceil() as isize)
+            .clamp(0, (self.grid_nx as isize) - 1) as usize;
+        let iy_min = (((y - rad + half_y) / dy).floor() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let iy_max = (((y + rad + half_y) / dy).ceil() as isize)
+            .clamp(0, (self.grid_ny as isize) - 1) as usize;
+        let rad2 = rad * rad;
+        let mut max_stage = 0usize;
+        for iy in iy_min..=iy_max {
+            let gy = -half_y + (iy as f64 + 0.5) * dy;
+            let dy_c = gy - y;
+            for ix in ix_min..=ix_max {
+                let gx = -half_x + (ix as f64 + 0.5) * dx;
+                let dx_c = gx - x;
+                if dx_c * dx_c + dy_c * dy_c <= rad2 + (dx * dx + dy * dy) * 0.5 {
+                    if let Some(st) = self.cell_stage[iy * self.grid_nx + ix] {
+                        if st > max_stage {
+                            max_stage = st;
+                        }
+                    }
+                }
+            }
+        }
+        max_stage
+    }
+}
+
+/// Computes the unique `(to_z, FaceMillStagePlan)` list for all `face_mill` operations in `setup`.
+/// Deterministic both before and after `distribute_multistage_program`.
+pub fn face_mill_plans_for_setup(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    cfg: &StageConfig,
+) -> Vec<(f64, FaceMillStagePlan)> {
+    let (sx, sy) = stock_xy_dims(prog);
+    let cut_dir = setup
+        .safety
+        .get("cut_direction")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("climb");
+    let mut seen: Vec<(String, i64, i64)> = Vec::new();
+    let mut out = Vec::new();
+    for step in &setup.steps {
+        for op in &step.ops {
+            if op.kind != "face_mill" {
+                continue;
+            }
+            let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+            let Some(tool) = prog.tools.get(tname) else {
+                continue;
+            };
+            let to_z = eval_mm(op.fields.get("to_z")).unwrap_or(0.0);
+            let layout = compute_face_mill_pass_layout(op, tool, sx, sy, cut_dir);
+            let key = (
+                tname.to_string(),
+                (to_z * 100.0).round() as i64,
+                (layout.ae_each * 100.0).round() as i64,
+            );
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let plan = plan_face_mill_stages(
+                cfg,
+                sx,
+                sy,
+                tool,
+                to_z,
+                &layout.pass_ys,
+                layout.ae_each,
+                layout.x_left,
+                layout.x_right,
+            );
+            out.push((to_z, plan));
+        }
+    }
+    out
 }
 
 /// Computes exact per-stage clipped `face_mill` raster segments across all `stages`,
 /// guaranteeing:
 /// - Zero tool/shank/holder collision with active clamps in every stage
+/// - Zero axial plunging into solid stock (always plunges in open air on -X, +X, or ±Y, or links at cutting Z)
 /// - Minimal redundant recutting (Stage k > 0 only cuts uncovered stock + `blend_overlap`)
 /// - Exact 2D stock coverage verification across the entire `[−sx/2, +sx/2] × [−sy/2, +sy/2]` face
 #[allow(clippy::too_many_arguments)]
@@ -482,8 +686,14 @@ pub fn plan_face_mill_stages(
     let dx = sx / (nx as f64);
     let dy = sy / (ny as f64);
     let mut covered = vec![false; nx * ny];
+    let mut cell_stage: Vec<Option<usize>> = vec![None; nx * ny];
 
-    let mark_swept = |covered: &mut [bool], y: f64, xa: f64, xb: f64| {
+    let mark_swept = |covered: &mut [bool],
+                      cell_stage: &mut [Option<usize>],
+                      s_idx: usize,
+                      y: f64,
+                      xa: f64,
+                      xb: f64| {
         let lo_x = xa.min(xb);
         let hi_x = xa.max(xb);
         let eff_r = (tr - 0.15).max(0.5);
@@ -500,7 +710,8 @@ pub fn plan_face_mill_stages(
                 continue;
             }
             for ix in ix_min..=ix_max {
-                if covered[iy * nx + ix] {
+                let idx = iy * nx + ix;
+                if covered[idx] {
                     continue;
                 }
                 let gx = -half_x + (ix as f64 + 0.5) * dx;
@@ -512,7 +723,8 @@ pub fn plan_face_mill_stages(
                     0.0
                 };
                 if d_x * d_x + dy2 <= eff_r2 {
-                    covered[iy * nx + ix] = true;
+                    covered[idx] = true;
+                    cell_stage[idx] = Some(s_idx);
                 }
             }
         }
@@ -520,19 +732,19 @@ pub fn plan_face_mill_stages(
 
     let mut stage_passes: Vec<Vec<FaceMillPassSeg>> = Vec::with_capacity(cfg.stages.len());
     let band_half = (ae_each * 0.55).max(tr * 0.55);
+    let y_pos_air = half_y + tr + 2.5;
+    let y_neg_air = -(half_y + tr + 2.5);
 
-    // Check if any single stage is completely unobstructed vertically (e.g. recessed clamps below to_z)
-    // Even then, stage 0 cuts what it can; if stage 0 is vertically cleared, stage 0 covers 100% and later stages emit nothing!
     for (s_idx, stage) in cfg.stages.iter().enumerate() {
-        let mut passes_out = Vec::new();
-        // If everything is already covered, emit nothing for this stage
+        let mut passes_out: Vec<FaceMillPassSeg> = Vec::new();
         if covered.iter().all(|&c| c) {
             stage_passes.push(passes_out);
             continue;
         }
 
+        // Collect raw (y, xa, xb) segments for this stage first
+        let mut raw_segs: Vec<(f64, f64, f64)> = Vec::new();
         for &y in pass_ys {
-            // Compute allowed cutter-center intervals for this stage at `y`
             let mut clear_ivs = vec![(x_left, x_right)];
             for c in &stage.clamps {
                 if let Some(margin) = effective_radial_margin(tool, to_z, c.z_top, cfg.clamp_clearance_mm) {
@@ -546,10 +758,8 @@ pub fn plan_face_mill_stages(
             }
 
             let desired_ivs: Vec<(f64, f64)> = if s_idx == 0 {
-                // Stage 0 sweeps all clear parts of the face
                 clear_ivs
             } else {
-                // Subsequent stages: find uncovered stock X-spans within `[y - band_half, y + band_half]`
                 let iy_min = (((y - band_half + half_y) / dy).floor() as isize).clamp(0, (ny as isize) - 1) as usize;
                 let iy_max = (((y + band_half + half_y) / dy).ceil() as isize).clamp(0, (ny as isize) - 1) as usize;
                 let mut uncovered_x = Vec::new();
@@ -577,10 +787,8 @@ pub fn plan_face_mill_stages(
                 let merged_uncov = merge_intervals_1d(uncovered_x, dx * 2.0);
                 let mut target_cx = Vec::new();
                 for (ux0, ux1) in merged_uncov {
-                    // Expand uncovered stock by blend_overlap so Stage k cleanly blends with Stage k-1
                     let tx0 = (ux0 - cfg.blend_overlap_mm).max(-half_x);
                     let tx1 = (ux1 + cfg.blend_overlap_mm).min(half_x);
-                    // To sweep [tx0, tx1] at full width across y ± band_half:
                     let cx0 = if tx0 <= -half_x + 1.0 {
                         x_left
                     } else {
@@ -598,23 +806,163 @@ pub fn plan_face_mill_stages(
             };
 
             for (xa, xb) in desired_ivs {
-                // Skip pure-air passes that don't actually touch the stock rectangle
-                if xb + tr < -half_x - 0.5 || xa - tr > half_x + 0.5 {
+                // Skip pure-air passes AND tiny air-grazing slivers (< 1.0mm stock overlap)
+                let stock_lo = (xa - tr).max(-half_x);
+                let stock_hi = (xb + tr).min(half_x);
+                if stock_hi - stock_lo < 1.0 {
                     continue;
                 }
-                let starts_in_air = xa + tr < -half_x - 0.5 || xa - tr > half_x + 0.5;
-                mark_swept(&mut covered, y, xa, xb);
-                passes_out.push(FaceMillPassSeg {
-                    y,
-                    x_start: xa,
-                    x_end: xb,
-                    starts_in_air,
-                });
+                // Also drop tiny sliver on the outside of an end clamp that only barely clips the stock corner
+                // (e.g., < 2.5mm engagement outside a clamp when the other stage covers that end cleanly).
+                let is_outer_sliver_left = xa <= x_left + 1.0 && (xb + tr - (-half_x)) < 3.0;
+                let is_outer_sliver_right = xb >= x_right - 1.0 && (half_x - (xa - tr)) < 3.0;
+                if is_outer_sliver_left || is_outer_sliver_right {
+                    continue;
+                }
+                raw_segs.push((y, xa, xb));
             }
         }
 
-        // Second pass within the same stage for any tiny remaining edge slivers reachable by
-        // clamping extra Y lines near stock top/bottom if needed — already covered by pass_ys!
+        // Convert raw segments into open-air-entering / smoothly linked passes (ZERO axial plunge into steel!)
+        for (y, xa, xb) in raw_segs {
+            let left_in_air = xa + tr <= -half_x - 0.5;
+            let right_in_air = xb - tr >= half_x + 0.5;
+            let y_in_air = (y - tr >= half_y + 0.5) || (y + tr <= -half_y - 0.5);
+
+            // Check if we can smoothly zigzag-link at cutting depth `z_next` from the previous pass
+            // in this same stage (adjacent Y row, connecting segment completely clear of clamps!).
+            let mut linked_seg: Option<FaceMillPassSeg> = None;
+            if let Some(prev) = passes_out.last() {
+                let dy_step = (y - prev.y).abs();
+                if dy_step > 1e-3 && dy_step <= ae_each * 1.45 {
+                    let dist_to_a = (prev.x_end - xa).hypot(dy_step);
+                    let dist_to_b = (prev.x_end - xb).hypot(dy_step);
+                    let (cand_start, cand_end) = if dist_to_b < dist_to_a {
+                        (xb, xa)
+                    } else {
+                        (xa, xb)
+                    };
+                    // Only link directly if the stepover is short (stays on the same side of any clamp)
+                    // and the connecting segment is 100% clear of all active clamps!
+                    if (prev.x_end - cand_start).abs() <= tdia * 1.25
+                        && segment_clear_of_stage(
+                            prev.x_end,
+                            prev.y,
+                            cand_start,
+                            y,
+                            stage,
+                            tool,
+                            to_z,
+                            cfg.clamp_clearance_mm,
+                        )
+                    {
+                        linked_seg = Some(FaceMillPassSeg {
+                            y,
+                            x_start: cand_start,
+                            x_end: cand_end,
+                            entry_xy: None,
+                            link_from_prev: true,
+                            starts_in_air: false,
+                        });
+                    }
+                }
+            }
+
+            let seg = if let Some(ls) = linked_seg {
+                ls
+            } else if left_in_air || y_in_air {
+                FaceMillPassSeg {
+                    y,
+                    x_start: xa,
+                    x_end: xb,
+                    entry_xy: None,
+                    link_from_prev: false,
+                    starts_in_air: true,
+                }
+            } else if right_in_air {
+                // Right end is in open air: plunge in air at `xb` and feed inward to `xa`!
+                FaceMillPassSeg {
+                    y,
+                    x_start: xb,
+                    x_end: xa,
+                    entry_xy: None,
+                    link_from_prev: false,
+                    starts_in_air: true,
+                }
+            } else {
+                // Both X ends lie over stock (e.g., Stage 1A bounded by left & right end clamps).
+                // Plunge in 100% open air off the ±Y stock edge and roll laterally into the pass!
+                let mut candidates = [
+                    (xa, xb, xa, y_pos_air, (y_pos_air - y).abs()),
+                    (xa, xb, xa, y_neg_air, (y_neg_air - y).abs()),
+                    (xb, xa, xb, y_pos_air, (y_pos_air - y).abs()),
+                    (xb, xa, xb, y_neg_air, (y_neg_air - y).abs()),
+                ];
+                candidates.sort_by(|a, b| a.4.total_cmp(&b.4));
+                let mut chosen = None;
+                for (xs, xe, ex, ey, _) in candidates {
+                    if segment_clear_of_stage(ex, ey, ex, y, stage, tool, to_z, cfg.clamp_clearance_mm) {
+                        chosen = Some((xs, xe, ex, ey));
+                        break;
+                    }
+                }
+                if let Some((xs, xe, ex, ey)) = chosen {
+                    FaceMillPassSeg {
+                        y,
+                        x_start: xs,
+                        x_end: xe,
+                        entry_xy: Some((ex, ey)),
+                        link_from_prev: false,
+                        starts_in_air: true,
+                    }
+                } else {
+                    // Search interior X coordinates along `[xa, xb]` for a clear ±Y open-air entry corridor
+                    let mut interior_chosen = None;
+                    let y_order = if (y_pos_air - y).abs() <= (y_neg_air - y).abs() {
+                        [y_pos_air, y_neg_air]
+                    } else {
+                        [y_neg_air, y_pos_air]
+                    };
+                    for ey in y_order {
+                        for frac in [0.5, 0.25, 0.75, 0.15, 0.85, 0.35, 0.65] {
+                            let ex = xa + (xb - xa) * frac;
+                            if segment_clear_of_stage(ex, ey, ex, y, stage, tool, to_z, cfg.clamp_clearance_mm)
+                                && segment_clear_of_stage(ex, y, xa, y, stage, tool, to_z, cfg.clamp_clearance_mm)
+                            {
+                                interior_chosen = Some((xa, xb, ex, ey));
+                                break;
+                            }
+                        }
+                        if interior_chosen.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some((xs, xe, ex, ey)) = interior_chosen {
+                        FaceMillPassSeg {
+                            y,
+                            x_start: xs,
+                            x_end: xe,
+                            entry_xy: Some((ex, ey)),
+                            link_from_prev: false,
+                            starts_in_air: true,
+                        }
+                    } else {
+                        FaceMillPassSeg {
+                            y,
+                            x_start: xa,
+                            x_end: xb,
+                            entry_xy: None,
+                            link_from_prev: false,
+                            starts_in_air: false,
+                        }
+                    }
+                }
+            };
+
+            mark_swept(&mut covered, &mut cell_stage, s_idx, y, xa, xb);
+            passes_out.push(seg);
+        }
+
         stage_passes.push(passes_out);
     }
 
@@ -632,6 +980,11 @@ pub fn plan_face_mill_stages(
     FaceMillStagePlan {
         stage_passes,
         uncovered_samples,
+        cell_stage,
+        grid_nx: nx,
+        grid_ny: ny,
+        stock_sx: sx,
+        stock_sy: sy,
     }
 }
 
@@ -774,13 +1127,48 @@ fn extract_subpath(params: &[SegParam], s0: f64, s1: f64) -> Option<ContourPath2
     start_pt.filter(|_| !segs.is_empty()).map(|start| ContourPath2D { start, segs })
 }
 
-/// True if every point along `path` is completely clear of `stage`'s clamps (with tool/holder clearance).
+fn point_face_ready(
+    x: f64,
+    y: f64,
+    r: f64,
+    stage_idx: usize,
+    op_z_top: f64,
+    face_plans: &[(f64, FaceMillStagePlan)],
+) -> bool {
+    for (face_to_z, plan) in face_plans {
+        if op_z_top <= *face_to_z + 0.05 && plan.ready_stage_for_point(x, y, r) > stage_idx {
+            return false;
+        }
+    }
+    true
+}
+
+fn required_face_stage(
+    x: f64,
+    y: f64,
+    r: f64,
+    op_z_top: f64,
+    face_plans: &[(f64, FaceMillStagePlan)],
+) -> usize {
+    let mut req = 0usize;
+    for (face_to_z, plan) in face_plans {
+        if op_z_top <= *face_to_z + 0.05 {
+            req = req.max(plan.ready_stage_for_point(x, y, r));
+        }
+    }
+    req
+}
+
+/// True if every point along `path` is completely clear of `stage`'s clamps (with tool/holder clearance)
+/// AND has already been faced by `stage.index` if `face_plans` apply.
 pub(crate) fn contour_path_clear_in_stage(
     path: &ContourPath2D,
     stage: &WorkholdingStage,
     tool: &HashMap<String, EvalVal>,
+    op_z_top: f64,
     op_z_bot: f64,
     base_clearance: f64,
+    face_plans: &[(f64, FaceMillStagePlan)],
 ) -> bool {
     let (params, total_len, _) = parameterize_path(path);
     if total_len <= 1e-4 {
@@ -791,7 +1179,9 @@ pub(crate) fn contour_path_clear_in_stage(
     for i in 0..=n {
         let s = total_len * (i as f64) / (n as f64);
         let (x, y) = eval_path_at(&params, total_len, s);
-        if !point_clear_of_stage(x, y, stage, tool, op_z_bot, base_clearance) {
+        if !point_clear_of_stage(x, y, stage, tool, op_z_bot, base_clearance)
+            || !point_face_ready(x, y, 0.5, stage.index, op_z_top, face_plans)
+        {
             return false;
         }
     }
@@ -815,9 +1205,11 @@ pub(crate) fn plan_contour_stages(
     cfg: &StageConfig,
     path: &ContourPath2D,
     tool: &HashMap<String, EvalVal>,
+    op_z_top: f64,
     op_z_bot: f64,
     min_stage: usize,
     prefer_atomic_whole: bool,
+    face_plans: &[(f64, FaceMillStagePlan)],
 ) -> ContourStagePlan {
     let n_stages = cfg.stages.len();
     let mut stage_paths: Vec<Vec<(ContourPath2D, bool)>> = vec![Vec::new(); n_stages];
@@ -832,7 +1224,15 @@ pub(crate) fn plan_contour_stages(
     // Check if an atomic whole-contour assignment is possible (ideal for finish passes & holes!)
     if prefer_atomic_whole {
         for s_idx in min_stage..n_stages {
-            if contour_path_clear_in_stage(path, &cfg.stages[s_idx], tool, op_z_bot, cfg.clamp_clearance_mm) {
+            if contour_path_clear_in_stage(
+                path,
+                &cfg.stages[s_idx],
+                tool,
+                op_z_top,
+                op_z_bot,
+                cfg.clamp_clearance_mm,
+                face_plans,
+            ) {
                 stage_paths[s_idx].push((path.clone(), is_closed));
                 return ContourStagePlan {
                     stage_paths,
@@ -847,14 +1247,10 @@ pub(crate) fn plan_contour_stages(
     let ds = total_len / (n_bins as f64);
     let mut covered = vec![false; n_bins];
 
+    // Precompute per-stage bin clearance (clamp clearance + top-face readiness)
+    let mut stage_clear: Vec<Vec<bool>> = vec![vec![false; n_bins]; n_stages];
     for s_idx in min_stage..n_stages {
-        if covered.iter().all(|&c| c) {
-            break;
-        }
         let stage = &cfg.stages[s_idx];
-
-        // Determine clear bins for this stage (check both bin endpoints and midpoint)
-        let mut clear_bin = vec![false; n_bins];
         for i in 0..n_bins {
             let s_a = (i as f64) * ds;
             let s_m = (i as f64 + 0.5) * ds;
@@ -862,10 +1258,21 @@ pub(crate) fn plan_contour_stages(
             let (xa, ya) = eval_path_at(&params, total_len, s_a);
             let (xm, ym) = eval_path_at(&params, total_len, s_m);
             let (xb, yb) = eval_path_at(&params, total_len, s_b);
-            clear_bin[i] = point_clear_of_stage(xa, ya, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
-                && point_clear_of_stage(xm, ym, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
-                && point_clear_of_stage(xb, yb, stage, tool, op_z_bot, cfg.clamp_clearance_mm);
+            stage_clear[s_idx][i] =
+                point_clear_of_stage(xa, ya, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
+                    && point_clear_of_stage(xm, ym, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
+                    && point_clear_of_stage(xb, yb, stage, tool, op_z_bot, cfg.clamp_clearance_mm)
+                    && point_face_ready(xm, ym, 0.5, s_idx, op_z_top, face_plans);
         }
+    }
+
+    let min_frag_bins = ((4.0 / ds).ceil() as usize).max(1);
+
+    for s_idx in min_stage..n_stages {
+        if covered.iter().all(|&c| c) {
+            break;
+        }
+        let clear_bin = &stage_clear[s_idx];
 
         // If ALL bins are clear and none were covered yet, emit the unbroken loop!
         if clear_bin.iter().all(|&b| b) && covered.iter().all(|&c| !c) {
@@ -874,17 +1281,44 @@ pub(crate) fn plan_contour_stages(
             break;
         }
 
-        // Pick bins to cut in this stage: every uncovered clear bin, plus blend_overlap into
-        // adjacent already-covered bins (as long as those overlap bins are ALSO clear in this stage!)
+        // Pick bins to cut in this stage: every uncovered clear bin
         let mut cut_bin = vec![false; n_bins];
-        let mut any_new = false;
         for i in 0..n_bins {
             if !covered[i] && clear_bin[i] {
                 cut_bin[i] = true;
-                any_new = true;
             }
         }
-        if !any_new {
+
+        // Suppress tiny isolated fragments (< 4mm) in earlier stages whenever a later stage
+        // covers every bin of that tiny fragment cleanly (prevents micro-sliver corner plunges!)
+        if s_idx + 1 < n_stages {
+            let mut i = 0usize;
+            while i < n_bins {
+                if !cut_bin[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < n_bins && cut_bin[i] {
+                    i += 1;
+                }
+                let end = i;
+                // Don't suppress if this run wraps across seam 0/n_bins on a closed loop
+                let wraps = is_closed && ((start == 0 && cut_bin[n_bins - 1]) || (end == n_bins && cut_bin[0]));
+                if !wraps && (end - start) < min_frag_bins {
+                    let all_covered_later = (start..end).all(|k| {
+                        ((s_idx + 1)..n_stages).any(|ns| stage_clear[ns][k])
+                    });
+                    if all_covered_later {
+                        for k in start..end {
+                            cut_bin[k] = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !cut_bin.iter().any(|&b| b) {
             continue;
         }
 
@@ -1098,7 +1532,14 @@ pub fn validate_multistage_setup(
         .unwrap_or("climb");
     let retract_z = eval_mm(setup.safety.get("retract_z")).unwrap_or(25.0);
 
-    // 1. Validate minimum stages, clamp stability, and retract_z above ALL stage clamps
+    // 1. Validate minimum stages, clamp stability, physical edge-reach, and retract_z above ALL stage clamps
+    let wh_type = setup
+        .workholding
+        .get("type")
+        .and_then(EvalVal::as_str)
+        .unwrap_or("");
+    let half_x = sx * 0.5;
+    let half_y = sy * 0.5;
     let mut max_clamp_z = f64::NEG_INFINITY;
     for st in &cfg.stages {
         if st.clamps.len() < 2 {
@@ -1132,6 +1573,33 @@ pub fn validate_multistage_setup(
                     Some("Increase safety.retract_z above the tallest clamp across all stages."),
                 );
             }
+            if wh_type == "strap_clamps" {
+                let is_through_hole = match &c.raw_eval {
+                    EvalVal::Call { kwargs, .. } => kwargs
+                        .get("mount")
+                        .and_then(EvalVal::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("through_hole")),
+                    _ => false,
+                };
+                let strictly_inside = c.x_min > -half_x + 2.0
+                    && c.x_max < half_x - 2.0
+                    && c.y_min > -half_y + 2.0
+                    && c.y_max < half_y - 2.0;
+                if strictly_inside && !is_through_hole {
+                    report.add_warning(
+                        "CNC-M21",
+                        "floating_strap_clamp",
+                        format!(
+                            "Stage '{}' strap clamp '{}' ({:.1}..{:.1}mm X, {:.1}..{:.1}mm Y) sits completely inside the stock without reaching a table edge; real table strap clamps must extend past a stock edge to a T-slot (or set `mount: through_hole` if bolted through a hole into a subplate).",
+                            st.name, c.name, c.x_min, c.x_max, c.y_min, c.y_max
+                        ),
+                        Some(setup.span),
+                        Some(s_title),
+                        None,
+                        Some("Extend the clamp keep-out box across the nearest stock edge onto the T-slot, or mark `mount: through_hole` for subplate through-bolts."),
+                    );
+                }
+            }
         }
     }
 
@@ -1164,6 +1632,7 @@ pub fn validate_multistage_setup(
     // 3. Full-Coverage Proof (CNC-M17) & Split-Finish Advisory (CNC-M20)
     let mut warned_split_face = false;
     let mut warned_split_profile = false;
+    let mut active_face_plans: Vec<(f64, FaceMillStagePlan)> = Vec::new();
 
     for step in &setup.steps {
         let st_title = step.title.as_str();
@@ -1178,13 +1647,16 @@ pub fn validate_multistage_setup(
             let Some(tool) = prog.tools.get(tool_name) else {
                 continue;
             };
+            let op_z_top = op_top_z(op);
             let op_z_bot = op_bottom_z(op, tool);
 
             match op.kind.as_str() {
-                "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+                "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
                     let pts = resolve_op_points(op, prog);
+                    let hole_r = eval_mm(tool.get("dia")).unwrap_or(6.0) * 0.5;
                     for (px, py) in pts {
-                        let any_clear = cfg.stages.iter().any(|st| {
+                        let req_face_s = required_face_stage(px, py, hole_r, op_z_top, &active_face_plans);
+                        let any_clear = cfg.stages.iter().skip(req_face_s).any(|st| {
                             point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm)
                         });
                         if !any_clear {
@@ -1192,9 +1664,8 @@ pub fn validate_multistage_setup(
                                 "CNC-M17",
                                 "incomplete_stage_coverage",
                                 format!(
-                                    "Operation '{}' ({tool_name}) at ({px:.2}mm, {py:.2}mm) is blocked by active clamps (including tool/holder clearance) in ALL {} workholding stages.",
+                                    "Operation '{}' ({tool_name}) at ({px:.2}mm, {py:.2}mm) is blocked by active clamps (including tool/holder clearance) in ALL eligible workholding stages.",
                                     op.kind,
-                                    cfg.stages.len()
                                 ),
                                 Some(op.span),
                                 Some(s_title),
@@ -1205,22 +1676,18 @@ pub fn validate_multistage_setup(
                     }
                 }
                 "face_mill" => {
-                    let tdia = eval_mm(tool.get("dia")).unwrap_or(50.0);
-                    let tr = tdia * 0.5;
-                    let step_over_pct = eval_mm(op.fields.get("step_over")).unwrap_or(65.0).clamp(10.0, 95.0);
-                    let max_ae = (tdia * (step_over_pct / 100.0)).max(1.0);
-                    let x_left = -sx * 0.5 - tdia * 0.6;
-                    let x_right = sx * 0.5 + tdia * 0.6;
-                    let cover_y = sy + 0.5;
-                    let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
-                    let ae_each = cover_y / (n_passes as f64);
-                    let pass_ys: Vec<f64> = if cut_dir != "conventional" {
-                        (0..n_passes).map(|k| (sy * 0.5 + tr) - ((k + 1) as f64) * ae_each).collect()
-                    } else {
-                        (0..n_passes).map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each).collect()
-                    };
-
-                    let plan = plan_face_mill_stages(cfg, sx, sy, tool, op_z_bot, &pass_ys, ae_each, x_left, x_right);
+                    let layout = compute_face_mill_pass_layout(op, tool, sx, sy, cut_dir);
+                    let plan = plan_face_mill_stages(
+                        cfg,
+                        sx,
+                        sy,
+                        tool,
+                        op_z_bot,
+                        &layout.pass_ys,
+                        layout.ae_each,
+                        layout.x_left,
+                        layout.x_right,
+                    );
                     if !plan.uncovered_samples.is_empty() {
                         let (ux, uy) = plan.uncovered_samples[0];
                         report.add_error(
@@ -1256,6 +1723,7 @@ pub fn validate_multistage_setup(
                             );
                         }
                     }
+                    active_face_plans.push((op_z_bot, plan));
                 }
                 "profile_outside" | "profile_inside" | "edge_break" => {
                     let cname = op.fields.get("contour").and_then(EvalVal::as_str);
@@ -1277,7 +1745,16 @@ pub fn validate_multistage_setup(
                     let rings = contour_paths(cont, eff_off, &op.transform, inside, cut_dir);
                     for ring in &rings {
                         let prefer_whole = op.kind == "edge_break" || leave_w <= 1e-6;
-                        let cplan = plan_contour_stages(cfg, ring, tool, op_z_bot, 0, prefer_whole);
+                        let cplan = plan_contour_stages(
+                            cfg,
+                            ring,
+                            tool,
+                            op_z_top,
+                            op_z_bot,
+                            0,
+                            prefer_whole,
+                            &active_face_plans,
+                        );
                         if !cplan.uncovered_samples.is_empty() {
                             let (ux, uy) = cplan.uncovered_samples[0];
                             report.add_error(
@@ -1393,10 +1870,11 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
         // Per-stage ordered list of (step_title, op)
         let mut stage_buckets: Vec<Vec<(String, ExpandedOp)>> = vec![Vec::new(); n_stages];
 
-        // Precedence trackers so intra-hole and intra-contour ordering is strictly preserved
+        // Precedence trackers so intra-hole, intra-contour, and face-readiness ordering is strictly preserved
         let mut hole_min_stage: HashMap<(i64, i64), usize> = HashMap::new();
         let mut contour_min_stage: HashMap<String, usize> = HashMap::new();
         let mut tool_last_stage: HashMap<String, usize> = HashMap::new();
+        let mut active_face_plans: Vec<(f64, FaceMillStagePlan)> = Vec::new();
 
         let hole_key = |x: f64, y: f64| -> (i64, i64) { ((x * 100.0).round() as i64, (y * 100.0).round() as i64) };
 
@@ -1429,26 +1907,23 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                     stage_buckets[0].push((step.title.clone(), op.clone()));
                     continue;
                 };
+                let op_z_top = op_top_z(op);
                 let op_z_bot = op_bottom_z(op, tool);
 
                 match op.kind.as_str() {
                     "face_mill" => {
-                        let tdia = eval_mm(tool.get("dia")).unwrap_or(50.0);
-                        let tr = tdia * 0.5;
-                        let step_over_pct = eval_mm(op.fields.get("step_over")).unwrap_or(65.0).clamp(10.0, 95.0);
-                        let max_ae = (tdia * (step_over_pct / 100.0)).max(1.0);
-                        let x_left = -sx * 0.5 - tdia * 0.6;
-                        let x_right = sx * 0.5 + tdia * 0.6;
-                        let cover_y = sy + 0.5;
-                        let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
-                        let ae_each = cover_y / (n_passes as f64);
-                        let pass_ys: Vec<f64> = if cut_dir != "conventional" {
-                            (0..n_passes).map(|k| (sy * 0.5 + tr) - ((k + 1) as f64) * ae_each).collect()
-                        } else {
-                            (0..n_passes).map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each).collect()
-                        };
-
-                        let plan = plan_face_mill_stages(&cfg, sx, sy, tool, op_z_bot, &pass_ys, ae_each, x_left, x_right);
+                        let layout = compute_face_mill_pass_layout(op, tool, sx, sy, cut_dir);
+                        let plan = plan_face_mill_stages(
+                            &cfg,
+                            sx,
+                            sy,
+                            tool,
+                            op_z_bot,
+                            &layout.pass_ys,
+                            layout.ae_each,
+                            layout.x_left,
+                            layout.x_right,
+                        );
                         let active_indices: Vec<usize> = plan
                             .stage_passes
                             .iter()
@@ -1470,24 +1945,22 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             stage_buckets[s_idx].push((step.title.clone(), sop));
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                         }
+                        active_face_plans.push((op_z_bot, plan));
                     }
 
-                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" => {
+                    "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "tap" | "thread_mill" => {
                         let pts = resolve_op_points(op, prog);
+                        let hole_r = eval_mm(tool.get("dia")).unwrap_or(6.0) * 0.5;
                         let mut per_stage: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_stages];
                         for (px, py) in pts {
                             let hk = hole_key(px, py);
-                            let min_s = hole_min_stage.get(&hk).copied().unwrap_or(0);
+                            let face_req = required_face_stage(px, py, hole_r, op_z_top, &active_face_plans);
+                            let min_s = hole_min_stage.get(&hk).copied().unwrap_or(0).max(face_req);
                             let chosen = (min_s..n_stages)
                                 .find(|&s| {
                                     point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
                                 })
-                                .or_else(|| {
-                                    (0..n_stages).find(|&s| {
-                                        point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
-                                    })
-                                })
-                                .unwrap_or(0);
+                                .unwrap_or(min_s.min(n_stages - 1));
                             per_stage[chosen].push((px, py));
                             let entry = hole_min_stage.entry(hk).or_insert(0);
                             if chosen > *entry {
@@ -1561,7 +2034,16 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                         let mut is_atomic_stage: Option<usize> = None;
 
                         if rings.len() == 1 {
-                            let cplan = plan_contour_stages(&cfg, &rings[0], tool, op_z_bot, min_s, prefer_whole);
+                            let cplan = plan_contour_stages(
+                                &cfg,
+                                &rings[0],
+                                tool,
+                                op_z_top,
+                                op_z_bot,
+                                min_s,
+                                prefer_whole,
+                                &active_face_plans,
+                            );
                             let used: Vec<usize> = cplan
                                 .stage_paths
                                 .iter()
@@ -1577,7 +2059,16 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             }
                         } else {
                             for ring in &rings {
-                                let cplan = plan_contour_stages(&cfg, ring, tool, op_z_bot, min_s, prefer_whole);
+                                let cplan = plan_contour_stages(
+                                    &cfg,
+                                    ring,
+                                    tool,
+                                    op_z_top,
+                                    op_z_bot,
+                                    min_s,
+                                    prefer_whole,
+                                    &active_face_plans,
+                                );
                                 for (i, p) in cplan.stage_paths.iter().enumerate() {
                                     if !p.is_empty() {
                                         active_stages.insert(i);
@@ -1622,8 +2113,6 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                 stage_buckets[s_idx].push((step.title.clone(), sop));
                                 tool_last_stage.insert(tool_name.clone(), s_idx);
                             }
-                            // Only update contour_min_stage when all segments finished in one stage
-                            // or keep `min_s` so subsequent roughing passes can also split across 0..N!
                             if let Some(cn) = cname {
                                 if leave_w <= 1e-6 && last_active > 0 {
                                     let entry = contour_min_stage.entry(cn.to_string()).or_insert(0);
@@ -1644,8 +2133,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                         let mut min_s = bname
                             .and_then(|n| contour_min_stage.get(n).copied())
                             .unwrap_or(0);
-                        // If pocket is centered on a pre-drilled pilot hole (e.g. dowel bore or slot center),
-                        // preserve pilot -> pocket ordering
+                        // Preserve pilot -> pocket ordering AND top-face readiness over the pocket footprint
                         if let Some(cont) = bname.and_then(|n| prog.contours.get(n)) {
                             if let Some(item) = cont.items.first() {
                                 if let Some(EvalVal::Tuple(cxy)) = item.fields.get("center") {
@@ -1657,15 +2145,18 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                                     }
                                 }
                             }
+                            if let Some(poly) = contour_to_polygon(cont) {
+                                for (vx, vy) in poly {
+                                    let (tx, ty) = op.transform.apply_xy(vx, vy);
+                                    let fr = required_face_stage(tx, ty, 0.5, op_z_top, &active_face_plans);
+                                    min_s = min_s.max(fr);
+                                }
+                            }
                         }
 
                         let chosen = (min_s..n_stages)
                             .find(|&s| pocket_clear_in_stage(prog, op, &cfg.stages[s], tool, cfg.clamp_clearance_mm))
-                            .or_else(|| {
-                                (0..n_stages)
-                                    .find(|&s| pocket_clear_in_stage(prog, op, &cfg.stages[s], tool, cfg.clamp_clearance_mm))
-                            })
-                            .unwrap_or(0);
+                            .unwrap_or(min_s.min(n_stages - 1));
                         stage_buckets[chosen].push((step.title.clone(), op.clone()));
                         tool_last_stage.insert(tool_name.clone(), chosen);
                         if let Some(bn) = bname {
@@ -1731,11 +2222,10 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                 let release_eval = EvalVal::List(prev_names.iter().map(|n| EvalVal::Str(n.clone())).collect());
                 let install_eval = EvalVal::List(curr.clamps.iter().map(|c| c.raw_eval.clone()).collect());
                 let reason = format!(
-                    "CLAMP SWAP -> {}: INSTALL & TIGHTEN [{}] FIRST, THEN REMOVE [{}] — DO NOT MOVE PART",
-                    curr.name,
-                    curr_names.join(", "),
-                    prev_names.join(", ")
+                    "CLAMP SWAP -> {}: TIGHTEN NEW FIRST, THEN REMOVE OLD",
+                    curr.name
                 );
+                let _ = &curr_names;
                 let mut fields = HashMap::new();
                 fields.insert("release_clamps".into(), release_eval);
                 fields.insert("install_clamps".into(), install_eval);

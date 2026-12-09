@@ -304,8 +304,15 @@ impl HoleClearanceContext {
                     return ctx;
                 }
                 if op.kind == "face_mill" {
-                    let to_z = q_len(op.fields.get("to_z")).unwrap_or(0.0);
-                    ctx.on_face_mill(to_z);
+                    let is_final_stage = op
+                        .fields
+                        .get("_ms_emit_cad")
+                        .and_then(EvalVal::as_bool)
+                        .unwrap_or(true);
+                    if is_final_stage {
+                        let to_z = q_len(op.fields.get("to_z")).unwrap_or(0.0);
+                        ctx.on_face_mill(to_z);
+                    }
                 } else if op.kind == "clamp_swap" {
                     let rel = match op.fields.get("release_clamps") {
                         Some(EvalVal::List(items)) => Some(
@@ -317,6 +324,70 @@ impl HoleClearanceContext {
                         _ => None,
                     };
                     ctx.on_clamp_swap(rel.as_deref());
+                    if let Some(EvalVal::List(inst_items)) = op.fields.get("install_clamps") {
+                        for it in inst_items {
+                            if let EvalVal::Call { name, kwargs, .. } = it {
+                                if name != "clamp" && name != "polygon_clamp" {
+                                    continue;
+                                }
+                                let cname = kwargs
+                                    .get("name")
+                                    .and_then(EvalVal::as_str)
+                                    .unwrap_or("clamp")
+                                    .to_string();
+                                let z_top = q_len(kwargs.get("z_top")).unwrap_or(16.0);
+                                if let Some(poly_val) = kwargs.get("polygon").or_else(|| kwargs.get("points")) {
+                                    let verts = parse_eval_vertices(Some(poly_val), kwargs.get("bulges"));
+                                    let pts = tessellate_loop(&verts, DEFAULT_ARC_SEGS);
+                                    if let Some((x0, x1, y0, y1)) = polygon_bounds(&pts) {
+                                        ctx.active_clamps.insert(cname.clone());
+                                        ctx.obstacles.push(HoleObstacle {
+                                            name: cname,
+                                            x_min: x0,
+                                            x_max: x1,
+                                            y_min: y0,
+                                            y_max: y1,
+                                            z_top,
+                                            is_clamp: true,
+                                            polygon: Some(pts),
+                                        });
+                                        continue;
+                                    }
+                                }
+                                let center = match kwargs.get("center") {
+                                    Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                                        match (q_len(t.first()), q_len(t.get(1))) {
+                                            (Some(cx), Some(cy)) => Some((cx, cy)),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                let size = match kwargs.get("size") {
+                                    Some(EvalVal::Tuple(t)) if t.len() >= 2 => {
+                                        match (q_len(t.first()), q_len(t.get(1))) {
+                                            (Some(sx), Some(sy)) => Some((sx.abs(), sy.abs())),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let (Some((cx, cy)), Some((sx, sy))) = (center, size) {
+                                    ctx.active_clamps.insert(cname.clone());
+                                    ctx.obstacles.push(HoleObstacle {
+                                        name: cname,
+                                        x_min: cx - sx * 0.5,
+                                        x_max: cx + sx * 0.5,
+                                        y_min: cy - sy * 0.5,
+                                        y_max: cy + sy * 0.5,
+                                        z_top,
+                                        is_clamp: true,
+                                        polygon: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 } else if op.kind == "reclamp" {
                     if let Some(EvalVal::List(items)) = op
                         .fields

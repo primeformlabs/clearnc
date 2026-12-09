@@ -405,6 +405,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         kind: "pause".into(),
                         meta: json!({
                             "reason": reason,
+                            "checklist": checklist,
                             "release_clamps": rel_names,
                             "install_clamps": inst_names,
                             "checkpoint": {
@@ -2742,28 +2743,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .and_then(EvalVal::as_qty)
                             .map(|q| q.value.round() as usize);
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
-                            let tdia = q_or(tool.get("dia"), 50.0);
-                            let tr = tdia * 0.5;
-                            let step_over_pct = q_or(op.fields.get("step_over"), 65.0).clamp(10.0, 95.0);
-                            let max_ae = (tdia * (step_over_pct / 100.0)).max(1.0);
-                            let x_left = -sx / 2.0 - tdia * 0.6;
-                            let x_right = sx / 2.0 + tdia * 0.6;
-                            let cover_y = sy + 0.5;
-                            let n_passes = (cover_y / max_ae).ceil().max(1.0) as usize;
-                            let ae_each = cover_y / (n_passes as f64);
-                            let one_way_climb = cut_dir != "conventional";
-                            let pass_ys: Vec<f64> = if one_way_climb {
-                                (0..n_passes)
-                                    .map(|k| (sy * 0.5 + tr) - ((k + 1) as f64) * ae_each)
-                                    .collect()
-                            } else {
-                                (0..n_passes)
-                                    .map(|k| (-sy * 0.5 - tr) + ((k + 1) as f64) * ae_each)
-                                    .collect()
-                            };
+                            let layout = crate::workholding_stages::compute_face_mill_pass_layout(
+                                op, tool, sx, sy, cut_dir,
+                            );
                             crate::workholding_stages::extract_stage_config(&setup.workholding).and_then(|cfg| {
                                 let plan = crate::workholding_stages::plan_face_mill_stages(
-                                    &cfg, sx, sy, tool, tz, &pass_ys, ae_each, x_left, x_right,
+                                    &cfg,
+                                    sx,
+                                    sy,
+                                    tool,
+                                    tz,
+                                    &layout.pass_ys,
+                                    layout.ae_each,
+                                    layout.x_left,
+                                    layout.x_right,
                                 );
                                 plan.stage_passes.get(s_idx).cloned()
                             })
@@ -2775,28 +2768,65 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 .get("_ms_emit_cad")
                                 .and_then(EvalVal::as_bool)
                                 .unwrap_or(true);
+                            let plunge_feed = (feed * 4.0).round() / 10.0;
+                            let entry_feed = (feed * 7.5).round() / 10.0;
                             let mut z_cur = eff_fz;
                             while z_cur > tz + 1e-6 {
                                 let z_next = (z_cur - step_down).max(tz);
                                 moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 for (idx, seg) in segs.iter().enumerate() {
-                                    if idx > 0 {
-                                        moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
-                                    }
-                                    moves.push(Move { kind: "rapid".into(), x: Some(seg.x_start), y: Some(seg.y), ..base.clone() });
-                                    let approach_z = if seg.starts_in_air {
-                                        (z_next + clearance_z).min(retract_z)
+                                    if seg.link_from_prev && idx > 0 {
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            x: Some(seg.x_start),
+                                            y: Some(seg.y),
+                                            z: Some(z_next),
+                                            feed: Some(entry_feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
                                     } else {
-                                        (z_cur + clearance_z).min(retract_z)
-                                    };
-                                    moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
-                                    moves.push(Move {
-                                        kind: "linear".into(),
-                                        z: Some(z_next),
-                                        feed: Some((feed * 4.0).round() / 10.0),
-                                        feed_mode: Some("mm_min".into()),
-                                        ..base.clone()
-                                    });
+                                        if idx > 0 {
+                                            moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
+                                        }
+                                        let (start_x, start_y) = seg.entry_xy.unwrap_or((seg.x_start, seg.y));
+                                        moves.push(Move { kind: "rapid".into(), x: Some(start_x), y: Some(start_y), ..base.clone() });
+                                        let approach_z = if seg.starts_in_air {
+                                            (z_next + clearance_z).min(retract_z)
+                                        } else {
+                                            (z_cur + clearance_z).min(retract_z)
+                                        };
+                                        moves.push(Move { kind: "rapid".into(), z: Some(approach_z), ..base.clone() });
+                                        moves.push(Move {
+                                            kind: "linear".into(),
+                                            z: Some(z_next),
+                                            feed: Some(plunge_feed),
+                                            feed_mode: Some("mm_min".into()),
+                                            ..base.clone()
+                                        });
+                                        if let Some((ex, _ey)) = seg.entry_xy {
+                                            moves.push(Move {
+                                                kind: "linear".into(),
+                                                x: Some(ex),
+                                                y: Some(seg.y),
+                                                z: Some(z_next),
+                                                feed: Some(entry_feed),
+                                                feed_mode: Some("mm_min".into()),
+                                                ..base.clone()
+                                            });
+                                            if (ex - seg.x_start).abs() > 1e-3 {
+                                                moves.push(Move {
+                                                    kind: "linear".into(),
+                                                    x: Some(seg.x_start),
+                                                    y: Some(seg.y),
+                                                    z: Some(z_next),
+                                                    feed: Some(feed),
+                                                    feed_mode: Some("mm_min".into()),
+                                                    ..base.clone()
+                                                });
+                                            }
+                                        }
+                                    }
                                     moves.push(Move {
                                         kind: "linear".into(),
                                         x: Some(seg.x_end),
@@ -4655,11 +4685,21 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     .and_then(EvalVal::as_qty)
                                     .map(|q| q.value.round() as usize)
                                     .unwrap_or(0);
+                                let face_plans = crate::workholding_stages::face_mill_plans_for_setup(
+                                    prog, setup, &cfg,
+                                );
                                 let mut clipped = Vec::new();
                                 for (ring, is_fin) in passes.into_iter() {
                                     let prefer_whole = is_fin && (op.kind == "edge_break" || leave_w <= 1e-6);
                                     let cplan = crate::workholding_stages::plan_contour_stages(
-                                        &cfg, &ring, tool, z_bot, min_stage, prefer_whole,
+                                        &cfg,
+                                        &ring,
+                                        tool,
+                                        z_top,
+                                        z_bot,
+                                        min_stage,
+                                        prefer_whole,
+                                        &face_plans,
                                     );
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
                                         for (sub_p, is_full_closed) in spaths {
@@ -5204,9 +5244,6 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 let hop = hop_plans[hole_idx];
                                 if op.kind == "drill" {
                                     drilled_pilots.push((px, py, hole_dia, z_top, z_top - depth));
-                                }
-                                if setup_has_clamps && hole_idx > 0 {
-                                    moves.push(Move { kind: "rapid".into(), z: Some(retract_z), ..base.clone() });
                                 }
                                 moves.push(Move { kind: "rapid".into(), x: Some(px), y: Some(py), ..base.clone() });
                                 let mut hole_meta = json!({

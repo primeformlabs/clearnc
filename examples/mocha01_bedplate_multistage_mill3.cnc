@@ -133,10 +133,10 @@ contour dowel_d2 { circle center: (608.00mm - cx, 60.00mm - cy), dia: 8.0mm }
 
 // =============================================================================
 // OP 1 — DATUM A FACE UP (+Z) — 2-STAGE IN-PLACE STRAP CLAMPS (G54 PRESERVED)
-//   Stage 1A: 4x symmetric outer corner clamps (±304, ±54) via mirror: [x, y]
-//   Stage 1B: 2x symmetric inner center clamps (±130, 0)   via mirror: [x]
+//   Stage 1A: 2x end strap clamps holding 50mm on each end of the 650mm plate (±325, 0) via mirror: [x]
+//   Stage 1B: 4x front/rear edge strap clamps moved 60mm inside (±215, ±82) reaching into ±Y T-slots via mirror: [x, y]
 //   Disjoint footprints -> Stage 1B tightened BEFORE removing Stage 1A (zero part movement!)
-//   Compiler auto-splits face_mill, rough outer profile, holes & chamfers for 100% coverage.
+//   Compiler auto-splits face_mill (open-air entry), outer profile, holes & chamfers for 100% coverage.
 // =============================================================================
 setup "Op 1 - Datum A Face UP (+Z, 2-Stage Strap Clamps)" (axis: +Z) {
   workholding {
@@ -145,15 +145,15 @@ setup "Op 1 - Datum A Face UP (+Z, 2-Stage Strap Clamps)" (axis: +Z) {
     blend_overlap:   4.0mm
     stages: [
       stage(
-        name: "1A Outer Corners",
+        name: "1A End Clamps 50mm",
         keep_out: [
-          clamp(name: "op1_corner", center: (304mm, 54mm), size: (36mm, 34mm), z_top: 16mm, mirror: [x, y])
+          clamp(name: "op1_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm, mirror: [x])
         ]
       ),
       stage(
-        name: "1B Inner Center",
+        name: "1B Edge Clamps Inset",
         keep_out: [
-          clamp(name: "op1_inner", center: (130mm, 0mm), size: (40mm, 44mm), z_top: 16mm, mirror: [x])
+          clamp(name: "op1_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm, mirror: [x, y])
         ]
       )
     ]
@@ -297,8 +297,8 @@ setup "Op 1 - Datum A Face UP (+Z, 2-Stage Strap Clamps)" (axis: +Z) {
 
 // =============================================================================
 // OP 2 — FLIPPED 180 DEG ABOUT X (OPPOSITE FACE UP, -Z) — 2-STAGE STRAP CLAMPS (G55)
-//   Stage 2A: 4x symmetric outer corner clamps (±304, ±54) via mirror: [x, y]
-//   Stage 2B: 2x symmetric inner center clamps (±130, 0)   via mirror: [x]
+//   Stage 2A: 2x end strap clamps holding 50mm on each end (±325, 0) via mirror: [x]
+//   Stage 2B: 4x front/rear edge strap clamps moved 60mm inside (±215, ±82) into ±Y T-slots via mirror: [x, y]
 //   Total across Op 1 + Op 2: 4 workholding stages, 100% coverage, zero part movement mid-setup!
 // =============================================================================
 setup "Op 2 - Flipped 180 deg (Opposite Face UP, -Z, 2-Stage Strap Clamps)" (axis: -Z) {
@@ -311,15 +311,15 @@ setup "Op 2 - Flipped 180 deg (Opposite Face UP, -Z, 2-Stage Strap Clamps)" (axi
     blend_overlap:   4.0mm
     stages: [
       stage(
-        name: "2A Outer Corners",
+        name: "2A End Clamps 50mm",
         keep_out: [
-          clamp(name: "op2_corner", center: (304mm, 54mm), size: (36mm, 34mm), z_top: 16mm, mirror: [x, y])
+          clamp(name: "op2_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm, mirror: [x])
         ]
       ),
       stage(
-        name: "2B Inner Center",
+        name: "2B Edge Clamps Inset",
         keep_out: [
-          clamp(name: "op2_inner", center: (130mm, 0mm), size: (40mm, 44mm), z_top: 16mm, mirror: [x])
+          clamp(name: "op2_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm, mirror: [x, y])
         ]
       )
     ]

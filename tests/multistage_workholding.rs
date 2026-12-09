@@ -38,14 +38,14 @@ fn mocha01_bedplate_4stage_compiles_simulates_verifies_and_certifies_with_zero_c
         sim.collisions
     );
 
-    // Verify 2 setups, each having 6 clamps total (4 Stage A corner clamps + 2 Stage B inner clamps)
+    // Verify 2 setups, each having 6 clamps total (2 Stage A end clamps + 4 Stage B edge clamps)
     assert_eq!(sim.setups.len(), 2, "Expected 2 setups (Op 1 + Op 2)");
     for (i, s) in sim.setups.iter().enumerate() {
         let ms = s.mill.as_ref().expect("mill sim data must exist");
         assert_eq!(
             ms.clamps.len(),
             6,
-            "Setup {} should track 4 Stage A clamps + 2 Stage B clamps",
+            "Setup {} should track 2 Stage A end clamps + 4 Stage B edge clamps",
             i + 1
         );
         let stage_a_released = ms
@@ -58,9 +58,32 @@ fn mocha01_bedplate_4stage_compiles_simulates_verifies_and_certifies_with_zero_c
             .iter()
             .filter(|c| c.installed_at_segment.is_some() && c.released_at_segment.is_none())
             .count();
-        assert_eq!(stage_a_released, 4, "Setup {} must release 4 Stage A corner clamps at M00", i + 1);
-        assert_eq!(stage_b_installed, 2, "Setup {} must install 2 Stage B inner clamps at M00", i + 1);
+        assert_eq!(stage_a_released, 2, "Setup {} must release 2 Stage A end clamps at M00", i + 1);
+        assert_eq!(stage_b_installed, 4, "Setup {} must install 4 Stage B edge clamps at M00", i + 1);
     }
+
+    // Verify ZERO floating-clamp warnings (CNC-M21) on MOCHA-01's physical table strap clamps
+    assert!(
+        !res.validation.diagnostics.iter().any(|d| d.code == "CNC-M21"),
+        "MOCHA-01 physical table strap clamps must not trigger CNC-M21 floating_strap_clamp"
+    );
+
+    // Verify G-code prints full multi-line swap checklist and defers dowel holes D1/D2 after Stage 1B clamp swap!
+    let nc1 = match res.gcode.as_ref().expect("compiled gcode") {
+        clearnc::CompiledGcode::Setups(map) => map.get("setup_1").expect("setup_1 G-code"),
+        clearnc::CompiledGcode::Single(s) => s,
+    };
+    assert!(
+        nc1.contains("INSTALL") && nc1.contains("THEN REMOVE") && nc1.contains("OP1_EDGE_PX_PY"),
+        "Expected full multi-line clamp swap checklist in setup_1 G-code"
+    );
+    let swap_pos = nc1.find("M00 (CLAMP SWAP").expect("missing Stage 1A->1B M00 clamp swap");
+    let d1_pos = nc1.find("X-287.5 Y0.").expect("missing dowel hole D1");
+    let d2_pos = nc1.find("X295.5 Y0.").expect("missing dowel hole D2");
+    assert!(
+        d1_pos > swap_pos && d2_pos > swap_pos,
+        "Dowel holes D1/D2 must run AFTER Stage 1B clamp swap & end facing (never through unfaced raw steel)"
+    );
 
     // Verify G-code verification passed with 0 errors
     let gcv = res
