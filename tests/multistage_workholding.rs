@@ -626,3 +626,350 @@ setup "Op 1 - 2-Stage Split Wide Pocket + Slot" (axis: +Z) {
         "General 2D split pocket must have 0 CNC-GC06 gouges"
     );
 }
+
+#[test]
+fn edge_based_clamp_syntax_expands_symmetrically_compiles_cleanly_and_enriches_checklist() {
+    let src = r#"
+clearnc v1
+program "Edge_Clamp_Syntax_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "SUS304" (170 HB)
+  author: engineer
+}
+stock { form: block, size: (650mm, 145mm, 25mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 45mm, holder_dia: 63mm, max_step_over: 60%, material: indexable_carbide }
+  tool drill_8 { pocket: 2, type: twist_drill, dia: 8mm, max_depth: 35mm, reach: 42mm, holder_dia: 36mm, material: hss_co }
+}
+setup "Op 1 - Edge-Relative 2-Stage Clamps" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(
+        name: "1A Outer Edge",
+        keep_out: [
+          clamp(name: "op1_edge", edge: "+y", at: 282mm, width: 50mm, bite: 18mm, overhang: 37mm, z_top: 23mm, mirror: [x, y])
+        ]
+      ),
+      stage(
+        name: "1B Inner Edge",
+        keep_out: [
+          clamp(name: "op1_inner", edge: rear, at: 120mm, width: 44mm, bite: 18mm, z_top: 23mm, mirror: [x, y])
+        ]
+      )
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Face top" {
+    face_mill { tool: face_63, from_z: 1.5mm, to_z: 0mm, step_down: 1.5mm, step_over: 55%, speed: 480 rpm, feed: 240 mm/min, coolant: flood }
+  }
+  step "Drill holes" {
+    drill { tool: drill_8, at: [(-200mm, 0mm), (0mm, 0mm), (200mm, 0mm)], z_top: 0mm, depth: 12mm, peck: 3mm, speed: 600 rpm, feed: 55 mm/min, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5040),
+        Some(true),
+        Some("high"),
+    );
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{} [{}]: {}", d.code, d.rule, d.message))
+        .collect();
+    assert!(
+        errs.is_empty() && res.ok,
+        "Edge-relative clamp program should compile with 0 errors, got:\n{}",
+        errs.join("\n")
+    );
+    assert!(
+        !res.validation.diagnostics.iter().any(|d| d.code == "CNC-M22" || d.code == "CNC-M21"),
+        "Expected 0 CNC-M21/CNC-M22 diagnostics on valid 18mm-bite edge clamps, got: {:#?}",
+        res.validation.diagnostics
+    );
+
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(sim.collisions.is_empty(), "Expected 0 collisions, got: {:#?}", sim.collisions);
+    let ms = sim.setups[0].mill.as_ref().expect("mill sim");
+    assert_eq!(ms.clamps.len(), 8, "Expected 4 Stage 1A + 4 Stage 1B mirrored edge clamps");
+
+    // Verify Stage 1A clamps (`edge: "+y", at: 282mm, width: 50mm, bite: 18mm, overhang: 37mm, mirror: [x, y]`)
+    // expand to exact symmetric boxes: X in [±257..±307], Y in [54.5..109.5] and [-109.5..-54.5]
+    let c_px_py = ms.clamps.iter().find(|c| c.name == "op1_edge_px_py").expect("op1_edge_px_py");
+    assert!((c_px_py.x_min - 257.0).abs() < 0.05 && (c_px_py.x_max - 307.0).abs() < 0.05);
+    assert!((c_px_py.y_min - 54.5).abs() < 0.05 && (c_px_py.y_max - 109.5).abs() < 0.05);
+    assert_eq!(c_px_py.bite_mm, Some(18.0));
+    assert_eq!(c_px_py.overhang_mm, Some(37.0));
+    assert_eq!(c_px_py.workpiece_bounds, Some([-325.0, 325.0, -72.5, 72.5]));
+
+    let c_mx_my = ms.clamps.iter().find(|c| c.name == "op1_edge_mx_my").expect("op1_edge_mx_my");
+    assert!((c_mx_my.x_min - (-307.0)).abs() < 0.05 && (c_mx_my.x_max - (-257.0)).abs() < 0.05);
+    assert!((c_mx_my.y_min - (-109.5)).abs() < 0.05 && (c_mx_my.y_max - (-54.5)).abs() < 0.05);
+    assert_eq!(c_mx_my.bite_mm, Some(18.0));
+    assert_eq!(c_mx_my.overhang_mm, Some(37.0));
+
+    // Verify Stage 1B clamps (`edge: rear` alias + default overhang 40mm)
+    let c_in = ms.clamps.iter().find(|c| c.name == "op1_inner_px_py").expect("op1_inner_px_py");
+    assert!((c_in.y_min - 54.5).abs() < 0.05 && (c_in.y_max - 112.5).abs() < 0.05);
+    assert_eq!(c_in.bite_mm, Some(18.0));
+    assert_eq!(c_in.overhang_mm, Some(40.0));
+
+    // Verify M00 clamp_swap operator checklist includes grip readout
+    let swap_seg = sim.setups[0]
+        .segments
+        .iter()
+        .find(|s| s.kind == "pause" && s.op_kind == "clamp_swap")
+        .expect("clamp_swap pause segment");
+    let cp = swap_seg.checkpoint.as_ref().expect("clamp_swap checkpoint");
+    let joined = cp.checklist.join("\n");
+    assert!(
+        joined.contains("18.0mm bite on part") && joined.contains("40.0mm outside edge"),
+        "Expected M00 clamp_swap checklist grip readout, got:\n{joined}"
+    );
+}
+
+#[test]
+fn op2_full_depth_outer_profile_warns_stale_center_clamp_and_edge_clamp_grips_finished_wall() {
+    let mk_src = |op2_stage_a: &str, op2_stage_b: &str| {
+        format!(
+            r#"
+clearnc v1
+program "Op2_Bite_Awareness" {{
+  flavor: mill_3axis
+  units: metric
+  material: "SUS304" (170 HB)
+  author: engineer
+}}
+stock {{ form: block, size: (650mm, 145mm, 25mm) }}
+tools {{
+  tool face_63  {{ pocket: 1, type: face_mill,     dia: 63mm, flutes: 5, reach: 45mm, holder_dia: 63mm, max_step_over: 60%, material: indexable_carbide }}
+  tool rough_12 {{ pocket: 2, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 34mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true, material: coated_carbide }}
+}}
+contour outer_profile {{
+  rect center: (0mm, 0mm), size: (625mm, 120mm), corner_rad: 10mm
+}}
+setup "Op 1" (axis: +Z) {{
+  workholding {{
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A Ends", keep_out: [
+        clamp(name: "op1_end", edge: "+x", width: 44mm, bite: 50mm, overhang: 50mm, z_top: 16mm, mirror: [x])
+      ]),
+      stage(name: "1B Edges", keep_out: [
+        clamp(name: "op1_edge", edge: "+y", at: 215mm, width: 40mm, bite: 24.5mm, overhang: 43.5mm, z_top: 16mm, mirror: [x, y])
+      ])
+    ]
+  }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 35mm, clearance_z: 5mm, cut_direction: climb }}
+  step "Face Op 1" {{
+    face_mill {{ tool: face_63, from_z: 2.5mm, to_z: 0mm, step_down: 1.25mm, step_over: 55%, speed: 480 rpm, feed: 240 mm/min, coolant: flood }}
+  }}
+  step "Cut full-depth outer perimeter" {{
+    profile_outside {{ tool: rough_12, contour: outer_profile, datum_tag: "D_OUTER", datum_tags: ["D_REAR", "D_LEFT"], z_top: 0mm, z_bottom: -23.5mm, step_down: 4.0mm, leave_wall: 0mm, lead_in: arc(rad: 4mm), speed: 1850 rpm, feed: 350 mm/min, coolant: flood }}
+  }}
+}}
+setup "Op 2" (axis: -Z) {{
+  workholding {{
+    type: strap_clamps
+    from_setup: 1
+    flip: "180deg_about_x"
+    parallels_top_z: -20mm
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "2A Outer", keep_out: [ {op2_stage_a} ]),
+      stage(name: "2B Inner", keep_out: [ {op2_stage_b} ])
+    ]
+  }}
+  datum {{ work_offset: "G55", xy_from_datum: "D_OUTER", part_thickness: 20mm, x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }}
+  safety {{ retract_z: 35mm, clearance_z: 5mm, cut_direction: climb }}
+  step "Locate Op 2" {{
+    locate_datum {{
+      work_offset: "G55"
+      xy: corner(datum: "D_LEFT")
+      rotation: edge_two_point(datum: "D_REAR", span: 400mm)
+      z: parallels_plus_height(height: 20mm)
+    }}
+  }}
+  step "Deck Op 2" {{
+    face_mill {{ tool: face_63, from_z: 2.5mm, to_z: 0mm, step_down: 1.25mm, step_over: 55%, speed: 480 rpm, feed: 240 mm/min, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+
+    // Case 1: Old raw center: (282mm, 82mm), size: (50mm, 55mm) silently drops from 18.0mm on raw stock
+    // to only 5.5mm on the finished 120mm wall -> MUST emit CNC-M22 clamp_insufficient_bite warning!
+    let stale_src = mk_src(
+        r#"clamp(name: "op2_stale", center: (282mm, 82mm), size: (50mm, 55mm), z_top: 23mm, mirror: [x, y])"#,
+        r#"clamp(name: "op2_mid", edge: "+y", at: 120mm, width: 44mm, bite: 18mm, overhang: 37mm, z_top: 23mm, mirror: [x, y])"#,
+    );
+    let (stale_rep, _) = validate_source(&stale_src);
+    let m22_warns: Vec<_> = stale_rep
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CNC-M22" && d.rule == "clamp_insufficient_bite")
+        .collect();
+    assert!(
+        !m22_warns.is_empty(),
+        "Expected CNC-M22 clamp_insufficient_bite warning on stale Op 2 center clamp, got: {:#?}",
+        stale_rep.diagnostics
+    );
+    assert!(
+        m22_warns
+            .iter()
+            .any(|d| d.message.contains("18.0mm on raw stock") && d.message.contains("5.5mm on finished 120mm wall")),
+        "Expected CNC-M22 message to explain 18.0mm raw -> 5.5mm finished 120mm wall, got: {:#?}",
+        m22_warns
+    );
+
+    // Case 2: Edge-relative `edge: "+y", at: 282mm, width: 50mm, bite: 18mm, overhang: 37mm` in Op 2
+    // automatically grips the finished 120mm wall (Y = [42..97]) with 0 CNC-M22 warnings & 0 crashes!
+    let smart_src = mk_src(
+        r#"clamp(name: "op2_smart", edge: "+y", at: 282mm, width: 50mm, bite: 18mm, overhang: 37mm, z_top: 23mm, mirror: [x, y])"#,
+        r#"clamp(name: "op2_mid", edge: "+y", at: 120mm, width: 44mm, bite: 18mm, overhang: 37mm, z_top: 23mm, mirror: [x, y])"#,
+    );
+    let res = compile_program_full(
+        &smart_src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5041),
+        Some(true),
+        Some("high"),
+    );
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errs.is_empty() && res.ok,
+        "Smart Op 2 edge clamp program failed:\n{:#?}",
+        errs
+    );
+    assert!(
+        !res.validation.diagnostics.iter().any(|d| d.code == "CNC-M22"),
+        "Smart Op 2 edge clamps must have 0 CNC-M22 diagnostics, got: {:#?}",
+        res.validation.diagnostics
+    );
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(sim.collisions.is_empty(), "Expected 0 collisions, got: {:#?}", sim.collisions);
+    let ms2 = sim.setups[1].mill.as_ref().expect("Op 2 mill sim");
+    let c2 = ms2.clamps.iter().find(|c| c.name == "op2_smart_px_py").expect("op2_smart_px_py");
+    assert!(
+        (c2.y_min - 42.0).abs() < 0.05 && (c2.y_max - 97.0).abs() < 0.05,
+        "Op 2 edge clamp should grip 18mm inward from finished 60mm wall ([42..97]), got [{}, {}]",
+        c2.y_min,
+        c2.y_max
+    );
+    assert_eq!(c2.bite_mm, Some(18.0));
+    assert_eq!(c2.overhang_mm, Some(37.0));
+    assert_eq!(c2.workpiece_bounds, Some([-312.5, 312.5, -60.0, 60.0]));
+}
+
+#[test]
+fn rejects_zero_bite_clamp_cnc_m22_and_respects_material_bite_thresholds() {
+    // 1. Clamp completely outside stock -> ERROR CNC-M22 (clamp_no_part_contact)
+    let zero_bite_src = r#"
+clearnc v1
+program "Zero_Bite_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (200mm, 120mm, 20mm) }
+tools {
+  tool drill_8 { pocket: 1, type: twist_drill, dia: 8mm, max_depth: 35mm, reach: 40mm }
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "missed_part", center: (0mm, 95mm), size: (40mm, 40mm), z_top: 15mm)
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Drill" {
+    drill { tool: drill_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 3000 rpm, feed: 300 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (rep0, _) = validate_source(zero_bite_src);
+    assert!(
+        rep0.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.code == "CNC-M22" && d.rule == "clamp_no_part_contact"),
+        "Expected ERROR CNC-M22 clamp_no_part_contact, got: {:#?}",
+        rep0.diagnostics
+    );
+
+    // 2. Material threshold: 9mm bite passes in 6061-T6 (>= 8mm) but warns in SUS304 (< 10mm)
+    let mk_mat = |mat: &str| {
+        format!(
+            r#"
+clearnc v1
+program "Mat_Bite_Test" {{
+  flavor: mill_3axis
+  units: metric
+  material: {mat}
+  author: engineer
+}}
+stock {{ form: block, size: (200mm, 120mm, 20mm) }}
+tools {{
+  tool drill_8 {{ pocket: 1, type: twist_drill, dia: 8mm, max_depth: 35mm, reach: 40mm }}
+}}
+setup "Op 1" (axis: +Z) {{
+  workholding {{
+    type: strap_clamps
+    keep_out: [
+      clamp(name: "edge_9mm", edge: "+y", at: 0mm, width: 40mm, bite: 9mm, overhang: 35mm, z_top: 15mm, mirror: [y]),
+      clamp(name: "subplate_bolt", center: (40mm, 0mm), size: (24mm, 24mm), z_top: 12mm, mount: through_hole)
+    ]
+  }}
+  datum {{ work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }}
+  safety {{ retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }}
+  step "Drill" {{
+    drill {{ tool: drill_8, at: [(-40mm, 0mm)], z_top: 0mm, depth: 10mm, speed: 2000 rpm, feed: 200 mm/min, coolant: flood }}
+  }}
+}}
+"#
+        )
+    };
+    let (rep_al, _) = validate_source(&mk_mat("\"6061-T6\" (95 HB)"));
+    assert!(
+        !rep_al.diagnostics.iter().any(|d| d.code == "CNC-M22" || d.code == "CNC-M21"),
+        "9mm bite in 6061-T6 + through_hole bolt should have 0 CNC-M21/CNC-M22 diagnostics, got: {:#?}",
+        rep_al.diagnostics
+    );
+
+    let (rep_ss, _) = validate_source(&mk_mat("\"SUS304\" (170 HB)"));
+    assert!(
+        rep_ss
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning && d.code == "CNC-M22" && d.rule == "clamp_insufficient_bite"),
+        "9mm bite in SUS304 (< 10mm) should warn CNC-M22 clamp_insufficient_bite, got: {:#?}",
+        rep_ss.diagnostics
+    );
+    assert!(
+        !rep_ss.diagnostics.iter().any(|d| d.code == "CNC-M21"),
+        "through_hole clamp must be exempt from CNC-M21"
+    );
+}
