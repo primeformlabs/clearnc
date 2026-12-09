@@ -55,6 +55,7 @@ import {
   normalizeFolderPath,
   getUserInitials,
   formatTeamRelativeTime,
+  formatByteSize,
   groupFilesByFolder,
 } from './clearnc-team.js?v=0.20.3';
 
@@ -257,8 +258,12 @@ export class ClearNCStudioElement extends HTMLElement {
     // Team Workspace Mode state (inactive by default until GET /api/team/config returns enabled: true)
     this.teamClient = null;
     this._teamMode = false;
+    this._cloudMultiTenant = false;
     this._teamConfig = { enabled: false };
     this._teamUser = null;
+    this._pendingInvite = null;
+    this._cloudModalEl = null;
+    this._authModalTab = 'login';
     this._teamSearchQuery = '';
     this._teamCollapsed = { personal: false, shared: false, examples: true };
     this._teamOpenTabs = []; // Array<{ scope, id }>
@@ -359,6 +364,7 @@ export class ClearNCStudioElement extends HTMLElement {
     this._debounceTimer = null;
     clearTimeout(this._teamSaveTimer);
     this._teamSaveTimer = null;
+    this._closeCloudModal();
     this._cleanupTeamSubscriptions();
     this.teamClient?.disconnectWs?.();
     if (this._onBeforeUnload) {
@@ -791,6 +797,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
               <a class="version-pill" href="./changelog.html" title="ClearNC v0.20.3 Release Notes">v0.20.3</a>
+              <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
 
@@ -862,6 +869,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <span class="cert-badge-text" data-el="cert-badge-text">Cert Ready</span>
             </button>
             <span class="status-pill" data-el="status"><span class="dot"></span><span class="status-spinner" aria-hidden="true"></span><span class="status-text">Ready</span></span>
+            <button type="button" class="btn-cloud-signin" data-el="cloud-signin-btn" data-action="open-cloud-auth" style="display:none;" title="Sign in or create an account for Cloud Sync &amp; Team folders">&#9729; Sign In / Cloud Sync</button>
             <div class="team-user-chip" data-el="team-user-chip" style="display:none;">
               <span class="team-sync-dot" data-el="team-sync-dot" data-state="disconnected" title="Team sync status"></span>
               <span class="team-avatar" data-el="team-avatar">TM</span>
@@ -873,6 +881,19 @@ export class ClearNCStudioElement extends HTMLElement {
 
         <div class="workspace">
           <aside class="ws-sidebar" data-el="ws-sidebar" aria-label="Local Workspace Files">
+            <div class="ws-cloud-guest-banner" data-el="ws-cloud-guest-banner">
+              <div class="ws-cloud-guest-head">
+                <span class="ws-cloud-guest-icon" aria-hidden="true">&#9729;</span>
+                <span class="ws-cloud-guest-title" data-el="ws-cloud-guest-title">ClearNC Cloud</span>
+              </div>
+              <div class="ws-cloud-guest-desc" data-el="ws-cloud-guest-desc">
+                Sign in to save files to Cloud &amp; share with your team.
+              </div>
+              <button type="button" class="btn btn-primary ws-cloud-guest-btn" data-action="open-cloud-auth">
+                Sign In / Create Account
+              </button>
+            </div>
+
             <div class="ws-team-panel" data-el="ws-team-panel" aria-label="Team Workspace Folders">
               <div class="ws-team-top">
                 <div class="ws-team-search-wrap">
@@ -915,11 +936,12 @@ export class ClearNCStudioElement extends HTMLElement {
                 </div>
 
                 <div class="ws-team-section" data-team-section="shared" data-team-drop-scope="shared">
+                  <div class="ws-team-switcher-wrap" data-el="ws-team-switcher-wrap"></div>
                   <div class="ws-section-head">
                     <button type="button" class="ws-team-sec-toggle" data-action="ws-team-toggle" data-team-toggle="shared" aria-expanded="true">
                       <span class="ws-chevron" aria-hidden="true">&#9662;</span>
                       <span class="ws-team-sec-icon" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm4.9 6h-2.1a10.6 10.6 0 0 0-.9-3.5A5.5 5.5 0 0 1 12.9 7zM8 2.6c.7.9 1.3 2.4 1.5 4.4h-3c.2-2 .8-3.5 1.5-4.4zM6.1 3.5A10.6 10.6 0 0 0 5.2 7H3.1a5.5 5.5 0 0 1 3-3.5zM3.1 9h2.1c.2 1.3.5 2.5.9 3.5A5.5 5.5 0 0 1 3.1 9zm4.9 4.4c-.7-.9-1.3-2.4-1.5-4.4h3c-.2 2-.8 3.5-1.5 4.4zm1.9-.9c.4-1 .7-2.2.9-3.5h2.1a5.5 5.5 0 0 1-3 3.5z"/></svg></span>
-                      <span>Shared Team</span>
+                      <span data-el="ws-team-shared-title">Shared Team</span>
                       <span class="ws-count" data-el="ws-team-shared-count">0</span>
                       <span class="ws-team-live-badge" data-el="ws-team-live-badge" data-state="disconnected"><span class="ws-team-live-dot"></span>LIVE</span>
                     </button>
@@ -1140,6 +1162,13 @@ export class ClearNCStudioElement extends HTMLElement {
     this.toastEl = q('[data-el="studio-toast"]');
 
     // Team Workspace DOM refs (dormant unless Team Mode is enabled)
+    this.cloudBrandCreditEl = q('[data-el="cloud-brand-credit"]');
+    this.cloudSignInBtnEl = q('[data-el="cloud-signin-btn"]');
+    this.wsCloudGuestBannerEl = q('[data-el="ws-cloud-guest-banner"]');
+    this.wsCloudGuestTitleEl = q('[data-el="ws-cloud-guest-title"]');
+    this.wsCloudGuestDescEl = q('[data-el="ws-cloud-guest-desc"]');
+    this.wsTeamSwitcherWrapEl = q('[data-el="ws-team-switcher-wrap"]');
+    this.wsTeamSharedTitleEl = q('[data-el="ws-team-shared-title"]');
     this.teamUserChipEl = q('[data-el="team-user-chip"]');
     this.teamSyncDotEl = q('[data-el="team-sync-dot"]');
     this.teamAvatarEl = q('[data-el="team-avatar"]');
@@ -1464,6 +1493,12 @@ export class ClearNCStudioElement extends HTMLElement {
 
     // Delegated clicks on Open Editor Tabs bar
     this.editorTabsBarEl.addEventListener('click', async (e) => {
+      const histBtn = e.target.closest('[data-action="team-open-history"]');
+      if (histBtn && this._teamMode && this._activeTeamFile) {
+        e.stopPropagation();
+        await this._openVersionHistoryModal(this._activeTeamFile.scope, this._activeTeamFile.id);
+        return;
+      }
       const saveBtn = e.target.closest('[data-action="team-save-now"]');
       if (saveBtn && this._teamMode) {
         e.stopPropagation();
@@ -2151,8 +2186,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this._syncStepProviderBadge();
 
     if (teamConfig && teamConfig.enabled === true) {
-      await this._initTeamWorkspace(teamConfig);
-      return;
+      const handled = await this._initTeamWorkspace(teamConfig);
+      if (handled) return;
     }
 
     this._renderWorkspaceSidebar();
@@ -4807,16 +4842,33 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _initTeamWorkspace(config) {
     this._teamConfig = config;
-    this._teamMode = true;
-    this.rootEl.dataset.teamMode = 'true';
-    this.wsSidebarEl?.setAttribute(
-      'aria-label',
-      `${config.orgName || 'Team'} Workspace Files`
-    );
-    if (this.wsExSectionEl) {
-      this.wsExSectionEl.classList.toggle('is-team-collapsed', this._teamCollapsed.examples);
-      const exToggle = this.shadowRoot.querySelector('[data-action="ws-ex-toggle"]');
-      exToggle?.setAttribute('aria-expanded', this._teamCollapsed.examples ? 'false' : 'true');
+    const isMulti = config.mode === 'multi_tenant';
+    this._cloudMultiTenant = isMulti;
+
+    // Subtle brand credit pill in top bar when brandName & brandUrl are configured
+    if (this.cloudBrandCreditEl && config.brandName && config.brandUrl) {
+      this.cloudBrandCreditEl.textContent = `by ${config.brandName}`;
+      this.cloudBrandCreditEl.href = config.brandUrl;
+      this.cloudBrandCreditEl.title = `Hosted by ${config.brandName}`;
+      this.cloudBrandCreditEl.style.display = 'inline-flex';
+    }
+
+    // Inspect `?invite=<token>` in multi-tenant mode
+    if (isMulti) {
+      let inviteToken = null;
+      try {
+        inviteToken = new URLSearchParams(window.location.search).get('invite');
+      } catch (_e) { /* ignore */ }
+      if (inviteToken && inviteToken.trim()) {
+        const info = await this.teamClient.getInviteInfo(inviteToken.trim());
+        if (info && info.valid) {
+          this._pendingInvite = { ...info, token: inviteToken.trim() };
+        } else {
+          this._pendingInvite = null;
+          this._clearInviteFromUrl();
+          this._showToast(info?.error || 'Invite link is invalid or has expired', { kind: 'warn' });
+        }
+      }
     }
 
     let me = null;
@@ -4828,17 +4880,120 @@ export class ClearNCStudioElement extends HTMLElement {
 
     if (!me || !me.user) {
       this._teamUser = null;
+      if (isMulti) {
+        // Multi-tenant Guest Access Mode: visitors can browse & test all 18 examples locally!
+        this._enterCloudGuestMode();
+        if (this._pendingInvite?.valid) {
+          this._showMultiTenantAuthModal({ tab: 'signup' });
+        }
+        return false;
+      }
+
+      // Single-tenant v1: blocking Microsoft Entra ID auth gate
+      this._teamMode = true;
+      this.rootEl.dataset.teamMode = 'true';
+      this.wsSidebarEl?.setAttribute(
+        'aria-label',
+        `${config.orgName || 'Team'} Workspace Files`
+      );
+      if (this.wsExSectionEl) {
+        this.wsExSectionEl.classList.toggle('is-team-collapsed', this._teamCollapsed.examples);
+        const exToggle = this.shadowRoot.querySelector('[data-action="ws-ex-toggle"]');
+        exToggle?.setAttribute('aria-expanded', this._teamCollapsed.examples ? 'false' : 'true');
+      }
       this._showTeamAuthGate();
-      // Keep a default example compiled behind the gate so Studio is warm upon sign-in
       if (!this.source.trim()) {
         const preferred =
           this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
         if (preferred) this.loadExample(preferred.id);
       }
-      return;
+      return true;
     }
 
+    await this._enterSignedInTeamMode(me, { initialLoad: true });
+    return true;
+  }
+
+  _enterCloudGuestMode() {
+    this._teamMode = false;
+    this._teamUser = null;
+    delete this.rootEl.dataset.teamMode;
+    delete this.rootEl.dataset.multiTenant;
+    this.rootEl.dataset.cloudGuest = 'true';
+    this.wsSidebarEl?.setAttribute('aria-label', 'Local Workspace Files');
+    if (this.teamUserChipEl) this.teamUserChipEl.style.display = 'none';
+    if (this.cloudSignInBtnEl) {
+      this.cloudSignInBtnEl.style.display = 'inline-flex';
+      this.cloudSignInBtnEl.innerHTML = this._pendingInvite?.valid
+        ? `&#9729; Join ${escapeHtml(this._pendingInvite.teamName)}`
+        : '&#9729; Sign In / Cloud Sync';
+    }
+    this._renderCloudGuestBanner();
+    if (this.wsPrivacyPillEl) {
+      this.wsPrivacyPillEl.classList.remove('is-team-sync', 'is-team-reconnecting');
+      this.wsPrivacyPillEl.innerHTML = '&#128274; Local Mode &middot; Sign in for Cloud Sync';
+      this.wsPrivacyPillEl.title = 'Local browser storage active. Sign in to sync to ClearNC Cloud.';
+    }
+  }
+
+  _renderCloudGuestBanner() {
+    if (!this.wsCloudGuestDescEl) return;
+    const orgName = this._teamConfig?.orgName || 'ClearNC Cloud';
+    if (this.wsCloudGuestTitleEl) {
+      this.wsCloudGuestTitleEl.textContent = orgName;
+    }
+    if (this._pendingInvite?.valid) {
+      this.wsCloudGuestDescEl.innerHTML = `
+        Sign in to save files to Cloud &amp; share with your team.
+        <div class="ws-cloud-guest-invite-note">Invite ready: Join ${escapeHtml(this._pendingInvite.teamName)}</div>
+      `;
+    } else {
+      this.wsCloudGuestDescEl.textContent =
+        'Sign in to save files to Cloud & share with your team.';
+    }
+  }
+
+  async _enterSignedInTeamMode(me, { initialLoad = false } = {}) {
+    const config = this._teamConfig || {};
+    this._teamMode = true;
     this._teamUser = me.user;
+    this.rootEl.dataset.teamMode = 'true';
+    if (this._cloudMultiTenant) {
+      this.rootEl.dataset.multiTenant = 'true';
+    } else {
+      delete this.rootEl.dataset.multiTenant;
+    }
+    delete this.rootEl.dataset.cloudGuest;
+    if (this.cloudSignInBtnEl) this.cloudSignInBtnEl.style.display = 'none';
+
+    this.wsSidebarEl?.setAttribute(
+      'aria-label',
+      `${config.orgName || 'Team'} Workspace Files`
+    );
+    if (this.wsExSectionEl) {
+      this.wsExSectionEl.classList.toggle('is-team-collapsed', this._teamCollapsed.examples);
+      const exToggle = this.shadowRoot.querySelector('[data-action="ws-ex-toggle"]');
+      exToggle?.setAttribute('aria-expanded', this._teamCollapsed.examples ? 'false' : 'true');
+    }
+
+    // In multi-tenant mode, restore preferred active team if user didn't just join one
+    if (this._cloudMultiTenant) {
+      if (!Array.isArray(this.teamClient.teams) || this.teamClient.teams.length === 0) {
+        try {
+          await this.teamClient.listTeams();
+        } catch (_e) { /* keep empty */ }
+      }
+      if (!me.joinedTeam) {
+        const savedTeamId = this._readSavedActiveTeamId();
+        if (savedTeamId && this.teamClient.teams.some((t) => t.id === savedTeamId)) {
+          this.teamClient.setActiveTeam(savedTeamId);
+        }
+      }
+      if (this.teamClient.activeTeamId) {
+        this._saveActiveTeamId(this.teamClient.activeTeamId);
+      }
+    }
+
     this._hideTeamAuthGate();
     this._renderTeamUserChip();
     this._bindTeamClientEvents();
@@ -4847,24 +5002,57 @@ export class ClearNCStudioElement extends HTMLElement {
       await this.teamClient.listFiles();
     } catch (err) {
       if (err instanceof TeamAuthError) {
-        this._teamUser = null;
-        this._showTeamAuthGate();
+        this._handleSessionExpired();
         return;
       }
-      this._showToast(`Failed to load team files: ${err?.message || 'Network error'}`, { kind: 'warn' });
+      this._showToast(`Failed to load cloud files: ${err?.message || 'Network error'}`, { kind: 'warn' });
     }
 
     this.teamClient.connectWs();
     this._renderWorkspaceSidebar();
     this._renderEditorTabs();
 
-    if (!this.source.trim()) {
+    if (initialLoad && !this.source.trim()) {
+      await this._loadInitialTeamProgram();
+    } else if (!this._activeTeamFile) {
       await this._loadInitialTeamProgram();
     } else {
       this._syncControllerDropdown();
       this._renderEditorTabs();
       this.compileNow();
     }
+
+    if (this._cloudMultiTenant && this._pendingInvite?.valid) {
+      this._showAcceptInviteModal(this._pendingInvite);
+    }
+  }
+
+  _clearInviteFromUrl() {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('invite')) {
+        url.searchParams.delete('invite');
+        const nextSearch = url.searchParams.toString();
+        const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    } catch (_e) { /* ignore */ }
+  }
+
+  _getSharedScopeLabel() {
+    if (this._cloudMultiTenant) {
+      const activeTeam = this.teamClient?.getActiveTeam?.();
+      if (activeTeam?.name) return activeTeam.name;
+    }
+    return 'Shared Team';
+  }
+
+  _requireActiveTeamForShared() {
+    if (!this._cloudMultiTenant) return true;
+    if (this.teamClient?.activeTeamId) return true;
+    this._showToast('Create or join a team first to share programs', { kind: 'warn' });
+    this._openCreateTeamModal();
+    return false;
   }
 
   async _loadInitialTeamProgram() {
@@ -4963,6 +5151,10 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _showTeamAuthGate() {
+    if (this._cloudMultiTenant) {
+      this._showMultiTenantAuthModal();
+      return;
+    }
     if (!this.teamAuthGateEl) return;
     const cfg = this._teamConfig || {};
     const orgName = cfg.orgName || 'Team Workspace';
@@ -5041,10 +5233,348 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  _showMultiTenantAuthModal({ tab = null } = {}) {
+    if (!this.teamAuthGateEl) return;
+    const cfg = this._teamConfig || {};
+    const authCfg = cfg.auth || { password: true, microsoft: false, signupEnabled: true };
+    const orgName = cfg.orgName || 'ClearNC Cloud';
+    const invite = this._pendingInvite?.valid ? this._pendingInvite : null;
+    const signupAllowed = authCfg.signupEnabled !== false;
+    const activeTab =
+      tab === 'signup' && signupAllowed
+        ? 'signup'
+        : tab === 'login'
+          ? 'login'
+          : this._authModalTab === 'signup' && signupAllowed
+            ? 'signup'
+            : 'login';
+    this._authModalTab = activeTab;
+
+    const inviteBannerHtml = invite
+      ? `
+        <div class="team-auth-invite-banner">
+          <span class="team-auth-invite-kicker">Team Invitation</span>
+          <div>
+            You&rsquo;ve been invited to join <strong>${escapeHtml(invite.teamName)}</strong> by <strong>${escapeHtml(invite.invitedBy || 'a teammate')}</strong>.
+          </div>
+        </div>
+      `
+      : '';
+
+    const tabsHtml =
+      authCfg.password !== false && signupAllowed
+        ? `
+          <div class="team-auth-tabs" role="tablist">
+            <button type="button" class="team-auth-tab${activeTab === 'login' ? ' active' : ''}" role="tab" aria-selected="${activeTab === 'login'}" data-auth-tab="login">Sign In</button>
+            <button type="button" class="team-auth-tab${activeTab === 'signup' ? ' active' : ''}" role="tab" aria-selected="${activeTab === 'signup'}" data-auth-tab="signup">Create Account</button>
+          </div>
+        `
+        : '';
+
+    const prefillEmail = invite?.email ? escapeHtml(invite.email) : '';
+    const submitLabel =
+      activeTab === 'signup'
+        ? invite
+          ? `Create Account & Join ${invite.teamName}`
+          : 'Create Account'
+        : invite
+          ? `Sign In & Join ${invite.teamName}`
+          : 'Sign In';
+
+    const formHtml =
+      authCfg.password !== false
+        ? `
+          <form class="team-auth-form" data-el="cloud-auth-form" novalidate>
+            ${
+              activeTab === 'signup'
+                ? `
+                  <div class="team-auth-field">
+                    <label for="cloud-auth-name">Full Name</label>
+                    <input id="cloud-auth-name" type="text" class="team-auth-input" name="name" placeholder="e.g. Rajesh Patel" required autocomplete="name" />
+                  </div>
+                `
+                : ''
+            }
+            <div class="team-auth-field">
+              <label for="cloud-auth-email">Work or Shop Email</label>
+              <input id="cloud-auth-email" type="email" class="team-auth-input" name="email" value="${prefillEmail}" placeholder="machinist@shop.com" required autocomplete="email" />
+            </div>
+            <div class="team-auth-field">
+              <label for="cloud-auth-password">Password</label>
+              <input id="cloud-auth-password" type="password" class="team-auth-input" name="password" placeholder="${activeTab === 'signup' ? 'At least 8 characters' : 'Enter your password'}" required autocomplete="${activeTab === 'signup' ? 'new-password' : 'current-password'}" />
+            </div>
+            <div class="team-auth-error" data-el="cloud-auth-error" role="alert"></div>
+            <button type="submit" class="btn btn-primary team-auth-submit" data-el="cloud-auth-submit">${escapeHtml(submitLabel)}</button>
+          </form>
+        `
+        : '';
+
+    let msHref = cfg.loginUrl || '/auth/login';
+    if (invite?.token) {
+      const sep = msHref.includes('?') ? '&' : '?';
+      msHref = `${msHref}${sep}invite=${encodeURIComponent(invite.token)}`;
+    }
+    const msHtml = authCfg.microsoft
+      ? `
+        ${authCfg.password !== false ? '<div class="team-auth-divider">or</div>' : ''}
+        <a class="team-ms-btn" href="${escapeHtml(msHref)}">
+          <svg width="16" height="16" viewBox="0 0 21 21" aria-hidden="true">
+            <rect x="1" y="1" width="9" height="9" fill="#f25022"/>
+            <rect x="11" y="1" width="9" height="9" fill="#7fba00"/>
+            <rect x="1" y="11" width="9" height="9" fill="#00a4ef"/>
+            <rect x="11" y="11" width="9" height="9" fill="#ffb900"/>
+          </svg>
+          <span>Continue with Microsoft</span>
+        </a>
+      `
+      : '';
+
+    const brandFootHtml =
+      cfg.brandName && cfg.brandUrl
+        ? ` &middot; by <a href="${escapeHtml(cfg.brandUrl)}" target="_blank" rel="noopener noreferrer" style="color:inherit;">${escapeHtml(cfg.brandName)}</a>`
+        : '';
+
+    this.teamAuthGateEl.innerHTML = `
+      <div class="team-auth-card" role="document">
+        <button type="button" class="team-auth-close" data-action="close-cloud-auth" title="Continue in Local Mode" aria-label="Close">&times;</button>
+        <div class="team-auth-brand">
+          <div class="team-auth-logo">
+            <span>ClearNC</span>
+            <span class="brand-sub">Cloud</span>
+          </div>
+          <span class="team-auth-org-pill">${escapeHtml(orgName)}</span>
+        </div>
+        ${inviteBannerHtml}
+        <div>
+          <h2 class="team-auth-title">${activeTab === 'signup' ? 'Create your ClearNC Cloud account' : `Sign in to ${escapeHtml(orgName)}`}</h2>
+          <p class="team-auth-desc" style="margin-top:4px;">
+            Sync Personal &amp; Team .cnc programs, live presence, and full version history across every machine.
+          </p>
+        </div>
+        ${tabsHtml}
+        ${formHtml}
+        ${msHtml}
+        <div class="team-auth-guest-row">
+          <button type="button" class="team-auth-guest-link" data-action="close-cloud-auth">Continue in Local Mode</button>
+        </div>
+        <div class="team-auth-note">
+          Your browser-local examples remain available offline${brandFootHtml}
+        </div>
+      </div>
+    `;
+    this.teamAuthGateEl.classList.add('visible');
+
+    // Close / backdrop / Esc bindings
+    const closeAuth = () => this._hideTeamAuthGate();
+    this.teamAuthGateEl.querySelectorAll('[data-action="close-cloud-auth"]').forEach((btn) => {
+      btn.addEventListener('click', closeAuth);
+    });
+    const onBackdropClick = (e) => {
+      if (e.target === this.teamAuthGateEl) closeAuth();
+    };
+    const onEsc = (e) => {
+      if (e.key === 'Escape') closeAuth();
+    };
+    this._detachAuthGateListeners();
+    this.teamAuthGateEl._backdropHandler = onBackdropClick;
+    this.teamAuthGateEl._escHandler = onEsc;
+    this.teamAuthGateEl.addEventListener('click', onBackdropClick);
+    document.addEventListener('keydown', onEsc);
+
+    // Tab switching
+    this.teamAuthGateEl.querySelectorAll('[data-auth-tab]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        const nextTab = tabBtn.dataset.authTab;
+        if (nextTab && nextTab !== this._authModalTab) {
+          this._showMultiTenantAuthModal({ tab: nextTab });
+        }
+      });
+    });
+
+    // Form submission
+    const form = this.teamAuthGateEl.querySelector('[data-el="cloud-auth-form"]');
+    const errEl = this.teamAuthGateEl.querySelector('[data-el="cloud-auth-error"]');
+    const submitBtn = this.teamAuthGateEl.querySelector('[data-el="cloud-auth-submit"]');
+
+    const setErr = (msg) => {
+      if (!errEl) return;
+      errEl.textContent = msg || '';
+      errEl.classList.toggle('visible', Boolean(msg));
+    };
+
+    if (form) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        setErr('');
+        const fd = new FormData(form);
+        const name = String(fd.get('name') || '').trim();
+        const email = String(fd.get('email') || '').trim();
+        const password = String(fd.get('password') || '');
+
+        if (activeTab === 'signup' && !name) {
+          setErr('Please enter your name.');
+          return;
+        }
+        if (!email || !email.includes('@')) {
+          setErr('Please enter a valid email address.');
+          return;
+        }
+        if (!password || (activeTab === 'signup' && password.length < 8)) {
+          setErr(activeTab === 'signup' ? 'Password must be at least 8 characters.' : 'Please enter your password.');
+          return;
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = activeTab === 'signup' ? 'Creating account…' : 'Signing in…';
+        }
+        try {
+          const inviteToken = invite?.token || undefined;
+          const result =
+            activeTab === 'signup'
+              ? await this.teamClient.signup({ name, email, password, inviteToken })
+              : await this.teamClient.login({ email, password, inviteToken });
+
+          if (result.joinedTeam || inviteToken) {
+            this._pendingInvite = null;
+            this._clearInviteFromUrl();
+          }
+
+          await this._enterSignedInTeamMode(
+            {
+              user: result.user,
+              teams: result.teams,
+              joinedTeam: result.joinedTeam,
+            },
+            { initialLoad: false }
+          );
+
+          if (result.joinedTeam) {
+            this._showToast(`Welcome! Joined "${result.joinedTeam.name}"`);
+          } else {
+            this._showToast(
+              activeTab === 'signup'
+                ? `Account created — signed in as ${result.user?.name || email}`
+                : `Signed in as ${result.user?.name || email}`
+            );
+          }
+        } catch (err) {
+          setErr(err?.message || 'Authentication failed. Please check your details.');
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = submitLabel;
+          }
+        }
+      });
+
+      const firstInput = form.querySelector('input');
+      requestAnimationFrame(() => firstInput?.focus());
+    }
+  }
+
+  _showAcceptInviteModal(invite) {
+    if (!invite || !invite.valid || !this.teamClient) return;
+    this._openCloudModal({
+      title: 'Team Invitation',
+      size: 'sm',
+      bodyHtml: `
+        <div class="team-auth-invite-banner">
+          <span class="team-auth-invite-kicker">You&rsquo;re Invited</span>
+          <div>
+            You&rsquo;ve been invited to join <strong>${escapeHtml(invite.teamName)}</strong> by <strong>${escapeHtml(invite.invitedBy || 'a teammate')}</strong>.
+          </div>
+        </div>
+        <p class="team-auth-desc" style="margin:0;">
+          Joining adds <strong>${escapeHtml(invite.teamName)}</strong> to your Team Switcher so you can collaborate on shared .cnc programs with real-time sync and version history.
+        </p>
+        <div class="team-auth-error" data-el="invite-accept-error" role="alert"></div>
+      `,
+      footHtml: `
+        <button type="button" class="btn" data-action="invite-decline">Not Now</button>
+        <button type="button" class="btn btn-primary" data-action="invite-accept">Accept &amp; Join ${escapeHtml(invite.teamName)}</button>
+      `,
+      onMount: (modalEl) => {
+        modalEl.querySelector('[data-action="invite-decline"]')?.addEventListener('click', () => {
+          this._pendingInvite = null;
+          this._clearInviteFromUrl();
+          this._closeCloudModal();
+        });
+        const acceptBtn = modalEl.querySelector('[data-action="invite-accept"]');
+        const errEl = modalEl.querySelector('[data-el="invite-accept-error"]');
+        acceptBtn?.addEventListener('click', async () => {
+          acceptBtn.disabled = true;
+          acceptBtn.textContent = 'Joining…';
+          if (errEl) {
+            errEl.textContent = '';
+            errEl.classList.remove('visible');
+          }
+          try {
+            const team = await this.teamClient.acceptInvite(invite.token);
+            this._pendingInvite = null;
+            this._clearInviteFromUrl();
+            if (team?.id) {
+              this._saveActiveTeamId(team.id);
+              await this.teamClient.listFiles(team.id);
+            } else {
+              await this.teamClient.listTeams();
+              await this.teamClient.listFiles();
+            }
+            this._closeCloudModal();
+            this._renderTeamSidebar();
+            this._renderTeamEditorTabs();
+            this._showToast(`Joined "${team?.name || invite.teamName}"!`);
+          } catch (err) {
+            if (errEl) {
+              errEl.textContent = err?.message || 'Could not accept invite.';
+              errEl.classList.add('visible');
+            }
+            acceptBtn.disabled = false;
+            acceptBtn.textContent = `Accept & Join ${invite.teamName}`;
+          }
+        });
+      },
+    });
+  }
+
+  _detachAuthGateListeners() {
+    if (!this.teamAuthGateEl) return;
+    if (this.teamAuthGateEl._backdropHandler) {
+      this.teamAuthGateEl.removeEventListener('click', this.teamAuthGateEl._backdropHandler);
+      this.teamAuthGateEl._backdropHandler = null;
+    }
+    if (this.teamAuthGateEl._escHandler) {
+      document.removeEventListener('keydown', this.teamAuthGateEl._escHandler);
+      this.teamAuthGateEl._escHandler = null;
+    }
+  }
+
   _hideTeamAuthGate() {
     if (!this.teamAuthGateEl) return;
+    this._detachAuthGateListeners();
     this.teamAuthGateEl.classList.remove('visible');
     this.teamAuthGateEl.innerHTML = '';
+  }
+
+  _handleSessionExpired() {
+    this.teamClient?.disconnectWs?.();
+    this._cleanupTeamSubscriptions();
+    this._teamUser = null;
+    this._activeTeamFile = null;
+    this._teamOpenTabs = [];
+    this._teamSavedSource = '';
+    this._teamDirty = false;
+    this._teamConflict = null;
+    this._renderTeamConflictBanner();
+
+    if (this._cloudMultiTenant) {
+      this._enterCloudGuestMode();
+      this._renderWorkspaceSidebar();
+      this._renderEditorTabs();
+      this._showMultiTenantAuthModal({ tab: 'login' });
+    } else {
+      this._showTeamAuthGate();
+    }
+    this._showToast('Session expired — please sign in again', { kind: 'warn' });
   }
 
   async _handleTeamSignOut() {
@@ -5054,6 +5584,7 @@ export class ClearNCStudioElement extends HTMLElement {
     }
     clearTimeout(this._teamSaveTimer);
     this._teamSaveTimer = null;
+    this._closeCloudModal();
     this._cleanupTeamSubscriptions();
     await this.teamClient.logout();
     this._teamUser = null;
@@ -5063,6 +5594,23 @@ export class ClearNCStudioElement extends HTMLElement {
     this._teamDirty = false;
     this._teamConflict = null;
     this._renderTeamConflictBanner();
+
+    if (this._cloudMultiTenant) {
+      this._enterCloudGuestMode();
+      this._renderWorkspaceSidebar();
+      this._renderEditorTabs();
+      const activeLocalId = this.workspace?.getActiveTabId?.();
+      if (activeLocalId) {
+        await this._activateWorkspaceFile(activeLocalId);
+      } else {
+        const fallback =
+          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+        if (fallback) this.loadExample(fallback.id);
+      }
+      this._showToast('Signed out — switched to Local Mode');
+      return;
+    }
+
     this._showTeamAuthGate();
     this._renderWorkspaceSidebar();
     this._renderEditorTabs();
@@ -5134,10 +5682,37 @@ export class ClearNCStudioElement extends HTMLElement {
   _bindTeamWorkspaceEvents() {
     const sr = this.shadowRoot;
 
+    // Guest Sign In / Create Account triggers (top bar + sidebar banner)
+    sr.querySelectorAll('[data-action="open-cloud-auth"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this._cloudMultiTenant) return;
+        this._showMultiTenantAuthModal({ tab: this._pendingInvite?.valid ? 'signup' : 'login' });
+      });
+    });
+
     // Sign out button
     sr.querySelector('[data-action="team-signout"]')?.addEventListener('click', () => {
       this._handleTeamSignOut();
     });
+
+    // Multi-tenant Team Switcher (dropdown + Create Team + Members & Invites)
+    if (this.wsTeamSwitcherWrapEl) {
+      this.wsTeamSwitcherWrapEl.addEventListener('change', async (e) => {
+        const sel = e.target.closest('[data-el="ws-team-switcher"]');
+        if (!sel || !this._cloudMultiTenant) return;
+        await this._switchActiveTeam(sel.value);
+      });
+      this.wsTeamSwitcherWrapEl.addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        const act = btn.dataset.action;
+        if (act === 'team-create-open') {
+          this._openCreateTeamModal();
+        } else if (act === 'team-members-open') {
+          await this._openTeamMembersModal();
+        }
+      });
+    }
 
     // Sidebar search filter
     if (this.wsTeamSearchEl) {
@@ -5218,12 +5793,16 @@ export class ClearNCStudioElement extends HTMLElement {
           const scope = actBtn.dataset.scope;
           const id = actBtn.dataset.fileId;
           if (!scope || !id) return;
-          if (act === 'move') {
+          if (act === 'history') {
+            await this._openVersionHistoryModal(scope, id);
+          } else if (act === 'move') {
             const targetScope = scope === 'personal' ? 'shared' : 'personal';
+            if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
             const meta = this.teamClient.getCachedFileMeta(scope, id);
             await this._moveTeamFile(scope, id, targetScope, meta?.folder || '');
           } else if (act === 'copy') {
             const targetScope = scope === 'personal' ? 'shared' : 'personal';
+            if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
             const meta = this.teamClient.getCachedFileMeta(scope, id);
             await this._copyTeamFile(scope, id, targetScope, meta?.folder || '');
           } else if (act === 'rename') {
@@ -5329,6 +5908,7 @@ export class ClearNCStudioElement extends HTMLElement {
         const sec = e.target.closest('[data-team-drop-scope]');
         if (!sec) return;
         const targetScope = sec.dataset.teamDropScope;
+        if (targetScope === 'shared' && this._cloudMultiTenant && !this.teamClient?.activeTeamId) return;
         const targetFolder = folderGroup ? (folderGroup.dataset.teamDropFolder || '') : drag.folder;
         const isSameLocation = targetScope === drag.scope && targetFolder === drag.folder;
         if (isSameLocation) return;
@@ -5344,7 +5924,7 @@ export class ClearNCStudioElement extends HTMLElement {
           if (hint) {
             hint.textContent =
               targetScope === 'shared'
-                ? `Drop to move "${drag.name}" to Shared Team`
+                ? `Drop to move "${drag.name}" to ${this._getSharedScopeLabel()}`
                 : `Drop to move "${drag.name}" to My Personal`;
           }
         }
@@ -5418,10 +5998,13 @@ export class ClearNCStudioElement extends HTMLElement {
         this._updateTeamSyncChrome();
       }),
       this.teamClient.on('auth-required', () => {
-        this._teamUser = null;
-        this.teamClient.disconnectWs();
-        this._showTeamAuthGate();
-        this._showToast('Session expired — please sign in again', { kind: 'warn' });
+        this._handleSessionExpired();
+      }),
+      this.teamClient.on('teams-changed', () => {
+        this._renderTeamSwitcher();
+      }),
+      this.teamClient.on('active-team-changed', () => {
+        this._renderTeamSwitcher();
       }),
       this.teamClient.on('files-synced', () => {
         this._handleTeamFilesResynced();
@@ -5442,8 +6025,113 @@ export class ClearNCStudioElement extends HTMLElement {
     );
   }
 
+  _renderTeamSwitcher() {
+    if (!this._teamMode || !this._cloudMultiTenant || !this.wsTeamSwitcherWrapEl || !this.teamClient) {
+      return;
+    }
+    const teams = Array.isArray(this.teamClient.teams) ? this.teamClient.teams : [];
+    const activeTeam = this.teamClient.getActiveTeam();
+
+    if (this.wsTeamSharedTitleEl) {
+      this.wsTeamSharedTitleEl.textContent = activeTeam ? activeTeam.name : 'Shared Team';
+    }
+    if (this.wsTeamNewSharedEl) {
+      this.wsTeamNewSharedEl.style.display = activeTeam ? '' : 'none';
+    }
+
+    if (teams.length === 0) {
+      this.wsTeamSwitcherWrapEl.innerHTML = `
+        <div class="ws-team-zero-card">
+          <div class="ws-team-zero-title">Collaborate with your shop</div>
+          <div class="ws-team-zero-desc">Create a Team to share .cnc programs, live presence, and version history.</div>
+          <button type="button" class="btn btn-primary" data-action="team-create-open">+ Create Team</button>
+        </div>
+      `;
+      return;
+    }
+
+    const optionsHtml = teams
+      .map((t) => {
+        const selected = t.id === this.teamClient.activeTeamId ? ' selected' : '';
+        const countStr = `${t.memberCount} ${t.memberCount === 1 ? 'member' : 'members'}`;
+        return `<option value="${escapeHtml(t.id)}"${selected}>${escapeHtml(t.name)} (${countStr})</option>`;
+      })
+      .join('');
+
+    this.wsTeamSwitcherWrapEl.innerHTML = `
+      <div class="ws-team-switcher-row">
+        <select class="ws-team-switcher-select" data-el="ws-team-switcher" aria-label="Active Team" title="Switch active team workspace">
+          ${optionsHtml}
+        </select>
+      </div>
+      <div class="ws-team-switcher-actions">
+        <button type="button" class="ws-mini-btn" data-action="team-members-open" title="View members &amp; create invite links">Invite / Members</button>
+        <button type="button" class="ws-mini-btn" data-action="team-create-open" title="Create a new team workspace">+ New Team</button>
+      </div>
+    `;
+  }
+
+  async _switchActiveTeam(teamId) {
+    if (!this.teamClient || !this._cloudMultiTenant) return;
+    if (!teamId || teamId === this.teamClient.activeTeamId) return;
+
+    if (this._activeTeamFile && this._teamDirty && !this._teamConflict) {
+      const ok = await this._saveActiveTeamFile({ explicit: false });
+      if (!ok) {
+        this._renderTeamSwitcher(); // revert select dropdown
+        return;
+      }
+    }
+
+    const wasSharedActive = this._activeTeamFile?.scope === 'shared';
+    this._teamOpenTabs = this._teamOpenTabs.filter((t) => t.scope !== 'shared');
+    if (wasSharedActive) {
+      clearTimeout(this._teamSaveTimer);
+      this._teamSaveTimer = null;
+      this._activeTeamFile = null;
+      this._teamSavedSource = '';
+      this._teamDirty = false;
+      this._teamConflict = null;
+      this._renderTeamConflictBanner();
+      this.teamClient.sendPresenceOpen(null);
+    }
+
+    this.teamClient.setActiveTeam(teamId);
+    this._saveActiveTeamId(teamId);
+
+    try {
+      await this.teamClient.listFiles(teamId);
+    } catch (err) {
+      if (!(err instanceof TeamAuthError)) {
+        this._showToast(`Failed to switch team: ${err?.message || 'Error'}`, { kind: 'warn' });
+      }
+    }
+
+    this._renderTeamSidebar();
+    this._renderTeamEditorTabs();
+    const activeTeam = this.teamClient.getActiveTeam();
+    if (activeTeam) {
+      this._showToast(`Switched to team "${activeTeam.name}"`);
+    }
+
+    if (wasSharedActive && !this._activeTeamFile) {
+      const firstShared = this.teamClient.files.shared[0];
+      const nextPersonalTab = this._teamOpenTabs[this._teamOpenTabs.length - 1];
+      if (firstShared) {
+        await this._activateTeamFile('shared', firstShared.id);
+      } else if (nextPersonalTab) {
+        await this._activateTeamFile(nextPersonalTab.scope, nextPersonalTab.id);
+      } else {
+        const fallback =
+          this.examples.find((e) => e.id.includes('sensor_bracket')) || this.examples[0];
+        if (fallback) this.loadExample(fallback.id);
+      }
+    }
+  }
+
   _renderTeamSidebar() {
     if (!this._teamMode || !this.teamClient) return;
+    this._renderTeamSwitcher();
     const personalAll = this.teamClient.files.personal || [];
     const sharedAll = this.teamClient.files.shared || [];
     const totalCount = personalAll.length + sharedAll.length;
@@ -5504,12 +6192,16 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   _renderTeamFileListHtml(scope, files, totalInScope) {
+    if (scope === 'shared' && this._cloudMultiTenant && !this.teamClient?.activeTeamId) {
+      return '<div class="ws-empty">Create or join a team above to start sharing programs with your shop.</div>';
+    }
     if (files.length === 0) {
       if (this._teamSearchQuery.trim() && totalInScope > 0) {
         return `<div class="ws-empty">No ${scope === 'shared' ? 'shared' : 'personal'} files match &ldquo;${escapeHtml(this._teamSearchQuery.trim())}&rdquo;.</div>`;
       }
+      const sharedLabel = escapeHtml(this._getSharedScopeLabel());
       return scope === 'shared'
-        ? '<div class="ws-empty">No shared programs yet.<br>Click <strong>+ New</strong> or drag a file from <strong>My Personal</strong> here to share with your team.</div>'
+        ? `<div class="ws-empty">No shared programs in <strong>${sharedLabel}</strong> yet.<br>Click <strong>+ New</strong> or drag a file from <strong>My Personal</strong> here to share with your team.</div>`
         : '<div class="ws-empty">No personal programs yet.<br>Click <strong>+ New</strong>, drop a <code>.cnc</code> file, or save an example below.</div>';
     }
 
@@ -5585,6 +6277,7 @@ export class ClearNCStudioElement extends HTMLElement {
                   ${viewerPillHtml}
                 </div>
                 <div class="ws-team-item-actions">
+                  <button type="button" class="ws-team-act-chip" data-team-act="history" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Version history (v${f.version || 1})">&#128339; v${f.version || 1}</button>
                   <button type="button" class="ws-team-act-chip" data-team-act="move" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="${escapeHtml(moveTitle)}">${moveLabel}</button>
                   <button type="button" class="ws-team-act-chip" data-team-act="copy" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="${escapeHtml(copyTitle)}">${copyLabel}</button>
                   <button type="button" class="ws-team-act-chip" data-team-act="rename" data-scope="${escapeHtml(scope)}" data-file-id="${escapeHtml(f.id)}" title="Rename or change folder (e.g. Subfolder/part.cnc)">&#9998;</button>
@@ -5650,6 +6343,10 @@ export class ClearNCStudioElement extends HTMLElement {
       }
     }
 
+    const historyBtnHtml = this._activeTeamFile
+      ? `<button type="button" class="editor-history-btn" data-action="team-open-history" title="View version history &amp; restore previous versions">&#128339; v${this._activeTeamFile.version || 1}</button>`
+      : '';
+
     const saveBtnHtml = this._activeTeamFile
       ? `<button type="button" class="editor-save-btn${this._teamDirty ? ' is-dirty' : ''}" data-action="team-save-now" title="Save changes now (Ctrl+S)">Save</button>`
       : '';
@@ -5662,6 +6359,7 @@ export class ClearNCStudioElement extends HTMLElement {
       <div class="editor-tabs-right">
         ${presenceChipHtml}
         <span class="editor-save-pill" data-el="editor-save-pill"></span>
+        ${historyBtnHtml}
         ${saveBtnHtml}
       </div>
     `;
@@ -5856,6 +6554,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _createNewTeamProgram(scope = 'personal', flavor = 'mill_3axis', folder = '') {
     if (!this.teamClient) return;
+    if (scope === 'shared' && !this._requireActiveTeamForShared()) return;
     const validFlavor = NEW_TEMPLATES[flavor] ? flavor : 'mill_3axis';
     const defaultNames = {
       mill_3axis: 'new_3axis_part.cnc',
@@ -5880,7 +6579,7 @@ export class ClearNCStudioElement extends HTMLElement {
         flavor: validFlavor,
       });
       await this._activateTeamFile(file.scope, file.id, { preloadedFile: file });
-      const locLabel = scope === 'shared' ? 'Shared Team' : 'My Personal';
+      const locLabel = scope === 'shared' ? this._getSharedScopeLabel() : 'My Personal';
       this._showToast(`Created "${file.name}" in ${locLabel}`);
     } catch (err) {
       if (!(err instanceof TeamAuthError)) {
@@ -5891,6 +6590,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _saveExampleToTeam(ex, targetScope = 'personal') {
     if (!this.teamClient || !ex) return;
+    if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
     const baseName = `${String(ex.id || ex.name || 'example').replace(/\.cnc$/i, '')}.cnc`;
     try {
       const file = await this.teamClient.createFile({
@@ -5902,7 +6602,7 @@ export class ClearNCStudioElement extends HTMLElement {
       });
       await this._activateTeamFile(file.scope, file.id, { preloadedFile: file });
       this._showToast(
-        `Saved "${file.name}" to ${targetScope === 'shared' ? 'Shared Team' : 'My Personal'}`
+        `Saved "${file.name}" to ${targetScope === 'shared' ? this._getSharedScopeLabel() : 'My Personal'}`
       );
     } catch (err) {
       if (!(err instanceof TeamAuthError)) {
@@ -5912,6 +6612,7 @@ export class ClearNCStudioElement extends HTMLElement {
   }
 
   async _forkCurrentExampleToTeam(targetScope = 'personal') {
+    if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
     const ex = this.examples.find((e) => e.id === this._activeExampleId);
     const savedView = this.editor?.getViewState?.() || null;
     const baseName = `${String(ex?.id || this.programCtx.programName || 'my_program').replace(/[^A-Za-z0-9_-]/g, '_')}.cnc`;
@@ -5929,7 +6630,7 @@ export class ClearNCStudioElement extends HTMLElement {
       }
       await this._activateTeamFile(file.scope, file.id, { preloadedFile: file });
       this._showToast(
-        `Saved "${file.name}" to ${targetScope === 'shared' ? 'Shared Team' : 'My Personal'}`
+        `Saved "${file.name}" to ${targetScope === 'shared' ? this._getSharedScopeLabel() : 'My Personal'}`
       );
     } catch (err) {
       if (!(err instanceof TeamAuthError)) {
@@ -6051,6 +6752,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _moveTeamFile(scope, id, targetScope, targetFolder = '') {
     if (!this.teamClient) return;
+    if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
     const isActive =
       this._activeTeamFile &&
       this._activeTeamFile.scope === scope &&
@@ -6080,7 +6782,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
       this._renderTeamSidebar();
       this._renderTeamEditorTabs();
-      const destLabel = moved.scope === 'shared' ? 'Shared Team' : 'My Personal';
+      const destLabel = moved.scope === 'shared' ? this._getSharedScopeLabel() : 'My Personal';
       this._showToast(`Moved "${moved.name}" to ${destLabel}${moved.folder ? ` / ${moved.folder}` : ''}`);
     } catch (err) {
       if (!(err instanceof TeamAuthError)) {
@@ -6091,13 +6793,14 @@ export class ClearNCStudioElement extends HTMLElement {
 
   async _copyTeamFile(scope, id, targetScope, targetFolder = '') {
     if (!this.teamClient) return;
+    if (targetScope === 'shared' && !this._requireActiveTeamForShared()) return;
     try {
       const copied = await this.teamClient.copyFile(scope, id, {
         targetScope,
         targetFolder: normalizeFolderPath(targetFolder),
       });
       this._renderTeamSidebar();
-      const destLabel = copied.scope === 'shared' ? 'Shared Team' : 'My Personal';
+      const destLabel = copied.scope === 'shared' ? this._getSharedScopeLabel() : 'My Personal';
       this._showToast(`Copied "${copied.name}" to ${destLabel}`);
     } catch (err) {
       if (!(err instanceof TeamAuthError)) {
@@ -6170,7 +6873,7 @@ export class ClearNCStudioElement extends HTMLElement {
       title: isShared ? 'Delete Shared Team Program?' : 'Delete Personal Program?',
       danger: true,
       bodyHtml: isShared
-        ? `<p style="margin:0;">Delete <strong>${escapeHtml(rec.name)}</strong> from <strong>Shared Team</strong>?</p><p style="margin:0;font-size:11.5px;">This removes it for everyone in ${escapeHtml(this.teamClient.orgName || 'your organization')} immediately.</p>`
+        ? `<p style="margin:0;">Delete <strong>${escapeHtml(rec.name)}</strong> from <strong>${escapeHtml(this._getSharedScopeLabel())}</strong>?</p><p style="margin:0;font-size:11.5px;">This removes it for everyone in ${escapeHtml(this._cloudMultiTenant ? this._getSharedScopeLabel() : (this.teamClient.orgName || 'your organization'))} immediately.</p>`
         : `<p style="margin:0;">Delete <strong>${escapeHtml(rec.name)}</strong> from your <strong>My Personal</strong> folder?</p><p style="margin:0;font-size:11.5px;">This cannot be undone unless you have a downloaded <code>.cnc</code> copy.</p>`,
       actions: [
         { label: 'Cancel', cls: 'btn', onClick: () => this._closeConfirmModal() },
@@ -6224,7 +6927,7 @@ export class ClearNCStudioElement extends HTMLElement {
   _handleTeamWsFileCreated({ scope, file, by }) {
     this._renderTeamSidebar();
     if (scope === 'shared' && by?.id && by.id !== this._teamUser?.id) {
-      this._showToast(`${by.name || 'A teammate'} added "${file.name}" to Shared Team`);
+      this._showToast(`${by.name || 'A teammate'} added "${file.name}" to ${this._getSharedScopeLabel()}`);
     }
   }
 
@@ -6449,6 +7152,658 @@ export class ClearNCStudioElement extends HTMLElement {
     try {
       localStorage.setItem('clearnc-team-last-file', JSON.stringify({ scope, id }));
     } catch (_e) { /* storage disabled */ }
+  }
+
+  _readSavedActiveTeamId() {
+    try {
+      return localStorage.getItem('clearnc-cloud-active-team') || null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  _saveActiveTeamId(teamId) {
+    try {
+      if (teamId) localStorage.setItem('clearnc-cloud-active-team', String(teamId));
+      else localStorage.removeItem('clearnc-cloud-active-team');
+    } catch (_e) { /* storage disabled */ }
+  }
+
+  /* ===== CLOUD MODALS: CREATE TEAM, MEMBERS & INVITES, VERSION HISTORY ===== */
+
+  _openCloudModal({ title, badgeHtml = '', size = 'md', bodyClass = '', bodyHtml = '', footHtml = '', onMount = null } = {}) {
+    this._closeCloudModal();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'cloud-modal-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    const sizeCls = size === 'sm' ? ' cloud-modal-sm' : size === 'wide' ? ' cloud-modal-wide' : '';
+    backdrop.innerHTML = `
+      <div class="cloud-modal${sizeCls}">
+        <div class="cloud-modal-head">
+          <div class="cloud-modal-title-wrap">
+            <h3 class="cloud-modal-title">${escapeHtml(title || '')}</h3>
+            ${badgeHtml}
+          </div>
+          <button type="button" class="cloud-modal-close" data-cloud-modal-close aria-label="Close">&times;</button>
+        </div>
+        <div class="cloud-modal-body${bodyClass ? ` ${bodyClass}` : ''}">${bodyHtml}</div>
+        ${footHtml ? `<div class="cloud-modal-foot">${footHtml}</div>` : ''}
+      </div>
+    `;
+    const close = () => this._closeCloudModal();
+    backdrop.querySelector('[data-cloud-modal-close]')?.addEventListener('click', close);
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) close();
+    });
+    const onEsc = (e) => {
+      if (e.key === 'Escape') close();
+    };
+    backdrop._escHandler = onEsc;
+    document.addEventListener('keydown', onEsc);
+    this.rootEl.appendChild(backdrop);
+    this._cloudModalEl = backdrop;
+    onMount?.(backdrop);
+    return backdrop;
+  }
+
+  _closeCloudModal() {
+    if (!this._cloudModalEl) return;
+    if (this._cloudModalEl._escHandler) {
+      document.removeEventListener('keydown', this._cloudModalEl._escHandler);
+    }
+    this._cloudModalEl.remove();
+    this._cloudModalEl = null;
+  }
+
+  async _copyTextToClipboard(text, successMsg = 'Copied to clipboard') {
+    const val = String(text || '');
+    if (!val) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(val);
+        this._showToast(successMsg);
+        return true;
+      }
+    } catch (_e) { /* fallback below */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      this._showToast(successMsg);
+      return true;
+    } catch (_e) {
+      this._showToast('Could not copy automatically — please copy the link manually', { kind: 'warn' });
+      return false;
+    }
+  }
+
+  _openCreateTeamModal() {
+    if (!this.teamClient) return;
+    this._openCloudModal({
+      title: 'Create a New Team',
+      size: 'sm',
+      bodyHtml: `
+        <form class="team-auth-form" data-el="create-team-form">
+          <p class="team-auth-desc" style="margin:0;">
+            Create a shared workspace for your machine shop, engineering team, or production cell.
+          </p>
+          <div class="team-auth-field">
+            <label for="cloud-new-team-name">Team Name</label>
+            <input id="cloud-new-team-name" type="text" class="team-auth-input" name="name" placeholder="e.g. Acme Precision CNC" required maxlength="64" autocomplete="off" />
+          </div>
+          <div class="team-auth-error" data-el="create-team-error" role="alert"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+            <button type="button" class="btn" data-cloud-modal-close>Cancel</button>
+            <button type="submit" class="btn btn-primary" data-el="create-team-submit">Create Team</button>
+          </div>
+        </form>
+      `,
+      onMount: (modalEl) => {
+        modalEl.querySelectorAll('[data-cloud-modal-close]').forEach((b) =>
+          b.addEventListener('click', () => this._closeCloudModal())
+        );
+        const form = modalEl.querySelector('[data-el="create-team-form"]');
+        const input = form?.querySelector('input[name="name"]');
+        const errEl = form?.querySelector('[data-el="create-team-error"]');
+        const submitBtn = form?.querySelector('[data-el="create-team-submit"]');
+        requestAnimationFrame(() => input?.focus());
+
+        form?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const name = String(input?.value || '').trim();
+          if (errEl) {
+            errEl.textContent = '';
+            errEl.classList.remove('visible');
+          }
+          if (!name) {
+            if (errEl) {
+              errEl.textContent = 'Please enter a team name.';
+              errEl.classList.add('visible');
+            }
+            return;
+          }
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Creating…';
+          }
+          try {
+            const team = await this.teamClient.createTeam(name);
+            this._saveActiveTeamId(team.id);
+            await this.teamClient.listFiles(team.id);
+            this._closeCloudModal();
+            this._renderTeamSidebar();
+            this._renderTeamEditorTabs();
+            this._showToast(`Created team "${team.name}"`);
+          } catch (err) {
+            if (errEl) {
+              errEl.textContent = err?.message || 'Failed to create team.';
+              errEl.classList.add('visible');
+            }
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Create Team';
+            }
+          }
+        });
+      },
+    });
+  }
+
+  async _openTeamMembersModal() {
+    if (!this.teamClient || !this.teamClient.activeTeamId) {
+      this._openCreateTeamModal();
+      return;
+    }
+    const teamId = this.teamClient.activeTeamId;
+    const activeTeam = this.teamClient.getActiveTeam();
+    const myId = this._teamUser?.id || '';
+    let state = {
+      loading: true,
+      error: '',
+      team: activeTeam,
+      members: [],
+      invites: [],
+      lastCreatedInvite: null,
+    };
+
+    const modalEl = this._openCloudModal({
+      title: `${activeTeam?.name || 'Team'} — Members & Invites`,
+      badgeHtml: activeTeam?.role
+        ? `<span class="tm-role-badge" data-role="${escapeHtml(activeTeam.role)}">${escapeHtml(activeTeam.role)}</span>`
+        : '',
+      bodyHtml: '<div class="vh-empty">Loading team members…</div>',
+      footHtml: '<button type="button" class="btn" data-cloud-modal-close>Done</button>',
+      onMount: (el) => {
+        el.querySelectorAll('[data-cloud-modal-close]').forEach((b) =>
+          b.addEventListener('click', () => this._closeCloudModal())
+        );
+      },
+    });
+
+    const bodyEl = modalEl.querySelector('.cloud-modal-body');
+
+    const resolveInviteUrl = (inv) => {
+      if (!inv) return '';
+      if (inv.url && /^https?:\/\//i.test(inv.url)) return inv.url;
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const path = typeof window !== 'undefined' ? window.location.pathname : '/studio.html';
+      if (inv.url && inv.url.startsWith('/')) return `${origin}${inv.url}`;
+      return `${origin}${path}?invite=${encodeURIComponent(inv.token)}`;
+    };
+
+    const renderBody = () => {
+      if (!bodyEl) return;
+      if (state.loading) {
+        bodyEl.innerHTML = '<div class="vh-empty">Loading team members…</div>';
+        return;
+      }
+      if (state.error) {
+        bodyEl.innerHTML = `<div class="team-auth-error visible">${escapeHtml(state.error)}</div>`;
+        return;
+      }
+
+      const myMember = state.members.find((m) => m.id === myId);
+      const myRole = myMember?.role || state.team?.role || 'member';
+      const canManage = myRole === 'owner' || myRole === 'admin';
+      const ownersCount = state.members.filter((m) => m.role === 'owner').length;
+
+      const membersHtml =
+        state.members.length === 0
+          ? '<div class="vh-empty">No members found.</div>'
+          : state.members
+              .map((m) => {
+                const isSelf = Boolean(myId && m.id === myId);
+                const canLeave = isSelf && !(m.role === 'owner' && ownersCount <= 1);
+                const canRemove = !isSelf && canManage && m.role !== 'owner';
+                let actHtml = '';
+                if (canLeave) {
+                  actHtml = `<button type="button" class="ws-team-act-chip is-danger" data-tm-remove="${escapeHtml(m.id)}" data-tm-self="true">Leave</button>`;
+                } else if (canRemove) {
+                  actHtml = `<button type="button" class="ws-team-act-chip is-danger" data-tm-remove="${escapeHtml(m.id)}">Remove</button>`;
+                }
+                return `
+                  <div class="tm-row">
+                    <div class="tm-row-left">
+                      <span class="team-avatar">${escapeHtml(getUserInitials(m))}</span>
+                      <div class="tm-row-info">
+                        <span class="tm-row-name">${escapeHtml(m.name)}${isSelf ? ' (you)' : ''}</span>
+                        <span class="tm-row-sub">${escapeHtml(m.email || '')}</span>
+                      </div>
+                    </div>
+                    <div class="tm-row-right">
+                      <span class="tm-role-badge" data-role="${escapeHtml(m.role)}">${escapeHtml(m.role)}</span>
+                      ${actHtml}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+
+      const createdBoxHtml = state.lastCreatedInvite
+        ? `
+          <div class="tm-invite-result">
+            <input type="text" class="tm-invite-url-input" readonly value="${escapeHtml(resolveInviteUrl(state.lastCreatedInvite))}" aria-label="Invite URL" />
+            <button type="button" class="btn btn-primary" style="height:24px;font-size:11px;padding:0 9px;" data-tm-copy-url="${escapeHtml(resolveInviteUrl(state.lastCreatedInvite))}">Copy Invite Link</button>
+          </div>
+        `
+        : '';
+
+      const inviteSectionHtml = canManage
+        ? `
+          <div class="tm-invite-card">
+            <div class="tm-section-title" style="margin:0;">Create One-Click Invite Link</div>
+            <form class="tm-invite-form" data-el="tm-invite-form">
+              <input type="email" class="team-auth-input" name="email" placeholder="Email (optional — blank for open link)" autocomplete="off" />
+              <select name="role" aria-label="Invited role">
+                <option value="member" selected>Member</option>
+                ${myRole === 'owner' ? '<option value="admin">Admin</option>' : ''}
+              </select>
+              <button type="submit" class="btn btn-primary" style="height:30px;font-size:11.5px;padding:0 11px;">Create Link</button>
+            </form>
+            <div class="team-auth-error" data-el="tm-invite-error" role="alert"></div>
+            ${createdBoxHtml}
+          </div>
+        `
+        : '';
+
+      const activeInvitesHtml =
+        state.invites.length === 0
+          ? '<div class="vh-empty" style="padding:10px;">No active invite links.</div>'
+          : state.invites
+              .map((inv) => {
+                const fullUrl = resolveInviteUrl(inv);
+                const expTxt = inv.expiresAt
+                  ? `Expires ${new Date(inv.expiresAt).toLocaleDateString()}`
+                  : 'Active';
+                return `
+                  <div class="tm-row">
+                    <div class="tm-row-info" style="min-width:0;flex:1;">
+                      <span class="tm-row-name">${inv.email ? escapeHtml(inv.email) : 'Open team invite link'}</span>
+                      <span class="tm-row-sub">${escapeHtml(expTxt)}</span>
+                    </div>
+                    <div class="tm-row-right">
+                      <span class="tm-role-badge" data-role="${escapeHtml(inv.role)}">${escapeHtml(inv.role)}</span>
+                      <button type="button" class="ws-team-act-chip" data-tm-copy-url="${escapeHtml(fullUrl)}" title="Copy invite link">Copy</button>
+                      ${
+                        canManage
+                          ? `<button type="button" class="ws-team-act-chip is-danger" data-tm-revoke="${escapeHtml(inv.token)}" title="Revoke invite">Revoke</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+
+      bodyEl.innerHTML = `
+        <div>
+          <div class="tm-section-title">Team Members (${state.members.length})</div>
+          <div class="tm-list">${membersHtml}</div>
+        </div>
+        ${inviteSectionHtml}
+        <div>
+          <div class="tm-section-title">Active Invites (${state.invites.length})</div>
+          <div class="tm-list">${activeInvitesHtml}</div>
+        </div>
+      `;
+
+      // Bind invite creation
+      const invForm = bodyEl.querySelector('[data-el="tm-invite-form"]');
+      const invErr = bodyEl.querySelector('[data-el="tm-invite-error"]');
+      invForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (invErr) {
+          invErr.textContent = '';
+          invErr.classList.remove('visible');
+        }
+        const fd = new FormData(invForm);
+        const email = String(fd.get('email') || '').trim();
+        const role = String(fd.get('role') || 'member').trim();
+        const btn = invForm.querySelector('button[type="submit"]');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Creating…';
+        }
+        try {
+          const invite = await this.teamClient.createInvite(teamId, {
+            email: email || undefined,
+            role,
+          });
+          state.lastCreatedInvite = invite;
+          state.invites = [invite, ...state.invites.filter((x) => x.token !== invite.token)];
+          renderBody();
+          await this._copyTextToClipboard(resolveInviteUrl(invite), 'Invite link created & copied!');
+        } catch (err) {
+          if (invErr) {
+            invErr.textContent = err?.message || 'Failed to create invite.';
+            invErr.classList.add('visible');
+          }
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Create Link';
+          }
+        }
+      });
+
+      // Bind copy buttons
+      bodyEl.querySelectorAll('[data-tm-copy-url]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this._copyTextToClipboard(btn.dataset.tmCopyUrl, 'Invite link copied!');
+        });
+      });
+
+      // Bind revoke invite
+      bodyEl.querySelectorAll('[data-tm-revoke]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const token = btn.dataset.tmRevoke;
+          if (!token) return;
+          btn.disabled = true;
+          try {
+            await this.teamClient.revokeInvite(teamId, token);
+            state.invites = state.invites.filter((x) => x.token !== token);
+            if (state.lastCreatedInvite?.token === token) state.lastCreatedInvite = null;
+            renderBody();
+            this._showToast('Invite revoked');
+          } catch (err) {
+            this._showToast(`Revoke failed: ${err?.message || 'Error'}`, { kind: 'warn' });
+            btn.disabled = false;
+          }
+        });
+      });
+
+      // Bind remove / leave member
+      bodyEl.querySelectorAll('[data-tm-remove]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const memberId = btn.dataset.tmRemove;
+          const isSelf = btn.dataset.tmSelf === 'true';
+          if (!memberId) return;
+          btn.disabled = true;
+          try {
+            await this.teamClient.removeTeamMember(teamId, memberId);
+            if (isSelf) {
+              this._saveActiveTeamId(this.teamClient.activeTeamId);
+              await this.teamClient.listFiles().catch(() => {});
+              this._closeCloudModal();
+              this._renderTeamSidebar();
+              this._renderTeamEditorTabs();
+              this._showToast(`Left "${state.team?.name || 'team'}"`);
+              return;
+            }
+            state.members = state.members.filter((m) => m.id !== memberId);
+            renderBody();
+            this._renderTeamSwitcher();
+            this._showToast('Member removed');
+          } catch (err) {
+            this._showToast(`Action failed: ${err?.message || 'Error'}`, { kind: 'warn' });
+            btn.disabled = false;
+          }
+        });
+      });
+    };
+
+    try {
+      const res = await this.teamClient.getTeamMembers(teamId);
+      state.loading = false;
+      state.team = res.team || activeTeam;
+      state.members = res.members || [];
+      state.invites = res.invites || [];
+      renderBody();
+    } catch (err) {
+      state.loading = false;
+      state.error = err?.message || 'Failed to load team members.';
+      renderBody();
+    }
+  }
+
+  async _openVersionHistoryModal(scope, id) {
+    if (!this.teamClient || !id) return;
+    const meta =
+      this.teamClient.getCachedFileMeta(scope, id) ||
+      (this._activeTeamFile && this._activeTeamFile.scope === scope && this._activeTeamFile.id === id
+        ? this._activeTeamFile
+        : null);
+    const fileName = meta?.name || 'program.cnc';
+    const scopeLabel = scope === 'shared' ? this._getSharedScopeLabel() : 'My Personal';
+
+    let versions = [];
+    let selectedVer = null;
+    const sourceCache = new Map();
+    let latestSource =
+      this._activeTeamFile && this._activeTeamFile.scope === scope && this._activeTeamFile.id === id
+        ? this._teamSavedSource
+        : null;
+
+    const modalEl = this._openCloudModal({
+      title: `Version History — ${fileName}`,
+      badgeHtml: `<span class="team-auth-org-pill">${escapeHtml(scopeLabel)}</span>`,
+      size: 'wide',
+      bodyClass: 'vh-body',
+      bodyHtml: `
+        <div class="vh-list-pane" data-el="vh-list"><div class="vh-empty">Loading versions…</div></div>
+        <div class="vh-preview-pane" data-el="vh-preview"><div class="vh-empty">Select a version to preview.</div></div>
+      `,
+      footHtml: `
+        <div style="flex:1;font-size:11px;color:var(--text-muted);" data-el="vh-foot-hint">Restoring creates a new incremented version so history is never lost.</div>
+        <button type="button" class="btn" data-action="vh-copy" disabled>Copy Source</button>
+        <button type="button" class="btn btn-primary" data-action="vh-restore" disabled>Restore This Version</button>
+        <button type="button" class="btn" data-cloud-modal-close>Close</button>
+      `,
+      onMount: (el) => {
+        el.querySelectorAll('[data-cloud-modal-close]').forEach((b) =>
+          b.addEventListener('click', () => this._closeCloudModal())
+        );
+      },
+    });
+
+    const listEl = modalEl.querySelector('[data-el="vh-list"]');
+    const previewEl = modalEl.querySelector('[data-el="vh-preview"]');
+    const copyBtn = modalEl.querySelector('[data-action="vh-copy"]');
+    const restoreBtn = modalEl.querySelector('[data-action="vh-restore"]');
+
+    const computeLineDelta = (oldSrc, curSrc) => {
+      if (typeof oldSrc !== 'string' || typeof curSrc !== 'string') return null;
+      const a = oldSrc.split('\n');
+      const b = curSrc.split('\n');
+      if (oldSrc === curSrc) return { same: true, added: 0, removed: 0 };
+      const setA = new Map();
+      for (const l of a) setA.set(l, (setA.get(l) || 0) + 1);
+      let common = 0;
+      for (const l of b) {
+        const c = setA.get(l) || 0;
+        if (c > 0) {
+          common++;
+          setA.set(l, c - 1);
+        }
+      }
+      return {
+        same: false,
+        added: Math.max(0, a.length - common),
+        removed: Math.max(0, b.length - common),
+      };
+    };
+
+    const renderList = () => {
+      if (!listEl) return;
+      if (versions.length === 0) {
+        listEl.innerHTML = '<div class="vh-empty">No saved version snapshots yet.</div>';
+        return;
+      }
+      const newestVer = versions[0]?.version;
+      listEl.innerHTML = versions
+        .map((v) => {
+          const isCurrent = v.version === newestVer;
+          const isSelected = v.version === selectedVer;
+          const who = v.updatedBy?.name || 'Saved';
+          const when = formatTeamRelativeTime(v.createdAt);
+          const sizeStr = formatByteSize(v.sizeBytes);
+          const metaParts = [who, when, sizeStr].filter(Boolean).join(' · ');
+          return `
+            <button type="button" class="vh-item${isSelected ? ' active' : ''}" data-vh-ver="${v.version}">
+              <div class="vh-item-top">
+                <span class="vh-ver-tag">v${v.version}</span>
+                ${isCurrent ? '<span class="vh-current-pill">Current</span>' : ''}
+              </div>
+              <div class="vh-item-meta">${escapeHtml(metaParts)}</div>
+              ${v.note ? `<div class="vh-item-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</div>` : ''}
+            </button>
+          `;
+        })
+        .join('');
+
+      listEl.querySelectorAll('[data-vh-ver]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          selectVersion(Number(btn.dataset.vhVer));
+        });
+      });
+    };
+
+    const selectVersion = async (ver) => {
+      selectedVer = ver;
+      renderList();
+      if (!previewEl) return;
+      const newestVer = versions[0]?.version;
+      const isCurrent = ver === newestVer;
+
+      if (copyBtn) copyBtn.disabled = true;
+      if (restoreBtn) {
+        restoreBtn.disabled = true;
+        restoreBtn.textContent = isCurrent ? 'Current Version' : `Restore v${ver}`;
+      }
+
+      let detail = sourceCache.get(ver) || null;
+      if (!detail) {
+        previewEl.innerHTML = `<div class="vh-empty">Loading v${ver}…</div>`;
+        try {
+          detail = await this.teamClient.getFileVersion(scope, id, ver);
+          sourceCache.set(ver, detail);
+          if (isCurrent && latestSource === null && typeof detail.source === 'string') {
+            latestSource = detail.source;
+          }
+        } catch (err) {
+          if (selectedVer === ver) {
+            previewEl.innerHTML = `<div class="vh-empty">Failed to load v${ver}: ${escapeHtml(err?.message || 'Error')}</div>`;
+          }
+          return;
+        }
+      }
+      if (selectedVer !== ver) return;
+
+      const src = detail.source ?? '';
+      const linesCount = src ? src.split('\n').length : 0;
+      const who = detail.updatedBy?.name || 'Saved';
+      const when = formatTeamRelativeTime(detail.createdAt);
+      const delta = !isCurrent && latestSource !== null ? computeLineDelta(src, latestSource) : null;
+      const deltaHtml = delta
+        ? delta.same
+          ? '<span>identical to current</span>'
+          : `<span class="vh-diff-plus">+${delta.added}</span><span class="vh-diff-minus">-${delta.removed}</span>`
+        : '';
+
+      previewEl.innerHTML = `
+        <div class="vh-preview-head">
+          <div>
+            <strong>v${detail.version}</strong> &middot; ${escapeHtml(who)}${when ? ` &middot; ${escapeHtml(when)}` : ''}${detail.note ? ` &mdash; <em>${escapeHtml(detail.note)}</em>` : ''}
+          </div>
+          <div class="vh-preview-stats">
+            <span>${linesCount} lines</span>
+            ${deltaHtml}
+          </div>
+        </div>
+        <div class="vh-code-wrap">
+          <pre class="vh-code-pre">${escapeHtml(src)}</pre>
+        </div>
+      `;
+
+      if (copyBtn) copyBtn.disabled = false;
+      if (restoreBtn) {
+        restoreBtn.disabled = isCurrent;
+        restoreBtn.textContent = isCurrent ? 'Current Version' : `Restore v${ver}`;
+      }
+    };
+
+    copyBtn?.addEventListener('click', () => {
+      const detail = sourceCache.get(selectedVer);
+      if (detail && typeof detail.source === 'string') {
+        this._copyTextToClipboard(detail.source, `Copied v${selectedVer} source`);
+      }
+    });
+
+    restoreBtn?.addEventListener('click', async () => {
+      if (!selectedVer) return;
+      restoreBtn.disabled = true;
+      restoreBtn.textContent = 'Restoring…';
+      try {
+        const restored = await this.teamClient.restoreFileVersion(scope, id, selectedVer);
+        const isOpen =
+          this._activeTeamFile &&
+          this._activeTeamFile.scope === restored.scope &&
+          this._activeTeamFile.id === restored.id;
+
+        if (isOpen) {
+          const nextSource =
+            typeof restored.source === 'string'
+              ? restored.source
+              : sourceCache.get(selectedVer)?.source ?? '';
+          this._activeTeamFile = { ...restored, source: nextSource };
+          this._teamSavedSource = nextSource;
+          this._teamDirty = false;
+          this._teamConflict = null;
+          this.setSource(nextSource, { compile: true });
+          this._renderTeamConflictBanner();
+        }
+        this._closeCloudModal();
+        this._renderTeamSidebar();
+        this._renderTeamEditorTabs();
+        this._showToast(`Restored "${restored.name}" from v${selectedVer} (now v${restored.version})`);
+      } catch (err) {
+        this._showToast(`Restore failed: ${err?.message || 'Error'}`, { kind: 'warn' });
+        restoreBtn.disabled = false;
+        restoreBtn.textContent = `Restore v${selectedVer}`;
+      }
+    });
+
+    try {
+      versions = await this.teamClient.listFileVersions(scope, id);
+      renderList();
+      if (versions.length > 0) {
+        await selectVersion(versions[0].version);
+      } else if (previewEl) {
+        previewEl.innerHTML = '<div class="vh-empty">No versions available for this file yet.</div>';
+      }
+    } catch (err) {
+      const msg =
+        err?.status === 404
+          ? 'Version history is not enabled on this server.'
+          : err?.message || 'Could not load version history.';
+      if (listEl) listEl.innerHTML = `<div class="vh-empty">${escapeHtml(msg)}</div>`;
+      if (previewEl) previewEl.innerHTML = `<div class="vh-empty">${escapeHtml(msg)}</div>`;
+    }
   }
 
   /* ===== UTILITIES ===== */

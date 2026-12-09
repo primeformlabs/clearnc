@@ -13,6 +13,7 @@ import {
   normalizeFolderPath,
   getUserInitials,
   formatTeamRelativeTime,
+  formatByteSize,
   buildWebSocketUrl,
   groupFilesByFolder,
 } from '../web/clearnc-team.js';
@@ -584,6 +585,382 @@ await runTest('Pure helpers: folder normalization, initials, relative time, WS U
       ['Turned', 2],
     ]
   );
+
+  assert.equal(formatByteSize(512), '512 B');
+  assert.equal(formatByteSize(2048), '2.0 KB');
+  assert.equal(formatByteSize(1572864), '1.50 MB');
+});
+
+await runTest('Multi-tenant v2: config, signup/login, wrong-password 401 does not emit auth-required', async () => {
+  const calls = [];
+  let authRequiredEvents = 0;
+  const client = new TeamWorkspaceClient({
+    fetchImpl: async (url, init) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method: init.method, url, body });
+      if (url === '/api/team/config') {
+        return makeJsonResponse(200, {
+          enabled: true,
+          mode: 'multi_tenant',
+          provider: 'cloud',
+          orgName: 'ClearNC Cloud',
+          brandName: 'Design2Order',
+          brandUrl: 'https://design2order.in',
+          auth: { password: true, microsoft: false, signupEnabled: true },
+          loginUrl: '/auth/login',
+          logoutUrl: '/auth/logout',
+          devAuth: false,
+        });
+      }
+      if (url === '/auth/signup' && init.method === 'POST') {
+        return makeJsonResponse(201, {
+          user: { id: 'u-rajesh', name: 'Rajesh', email: 'rajesh@design2order.in' },
+          teams: [{ id: 't-1', name: 'Design2Order Shop', slug: 'd2o-shop', role: 'member', memberCount: 3 }],
+          joinedTeam: { id: 't-1', name: 'Design2Order Shop', slug: 'd2o-shop', role: 'member', memberCount: 3 },
+        });
+      }
+      if (url === '/auth/login' && init.method === 'POST') {
+        if (body.password === 'wrong') {
+          return makeJsonResponse(401, { error: 'Invalid email or password' });
+        }
+        return makeJsonResponse(200, {
+          user: { id: 'u-rajesh', name: 'Rajesh', email: 'rajesh@design2order.in' },
+          teams: [{ id: 't-1', name: 'Design2Order Shop', slug: 'd2o-shop', role: 'owner', memberCount: 3 }],
+        });
+      }
+      if (url === '/auth/logout' && init.method === 'POST') {
+        return makeJsonResponse(200, { ok: true });
+      }
+      return makeJsonResponse(404, { error: 'not found' });
+    },
+    locationObj: { protocol: 'https:', host: 'clearnc.design2order.in' },
+  });
+  client.on('auth-required', () => {
+    authRequiredEvents++;
+  });
+
+  const cfg = await client.probeConfig();
+  assert.equal(cfg.enabled, true);
+  assert.equal(cfg.mode, 'multi_tenant');
+  assert.equal(client.isMultiTenant, true);
+  assert.equal(cfg.brandName, 'Design2Order');
+  assert.equal(cfg.brandUrl, 'https://design2order.in');
+  assert.equal(cfg.auth.password, true);
+  assert.equal(cfg.auth.microsoft, false);
+  assert.equal(cfg.auth.signupEnabled, true);
+
+  // Wrong password on login should reject without triggering auth-required
+  await assert.rejects(
+    () => client.login({ email: 'rajesh@design2order.in', password: 'wrong' }),
+    /Invalid email or password/
+  );
+  assert.equal(authRequiredEvents, 0);
+
+  // Signup with inviteToken joins team and activates it
+  const signedUp = await client.signup({
+    name: 'Rajesh',
+    email: 'rajesh@design2order.in',
+    password: 'supersecretpassword',
+    inviteToken: 'inv-abc',
+  });
+  assert.equal(calls.at(-1).body.inviteToken, 'inv-abc');
+  assert.equal(signedUp.user.id, 'u-rajesh');
+  assert.equal(signedUp.joinedTeam.id, 't-1');
+  assert.equal(client.activeTeamId, 't-1');
+  assert.equal(client.teams.length, 1);
+
+  await client.logout();
+  assert.equal(client.user, null);
+  assert.equal(client.teams.length, 0);
+  assert.equal(client.activeTeamId, null);
+
+  const loggedIn = await client.login({
+    email: 'rajesh@design2order.in',
+    password: 'supersecretpassword',
+  });
+  assert.equal(loggedIn.user.id, 'u-rajesh');
+  assert.equal(client.activeTeamId, 't-1');
+});
+
+await runTest('Multi-tenant v2: teams, invites, members, team-scoped files & version history restore', async () => {
+  const calls = [];
+  const client = new TeamWorkspaceClient({
+    fetchImpl: async (url, init) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method: init.method, url, body });
+
+      if (url === '/api/team/config') {
+        return makeJsonResponse(200, { enabled: true, mode: 'multi_tenant', orgName: 'ClearNC Cloud' });
+      }
+      if (init.method === 'POST' && url === '/api/team/teams') {
+        return makeJsonResponse(201, {
+          team: { id: 't-alpha', name: body.name, slug: 'alpha', role: 'owner', memberCount: 1 },
+        });
+      }
+      if (init.method === 'GET' && url === '/api/team/teams/t-alpha/members') {
+        return makeJsonResponse(200, {
+          team: { id: 't-alpha', name: 'Alpha Shop', role: 'owner', memberCount: 2 },
+          members: [
+            { id: 'u-1', name: 'Alice', email: 'alice@shop.com', role: 'owner' },
+            { id: 'u-2', name: 'Bob', email: 'bob@shop.com', role: 'member' },
+          ],
+          invites: [],
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/teams/t-alpha/invites') {
+        return makeJsonResponse(201, {
+          invite: {
+            token: 'tok-99',
+            url: 'https://clearnc.design2order.in/studio.html?invite=tok-99',
+            email: body.email || null,
+            role: body.role || 'member',
+            expiresAt: '2026-12-20T00:00:00Z',
+          },
+        });
+      }
+      if (init.method === 'GET' && url === '/api/team/invites/tok-99') {
+        return makeJsonResponse(200, {
+          valid: true,
+          teamId: 't-alpha',
+          teamName: 'Alpha Shop',
+          invitedBy: 'Alice',
+          email: 'carol@shop.com',
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/invites/tok-99/accept') {
+        return makeJsonResponse(200, {
+          team: { id: 't-beta', name: 'Beta Cell', slug: 'beta', role: 'member', memberCount: 4 },
+        });
+      }
+      if (init.method === 'DELETE' && url === '/api/team/teams/t-alpha/invites/tok-99') {
+        return makeJsonResponse(200, { ok: true });
+      }
+      if (init.method === 'DELETE' && url === '/api/team/teams/t-alpha/members/u-2') {
+        return makeJsonResponse(200, { ok: true });
+      }
+      if (init.method === 'GET' && url === '/api/team/files?teamId=t-beta') {
+        return makeJsonResponse(200, {
+          teamId: 't-beta',
+          personal: [{ id: 'p-1', scope: 'personal', name: 'draft.cnc', version: 1 }],
+          shared: [{ id: 's-1', scope: 'shared', teamId: 't-beta', name: 'hub.cnc', version: 3 }],
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/files') {
+        return makeJsonResponse(201, {
+          file: {
+            id: 's-2',
+            scope: body.scope,
+            teamId: body.teamId,
+            name: body.name,
+            folder: body.folder,
+            source: body.source,
+            version: 1,
+          },
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/files/personal/p-1/move') {
+        return makeJsonResponse(200, {
+          file: {
+            id: 'p-1',
+            scope: body.targetScope,
+            teamId: body.targetTeamId,
+            name: 'draft.cnc',
+            folder: body.targetFolder || '',
+            version: 2,
+          },
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/files/shared/p-1/copy') {
+        return makeJsonResponse(201, {
+          file: {
+            id: 'p-copy',
+            scope: body.targetScope,
+            name: 'draft.cnc',
+            folder: '',
+            version: 1,
+          },
+        });
+      }
+      if (init.method === 'GET' && url === '/api/team/files/shared/s-1/versions') {
+        return makeJsonResponse(200, {
+          versions: [
+            { version: 1, name: 'hub.cnc', folder: '', note: 'Initial', updatedBy: { id: 'u-1', name: 'Alice' }, createdAt: '2026-12-09T09:00:00Z', sizeBytes: 120 },
+            { version: 3, name: 'hub.cnc', folder: '', note: 'Added chamfer', updatedBy: { id: 'u-2', name: 'Bob' }, createdAt: '2026-12-09T10:00:00Z', sizeBytes: 240 },
+            { version: 2, name: 'hub.cnc', folder: '', note: 'Roughing fix', updatedBy: { id: 'u-1', name: 'Alice' }, createdAt: '2026-12-09T09:30:00Z', sizeBytes: 180 },
+          ],
+        });
+      }
+      if (init.method === 'GET' && url === '/api/team/files/shared/s-1/versions/2') {
+        return makeJsonResponse(200, {
+          version: {
+            version: 2,
+            name: 'hub.cnc',
+            folder: '',
+            source: 'program "Hub v2" {}',
+            note: 'Roughing fix',
+            updatedBy: { id: 'u-1', name: 'Alice' },
+            createdAt: '2026-12-09T09:30:00Z',
+          },
+        });
+      }
+      if (init.method === 'POST' && url === '/api/team/files/shared/s-1/versions/2/restore') {
+        return makeJsonResponse(200, {
+          file: {
+            id: 's-1',
+            scope: 'shared',
+            teamId: 't-beta',
+            name: 'hub.cnc',
+            source: 'program "Hub v2" {}',
+            version: 4,
+          },
+        });
+      }
+      return makeJsonResponse(404, { error: `unhandled ${init.method} ${url}` });
+    },
+    locationObj: { protocol: 'https:', host: 'clearnc.design2order.in' },
+  });
+
+  await client.probeConfig();
+  client.user = { id: 'u-1', name: 'Alice', email: 'alice@shop.com' };
+
+  const team = await client.createTeam('Alpha Shop');
+  assert.equal(team.id, 't-alpha');
+  assert.equal(client.activeTeamId, 't-alpha');
+
+  const details = await client.getTeamMembers('t-alpha');
+  assert.equal(details.members.length, 2);
+
+  const inv = await client.createInvite('t-alpha', { email: 'carol@shop.com', role: 'member' });
+  assert.equal(inv.token, 'tok-99');
+  const invInfo = await client.getInviteInfo('tok-99');
+  assert.equal(invInfo.valid, true);
+  assert.equal(invInfo.teamName, 'Alpha Shop');
+
+  await client.revokeInvite('t-alpha', 'tok-99');
+  await client.removeTeamMember('t-alpha', 'u-2');
+
+  const joined = await client.acceptInvite('tok-99');
+  assert.equal(joined.id, 't-beta');
+  assert.equal(client.activeTeamId, 't-beta');
+
+  // Team-scoped files list, create, move, copy
+  const listed = await client.listFiles();
+  assert.equal(listed.teamId, 't-beta');
+  assert.equal(listed.shared.length, 1);
+
+  const created = await client.createFile({
+    scope: 'shared',
+    name: 'housing.cnc',
+    source: 'program "Housing" {}',
+  });
+  assert.equal(calls.at(-1).body.teamId, 't-beta');
+  assert.equal(created.teamId, 't-beta');
+
+  await client.moveFile('personal', 'p-1', { targetScope: 'shared', targetFolder: 'Prod' });
+  assert.equal(calls.at(-1).body.targetTeamId, 't-beta');
+  assert.equal(client.files.shared.some((f) => f.id === 'p-1'), true);
+
+  await client.copyFile('shared', 'p-1', { targetScope: 'personal' });
+  assert.equal(client.files.personal.some((f) => f.id === 'p-copy'), true);
+
+  // Version history list (sorted desc), get, restore
+  const versions = await client.listFileVersions('shared', 's-1');
+  assert.deepEqual(
+    versions.map((v) => v.version),
+    [3, 2, 1]
+  );
+
+  const v2 = await client.getFileVersion('shared', 's-1', 2);
+  assert.equal(v2.source, 'program "Hub v2" {}');
+
+  const restored = await client.restoreFileVersion('shared', 's-1', 2);
+  assert.equal(restored.version, 4);
+  assert.equal(client.getCachedFileMeta('shared', 's-1').version, 4);
+});
+
+await runTest('Multi-tenant v2 WebSocket: team.subscribe on connect/switch/reconnect & cross-team event filtering', async () => {
+  MockWebSocket.instances = [];
+  const scheduledTimeouts = [];
+  const listUrls = [];
+
+  const client = new TeamWorkspaceClient({
+    fetchImpl: async (url) => {
+      if (url === '/api/team/config') {
+        return makeJsonResponse(200, { enabled: true, mode: 'multi_tenant', orgName: 'ClearNC Cloud' });
+      }
+      if (url.startsWith('/api/team/files')) {
+        listUrls.push(url);
+        return makeJsonResponse(200, { personal: [], shared: [], teamId: client.activeTeamId });
+      }
+      return makeJsonResponse(404, {});
+    },
+    WebSocketImpl: MockWebSocket,
+    locationObj: { protocol: 'https:', host: 'clearnc.design2order.in' },
+    setTimeoutImpl: (fn, ms) => {
+      const h = { fn, ms, cleared: false };
+      scheduledTimeouts.push(h);
+      return h;
+    },
+    clearTimeoutImpl: (h) => {
+      if (h) h.cleared = true;
+    },
+    setIntervalImpl: () => ({ cleared: false }),
+    clearIntervalImpl: () => {},
+  });
+
+  await client.probeConfig();
+  client.user = { id: 'u-alice', name: 'Alice' };
+  client.teams = [
+    { id: 't-1', name: 'Team One', slug: 't1', role: 'owner', memberCount: 2, createdAt: null },
+    { id: 't-2', name: 'Team Two', slug: 't2', role: 'member', memberCount: 3, createdAt: null },
+  ];
+  client.activeTeamId = 't-1';
+
+  client.sendPresenceOpen('shared-1');
+  client.connectWs();
+  const ws1 = MockWebSocket.instances[0];
+  ws1._open();
+
+  // First sends team.subscribe, then presence.open with teamId
+  assert.deepEqual(ws1.sent[0], { type: 'team.subscribe', teamId: 't-1' });
+  assert.deepEqual(ws1.sent[1], {
+    type: 'presence.open',
+    scope: 'shared',
+    fileId: 'shared-1',
+    teamId: 't-1',
+  });
+
+  // Cross-team event for t-2 must be ignored while activeTeamId is t-1
+  ws1._receive({
+    type: 'file.created',
+    scope: 'shared',
+    teamId: 't-2',
+    file: { id: 'other-team-file', scope: 'shared', teamId: 't-2', name: 'secret.cnc', version: 1 },
+  });
+  assert.equal(client.files.shared.length, 0);
+
+  // Event for active team t-1 is accepted
+  ws1._receive({
+    type: 'file.created',
+    scope: 'shared',
+    teamId: 't-1',
+    file: { id: 'active-team-file', scope: 'shared', teamId: 't-1', name: 'part.cnc', version: 1 },
+  });
+  assert.equal(client.files.shared.length, 1);
+
+  // Switching team sends team.subscribe immediately
+  client.setActiveTeam('t-2');
+  assert.deepEqual(ws1.sent.at(-1), { type: 'team.subscribe', teamId: 't-2' });
+
+  // Reconnect re-sends team.subscribe for t-2 and re-fetches /api/team/files?teamId=t-2
+  ws1._drop();
+  scheduledTimeouts.at(-1).fn();
+  const ws2 = MockWebSocket.instances.at(-1);
+  ws2._open();
+  assert.deepEqual(ws2.sent[0], { type: 'team.subscribe', teamId: 't-2' });
+  assert.equal(listUrls.at(-1), '/api/team/files?teamId=t-2');
+
+  client.disconnectWs();
 });
 
 console.log(`\nTeam Workspace Client tests: ${passed} passed, ${failed} failed`);
