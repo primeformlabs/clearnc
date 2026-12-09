@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.4" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.3</span>
+        <span class="brand-tag">v0.20.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.3
+            Release Notes &middot; ClearNC v0.20.4
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 43 of 43 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 44 of 44 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.20.3 (LATEST): Self-Hostable Team Workspaces (Microsoft Entra ID SSO + Live Sync) & Issue #34 Lathe Fix ===== -->
-          <article id="v0.20.3" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.20.4 (LATEST): Multi-Stage In-Place Workholding, Open-Air Face Entry & ClearNC Cloud v2 ===== -->
+          <article id="v0.20.4" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.4" target="_blank" rel="noopener noreferrer">v0.20.4</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+                <span class="release-tag tag-language">Studio &amp; Collaboration</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Multi-Stage Workholding &amp; Multi-Tenant ClearNC Cloud</span>
+                  <h2>Multi-Stage In-Place Workholding, Open-Air Face-Mill Entry &amp; ClearNC Cloud v2</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Multi-Stage In-Place Workholding &amp; Symmetric Clamp Mirroring:</strong> 3-axis milling setups now support 2, 3, or N sequential workholding stages with <code>mirror: [x] | [y] | [x, y]</code>, automatic operation splitting, compile-time 100% coverage &amp; disjoint-transition proofs, stage-aware simulation/visualizer clamp transitions, and a new <strong>MOCHA-01 Bedplate</strong> 4-stage stainless-steel example.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Shop-Floor Safety Hardening for Staged Operations:</strong> Staged face milling always enters from 100% open air (never plunging an indexable face mill vertically onto uncut stock), features wait for surface readiness before drilling/boring/profiling, smart low-plane <code>G99</code> hole hopping tracks newly installed stage clamps, full wrapped 4-step operator swap checklists emit before every <code>M00</code>, and floating table strap clamps trigger a compile-time warning.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Multi-Tenant ClearNC Cloud &amp; Team Workspace v2:</strong> Upgraded self-hosted Team Workspace backend and Studio UI with user accounts, multiple teams, member invitations, team-scoped workspaces, and file version history with one-click restore.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html?example=mocha01_bedplate_multistage_mill3">Try MOCHA-01 Bedplate in Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.3: Self-Hostable Team Workspaces (Microsoft Entra ID SSO + Live Sync) & Issue #34 Lathe Fix ===== -->
+          <article id="v0.20.3" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.3" target="_blank" rel="noopener noreferrer">v0.20.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -139,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Organization Team Workspaces &amp; Lathe Threading Safety</span>
+                  <span class="release-kicker">Organization Team Workspaces &amp; Lathe Threading Safety</span>
                   <h2>Self-Hostable Team Workspaces (Microsoft Teams / Entra ID SSO + Live Shared Sync) &amp; Issue #34 Lathe Fix</h2>
                 </div>
               </div>
