@@ -186,6 +186,12 @@ pub struct SimToolInfo {
     pub holder_len_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gauge_len_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_rad_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1311,7 +1317,7 @@ fn q_val(v: Option<&EvalVal>, dims: &[Dimension]) -> Option<f64> {
     }
 }
 
-fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
+pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
     let mut out = BTreeMap::new();
     for (name, tf) in &prog.tools {
         let tool_type = tf
@@ -1321,6 +1327,12 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
             .to_string();
         let dia_mm = q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter])
             .or_else(|| q_val(tf.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+            .or_else(|| {
+                tf.get("spec")
+                    .and_then(EvalVal::as_str)
+                    .and_then(crate::validator::parse_iso_metric)
+                    .map(|(d, _)| d)
+            })
             .map(r2);
         let flute_len_mm = q_val(tf.get("flute_len"), &[Dimension::Length]).map(r2);
         let reach_mm = q_val(tf.get("reach"), &[Dimension::Length])
@@ -1328,10 +1340,50 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
             .or_else(|| q_val(tf.get("max_reach"), &[Dimension::Length]))
             .map(r2);
         let width_mm = q_val(tf.get("width"), &[Dimension::Length]).map(r2);
-        let shank_dia_mm = q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
+        let shank_dia_mm = q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter])
+            .or_else(|| q_val(tf.get("body_dia"), &[Dimension::Length, Dimension::Diameter]))
+            .map(r2);
         let holder_dia_mm = q_val(tf.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]).map(r2);
         let holder_len_mm = q_val(tf.get("holder_len"), &[Dimension::Length]).map(r2);
         let gauge_len_mm = q_val(tf.get("gauge_len"), &[Dimension::Length]).map(r2);
+        let angle_deg = q_val(tf.get("angle"), &[Dimension::Angle, Dimension::Count])
+            .or_else(|| q_val(tf.get("point_angle"), &[Dimension::Angle, Dimension::Count]))
+            .or_else(|| q_val(tf.get("tip_angle"), &[Dimension::Angle, Dimension::Count]))
+            .or_else(|| match tool_type.as_str() {
+                "twist_drill" => Some(118.0),
+                "spot_drill" | "chamfer_mill" | "countersink" => Some(90.0),
+                "center_drill" => Some(60.0),
+                "od_thread" | "id_thread" | "thread_mill" => {
+                    let form = tf.get("form").and_then(EvalVal::as_str).unwrap_or("");
+                    if form.contains("55") {
+                        Some(55.0)
+                    } else if form.contains("29") {
+                        Some(29.0)
+                    } else {
+                        Some(60.0)
+                    }
+                }
+                _ => None,
+            })
+            .map(r2);
+        let corner_rad_mm = q_val(tf.get("corner_rad"), &[Dimension::Length, Dimension::Radius])
+            .or_else(|| q_val(tf.get("tip_rad"), &[Dimension::Length, Dimension::Radius]))
+            .or_else(|| q_val(tf.get("nose_rad"), &[Dimension::Length, Dimension::Radius]))
+            .or_else(|| {
+                if tool_type == "ball_end_mill" {
+                    dia_mm.map(|d| d * 0.5)
+                } else {
+                    None
+                }
+            })
+            .map(r2);
+        let flutes = tf
+            .get("flutes")
+            .or_else(|| tf.get("inserts"))
+            .or_else(|| tf.get("teeth"))
+            .and_then(EvalVal::as_qty)
+            .map(|q| q.value.round().max(0.0) as u32)
+            .filter(|&n| n > 0);
         out.insert(
             name.clone(),
             SimToolInfo {
@@ -1345,6 +1397,9 @@ fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToolInfo> {
                 holder_dia_mm,
                 holder_len_mm,
                 gauge_len_mm,
+                angle_deg,
+                corner_rad_mm,
+                flutes,
             },
         );
     }
@@ -9439,5 +9494,99 @@ setup "Op 2" (axis: {axis}) {{
             "Typo flip string must emit invalid_workholding_flip error, got:\n{}",
             bad_rep.format_human()
         );
+    }
+
+    #[test]
+    fn sim_tool_info_populates_geometry_for_mill_lathe_and_millturn() {
+        // 1. MOCHA-01 3-axis mill example
+        let mocha_src = std::fs::read_to_string("examples/mocha01_bedplate_multistage_mill3.cnc")
+            .expect("read mocha01_bedplate_multistage_mill3.cnc");
+        let mocha_res = crate::compile_program_full(
+            &mocha_src,
+            Some("mitsubishi_m80"),
+            None,
+            Some(5010),
+            Some(true),
+            Some("standard"),
+        );
+        let mocha_sim = mocha_res.simulation.expect("mocha simulation");
+        let mocha_tools = &mocha_sim.setups[0].tools;
+
+        let face_63 = mocha_tools.get("face_63").expect("face_63");
+        assert_eq!(face_63.tool_type, "face_mill");
+        assert_eq!(face_63.dia_mm, Some(63.0));
+        assert_eq!(face_63.flutes, Some(5));
+
+        let spot_6 = mocha_tools.get("spot_6").expect("spot_6");
+        assert_eq!(spot_6.tool_type, "spot_drill");
+        assert_eq!(spot_6.dia_mm, Some(6.0));
+        assert_eq!(spot_6.angle_deg, Some(90.0));
+
+        let drill_65 = mocha_tools.get("drill_65").expect("drill_65");
+        assert_eq!(drill_65.tool_type, "twist_drill");
+        assert_eq!(drill_65.dia_mm, Some(6.5));
+        assert_eq!(drill_65.angle_deg, Some(118.0));
+
+        let csk_10 = mocha_tools.get("csk_10").expect("csk_10");
+        assert_eq!(csk_10.tool_type, "chamfer_mill");
+        assert_eq!(csk_10.dia_mm, Some(10.0));
+        assert_eq!(csk_10.angle_deg, Some(90.0));
+        assert_eq!(csk_10.corner_rad_mm, Some(0.0));
+
+        let rough_12 = mocha_tools.get("rough_12").expect("rough_12");
+        assert_eq!(rough_12.tool_type, "flat_end_mill");
+        assert_eq!(rough_12.flutes, Some(4));
+
+        // 2. Lathe example (turning + center drill + groove + thread)
+        let lathe_src = std::fs::read_to_string("examples/tailstock_shaft_lathe.cnc")
+            .expect("read tailstock_shaft_lathe.cnc");
+        let lathe_res = crate::compile_program_full(
+            &lathe_src,
+            None,
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        let lathe_sim = lathe_res.simulation.expect("lathe simulation");
+        let lathe_tools = &lathe_sim.setups[0].tools;
+
+        let od_rough = lathe_tools.get("od_rough").expect("od_rough");
+        assert_eq!(od_rough.tool_type, "od_turn");
+        assert_eq!(od_rough.corner_rad_mm, Some(0.8));
+
+        let od_finish = lathe_tools.get("od_finish").expect("od_finish");
+        assert_eq!(od_finish.corner_rad_mm, Some(0.4));
+
+        let od_thread = lathe_tools.get("od_thread").expect("od_thread");
+        assert_eq!(od_thread.angle_deg, Some(60.0));
+
+        let od_groove = lathe_tools.get("od_groove").expect("od_groove");
+        assert_eq!(od_groove.width_mm, Some(3.0));
+
+        let center_3 = lathe_tools.get("center_3").expect("center_3");
+        assert_eq!(center_3.tool_type, "center_drill");
+        assert_eq!(center_3.dia_mm, Some(3.15));
+        assert_eq!(center_3.shank_dia_mm, Some(8.0));
+        assert_eq!(center_3.angle_deg, Some(60.0));
+
+        // 3. Mill-Turn example (turning + live milling + drilling)
+        let mt_src = std::fs::read_to_string("examples/drive_hub_integrex_i200st.cnc")
+            .expect("read drive_hub_integrex_i200st.cnc");
+        let mt_res = crate::compile_program_full(
+            &mt_src,
+            None,
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+        );
+        let mt_sim = mt_res.simulation.expect("millturn simulation");
+        let mt_tools = &mt_sim.setups[0].tools;
+
+        assert_eq!(mt_tools.get("od_rough").and_then(|t| t.corner_rad_mm), Some(0.8));
+        assert_eq!(mt_tools.get("od_thread").and_then(|t| t.angle_deg), Some(60.0));
+        assert_eq!(mt_tools.get("em10").and_then(|t| t.flutes), Some(4));
+        assert_eq!(mt_tools.get("d6").and_then(|t| t.angle_deg), Some(118.0));
     }
 }
