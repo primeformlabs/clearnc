@@ -689,7 +689,8 @@ mod tests {
         assert_eq!(e_res.status, 200);
         let e_json: serde_json::Value = serde_json::from_slice(&e_res.body).unwrap();
         let arr = e_json.as_array().unwrap();
-        assert_eq!(arr.len(), 18);
+        assert_eq!(arr.len(), 19);
+        assert!(arr.iter().any(|x| x["id"] == "mocha01_bedplate_multistage_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "intent_only_manifold_mill3" && x["flavor"] == "mill_3axis"));
         assert!(arr.iter().any(|x| x["id"] == "intent_only_shaft_lathe" && x["flavor"] == "lathe"));
         assert!(arr.iter().any(|x| x["id"] == "drive_shaft_lathe" && x["flavor"] == "lathe"));

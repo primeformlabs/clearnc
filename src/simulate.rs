@@ -329,6 +329,8 @@ pub struct SimClampBox {
     pub y_min: f64,
     pub y_max: f64,
     pub z_top: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_at_segment: Option<usize>,
     pub released_at_segment: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Vec<[f64; 2]>>,
@@ -3064,7 +3066,7 @@ fn simulate_mill_setup(
     let mut clamps = extract_sim_clamps(&exp_setup.workholding);
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
-    let mut swap_releases: Vec<Option<Vec<String>>> = Vec::new();
+    let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>)> = Vec::new();
     for st in &exp_setup.steps {
         for op in &st.ops {
             if op.kind == "clamp_swap" {
@@ -3077,7 +3079,15 @@ fn simulate_mill_setup(
                     ),
                     _ => None,
                 };
-                swap_releases.push(rel);
+                let inst = match op.fields.get("install_clamps") {
+                    Some(EvalVal::List(items)) => {
+                        let mut tmp = HashMap::new();
+                        tmp.insert("keep_out".into(), EvalVal::List(items.clone()));
+                        extract_sim_clamps(&tmp)
+                    }
+                    _ => Vec::new(),
+                };
+                swap_releases.push((rel, inst));
             }
         }
     }
@@ -3369,8 +3379,17 @@ fn simulate_mill_setup(
 
             let mut released_names = Vec::new();
             if mv.op_kind == "clamp_swap" {
-                let rel_opt = swap_releases.get(swap_cursor).cloned().flatten();
+                let (rel_opt, inst_clamps) = swap_releases
+                    .get(swap_cursor)
+                    .cloned()
+                    .unwrap_or((None, Vec::new()));
                 swap_cursor += 1;
+                // Install new stage clamps FIRST (keeps workpiece locked on G54/G55)
+                for mut nc in inst_clamps {
+                    nc.installed_at_segment = Some(seg_idx);
+                    active_clamps.insert(nc.name.clone());
+                    clamps.push(nc);
+                }
                 match rel_opt {
                     Some(names) => {
                         for n in names {
@@ -3386,6 +3405,9 @@ fn simulate_mill_setup(
                     }
                     None => {
                         for c in &mut clamps {
+                            if c.installed_at_segment == Some(seg_idx) {
+                                continue;
+                            }
                             if active_clamps.remove(&c.name) {
                                 released_names.push(c.name.clone());
                                 if c.released_at_segment.is_none() {
@@ -3647,36 +3669,106 @@ fn simulate_mill_setup(
         let dist = ((next_x - cur_x).powi(2) + (next_y - cur_y).powi(2) + (next_z - cur_z).powi(2)).sqrt();
         let check_steps = ((dist / 1.5).ceil() as usize).clamp(1, 120);
 
-        // 1. Check active clamp & vise jaw collisions (CNC-SIM02)
+        // 1. Check active clamp & vise jaw collisions (CNC-SIM02) — cutter, shank & toolholder
+        let shank_r_opt = tool_fields
+            .and_then(|tf| q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]))
+            .map(|d| d * 0.5);
+        let holder_r_opt = tool_fields
+            .and_then(|tf| q_val(tf.get("holder_dia"), &[Dimension::Length, Dimension::Diameter]))
+            .map(|d| d * 0.5);
+        let holder_stages = tool_fields
+            .map(|tf| crate::validator::parse_tool_holder_stages(tf, tool_reach))
+            .unwrap_or_default();
+
+        // Build sample points along the exact move (circular arc for arc_cw/arc_ccw, linear otherwise)
+        let mut clamp_samples: Vec<(f64, f64, f64)> = Vec::with_capacity(check_steps + 1);
+        if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") && (mv.i.is_some() || mv.j.is_some()) {
+            let cx_arc = cur_x + mv.i.unwrap_or(0.0);
+            let cy_arc = cur_y + mv.j.unwrap_or(0.0);
+            let r_arc = (cur_x - cx_arc).hypot(cur_y - cy_arc);
+            let a0 = (cur_y - cy_arc).atan2(cur_x - cx_arc);
+            let a1 = (next_y - cy_arc).atan2(next_x - cx_arc);
+            let ccw = mv.kind == "arc_ccw";
+            let tau = std::f64::consts::TAU;
+            let mut sweep = a1 - a0;
+            if ccw {
+                while sweep <= 1e-6 {
+                    sweep += tau;
+                }
+            } else {
+                while sweep >= -1e-6 {
+                    sweep -= tau;
+                }
+            }
+            let arc_len = r_arc * sweep.abs();
+            let arc_steps = ((arc_len / 1.5).ceil() as usize).clamp(4, 120);
+            for s in 0..=arc_steps {
+                let t = (s as f64) / (arc_steps as f64);
+                let ang = a0 + sweep * t;
+                clamp_samples.push((
+                    cx_arc + r_arc * ang.cos(),
+                    cy_arc + r_arc * ang.sin(),
+                    cur_z + (next_z - cur_z) * t,
+                ));
+            }
+        } else {
+            for s in 0..=check_steps {
+                let t = (s as f64) / (check_steps as f64);
+                clamp_samples.push((
+                    cur_x + (next_x - cur_x) * t,
+                    cur_y + (next_y - cur_y) * t,
+                    cur_z + (next_z - cur_z) * t,
+                ));
+            }
+        }
+
         let mut clamp_hit = false;
-        for s in 0..=check_steps {
-            let t = (s as f64) / (check_steps as f64);
-            let sxp = cur_x + (next_x - cur_x) * t;
-            let syp = cur_y + (next_y - cur_y) * t;
-            let szp = cur_z + (next_z - cur_z) * t;
+        for (sxp, syp, szp) in clamp_samples {
             for c in &clamps {
                 if !active_clamps.contains(&c.name) {
                     continue;
                 }
-                if szp < c.z_top - 0.05 && disk_hits_box(sxp, syp, tool_r - 0.05, c) {
-                    push_collision(
-                        "CNC-SIM02",
-                        "workholding_collision",
-                        format!(
-                            "Tool '{}' at ({:.1}, {:.1}, {:.1})mm collides with active clamp '{}' (top Z={:.1}mm).",
-                            cur_tool.as_deref().unwrap_or("tool"),
+                if szp < c.z_top - 0.05 {
+                    let mut eff_r = tool_r;
+                    let mut hit_part = "Tool";
+                    if let (Some(sr), Some(fl)) = (shank_r_opt, tool_flute) {
+                        if szp + fl < c.z_top - 0.05 && sr > eff_r {
+                            eff_r = sr;
+                            hit_part = "Tool shank";
+                        }
+                    }
+                    if let (Some(hr), Some(rch)) = (holder_r_opt, tool_reach) {
+                        if szp + rch < c.z_top - 0.05 && hr > eff_r {
+                            eff_r = hr;
+                            hit_part = "Tool holder";
+                        }
+                    }
+                    for st in &holder_stages {
+                        if szp + st.z_from_tip_mm < c.z_top - 0.05 && st.dia_mm * 0.5 > eff_r {
+                            eff_r = st.dia_mm * 0.5;
+                            hit_part = "Stepped tool holder";
+                        }
+                    }
+                    if disk_hits_box(sxp, syp, (eff_r - 0.05).max(0.0), c) {
+                        push_collision(
+                            "CNC-SIM02",
+                            "workholding_collision",
+                            format!(
+                                "{hit_part} '{}' at ({:.1}, {:.1}, {:.1})mm collides with active clamp '{}' (top Z={:.1}mm).",
+                                cur_tool.as_deref().unwrap_or("tool"),
+                                sxp,
+                                syp,
+                                szp,
+                                c.name,
+                                c.z_top
+                            ),
                             sxp,
                             syp,
                             szp,
-                            c.name,
-                            c.z_top
-                        ),
-                        sxp,
-                        syp,
-                        szp,
-                    );
-                    clamp_hit = true;
-                    break;
+                        );
+                        clamp_hit = true;
+                        break;
+                    }
                 }
             }
             if clamp_hit {
@@ -4088,8 +4180,12 @@ fn simulate_mill_setup(
         cur_x = next_x;
         cur_y = next_y;
         cur_z = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
-            if mv.meta["return_plane"].as_str() == Some("G98") && mv.kind != "cycle_tap" {
-                mv.meta["retract_z_mm"].as_f64().unwrap_or(retract_z)
+            let ret = mv.meta["return_plane"].as_str();
+            if mv.kind != "cycle_tap" && (ret == Some("G98") || ret.is_none()) {
+                mv.meta["retract_z_mm"]
+                    .as_f64()
+                    .or_else(|| mv.meta["r_plane_mm"].as_f64())
+                    .unwrap_or(retract_z)
             } else {
                 mv.meta["r_plane_mm"].as_f64().unwrap_or(retract_z)
             }
@@ -4861,6 +4957,7 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                         y_min: r2(y0),
                         y_max: r2(y1),
                         z_top: r2(z_top),
+                        installed_at_segment: None,
                         released_at_segment: None,
                         polygon: Some(pts.into_iter().map(|(x, y)| [r2(x), r2(y)]).collect()),
                     });
@@ -4891,6 +4988,7 @@ fn extract_sim_clamps(wh: &HashMap<String, EvalVal>) -> Vec<SimClampBox> {
                     y_min: r2(cy - hy),
                     y_max: r2(cy + hy),
                     z_top: r2(z_top),
+                    installed_at_segment: None,
                     released_at_segment: None,
                     polygon: None,
                 });

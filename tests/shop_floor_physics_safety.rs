@@ -579,7 +579,7 @@ fn all_15_builtin_examples_compile_with_zero_errors() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cnc"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 18, "Expected 18 built-in examples");
+    assert_eq!(files.len(), 19, "Expected 19 built-in examples");
 
     for path in files {
         let src = std::fs::read_to_string(&path).expect("read example");
