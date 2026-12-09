@@ -19,7 +19,7 @@ use crate::motion::{
     tooling_map_from_pockets, LathePostOptions, MotionPlan, Move, SetupMotion, ThreadCycleMode,
     ToolSlot, ToolingMap,
 };
-use crate::simulate::{simulate_program_with_resolution, SimResolution};
+use crate::simulate::{simulate_program_with_lathe_context, SimResolution};
 use crate::units::Dimension;
 use crate::CompiledGcode;
 
@@ -27,9 +27,11 @@ use super::lexer::{
     decode_lathe_tool_word, decode_okuma_tool_word, parse_gcode_line_with_syntax, DialectSyntax,
 };
 use super::{
-    build_slot_map, finalize_report, fmt_modal, parse_setup_comment, parse_setup_key,
-    parse_step_comment, q_val, r3, resolve_tool_name_slot, GcodeProgramSummary,
-    GcodeVerificationReport, GcodeVerifyIssue, ARC_RAD_TOL_MM, POS_TOL_MM,
+    build_compare_summary, build_slot_map, count_plan_cutting_moves, finalize_report, fmt_modal,
+    is_cutting_move_kind, is_cutting_seg_kind, parse_setup_comment, parse_setup_key,
+    parse_step_comment, prepare_gcode_simulation, q_val, r3, resolve_tool_name_slot,
+    GcodeDivergence, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
+    ARC_RAD_TOL_MM, COMPARE_TOL_MM, MAX_COMPARE_DIVERGENCES, POS_TOL_MM,
 };
 
 #[derive(Debug, Clone)]
@@ -112,9 +114,12 @@ pub fn verify_lathe_gcode_with_options(
     let all_tool_names: Vec<String> = prog.tools.keys().cloned().collect();
 
     let mut all_issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut all_divergences: Vec<GcodeDivergence> = Vec::new();
     let mut prog_summaries: Vec<GcodeProgramSummary> = Vec::new();
     let mut replayed_setups: Vec<SetupMotion> = Vec::new();
     let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut setup_max_dev: HashMap<usize, f64> = HashMap::new();
+    let mut setup_eq_errors: HashMap<usize, usize> = HashMap::new();
     let mut total_replayed_moves = 0usize;
     let mut global_max_dev = 0.0f64;
 
@@ -124,7 +129,7 @@ pub fn verify_lathe_gcode_with_options(
             for s in &plan.setups {
                 setup_key_by_idx.insert(s.index, pkey.clone());
             }
-            let (summary, mut issues, mut setups) = replay_and_verify_lathe_program(
+            let (summary, mut issues, mut divs, mut setups) = replay_and_verify_lathe_program(
                 &pkey,
                 "lathe_combined",
                 nc_text,
@@ -137,8 +142,16 @@ pub fn verify_lathe_gcode_with_options(
             );
             total_replayed_moves += summary.replayed_moves;
             global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+            for s in &plan.setups {
+                setup_max_dev
+                    .entry(s.index)
+                    .and_modify(|v| *v = v.max(summary.max_deviation_mm))
+                    .or_insert(summary.max_deviation_mm);
+                *setup_eq_errors.entry(s.index).or_insert(0) += summary.equivalence_errors;
+            }
             prog_summaries.push(summary);
             all_issues.append(&mut issues);
+            all_divergences.append(&mut divs);
             replayed_setups.append(&mut setups);
         }
         CompiledGcode::Setups(map) => {
@@ -151,7 +164,7 @@ pub fn verify_lathe_gcode_with_options(
                     .filter(|s| s.index == setup_idx)
                     .cloned()
                     .collect();
-                let (summary, mut issues, mut setups) = replay_and_verify_lathe_program(
+                let (summary, mut issues, mut divs, mut setups) = replay_and_verify_lathe_program(
                     pkey,
                     "lathe_setup",
                     nc_text,
@@ -164,8 +177,14 @@ pub fn verify_lathe_gcode_with_options(
                 );
                 total_replayed_moves += summary.replayed_moves;
                 global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+                setup_max_dev
+                    .entry(setup_idx)
+                    .and_modify(|v| *v = v.max(summary.max_deviation_mm))
+                    .or_insert(summary.max_deviation_mm);
+                *setup_eq_errors.entry(setup_idx).or_insert(0) += summary.equivalence_errors;
                 prog_summaries.push(summary);
                 all_issues.append(&mut issues);
+                all_divergences.append(&mut divs);
                 replayed_setups.append(&mut setups);
             }
         }
@@ -184,7 +203,28 @@ pub fn verify_lathe_gcode_with_options(
     };
 
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
-        let sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
+        let mut sim = simulate_program_with_lathe_context(
+            prog,
+            &replayed_plan,
+            resolution,
+            Some(controller),
+            Some(opts),
+        );
+        prepare_gcode_simulation(&mut sim, &setup_key_by_idx);
+        let mut gc_cuts_by_key: HashMap<String, usize> = HashMap::new();
+        for s in &sim.setups {
+            let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
+            let pkey = setup_key_by_idx
+                .get(&s.setup_index)
+                .cloned()
+                .unwrap_or_else(|| "main".into());
+            *gc_cuts_by_key.entry(pkey).or_insert(0) += gc_cuts;
+        }
+        for ps in &mut prog_summaries {
+            if let Some(&cuts) = gc_cuts_by_key.get(&ps.program_key) {
+                ps.gcode_cutting_segments = cuts;
+            }
+        }
         for c in &sim.collisions {
             let pkey = setup_key_by_idx
                 .get(&c.setup_index)
@@ -214,6 +254,15 @@ pub fn verify_lathe_gcode_with_options(
         None
     };
 
+    let compare = Some(build_compare_summary(
+        plan,
+        gcode_sim.as_ref(),
+        &setup_key_by_idx,
+        &setup_max_dev,
+        &setup_eq_errors,
+        all_divergences,
+    ));
+
     finalize_report(
         controller,
         &prog.flavor,
@@ -221,6 +270,7 @@ pub fn verify_lathe_gcode_with_options(
         global_max_dev,
         prog_summaries,
         all_issues,
+        compare,
         gcode_sim,
     )
 }
@@ -260,8 +310,9 @@ fn replay_and_verify_lathe_program(
     slot_map: &HashMap<String, ToolSlot>,
     all_tool_names: &[String],
     opts: &LathePostOptions,
-) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<SetupMotion>) {
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, Vec<SetupMotion>) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut divergences: Vec<GcodeDivergence> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
 
     let machine_opt = crate::machines::resolve_machine(controller);
@@ -2304,7 +2355,13 @@ fn replay_and_verify_lathe_program(
                 }
             }
 
-            let arc_radius = if is_siemens { pl.cr.or(pl.r) } else { pl.r };
+            let arc_radius = (if is_siemens { pl.cr.or(pl.r) } else { pl.r }).or_else(|| {
+                if pl.i.is_some() || pl.k.is_some() {
+                    Some(pl.i.unwrap_or(0.0).hypot(pl.k.unwrap_or(0.0)))
+                } else {
+                    None
+                }
+            });
             if mode == 2 || mode == 3 {
                 if let Some(rv) = arc_radius {
                     let dr = (next_dia - cur_dia) * 0.5;
@@ -2567,6 +2624,7 @@ fn replay_and_verify_lathe_program(
             &expected_events,
             &events,
             &mut issues,
+            &mut divergences,
         );
     }
     let equivalence_errors = issues[eq_start..]
@@ -2574,9 +2632,21 @@ fn replay_and_verify_lathe_program(
         .filter(|i| i.severity == Severity::Error)
         .count();
 
+    let plan_cutting_segments: usize = expected_setups.iter().map(count_plan_cutting_moves).sum();
+    let gcode_cutting_segments: usize = moves_by_setup
+        .values()
+        .flat_map(|v| v.iter())
+        .filter(|m| is_cutting_move_kind(&m.kind))
+        .count();
+
     let summary = GcodeProgramSummary {
         program_key: program_key.to_string(),
         kind: prog_kind.into(),
+        setup_index: if expected_setups.len() == 1 {
+            Some(first_setup_idx)
+        } else {
+            None
+        },
         ok: modal_errors == 0 && equivalence_errors == 0,
         total_lines: lines.len(),
         replayed_moves: events.len(),
@@ -2585,11 +2655,19 @@ fn replay_and_verify_lathe_program(
         sim_collisions: 0,
         part_gouges: 0,
         max_deviation_mm: r3(max_dev),
+        plan_cutting_segments,
+        gcode_cutting_segments,
+        matched: equivalence_errors == 0 && max_dev <= COMPARE_TOL_MM && divergences.is_empty(),
     };
 
     let mut out_setups = Vec::new();
     for exp in expected_setups {
-        let mvs = moves_by_setup.remove(&exp.index).unwrap_or_default();
+        let mut mvs = moves_by_setup.remove(&exp.index).unwrap_or_default();
+        for mv in &mut mvs {
+            if mv.gcode_line.is_none() && mv.source_line > 0 {
+                mv.gcode_line = Some(mv.source_line);
+            }
+        }
         out_setups.push(SetupMotion {
             index: exp.index,
             title: exp.title.clone(),
@@ -2606,7 +2684,12 @@ fn replay_and_verify_lathe_program(
             moves: mvs,
         });
     }
-    for (idx, mvs) in moves_by_setup {
+    for (idx, mut mvs) in moves_by_setup {
+        for mv in &mut mvs {
+            if mv.gcode_line.is_none() && mv.source_line > 0 {
+                mv.gcode_line = Some(mv.source_line);
+            }
+        }
         out_setups.push(SetupMotion {
             index: idx,
             title: format!("Setup {idx}"),
@@ -2624,7 +2707,7 @@ fn replay_and_verify_lathe_program(
         });
     }
 
-    (summary, issues, out_setups)
+    (summary, issues, divergences, out_setups)
 }
 
 fn spindle_stopped_msg(op_label: &str, stopped_by_hpc: Option<i32>) -> String {
@@ -3036,6 +3119,7 @@ fn compare_lathe_events(
     expected: &[LatheReplayEvent],
     actual: &[LatheReplayEvent],
     issues: &mut Vec<GcodeVerifyIssue>,
+    divergences: &mut Vec<GcodeDivergence>,
 ) -> f64 {
     let mut max_dev = 0.0f64;
     let n = expected.len().min(actual.len());
@@ -3074,6 +3158,16 @@ fn compare_lathe_events(
             ) => {
                 let d = ((ed - ad).powi(2) + (ez - az).powi(2)).sqrt();
                 max_dev = max_dev.max(d);
+                if d > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ad * 0.5), 0.0, r3(*az)],
+                        deviation_mm: r3(d),
+                        reason: format!("Lathe rapid endpoint diverged by {:.3}mm", d),
+                    });
+                }
                 if d > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
@@ -3121,6 +3215,16 @@ fn compare_lathe_events(
                 }
                 let d = ((ed - ad).powi(2) + (ez - az).powi(2)).sqrt();
                 max_dev = max_dev.max(d);
+                if d > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ad * 0.5), 0.0, r3(*az)],
+                        deviation_mm: r3(d),
+                        reason: format!("Lathe linear endpoint diverged by {:.3}mm", d),
+                    });
+                }
                 if d > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
@@ -3167,6 +3271,20 @@ fn compare_lathe_events(
                     }
                 }
                 if ecw != acw {
+                    if divergences.len() < MAX_COMPARE_DIVERGENCES {
+                        divergences.push(GcodeDivergence {
+                            setup_index: setup_idx,
+                            program_key: program_key.into(),
+                            gcode_line: *gc_ln,
+                            position_xyz: [r3(*ad * 0.5), 0.0, r3(*az)],
+                            deviation_mm: r3(((ed - ad).powi(2) + (ez - az).powi(2)).sqrt()),
+                            reason: format!(
+                                "Lathe arc direction mismatch: {} vs expected {}",
+                                if *acw { "G02" } else { "G03" },
+                                if *ecw { "G02" } else { "G03" }
+                            ),
+                        });
+                    }
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC04".into(),
@@ -3190,6 +3308,16 @@ fn compare_lathe_events(
                     _ => 0.0,
                 };
                 max_dev = max_dev.max(d).max(dr);
+                if d.max(dr) > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ad * 0.5), 0.0, r3(*az)],
+                        deviation_mm: r3(d.max(dr)),
+                        reason: format!("Lathe arc diverged by {:.3}mm", d.max(dr)),
+                    });
+                }
                 if d > POS_TOL_MM || dr > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {

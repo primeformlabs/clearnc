@@ -287,6 +287,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this._lastDiagnostics = [];
     this._lastGouges = [];
     this.selectedTrace = null; // TraceEntry or { setup_index, step_index, source_line, ... }
+    this._activeSimGcodeLine = null; // { setupIndex, programKey, line }
+    this._lastActiveGcodeRowEl = null;
+    this._renderedGcodeProgramKey = null;
+    this._gcodeUserScrollUntil = 0;
+    this._lastGcodeAutoScrollTs = 0;
     this.programCtx = extractProgramContext('');
     this._debounceTimer = null;
     this._typingDebounceMs = 500;
@@ -733,6 +738,9 @@ export class ClearNCStudioElement extends HTMLElement {
       this._updateCertificationBadge();
       this._selectedGcodeSetup = null;
       this.selectedTrace = null;
+      this._activeSimGcodeLine = null;
+      this._lastActiveGcodeRowEl = null;
+      this._renderedGcodeProgramKey = null;
       this._pendingVisualizerJump = null;
       this._lastGouges = [];
       this.editor?.setHighlightRange(null);
@@ -1220,6 +1228,12 @@ export class ClearNCStudioElement extends HTMLElement {
     this.setupSwitcherEl = q('[data-el="setup-switcher"]');
     this.gcVerifyBannerEl = q('[data-el="gc-verify-banner"]');
     this.gcodeViewerEl = q('[data-el="gcode-viewer"]');
+    const noteManualGcodeScroll = () => {
+      this._gcodeUserScrollUntil = performance.now() + 2500;
+    };
+    this.gcodeViewerEl?.addEventListener('wheel', noteManualGcodeScroll, { passive: true });
+    this.gcodeViewerEl?.addEventListener('pointerdown', noteManualGcodeScroll, { passive: true });
+    this.gcodeViewerEl?.addEventListener('touchstart', noteManualGcodeScroll, { passive: true });
     this.traceBannerEl = q('[data-el="trace-banner"]');
     this.traceBannerTextEl = q('[data-el="trace-banner-text"]');
     this.diagListEl = q('[data-el="diag-list"]');
@@ -1864,12 +1878,20 @@ export class ClearNCStudioElement extends HTMLElement {
           this._renderStepSummaryBanner();
         }
       },
-      onStepActive: ({ setup_index, step_index, source_line }) => {
+      onStepActive: ({ setup_index, step_index, source_line, gcode_line, program_key }) => {
         // 3-way sync: playback highlights active ClearNC step & compiled G-code range
         const entries = this.lastCompile?.source_map?.entries || [];
-        const trace = entries.find(
+        let trace = entries.find(
           (e) => e.setup_index === setup_index && e.step_index === step_index
         );
+        if (!trace && gcode_line > 0) {
+          trace = entries.find(
+            (e) =>
+              e.setup_index === setup_index &&
+              gcode_line >= e.gcode_start_line &&
+              gcode_line <= e.gcode_end_line
+          );
+        }
         this.selectedTrace = trace || {
           setup_index,
           step_index,
@@ -1877,16 +1899,25 @@ export class ClearNCStudioElement extends HTMLElement {
           gcode_start_line: null,
           gcode_end_line: null,
         };
-        const range = this._findClearNCStepRange(setup_index, step_index, source_line);
+        const effSourceLine = source_line || trace?.source_line || null;
+        const range = this._findClearNCStepRange(setup_index, step_index, effSourceLine);
         this.editor.setHighlightRange(range);
         if (this.lastCompile?.gcode && typeof this.lastCompile.gcode === 'object') {
-          const sk = `setup_${setup_index}`;
+          const sk = program_key || `setup_${setup_index}`;
           if (Object.prototype.hasOwnProperty.call(this.lastCompile.gcode, sk)) {
             this._selectedGcodeSetup = sk;
           }
         }
         this._renderOrMarkDirty('timeline');
         this._renderOrMarkDirty('gcode');
+      },
+      onGcodeLineActive: ({ setup_index, program_key, gcode_line, playing, jump }) => {
+        this._onSimGcodeLineActive({ setup_index, program_key, gcode_line, playing, jump });
+      },
+      onDivergenceClick: (div) => {
+        if (div?.gcode_line > 0) {
+          this._jumpToGcodeIssue(div.program_key || `setup_${div.setup_index || 1}`, div.gcode_line);
+        }
       },
       onCollisionClick: (collision) => {
         if (collision?.source_line > 0) {
@@ -2870,9 +2901,14 @@ export class ClearNCStudioElement extends HTMLElement {
     this._dirtyPanels[tabName] = false;
     if (tabName === 'visualize') {
       if (this.visualizer) {
+        const gv = this.lastCompile?.gcode_verification || null;
         this.visualizer.setSimulation(this.lastSimulation, {
           gouges: this._lastGouges,
           diagnostics: this._lastDiagnostics,
+          gcodeSimulation: gv?.gcode_simulation || null,
+          gcodeCompare: gv?.compare || null,
+          gcodeVerification: gv,
+          gcodeText: this.lastCompile?.gcode || null,
         });
         if (this._pendingVisualizerJump) {
           const pending = this._pendingVisualizerJump;
@@ -3001,8 +3037,21 @@ export class ClearNCStudioElement extends HTMLElement {
     this.shadowRoot.querySelectorAll('.tab-pane').forEach((p) => {
       p.classList.toggle('active', p.dataset.pane === tabName);
     });
+    if (tabName === 'gcode' && this._activeSimGcodeLine?.line > 0) {
+      const gc = this.lastCompile?.gcode;
+      const pk = this._activeSimGcodeLine.programKey;
+      if (gc && typeof gc === 'object' && pk && Object.prototype.hasOwnProperty.call(gc, pk) && this._selectedGcodeSetup !== pk) {
+        this._selectedGcodeSetup = pk;
+        this._markPanelDirty('gcode');
+      }
+    }
     if (this._isRightPaneVisible()) {
       this._flushPanel(tabName);
+    }
+    if (tabName === 'gcode' && this._activeSimGcodeLine?.line > 0) {
+      requestAnimationFrame(() => {
+        this._syncActiveGcodeLineHighlight({ scroll: true, playing: false, forceScroll: true });
+      });
     }
     if (tabName === 'visualize' && this.visualizer) {
       requestAnimationFrame(() => this.visualizer.resize());
@@ -3555,6 +3604,8 @@ export class ClearNCStudioElement extends HTMLElement {
         : this.online
           ? '<div class="empty-state">Fix compile-time safety diagnostics to generate verified G-code.</div>'
           : '<div class="empty-state">Start <code>clearnc serve</code> to compile live G-code. Syntax highlighting &amp; Tab-Tab-Tab editing work offline.</div>';
+      this._lastActiveGcodeRowEl = null;
+      this._renderedGcodeProgramKey = null;
       return;
     }
     if (this.downloadGcodeBtnEl) this.downloadGcodeBtnEl.disabled = false;
@@ -3622,6 +3673,14 @@ export class ClearNCStudioElement extends HTMLElement {
     }
 
     const activeProgKey = this._getActiveGcodeProgramKey();
+    this._renderedGcodeProgramKey = activeProgKey;
+    const activeSimLine =
+      this._activeSimGcodeLine &&
+      this._activeSimGcodeLine.line > 0 &&
+      (this._activeSimGcodeLine.programKey === activeProgKey ||
+        (activeProgKey === 'main' && (!this._activeSimGcodeLine.programKey || this._activeSimGcodeLine.programKey === 'main' || this._activeSimGcodeLine.programKey === 'setup_1')))
+        ? this._activeSimGcodeLine.line
+        : null;
     const issuesByLine = new Map();
     for (const iss of gv?.issues || []) {
       if (iss.program_key === activeProgKey && iss.gcode_line > 0) {
@@ -3677,12 +3736,14 @@ export class ClearNCStudioElement extends HTMLElement {
         const isTraced = tracedSpans.some(
           (s) => ln >= s.gcode_start_line && ln <= s.gcode_end_line
         );
+        const isSimActive = activeSimLine === ln;
         const lineIssues = issuesByLine.get(ln) || [];
         const hasErr = lineIssues.some((x) => x.severity === 'error');
         const hasWarn = !hasErr && lineIssues.length > 0;
         const cls = [
           'gcode-row',
           isTraced ? 'is-traced' : '',
+          isSimActive ? 'is-sim-active' : '',
           hasErr ? 'is-gc-error' : '',
           hasWarn ? 'is-gc-warn' : '',
         ]
@@ -3701,13 +3762,125 @@ export class ClearNCStudioElement extends HTMLElement {
         this._traceFromGcodeLine(ln);
       });
     });
+    this._lastActiveGcodeRowEl =
+      this.gcodeViewerEl.querySelector('.gcode-row.is-sim-active') || null;
+  }
+
+  _onSimGcodeLineActive({ setup_index, program_key, gcode_line, playing = false, jump = false }) {
+    if (jump && gcode_line > 0) {
+      const targetKey = program_key || `setup_${setup_index || 1}`;
+      this._activeSimGcodeLine = {
+        setupIndex: setup_index,
+        programKey: targetKey,
+        line: gcode_line,
+      };
+      const gc = this.lastCompile?.gcode;
+      if (gc && typeof gc === 'object' && targetKey) {
+        if (Object.prototype.hasOwnProperty.call(gc, targetKey)) {
+          this._selectedGcodeSetup = targetKey;
+        } else {
+          const keys = Object.keys(gc);
+          const ciMatch = keys.find((k) => k.toLowerCase() === String(targetKey).toLowerCase());
+          if (ciMatch) this._selectedGcodeSetup = ciMatch;
+        }
+      }
+      if (this._layout === 'code') {
+        this._layout = 'both';
+        this._applyLayout({ save: true });
+      }
+      this._markPanelDirty('gcode');
+      this._switchTab('gcode');
+      return;
+    }
+
+    this._activeSimGcodeLine =
+      gcode_line > 0
+        ? {
+            setupIndex: setup_index,
+            programKey: program_key || `setup_${setup_index || 1}`,
+            line: gcode_line,
+          }
+        : null;
+
+    const gc = this.lastCompile?.gcode;
+    if (
+      this._activeSimGcodeLine &&
+      gc &&
+      typeof gc === 'object' &&
+      this._activeSimGcodeLine.programKey &&
+      Object.prototype.hasOwnProperty.call(gc, this._activeSimGcodeLine.programKey) &&
+      this._selectedGcodeSetup !== this._activeSimGcodeLine.programKey
+    ) {
+      this._selectedGcodeSetup = this._activeSimGcodeLine.programKey;
+      this._markPanelDirty('gcode');
+    }
+
+    const gcodeVisible = this._isRightPaneVisible() && this._activeTab === 'gcode';
+    if (gcodeVisible) {
+      if (this._dirtyPanels.gcode || this._renderedGcodeProgramKey !== this._getActiveGcodeProgramKey()) {
+        this._renderGcode();
+      }
+      this._syncActiveGcodeLineHighlight({ scroll: true, playing });
+    } else if (this._renderedGcodeProgramKey === this._getActiveGcodeProgramKey()) {
+      // Fast O(1) class swap on already-rendered DOM rows so switching tabs is instantaneous
+      this._syncActiveGcodeLineHighlight({ scroll: false, playing });
+    }
+  }
+
+  _syncActiveGcodeLineHighlight({ scroll = false, playing = false, forceScroll = false } = {}) {
+    if (!this.gcodeViewerEl) return;
+    if (this._lastActiveGcodeRowEl) {
+      this._lastActiveGcodeRowEl.classList.remove('is-sim-active');
+      this._lastActiveGcodeRowEl = null;
+    }
+    const active = this._activeSimGcodeLine;
+    if (!active || !active.line) return;
+    const activeProgKey = this._getActiveGcodeProgramKey();
+    const matchesProg =
+      active.programKey === activeProgKey ||
+      (activeProgKey === 'main' && (!active.programKey || active.programKey === 'main' || active.programKey === 'setup_1'));
+    if (!matchesProg) return;
+
+    const row = this.gcodeViewerEl.querySelector(`[data-gc-line="${active.line}"]`);
+    if (!row) return;
+    row.classList.add('is-sim-active');
+    this._lastActiveGcodeRowEl = row;
+
+    if (!scroll || !this._isRightPaneVisible() || this._activeTab !== 'gcode') return;
+    const now = performance.now();
+    if (!forceScroll && now < this._gcodeUserScrollUntil) return;
+    const minGap = playing ? 180 : 60;
+    if (!forceScroll && now - this._lastGcodeAutoScrollTs < minGap) return;
+
+    const box = this.gcodeViewerEl;
+    const boxRect = box.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const margin = Math.min(36, boxRect.height * 0.18);
+    const inView =
+      rowRect.top >= boxRect.top + margin &&
+      rowRect.bottom <= boxRect.bottom - margin;
+    if (!inView || forceScroll) {
+      this._lastGcodeAutoScrollTs = now;
+      const dist = Math.abs(
+        (rowRect.top + rowRect.height * 0.5) - (boxRect.top + boxRect.height * 0.5)
+      );
+      row.scrollIntoView({
+        block: 'center',
+        behavior: (forceScroll || playing || dist > 1200) ? 'auto' : 'smooth',
+      });
+    }
   }
 
   _scrollGcodeToLine(lineNum, { flash = false } = {}) {
     if (!lineNum) return;
     const row = this.gcodeViewerEl.querySelector(`[data-gc-line="${lineNum}"]`);
     if (row) {
-      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const boxRect = this.gcodeViewerEl.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const dist = Math.abs(
+        (rowRect.top + rowRect.height * 0.5) - (boxRect.top + boxRect.height * 0.5)
+      );
+      row.scrollIntoView({ block: 'center', behavior: dist > 1200 ? 'auto' : 'smooth' });
       if (flash) {
         row.classList.remove('is-cert-jump');
         void row.offsetWidth;

@@ -15,8 +15,11 @@ use super::lexer::{
     has_g_code, parse_cycle800_args, parse_okuma_oo88_args, parse_word_map_5x, siemens_call_args,
 };
 use super::{
-    build_pocket_map, eval_machine_range, fmt_modal, parse_setup_key, validate_mill_arc,
-    GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue, POS_TOL_MM,
+    build_compare_summary, build_pocket_map, count_plan_cutting_moves, eval_machine_range,
+    fmt_modal, is_cutting_move_kind, is_cutting_seg_kind, parse_raw_step_comment, parse_setup_key,
+    prepare_gcode_simulation, r3, validate_mill_arc, GcodeDivergence, GcodeProgramSummary,
+    GcodeVerificationReport, GcodeVerifyIssue, COMPARE_TOL_MM, MAX_COMPARE_DIVERGENCES,
+    POS_TOL_MM,
 };
 
 pub fn verify_mill5_gcode(
@@ -83,13 +86,18 @@ pub fn verify_mill5_gcode(
     };
 
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut all_divergences: Vec<GcodeDivergence> = Vec::new();
     let mut programs: Vec<GcodeProgramSummary> = Vec::new();
     let mut replayed_setups: Vec<SetupMotion> = Vec::new();
+    let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut setup_max_dev: HashMap<usize, f64> = HashMap::new();
+    let mut setup_eq_errors: HashMap<usize, usize> = HashMap::new();
     let mut total_replayed_moves = 0usize;
     let mut global_max_dev = 0.0f64;
 
     for (prog_key, nc_text) in &nc_map {
         let setup_idx = parse_setup_key(prog_key).unwrap_or(1);
+        setup_key_by_idx.insert(setup_idx, prog_key.clone());
         let setup_plan = plan.setups.iter().find(|s| s.index == setup_idx);
         let exp_setup = prog.setups.get(setup_idx.saturating_sub(1));
         let retract_z = exp_setup
@@ -133,6 +141,8 @@ pub fn verify_mill5_gcode(
         let mut cur_axis = [0.0, 0.0, 1.0];
         let mut cur_feed = 600.0;
         let mut saw_m30 = false;
+        let mut cur_step_index = 1usize;
+        let mut cur_step_title = prog_key.clone();
 
         let to_global = |twp_on: bool,
                          orig: [f64; 3],
@@ -205,6 +215,10 @@ pub fn verify_mill5_gcode(
         for (i_ln, raw_line) in raw_lines.iter().enumerate() {
             let ln = i_ln + 1;
             let trim = raw_line.trim();
+            if let Some((si, st)) = parse_raw_step_comment(trim) {
+                cur_step_index = si;
+                cur_step_title = st;
+            }
             if trim.is_empty()
                 || trim == "%"
                 || trim.starts_with('$')
@@ -507,8 +521,8 @@ pub fn verify_mill5_gcode(
                             }),
                             source_line: ln,
                             setup_title: prog_key.clone(),
-                            step_index: 1,
-                            step_title: prog_key.clone(),
+                            step_index: cur_step_index,
+                            step_title: cur_step_title.clone(),
                             ..Default::default()
                         });
                     } else {
@@ -570,8 +584,8 @@ pub fn verify_mill5_gcode(
                         tool_name: active_tool.clone(),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                     let has_motion = words.contains_key(&'X')
@@ -592,8 +606,8 @@ pub fn verify_mill5_gcode(
                             tool_name: active_tool.clone(),
                             source_line: ln,
                             setup_title: prog_key.clone(),
-                            step_index: 1,
-                            step_title: prog_key.clone(),
+                            step_index: cur_step_index,
+                            step_title: cur_step_title.clone(),
                             ..Default::default()
                         });
                     }
@@ -818,8 +832,8 @@ pub fn verify_mill5_gcode(
                         tool_name: Some(tname),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                 }
@@ -1000,8 +1014,8 @@ pub fn verify_mill5_gcode(
                     }),
                     source_line: ln,
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     ..Default::default()
                 });
                 continue;
@@ -1017,8 +1031,8 @@ pub fn verify_mill5_gcode(
                         kind: "work_plane_off".into(),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                 }
@@ -1090,8 +1104,8 @@ pub fn verify_mill5_gcode(
                     }),
                     source_line: ln,
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     ..Default::default()
                 });
                 continue;
@@ -1106,8 +1120,8 @@ pub fn verify_mill5_gcode(
                     kind: "work_plane_off".into(),
                     source_line: ln,
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     ..Default::default()
                 });
                 continue;
@@ -1175,8 +1189,8 @@ pub fn verify_mill5_gcode(
                         }),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                 } else {
@@ -1189,8 +1203,8 @@ pub fn verify_mill5_gcode(
                         kind: "work_plane_off".into(),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                 }
@@ -1284,8 +1298,8 @@ pub fn verify_mill5_gcode(
                     tool_name: active_tool.clone(),
                     source_line: ln,
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     ..Default::default()
                 });
                 let has_motion = words.contains_key(&'X')
@@ -1353,8 +1367,8 @@ pub fn verify_mill5_gcode(
                     tool_name: active_tool.clone(),
                     source_line: ln,
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     ..Default::default()
                 });
                 continue;
@@ -1370,8 +1384,8 @@ pub fn verify_mill5_gcode(
                         tool_name: active_tool.clone(),
                         source_line: ln,
                         setup_title: prog_key.clone(),
-                        step_index: 1,
-                        step_title: prog_key.clone(),
+                        step_index: cur_step_index,
+                        step_title: cur_step_title.clone(),
                         ..Default::default()
                     });
                 }
@@ -1607,8 +1621,8 @@ pub fn verify_mill5_gcode(
                     tool_name: active_tool.clone(),
                     meta: serde_json::Value::Object(meta),
                     setup_title: prog_key.clone(),
-                    step_index: 1,
-                    step_title: prog_key.clone(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
                     op_kind: kind.to_string(),
                     source_line: ln,
                     ..Default::default()
@@ -1845,10 +1859,33 @@ pub fn verify_mill5_gcode(
                 if issues.len() > before_issues {
                     modal_errors += issues.len() - before_issues;
                 }
-                let ii = *words.get(&'I').unwrap_or(&0.0);
-                let jj = *words.get(&'J').unwrap_or(&0.0);
-                let gc = to_global(twp_active, twp_origin, twp_basis, [cur_local[0] + ii, cur_local[1] + jj, nz]);
-                meta.insert("arc_center".into(), json!(gc));
+                let gc_local = if words.contains_key(&'I') || words.contains_key(&'J') {
+                    let ii = *words.get(&'I').unwrap_or(&0.0);
+                    let jj = *words.get(&'J').unwrap_or(&0.0);
+                    Some([cur_local[0] + ii, cur_local[1] + jj, cur_local[2]])
+                } else if let Some(&r_raw) = words.get(&'R') {
+                    let dx = nx - cur_local[0];
+                    let dy = ny - cur_local[1];
+                    let chord = dx.hypot(dy);
+                    if chord > 1e-5 {
+                        let r_eff = r_raw.abs().max(chord * 0.5);
+                        let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt();
+                        let cw = motion_mode == 2;
+                        let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0);
+                        let sign = if left_c { 1.0 } else { -1.0 };
+                        let cx_a = 0.5 * (cur_local[0] + nx) - sign * (dy / chord) * h;
+                        let cy_a = 0.5 * (cur_local[1] + ny) + sign * (dx / chord) * h;
+                        Some([cx_a, cy_a, cur_local[2]])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(lc) = gc_local {
+                    let gc = to_global(twp_active, twp_origin, twp_basis, lc);
+                    meta.insert("arc_center".into(), json!(gc));
+                }
                 meta.insert("plane_u".into(), json!(twp_basis.0));
                 meta.insert("plane_v".into(), json!(twp_basis.1));
                 meta.insert("plane_w".into(), json!(twp_basis.2));
@@ -1871,8 +1908,8 @@ pub fn verify_mill5_gcode(
                 tool_name: active_tool.clone(),
                 meta: serde_json::Value::Object(meta),
                 setup_title: prog_key.clone(),
-                step_index: 1,
-                step_title: prog_key.clone(),
+                step_index: cur_step_index,
+                step_title: cur_step_title.clone(),
                 op_kind: kind.to_string(),
                 source_line: ln,
                 ..Default::default()
@@ -2027,6 +2064,16 @@ pub fn verify_mill5_gcode(
                 }
                 let d = ((ep[0] - ap[0]).powi(2) + (ep[1] - ap[1]).powi(2) + (ep[2] - ap[2]).powi(2)).sqrt();
                 prog_max_dev = prog_max_dev.max(d);
+                if d > COMPARE_TOL_MM && all_divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    all_divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: prog_key.clone(),
+                        gcode_line: gc_ln,
+                        position_xyz: [r3(ap[0]), r3(ap[1]), r3(ap[2])],
+                        deviation_mm: r3(d),
+                        reason: format!("5-axis endpoint diverged by {:.3}mm", d),
+                    });
+                }
                 if d > POS_TOL_MM && reported < 5 {
                     reported += 1;
                     eq_errors += 1;
@@ -2067,9 +2114,24 @@ pub fn verify_mill5_gcode(
             }
         }
 
+        for mv in &mut sim_moves {
+            if mv.gcode_line.is_none() && mv.source_line > 0 {
+                mv.gcode_line = Some(mv.source_line);
+            }
+        }
         let replayed_count = sim_moves.len();
+        let plan_cutting_segments = setup_plan.map(count_plan_cutting_moves).unwrap_or(0);
+        let gcode_cutting_segments = sim_moves
+            .iter()
+            .filter(|m| is_cutting_move_kind(&m.kind))
+            .count();
         total_replayed_moves += replayed_count;
         global_max_dev = global_max_dev.max(prog_max_dev);
+        setup_max_dev
+            .entry(setup_idx)
+            .and_modify(|v| *v = v.max(prog_max_dev))
+            .or_insert(prog_max_dev);
+        *setup_eq_errors.entry(setup_idx).or_insert(0) += eq_errors;
 
         replayed_setups.push(SetupMotion {
             index: setup_idx,
@@ -2084,9 +2146,11 @@ pub fn verify_mill5_gcode(
             moves: sim_moves,
         });
 
+        let setup_has_divs = all_divergences.iter().any(|d| d.setup_index == setup_idx);
         programs.push(GcodeProgramSummary {
             program_key: prog_key.clone(),
             kind: "mill_5axis".into(),
+            setup_index: Some(setup_idx),
             ok: modal_errors == 0 && eq_errors == 0,
             total_lines: raw_lines.len(),
             replayed_moves: replayed_count,
@@ -2095,6 +2159,9 @@ pub fn verify_mill5_gcode(
             sim_collisions: 0,
             part_gouges: 0,
             max_deviation_mm: (prog_max_dev * 10000.0).round() / 10000.0,
+            plan_cutting_segments,
+            gcode_cutting_segments,
+            matched: eq_errors == 0 && prog_max_dev <= COMPARE_TOL_MM && !setup_has_divs,
         });
     }
 
@@ -2108,7 +2175,18 @@ pub fn verify_mill5_gcode(
         tool_declared_slots: plan.tool_declared_slots.clone(),
         setups: replayed_setups,
     };
-    let gc_sim = simulate_program_with_resolution(prog, &replay_plan, resolution);
+    let mut gc_sim = simulate_program_with_resolution(prog, &replay_plan, resolution);
+    prepare_gcode_simulation(&mut gc_sim, &setup_key_by_idx);
+    for s in &gc_sim.setups {
+        let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
+        let pk = setup_key_by_idx
+            .get(&s.setup_index)
+            .cloned()
+            .unwrap_or_else(|| format!("setup_{}", s.setup_index));
+        if let Some(ps) = programs.iter_mut().find(|p| p.program_key == pk) {
+            ps.gcode_cutting_segments = gc_cuts;
+        }
+    }
     let mut sim_collisions_total = 0usize;
     for col in &gc_sim.collisions {
         sim_collisions_total += 1;
@@ -2130,6 +2208,15 @@ pub fn verify_mill5_gcode(
         });
     }
 
+    let compare = Some(build_compare_summary(
+        plan,
+        Some(&gc_sim),
+        &setup_key_by_idx,
+        &setup_max_dev,
+        &setup_eq_errors,
+        all_divergences,
+    ));
+
     let error_count = issues.iter().filter(|i| i.severity == Severity::Error).count();
     let warning_count = issues.iter().filter(|i| i.severity == Severity::Warning).count();
 
@@ -2147,6 +2234,7 @@ pub fn verify_mill5_gcode(
         programs,
         issues,
         gouges: Vec::new(),
+        compare,
         gcode_simulation: Some(gc_sim),
     }
 }

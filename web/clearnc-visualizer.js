@@ -1701,8 +1701,20 @@ export class ClearNCVisualizer {
     this.onResolutionChange = options.onResolutionChange || (() => {});
     this.onStepDeviationChange = options.onStepDeviationChange || (() => {});
     this.onOrientPart = options.onOrientPart || null;
+    this.onGcodeLineActive = options.onGcodeLineActive || (() => {});
+    this.onDivergenceClick = options.onDivergenceClick || (() => {});
 
     this.simulation = null;
+    this.planSimulation = null;
+    this.gcodeSimulation = null;
+    this.gcodeCompare = null;
+    this.gcodeVerification = null;
+    this.gcodeTextMap = null;
+    this._gcodeLinesCache = new Map();
+    this.simSource = 'plan'; // 'plan' | 'gcode' | 'compare'
+    this.focusedDivergence = null;
+    this._lastNotifiedGcodeKey = null;
+    this._activeHudGcodeMeta = null;
     this.gouges = [];
     this.focusedGouge = null;
     this.diagnostics = [];
@@ -1771,6 +1783,7 @@ export class ClearNCVisualizer {
     this._dragLastY = 0;
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
+    this._hitDivergenceBoxes = [];
     this._hitDiagBoxes = [];
     this._hitProfilePolys = [];
 
@@ -1819,6 +1832,13 @@ export class ClearNCVisualizer {
       <div class="viz-root">
         <div class="viz-topbar">
           <div class="viz-topbar-group" data-el="viz-setups"></div>
+          <div class="viz-topbar-group">
+            <div class="viz-seg viz-source-seg" data-el="sim-source" role="group" aria-label="Simulation Source" style="display:none;">
+              <button type="button" class="viz-btn active" data-sim-source="plan" title="ClearNC motion-plan simulation">Plan</button>
+              <button type="button" class="viz-btn" data-sim-source="gcode" title="Actual replayed Machine G-Code simulation">G-Code</button>
+              <button type="button" class="viz-btn" data-sim-source="compare" title="Overlay Machine G-Code toolpaths over ClearNC Plan with equivalence check">Compare</button>
+            </div>
+          </div>
           <div class="viz-topbar-group" data-el="viz-cameras">
             <button type="button" class="viz-btn" data-cam="iso" title="Isometric 3D view">Iso</button>
             <button type="button" class="viz-btn" data-cam="top" title="Top-down XY view">Top</button>
@@ -1863,12 +1883,16 @@ export class ClearNCVisualizer {
           <canvas class="viz-webgl"></canvas>
           <canvas class="viz-canvas"></canvas>
 
-          <div class="viz-hud viz-hud-tl" data-el="hud-tl">
-            <div class="viz-hud-step" data-el="hud-step">No simulation loaded</div>
-            <div class="viz-hud-sub" data-el="hud-sub">Compile a ClearNC program to preview stock &amp; toolpath</div>
-            <div class="viz-hud-coords" data-el="hud-coords"></div>
-            <div class="viz-hud-rotary" data-el="hud-rotary" style="display:none;"></div>
-            <div class="viz-hud-tailstock" data-el="hud-tailstock" style="display:none;"></div>
+          <div class="viz-hud-tl-stack">
+            <div class="viz-hud viz-hud-tl" data-el="hud-tl">
+              <div class="viz-hud-step" data-el="hud-step">No simulation loaded</div>
+              <div class="viz-hud-sub" data-el="hud-sub">Compile a ClearNC program to preview stock &amp; toolpath</div>
+              <div class="viz-hud-coords" data-el="hud-coords"></div>
+              <button type="button" class="viz-hud-gcode" data-el="hud-gcode" style="display:none;" title="Click to jump to this executing NC block in G-Code output"></button>
+              <div class="viz-hud-rotary" data-el="hud-rotary" style="display:none;"></div>
+              <div class="viz-hud-tailstock" data-el="hud-tailstock" style="display:none;"></div>
+            </div>
+            <button type="button" class="viz-compare-badge" data-el="compare-badge" style="display:none;"></button>
           </div>
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
@@ -1907,7 +1931,10 @@ export class ClearNCVisualizer {
           <div class="viz-profile-legend" data-el="profile-legend" style="display:none;"></div>
 
           <div class="viz-hud viz-hud-bl">
-            <span class="viz-leg"><i style="background:#22c55e"></i>Cut</span>
+            <span class="viz-leg" data-leg="cut"><i style="background:#22c55e"></i>Cut</span>
+            <span class="viz-leg" data-leg="cmp-plan" style="display:none;"><i style="background:rgba(134, 239, 172, 0.65)"></i>Plan</span>
+            <span class="viz-leg" data-leg="cmp-gcode" style="display:none;"><i style="background:#06b6d4"></i>G-Code</span>
+            <span class="viz-leg" data-leg="cmp-div" style="display:none;"><i style="background:#f97316"></i>Divergence</span>
             <span class="viz-leg"><i style="background:#f59e0b"></i>Rapid</span>
             <span class="viz-leg"><i style="background:#38bdf8"></i>Cycle</span>
             <span class="viz-leg" data-leg="probe"><i style="background:#e879f9"></i>Probe</span>
@@ -1946,6 +1973,7 @@ export class ClearNCVisualizer {
 
     const q = (s) => this.hostEl.querySelector(s);
     this.setupsEl = q('[data-el="viz-setups"]');
+    this.simSourceEl = q('[data-el="sim-source"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
     this.renderModeEl = q('[data-el="render-mode"]');
     this.orientPartBtnEl = q('[data-el="orient-part-btn"]');
@@ -1959,6 +1987,8 @@ export class ClearNCVisualizer {
     this.hudStepEl = q('[data-el="hud-step"]');
     this.hudSubEl = q('[data-el="hud-sub"]');
     this.hudCoordsEl = q('[data-el="hud-coords"]');
+    this.hudGcodeEl = q('[data-el="hud-gcode"]');
+    this.compareBadgeEl = q('[data-el="compare-badge"]');
     this.hudRotaryEl = q('[data-el="hud-rotary"]');
     this.hudTailstockEl = q('[data-el="hud-tailstock"]');
     this.hudHintEl = q('[data-el="hud-hint"]');
@@ -2087,6 +2117,39 @@ export class ClearNCVisualizer {
 
     this.speedEl.addEventListener('change', () => {
       this.speed = Number(this.speedEl.value) || 1;
+    });
+
+    this.simSourceEl?.querySelectorAll('[data-sim-source]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.simSource;
+        this.setSimSource(next);
+      });
+    });
+
+    this.hudGcodeEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const meta = this._activeHudGcodeMeta;
+      if (meta && meta.gcode_line > 0) {
+        this.onGcodeLineActive({
+          setup_index: meta.setup_index,
+          program_key: meta.program_key,
+          gcode_line: meta.gcode_line,
+          playing: false,
+          jump: true,
+        });
+      }
+    });
+
+    this.compareBadgeEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const allDivs = this._getAllDivergences();
+      if (allDivs.length === 0) return;
+      const curIdx = this.focusedDivergence
+        ? allDivs.findIndex((d) => d === this.focusedDivergence)
+        : -1;
+      const next = allDivs[(curIdx + 1) % allDivs.length];
+      this.jumpToDivergence(next);
+      this.onDivergenceClick(next);
     });
 
     this.renderModeEl.addEventListener('change', () => {
@@ -2414,6 +2477,13 @@ export class ClearNCVisualizer {
           return;
         }
       }
+      for (const hit of this._hitDivergenceBoxes) {
+        if (Math.hypot(mx - hit.x, my - hit.y) <= hit.r + 6) {
+          this.jumpToDivergence(hit.divergence);
+          this.onDivergenceClick(hit.divergence);
+          return;
+        }
+      }
       const diagHit = this._hitTestDiag(mx, my);
       if (diagHit) {
         this.focusDiagnostic(diagHit.diag);
@@ -2450,7 +2520,8 @@ export class ClearNCVisualizer {
       }
       const overCrashOrGouge =
         this._hitCrashBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6) ||
-        this._hitGougeBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6);
+        this._hitGougeBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6) ||
+        this._hitDivergenceBoxes.some((h) => Math.hypot(mx - h.x, my - h.y) <= h.r + 6);
       if (overCrashOrGouge) {
         const changed = this.hoveredDiagnostic !== null || this.hoveredProfileName !== null;
         this.hoveredProfileName = null;
@@ -2774,10 +2845,38 @@ export class ClearNCVisualizer {
     };
   }
 
-  setSimulation(sim, { preservePosition = false, gouges = null, diagnostics = null } = {}) {
+  setSimulation(
+    sim,
+    {
+      preservePosition = false,
+      gouges = null,
+      diagnostics = null,
+      gcodeSimulation = null,
+      gcodeCompare = null,
+      gcodeVerification = null,
+      gcodeText = null,
+    } = {}
+  ) {
     const prevFlavor = this.simulation?.flavor;
     const prevKin = this._activeSetup()?.mill5?.kinematics;
-    this.simulation = sim || null;
+    this.planSimulation = sim || null;
+    this.gcodeSimulation =
+      gcodeSimulation && Array.isArray(gcodeSimulation.setups) && gcodeSimulation.setups.length > 0
+        ? gcodeSimulation
+        : null;
+    this.gcodeCompare = gcodeCompare || null;
+    this.gcodeVerification = gcodeVerification || null;
+    this._setGcodeTextSource(gcodeText);
+    if (!this.gcodeSimulation) {
+      this.simSource = 'plan';
+    }
+    this.simulation =
+      this.simSource === 'plan'
+        ? this.planSimulation
+        : (this.gcodeSimulation || this.planSimulation);
+    this.focusedDivergence = null;
+    this._lastNotifiedGcodeKey = null;
+    this._activeHudGcodeMeta = null;
     if (Array.isArray(gouges)) {
       this.gouges = gouges;
     } else if (Array.isArray(sim?.gouges)) {
@@ -2848,7 +2947,180 @@ export class ClearNCVisualizer {
     this._recomputeStepDeviation();
     this._syncStepOverlayChrome();
     this._updateChrome();
+    this._notifyCurrentStep();
     this.resize();
+  }
+
+  _setGcodeTextSource(gcodeText) {
+    this.gcodeTextMap = gcodeText || null;
+    this._gcodeLinesCache.clear();
+    if (!gcodeText) return;
+    if (typeof gcodeText === 'string') {
+      this._gcodeLinesCache.set('__string__', gcodeText.split(/\r?\n/));
+    } else if (typeof gcodeText === 'object') {
+      for (const [k, v] of Object.entries(gcodeText)) {
+        if (typeof v === 'string') {
+          this._gcodeLinesCache.set(k, v.split(/\r?\n/));
+        }
+      }
+    }
+  }
+
+  _resolveGcodeProgramKey(setup) {
+    if (!setup) return 'main';
+    if (typeof this.gcodeTextMap === 'string') {
+      return setup.gcode_program_key || 'main';
+    }
+    if (this.gcodeTextMap && typeof this.gcodeTextMap === 'object') {
+      const preferred = setup.gcode_program_key || `setup_${setup.setup_index}`;
+      if (Object.prototype.hasOwnProperty.call(this.gcodeTextMap, preferred)) {
+        return preferred;
+      }
+      const keys = Object.keys(this.gcodeTextMap);
+      const ci = keys.find((k) => k.toLowerCase() === String(preferred).toLowerCase());
+      if (ci) return ci;
+      if (keys.length > 0) return keys[0];
+    }
+    return setup.gcode_program_key || `setup_${setup.setup_index || 1}`;
+  }
+
+  _lookupGcodeLine(setup, lineNum) {
+    if (!lineNum || lineNum < 1 || !this.gcodeTextMap) return '';
+    if (typeof this.gcodeTextMap === 'string') {
+      const lines = this._gcodeLinesCache.get('__string__');
+      return lines && lineNum <= lines.length ? lines[lineNum - 1] : '';
+    }
+    const key = this._resolveGcodeProgramKey(setup);
+    const lines = this._gcodeLinesCache.get(key);
+    return lines && lineNum <= lines.length ? lines[lineNum - 1] : '';
+  }
+
+  _resolveActiveGcodeLine(setup, segIdx) {
+    const segs = setup?.segments || [];
+    if (!setup || segs.length === 0 || segIdx < 0) return null;
+    const clampedIdx = clamp(segIdx, 0, segs.length - 1);
+    const cur = segs[clampedIdx];
+    if (cur && Number(cur.gcode_line) > 0) return Number(cur.gcode_line);
+    // Walk back briefly if paused on a synthetic/meta segment without gcode_line
+    for (let k = clampedIdx - 1; k >= Math.max(0, clampedIdx - 12); k--) {
+      if (Number(segs[k]?.gcode_line) > 0) return Number(segs[k].gcode_line);
+    }
+    return null;
+  }
+
+  _getPlanSetupForActive() {
+    const active = this._activeSetup();
+    if (!active || !Array.isArray(this.planSimulation?.setups)) return null;
+    return (
+      this.planSimulation.setups.find((s) => s.setup_index === active.setup_index) ||
+      this.planSimulation.setups[this.setupIdx] ||
+      null
+    );
+  }
+
+  _getSetupCompare(setup) {
+    if (!setup || !Array.isArray(this.gcodeCompare?.setups)) return null;
+    return this.gcodeCompare.setups.find((s) => s.setup_index === setup.setup_index) || null;
+  }
+
+  _getAllDivergences() {
+    if (!this.gcodeCompare) return [];
+    if (Array.isArray(this.gcodeCompare.divergences) && this.gcodeCompare.divergences.length > 0) {
+      return this.gcodeCompare.divergences;
+    }
+    const out = [];
+    for (const s of this.gcodeCompare.setups || []) {
+      if (Array.isArray(s.divergences)) out.push(...s.divergences);
+    }
+    return out;
+  }
+
+  _getSetupDivergences(setup) {
+    if (!setup || !this.gcodeCompare) return [];
+    const sc = this._getSetupCompare(setup);
+    if (Array.isArray(sc?.divergences) && sc.divergences.length > 0) {
+      return sc.divergences;
+    }
+    return (this.gcodeCompare.divergences || []).filter((d) => d && d.setup_index === setup.setup_index);
+  }
+
+  setSimSource(nextSource) {
+    const normalized =
+      nextSource === 'gcode' || nextSource === 'compare' ? nextSource : 'plan';
+    const effective =
+      normalized !== 'plan' && !this.gcodeSimulation ? 'plan' : normalized;
+    if (effective === this.simSource) return;
+
+    const prevSetup = this._activeSetup();
+    const prevSetupNumber = prevSetup?.setup_index ?? null;
+    const prevTotal = prevSetup?.segments?.length || 0;
+    const wasAtEnd = prevTotal === 0 || this.playPos >= prevTotal - 0.01;
+    const progress = prevTotal > 0 ? clamp(this.playPos / prevTotal, 0, 1) : 1;
+
+    this.simSource = effective;
+    this.simulation =
+      effective === 'plan'
+        ? this.planSimulation
+        : (this.gcodeSimulation || this.planSimulation);
+
+    const setups = this.simulation?.setups || [];
+    if (setups.length > 0) {
+      const matchedIdx =
+        prevSetupNumber !== null
+          ? setups.findIndex((s) => s.setup_index === prevSetupNumber)
+          : -1;
+      this.setupIdx = matchedIdx >= 0 ? matchedIdx : clamp(this.setupIdx, 0, setups.length - 1);
+    } else {
+      this.setupIdx = 0;
+    }
+
+    const nextTotal = this._activeSetup()?.segments?.length || 0;
+    this.playPos = wasAtEnd ? nextTotal : clamp(progress * nextTotal, 0, nextTotal);
+
+    this._carveCacheKey = '';
+    this._carveCacheData = null;
+    this._glMeshKey = '';
+    this._glFixtureKey = '';
+    this._glBaseKey = '';
+    this._confirmedCheckpoints.clear();
+    this._activeCheckpointSegIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    this._pendingNextSetupIdx = -1;
+    this._lastNotifiedStepKey = null;
+    this._lastNotifiedGcodeKey = null;
+    this.focusedDivergence = null;
+
+    this._updateChrome();
+    this._notifyCurrentStep();
+    this.render();
+  }
+
+  jumpToDivergence(div) {
+    if (!div || !this.simulation?.setups) return;
+    if (this.simSource !== 'compare' && this.gcodeSimulation) {
+      this.setSimSource('compare');
+    }
+    const setups = this.simulation?.setups || [];
+    const idx = setups.findIndex((s) => s.setup_index === div.setup_index);
+    if (idx >= 0 && idx !== this.setupIdx) {
+      this.setupIdx = idx;
+      this._carveCacheKey = '';
+      this._glMeshKey = '';
+      this._glFixtureKey = '';
+    }
+    this.pause();
+    this.focusedDivergence = div;
+    const setup = this._activeSetup();
+    const segs = setup?.segments || [];
+    if (div.gcode_line > 0 && segs.length > 0) {
+      const segIdx = segs.findIndex((s) => Number(s.gcode_line) === Number(div.gcode_line));
+      if (segIdx >= 0) {
+        this.playPos = clamp(segIdx === segs.length - 1 ? segs.length : segIdx + 0.99, 0, segs.length);
+      }
+    }
+    this._updateChrome();
+    this._notifyCurrentStep();
+    this.render();
   }
 
   setCameraPreset(preset, { silent = false } = {}) {
@@ -2901,6 +3173,7 @@ export class ClearNCVisualizer {
     const total = this._activeSetup()?.segments?.length || 0;
     this.playPos = total;
     this._updateChrome();
+    if (this.simSource !== 'plan') this._notifyCurrentStep();
     this.render();
   }
 
@@ -2995,6 +3268,7 @@ export class ClearNCVisualizer {
     }
     this.playPos = lastSegIdx >= 0 ? lastSegIdx + 1 : segs.length;
     this._updateChrome();
+    if (this.simSource !== 'plan') this._notifyCurrentStep();
     this.render();
   }
 
@@ -3679,7 +3953,17 @@ export class ClearNCVisualizer {
       }
 
       const hasLocDiags = this.showDiagnostics && (this.diagnostics || []).some((d) => d && d.location);
-      if (!needsDraw && ((this.simulation?.collision_count > 0) || (this.gouges && this.gouges.length > 0) || hasLocDiags) && this.hostEl.offsetParent !== null) {
+      const hasCompareDivs =
+        this.simSource === 'compare' &&
+        this._getSetupDivergences(this._activeSetup()).length > 0;
+      if (
+        !needsDraw &&
+        ((this.simulation?.collision_count > 0) ||
+          (this.gouges && this.gouges.length > 0) ||
+          hasLocDiags ||
+          hasCompareDivs) &&
+        this.hostEl.offsetParent !== null
+      ) {
         needsDraw = true;
       }
 
@@ -3699,6 +3983,16 @@ export class ClearNCVisualizer {
     const isLathe = sim?.flavor === 'lathe';
     const isMill5 = Boolean(setup?.mill5) || sim?.flavor === 'mill_5axis' || sim?.flavor === 'mill_turn';
     const is3D = !isLathe || this.latheView === '3d';
+    const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
+    const isCompare = this.simSource === 'compare' && hasGcodeSim;
+    const isGcodeOnly = this.simSource === 'gcode' && hasGcodeSim;
+
+    if (this.simSourceEl) {
+      this.simSourceEl.style.display = hasGcodeSim ? 'inline-flex' : 'none';
+      this.simSourceEl.querySelectorAll('[data-sim-source]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.simSource === this.simSource);
+      });
+    }
 
     this.camerasEl.querySelector('[data-cam="iso"]').style.display = is3D ? '' : 'none';
     this.camerasEl.querySelector('[data-cam="top"]').style.display = is3D ? '' : 'none';
@@ -3706,6 +4000,13 @@ export class ClearNCVisualizer {
     const sideBtn = this.camerasEl.querySelector('[data-cam="side"]');
     if (sideBtn) sideBtn.style.display = is3D ? '' : 'none';
     this.renderModeEl.style.display = (!isLathe && !isMill5) ? '' : 'none';
+    if (!isLathe && !isMill5 && setup?.mill) {
+      const hasCad = Boolean(setup.mill.cad);
+      const effMode = (this.renderMode === 'cad' && !hasCad)
+        ? (this.resolution === 'ultra' ? 'voxel_ultra' : 'voxel_high')
+        : this.renderMode;
+      this.renderModeEl.value = effMode;
+    }
     if (this.orientPartBtnEl) {
       const showOrient =
         !isLathe &&
@@ -3731,6 +4032,15 @@ export class ClearNCVisualizer {
     }
     this.latheViewEl.style.display = isLathe ? 'inline-flex' : 'none';
     this._syncProfilesChrome();
+    const legCut = this.hostEl.querySelector('[data-leg="cut"]');
+    const legCmpPlan = this.hostEl.querySelector('[data-leg="cmp-plan"]');
+    const legCmpGcode = this.hostEl.querySelector('[data-leg="cmp-gcode"]');
+    const legCmpDiv = this.hostEl.querySelector('[data-leg="cmp-div"]');
+    const setupDivCount = isCompare ? this._getSetupDivergences(setup).length : 0;
+    if (legCut) legCut.style.display = isCompare ? 'none' : 'inline-flex';
+    if (legCmpPlan) legCmpPlan.style.display = isCompare ? 'inline-flex' : 'none';
+    if (legCmpGcode) legCmpGcode.style.display = isCompare ? 'inline-flex' : 'none';
+    if (legCmpDiv) legCmpDiv.style.display = isCompare && setupDivCount > 0 ? 'inline-flex' : 'none';
     const legProbe = this.hostEl.querySelector('[data-leg="probe"]');
     const legRtcp = this.hostEl.querySelector('[data-leg="rtcp"]');
     if (legProbe) legProbe.style.display = isMill5 ? 'none' : 'inline-flex';
@@ -3786,6 +4096,7 @@ export class ClearNCVisualizer {
           this._camAnim = null;
           this.playPos = this._activeSetup()?.segments?.length || 0;
           this._updateChrome();
+          this._notifyCurrentStep();
           this.render();
         });
       });
@@ -3871,7 +4182,60 @@ export class ClearNCVisualizer {
     // Setup Referencing Card (4-axis card when setup.referencing is present; graceful fallback to mill.handoff)
     this._renderReferencingCard(setup, colls);
 
+    this._renderCompareBadge(setup);
     this._syncCheckpointPanel();
+  }
+
+  _renderCompareBadge(setup) {
+    if (!this.compareBadgeEl) return;
+    const show = this.simSource === 'compare' && Boolean(this.gcodeSimulation) && Boolean(setup);
+    if (!show) {
+      this.compareBadgeEl.style.display = 'none';
+      this.compareBadgeEl.innerHTML = '';
+      return;
+    }
+    const sc = this._getSetupCompare(setup);
+    const gc = this.gcodeCompare;
+    const tol = Number(gc?.tolerance_mm ?? 0.05);
+    const maxDev = Number(
+      sc?.max_deviation_mm ??
+      gc?.max_deviation_mm ??
+      this.gcodeVerification?.max_deviation_mm ??
+      0
+    );
+    const setupDivs = this._getSetupDivergences(setup);
+    const allDivs = this._getAllDivergences();
+    const matched = sc
+      ? Boolean(sc.matched)
+      : gc
+        ? Boolean(gc.matched)
+        : (maxDev <= tol && allDivs.length === 0);
+
+    const devTxt = maxDev.toFixed(2);
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let cls = 'viz-compare-badge is-match';
+    let label = `Plan vs G-Code: ${devTxt} mm max dev · MATCH`;
+    let title = sc
+      ? `Plan ${sc.plan_cutting_segments ?? 0} cuts vs G-Code ${sc.gcode_cutting_segments ?? 0} cuts (tol ≤ ${tol.toFixed(2)} mm)`
+      : `Plan and replayed Machine G-Code match within ${tol.toFixed(2)} mm`;
+
+    if (!matched || setupDivs.length > 0) {
+      const divCount = setupDivs.length || allDivs.length;
+      const severe = maxDev > tol * 2 || divCount > 0;
+      cls = severe ? 'viz-compare-badge is-diff' : 'viz-compare-badge is-warn';
+      const suffix = divCount > 0
+        ? `${divCount} DIVERGENCE${divCount === 1 ? '' : 'S'}`
+        : 'DIFF';
+      label = `Plan vs G-Code: ${devTxt} mm max dev · ${suffix}`;
+      title = divCount > 0
+        ? `Click to inspect divergence in G-Code output (max Δ ${maxDev.toFixed(3)} mm, tol ${tol.toFixed(2)} mm)`
+        : `Deviation exceeds ${tol.toFixed(2)} mm tolerance`;
+    }
+
+    this.compareBadgeEl.className = cls;
+    this.compareBadgeEl.title = title;
+    this.compareBadgeEl.innerHTML = `<span class="viz-compare-dot"></span><span>${esc(label)}</span>`;
+    this.compareBadgeEl.style.display = 'inline-flex';
   }
 
   _refAxisMeta(axis, isDark = this.theme === 'dark') {
@@ -4134,22 +4498,98 @@ export class ClearNCVisualizer {
     });
   }
 
+  _activeSegmentIndex(setup) {
+    const total = setup?.segments?.length || 0;
+    if (total === 0) return -1;
+    const fullCount = Math.floor(this.playPos);
+    return clamp(fullCount < total ? fullCount : total - 1, 0, total - 1);
+  }
+
   _notifyCurrentStep() {
     const setup = this._activeSetup();
-    if (!setup || !setup.segments?.length) return;
-    const idx = clamp(Math.ceil(this.playPos) - 1, 0, setup.segments.length - 1);
+    const idx = this._activeSegmentIndex(setup);
+    if (!setup || idx < 0) {
+      if (this._lastNotifiedGcodeKey !== null) {
+        this._lastNotifiedGcodeKey = null;
+        this.onGcodeLineActive({
+          setup_index: null,
+          program_key: null,
+          gcode_line: null,
+          playing: this.playing,
+          jump: false,
+        });
+      }
+      return;
+    }
     const seg = setup.segments[idx];
     if (!seg) return;
-    const key = `${seg.setup_index}:${seg.step_index}`;
-    if (key !== this._lastNotifiedStepKey) {
-      this._lastNotifiedStepKey = key;
+    const isGcodeMode = this.simSource === 'gcode' || this.simSource === 'compare';
+    const programKey = isGcodeMode ? this._resolveGcodeProgramKey(setup) : null;
+    const gcodeLine = isGcodeMode ? this._resolveActiveGcodeLine(setup, idx) : null;
+
+    const stepKey = `${seg.setup_index}:${seg.step_index}`;
+    if (stepKey !== this._lastNotifiedStepKey) {
+      this._lastNotifiedStepKey = stepKey;
       this.onStepActive({
         setup_index: seg.setup_index,
         step_index: seg.step_index,
         step_title: seg.step_title,
         source_line: seg.source_line,
+        gcode_line: gcodeLine,
+        program_key: programKey,
       });
     }
+
+    const gcKey = isGcodeMode && gcodeLine ? `${programKey}:${gcodeLine}` : null;
+    if (gcKey !== this._lastNotifiedGcodeKey) {
+      this._lastNotifiedGcodeKey = gcKey;
+      this.onGcodeLineActive({
+        setup_index: setup.setup_index,
+        program_key: programKey,
+        gcode_line: gcodeLine,
+        playing: this.playing,
+        jump: false,
+      });
+    }
+  }
+
+  _updateHudGcodeLine(setup, seg) {
+    if (!this.hudGcodeEl) return;
+    const isGcodeMode = this.simSource === 'gcode' || this.simSource === 'compare';
+    if (!isGcodeMode || !setup || !seg) {
+      this.hudGcodeEl.style.display = 'none';
+      this.hudGcodeEl.innerHTML = '';
+      this._activeHudGcodeMeta = null;
+      return;
+    }
+    const activeIdx = this._activeSegmentIndex(setup);
+    const lineNum = this._resolveActiveGcodeLine(setup, activeIdx);
+    if (!lineNum) {
+      this.hudGcodeEl.style.display = 'none';
+      this.hudGcodeEl.innerHTML = '';
+      this._activeHudGcodeMeta = null;
+      return;
+    }
+    const rawLine = this._lookupGcodeLine(setup, lineNum);
+    const blockText = String(rawLine || '').trim();
+    const programKey = this._resolveGcodeProgramKey(setup);
+    this._activeHudGcodeMeta = {
+      setup_index: setup.setup_index,
+      program_key: programKey,
+      gcode_line: lineNum,
+    };
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    if (blockText) {
+      this.hudGcodeEl.innerHTML =
+        `<span class="viz-hud-nc-ln">NC L${lineNum}</span>` +
+        `<span class="viz-hud-nc-sep">&middot;</span>` +
+        `<span class="viz-hud-nc-code">${esc(blockText)}</span>`;
+      this.hudGcodeEl.title = `NC L${lineNum}: ${blockText} — Click to jump to G-Code output`;
+    } else {
+      this.hudGcodeEl.innerHTML = `<span class="viz-hud-nc-ln">NC L${lineNum}</span>`;
+      this.hudGcodeEl.title = `NC L${lineNum} — Click to jump to G-Code output`;
+    }
+    this.hudGcodeEl.style.display = 'flex';
   }
 
   _updateHud(setup, seg, pos, total, extra5x = null, latheTs = null) {
@@ -4168,6 +4608,7 @@ export class ClearNCVisualizer {
       this.hudStepEl.textContent = 'No simulation available';
       this.hudSubEl.textContent = 'Fix syntax errors or compile to visualize stock removal';
       this.hudCoordsEl.textContent = '';
+      this._updateHudGcodeLine(null, null);
       if (this.hudRotaryEl) {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
@@ -4183,6 +4624,7 @@ export class ClearNCVisualizer {
       this.hudStepEl.textContent = `${opPrefix}${setup.title} — Raw Stock`;
       this.hudSubEl.textContent = 'Press Play or drag scrubber to simulate cutting';
       this.hudCoordsEl.textContent = '';
+      this._updateHudGcodeLine(null, null);
       if (this.hudRotaryEl) {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
@@ -4202,6 +4644,7 @@ export class ClearNCVisualizer {
 
     this.hudStepEl.textContent = `${opPrefix}S${seg.setup_index}.${seg.step_index} · ${seg.step_title}`;
     this.hudSubEl.textContent = `${seg.op_kind.toUpperCase()} · Tool: ${toolMeta} · ${seg.kind.toUpperCase()}`;
+    this._updateHudGcodeLine(setup, seg);
 
     if (this.simulation.flavor === 'lathe') {
       const dia = Math.abs(pos[0] * 2);
@@ -4329,6 +4772,7 @@ export class ClearNCVisualizer {
 
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
+    this._hitDivergenceBoxes = [];
     this._hitDiagBoxes = [];
     this._hitProfilePolys = [];
     const setup = this._activeSetup();
@@ -4395,7 +4839,7 @@ export class ClearNCVisualizer {
       return { od: L.final_od_r, id: L.final_id_r };
     }
 
-    const cacheKey = `lathe:${this.setupIdx}:${segCount}`;
+    const cacheKey = `lathe:${this.simSource}:${this.setupIdx}:${segCount}`;
     if (this._carveCacheKey === cacheKey && this._carveCacheData) {
       return this._carveCacheData;
     }
@@ -4484,30 +4928,44 @@ export class ClearNCVisualizer {
         continue;
       }
 
-      const za = Math.min(z0, z1);
-      const zbMax = Math.max(z0, z1);
-      const zLo = za - 0.05;
-      const zHi = zbMax + 0.05;
-      const iLo = clamp(Math.floor((zLo - z0Bin) / binSize), 0, nBins - 1);
-      const iHi = clamp(Math.ceil((zHi - z0Bin) / binSize), 0, nBins - 1);
       const isInternal = opKind.startsWith('bore');
+      const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
+      const carveLinearSub = (sr0, sz0, sr1, sz1) => {
+        const za = Math.min(sz0, sz1);
+        const zbMax = Math.max(sz0, sz1);
+        const zLo = za - 0.05;
+        const zHi = zbMax + 0.05;
+        const iLo = clamp(Math.floor((zLo - z0Bin) / binSize), 0, nBins - 1);
+        const iHi = clamp(Math.ceil((zHi - z0Bin) / binSize), 0, nBins - 1);
+        if (isInternal) {
+          for (let b = iLo; b <= iHi; b++) {
+            const zb = zBins[b];
+            if (zb < zLo || zb > zHi || od[b] <= 0) continue;
+            const t = Math.abs(sz1 - sz0) > 1e-6 ? clamp((zb - sz0) / (sz1 - sz0), 0, 1) : 1;
+            const rAt = lerp(sr0, sr1, t);
+            if (rAt > id[b]) id[b] = Math.min(od[b], rAt);
+          }
+        } else if (zbMax - za > 1e-4) {
+          for (let b = iLo; b <= iHi; b++) {
+            const zb = zBins[b];
+            if (zb < zLo || zb > zHi || od[b] <= 0) continue;
+            const t = clamp((zb - sz0) / (sz1 - sz0), 0, 1);
+            const rAt = lerp(sr0, sr1, t);
+            if (rAt < od[b]) od[b] = Math.max(id[b], rAt);
+          }
+        }
+      };
 
-      if (isInternal) {
-        for (let b = iLo; b <= iHi; b++) {
-          const zb = zBins[b];
-          if (zb < zLo || zb > zHi || od[b] <= 0) continue;
-          const t = Math.abs(z1 - z0) > 1e-6 ? clamp((zb - z0) / (z1 - z0), 0, 1) : 1;
-          const rAt = lerp(r0, r1, t);
-          if (rAt > id[b]) id[b] = Math.min(od[b], rAt);
+      if (hasArc) {
+        const steps = Math.max(4, Math.min(20, Math.ceil(Math.abs(s.arc_sweep_rad) / (Math.PI / 16))));
+        let prev = [r0, 0, z0];
+        for (let k = 1; k <= steps; k++) {
+          const cur = k === steps ? [r1, 0, z1] : evalLatheSegmentPoint(s, k / steps);
+          carveLinearSub(Math.abs(prev[0]), prev[2], Math.abs(cur[0]), cur[2]);
+          prev = cur;
         }
-      } else if (zbMax - za > 1e-4) {
-        for (let b = iLo; b <= iHi; b++) {
-          const zb = zBins[b];
-          if (zb < zLo || zb > zHi || od[b] <= 0) continue;
-          const t = clamp((zb - z0) / (z1 - z0), 0, 1);
-          const rAt = lerp(r0, r1, t);
-          if (rAt < od[b]) od[b] = Math.max(id[b], rAt);
-        }
+      } else {
+        carveLinearSub(r0, z0, r1, z1);
       }
     }
 
@@ -5496,10 +5954,38 @@ export class ClearNCVisualizer {
       this._drawLatheTailstock2D(ctx, ts, toX, toY, originY, isDark);
     }
 
-    // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons)
+    // 5. Toolpaths (toggleable via Toolpaths & Rapids buttons; dual Plan + G-Code overlay in Compare mode)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const latheRefFocusDim = Boolean(this._focusedRefAxis && hasLatheRef);
+    const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     ctx.save();
+    if (isCompare) {
+      const planSetup = this._getPlanSetupForActive();
+      const planSegs = planSetup?.segments || [];
+      const planDrawLimit =
+        fullCount >= total
+          ? planSegs.length
+          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+      for (let i = 0; i < planDrawLimit; i++) {
+        const s = planSegs[i];
+        if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+        if (!this.showToolpaths) continue;
+        if (s.kind === 'rapid' && !this.showRapids) continue;
+        ctx.globalAlpha = latheRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+        ctx.beginPath();
+        if (s.kind === 'rapid') {
+          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([4, 4]);
+        } else {
+          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+          ctx.lineWidth = 3.4;
+          ctx.setLineDash([]);
+        }
+        strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, 1);
+        ctx.stroke();
+      }
+    }
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
@@ -5516,16 +6002,16 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
       } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.52)' : 'rgba(245, 158, 11, 0.72)';
         ctx.lineWidth = 1.2;
         ctx.setLineDash([4, 4]);
       } else if (s.kind === 'drill' || s.kind === 'thread') {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
         ctx.lineWidth = 1.9;
         ctx.setLineDash([]);
       } else {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+        ctx.lineWidth = 1.85;
         ctx.setLineDash([]);
       }
       strokeLatheSegment(ctx, (z, r) => [toX(z), toY(r)], s, tEnd);
@@ -5609,6 +6095,14 @@ export class ClearNCVisualizer {
       this._drawGougeMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), g, isDark);
     }
 
+    // 7b1. Pulsing Divergence Markers in Compare mode
+    if (isCompare) {
+      for (const div of this._getSetupDivergences(setup)) {
+        const pos = div.position_xyz || [0, 0, 0];
+        this._drawDivergenceMarker(ctx, W, H, toX(pos[2] || 0), toY(Math.abs(pos[0] || 0)), div, isDark);
+      }
+    }
+
     // 7b2. Declared Program Profile Outlines (OD / ID / Face)
     this._drawLathe2DProfiles(ctx, W, H, toX, toY, setup, isDark);
 
@@ -5648,7 +6142,7 @@ export class ClearNCVisualizer {
     if (segCount <= 0) return decoded.initial;
     if (segCount >= segs.length) return decoded.final;
 
-    const cacheKey = `mill:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
+    const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
     if (this._carveCacheKey === cacheKey && this._carveCacheData) {
       return this._carveCacheData;
     }
@@ -5680,52 +6174,65 @@ export class ClearNCVisualizer {
       const tType = tInfo?.tool_type || 'flat_end_mill';
       const r = dia * 0.5;
       const r2 = r * r;
-      const [x0, y0, z0] = s.from;
-      const [x1, y1, z1] = s.to;
-      const cutZ = Math.min(z0, z1);
+      const [sx0, sy0, sz0] = s.from;
+      const [sx1, sy1, sz1] = s.to;
+      const carveChord = (x0, y0, z0, x1, y1, z1) => {
+        const cutZ = Math.min(z0, z1);
+        const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
+        const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
+        const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
+        const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
+        const vx = x1 - x0;
+        const vy = y1 - y0;
+        const len2 = vx * vx + vy * vy;
 
-      const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
-      const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
-      const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
-      const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
-
-      const vx = x1 - x0;
-      const vy = y1 - y0;
-      const len2 = vx * vx + vy * vy;
-
-      for (let iy = iy0; iy <= iy1; iy++) {
-        const cy = yMin + (iy + 0.5) * dy;
-        const rowOff = iy * nx;
-        for (let ix = ix0; ix <= ix1; ix++) {
-          const cx = xMin + (ix + 0.5) * dx;
-          let t = 0;
-          if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
-          const px = x0 + t * vx;
-          const py = y0 + t * vy;
-          const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-          if (d2 <= r2) {
-            const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
-            let zOff = 0;
-            if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
-              zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
-            } else if (tType === 'twist_drill') {
-              zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
-            } else if (tType === 'ball_end_mill') {
-              zOff = r - Math.sqrt(Math.max(0, r2 - d2));
-            }
-            const zAt = baseZ + zOff;
-            const idx = rowOff + ix;
-            if (zAt < heights[idx]) heights[idx] = zAt;
-            // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
-            if (bot && heights[idx] <= bot[idx] + 0.04) {
-              heights[idx] = zMin;
-            }
-            // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
-            if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
-              heights[idx] = zMin;
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const cy = yMin + (iy + 0.5) * dy;
+          const rowOff = iy * nx;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const cx = xMin + (ix + 0.5) * dx;
+            let t = 0;
+            if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
+            const px = x0 + t * vx;
+            const py = y0 + t * vy;
+            const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+            if (d2 <= r2) {
+              const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
+              let zOff = 0;
+              if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
+                zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
+              } else if (tType === 'twist_drill') {
+                zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
+              } else if (tType === 'ball_end_mill') {
+                zOff = r - Math.sqrt(Math.max(0, r2 - d2));
+              }
+              const zAt = baseZ + zOff;
+              const idx = rowOff + ix;
+              if (zAt < heights[idx]) heights[idx] = zAt;
+              // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
+              if (bot && heights[idx] <= bot[idx] + 0.04) {
+                heights[idx] = zMin;
+              }
+              // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
+              if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
+                heights[idx] = zMin;
+              }
             }
           }
         }
+      };
+
+      const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
+      if (hasArc) {
+        const steps = Math.max(4, Math.min(24, Math.ceil(Math.abs(s.arc_sweep_rad) / (Math.PI / 16))));
+        let prev = [sx0, sy0, sz0];
+        for (let k = 1; k <= steps; k++) {
+          const cur = k === steps ? [sx1, sy1, sz1] : evalMillSegmentPoint(s, k / steps);
+          carveChord(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
+          prev = cur;
+        }
+      } else {
+        carveChord(sx0, sy0, sz0, sx1, sy1, sz1);
       }
     }
 
@@ -5958,7 +6465,7 @@ export class ClearNCVisualizer {
         : null;
     const activeThreads = this._getActiveLatheThreads(setup, fullCount, this.playPos);
     const thSig = activeThreads.map((t) => `${t.after_segment}:${t.depthFraction}`).join(',');
-    const meshKey = `lathe3d:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
+    const meshKey = `lathe3d:${this.simSource}:${this.setupIdx}:${fullCount}:${this.theme}:${L.z_bins?.length || 0}:${L.stock_form || ''}:${L.stock_across_flats_mm || 0}:${activeStepDiff ? 1 : 0}:${this.stepDeviation?.matchPct ?? -1}:${this.stepDeviation?.overcutPct ?? -1}:${thSig}`;
     if (this._glMeshKey !== meshKey) {
       const built = buildLathe3DCutawayMesh(L, od, id, this.theme, activeStepDiff, activeThreads);
       const gl = this.gl;
@@ -6016,7 +6523,35 @@ export class ClearNCVisualizer {
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const lathe3DRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     ctx.save();
+    if (isCompare) {
+      const planSetup = this._getPlanSetupForActive();
+      const planSegs = planSetup?.segments || [];
+      const planDrawLimit =
+        fullCount >= total
+          ? planSegs.length
+          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+      for (let i = 0; i < planDrawLimit; i++) {
+        const s = planSegs[i];
+        if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
+        if (!this.showToolpaths) continue;
+        if (s.kind === 'rapid' && !this.showRapids) continue;
+        ctx.globalAlpha = lathe3DRefFocusDim ? 0.14 : (s.kind === 'rapid' ? 0.22 : 0.42);
+        ctx.beginPath();
+        if (s.kind === 'rapid') {
+          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+          ctx.lineWidth = 1.05;
+          ctx.setLineDash([4, 4]);
+        } else {
+          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+          ctx.lineWidth = 3.2;
+          ctx.setLineDash([]);
+        }
+        strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, 1);
+        ctx.stroke();
+      }
+    }
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract') continue;
@@ -6033,16 +6568,16 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
       } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.65)';
         ctx.lineWidth = 1.1;
         ctx.setLineDash([4, 4]);
       } else if (s.kind === 'drill' || s.kind === 'thread') {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
         ctx.lineWidth = 1.8;
         ctx.setLineDash([]);
       } else {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 1.7;
+        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+        ctx.lineWidth = 1.75;
         ctx.setLineDash([]);
       }
       strokeLatheSegment(ctx, (z, r) => project(z, 0, r), s, tEnd);
@@ -6073,6 +6608,15 @@ export class ClearNCVisualizer {
       const pos = g.position_xyz || [0, 0, 0];
       const p = project(pos[2] || 0, 0, Math.abs(pos[0] || 0));
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+    }
+
+    // Pulsing 3D Divergence markers in Compare mode
+    if (isCompare) {
+      for (const div of this._getSetupDivergences(setup)) {
+        const pos = div.position_xyz || [0, 0, 0];
+        const p = project(pos[2] || 0, 0, Math.abs(pos[0] || 0));
+        this._drawDivergenceMarker(ctx, W, H, p[0], p[1], div, isDark);
+      }
     }
 
     // 3D Red Mismatch Callout Pins when STEP Diff is active
@@ -6150,7 +6694,7 @@ export class ClearNCVisualizer {
     if (segCount <= 0) return decoded.initial;
     if (segCount >= segs.length) return decoded.final;
 
-    const cacheKey = `mill5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${segCount}`;
+    const cacheKey = `mill5:${this.simSource}:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${segCount}`;
     if (this._carveCacheKey === cacheKey && this._carveCacheData) {
       return this._carveCacheData;
     }
@@ -6400,7 +6944,7 @@ export class ClearNCVisualizer {
       if (useMill5Cad) {
         const picked = this._selectMill5CadMesh(M5.cad, fullCount, total);
         const cadMesh = picked.mesh;
-        const meshKey = `m5cad:${this.setupIdx}:${picked.tag}:${this.theme}:${cadMesh?.tri_count || 0}:${cadMesh?.edge_count || 0}:${cadMesh?.pos_f32_b64 ? cadMesh.pos_f32_b64.slice(0, 14) : ''}`;
+        const meshKey = `m5cad:${this.simSource}:${this.setupIdx}:${picked.tag}:${this.theme}:${cadMesh?.tri_count || 0}:${cadMesh?.edge_count || 0}:${cadMesh?.pos_f32_b64 ? cadMesh.pos_f32_b64.slice(0, 14) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = this._getDecodedMill5CadMesh(cadMesh, this.theme);
           if (built && built.triCount > 0) {
@@ -6417,7 +6961,7 @@ export class ClearNCVisualizer {
           this._glMeshKey = meshKey;
         }
       } else {
-        const meshKey = `m5:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
+        const meshKey = `m5:${this.simSource}:${this.setupIdx}:${M5.nx}x${M5.ny}x${M5.nz}:${fullCount}:${this.theme}:${M5.final_voxels_b64 ? M5.final_voxels_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildVoxel5AxisMesh(curVoxels, decoded.initial, M5, this.theme);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
@@ -6515,9 +7059,42 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!)
+    // 3. 3D 5-Axis Toolpaths (rotates rigidly with workpiece in Machine View!; dual Plan + G-Code in Compare mode)
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
+    const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
+    const refFocusDim5 = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
     ctx.save();
+    if (isCompare) {
+      const planSetup = this._getPlanSetupForActive();
+      const planSegs = planSetup?.segments || [];
+      const planDrawLimit =
+        fullCount >= total
+          ? planSegs.length
+          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+      for (let i = 0; i < planDrawLimit; i++) {
+        const s = planSegs[i];
+        if (s.kind === 'pause') continue;
+        if (!this.showToolpaths) continue;
+        if (s.kind === 'rapid' && !this.showRapids) continue;
+        ctx.globalAlpha = refFocusDim5 ? 0.14 : (s.kind === 'rapid' ? 0.20 : 0.40);
+        ctx.beginPath();
+        if (s.kind === 'rapid') {
+          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+          ctx.lineWidth = 1.05;
+          ctx.setLineDash([4, 4]);
+        } else {
+          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+          ctx.lineWidth = 3.2;
+          ctx.setLineDash([]);
+        }
+        if (s.from_dia != null) {
+          strokeLatheSegment(ctx, (z, r) => projectPart(r, 0, z), s, 1);
+        } else {
+          strokeMillSegment(ctx, projectPart, s, 1);
+        }
+        ctx.stroke();
+      }
+    }
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause') continue;
@@ -6536,27 +7113,27 @@ export class ClearNCVisualizer {
         ) > 1e-3
       );
 
-      ctx.globalAlpha = (!s.collision && this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length) ? 0.18 : 1.0;
+      ctx.globalAlpha = (!s.collision && refFocusDim5) ? 0.18 : 1.0;
       ctx.beginPath();
       if (s.collision) {
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.8;
         ctx.setLineDash([]);
       } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.48)' : 'rgba(245, 158, 11, 0.58)';
         ctx.lineWidth = 1.05;
         ctx.setLineDash([4, 4]);
       } else if (s.kind === 'drill') {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
         ctx.lineWidth = 1.75;
         ctx.setLineDash([]);
       } else if (isSimul5x) {
-        ctx.strokeStyle = '#a78bfa';
+        ctx.strokeStyle = isCompare ? (isDark ? '#22d3ee' : '#0e7490') : '#a78bfa';
         ctx.lineWidth = 2.0;
         ctx.setLineDash([]);
       } else {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 1.55;
+        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+        ctx.lineWidth = 1.65;
         ctx.setLineDash([]);
       }
       if (s.from_dia != null) {
@@ -6621,6 +7198,15 @@ export class ClearNCVisualizer {
       const pos = g.position_xyz || [0, 0, 0];
       const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+    }
+
+    // 6b1. Pulsing 3D Divergence Markers in Compare mode (rotates with workpiece!)
+    if (isCompare) {
+      for (const div of this._getSetupDivergences(setup)) {
+        const pos = div.position_xyz || [0, 0, 0];
+        const p = projectPart(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+        this._drawDivergenceMarker(ctx, W, H, p[0], p[1], div, isDark);
+      }
     }
 
     // 6b2. Declared Program Profile & Contour Outlines (rotates with workpiece!)
@@ -6979,7 +7565,7 @@ export class ClearNCVisualizer {
       if (useVolumetric3D) {
         const picked = this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total);
         const vMesh = picked.mesh;
-        const meshKey = `vol3:${this.setupIdx}:${picked.tag}:${this.theme}:${vMesh?.tri_count || 0}:${vMesh?.edge_count || 0}:${vMesh?.pos_f32_b64 ? vMesh.pos_f32_b64.slice(0, 14) : ''}`;
+        const meshKey = `vol3:${this.simSource}:${this.setupIdx}:${picked.tag}:${this.theme}:${vMesh?.tri_count || 0}:${vMesh?.edge_count || 0}:${vMesh?.pos_f32_b64 ? vMesh.pos_f32_b64.slice(0, 14) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = this._getDecodedMill5CadMesh(vMesh, this.theme);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
@@ -6993,7 +7579,7 @@ export class ClearNCVisualizer {
       } else if (useCadSolid) {
         const activeEvCount = (M.cad.events || []).filter((e) => (e.at_segment ?? 0) <= fullCount).length;
         const inhKey = `${M.cad.inherited_outer ? 1 : 0}:${M.cad.inherited_bottom_pockets?.length || 0}:${M.cad.inherited_through_holes?.length || 0}:${M.cad.inherited_through_pockets?.length || 0}`;
-        const meshKey = `cad:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
+        const meshKey = `cad:${this.simSource}:${this.setupIdx}:${activeEvCount}:${M.cad.events?.length || 0}:${inhKey}:${this.theme}:${M.stock_min.join(',')}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildCadMillMesh(M.cad, M, fullCount, this.theme);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
@@ -7010,7 +7596,7 @@ export class ClearNCVisualizer {
           ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
           : 'nodiff';
         const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
-        const meshKey = `vox:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+        const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildSolidHeightMesh(heights, M, activeMillDiff, decodedMill.bottom);
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
@@ -7033,6 +7619,7 @@ export class ClearNCVisualizer {
       const subplateTag = M.subplate ? `sp:${M.subplate.pins?.length || 0}:${M.subplate.z_top ?? ''}` : '';
       const softJawTag = M.soft_jaw_contour ? `sj:${M.soft_jaw_depth_mm ?? ''}` : '';
       const fixtureKey = [
+        this.simSource,
         this.setupIdx,
         this.theme,
         M.workholding_type || '',
@@ -7142,12 +7729,13 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons!)
+    // 5. 3D Toolpath Segments (toggleable via Toolpaths & Rapids buttons; dual Plan + G-Code overlay in Compare mode!)
     // For multi-stage workholding (clamp_swap M00 checkpoints), softly dim prior-stage
     // toolpaths once the active fixture has moved past the swap so current-stage paths
     // clearly stand out around the active clamps.
     const drawLimit = Math.min(total, Math.ceil(this.playPos));
     const millRefFocusDim = Boolean(this._focusedRefAxis && this.showDatums && setup?.referencing?.axes?.length);
+    const isCompare = this.simSource === 'compare' && Boolean(this.gcodeSimulation);
     let activeStageStartSeg = 0;
     const stageScanLimit = Math.min(total, fxCount + 1);
     for (let i = 0; i < stageScanLimit; i++) {
@@ -7157,6 +7745,50 @@ export class ClearNCVisualizer {
       }
     }
     ctx.save();
+    if (isCompare) {
+      const planSetup = this._getPlanSetupForActive();
+      const planSegs = planSetup?.segments || [];
+      const planDrawLimit =
+        fullCount >= total
+          ? planSegs.length
+          : Math.min(planSegs.length, Math.ceil((this.playPos / Math.max(1, total)) * planSegs.length));
+      let planStageStart = 0;
+      if (activeStageStartSeg > 0) {
+        const planFxLimit = Math.min(planSegs.length, planDrawLimit);
+        for (let i = 0; i < planFxLimit; i++) {
+          const ps = planSegs[i];
+          if (ps.kind === 'pause' && (ps.op_kind === 'clamp_swap' || ps.checkpoint?.kind === 'clamp_swap')) {
+            planStageStart = i + 1;
+          }
+        }
+      }
+      for (let i = 0; i < planDrawLimit; i++) {
+        const s = planSegs[i];
+        if (s.kind === 'pause') continue;
+        if (!this.showToolpaths) continue;
+        if (s.kind === 'rapid' && !this.showRapids) continue;
+        const isPlanPriorStage = planStageStart > 0 && i < planStageStart;
+        if (millRefFocusDim) {
+          ctx.globalAlpha = 0.12;
+        } else if (isPlanPriorStage) {
+          ctx.globalAlpha = s.kind === 'rapid' ? 0.08 : 0.14;
+        } else {
+          ctx.globalAlpha = s.kind === 'rapid' ? 0.20 : 0.40;
+        }
+        ctx.beginPath();
+        if (s.kind === 'rapid') {
+          ctx.strokeStyle = isDark ? 'rgba(245, 158, 11, 0.7)' : 'rgba(217, 119, 6, 0.7)';
+          ctx.lineWidth = 1.0;
+          ctx.setLineDash([4, 4]);
+        } else {
+          ctx.strokeStyle = isDark ? '#86efac' : '#16a34a';
+          ctx.lineWidth = 3.2;
+          ctx.setLineDash([]);
+        }
+        strokeMillSegment(ctx, project, s, 1);
+        ctx.stroke();
+      }
+    }
     for (let i = 0; i < drawLimit; i++) {
       const s = segs[i];
       if (s.kind === 'pause') continue;
@@ -7186,16 +7818,16 @@ export class ClearNCVisualizer {
         ctx.lineWidth = 2.0;
         ctx.setLineDash([6, 3]);
       } else if (s.kind === 'rapid') {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.62)';
+        ctx.strokeStyle = isCompare ? 'rgba(245, 158, 11, 0.50)' : 'rgba(245, 158, 11, 0.62)';
         ctx.lineWidth = 1.05;
         ctx.setLineDash([4, 4]);
       } else if (s.kind === 'drill') {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = isCompare ? (isDark ? '#38bdf8' : '#0284c7') : '#38bdf8';
         ctx.lineWidth = 1.7;
         ctx.setLineDash([]);
       } else {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = isCompare ? (isDark ? '#06b6d4' : '#0891b2') : '#22c55e';
+        ctx.lineWidth = isCompare ? 1.65 : 1.5;
         ctx.setLineDash([]);
       }
       const p1 = strokeMillSegment(ctx, project, s, tEnd);
@@ -7330,6 +7962,15 @@ export class ClearNCVisualizer {
       const pos = g.position_xyz || [0, 0, 0];
       const p = project(pos[0] || 0, pos[1] || 0, pos[2] || 0);
       this._drawGougeMarker(ctx, W, H, p[0], p[1], g, isDark);
+    }
+
+    // 7b1. Pulsing 3D Divergence Markers in Compare mode
+    if (isCompare) {
+      for (const div of this._getSetupDivergences(setup)) {
+        const pos = div.position_xyz || [0, 0, 0];
+        const p = project(pos[0] || 0, pos[1] || 0, pos[2] || 0);
+        this._drawDivergenceMarker(ctx, W, H, p[0], p[1], div, isDark);
+      }
     }
 
     // 3D Red Mismatch Callout Pins when STEP Diff is active
@@ -8969,6 +9610,75 @@ export class ClearNCVisualizer {
     ctx.fillText(title, bx + 8, by + 14);
     ctx.fillStyle = isDark ? '#e2e8f0' : '#500724';
     ctx.font = '10.5px monospace';
+    ctx.fillText(sub, bx + 8, by + 27);
+    ctx.restore();
+  }
+
+  _drawDivergenceMarker(ctx, W, H, x, y, div, isDark) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const pulse = 0.5 + 0.5 * Math.sin(this._pulsePhase * 1.1 + 0.6);
+    const outerR = 11 + pulse * 10;
+
+    this._hitDivergenceBoxes.push({ x, y, r: 16, divergence: div });
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(249, 115, 22, ${(0.90 - pulse * 0.52).toFixed(2)})`;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(x, y, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // High-contrast warning triangle core
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.moveTo(x, y - 8);
+    ctx.lineTo(x + 7.5, y + 6);
+    ctx.lineTo(x - 7.5, y + 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    const devMm = Number(div.deviation_mm || 0).toFixed(2);
+    const title = `Δ ${devMm}mm · NC L${div.gcode_line || 1}`;
+    const rawReason = String(div.reason || 'Plan vs G-Code divergence');
+    const sub = rawReason.length > 34 ? `${rawReason.slice(0, 33)}…` : rawReason;
+
+    ctx.font = '700 11px monospace';
+    const w1 = ctx.measureText(title).width;
+    ctx.font = '10px monospace';
+    const w2 = ctx.measureText(sub).width;
+    const boxW = Math.max(w1, w2) + 16;
+    const boxH = 34;
+
+    let bx = x + 16;
+    let by = y - boxH - 10;
+    if (bx + boxW > W - 10) bx = x - boxW - 16;
+    if (by < 48) by = y + 14;
+    bx = clamp(bx, 10, W - boxW - 10);
+    by = clamp(by, 48, H - boxH - 36);
+
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(bx + (bx > x ? 0 : boxW), by + boxH * 0.5);
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? 'rgba(38, 18, 6, 0.95)' : 'rgba(255, 247, 237, 0.96)';
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? '#fdba74' : '#9a3412';
+    ctx.font = '700 11px monospace';
+    ctx.fillText(title, bx + 8, by + 14);
+    ctx.fillStyle = isDark ? '#f1f5f9' : '#431407';
+    ctx.font = '10px monospace';
     ctx.fillText(sub, bx + 8, by + 27);
     ctx.restore();
   }

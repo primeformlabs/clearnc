@@ -256,6 +256,8 @@ pub struct Move {
     pub step_title: String,
     pub op_kind: String,
     pub source_line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcode_line: Option<usize>,
     pub transform_label: String,
 }
 

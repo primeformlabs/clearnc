@@ -17,9 +17,11 @@ use crate::CompiledGcode;
 
 use super::lexer::{parse_gcode_line_with_syntax, DialectSyntax};
 use super::{
-    build_slot_map, finalize_report, fmt_modal, parse_setup_key, parse_soft_jaw_key,
-    parse_step_comment, q_val, r3, resolve_tool_name_slot, validate_mill_arc, GcodeProgramSummary,
-    GcodeVerificationReport, GcodeVerifyIssue, POS_TOL_MM,
+    build_compare_summary, build_slot_map, count_plan_cutting_moves, finalize_report, fmt_modal,
+    is_cutting_seg_kind, parse_setup_key, parse_soft_jaw_key, parse_step_comment,
+    prepare_gcode_simulation, q_val, r3, resolve_tool_name_slot, validate_mill_arc,
+    GcodeDivergence, GcodeProgramSummary, GcodeVerificationReport, GcodeVerifyIssue,
+    COMPARE_TOL_MM, MAX_COMPARE_DIVERGENCES, POS_TOL_MM,
 };
 
 #[derive(Debug, Clone)]
@@ -148,9 +150,12 @@ pub fn verify_mill_gcode_with_options(
     };
 
     let mut all_issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut all_divergences: Vec<GcodeDivergence> = Vec::new();
     let mut prog_summaries: Vec<GcodeProgramSummary> = Vec::new();
     let mut replayed_setups: Vec<SetupMotion> = Vec::new();
     let mut setup_key_by_idx: HashMap<usize, String> = HashMap::new();
+    let mut setup_max_dev: HashMap<usize, f64> = HashMap::new();
+    let mut setup_eq_errors: HashMap<usize, usize> = HashMap::new();
     let mut total_replayed_moves = 0usize;
     let mut global_max_dev = 0.0f64;
 
@@ -180,7 +185,7 @@ pub fn verify_mill_gcode_with_options(
         let expected_setup = plan.setups.iter().find(|s| s.index == setup_idx);
         let exp_setup = prog.setups.get(setup_idx.saturating_sub(1));
 
-        let (summary, mut issues, replayed_sm) = replay_and_verify_mill_setup(
+        let (summary, mut issues, mut divs, replayed_sm) = replay_and_verify_mill_setup(
             prog_key,
             nc_text,
             controller,
@@ -194,8 +199,14 @@ pub fn verify_mill_gcode_with_options(
         );
         total_replayed_moves += summary.replayed_moves;
         global_max_dev = global_max_dev.max(summary.max_deviation_mm);
+        setup_max_dev
+            .entry(setup_idx)
+            .and_modify(|v| *v = v.max(summary.max_deviation_mm))
+            .or_insert(summary.max_deviation_mm);
+        *setup_eq_errors.entry(setup_idx).or_insert(0) += summary.equivalence_errors;
         prog_summaries.push(summary);
         all_issues.append(&mut issues);
+        all_divergences.append(&mut divs);
         replayed_setups.push(replayed_sm);
     }
 
@@ -212,7 +223,18 @@ pub fn verify_mill_gcode_with_options(
     };
 
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
-        let sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
+        let mut sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
+        prepare_gcode_simulation(&mut sim, &setup_key_by_idx);
+        for s in &sim.setups {
+            let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
+            let pkey = setup_key_by_idx
+                .get(&s.setup_index)
+                .cloned()
+                .unwrap_or_else(|| format!("setup_{}", s.setup_index));
+            if let Some(ps) = prog_summaries.iter_mut().find(|p| p.program_key == pkey) {
+                ps.gcode_cutting_segments = gc_cuts;
+            }
+        }
         for c in &sim.collisions {
             let pkey = setup_key_by_idx
                 .get(&c.setup_index)
@@ -242,6 +264,15 @@ pub fn verify_mill_gcode_with_options(
         None
     };
 
+    let compare = Some(build_compare_summary(
+        plan,
+        gcode_sim.as_ref(),
+        &setup_key_by_idx,
+        &setup_max_dev,
+        &setup_eq_errors,
+        all_divergences,
+    ));
+
     finalize_report(
         controller,
         &prog.flavor,
@@ -249,6 +280,7 @@ pub fn verify_mill_gcode_with_options(
         global_max_dev,
         prog_summaries,
         all_issues,
+        compare,
         gcode_sim,
     )
 }
@@ -265,9 +297,30 @@ fn replay_and_verify_mill_setup(
     slot_map: &HashMap<String, ToolSlot>,
     all_tool_names: &[String],
     opts: &Mill3PostOptions,
-) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, SetupMotion) {
+) -> (GcodeProgramSummary, Vec<GcodeVerifyIssue>, Vec<GcodeDivergence>, SetupMotion) {
     let mut issues: Vec<GcodeVerifyIssue> = Vec::new();
+    let mut divergences: Vec<GcodeDivergence> = Vec::new();
     let lines: Vec<&str> = nc_text.lines().collect();
+
+    let expected_m00_moves: Vec<&Move> = expected_setup
+        .map(|s| {
+            s.moves
+                .iter()
+                .filter(|mv| match mv.kind.as_str() {
+                    "pause" => {
+                        let is_seed_probe = mv.meta["seed_kind"].as_str() == Some("operator_seed")
+                            && mv.meta["mode"].as_str() == Some("probe");
+                        let is_guided = mv.meta["mode"].as_str() == Some("guided_macro")
+                            || mv.meta["guided_macro"].as_bool().unwrap_or(false);
+                        !is_seed_probe && !is_guided
+                    }
+                    "inprocess_probe" => mv.meta["mode"].as_str().unwrap_or("manual") != "probe",
+                    _ => false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut m00_cursor = 0usize;
 
     let retract_z = exp_setup
         .and_then(|s| q_val(s.safety.get("retract_z"), &[Dimension::Length]))
@@ -1637,23 +1690,55 @@ fn replay_and_verify_mill_setup(
             }
             events.push(MillReplayEvent::Pause { line: line_no });
             let reason = pl.comments.first().cloned().unwrap_or_else(|| "M00".into());
-            let reason_u = reason.to_ascii_uppercase();
-            let step_u = cur_step_title.to_ascii_uppercase();
-            let is_non_swap_pause = reason_u.contains("PRE-CUT SETUP")
-                || reason_u.contains("LOCATE")
-                || reason_u.contains("RECLAMP");
-            let is_clamp_swap = reason_u.contains("CLAMP SWAP")
-                || step_u.contains("CLAMP SWAP")
-                || (!is_non_swap_pause
-                    && (setup_has_clamp_swap || reason_u.contains("CLAMP") || step_u.contains("CLAMP")));
+            let matched_exp = expected_m00_moves.get(m00_cursor).copied();
+            m00_cursor += 1;
+            let (pause_op_kind, pause_meta, pause_step_idx, pause_step_title) =
+                if let Some(exp_mv) = matched_exp {
+                    let mut m = exp_mv.meta.clone();
+                    if let Some(obj) = m.as_object_mut() {
+                        if !obj.contains_key("reason") {
+                            obj.insert("reason".into(), json!(reason));
+                        }
+                    } else {
+                        m = json!({ "reason": reason });
+                    }
+                    let st_idx = if cur_step_title == "G-code Replay" {
+                        exp_mv.step_index
+                    } else {
+                        cur_step_index
+                    };
+                    let st_title = if cur_step_title == "G-code Replay" && !exp_mv.step_title.is_empty() {
+                        exp_mv.step_title.clone()
+                    } else {
+                        cur_step_title.clone()
+                    };
+                    (exp_mv.op_kind.clone(), m, st_idx, st_title)
+                } else {
+                    let reason_u = reason.to_ascii_uppercase();
+                    let step_u = cur_step_title.to_ascii_uppercase();
+                    let is_non_swap_pause = reason_u.contains("PRE-CUT SETUP")
+                        || reason_u.contains("LOCATE")
+                        || reason_u.contains("RECLAMP");
+                    let is_clamp_swap = reason_u.contains("CLAMP SWAP")
+                        || step_u.contains("CLAMP SWAP")
+                        || (!is_non_swap_pause
+                            && (setup_has_clamp_swap || reason_u.contains("CLAMP") || step_u.contains("CLAMP")));
+                    (
+                        if is_clamp_swap { "clamp_swap".into() } else { "pause".into() },
+                        json!({ "reason": reason }),
+                        cur_step_index,
+                        cur_step_title.clone(),
+                    )
+                };
             sim_moves.push(Move {
                 kind: "pause".into(),
                 setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
-                step_index: cur_step_index,
-                step_title: cur_step_title.clone(),
-                op_kind: if is_clamp_swap { "clamp_swap".into() } else { "pause".into() },
+                step_index: pause_step_idx,
+                step_title: pause_step_title,
+                op_kind: pause_op_kind,
                 source_line: line_no,
-                meta: json!({ "reason": reason }),
+                gcode_line: Some(line_no),
+                meta: pause_meta,
                 ..Default::default()
             });
             continue;
@@ -2976,6 +3061,7 @@ fn replay_and_verify_mill_setup(
             &expected_events,
             &events,
             &mut issues,
+            &mut divergences,
         ));
     }
     let equivalence_errors = issues[eq_start..]
@@ -2983,9 +3069,16 @@ fn replay_and_verify_mill_setup(
         .filter(|i| i.severity == Severity::Error)
         .count();
 
+    let plan_cutting_segments = expected_setup.map(count_plan_cutting_moves).unwrap_or(0);
+    let gcode_cutting_segments = sim_moves
+        .iter()
+        .filter(|m| super::is_cutting_move_kind(&m.kind))
+        .count();
+
     let summary = GcodeProgramSummary {
         program_key: program_key.to_string(),
         kind: "mill_setup".into(),
+        setup_index: Some(setup_idx),
         ok: modal_errors == 0 && equivalence_errors == 0,
         total_lines: lines.len(),
         replayed_moves: events.len(),
@@ -2994,7 +3087,16 @@ fn replay_and_verify_mill_setup(
         sim_collisions: 0,
         part_gouges: 0,
         max_deviation_mm: r3(max_dev),
+        plan_cutting_segments,
+        gcode_cutting_segments,
+        matched: equivalence_errors == 0 && max_dev <= COMPARE_TOL_MM && divergences.is_empty(),
     };
+
+    for mv in &mut sim_moves {
+        if mv.gcode_line.is_none() && mv.source_line > 0 {
+            mv.gcode_line = Some(mv.source_line);
+        }
+    }
 
     let replayed_sm = SetupMotion {
         index: setup_idx,
@@ -3011,7 +3113,7 @@ fn replay_and_verify_mill_setup(
         moves: sim_moves,
     };
 
-    (summary, issues, replayed_sm)
+    (summary, issues, divergences, replayed_sm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3106,7 +3208,7 @@ fn verify_single_soft_jaw_program(
         sm
     });
 
-    let (mut summary, issues, _replayed) = replay_and_verify_mill_setup(
+    let (mut summary, issues, _divs, _replayed) = replay_and_verify_mill_setup(
         program_key,
         nc_text,
         controller,
@@ -3584,6 +3686,7 @@ fn compare_mill_events(
     expected: &[MillReplayEvent],
     actual: &[MillReplayEvent],
     issues: &mut Vec<GcodeVerifyIssue>,
+    divergences: &mut Vec<GcodeDivergence>,
 ) -> f64 {
     let mut max_dev = 0.0f64;
     let n = expected.len().min(actual.len());
@@ -3656,6 +3759,16 @@ fn compare_mill_events(
             ) => {
                 let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
                 max_dev = max_dev.max(d);
+                if d > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ax), r3(*ay), r3(*az)],
+                        deviation_mm: r3(d),
+                        reason: format!("{} endpoint diverged by {:.3}mm", actual[idx].label(), d),
+                    });
+                }
                 if d > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
@@ -3686,6 +3799,20 @@ fn compare_mill_events(
                 MillReplayEvent::Arc { cw: acw, x: ax, y: ay, z: az, line: gc_ln },
             ) => {
                 if ecw != acw {
+                    if divergences.len() < MAX_COMPARE_DIVERGENCES {
+                        divergences.push(GcodeDivergence {
+                            setup_index: setup_idx,
+                            program_key: program_key.into(),
+                            gcode_line: *gc_ln,
+                            position_xyz: [r3(*ax), r3(*ay), r3(*az)],
+                            deviation_mm: r3(((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt()),
+                            reason: format!(
+                                "Arc direction mismatch: {} vs expected {}",
+                                if *acw { "G02" } else { "G03" },
+                                if *ecw { "G02" } else { "G03" }
+                            ),
+                        });
+                    }
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC04".into(),
@@ -3705,6 +3832,16 @@ fn compare_mill_events(
                 }
                 let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
                 max_dev = max_dev.max(d);
+                if d > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ax), r3(*ay), r3(*az)],
+                        deviation_mm: r3(d),
+                        reason: format!("Arc endpoint diverged by {:.3}mm", d),
+                    });
+                }
                 if d > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {
@@ -3730,6 +3867,16 @@ fn compare_mill_events(
                 let d = ((ex - ax).powi(2) + (ey - ay).powi(2) + (ez - az).powi(2)).sqrt();
                 let dr = (er - ar).abs();
                 max_dev = max_dev.max(d).max(dr);
+                if d.max(dr) > COMPARE_TOL_MM && divergences.len() < MAX_COMPARE_DIVERGENCES {
+                    divergences.push(GcodeDivergence {
+                        setup_index: setup_idx,
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        position_xyz: [r3(*ax), r3(*ay), r3(*az)],
+                        deviation_mm: r3(d.max(dr)),
+                        reason: format!("Rigid tap G84 diverged by {:.3}mm", d.max(dr)),
+                    });
+                }
                 if d > POS_TOL_MM || dr > POS_TOL_MM {
                     reported += 1;
                     issues.push(GcodeVerifyIssue {

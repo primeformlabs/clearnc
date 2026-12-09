@@ -75,8 +75,9 @@ pub use expander::ExpandedProgram;
 pub use gcode_verify::{
     verify_compiled_gcode, verify_compiled_gcode_with_options, verify_lathe_gcode,
     verify_lathe_gcode_with_options, verify_mill5_gcode, verify_mill_gcode,
-    verify_mill_gcode_with_options, verify_millturn_gcode, DialectSyntax, GcodeProgramSummary,
-    GcodeVerificationReport, GcodeVerifyIssue, PartGougeFinding,
+    verify_mill_gcode_with_options, verify_millturn_gcode, DialectSyntax, GcodeCompareSummary,
+    GcodeDivergence, GcodeProgramSummary, GcodeSetupCompare, GcodeVerificationReport,
+    GcodeVerifyIssue, PartGougeFinding, COMPARE_TOL_MM,
 };
 pub use geom2d::PolyVertex;
 pub use machines::{

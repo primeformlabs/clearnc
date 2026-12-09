@@ -1692,6 +1692,22 @@ export const STUDIO_CSS = /* css */ `
 .gcode-row.is-traced {
   background: var(--bg-traced);
 }
+.gcode-row.is-sim-active {
+  background: rgba(6, 182, 212, 0.16);
+  box-shadow: inset 3px 0 0 #06b6d4;
+}
+.studio-root[data-theme="light"] .gcode-row.is-sim-active {
+  background: rgba(8, 145, 178, 0.13);
+  box-shadow: inset 3px 0 0 #0891b2;
+}
+.gcode-row.is-sim-active .gcode-ln {
+  color: #22d3ee;
+  font-weight: 700;
+}
+.studio-root[data-theme="light"] .gcode-row.is-sim-active .gcode-ln {
+  color: #0e7490;
+  font-weight: 700;
+}
 .gcode-row.is-gc-error {
   background: color-mix(in srgb, var(--red-bg) 85%, transparent);
   box-shadow: inset 3px 0 0 var(--red);
@@ -1907,6 +1923,25 @@ export const STUDIO_CSS = /* css */ `
   font-size: 10.5px;
   white-space: nowrap;
 }
+.viz-source-seg {
+  border-color: color-mix(in srgb, #06b6d4 40%, var(--border-strong));
+  background: color-mix(in srgb, var(--bg-surface) 80%, transparent);
+}
+.viz-source-seg .viz-btn {
+  font-weight: 600;
+}
+.viz-source-seg .viz-btn[data-sim-source="gcode"].active,
+.viz-source-seg .viz-btn[data-sim-source="compare"].active {
+  background: #06b6d4;
+  border-color: #06b6d4;
+  color: #06141a;
+}
+.studio-root[data-theme="light"] .viz-source-seg .viz-btn[data-sim-source="gcode"].active,
+.studio-root[data-theme="light"] .viz-source-seg .viz-btn[data-sim-source="compare"].active {
+  background: #0891b2;
+  border-color: #0891b2;
+  color: #ffffff;
+}
 .viz-btn, .viz-select {
   height: 25px;
   font-size: 11px;
@@ -1980,10 +2015,124 @@ export const STUDIO_CSS = /* css */ `
   padding: 6px 10px;
   backdrop-filter: blur(4px);
 }
-.viz-hud-tl {
+.viz-hud-tl-stack {
+  position: absolute;
   top: 10px;
   left: 10px;
-  max-width: min(310px, 46%);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: min(268px, 45%);
+  pointer-events: none;
+}
+.viz-hud-tl {
+  position: static;
+  max-width: 100%;
+}
+.viz-hud-gcode {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  margin-top: 5px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(6, 182, 212, 0.42);
+  background: rgba(6, 182, 212, 0.11);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  pointer-events: auto;
+  overflow: hidden;
+  transition: border-color 0.14s, background 0.14s;
+}
+.viz-hud-gcode:hover {
+  border-color: rgba(34, 211, 238, 0.78);
+  background: rgba(6, 182, 212, 0.19);
+}
+.studio-root[data-theme="light"] .viz-hud-gcode {
+  border-color: rgba(8, 145, 178, 0.42);
+  background: rgba(8, 145, 178, 0.09);
+}
+.studio-root[data-theme="light"] .viz-hud-gcode:hover {
+  border-color: rgba(8, 145, 178, 0.75);
+  background: rgba(8, 145, 178, 0.16);
+}
+.viz-hud-nc-ln {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: #22d3ee;
+  letter-spacing: 0.01em;
+}
+.studio-root[data-theme="light"] .viz-hud-nc-ln {
+  color: #0e7490;
+}
+.viz-hud-nc-sep {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.viz-hud-nc-code {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+.viz-compare-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(5px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+  pointer-events: auto;
+  cursor: default;
+}
+.viz-compare-badge.is-match {
+  border-color: color-mix(in srgb, var(--green) 58%, transparent);
+  background: color-mix(in srgb, var(--green-bg) 82%, var(--bg-surface));
+  color: var(--green);
+}
+.viz-compare-badge.is-warn {
+  border-color: color-mix(in srgb, var(--amber) 62%, transparent);
+  background: color-mix(in srgb, var(--amber-bg) 85%, var(--bg-surface));
+  color: var(--amber);
+  cursor: pointer;
+}
+.viz-compare-badge.is-diff {
+  border-color: color-mix(in srgb, var(--red) 68%, transparent);
+  background: color-mix(in srgb, var(--red-bg) 86%, var(--bg-surface));
+  color: var(--red);
+  cursor: pointer;
+}
+.viz-compare-badge.is-warn:hover,
+.viz-compare-badge.is-diff:hover {
+  filter: brightness(1.08);
+}
+.viz-compare-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 .viz-hud-step {
   font-size: 12.5px;
@@ -2101,10 +2250,13 @@ export const STUDIO_CSS = /* css */ `
 .viz-hud-bl {
   bottom: 10px;
   left: 10px;
+  z-index: 5;
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 10.5px;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  max-width: calc(58% - 14px);
+  font-size: 10px;
   font-family: var(--font-mono);
   color: var(--text-secondary);
   padding: 4px 8px;
@@ -2123,7 +2275,11 @@ export const STUDIO_CSS = /* css */ `
 .viz-hud-br {
   bottom: 10px;
   right: 10px;
-  font-size: 10.5px;
+  max-width: calc(42% - 14px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
   color: var(--text-muted);
   padding: 4px 8px;
 }

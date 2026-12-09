@@ -37,6 +37,8 @@ pub use millturn::verify_millturn_gcode;
 
 pub(crate) const POS_TOL_MM: f64 = 0.015;
 pub(crate) const ARC_RAD_TOL_MM: f64 = 0.05;
+pub const COMPARE_TOL_MM: f64 = 0.05;
+pub(crate) const MAX_COMPARE_DIVERGENCES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcodeVerifyIssue {
@@ -67,9 +69,43 @@ pub struct PartGougeFinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcodeDivergence {
+    pub setup_index: usize,
+    pub program_key: String,
+    pub gcode_line: usize,
+    pub position_xyz: [f64; 3],
+    pub deviation_mm: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcodeSetupCompare {
+    pub setup_index: usize,
+    pub program_key: String,
+    pub max_deviation_mm: f64,
+    pub plan_cutting_segments: usize,
+    pub gcode_cutting_segments: usize,
+    pub matched: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergences: Vec<GcodeDivergence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcodeCompareSummary {
+    pub matched: bool,
+    pub tolerance_mm: f64,
+    pub max_deviation_mm: f64,
+    pub setups: Vec<GcodeSetupCompare>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergences: Vec<GcodeDivergence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcodeProgramSummary {
     pub program_key: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_index: Option<usize>,
     pub ok: bool,
     pub total_lines: usize,
     pub replayed_moves: usize,
@@ -79,6 +115,12 @@ pub struct GcodeProgramSummary {
     #[serde(default)]
     pub part_gouges: usize,
     pub max_deviation_mm: f64,
+    #[serde(default)]
+    pub plan_cutting_segments: usize,
+    #[serde(default)]
+    pub gcode_cutting_segments: usize,
+    #[serde(default)]
+    pub matched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +140,9 @@ pub struct GcodeVerificationReport {
     pub issues: Vec<GcodeVerifyIssue>,
     #[serde(default)]
     pub gouges: Vec<PartGougeFinding>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<GcodeCompareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gcode_simulation: Option<SimulationResult>,
 }
 
@@ -149,6 +193,21 @@ pub(crate) fn parse_step_comment(comments: &[String]) -> Option<(usize, String)>
         }
     }
     None
+}
+
+pub(crate) fn parse_raw_step_comment(line: &str) -> Option<(usize, String)> {
+    let t = line.trim();
+    let inner = if let Some(rest) = t.strip_prefix(';') {
+        rest.trim()
+    } else if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        t[1..t.len() - 1].trim()
+    } else {
+        return None;
+    };
+    let rest = inner.strip_prefix("STEP ")?;
+    let (num_s, title) = rest.split_once(':')?;
+    let idx = num_s.trim().parse::<usize>().ok()?;
+    Some((idx, title.trim().to_string()))
 }
 
 pub(crate) fn parse_setup_comment(comments: &[String]) -> Option<usize> {
@@ -366,6 +425,102 @@ pub(crate) fn validate_mill_arc(
     }
 }
 
+pub(crate) fn is_cutting_move_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" | "cycle_thread"
+    )
+}
+
+pub(crate) fn is_cutting_seg_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "cut" | "arc_cw" | "arc_ccw" | "drill" | "thread" | "groove" | "part_off"
+    )
+}
+
+pub(crate) fn count_plan_cutting_moves(setup: &crate::motion::SetupMotion) -> usize {
+    setup.moves.iter().filter(|m| is_cutting_move_kind(&m.kind)).count()
+}
+
+pub(crate) fn prepare_gcode_simulation(
+    sim: &mut SimulationResult,
+    setup_key_by_idx: &HashMap<usize, String>,
+) {
+    for setup in &mut sim.setups {
+        let key = setup_key_by_idx
+            .get(&setup.setup_index)
+            .cloned()
+            .unwrap_or_else(|| format!("setup_{}", setup.setup_index));
+        setup.gcode_program_key = Some(key);
+        // Strip analytic plan CAD models from G-code replay simulation so Studio renders the
+        // actual G-code-carved heightfield / 3D volumetric voxel solid rather than an uncut CAD block,
+        // and avoids duplicating heavy CAD triangle meshes over the wire.
+        if let Some(mill) = setup.mill.as_mut() {
+            mill.cad = None;
+        }
+        if let Some(mill5) = setup.mill5.as_mut() {
+            mill5.cad = None;
+        }
+    }
+}
+
+pub(crate) fn build_compare_summary(
+    plan: &MotionPlan,
+    gcode_sim: Option<&SimulationResult>,
+    setup_key_by_idx: &HashMap<usize, String>,
+    setup_max_dev: &HashMap<usize, f64>,
+    setup_eq_errors: &HashMap<usize, usize>,
+    mut divergences: Vec<GcodeDivergence>,
+) -> GcodeCompareSummary {
+    if divergences.len() > MAX_COMPARE_DIVERGENCES {
+        divergences.truncate(MAX_COMPARE_DIVERGENCES);
+    }
+    let mut setups = Vec::with_capacity(plan.setups.len());
+    let mut overall_max_dev = 0.0f64;
+
+    for sp in &plan.setups {
+        let s_idx = sp.index;
+        let program_key = setup_key_by_idx
+            .get(&s_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("setup_{s_idx}"));
+        let max_dev = setup_max_dev.get(&s_idx).copied().unwrap_or(0.0);
+        overall_max_dev = overall_max_dev.max(max_dev);
+        let plan_cutting_segments = count_plan_cutting_moves(sp);
+        let gcode_cutting_segments = gcode_sim
+            .and_then(|sim| sim.setups.iter().find(|s| s.setup_index == s_idx))
+            .map(|s| s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count())
+            .unwrap_or(0);
+        let setup_divs: Vec<GcodeDivergence> = divergences
+            .iter()
+            .filter(|d| d.setup_index == s_idx)
+            .cloned()
+            .collect();
+        let eq_errs = setup_eq_errors.get(&s_idx).copied().unwrap_or(0);
+        let matched = eq_errs == 0 && max_dev <= COMPARE_TOL_MM && setup_divs.is_empty();
+        setups.push(GcodeSetupCompare {
+            setup_index: s_idx,
+            program_key,
+            max_deviation_mm: r3(max_dev),
+            plan_cutting_segments,
+            gcode_cutting_segments,
+            matched,
+            divergences: setup_divs,
+        });
+    }
+
+    let matched = setups.iter().all(|s| s.matched) && divergences.is_empty();
+    GcodeCompareSummary {
+        matched,
+        tolerance_mm: COMPARE_TOL_MM,
+        max_deviation_mm: r3(overall_max_dev),
+        setups,
+        divergences,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_report(
     controller: &str,
     flavor: &str,
@@ -373,6 +528,7 @@ pub(crate) fn finalize_report(
     max_deviation_mm: f64,
     programs: Vec<GcodeProgramSummary>,
     issues: Vec<GcodeVerifyIssue>,
+    compare: Option<GcodeCompareSummary>,
     gcode_simulation: Option<SimulationResult>,
 ) -> GcodeVerificationReport {
     let error_count = issues.iter().filter(|i| i.severity == Severity::Error).count();
@@ -393,6 +549,7 @@ pub(crate) fn finalize_report(
         programs,
         issues,
         gouges: Vec::new(),
+        compare,
         gcode_simulation,
     }
 }
@@ -452,6 +609,7 @@ pub fn verify_compiled_gcode_with_options(
             programs: Vec::new(),
             issues: Vec::new(),
             gouges: Vec::new(),
+            compare: None,
             gcode_simulation: None,
         },
     };
