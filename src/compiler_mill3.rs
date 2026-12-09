@@ -2948,7 +2948,42 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
                                     .collect();
 
-                                if op.kind == "pocket"
+                                if try_compile_multistage_split_pocket(
+                                    prog,
+                                    setup,
+                                    op,
+                                    tool,
+                                    cont,
+                                    &island_contours,
+                                    &drilled_pilots,
+                                    tdia,
+                                    tr,
+                                    eff_inset,
+                                    z_top,
+                                    z_bottom,
+                                    target_bot,
+                                    step_down,
+                                    step_over_mm,
+                                    leave_w,
+                                    leave_f,
+                                    feed,
+                                    plunge_feed,
+                                    retract_z,
+                                    clearance_z,
+                                    cut_dir,
+                                    resolved_rpm,
+                                    &entry_strategy,
+                                    use_helix,
+                                    req_helix_r,
+                                    helix_ramp_deg,
+                                    cad_boundary.as_ref(),
+                                    &cad_islands,
+                                    &mut deepest_emitted_cut_z,
+                                    &base,
+                                    &mut moves,
+                                ) {
+                                    // Handled by multi-stage clamp-aware pocket/slot splitter.
+                                } else if op.kind == "pocket"
                                     && crate::adaptive_mill::try_compile_adaptive_or_open_pocket(
                                         prog,
                                         setup,
@@ -10955,6 +10990,940 @@ fn compile_face_mill_op(
         z: Some(retract_z),
         ..base.clone()
     });
+}
+
+/// Compiles a multi-stage split `pocket` or `rest_pocket` (`_ms_stage_mode == "split"`) for its
+/// assigned stage `_ms_stage_index`, honoring active clamp + stepped tool-holder clearance,
+/// blend overlap across stages, safe open/helical/ramp entries, and wall/island gouge safety.
+#[allow(clippy::too_many_arguments)]
+fn try_compile_multistage_split_pocket(
+    prog: &ExpandedProgram,
+    setup: &crate::expander::ExpandedSetup,
+    op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
+    cont: &EvaluatedContour,
+    island_contours: &[&EvaluatedContour],
+    drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    tdia: f64,
+    tr: f64,
+    eff_inset: f64,
+    z_top: f64,
+    z_bottom: f64,
+    target_bot: f64,
+    step_down: f64,
+    step_over_mm: f64,
+    leave_w: f64,
+    leave_f: f64,
+    feed: f64,
+    plunge_feed: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: &str,
+    resolved_rpm: Option<f64>,
+    entry_strategy: &EntryStrategy,
+    use_helix: bool,
+    req_helix_r: f64,
+    helix_ramp_deg: f64,
+    cad_boundary: Option<&serde_json::Value>,
+    cad_islands: &[serde_json::Value],
+    deepest_emitted_cut_z: &mut f64,
+    base: &Move,
+    moves: &mut Vec<Move>,
+) -> bool {
+    if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) != Some("split") {
+        return false;
+    }
+    let Some(s_idx) = op
+        .fields
+        .get("_ms_stage_index")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round() as usize)
+    else {
+        return false;
+    };
+    let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) else {
+        return false;
+    };
+    if s_idx >= cfg.stages.len() {
+        return false;
+    }
+    let min_stage = op
+        .fields
+        .get("_ms_min_stage")
+        .and_then(EvalVal::as_qty)
+        .map(|q| q.value.round() as usize)
+        .unwrap_or(0);
+    let ms_emit_cad = op
+        .fields
+        .get("_ms_emit_cad")
+        .and_then(EvalVal::as_bool)
+        .unwrap_or(true);
+    let face_plans = crate::workholding_stages::face_mill_plans_for_setup(prog, setup, &cfg);
+    let plan = crate::workholding_stages::plan_pocket_stages(
+        prog,
+        op,
+        &cfg,
+        tool,
+        cut_dir,
+        min_stage,
+        &face_plans,
+    );
+
+    let climb = cut_dir != "conventional";
+    let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
+    let climb_ccw = climb ^ (det < 0.0);
+    let concave_arc = if tr > 0.1 { Some((tr, climb_ccw)) } else { None };
+    let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
+
+    match plan.kind {
+        crate::workholding_stages::PocketSplitKind::Atomic(_) => false,
+
+        crate::workholding_stages::PocketSplitKind::NarrowSlot { axis, stage_segs } => {
+            let Some(segs) = stage_segs.get(s_idx) else {
+                return true;
+            };
+            if segs.is_empty() {
+                return true;
+            }
+            let moves_start = moves.len();
+            let adaptive_cfg = if op.kind == "pocket" {
+                crate::adaptive_mill::resolve_adaptive_config(
+                    prog,
+                    op,
+                    tool,
+                    tdia,
+                    feed,
+                    plunge_feed,
+                    resolved_rpm,
+                    mat_env.work_hardening,
+                    false,
+                    axis.r_peel >= 0.4,
+                )
+            } else {
+                None
+            };
+            let cut_feed = adaptive_cfg.as_ref().map_or(feed, |c| c.linear_cut_feed);
+            let step_s = adaptive_cfg
+                .as_ref()
+                .map_or(step_over_mm, |c| c.effective_ae_mm)
+                .min(tdia * 0.25)
+                .max(0.4);
+            let peel_scale = (axis.r_peel / (axis.r_peel + tr)).clamp(0.25, 1.0);
+            let peel_arc_feed = if peel_scale < 0.92 {
+                let raw = (cut_feed * peel_scale) * 10.0;
+                let capped = adaptive_cfg
+                    .as_ref()
+                    .map_or(raw.round() / 10.0, |c| (raw / 10.0).min(c.max_feed_mm_min));
+                (capped * 10.0).round() / 10.0
+            } else {
+                cut_feed
+            };
+            let arc_kind = if climb_ccw { "arc_ccw" } else { "arc_cw" };
+            let t_sign = if climb { 1.0 } else { -1.0 };
+            let vx = -axis.uy;
+            let vy = axis.ux;
+            let to_world = |s: f64, t: f64| -> (f64, f64) {
+                op.transform
+                    .apply_xy(axis.cx + s * axis.ux + t * vx, axis.cy + s * axis.uy + t * vy)
+            };
+            let inv_tf = |p: (f64, f64)| -> (f64, f64) {
+                let rx = p.0 - op.transform.tx;
+                let ry = p.1 - op.transform.ty;
+                if det.abs() < 1e-12 {
+                    (rx, ry)
+                } else {
+                    (
+                        (op.transform.d * rx - op.transform.b * ry) / det,
+                        (-op.transform.c * rx + op.transform.a * ry) / det,
+                    )
+                }
+            };
+            let emit_return = |ms: &mut Vec<Move>,
+                               from: (f64, f64),
+                               to: (f64, f64),
+                               z_next: f64,
+                               z_cap: f64| {
+                if (to.0 - from.0).hypot(to.1 - from.1) <= 1e-3 {
+                    return;
+                }
+                if let Some(ref acfg) = adaptive_cfg {
+                    crate::adaptive_mill::emit_micro_lift_return(
+                        ms, base, from, to, z_next, z_cap, acfg,
+                    );
+                } else {
+                    ms.push(Move {
+                        kind: "linear".into(),
+                        x: Some(to.0),
+                        y: Some(to.1),
+                        z: Some(z_next),
+                        feed: Some(cut_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                }
+            };
+
+            let build_clipped_wall_paths =
+                |seg: &crate::workholding_stages::NarrowSlotStageSeg| -> Vec<ContourPath2D> {
+                    let r = axis.r_peel;
+                    if r <= 1e-3 {
+                        return Vec::new();
+                    }
+                    let p_bl = to_world(seg.s_start, -r);
+                    let p_br = to_world(seg.s_end, -r);
+                    let p_tr = to_world(seg.s_end, r);
+                    let p_tl = to_world(seg.s_start, r);
+                    let c_neg = to_world(seg.s_start, 0.0);
+                    let c_pos = to_world(seg.s_end, 0.0);
+
+                    let raw = match (seg.has_neg_cap, seg.has_pos_cap) {
+                        (true, true) => vec![ContourPath2D {
+                            start: p_bl,
+                            segs: vec![
+                                PathSeg2D::Line { to: p_br },
+                                PathSeg2D::Arc {
+                                    to: p_tr,
+                                    center: c_pos,
+                                    ccw: climb_ccw,
+                                },
+                                PathSeg2D::Line { to: p_tl },
+                                PathSeg2D::Arc {
+                                    to: p_bl,
+                                    center: c_neg,
+                                    ccw: climb_ccw,
+                                },
+                            ],
+                        }],
+                        (true, false) => vec![ContourPath2D {
+                            start: p_tr,
+                            segs: vec![
+                                PathSeg2D::Line { to: p_tl },
+                                PathSeg2D::Arc {
+                                    to: p_bl,
+                                    center: c_neg,
+                                    ccw: climb_ccw,
+                                },
+                                PathSeg2D::Line { to: p_br },
+                            ],
+                        }],
+                        (false, true) => vec![ContourPath2D {
+                            start: p_bl,
+                            segs: vec![
+                                PathSeg2D::Line { to: p_br },
+                                PathSeg2D::Arc {
+                                    to: p_tr,
+                                    center: c_pos,
+                                    ccw: climb_ccw,
+                                },
+                                PathSeg2D::Line { to: p_tl },
+                            ],
+                        }],
+                        (false, false) => vec![
+                            ContourPath2D {
+                                start: p_bl,
+                                segs: vec![PathSeg2D::Line { to: p_br }],
+                            },
+                            ContourPath2D {
+                                start: p_tr,
+                                segs: vec![PathSeg2D::Line { to: p_tl }],
+                            },
+                        ],
+                    };
+                    if climb {
+                        raw
+                    } else {
+                        raw.into_iter().map(|p| p.reversed()).collect()
+                    }
+                };
+
+            let mut z_cur = z_top;
+            while z_cur > target_bot + 1e-6 {
+                let z_next = (z_cur - step_down).max(target_bot);
+                let entry_z_top = z_cur.max(*deepest_emitted_cut_z);
+                let z_cap = (entry_z_top + clearance_z).min(retract_z);
+
+                for seg in segs {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(retract_z),
+                        ..base.clone()
+                    });
+
+                    if axis.r_peel >= 0.4 {
+                        // Pick entry position along centerline inside [seg.s_start, seg.s_end]
+                        let mut s_entry = seg.entry_s.clamp(seg.s_start, seg.s_end);
+                        let mut pilot_dia: Option<f64> = None;
+                        if !seg.entry_in_cleared {
+                            for &(px, py, pdia, pz_top, pz_bot) in drilled_pilots {
+                                if pz_top < z_cur - 0.1 || pz_bot > z_next + 0.1 || pdia < tdia * 0.5
+                                {
+                                    continue;
+                                }
+                                let (lx, ly) = inv_tf((px, py));
+                                let s_p = (lx - axis.cx) * axis.ux + (ly - axis.cy) * axis.uy;
+                                let t_p = (lx - axis.cx) * vx + (ly - axis.cy) * vy;
+                                if t_p.abs() <= 0.35
+                                    && s_p >= seg.s_start - 0.1
+                                    && s_p <= seg.s_end + 0.1
+                                    && pilot_dia.is_none_or(|d| pdia > d)
+                                {
+                                    s_entry = s_p.clamp(seg.s_start, seg.s_end);
+                                    pilot_dia = Some(pdia);
+                                }
+                            }
+                        }
+
+                        // 1. Clean helical or open-cavity entry at (s_entry, 0)
+                        let entry_c = to_world(s_entry, 0.0);
+                        let mut opened_r = 0.0f64;
+                        if use_helix && req_helix_r > 0.2 {
+                            let hr = if let Some(pdia) = pilot_dia.filter(|&d| d >= tdia + 0.5) {
+                                let inside_p = ((pdia - tdia) * 0.5 - 0.05).max(0.0);
+                                if inside_p > 0.2 {
+                                    req_helix_r.min(inside_p).min(axis.r_peel - 0.05)
+                                } else {
+                                    req_helix_r.min(axis.r_peel - 0.05)
+                                }
+                            } else {
+                                req_helix_r.min(axis.r_peel - 0.05)
+                            };
+                            if hr > 0.2 {
+                                emit_helix_entry(
+                                    moves,
+                                    base,
+                                    (entry_c.0 + hr, entry_c.1),
+                                    entry_c,
+                                    entry_z_top,
+                                    z_next,
+                                    clearance_z,
+                                    helix_ramp_deg,
+                                    plunge_feed,
+                                );
+                                opened_r = hr;
+                            } else {
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    x: Some(entry_c.0),
+                                    y: Some(entry_c.1),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    z: Some(crate::cycle_opt::live_z_approach(
+                                        entry_z_top,
+                                        z_top.max(*deepest_emitted_cut_z),
+                                        clearance_z,
+                                        retract_z,
+                                    )),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    z: Some(z_next),
+                                    feed: Some(plunge_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                            }
+                        } else {
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(entry_c.0),
+                                y: Some(entry_c.1),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                z: Some(crate::cycle_opt::live_z_approach(
+                                    entry_z_top,
+                                    z_top.max(*deepest_emitted_cut_z),
+                                    clearance_z,
+                                    retract_z,
+                                )),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                z: Some(z_next),
+                                feed: Some(plunge_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                        }
+
+                        // 2. Concentrically open entry circle up to r_peel
+                        let mut cur_r = (opened_r + step_s).min(axis.r_peel);
+                        loop {
+                            let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+                            let r_feed = if r_scale < 0.92 {
+                                let raw = cut_feed * r_scale;
+                                let capped = adaptive_cfg
+                                    .as_ref()
+                                    .map_or(raw, |c| raw.min(c.max_feed_mm_min));
+                                (capped * 10.0).round() / 10.0
+                            } else {
+                                cut_feed
+                            };
+                            let p_neg = to_world(s_entry, -cur_r * t_sign);
+                            let p_pos = to_world(s_entry, cur_r * t_sign);
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p_neg.0),
+                                y: Some(p_neg.1),
+                                z: Some(z_next),
+                                feed: Some(r_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: arc_kind.into(),
+                                x: Some(p_pos.0),
+                                y: Some(p_pos.1),
+                                z: Some(z_next),
+                                i: Some(entry_c.0 - p_neg.0),
+                                j: Some(entry_c.1 - p_neg.1),
+                                feed: Some(r_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: arc_kind.into(),
+                                x: Some(p_neg.0),
+                                y: Some(p_neg.1),
+                                z: Some(z_next),
+                                i: Some(entry_c.0 - p_pos.0),
+                                j: Some(entry_c.1 - p_pos.1),
+                                feed: Some(r_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            if cur_r >= axis.r_peel - 1e-4 {
+                                break;
+                            }
+                            cur_r = (cur_r + step_s).min(axis.r_peel);
+                        }
+                        let mut cur_pos = to_world(s_entry, -axis.r_peel * t_sign);
+
+                        // 3. Peel +u side (s_entry -> seg.s_end)
+                        let mut s_prev = s_entry;
+                        while s_prev < seg.s_end - 1e-4 {
+                            let s_next = (s_prev + step_s).min(seg.s_end);
+                            let p_back = to_world(s_prev, -axis.r_peel * t_sign);
+                            emit_return(moves, cur_pos, p_back, z_next, z_cap);
+                            let p_start = to_world(s_next, -axis.r_peel * t_sign);
+                            let p_end = to_world(s_next, axis.r_peel * t_sign);
+                            let p_ctr = to_world(s_next, 0.0);
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p_start.0),
+                                y: Some(p_start.1),
+                                z: Some(z_next),
+                                feed: Some(peel_arc_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: arc_kind.into(),
+                                x: Some(p_end.0),
+                                y: Some(p_end.1),
+                                z: Some(z_next),
+                                i: Some(p_ctr.0 - p_start.0),
+                                j: Some(p_ctr.1 - p_start.1),
+                                feed: Some(peel_arc_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            cur_pos = p_end;
+                            s_prev = s_next;
+                        }
+
+                        // 4. Peel -u side (s_entry -> seg.s_start)
+                        if s_entry > seg.s_start + 1e-4 {
+                            let p_mid = to_world(s_prev, 0.0);
+                            emit_return(moves, cur_pos, p_mid, z_next, z_cap);
+                            emit_return(moves, p_mid, entry_c, z_next, z_cap);
+                            cur_pos = entry_c;
+                            let mut s_prev_n = s_entry;
+                            while s_prev_n > seg.s_start + 1e-4 {
+                                let s_next_n = (s_prev_n - step_s).max(seg.s_start);
+                                let p_back = to_world(s_prev_n, axis.r_peel * t_sign);
+                                emit_return(moves, cur_pos, p_back, z_next, z_cap);
+                                let p_start = to_world(s_next_n, axis.r_peel * t_sign);
+                                let p_end = to_world(s_next_n, -axis.r_peel * t_sign);
+                                let p_ctr = to_world(s_next_n, 0.0);
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(p_start.0),
+                                    y: Some(p_start.1),
+                                    z: Some(z_next),
+                                    feed: Some(peel_arc_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: arc_kind.into(),
+                                    x: Some(p_end.0),
+                                    y: Some(p_end.1),
+                                    z: Some(z_next),
+                                    i: Some(p_ctr.0 - p_start.0),
+                                    j: Some(p_ctr.1 - p_start.1),
+                                    feed: Some(peel_arc_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                                cur_pos = p_end;
+                                s_prev_n = s_next_n;
+                            }
+                        }
+
+                        // 5. Clipped perimeter wall cleanup pass for [seg.s_start, seg.s_end]
+                        for wp in build_clipped_wall_paths(seg) {
+                            emit_return(moves, cur_pos, wp.start, z_next, z_cap);
+                            emit_contour_path_moves_scaled(
+                                moves,
+                                &wp,
+                                z_next,
+                                cut_feed,
+                                concave_arc,
+                                base,
+                            );
+                            cur_pos = wp.end();
+                        }
+                    } else {
+                        // Ultra-narrow slot (tool diameter ≈ slot width): centerline cut + clipped wall pass
+                        let p0 = to_world(seg.s_start, 0.0);
+                        let p1 = to_world(seg.s_end, 0.0);
+                        if !seg.entry_in_cleared {
+                            if let EntryStrategy::Ramp { angle_deg } = *entry_strategy {
+                                emit_zigzag_ramp(
+                                    moves,
+                                    base,
+                                    p0,
+                                    p1,
+                                    entry_z_top,
+                                    z_next,
+                                    clearance_z,
+                                    angle_deg,
+                                    plunge_feed,
+                                    cut_feed,
+                                );
+                            } else {
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    x: Some(p0.0),
+                                    y: Some(p0.1),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    z: Some(crate::cycle_opt::live_z_approach(
+                                        entry_z_top,
+                                        z_top.max(*deepest_emitted_cut_z),
+                                        clearance_z,
+                                        retract_z,
+                                    )),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    z: Some(z_next),
+                                    feed: Some(plunge_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                            }
+                        } else {
+                            let pe = to_world(seg.entry_s, 0.0);
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(pe.0),
+                                y: Some(pe.1),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                z: Some(crate::cycle_opt::live_z_approach(
+                                    entry_z_top,
+                                    z_top.max(*deepest_emitted_cut_z),
+                                    clearance_z,
+                                    retract_z,
+                                )),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                z: Some(z_next),
+                                feed: Some(plunge_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                        }
+                        let mut cur_pos = to_world(seg.entry_s, 0.0);
+                        if (p1.0 - cur_pos.0).hypot(p1.1 - cur_pos.1) > 1e-3 {
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p1.0),
+                                y: Some(p1.1),
+                                z: Some(z_next),
+                                feed: Some(cut_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            cur_pos = p1;
+                        }
+                        if (p0.0 - cur_pos.0).hypot(p0.1 - cur_pos.1) > 1e-3 {
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                x: Some(p0.0),
+                                y: Some(p0.1),
+                                z: Some(z_next),
+                                feed: Some(cut_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                            cur_pos = p0;
+                        }
+                        for wp in build_clipped_wall_paths(seg) {
+                            emit_return(moves, cur_pos, wp.start, z_next, z_cap);
+                            emit_contour_path_moves_scaled(
+                                moves,
+                                &wp,
+                                z_next,
+                                cut_feed,
+                                concave_arc,
+                                base,
+                            );
+                            cur_pos = wp.end();
+                        }
+                    }
+
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(retract_z),
+                        ..base.clone()
+                    });
+                }
+
+                if ms_emit_cad {
+                    if let Some(cb) = cad_boundary {
+                        attach_cad_to_last_cut(
+                            moves,
+                            json!({
+                                "kind": "pocket",
+                                "boundary": cb,
+                                "islands": cad_islands,
+                                "z_top": r2(z_top),
+                                "z_bottom": r2(z_next),
+                                "wall_alw": r2(leave_w),
+                                "floor_alw": r2(leave_f),
+                            }),
+                        );
+                    }
+                }
+                *deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
+                z_cur = z_next;
+            }
+
+            if adaptive_cfg.is_some() {
+                for mv in &mut moves[moves_start..] {
+                    if matches!(mv.kind.as_str(), "linear" | "arc_cw" | "arc_ccw") {
+                        let mut obj = match std::mem::take(&mut mv.meta) {
+                            serde_json::Value::Object(m) => m,
+                            _ => serde_json::Map::new(),
+                        };
+                        obj.insert("adaptive_rough".into(), json!(true));
+                        mv.meta = serde_json::Value::Object(obj);
+                    }
+                }
+            }
+            true
+        }
+
+        crate::workholding_stages::PocketSplitKind::General2D { stage_regions } => {
+            let Some(reg) = stage_regions.get(s_idx) else {
+                return true;
+            };
+            if reg.raster_segs.is_empty()
+                && reg.wall_paths.is_empty()
+                && reg.island_paths.is_empty()
+            {
+                return true;
+            }
+            let stage = &cfg.stages[s_idx];
+            let island_insets: Vec<(&EvaluatedContour, f64)> = island_contours
+                .iter()
+                .map(|ic| {
+                    let exp = if contour_is_pre_offset(ic) {
+                        0.0
+                    } else {
+                        tr + leave_w
+                    };
+                    (*ic, exp)
+                })
+                .collect();
+            let link_inside_pocket = |a: (f64, f64), b: (f64, f64)| -> bool {
+                let d = (b.0 - a.0).hypot(b.1 - a.1);
+                let steps = ((d / 1.5).ceil() as usize).clamp(2, 40);
+                for k in 0..=steps {
+                    let t = (k as f64) / (steps as f64);
+                    let px = a.0 + (b.0 - a.0) * t;
+                    let py = a.1 + (b.1 - a.1) * t;
+                    let Some(sd) = crate::gouge_verify::signed_dist_contour((px, py), cont, &op.transform)
+                    else {
+                        return false;
+                    };
+                    if sd < eff_inset - 1e-3 {
+                        return false;
+                    }
+                    for &(ic, exp) in &island_insets {
+                        if let Some(sdi) =
+                            crate::gouge_verify::signed_dist_contour((px, py), ic, &op.transform)
+                        {
+                            if (-sdi) < exp - 1e-3 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+
+            let mut z_cur = z_top;
+            while z_cur > target_bot + 1e-6 {
+                let z_next = (z_cur - step_down).max(target_bot);
+                let entry_z_top = z_cur.max(*deepest_emitted_cut_z);
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(retract_z),
+                    ..base.clone()
+                });
+
+                let mut cur_world: Option<(f64, f64)> = None;
+                if op.kind != "rest_pocket" {
+                    if let Some(((ex, ey), avail_r, in_clr)) = reg.entry_spot {
+                        if !in_clr && use_helix && req_helix_r > 0.2 {
+                            let hr = req_helix_r.min(avail_r - 0.05);
+                            if hr > 0.2 {
+                                emit_helix_entry(
+                                    moves,
+                                    base,
+                                    (ex + hr, ey),
+                                    (ex, ey),
+                                    entry_z_top,
+                                    z_next,
+                                    clearance_z,
+                                    helix_ramp_deg,
+                                    plunge_feed,
+                                );
+                                cur_world = Some((ex + hr, ey));
+                            }
+                        }
+                    }
+                }
+
+                for &(w0, w1, starts_in_cleared) in &reg.raster_segs {
+                    let can_link = cur_world.is_some_and(|prev| {
+                        let d = (w0.0 - prev.0).hypot(w0.1 - prev.1);
+                        d <= step_over_mm * 2.5
+                            && crate::workholding_stages::segment_clear_of_stage(
+                                prev.0,
+                                prev.1,
+                                w0.0,
+                                w0.1,
+                                stage,
+                                tool,
+                                z_bottom,
+                                cfg.clamp_clearance_mm,
+                            )
+                            && link_inside_pocket(prev, w0)
+                    });
+                    if can_link {
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(w0.0),
+                            y: Some(w0.1),
+                            z: Some(z_next),
+                            feed: Some(feed),
+                            feed_mode: Some("mm_min".into()),
+                            ..base.clone()
+                        });
+                    } else {
+                        if cur_world.is_some() {
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                z: Some(retract_z),
+                                ..base.clone()
+                            });
+                        }
+                        if !starts_in_cleared {
+                            if let EntryStrategy::Ramp { angle_deg } = *entry_strategy {
+                                emit_zigzag_ramp(
+                                    moves,
+                                    base,
+                                    w0,
+                                    w1,
+                                    entry_z_top,
+                                    z_next,
+                                    clearance_z,
+                                    angle_deg,
+                                    plunge_feed,
+                                    feed,
+                                );
+                            } else {
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    x: Some(w0.0),
+                                    y: Some(w0.1),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "rapid".into(),
+                                    z: Some(crate::cycle_opt::live_z_approach(
+                                        entry_z_top,
+                                        z_top.max(*deepest_emitted_cut_z),
+                                        clearance_z,
+                                        retract_z,
+                                    )),
+                                    ..base.clone()
+                                });
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    z: Some(z_next),
+                                    feed: Some(plunge_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                            }
+                        } else {
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                x: Some(w0.0),
+                                y: Some(w0.1),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "rapid".into(),
+                                z: Some(crate::cycle_opt::live_z_approach(
+                                    entry_z_top,
+                                    z_top.max(*deepest_emitted_cut_z),
+                                    clearance_z,
+                                    retract_z,
+                                )),
+                                ..base.clone()
+                            });
+                            moves.push(Move {
+                                kind: "linear".into(),
+                                z: Some(z_next),
+                                feed: Some(plunge_feed),
+                                feed_mode: Some("mm_min".into()),
+                                ..base.clone()
+                            });
+                        }
+                    }
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        x: Some(w1.0),
+                        y: Some(w1.1),
+                        z: Some(z_next),
+                        feed: Some(feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    cur_world = Some(w1);
+                }
+
+                for (wp, _) in &reg.wall_paths {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(retract_z),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(wp.start.0),
+                        y: Some(wp.start.1),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(crate::cycle_opt::live_z_approach(
+                            entry_z_top,
+                            z_top.max(*deepest_emitted_cut_z),
+                            clearance_z,
+                            retract_z,
+                        )),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        z: Some(z_next),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    emit_contour_path_moves_scaled(moves, wp, z_next, feed, concave_arc, base);
+                }
+
+                for (ipath, _) in &reg.island_paths {
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(retract_z),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        x: Some(ipath.start.0),
+                        y: Some(ipath.start.1),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "rapid".into(),
+                        z: Some(crate::cycle_opt::live_z_approach(
+                            entry_z_top,
+                            z_top.max(*deepest_emitted_cut_z),
+                            clearance_z,
+                            retract_z,
+                        )),
+                        ..base.clone()
+                    });
+                    moves.push(Move {
+                        kind: "linear".into(),
+                        z: Some(z_next),
+                        feed: Some(plunge_feed),
+                        feed_mode: Some("mm_min".into()),
+                        ..base.clone()
+                    });
+                    emit_contour_path_moves(moves, ipath, z_next, feed, base);
+                }
+
+                if ms_emit_cad {
+                    if let Some(cb) = cad_boundary {
+                        attach_cad_to_last_cut(
+                            moves,
+                            json!({
+                                "kind": "pocket",
+                                "boundary": cb,
+                                "islands": cad_islands,
+                                "z_top": r2(z_top),
+                                "z_bottom": r2(z_next),
+                                "wall_alw": r2(leave_w),
+                                "floor_alw": r2(leave_f),
+                            }),
+                        );
+                    }
+                }
+
+                moves.push(Move {
+                    kind: "rapid".into(),
+                    z: Some(retract_z),
+                    ..base.clone()
+                });
+                *deepest_emitted_cut_z = deepest_emitted_cut_z.min(z_next);
+                z_cur = z_next;
+            }
+            true
+        }
+    }
 }
 
 #[cfg(test)]

@@ -748,7 +748,7 @@ fn resolve_max_feed_mm_min(
 
 /// Build `AdaptivePocketConfig` for a pocket op, returning `None` if it should use classic concentric/raster.
 #[allow(clippy::too_many_arguments)]
-fn resolve_adaptive_config(
+pub(crate) fn resolve_adaptive_config(
     prog: &ExpandedProgram,
     op: &ExpandedOp,
     tool: &HashMap<String, EvalVal>,
@@ -839,7 +839,7 @@ fn resolve_adaptive_config(
 ///   clearance), repositions at high `reposition_feed`, and drops cleanly back to `z_next`.
 /// - If `micro_lift_mm == 0.0`, repositions directly at `z_next` at `reposition_feed`.
 #[allow(clippy::too_many_arguments)]
-fn emit_micro_lift_return(
+pub(crate) fn emit_micro_lift_return(
     moves: &mut Vec<Move>,
     base: &Move,
     from: (f64, f64),

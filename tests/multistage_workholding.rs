@@ -343,3 +343,286 @@ fn mocha01_simulation_exposes_curved_arcs_and_stage_clamp_handoff() {
         assert_eq!(c.released_at_segment, None);
     }
 }
+
+#[test]
+fn issue36_mocha01_edge_clamps_splits_slots_across_stages_zero_crashes() {
+    let base_src = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mocha01_bedplate_multistage_mill3.cnc"),
+    )
+    .expect("read mocha01 example");
+
+    // Exact Issue #36 clamp configuration:
+    // Stage 1A / 2A: strap clamps at (±282, ±82), size (50, 55), z_top: 23mm
+    // Stage 1B / 2B: strap clamps at (±180, ±82), size (50, 55), z_top: 23mm
+    let src = base_src
+        .replace(
+            r#"clamp(name: "op1_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm, mirror: [x])"#,
+            r#"clamp(name: "op1_edge_a", center: (282mm, 82mm), size: (50mm, 55mm), z_top: 23mm, mirror: [x, y])"#,
+        )
+        .replace(
+            r#"clamp(name: "op1_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm, mirror: [x, y])"#,
+            r#"clamp(name: "op1_edge_b", center: (180mm, 82mm), size: (50mm, 55mm), z_top: 23mm, mirror: [x, y])"#,
+        )
+        .replace(
+            r#"clamp(name: "op2_end", center: (325mm, 0mm), size: (100mm, 44mm), z_top: 16mm, mirror: [x])"#,
+            r#"clamp(name: "op2_edge_a", center: (282mm, 82mm), size: (50mm, 55mm), z_top: 23mm, mirror: [x, y])"#,
+        )
+        .replace(
+            r#"clamp(name: "op2_edge", center: (215mm, 82mm), size: (40mm, 68mm), z_top: 16mm, mirror: [x, y])"#,
+            r#"clamp(name: "op2_edge_b", center: (180mm, 82mm), size: (50mm, 55mm), z_top: 23mm, mirror: [x, y])"#,
+        );
+
+    let res = compile_program_full(
+        &src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5036),
+        Some(true),
+        Some("high"),
+    );
+
+    let errors: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{} [{}]: {}", d.code, d.rule, d.message))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "Issue #36: expected 0 errors (0 CNC-M17, 0 CNC-SIM02, 0 CNC-GC06), got:\n{}",
+        errors.join("\n")
+    );
+    assert!(res.ok, "Issue #36: CompileResult.ok must be true");
+
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(
+        sim.collisions.is_empty(),
+        "Issue #36: expected ZERO collisions (0 CNC-SIM02), got:\n{:#?}",
+        sim.collisions
+    );
+
+    // Verify slot pocket roughing AND finish profile_inside actually split cleanly across Stage 1A + Stage 1B!
+    let op1 = &sim.setups[0];
+    let swap_idx = op1
+        .segments
+        .iter()
+        .find(|s| s.kind == "pause" && s.op_kind == "clamp_swap")
+        .expect("Op 1 clamp_swap pause segment")
+        .index;
+    let slot_pocket_before = op1
+        .segments
+        .iter()
+        .any(|s| s.index < swap_idx && s.op_kind == "pocket" && s.tool_name.as_deref() == Some("slot_8"));
+    let slot_pocket_after = op1
+        .segments
+        .iter()
+        .any(|s| s.index > swap_idx && s.op_kind == "pocket" && s.tool_name.as_deref() == Some("slot_8"));
+    assert!(
+        slot_pocket_before && slot_pocket_after,
+        "Expected slot_8 pocket ops to be auto-split across BOTH Stage 1A (before M00) and Stage 1B (after M00)"
+    );
+
+    // Verify G-code verification (including CNC-GC06 finished-part gouge verifier) passes 100%!
+    let gcv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification must exist");
+    assert!(
+        gcv.ok,
+        "Issue #36 G-code verification failed:\n{:#?}",
+        gcv.issues
+    );
+    assert!(
+        !gcv.issues.iter().any(|i| i.code == "CNC-GC06"),
+        "Issue #36 must have 0 CNC-GC06 gouges"
+    );
+
+    // Formal certification gate
+    let cert = certify_program(
+        &CertifyRequest {
+            source: src,
+            controller: Some("mitsubishi_m80".into()),
+            tooling_map: None,
+            tool_offsets: None,
+            program_number: Some(5036),
+            optimize_tool_changes: Some(true),
+            resolution: Some("high".into()),
+            mill3_post: None,
+            lathe_post: None,
+            has_probe: Some(false),
+            pickup_mode: Some("manual".into()),
+            gcode_override: None,
+        },
+        &CertifyExecOptions::default(),
+    );
+    assert!(
+        cert.ok,
+        "Issue #36 formal certification failed:\n{:#?}",
+        cert.failures
+    );
+}
+
+#[test]
+fn rejects_pocket_genuinely_blocked_in_all_stages_cnc_m17() {
+    let src = r#"
+clearnc v1
+program "Blocked_Pocket_Test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (300mm, 140mm, 25mm) }
+tools {
+  tool em_10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 30mm, holder_dia: 36mm, center_cutting: true }
+}
+contour blocked_slot {
+  rect center: (0mm, 40mm), size: (200mm, 12mm), corner_rad: 6mm
+}
+contour blocked_rect_pocket {
+  rect center: (0mm, -30mm), size: (140mm, 40mm), corner_rad: 6mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    allow_overlapping_stages: true
+    clamp_clearance: 3.0mm
+    stages: [
+      stage(name: "S1", keep_out: [
+        clamp(name: "s1_top", center: (0mm, 55mm), size: (50mm, 50mm), z_top: 20mm),
+        clamp(name: "s1_bot", center: (0mm, -55mm), size: (50mm, 50mm), z_top: 20mm)
+      ]),
+      stage(name: "S2", keep_out: [
+        clamp(name: "s2_top", center: (5mm, 55mm), size: (50mm, 50mm), z_top: 20mm),
+        clamp(name: "s2_bot", center: (-5mm, -55mm), size: (50mm, 50mm), z_top: 20mm)
+      ])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 3mm, cut_direction: climb }
+  step "Blocked pockets" {
+    pocket { tool: em_10, boundary: blocked_slot,        z_top: 0mm, z_bottom: -10mm, step_down: 5mm, step_over: 40%, entry: helix(dia: 1.5mm, ramp: 2deg), speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }
+    pocket { tool: em_10, boundary: blocked_rect_pocket, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, step_over: 40%, entry: helix(dia: 4mm, ramp: 2deg),   speed: 6000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+}
+"#;
+    let (report, _) = validate_source(src);
+    let m17_msgs: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == "CNC-M17")
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(
+        m17_msgs.iter().any(|m| m.contains("blocked_slot")),
+        "Expected CNC-M17 for blocked_slot obstructed in all stages, got: {:#?}",
+        m17_msgs
+    );
+    assert!(
+        m17_msgs.iter().any(|m| m.contains("blocked_rect_pocket")),
+        "Expected CNC-M17 for blocked_rect_pocket obstructed in all stages, got: {:#?}",
+        m17_msgs
+    );
+}
+
+#[test]
+fn splits_general_2d_wide_pocket_and_slot_across_stages_zero_collisions() {
+    let src = r#"
+clearnc v1
+program "General_2D_Split_Pocket" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+  author: engineer
+}
+stock { form: block, size: (360mm, 140mm, 25mm) }
+tools {
+  tool em_10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 22mm, reach: 30mm, shank_dia: 10mm, holder_dia: 36mm, center_cutting: true }
+}
+contour wide_pocket {
+  rect center: (0mm, 25mm), size: (220mm, 50mm), corner_rad: 8mm
+}
+contour center_island {
+  rect center: (0mm, 25mm), size: (30mm, 16mm), corner_rad: 4mm
+}
+contour narrow_slot_op {
+  rect center: (0mm, -35mm), size: (220mm, 10mm), corner_rad: 5mm
+}
+setup "Op 1 - 2-Stage Split Wide Pocket + Slot" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_clearance: 3.0mm
+    blend_overlap: 4.0mm
+    stages: [
+      stage(name: "1A Outer Ends", keep_out: [
+        clamp(name: "c1a", center: (135mm, 78mm), size: (50mm, 50mm), z_top: 22mm, mirror: [x, y])
+      ]),
+      stage(name: "1B Inner Mid", keep_out: [
+        clamp(name: "c1b", center: (40mm, 78mm), size: (40mm, 50mm), z_top: 22mm, mirror: [x, y])
+      ])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 38mm, clearance_z: 3mm, cut_direction: climb }
+  step "Mill wide pocket with island + slot" {
+    pocket         { tool: em_10, boundary: wide_pocket, islands: [center_island], z_top: 0mm, z_bottom: -10mm, step_down: 5mm, step_over: 45%, entry: helix(dia: 4mm, ramp: 2deg), leave_wall: 0.2mm, speed: 6000 rpm, feed: 1200 mm/min, coolant: flood }
+    profile_inside { tool: em_10, contour:  wide_pocket,                           z_top: 0mm, z_bottom: -10mm, step_down: 10mm, speed: 6500 rpm, feed: 1000 mm/min, coolant: flood }
+    slot           { tool: em_10, contour:  narrow_slot_op,                        z_top: 0mm, z_bottom: -8mm,  step_down: 4mm,  speed: 6000 rpm, feed: 900 mm/min, coolant: flood }
+  }
+}
+"#;
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(5037),
+        Some(true),
+        Some("high"),
+    );
+    let errs: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| format!("{} [{}]: {}", d.code, d.rule, d.message))
+        .collect();
+    assert!(
+        errs.is_empty() && res.ok,
+        "General 2D split pocket + slot failed:\nerrors={}\ngcv={:#?}",
+        errs.join("\n"),
+        res.gcode_verification
+    );
+    let sim = res.simulation.as_ref().expect("simulation must exist");
+    assert!(
+        sim.collisions.is_empty(),
+        "General 2D split pocket + slot collisions:\n{:#?}",
+        sim.collisions
+    );
+    let op1 = &sim.setups[0];
+    let swap_idx = op1
+        .segments
+        .iter()
+        .find(|s| s.kind == "pause" && s.op_kind == "clamp_swap")
+        .expect("Op 1 clamp_swap pause segment")
+        .index;
+    assert!(
+        op1.segments.iter().any(|s| s.index < swap_idx && s.op_kind == "pocket")
+            && op1.segments.iter().any(|s| s.index > swap_idx && s.op_kind == "pocket"),
+        "Expected wide_pocket to be split across Stage 1A and Stage 1B"
+    );
+    assert!(
+        op1.segments.iter().any(|s| s.index < swap_idx && s.op_kind == "slot")
+            && op1.segments.iter().any(|s| s.index > swap_idx && s.op_kind == "slot"),
+        "Expected narrow_slot_op to be split across Stage 1A and Stage 1B"
+    );
+    let gcv = res
+        .gcode_verification
+        .as_ref()
+        .expect("gcode_verification must exist");
+    assert!(gcv.ok, "General 2D split pocket gcv failed:\n{:#?}", gcv.issues);
+    assert!(
+        !gcv.issues.iter().any(|i| i.code == "CNC-GC06"),
+        "General 2D split pocket must have 0 CNC-GC06 gouges"
+    );
+}
