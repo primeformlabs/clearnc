@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.20.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.20.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.20.2</span>
+        <span class="brand-tag">v0.20.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.20.2
+            Release Notes &middot; ClearNC v0.20.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 42 of 42 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 43 of 43 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,37 @@
           </article>
           -->
 
-          <!-- ===== v0.20.2 (LATEST): Universal Cleared-Depth Rapid Safety Floor (Issue #33) ===== -->
-          <article id="v0.20.2" class="release-entry latest" data-categories="gcode sim 5axis">
+          <!-- ===== v0.20.3 (LATEST): Self-Hostable Team Workspaces (Microsoft Entra ID SSO + Live Sync) & Issue #34 Lathe Fix ===== -->
+          <article id="v0.20.3" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.3" target="_blank" rel="noopener noreferrer">v0.20.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-language">Studio &amp; Collaboration</span>
+                <span class="release-tag tag-gcode">G-Code &amp; Verification</span>
+                <span class="release-tag tag-sim">3D Simulation</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Organization Team Workspaces &amp; Lathe Threading Safety</span>
+                  <h2>Self-Hostable Team Workspaces (Microsoft Teams / Entra ID SSO + Live Shared Sync) &amp; Issue #34 Lathe Fix</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Self-Hostable Team Workspace Mode (Personal &amp; Shared Folders):</strong> Organizations can now self-host ClearNC Studio with single-tenant Microsoft Teams / Microsoft 365 (Entra ID) login, private <strong>My Personal</strong> folders, an organization-wide <strong>Shared Team</strong> folder, one-click &amp; drag-and-drop Move/Copy between folders, real-time WebSocket live sync, live teammate viewer presence, and non-destructive overwrite conflict protection &mdash; while public GitHub Pages stays 100% offline with zero changes.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Two Zero-Dependency Self-Hosting Backends:</strong> Includes ready-to-deploy generic backends for both <strong>Cloudflare Workers + Durable Objects (SQLite)</strong> and <strong>Linux / Node.js 22+ (SQLite + Nginx + systemd)</strong> with step-by-step setup guides and local dev mode.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #34 &mdash; Safe Sub-Z0 Lathe Threading Approaches &amp; Flank-Infeed Z-Shifts:</strong> Stepped OD threads behind a larger bar stock diameter now position Z outside stock OD before dropping radially in X, and sub-Z0 flank-infeed Z-shifts between <code>G92</code>/<code>G33</code> passes use controlled linear feed across Syntec, Fanuc, Haas, Siemens, and Okuma &mdash; fully certified by Lean 4 with zero golden controller drift.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.20.2: Universal Cleared-Depth Rapid Safety Floor (Issue #33) ===== -->
+          <article id="v0.20.2" class="release-entry" data-categories="gcode sim 5axis">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.20.2" target="_blank" rel="noopener noreferrer">v0.20.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 09, 2026</span>
@@ -139,7 +168,7 @@
             <div class="release-card">
               <div class="release-card-header">
                 <div>
-                  <span class="release-kicker">Latest Release &middot; Shop-Floor Rapid Plunge Protection</span>
+                  <span class="release-kicker">Shop-Floor Rapid Plunge Protection</span>
                   <h2>Universal Cleared-Depth Rapid Safety Floor Across All 3-Axis &amp; 5-Axis Operations</h2>
                 </div>
               </div>
@@ -1752,7 +1781,7 @@
           <span class="brand">
             <span>ClearNC</span>
           </span>
-          <span>v0.20.2 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
+          <span>v0.20.3 &middot; MIT License &middot; Pure Rust &amp; WebAssembly</span>
         </div>
 
         <div class="footer-links">
@@ -1767,6 +1796,6 @@
     </div>
   </footer>
 
-  <script src="./landing.js?v=0.20.2"></script>
+  <script src="./landing.js?v=0.20.3"></script>
 </body>
 </html>

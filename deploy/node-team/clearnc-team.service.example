@@ -1,0 +1,20 @@
+[Unit]
+Description=ClearNC Studio Team Workspace Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/clearnc/deploy/node-team
+EnvironmentFile=/etc/clearnc-team.env
+ExecStart=/usr/bin/node /opt/clearnc/deploy/node-team/src/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/clearnc
+
+[Install]
+WantedBy=multi-user.target
