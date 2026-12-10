@@ -96,6 +96,17 @@ fn fmt_ref_inline_comment(is_siemens: bool, code: &str, text: &str) -> String {
     }
 }
 
+fn emit_datum_note_lines(lines: &mut Vec<String>, is_siemens: bool, note: &str) {
+    if note.starts_with("ROUGH VISUAL")
+        || note.starts_with("2-EDGE CORNER")
+        || note.starts_with("EDGE DATUM")
+    {
+        lines.extend(fmt_wrapped_checklist_lines(is_siemens, note, 68));
+    } else {
+        lines.push(fmt_comment_line(is_siemens, note));
+    }
+}
+
 fn fmt_comment_line(is_siemens: bool, text: &str) -> String {
     if text.starts_with("REF:") {
         return fmt_ref_comment_line(is_siemens, text);
@@ -618,7 +629,7 @@ pub fn post_mill3_with_options(
                 setup.orientation
             ));
             for note in &datum_notes {
-                lines.push(fmt_comment_line(true, note));
+                emit_datum_note_lines(&mut lines, true, note);
             }
             emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, true);
             for hook in &machine.hooks.program_header_lines {
@@ -658,7 +669,7 @@ pub fn post_mill3_with_options(
                 setup.orientation
             ));
             for note in &datum_notes {
-                lines.push(fmt_comment_line(false, note));
+                emit_datum_note_lines(&mut lines, false, note);
             }
             emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
@@ -690,7 +701,7 @@ pub fn post_mill3_with_options(
                 setup.orientation
             ));
             for note in &datum_notes {
-                lines.push(fmt_comment_line(false, note));
+                emit_datum_note_lines(&mut lines, false, note);
             }
             emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
@@ -721,7 +732,7 @@ pub fn post_mill3_with_options(
                 setup.orientation
             ));
             for note in &datum_notes {
-                lines.push(fmt_comment_line(false, note));
+                emit_datum_note_lines(&mut lines, false, note);
             }
             emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             if opts.emit_soft_jaw_subprograms {

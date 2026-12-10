@@ -999,6 +999,18 @@ pub fn format_clamp_group_grip_summary(
     }
 }
 
+/// Extract multi-stage workholding configuration from `setup.workholding`, if declared,
+/// automatically adding any active `datum { pickup: rough_visual, visual_margin: ... }` margin
+/// to `clamp_clearance_mm` so visual positioning offset can never bring a cutter into a strap clamp.
+pub fn extract_stage_config_for_setup(setup: &ExpandedSetup) -> Option<StageConfig> {
+    let mut cfg = extract_stage_config(&setup.workholding)?;
+    let vm = crate::datum_frame::rough_visual_margin_mm(setup);
+    if vm > 0.0 {
+        cfg.clamp_clearance_mm += vm;
+    }
+    Some(cfg)
+}
+
 /// Extract multi-stage workholding configuration from `setup.workholding`, if declared.
 pub fn extract_stage_config(wh: &HashMap<String, EvalVal>) -> Option<StageConfig> {
     let EvalVal::List(stage_vals) = wh.get("stages")? else {
@@ -3689,7 +3701,7 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
     }
 
     for setup in &mut out.setups {
-        let Some(cfg) = extract_stage_config(&setup.workholding) else {
+        let Some(cfg) = extract_stage_config_for_setup(setup) else {
             continue;
         };
         let n_stages = cfg.stages.len();

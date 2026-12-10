@@ -336,6 +336,14 @@ fn replay_and_verify_mill_setup(
         .unwrap_or_else(|| "+Z".into());
     let flip_arcs = opts.flip_arcs_on_neg_z && orientation.trim() == "-Z";
 
+    // Active corner G54/G55 XY origin shift (zero for stock_center)
+    let (datum_shift_x, datum_shift_y) = exp_setup
+        .map(|s| {
+            let f = crate::datum_frame::resolve_mill3_xy_datum(prog, s);
+            (f.shift_x, f.shift_y)
+        })
+        .unwrap_or((0.0, 0.0));
+
     // Half the stock's extent along this setup's own X/Y (a side setup sees a different face).
     let setup_rot = crate::motion::resolve_setup_orientations(&prog.setups)
         .get(setup_idx.saturating_sub(1))
@@ -2836,7 +2844,8 @@ fn replay_and_verify_mill_setup(
                 / 2.0;
 
             let near_stock_edge = stock_half_xy.is_some_and(|(hx, hy)| {
-                next_x.abs() >= (hx - tool_r - 2.0) || next_y.abs() >= (hy - tool_r - 2.0)
+                (next_x - datum_shift_x).abs() >= (hx - tool_r - 2.0)
+                    || (next_y - datum_shift_y).abs() >= (hy - tool_r - 2.0)
             });
 
             let op_kind = if mode == 0 {
