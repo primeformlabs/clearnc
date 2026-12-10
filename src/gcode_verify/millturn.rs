@@ -2337,6 +2337,8 @@ pub fn verify_millturn_gcode(
             title: setup_plan.map(|s| s.title.clone()).unwrap_or_else(|| prog_key.clone()),
             orientation: setup_plan.map(|s| s.orientation.clone()).unwrap_or_else(|| "Z".into()),
             work_offset: setup_plan.map(|s| s.work_offset.clone()).unwrap_or_else(|| "G54".into()),
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,

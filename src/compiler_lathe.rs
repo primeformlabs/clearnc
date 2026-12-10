@@ -2294,6 +2294,8 @@ pub fn compile_lathe_with_options(
             title: setup.title.clone(),
             orientation: "Z".into(),
             work_offset,
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift,
             datum_comments,
             soft_jaw: None,

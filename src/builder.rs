@@ -745,6 +745,17 @@ impl SetupBuilder {
         self
     }
 
+    pub fn datum_work_offsets(&mut self, offsets: &[&str]) -> &mut Self {
+        let items = offsets.iter().map(|s| expr::str(*s)).collect();
+        self.datum.push(("work_offsets".into(), expr::list(items)));
+        self
+    }
+
+    pub fn datum_station_order(&mut self, order: &str) -> &mut Self {
+        self.datum.push(("station_order".into(), expr::ident(order)));
+        self
+    }
+
     pub fn datum_g52_shift(&mut self, x: f64, y: f64, z: f64) -> &mut Self {
         self.datum.push(("g52_shift".into(), expr::xyz(x, y, z)));
         self

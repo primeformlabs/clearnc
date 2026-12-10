@@ -114,9 +114,9 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const DATUM_ALLOWED_KEYS: &[&str] = &[
-    "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
-    "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes", "instructions", "anchor",
-    "corner", "pickup", "visual_margin",
+    "work_offset", "work_offsets", "station_order", "xy_from_datum", "part_thickness", "x_zero",
+    "y_zero", "z_zero", "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes",
+    "instructions", "anchor", "corner", "pickup", "visual_margin",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -3038,6 +3038,197 @@ fn validate_blocks_and_tools(
             check_qty_unit_and_sign(vm, &[Dimension::Length], SignRule::Positive, "datum.visual_margin", Some(setup.span), Some(s_title), None, report);
         }
 
+        // Validate multi-vise / multi-station datum.work_offsets and datum.station_order (CNC-M17)
+        if let Some(wo_list_val) = setup.datum.get("work_offsets") {
+            if prog.flavor != "mill_3axis" {
+                report.add_error(
+                    "CNC-M17",
+                    "work_offsets_unsupported_flavor",
+                    format!(
+                        "Setup '{s_title}' declares datum.work_offsets in '{}' flavor; multi-vise work_offsets is supported on 'mill_3axis' setups.",
+                        prog.flavor
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Use single `work_offset: \"G54\"` on non-3-axis milling setups."),
+                );
+            } else {
+                match wo_list_val {
+                    EvalVal::List(items) => {
+                        if items.is_empty() {
+                            report.add_error(
+                                "CNC-M17",
+                                "empty_work_offsets",
+                                format!(
+                                    "Setup '{s_title}' declares an empty datum.work_offsets list; specify 2 to {} distinct work offsets.",
+                                    crate::datum_frame::MAX_MULTI_VISE_STATIONS
+                                ),
+                                Some(setup.span),
+                                Some(s_title),
+                                None,
+                                Some("Example: `datum { work_offsets: [\"G54\", \"G55\", \"G56\", \"G57\"], z_zero: finished_top_face }`."),
+                            );
+                        } else {
+                            if items.len() < crate::datum_frame::MIN_MULTI_VISE_STATIONS {
+                                report.add_error(
+                                    "CNC-M17",
+                                    "too_few_work_offsets",
+                                    format!(
+                                        "Setup '{s_title}' declares only {} entry in datum.work_offsets; multi-vise production requires {} to {} distinct work offsets.",
+                                        items.len(),
+                                        crate::datum_frame::MIN_MULTI_VISE_STATIONS,
+                                        crate::datum_frame::MAX_MULTI_VISE_STATIONS
+                                    ),
+                                    Some(setup.span),
+                                    Some(s_title),
+                                    None,
+                                    Some("Use `work_offset: \"G54\"` for a single station, or list 2..=6 offsets in `work_offsets`."),
+                                );
+                            } else if items.len() > crate::datum_frame::MAX_MULTI_VISE_STATIONS {
+                                report.add_error(
+                                    "CNC-M17",
+                                    "too_many_work_offsets",
+                                    format!(
+                                        "Setup '{s_title}' declares {} entries in datum.work_offsets; maximum supported per setup is {}.",
+                                        items.len(),
+                                        crate::datum_frame::MAX_MULTI_VISE_STATIONS
+                                    ),
+                                    Some(setup.span),
+                                    Some(s_title),
+                                    None,
+                                    Some("Limit `datum.work_offsets` to at most 6 stations per setup."),
+                                );
+                            }
+
+                            let mut seen_offsets: std::collections::HashSet<String> = std::collections::HashSet::new();
+                            let mut first_valid: Option<String> = None;
+                            for (idx, it) in items.iter().enumerate() {
+                                let Some(raw) = it.as_str() else {
+                                    report.add_error(
+                                        "CNC-M17",
+                                        "invalid_work_offset",
+                                        format!(
+                                            "Setup '{s_title}' datum.work_offsets[{idx}] must be a work offset string (e.g. \"G54\"..\"G59\" or \"G54.1 P1\"..\"P6\")."
+                                        ),
+                                        Some(setup.span),
+                                        Some(s_title),
+                                        None,
+                                        None,
+                                    );
+                                    continue;
+                                };
+                                let Some(norm) = crate::datum_frame::normalize_work_offset(raw) else {
+                                    report.add_error(
+                                        "CNC-M17",
+                                        "invalid_work_offset",
+                                        format!(
+                                            "Setup '{s_title}' datum.work_offsets[{idx}] has invalid work offset '{raw}'. Expected G54..G59 or G54.1 P1..P300."
+                                        ),
+                                        Some(setup.span),
+                                        Some(s_title),
+                                        None,
+                                        Some("Use standard offsets \"G54\"..\"G59\" or extended offsets \"G54.1 P1\"..\"G54.1 P6\"."),
+                                    );
+                                    continue;
+                                };
+                                if first_valid.is_none() {
+                                    first_valid = Some(norm.clone());
+                                }
+                                if !seen_offsets.insert(norm.clone()) {
+                                    report.add_error(
+                                        "CNC-M17",
+                                        "duplicate_work_offset",
+                                        format!(
+                                            "Setup '{s_title}' declares duplicate work offset '{norm}' in datum.work_offsets."
+                                        ),
+                                        Some(setup.span),
+                                        Some(s_title),
+                                        None,
+                                        Some("Every multi-vise station in datum.work_offsets must use a distinct work offset."),
+                                    );
+                                }
+                            }
+
+                            if let Some(single_wo) = setup.datum.get("work_offset").and_then(EvalVal::as_str) {
+                                let single_norm = crate::datum_frame::normalize_work_offset(single_wo);
+                                if let (Some(sn), Some(fv)) = (single_norm, first_valid) {
+                                    if sn != fv {
+                                        report.add_error(
+                                            "CNC-M17",
+                                            "conflicting_work_offset",
+                                            format!(
+                                                "Setup '{s_title}' specifies both work_offset: \"{sn}\" and work_offsets starting with \"{fv}\"."
+                                            ),
+                                            Some(setup.span),
+                                            Some(s_title),
+                                            None,
+                                            Some("Remove `work_offset` when using multi-vise `work_offsets`."),
+                                        );
+                                    } else {
+                                        report.add_warning(
+                                            "CNC-M17",
+                                            "redundant_work_offset",
+                                            format!(
+                                                "Setup '{s_title}' declares redundant work_offset: \"{sn}\" alongside datum.work_offsets."
+                                            ),
+                                            Some(setup.span),
+                                            Some(s_title),
+                                            None,
+                                            Some("Omit `work_offset` when `work_offsets` is declared."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        report.add_error(
+                            "CNC-M17",
+                            "invalid_work_offsets",
+                            format!(
+                                "Setup '{s_title}' datum.work_offsets must be a list of 2..=6 work offset strings (e.g. [\"G54\", \"G55\", \"G56\", \"G57\"])."
+                            ),
+                            Some(setup.span),
+                            Some(s_title),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        match crate::datum_frame::parse_station_order(setup) {
+            Err(bad) => {
+                report.add_error(
+                    "CNC-M17",
+                    "invalid_station_order",
+                    format!(
+                        "Setup '{s_title}' has unknown datum.station_order '{bad}'. Expected 'by_tool' or 'by_station'."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Set `station_order: by_tool` (default, tool-sharing) or `station_order: by_station`."),
+                );
+            }
+            Ok(Some(_)) if !setup.datum.contains_key("work_offsets") => {
+                report.add_warning(
+                    "CNC-M17",
+                    "station_order_without_work_offsets",
+                    format!(
+                        "Setup '{s_title}' declares datum.station_order without datum.work_offsets; station_order only applies to multi-vise setups."
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Add `work_offsets: [\"G54\", \"G55\", ...]` or remove `station_order`."),
+                );
+            }
+            _ => {}
+        }
+
         for (k, allowed, sign) in [
             ("retract_z", &[Dimension::Length][..], SignRule::Any),
             ("clearance_z", &[Dimension::Length][..], SignRule::Positive),
@@ -3062,6 +3253,48 @@ fn validate_blocks_and_tools(
                     None,
                     None,
                 );
+            }
+        }
+    }
+
+    // Cross-setup work-offset overlap warning when any setup uses multi-vise `datum.work_offsets`
+    if prog.flavor == "mill_3axis"
+        && prog
+            .setups
+            .iter()
+            .any(|s| s.datum.contains_key("work_offsets"))
+    {
+        let mut claimed_offsets: HashMap<String, String> = HashMap::new();
+        for setup in &prog.setups {
+            let multi = crate::datum_frame::resolve_setup_work_offsets(setup);
+            let active_offsets: Vec<String> = if !multi.is_empty() {
+                multi
+            } else {
+                let single = setup
+                    .datum
+                    .get("work_offset")
+                    .and_then(EvalVal::as_str)
+                    .and_then(crate::datum_frame::normalize_work_offset)
+                    .unwrap_or_else(|| format!("G{}", 53 + setup.index));
+                vec![single]
+            };
+            for wo in active_offsets {
+                if let Some(prev_setup_title) = claimed_offsets.get(&wo) {
+                    report.add_warning(
+                        "CNC-M17",
+                        "shared_work_offset_across_setups",
+                        format!(
+                            "Setup '{}' uses work offset '{}' which is already active in setup '{}'. Confirm fixture offsets are intentionally shared across setups.",
+                            setup.title, wo, prev_setup_title
+                        ),
+                        Some(setup.span),
+                        Some(setup.title.as_str()),
+                        None,
+                        Some("Assign distinct work offsets (e.g. G54..G59 or G54.1 P1..P6) if both setups remain clamped on the machine table simultaneously."),
+                    );
+                } else {
+                    claimed_offsets.insert(wo, setup.title.clone());
+                }
             }
         }
     }

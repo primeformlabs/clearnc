@@ -110,18 +110,27 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             sz_local,
         );
 
-        let mut setup_work_offset = setup
-            .datum
-            .get("work_offset")
-            .and_then(EvalVal::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("G{}", 53 + setup.index));
+        let multi_work_offsets = crate::datum_frame::resolve_setup_work_offsets(setup);
+        let station_order = crate::datum_frame::resolve_station_order(setup);
+        let mut setup_work_offset = if let Some(first_wo) = multi_work_offsets.first() {
+            first_wo.clone()
+        } else {
+            setup
+                .datum
+                .get("work_offset")
+                .and_then(EvalVal::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("G{}", 53 + setup.index))
+        };
         for st in &setup.steps {
             for op in &st.ops {
                 if matches!(op.kind.as_str(), "datum_pickup" | "locate_datum") {
                     if let Some(wo) = op.fields.get("work_offset").and_then(EvalVal::as_str) {
-                        if !wo.is_empty() && setup.datum.get("work_offset").is_none() {
+                        if !wo.is_empty()
+                            && setup.datum.get("work_offset").is_none()
+                            && multi_work_offsets.is_empty()
+                        {
                             setup_work_offset = wo.to_string();
                         }
                     }
@@ -5862,11 +5871,68 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
             }
         }
 
+        let setup_station_order = if multi_work_offsets.len() >= crate::datum_frame::MIN_MULTI_VISE_STATIONS {
+            let single_tc = moves.iter().filter(|m| m.kind == "tool_change").count();
+            let expanded_moves = expand_setup_multi_vise(
+                &moves,
+                &multi_work_offsets,
+                station_order,
+                retract_z,
+                clearance_z,
+            );
+            let actual_tc = expanded_moves.iter().filter(|m| m.kind == "tool_change").count();
+            let by_station_tc = if single_tc <= 1 {
+                single_tc
+            } else {
+                let first_t = moves
+                    .iter()
+                    .find(|m| m.kind == "tool_change")
+                    .and_then(|m| m.tool_name.as_deref());
+                let last_t = moves
+                    .iter()
+                    .rev()
+                    .find(|m| m.kind == "tool_change")
+                    .and_then(|m| m.tool_name.as_deref());
+                if first_t.is_some() && first_t == last_t {
+                    single_tc + (multi_work_offsets.len() - 1) * single_tc.saturating_sub(1)
+                } else {
+                    single_tc * multi_work_offsets.len()
+                }
+            };
+            let saved_tc = by_station_tc.saturating_sub(actual_tc);
+            let stations_line = format!("MULTI-VISE STATIONS: {}", multi_work_offsets.join(", "));
+            let summary_line = match station_order {
+                crate::datum_frame::StationOrder::ByTool => {
+                    let plural = if saved_tc == 1 { "TOOL CHANGE" } else { "TOOL CHANGES" };
+                    format!(
+                        "MULTI-VISE: {} STATIONS, BY_TOOL SHARING, {} {} SAVED",
+                        multi_work_offsets.len(),
+                        saved_tc,
+                        plural
+                    )
+                }
+                crate::datum_frame::StationOrder::ByStation => {
+                    format!(
+                        "MULTI-VISE: {} STATIONS, BY_STATION ORDER",
+                        multi_work_offsets.len()
+                    )
+                }
+            };
+            datum_comments.insert(0, summary_line);
+            datum_comments.insert(0, stations_line);
+            moves = expanded_moves;
+            Some(station_order.as_str().to_string())
+        } else {
+            None
+        };
+
         setups.push(SetupMotion {
             index: setup.index,
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
             work_offset: setup_work_offset,
+            work_offsets: multi_work_offsets,
+            station_order: setup_station_order,
             g52_shift,
             datum_comments,
             soft_jaw,
@@ -5885,6 +5951,744 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
+}
+
+#[derive(Debug, Clone)]
+enum MultiViseUnit {
+    Barrier {
+        pre_shutdown: Vec<Move>,
+        moves: Vec<Move>,
+    },
+    ToolBlock {
+        pre_shutdown: Vec<Move>,
+        tool_change_seq: Vec<Move>,
+        initial_spindle: Option<Move>,
+        initial_coolant: Option<Move>,
+        cuts: Vec<Move>,
+        tool_name: Option<String>,
+    },
+}
+
+fn is_shutdown_move(mv: &Move) -> bool {
+    (mv.kind == "coolant" && mv.coolant.as_deref() == Some("off"))
+        || (mv.kind == "spindle" && mv.spindle_dir.as_deref() == Some("stop"))
+        || (mv.kind == "rapid" && mv.x.is_none() && mv.y.is_none() && mv.z.is_some())
+}
+
+fn is_unit_boundary_after_shutdown(moves: &[Move], idx: usize) -> Option<usize> {
+    let mut k = idx;
+    while k < moves.len() && is_shutdown_move(&moves[k]) {
+        k += 1;
+    }
+    if k < moves.len() {
+        let next = &moves[k];
+        let is_boundary = matches!(
+            next.kind.as_str(),
+            "tool_change" | "pause" | "optional_stop" | "check_tool" | "inprocess_probe"
+        ) || (next.kind == "g69_cancel"
+            && moves.get(k + 1).is_some_and(|m| m.kind == "tool_change"));
+        if is_boundary {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn update_motion_tracking(
+    mv: &Move,
+    retract_z: f64,
+    clearance_z: f64,
+    cur_z: &mut f64,
+    cur_rpm: &mut Option<f64>,
+    cur_coolant: &mut Option<String>,
+    loaded_tool: &mut Option<String>,
+) {
+    match mv.kind.as_str() {
+        "tool_change" => {
+            *loaded_tool = mv.tool_name.clone();
+            *cur_rpm = None;
+            *cur_coolant = None;
+            *cur_z = retract_z;
+        }
+        "pause" => {
+            *cur_rpm = None;
+            *cur_coolant = None;
+            *cur_z = retract_z;
+        }
+        "spindle" => {
+            if mv.spindle_dir.as_deref() == Some("stop") {
+                *cur_rpm = None;
+            } else if let Some(rpm) = mv.spindle_rpm {
+                *cur_rpm = Some(rpm);
+            }
+        }
+        "coolant" => {
+            if mv.coolant.as_deref() == Some("off") {
+                *cur_coolant = None;
+            } else if let Some(ref c) = mv.coolant {
+                *cur_coolant = Some(c.clone());
+            }
+        }
+        "rapid" | "linear" | "arc_cw" | "arc_ccw" => {
+            if let Some(z) = mv.z {
+                *cur_z = z;
+            }
+        }
+        "cycle_drill" | "cycle_peck" => {
+            let use_g99 = mv.meta["return_plane"].as_str() == Some("G99");
+            *cur_z = if use_g99 {
+                mv.meta["r_plane_mm"].as_f64().unwrap_or(clearance_z)
+            } else {
+                mv.meta["retract_z_mm"].as_f64().unwrap_or(retract_z)
+            };
+        }
+        "cycle_tap" => {
+            *cur_z = mv.meta["r_plane_mm"].as_f64().unwrap_or(clearance_z);
+        }
+        _ => {}
+    }
+}
+
+fn make_work_offset_switch_move(
+    target_wo: &str,
+    station_index_1based: usize,
+    station_count: usize,
+    template: &Move,
+) -> Move {
+    Move {
+        kind: "work_offset_switch".into(),
+        work_offset: Some(target_wo.to_string()),
+        meta: json!({
+            "work_offset": target_wo,
+            "station_index": station_index_1based,
+            "station_count": station_count,
+        }),
+        setup_title: template.setup_title.clone(),
+        step_index: template.step_index,
+        step_title: template.step_title.clone(),
+        op_kind: "work_offset_switch".into(),
+        source_line: template.source_line,
+        ..Default::default()
+    }
+}
+
+fn with_wo(mv: &Move, wo: &str) -> Move {
+    let mut c = mv.clone();
+    c.work_offset = Some(wo.to_string());
+    c
+}
+
+fn decompose_single_station_moves(body: &[Move]) -> Vec<MultiViseUnit> {
+    let mut units = Vec::new();
+    let mut i = 0usize;
+
+    while i < body.len() {
+        let mut pre_shutdown = Vec::new();
+        if let Some(boundary) = is_unit_boundary_after_shutdown(body, i) {
+            if boundary > i {
+                pre_shutdown.extend_from_slice(&body[i..boundary]);
+                i = boundary;
+            }
+        }
+        if i >= body.len() {
+            if !pre_shutdown.is_empty() {
+                units.push(MultiViseUnit::Barrier {
+                    pre_shutdown: Vec::new(),
+                    moves: pre_shutdown,
+                });
+            }
+            break;
+        }
+
+        // Single-move or paired barriers: pause, optional_stop, check_tool, inprocess_probe..end
+        if matches!(body[i].kind.as_str(), "pause" | "optional_stop" | "check_tool") {
+            units.push(MultiViseUnit::Barrier {
+                pre_shutdown,
+                moves: vec![body[i].clone()],
+            });
+            i += 1;
+            continue;
+        }
+        if body[i].kind == "inprocess_probe" {
+            let mut bmoves = vec![body[i].clone()];
+            i += 1;
+            while i < body.len() {
+                let is_end = body[i].kind == "inprocess_probe_end";
+                bmoves.push(body[i].clone());
+                i += 1;
+                if is_end {
+                    break;
+                }
+            }
+            units.push(MultiViseUnit::Barrier {
+                pre_shutdown,
+                moves: bmoves,
+            });
+            continue;
+        }
+
+        // Tool block (either starts with [g69_cancel?, tool_change, g68_restore?] or continues
+        // directly after a pause/barrier with the already-loaded tool).
+        let mut tool_change_seq = Vec::new();
+        let mut tool_name: Option<String> = None;
+        if body[i].kind == "g69_cancel"
+            && body.get(i + 1).is_some_and(|m| m.kind == "tool_change")
+        {
+            tool_change_seq.push(body[i].clone());
+            i += 1;
+        }
+        if i < body.len() && body[i].kind == "tool_change" {
+            tool_name = body[i].tool_name.clone();
+            tool_change_seq.push(body[i].clone());
+            i += 1;
+            if i < body.len() && body[i].kind == "g68_restore" {
+                tool_change_seq.push(body[i].clone());
+                i += 1;
+            }
+        }
+
+        let mut initial_spindle: Option<Move> = None;
+        let mut initial_coolant: Option<Move> = None;
+        if i < body.len()
+            && body[i].kind == "spindle"
+            && body[i].spindle_dir.as_deref() != Some("stop")
+        {
+            initial_spindle = Some(body[i].clone());
+            i += 1;
+        }
+        if i < body.len()
+            && body[i].kind == "coolant"
+            && body[i].coolant.as_deref() != Some("off")
+        {
+            initial_coolant = Some(body[i].clone());
+            i += 1;
+        }
+
+        let mut cuts = Vec::new();
+        let mut has_probe = false;
+        while i < body.len() {
+            if is_unit_boundary_after_shutdown(body, i).is_some() {
+                break;
+            }
+            if body[i].kind == "probe" {
+                has_probe = true;
+            }
+            if tool_name.is_none() && body[i].tool_name.is_some() {
+                tool_name = body[i].tool_name.clone();
+            }
+            cuts.push(body[i].clone());
+            i += 1;
+        }
+
+        // Touch-probe sequences (e.g., locate_datum auto-probe) stay as atomic barriers so
+        // probing order is never split across cutting tools.
+        if has_probe {
+            let mut bmoves = tool_change_seq;
+            if let Some(s) = initial_spindle {
+                bmoves.push(s);
+            }
+            if let Some(c) = initial_coolant {
+                bmoves.push(c);
+            }
+            bmoves.extend(cuts);
+            units.push(MultiViseUnit::Barrier {
+                pre_shutdown,
+                moves: bmoves,
+            });
+        } else {
+            units.push(MultiViseUnit::ToolBlock {
+                pre_shutdown,
+                tool_change_seq,
+                initial_spindle,
+                initial_coolant,
+                cuts,
+                tool_name,
+            });
+        }
+    }
+
+    units
+}
+
+/// Expand a single-station `mill_3axis` move list across 2..=6 work offsets (`G54`..`G59` / `G54.1 P1`..`P6`)
+/// in either `ByTool` (tool-sharing across all stations before tool change) or `ByStation` order.
+fn expand_setup_multi_vise(
+    single_moves: &[Move],
+    stations: &[String],
+    order: crate::datum_frame::StationOrder,
+    retract_z: f64,
+    clearance_z: f64,
+) -> Vec<Move> {
+    if stations.len() < crate::datum_frame::MIN_MULTI_VISE_STATIONS || single_moves.is_empty() {
+        return single_moves.to_vec();
+    }
+
+    let first_setup_end = single_moves
+        .iter()
+        .position(|m| m.op_kind == "setup_end")
+        .unwrap_or(single_moves.len());
+    let (pre_end, tail_moves) = single_moves.split_at(first_setup_end);
+
+    let leading_pause_count = pre_end
+        .iter()
+        .take_while(|m| m.kind == "pause")
+        .count();
+    let (leading_pauses, body) = pre_end.split_at(leading_pause_count);
+
+    let units = decompose_single_station_moves(body);
+    let mut out: Vec<Move> = Vec::with_capacity(single_moves.len() * stations.len() + stations.len() * 8);
+
+    let first_wo = &stations[0];
+    let mut active_wo = first_wo.clone();
+    let mut cur_z = retract_z;
+    let mut cur_rpm: Option<f64> = None;
+    let mut cur_coolant: Option<String> = None;
+    let mut loaded_tool: Option<String> = None;
+
+    for pm in leading_pauses {
+        let m = with_wo(pm, &active_wo);
+        update_motion_tracking(
+            &m,
+            retract_z,
+            clearance_z,
+            &mut cur_z,
+            &mut cur_rpm,
+            &mut cur_coolant,
+            &mut loaded_tool,
+        );
+        out.push(m);
+    }
+
+    let ensure_retract = |out: &mut Vec<Move>, cur_z: &mut f64, active_wo: &str, tpl: &Move| {
+        if *cur_z < retract_z - 1e-4 {
+            out.push(Move {
+                kind: "rapid".into(),
+                z: Some(retract_z),
+                work_offset: Some(active_wo.to_string()),
+                tool_name: tpl.tool_name.clone(),
+                setup_title: tpl.setup_title.clone(),
+                step_index: tpl.step_index,
+                step_title: tpl.step_title.clone(),
+                op_kind: tpl.op_kind.clone(),
+                source_line: tpl.source_line,
+                ..Default::default()
+            });
+            *cur_z = retract_z;
+        }
+    };
+
+    match order {
+        crate::datum_frame::StationOrder::ByTool => {
+            for unit in &units {
+                match unit {
+                    MultiViseUnit::Barrier { pre_shutdown, moves } => {
+                        for mv in pre_shutdown {
+                            let m = with_wo(mv, &active_wo);
+                            update_motion_tracking(
+                                &m,
+                                retract_z,
+                                clearance_z,
+                                &mut cur_z,
+                                &mut cur_rpm,
+                                &mut cur_coolant,
+                                &mut loaded_tool,
+                            );
+                            out.push(m);
+                        }
+                        for mv in moves {
+                            let m = with_wo(mv, &active_wo);
+                            update_motion_tracking(
+                                &m,
+                                retract_z,
+                                clearance_z,
+                                &mut cur_z,
+                                &mut cur_rpm,
+                                &mut cur_coolant,
+                                &mut loaded_tool,
+                            );
+                            out.push(m);
+                        }
+                    }
+                    MultiViseUnit::ToolBlock {
+                        pre_shutdown,
+                        tool_change_seq,
+                        initial_spindle,
+                        initial_coolant,
+                        cuts,
+                        ..
+                    } => {
+                        for mv in pre_shutdown {
+                            let m = with_wo(mv, &active_wo);
+                            update_motion_tracking(
+                                &m,
+                                retract_z,
+                                clearance_z,
+                                &mut cur_z,
+                                &mut cur_rpm,
+                                &mut cur_coolant,
+                                &mut loaded_tool,
+                            );
+                            out.push(m);
+                        }
+                        for mv in tool_change_seq {
+                            let m = with_wo(mv, &active_wo);
+                            update_motion_tracking(
+                                &m,
+                                retract_z,
+                                clearance_z,
+                                &mut cur_z,
+                                &mut cur_rpm,
+                                &mut cur_coolant,
+                                &mut loaded_tool,
+                            );
+                            out.push(m);
+                        }
+
+                        let tpl = cuts
+                            .first()
+                            .or_else(|| tool_change_seq.last())
+                            .or(initial_spindle.as_ref())
+                            .or(initial_coolant.as_ref())
+                            .unwrap_or(&single_moves[0]);
+
+                        if active_wo != *first_wo {
+                            ensure_retract(&mut out, &mut cur_z, &active_wo, tpl);
+                            out.push(make_work_offset_switch_move(
+                                first_wo,
+                                1,
+                                stations.len(),
+                                tpl,
+                            ));
+                            active_wo = first_wo.clone();
+                        }
+
+                        if let Some(ref sp) = initial_spindle {
+                            if cur_rpm.is_none_or(|r| {
+                                sp.spindle_rpm.is_some_and(|nr| (r - nr).abs() > 0.5)
+                            }) {
+                                let m = with_wo(sp, &active_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                        }
+                        if let Some(ref cl) = initial_coolant {
+                            if cur_coolant != cl.coolant {
+                                let m = with_wo(cl, &active_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                        }
+
+                        for (st_i, st_wo) in stations.iter().enumerate() {
+                            if st_i > 0 {
+                                ensure_retract(&mut out, &mut cur_z, &active_wo, tpl);
+                                if active_wo != *st_wo {
+                                    out.push(make_work_offset_switch_move(
+                                        st_wo,
+                                        st_i + 1,
+                                        stations.len(),
+                                        tpl,
+                                    ));
+                                    active_wo = st_wo.clone();
+                                }
+                                if let Some(ref sp) = initial_spindle {
+                                    if cur_rpm.is_none_or(|r| {
+                                        sp.spindle_rpm.is_some_and(|nr| (r - nr).abs() > 0.5)
+                                    }) {
+                                        let m = with_wo(sp, &active_wo);
+                                        update_motion_tracking(
+                                            &m,
+                                            retract_z,
+                                            clearance_z,
+                                            &mut cur_z,
+                                            &mut cur_rpm,
+                                            &mut cur_coolant,
+                                            &mut loaded_tool,
+                                        );
+                                        out.push(m);
+                                    }
+                                }
+                                if let Some(ref cl) = initial_coolant {
+                                    if cur_coolant != cl.coolant {
+                                        let m = with_wo(cl, &active_wo);
+                                        update_motion_tracking(
+                                            &m,
+                                            retract_z,
+                                            clearance_z,
+                                            &mut cur_z,
+                                            &mut cur_rpm,
+                                            &mut cur_coolant,
+                                            &mut loaded_tool,
+                                        );
+                                        out.push(m);
+                                    }
+                                }
+                            }
+                            for mv in cuts {
+                                let m = with_wo(mv, st_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::datum_frame::StationOrder::ByStation => {
+            for (st_i, st_wo) in stations.iter().enumerate() {
+                for (u_idx, unit) in units.iter().enumerate() {
+                    match unit {
+                        MultiViseUnit::Barrier { pre_shutdown, moves } => {
+                            if u_idx == 0 && st_i > 0 && active_wo != *st_wo {
+                                let tpl = moves.first().unwrap_or(&single_moves[0]);
+                                ensure_retract(&mut out, &mut cur_z, &active_wo, tpl);
+                                out.push(make_work_offset_switch_move(
+                                    st_wo,
+                                    st_i + 1,
+                                    stations.len(),
+                                    tpl,
+                                ));
+                                active_wo = st_wo.clone();
+                            }
+                            for mv in pre_shutdown {
+                                let m = with_wo(mv, &active_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                            for mv in moves {
+                                let m = with_wo(mv, &active_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                        }
+                        MultiViseUnit::ToolBlock {
+                            pre_shutdown,
+                            tool_change_seq,
+                            initial_spindle,
+                            initial_coolant,
+                            cuts,
+                            tool_name,
+                        } => {
+                            let tpl = cuts
+                                .first()
+                                .or_else(|| tool_change_seq.last())
+                                .or(initial_spindle.as_ref())
+                                .or(initial_coolant.as_ref())
+                                .unwrap_or(&single_moves[0]);
+
+                            if u_idx == 0 && st_i > 0 {
+                                let needs_tool_change =
+                                    !tool_change_seq.is_empty() && loaded_tool != *tool_name;
+                                if needs_tool_change {
+                                    // Shutdown previous station's tool cleanly before switching to Tool 1
+                                    if cur_coolant.is_some() {
+                                        let m = Move {
+                                            kind: "coolant".into(),
+                                            coolant: Some("off".into()),
+                                            work_offset: Some(active_wo.clone()),
+                                            setup_title: tpl.setup_title.clone(),
+                                            step_index: tpl.step_index,
+                                            step_title: tpl.step_title.clone(),
+                                            op_kind: tpl.op_kind.clone(),
+                                            source_line: tpl.source_line,
+                                            ..Default::default()
+                                        };
+                                        update_motion_tracking(
+                                            &m,
+                                            retract_z,
+                                            clearance_z,
+                                            &mut cur_z,
+                                            &mut cur_rpm,
+                                            &mut cur_coolant,
+                                            &mut loaded_tool,
+                                        );
+                                        out.push(m);
+                                    }
+                                    ensure_retract(&mut out, &mut cur_z, &active_wo, tpl);
+                                    if cur_rpm.is_some() {
+                                        let m = Move {
+                                            kind: "spindle".into(),
+                                            spindle_dir: Some("stop".into()),
+                                            work_offset: Some(active_wo.clone()),
+                                            setup_title: tpl.setup_title.clone(),
+                                            step_index: tpl.step_index,
+                                            step_title: tpl.step_title.clone(),
+                                            op_kind: tpl.op_kind.clone(),
+                                            source_line: tpl.source_line,
+                                            ..Default::default()
+                                        };
+                                        update_motion_tracking(
+                                            &m,
+                                            retract_z,
+                                            clearance_z,
+                                            &mut cur_z,
+                                            &mut cur_rpm,
+                                            &mut cur_coolant,
+                                            &mut loaded_tool,
+                                        );
+                                        out.push(m);
+                                    }
+                                    for mv in tool_change_seq {
+                                        let m = with_wo(mv, &active_wo);
+                                        update_motion_tracking(
+                                            &m,
+                                            retract_z,
+                                            clearance_z,
+                                            &mut cur_z,
+                                            &mut cur_rpm,
+                                            &mut cur_coolant,
+                                            &mut loaded_tool,
+                                        );
+                                        out.push(m);
+                                    }
+                                    if active_wo != *st_wo {
+                                        out.push(make_work_offset_switch_move(
+                                            st_wo,
+                                            st_i + 1,
+                                            stations.len(),
+                                            tpl,
+                                        ));
+                                        active_wo = st_wo.clone();
+                                    }
+                                } else {
+                                    // Same tool already loaded: retract safely and switch station
+                                    ensure_retract(&mut out, &mut cur_z, &active_wo, tpl);
+                                    if active_wo != *st_wo {
+                                        out.push(make_work_offset_switch_move(
+                                            st_wo,
+                                            st_i + 1,
+                                            stations.len(),
+                                            tpl,
+                                        ));
+                                        active_wo = st_wo.clone();
+                                    }
+                                }
+                            } else {
+                                for mv in pre_shutdown {
+                                    let m = with_wo(mv, &active_wo);
+                                    update_motion_tracking(
+                                        &m,
+                                        retract_z,
+                                        clearance_z,
+                                        &mut cur_z,
+                                        &mut cur_rpm,
+                                        &mut cur_coolant,
+                                        &mut loaded_tool,
+                                    );
+                                    out.push(m);
+                                }
+                                for mv in tool_change_seq {
+                                    let m = with_wo(mv, &active_wo);
+                                    update_motion_tracking(
+                                        &m,
+                                        retract_z,
+                                        clearance_z,
+                                        &mut cur_z,
+                                        &mut cur_rpm,
+                                        &mut cur_coolant,
+                                        &mut loaded_tool,
+                                    );
+                                    out.push(m);
+                                }
+                            }
+
+                            if let Some(ref sp) = initial_spindle {
+                                if cur_rpm.is_none_or(|r| {
+                                    sp.spindle_rpm.is_some_and(|nr| (r - nr).abs() > 0.5)
+                                }) {
+                                    let m = with_wo(sp, &active_wo);
+                                    update_motion_tracking(
+                                        &m,
+                                        retract_z,
+                                        clearance_z,
+                                        &mut cur_z,
+                                        &mut cur_rpm,
+                                        &mut cur_coolant,
+                                        &mut loaded_tool,
+                                    );
+                                    out.push(m);
+                                }
+                            }
+                            if let Some(ref cl) = initial_coolant {
+                                if cur_coolant != cl.coolant {
+                                    let m = with_wo(cl, &active_wo);
+                                    update_motion_tracking(
+                                        &m,
+                                        retract_z,
+                                        clearance_z,
+                                        &mut cur_z,
+                                        &mut cur_rpm,
+                                        &mut cur_coolant,
+                                        &mut loaded_tool,
+                                    );
+                                    out.push(m);
+                                }
+                            }
+                            for mv in cuts {
+                                let m = with_wo(mv, st_wo);
+                                update_motion_tracking(
+                                    &m,
+                                    retract_z,
+                                    clearance_z,
+                                    &mut cur_z,
+                                    &mut cur_rpm,
+                                    &mut cur_coolant,
+                                    &mut loaded_tool,
+                                );
+                                out.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for tm in tail_moves {
+        out.push(with_wo(tm, &active_wo));
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

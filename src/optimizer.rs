@@ -28,6 +28,10 @@ pub struct OptimizationSummary {
     pub tool_changes_saved: usize,
     pub time_saved_seconds: f64,
     pub reordered_ops: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_vise_tool_changes_saved: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +52,9 @@ pub fn optimize_program(
     let mut total_after = 0usize;
     let mut total_reordered = 0usize;
     let mut any_batched = false;
+    let mut total_multi_stations = 0usize;
+    let mut total_multi_vise_saved = 0usize;
+    let mut any_multi_vise = false;
 
     for setup in &mut out.setups {
         let declared_batched = match setup.safety.get("tool_order").and_then(EvalVal::as_str) {
@@ -63,29 +70,56 @@ pub fn optimize_program(
             Some(true) | None => declared_batched,
         };
 
+        let multi_offsets = if prog.flavor == "mill_3axis" {
+            crate::datum_frame::resolve_setup_work_offsets(setup)
+        } else {
+            Vec::new()
+        };
+        let n_stations = multi_offsets.len().max(1);
+        let is_multi_vise = multi_offsets.len() >= crate::datum_frame::MIN_MULTI_VISE_STATIONS;
+        let station_order = crate::datum_frame::resolve_station_order(setup);
+
         let flat = flatten_setup(setup);
-        let before = count_tool_changes(&flat);
-        total_before += before;
+        let before_single = count_tool_changes(&flat);
 
         if setup_policy_batched {
             any_batched = true;
         }
-        if !setup_policy_batched || flat.len() <= 1 {
-            total_after += before;
-            continue;
-        }
-
-        let scheduled = optimize_setup_ops(&flat, prog);
-        let after = count_tool_changes(&scheduled);
-        total_after += after;
-
-        for (new_idx, fop) in scheduled.iter().enumerate() {
-            if fop.orig_idx != new_idx {
-                total_reordered += 1;
+        let after_single = if !setup_policy_batched || flat.len() <= 1 {
+            before_single
+        } else {
+            let scheduled = optimize_setup_ops(&flat, prog);
+            let after = count_tool_changes(&scheduled);
+            for (new_idx, fop) in scheduled.iter().enumerate() {
+                if fop.orig_idx != new_idx {
+                    total_reordered += 1;
+                }
             }
-        }
+            setup.steps = rebuild_steps(&scheduled);
+            after
+        };
 
-        setup.steps = rebuild_steps(&scheduled);
+        if is_multi_vise {
+            any_multi_vise = true;
+            total_multi_stations += n_stations;
+            let flat_after = flatten_setup(setup);
+            let before_multi = count_by_station_tool_changes(&flat, before_single, n_stations);
+            let by_station_after = count_by_station_tool_changes(&flat_after, after_single, n_stations);
+            match station_order {
+                crate::datum_frame::StationOrder::ByTool => {
+                    total_before += before_multi;
+                    total_after += after_single;
+                    total_multi_vise_saved += by_station_after.saturating_sub(after_single);
+                }
+                crate::datum_frame::StationOrder::ByStation => {
+                    total_before += before_multi;
+                    total_after += by_station_after;
+                }
+            }
+        } else {
+            total_before += before_single;
+            total_after += after_single;
+        }
     }
 
     let saved = total_before.saturating_sub(total_after);
@@ -98,9 +132,46 @@ pub fn optimize_program(
         tool_changes_saved: saved,
         time_saved_seconds: ((saved as f64) * TOOL_CHANGE_SECONDS * 100.0).round() / 100.0,
         reordered_ops: total_reordered,
+        station_count: if any_multi_vise { Some(total_multi_stations) } else { None },
+        multi_vise_tool_changes_saved: if any_multi_vise {
+            Some(total_multi_vise_saved)
+        } else {
+            None
+        },
     };
 
     (out, summary)
+}
+
+/// Exact tool-change count when running a setup station-by-station across `n_stations`:
+/// if the setup starts and ends with the same tool (including single-tool setups),
+/// station transitions skip a redundant tool change.
+fn count_by_station_tool_changes(ops: &[FlatOp], single_tc: usize, n_stations: usize) -> usize {
+    if n_stations <= 1 || single_tc <= 1 {
+        return single_tc;
+    }
+    let mut first_tool: Option<&str> = None;
+    let mut last_tool: Option<&str> = None;
+    for fop in ops {
+        if matches!(
+            fop.op.kind.as_str(),
+            "clamp_swap" | "tailstock" | "dwell" | "datum_pickup" | "reclamp" | "locate_datum"
+                | "bar_stop" | "check_tool" | "probe_adjust"
+        ) {
+            continue;
+        }
+        if let Some(t) = op_tool(&fop.op) {
+            if first_tool.is_none() {
+                first_tool = Some(t);
+            }
+            last_tool = Some(t);
+        }
+    }
+    if first_tool.is_some() && first_tool == last_tool {
+        single_tc + (n_stations - 1) * single_tc.saturating_sub(1)
+    } else {
+        single_tc * n_stations
+    }
 }
 
 fn flatten_setup(setup: &ExpandedSetup) -> Vec<FlatOp> {
