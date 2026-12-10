@@ -2336,6 +2336,8 @@ mod tests {
                 angle_deg: None,
                 corner_rad_mm: None,
                 flutes: Some(4),
+                neck_dia_mm: None,
+                cut_width_mm: None,
             },
         );
         (prog, setup, sim_tools)

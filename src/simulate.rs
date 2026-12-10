@@ -92,13 +92,18 @@ impl ToolTipShape {
                     tip_rad: 0.0,
                 }
             }
-            "spot_drill" | "countersink" | "chamfer_mill" => {
+            "spot_drill" | "countersink" | "chamfer_mill" | "engraver" => {
                 let tip_rad = tf
                     .and_then(|m| q_val(m.get("tip_rad"), &[Dimension::Length]))
-                    .unwrap_or(0.0);
+                    .or_else(|| {
+                        tf.and_then(|m| q_val(m.get("tip_dia"), &[Dimension::Length, Dimension::Diameter]))
+                            .map(|d| d * 0.5)
+                    })
+                    .unwrap_or(if ttype == "engraver" { 0.15 } else { 0.0 });
+                let default_ang = if ttype == "engraver" { 60.0 } else { 90.0 };
                 let angle_deg = tf
                     .and_then(|m| q_val(m.get("angle"), &[Dimension::Angle]))
-                    .unwrap_or(90.0)
+                    .unwrap_or(default_ang)
                     .clamp(10.0, 179.0);
                 Self::Cone {
                     half_tan: (angle_deg * 0.5).to_radians().tan(),
@@ -192,6 +197,10 @@ pub struct SimToolInfo {
     pub corner_rad_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neck_dia_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_width_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1271,9 +1280,19 @@ pub fn simulate_program_with_lathe_context(
     };
 
     // Enable cumulative 6-sided 3D volumetric carryover whenever a multi-setup 3-axis milling
-    // program uses any side axis (+X/-X/+Y/-Y) or 90-degree side flip on block stock.
+    // program uses any side axis (+X/-X/+Y/-Y) or 90-degree side flip on block stock, OR when
+    // any undercut T-slot / keyseat operation is present (so 3D undercuts are rendered accurately).
+    let has_tslot_undercut = prog.flavor == "mill_3axis"
+        && (prog.setups.iter().any(|s| {
+            s.steps.iter().any(|st| st.ops.iter().any(|op| op.kind == "t_slot"))
+        }) || prog.tools.values().any(|tf| {
+            matches!(
+                tf.get("type").and_then(EvalVal::as_str),
+                Some("t_slot_cutter" | "keyseat_cutter")
+            )
+        }));
     let mut vol_block: Option<crate::volumetric_mill3::VolumetricBlock3D> =
-        if prog.flavor == "mill_3axis" && plan.setups.len() >= 2 {
+        if prog.flavor == "mill_3axis" && (plan.setups.len() >= 2 || has_tslot_undercut) {
             let has_side_setup = mill_orientations.iter().any(|o| {
                 matches!(o.declared_axis, "+X" | "-X" | "+Y" | "-Y")
                     || matches!(
@@ -1286,7 +1305,7 @@ pub fn simulate_program_with_lathe_context(
                 .get("orientation")
                 .and_then(EvalVal::as_str)
                 .is_some_and(|o| o == "spindle_axis_along_x");
-            if has_side_setup && !is_cyl_x {
+            if (has_side_setup || has_tslot_undercut) && !is_cyl_x {
                 match prog.stock.get("size") {
                     Some(EvalVal::Tuple(t)) if t.len() == 3 => {
                         let rw = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
@@ -1475,6 +1494,7 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .or_else(|| match tool_type.as_str() {
                 "twist_drill" => Some(118.0),
                 "spot_drill" | "chamfer_mill" | "countersink" => Some(90.0),
+                "engraver" => Some(60.0),
                 "center_drill" => Some(60.0),
                 "od_thread" | "id_thread" | "thread_mill" => {
                     let form = tf.get("form").and_then(EvalVal::as_str).unwrap_or("");
@@ -1507,6 +1527,14 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
             .and_then(EvalVal::as_qty)
             .map(|q| q.value.round().max(0.0) as u32)
             .filter(|&n| n > 0);
+        let is_tslot_t = matches!(tool_type.as_str(), "t_slot_cutter" | "keyseat_cutter");
+        let neck_dia_mm = q_val(tf.get("neck_dia"), &[Dimension::Length, Dimension::Diameter])
+            .or_else(|| if is_tslot_t { shank_dia_mm } else { None })
+            .map(r2);
+        let cut_width_mm = q_val(tf.get("cut_width"), &[Dimension::Length])
+            .or_else(|| q_val(tf.get("thickness"), &[Dimension::Length]))
+            .or_else(|| if is_tslot_t { flute_len_mm } else { None })
+            .map(r2);
         out.insert(
             name.clone(),
             SimToolInfo {
@@ -1523,6 +1551,8 @@ pub(crate) fn build_tool_info(prog: &ExpandedProgram) -> BTreeMap<String, SimToo
                 angle_deg,
                 corner_rad_mm,
                 flutes,
+                neck_dia_mm,
+                cut_width_mm,
             },
         );
     }
@@ -4276,10 +4306,20 @@ fn simulate_mill_setup(
             mv.kind.as_str(),
             "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap"
         ) {
-            let is_wall_mill = matches!(
-                mv.op_kind.as_str(),
-                "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough"
+            let tool_type_str = tool_fields
+                .and_then(|tf| tf.get("type"))
+                .and_then(EvalVal::as_str)
+                .unwrap_or("");
+            let is_tslot_tool = matches!(
+                tool_type_str,
+                "t_slot_cutter" | "keyseat_cutter" | "t_slot"
             );
+            let is_engrave_cut = mv.op_kind == "engrave" || tool_type_str == "engraver";
+            let is_wall_mill = !is_tslot_tool
+                && matches!(
+                    mv.op_kind.as_str(),
+                    "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "level_rough"
+                );
 
             let check_points: [(f64, f64, f64); 2] = [
                 (next_x, next_y, next_z),
@@ -4338,17 +4378,48 @@ fn simulate_mill_setup(
 
             // Analytical capsule/disk carving with true tool-tip profile
             let z_floor = stock_min[2];
-            let tool_type_str = tool_fields
-                .and_then(|tf| tf.get("type"))
-                .and_then(EvalVal::as_str)
-                .unwrap_or("");
             let vol_cut_tag =
                 crate::volumetric_mill3::move_cut_tag(&mv.kind, &mv.op_kind, tool_type_str);
-            let vol_cut_height = if matches!(tool_type_str, "t_slot" | "dovetail") {
-                tool_flute.unwrap_or(5.0)
+            let vol_cut_height = if is_tslot_tool || tool_type_str == "dovetail" {
+                tool_fields
+                    .and_then(|tf| {
+                        q_val(tf.get("cut_width"), &[Dimension::Length])
+                            .or_else(|| q_val(tf.get("thickness"), &[Dimension::Length]))
+                            .or_else(|| q_val(tf.get("flute_len"), &[Dimension::Length]))
+                    })
+                    .or(tool_flute)
+                    .unwrap_or(5.0)
             } else {
                 let top_span = (stock_max[2] - cur_z.min(next_z) + 5.0).max(20.0);
                 tool_reach.unwrap_or(top_span).max(top_span)
+            };
+            // For T-slot cutters, carve only the slim neck radius in the 2.5D heightfield so the
+            // overhanging upper T-lips stay intact in 2.5D while `vol_block` carves the full
+            // wide lower undercut cavity (`tool_r` x `vol_cut_height`) in 3D!
+            let heightfield_r = if is_tslot_tool {
+                tool_fields
+                    .and_then(|tf| {
+                        q_val(tf.get("neck_dia"), &[Dimension::Length, Dimension::Diameter])
+                            .or_else(|| q_val(tf.get("shank_dia"), &[Dimension::Length, Dimension::Diameter]))
+                    })
+                    .map(|d| (d * 0.5).min(tool_r))
+                    .unwrap_or(tool_r * 0.55)
+            } else {
+                tool_r
+            };
+            // For thin shallow engraving strokes, ensure heightfield tip radius covers at least
+            // half a grid cell so continuous engraved letter grooves never alias/break up on coarse grids.
+            let heightfield_tip_shape = if is_engrave_cut {
+                let min_engrave_r = 0.5 * dx.max(dy);
+                match tip_shape {
+                    ToolTipShape::Cone { half_tan, tip_rad } => ToolTipShape::Cone {
+                        half_tan,
+                        tip_rad: tip_rad.max(min_engrave_r),
+                    },
+                    other => other,
+                }
+            } else {
+                tip_shape
             };
             if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
                 carve_shaped_disk(
@@ -4448,8 +4519,8 @@ fn simulate_mill_setup(
                         nx_p,
                         ny_p,
                         nz_p,
-                        tool_r,
-                        tip_shape,
+                        heightfield_r,
+                        heightfield_tip_shape,
                         z_floor,
                     );
                     if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {
@@ -4502,8 +4573,8 @@ fn simulate_mill_setup(
                     next_x,
                     next_y,
                     next_z,
-                    tool_r,
-                    tip_shape,
+                    heightfield_r,
+                    heightfield_tip_shape,
                     z_floor,
                 );
                 if let (Some(vb), Some(frame)) = (vol_block.as_deref_mut(), vol_frame) {

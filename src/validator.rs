@@ -23,7 +23,7 @@ const LATHE_OPS: &[&str] = &[
 
 const MILL3_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
-    "profile_outside", "profile_inside", "slot",
+    "profile_outside", "profile_inside", "slot", "t_slot", "engrave",
     "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
@@ -31,7 +31,7 @@ const MILL3_OPS: &[&str] = &[
 
 const MILL5_OPS: &[&str] = &[
     "face_mill", "level_rough", "pocket", "rest_pocket",
-    "profile_outside", "profile_inside", "slot",
+    "profile_outside", "profile_inside", "slot", "t_slot", "engrave",
     "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
     "dwell", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
@@ -56,6 +56,7 @@ const MILLTURN_HOLE_OPS: &[&str] = &[
 const KNOWN_TOOL_TYPES: &[&str] = &[
     "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
     "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+    "engraver", "t_slot_cutter", "keyseat_cutter",
     "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
     "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head", "touch_probe", "bar_stop",
 ];
@@ -90,7 +91,8 @@ const MACHINE_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const TOOL_ALLOWED_KEYS: &[&str] = &[
-    "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "reach", "max_reach",
+    "type", "dia", "body_dia", "pilot_len", "tip_dia", "flutes", "flute_len", "cut_width", "thickness",
+    "reach", "max_reach",
     "shank_dia", "neck_dia", "holder_dia", "holder_len", "holder_stages", "gauge_len", "center_cutting",
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
     "angle", "approach", "tip_rad", "nose_rad", "nose_comp", "tip_direction", "width",
@@ -214,6 +216,15 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "tool", "path", "contour", "boundary", "width", "leave_wall", "z_top", "z_bottom",
             "depth", "step_down", "entry", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
+        "t_slot" => Some(&[
+            "tool", "from", "to", "center", "length", "angle", "z_top", "z_bottom", "depth",
+            "slot_width", "neck_width", "entry", "entry_at", "entry_dia", "step_over",
+            "speed", "feed", "plunge_feed", "coolant", "datum_tag", "datum_tags",
+        ]),
+        "engrave" => Some(&[
+            "tool", "text", "at", "height", "depth", "z_face", "z_top", "angle", "align",
+            "spacing", "speed", "feed", "plunge_feed", "coolant", "datum_tag", "datum_tags",
+        ]),
         "level_rough" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "step_down",
             "step_over", "leave_stock", "leave_wall", "leave_floor", "entry", "moves",
@@ -288,9 +299,12 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
             Some(&["ball_end_mill", "flat_end_mill", "bull_nose_end_mill"])
         }
         "edge_break" => Some(&["chamfer_mill", "spot_drill", "ball_end_mill", "flat_end_mill"]),
+        "engrave" => Some(&["engraver", "spot_drill", "chamfer_mill", "ball_end_mill"]),
+        "t_slot" => Some(&["t_slot_cutter", "keyseat_cutter"]),
         "raw_toolpath" => Some(&[
             "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
             "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+            "engraver", "t_slot_cutter", "keyseat_cutter",
             "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
             "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head",
         ]),
@@ -2400,6 +2414,8 @@ fn validate_blocks_and_tools(
             ("min_bore", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("max_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("flute_len", &[Dimension::Length][..], SignRule::Positive),
+            ("cut_width", &[Dimension::Length][..], SignRule::Positive),
+            ("thickness", &[Dimension::Length][..], SignRule::Positive),
             ("reach", &[Dimension::Length][..], SignRule::Positive),
             ("max_reach", &[Dimension::Length][..], SignRule::Positive),
             ("max_depth", &[Dimension::Length][..], SignRule::Positive),
@@ -2480,6 +2496,29 @@ fn validate_blocks_and_tools(
                         None,
                         None,
                         Some("Set 'body_dia' to the larger shank/countersink body diameter (e.g. dia: 3.15mm, body_dia: 8mm for an ISO 3.15x8 center drill)."),
+                    );
+                }
+            }
+        }
+        if matches!(
+            tf.get("type").and_then(EvalVal::as_str),
+            Some("t_slot_cutter" | "keyseat_cutter")
+        ) {
+            if let (Some(head_d), Some(neck_d)) = (
+                q_val(tf.get("dia"), &[Dimension::Length, Dimension::Diameter]),
+                q_val(tf.get("neck_dia"), &[Dimension::Length, Dimension::Diameter]),
+            ) {
+                if neck_d >= head_d - 1e-6 {
+                    report.add_error(
+                        "CNC-U03",
+                        "invalid_tslot_cutter_geometry",
+                        format!(
+                            "T-slot cutter '{tname}' neck_dia ({neck_d:.2}mm) must be strictly smaller than cutting head dia ({head_d:.2}mm)."
+                        ),
+                        None,
+                        None,
+                        None,
+                        Some("Set `neck_dia` smaller than `dia` (e.g. dia: 18mm, neck_dia: 10mm, cut_width: 8mm)."),
                     );
                 }
             }
@@ -5155,7 +5194,9 @@ fn validate_milling_cutting_load(
     let speed = op.fields.get("speed").and_then(EvalVal::as_qty);
     let feed = op.fields.get("feed").and_then(EvalVal::as_qty);
 
-    let eff_dia_vc = if matches!(op.kind.as_str(), "chamfer" | "edge_break") || is_orbital_csk {
+    let eff_dia_vc = if op.kind == "engrave" {
+        crate::engrave_tslot::engrave_effective_dia_mm(op, tool)
+    } else if matches!(op.kind.as_str(), "chamfer" | "edge_break") || is_orbital_csk {
         (tdia * 0.75).max(1.5)
     } else {
         tdia
@@ -8415,6 +8456,15 @@ fn compute_op_depth_and_immersion(
         let immersion = (0.0 - to_z).max(cut_depth);
         return (cut_depth, from_z, to_z, immersion);
     }
+    if op.kind == "engrave" {
+        let z_face = q_val(op.fields.get("z_face"), &[Dimension::Length])
+            .or(z_top)
+            .unwrap_or(0.0)
+            + op.transform.dz;
+        let d = depth_f.unwrap_or(0.25).max(0.0);
+        let z_b = z_face - d;
+        return (d, z_face, z_b, (0.0 - z_b).max(d));
+    }
 
     let cut_depth = match (z_top, z_bot) {
         (Some(zt), Some(zb)) => (zt - zb).max(0.0),
@@ -9900,6 +9950,25 @@ fn validate_mill3(
                 if op.kind == "slot" {
                     // Bug #20: Reject oversize slot cutter
                     validate_slot_cutter_fit(op, prog, tool_name, tool, s_title, st_title, report);
+                }
+                if op.kind == "engrave" {
+                    crate::engrave_tslot::validate_engrave_op(
+                        op, prog, tool_name, tool, s_title, st_title, report,
+                    );
+                }
+                if op.kind == "t_slot" {
+                    crate::engrave_tslot::validate_tslot_op(
+                        op,
+                        prog,
+                        setup,
+                        tool_name,
+                        tool,
+                        &drilled_holes,
+                        &circular_pockets,
+                        s_title,
+                        st_title,
+                        report,
+                    );
                 }
 
                 if matches!(op.kind.as_str(), "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill") {

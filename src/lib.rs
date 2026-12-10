@@ -16,6 +16,7 @@ pub mod compiler_millturn;
 pub mod cycle_opt;
 pub mod datum_frame;
 pub mod diagnostics;
+pub mod engrave_tslot;
 pub mod expander;
 pub mod gcode_verify;
 pub mod geom2d;
@@ -51,6 +52,7 @@ pub mod thread_mill;
 pub mod turning_geom;
 pub mod units;
 pub mod validator;
+pub mod vector_font;
 pub mod volumetric_mill3;
 #[cfg(feature = "wasm")]
 pub mod wasm;

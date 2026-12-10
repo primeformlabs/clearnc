@@ -5593,6 +5593,30 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         }
                         }
                     }
+                    "engrave" => {
+                        crate::engrave_tslot::compile_engrave_op(
+                            &mut moves,
+                            &base,
+                            op,
+                            prog,
+                            retract_z,
+                            clearance_z,
+                            feed,
+                        );
+                    }
+                    "t_slot" => {
+                        crate::engrave_tslot::compile_tslot_op(
+                            &mut moves,
+                            &base,
+                            op,
+                            prog,
+                            setup,
+                            tool,
+                            retract_z,
+                            clearance_z,
+                            feed,
+                        );
+                    }
                     "thread_mill" => {
                         let mut raw_pts = resolve_op_points(op, prog);
                         let mut end_idx = op_idx_in_step + 1;

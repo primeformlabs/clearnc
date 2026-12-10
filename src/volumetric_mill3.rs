@@ -857,7 +857,9 @@ impl VolumetricBlock3D {
 
 /// Determine the 2-bit surface material tag (`TAG_MACHINED`, `TAG_HOLE`, `TAG_CHAMFER`) for a cutting move.
 pub fn move_cut_tag(move_kind: &str, op_kind: &str, tool_type: &str) -> u8 {
-    if matches!(tool_type, "chamfer_mill" | "countersink") || op_kind == "chamfer" {
+    if matches!(tool_type, "chamfer_mill" | "countersink" | "engraver")
+        || matches!(op_kind, "chamfer" | "engrave")
+    {
         TAG_CHAMFER
     } else if matches!(move_kind, "cycle_drill" | "cycle_peck" | "cycle_tap")
         || matches!(

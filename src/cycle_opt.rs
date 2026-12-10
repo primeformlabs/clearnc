@@ -387,6 +387,8 @@ pub fn desired_smoothing_for_move(
             | "tap"
             | "face_mill"
             | "edge_break"
+            | "engrave"
+            | "t_slot"
             | "probe"
             | "inprocess_probe"
             | "check_tool"
