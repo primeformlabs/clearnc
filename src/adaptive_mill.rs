@@ -17,19 +17,26 @@ use crate::compiler_mill3::{
     tuple_xy, wall_loop_outside_island_refs, ContourPath2D, EntryStrategy, IslandKeepout2D,
     PathSeg2D,
 };
-use crate::expander::{EvalVal, EvaluatedContour, ExpandedOp, ExpandedProgram, ExpandedSetup, Transform2D};
+use crate::expander::{
+    EvalVal, EvaluatedContour, EvaluatedContourItem, ExpandedOp, ExpandedProgram, ExpandedSetup,
+    Transform2D,
+};
 use crate::geom2d::{contour_is_pre_offset, contour_to_polygon, polygon_bounds};
 use crate::gouge_verify::signed_dist_contour;
 use crate::motion::{Mat3i, Move};
-use crate::units::Dimension;
+use crate::units::{Dimension, Quantity};
 use crate::validator::{resolve_mill_comp_mode, MillCompMode};
+use crate::workholding_stages::StageClamp;
 
 /// Default floor micro-lift (mm) on open-air return chords when adaptive/trochoidal is active.
 pub const DEFAULT_MICRO_LIFT_MM: f64 = 0.2;
 /// Maximum safe radial chip-thinning (RCT) feed multiplier.
 pub const MAX_RCT_FACTOR: f64 = 1.6;
 /// Tolerance (mm) for detecting that a pocket boundary reaches or crosses a stock X/Y face.
-const OPEN_FACE_TOL_MM: f64 = 0.25;
+pub const OPEN_FACE_TOL_MM: f64 = 0.5;
+/// Outward open-side extension margin (mm) added beyond `tool_r` so cutters sweep completely
+/// past open stock edges with zero thin wall sliver.
+pub const OPEN_SIDE_EXTRA_MARGIN_MM: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PocketStrategy {
@@ -99,6 +106,69 @@ impl OpenEdges {
     pub fn any(self) -> bool {
         self.neg_x || self.pos_x || self.neg_y || self.pos_y
     }
+}
+
+/// Parsed `open_sides` specification on a `pocket` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSidesSpec {
+    Auto,
+    Explicit(OpenEdges),
+}
+
+/// Parse optional `open_sides` field on a `pocket` operation.
+///
+/// Accepts:
+/// - omitted or `auto` -> automatic detection against raw stock faces (within 0.5mm)
+/// - `none` / `closed` / `[]` -> explicitly closed pocket
+/// - `["+x"]`, `["+x", "+y"]`, `"+x"`, etc. -> explicit open stock side(s)
+pub fn parse_open_sides(val: Option<&EvalVal>) -> Result<OpenSidesSpec, String> {
+    let Some(v) = val else {
+        return Ok(OpenSidesSpec::Auto);
+    };
+    let apply_side = |edges: &mut OpenEdges, raw: &str| -> Result<(), String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "+x" | "x+" | "pos_x" | "right" => {
+                edges.pos_x = true;
+                Ok(())
+            }
+            "-x" | "x-" | "neg_x" | "left" => {
+                edges.neg_x = true;
+                Ok(())
+            }
+            "+y" | "y+" | "pos_y" | "rear" | "back" => {
+                edges.pos_y = true;
+                Ok(())
+            }
+            "-y" | "y-" | "neg_y" | "front" => {
+                edges.neg_y = true;
+                Ok(())
+            }
+            other => Err(other.to_string()),
+        }
+    };
+    if let Some(s) = v.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower == "auto" {
+            return Ok(OpenSidesSpec::Auto);
+        }
+        if matches!(lower.as_str(), "none" | "closed") {
+            return Ok(OpenSidesSpec::Explicit(OpenEdges::default()));
+        }
+        let mut edges = OpenEdges::default();
+        apply_side(&mut edges, s)?;
+        return Ok(OpenSidesSpec::Explicit(edges));
+    }
+    if let EvalVal::List(items) = v {
+        let mut edges = OpenEdges::default();
+        for it in items {
+            let Some(s) = it.as_str() else {
+                return Err("<non-string entry>".to_string());
+            };
+            apply_side(&mut edges, s)?;
+        }
+        return Ok(OpenSidesSpec::Explicit(edges));
+    }
+    Err("<invalid value>".to_string())
 }
 
 /// Resolved adaptive/HEM pocket configuration.
@@ -269,20 +339,39 @@ pub fn detect_open_pocket(
     let min_span = tdia + 2.0 * leave_w + 0.1;
     let span_x = bx1 - bx0;
     let span_y = by1 - by0;
+    let touches_neg_x = bx0 <= stock.x_min + OPEN_FACE_TOL_MM;
+    let touches_pos_x = bx1 >= stock.x_max - OPEN_FACE_TOL_MM;
+    let touches_neg_y = by0 <= stock.y_min + OPEN_FACE_TOL_MM;
+    let touches_pos_y = by1 >= stock.y_max - OPEN_FACE_TOL_MM;
     let mut open = OpenEdges::default();
-    if bx0 <= stock.x_min + OPEN_FACE_TOL_MM && span_y >= min_span {
+    if touches_neg_x && (touches_neg_y || touches_pos_y || span_y >= min_span) {
         open.neg_x = true;
     }
-    if bx1 >= stock.x_max - OPEN_FACE_TOL_MM && span_y >= min_span {
+    if touches_pos_x && (touches_neg_y || touches_pos_y || span_y >= min_span) {
         open.pos_x = true;
     }
-    if by0 <= stock.y_min + OPEN_FACE_TOL_MM && span_x >= min_span {
+    if touches_neg_y && (touches_neg_x || touches_pos_x || span_x >= min_span) {
         open.neg_y = true;
     }
-    if by1 >= stock.y_max - OPEN_FACE_TOL_MM && span_x >= min_span {
+    if touches_pos_y && (touches_neg_x || touches_pos_x || span_x >= min_span) {
         open.pos_y = true;
     }
     open
+}
+
+/// Resolve active open sides for a `pocket` op, honoring explicit `open_sides: auto | [...]`.
+pub fn resolve_open_pocket_edges(
+    op: &ExpandedOp,
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    tdia: f64,
+    leave_w: f64,
+) -> OpenEdges {
+    match parse_open_sides(op.fields.get("open_sides")) {
+        Ok(OpenSidesSpec::Explicit(edges)) => edges,
+        Ok(OpenSidesSpec::Auto) | Err(_) => detect_open_pocket(cont, tf, stock, tdia, leave_w),
+    }
 }
 
 /// Build an open-extended signed-distance query for a pocket boundary.
@@ -376,29 +465,36 @@ pub fn open_pocket_signed_dist(
         PosY,
     }
 
+    let (pbx0, pbx1, pby0, pby1) = polygon_bounds(&world_poly)
+        .unwrap_or((stock.x_min, stock.x_max, stock.y_min, stock.y_max));
+    let ref_x_min = stock.x_min.max(pbx0);
+    let ref_x_max = stock.x_max.min(pbx1);
+    let ref_y_min = stock.y_min.max(pby0);
+    let ref_y_max = stock.y_max.min(pby1);
+
     let mut edge_faces = Vec::with_capacity(n);
     let mut any_open_edge = false;
     for i in 0..n {
         let a = world_poly[i];
         let b = world_poly[(i + 1) % n];
         let face = if open.neg_x
-            && a.0 <= stock.x_min + OPEN_FACE_TOL_MM
-            && b.0 <= stock.x_min + OPEN_FACE_TOL_MM
+            && a.0 <= ref_x_min + OPEN_FACE_TOL_MM
+            && b.0 <= ref_x_min + OPEN_FACE_TOL_MM
         {
             OpenFace::NegX
         } else if open.pos_x
-            && a.0 >= stock.x_max - OPEN_FACE_TOL_MM
-            && b.0 >= stock.x_max - OPEN_FACE_TOL_MM
+            && a.0 >= ref_x_max - OPEN_FACE_TOL_MM
+            && b.0 >= ref_x_max - OPEN_FACE_TOL_MM
         {
             OpenFace::PosX
         } else if open.neg_y
-            && a.1 <= stock.y_min + OPEN_FACE_TOL_MM
-            && b.1 <= stock.y_min + OPEN_FACE_TOL_MM
+            && a.1 <= ref_y_min + OPEN_FACE_TOL_MM
+            && b.1 <= ref_y_min + OPEN_FACE_TOL_MM
         {
             OpenFace::NegY
         } else if open.pos_y
-            && a.1 >= stock.y_max - OPEN_FACE_TOL_MM
-            && b.1 >= stock.y_max - OPEN_FACE_TOL_MM
+            && a.1 >= ref_y_max - OPEN_FACE_TOL_MM
+            && b.1 >= ref_y_max - OPEN_FACE_TOL_MM
         {
             OpenFace::PosY
         } else {
@@ -504,7 +600,7 @@ pub fn pocket_wall_signed_dist(
 ) -> Option<f64> {
     let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
     if let Some(stock) = resolve_setup_stock_box_2d(prog, setup, None) {
-        let open = detect_open_pocket(cont, &op.transform, stock, tdia, leave_w);
+        let open = resolve_open_pocket_edges(op, cont, &op.transform, stock, tdia, leave_w);
         if open.any() {
             return open_pocket_signed_dist(world_pt, cont, &op.transform, stock, open, tdia);
         }
@@ -666,7 +762,7 @@ pub fn effective_pocket_ae_mm(
                 if let Some(cont) = prog.contours.get(bname) {
                     let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
                     if let Some(stock) = resolve_setup_stock_box_2d(prog, st, None) {
-                        if detect_open_pocket(cont, &op.transform, stock, tdia, leave_w).any() {
+                        if resolve_open_pocket_edges(op, cont, &op.transform, stock, tdia, leave_w).any() {
                             return Some(capped_ae.max(0.1));
                         }
                     }
@@ -686,10 +782,10 @@ pub fn effective_pocket_ae_mm(
         tdia * 0.5 + leave_w
     };
 
-    // 2a. Open pocket (extends to/past a stock X/Y face) enters from outside in open air
+    // 2a. Open pocket (extends to/past a stock X/Y face or explicit open_sides) enters from outside in open air
     if let Some(st) = setup {
         if let Some(stock) = resolve_setup_stock_box_2d(prog, st, None) {
-            if detect_open_pocket(cont, &op.transform, stock, tdia, leave_w).any() {
+            if resolve_open_pocket_edges(op, cont, &op.transform, stock, tdia, leave_w).any() {
                 return Some(capped_ae.max(0.1));
             }
         }
@@ -1677,9 +1773,479 @@ fn valid_scan_intervals(
     intervals
 }
 
+/// Check whether a world XY tool-center point collides with any active strap clamp at `z_next`.
+fn point_blocked_by_clamps(
+    pt: (f64, f64),
+    z_next: f64,
+    tool: &HashMap<String, EvalVal>,
+    active_clamps: &[StageClamp],
+) -> bool {
+    for c in active_clamps {
+        if let Some(margin) = crate::workholding_stages::effective_radial_margin(tool, z_next, c.z_top, 0.5) {
+            if c.blocks_xy(pt.0, pt.1, margin) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Check whether a straight XY segment collides with any active strap clamp at `z_next`.
+fn segment_blocked_by_clamps(
+    a: (f64, f64),
+    b: (f64, f64),
+    z_next: f64,
+    tool: &HashMap<String, EvalVal>,
+    active_clamps: &[StageClamp],
+) -> bool {
+    if active_clamps.is_empty() {
+        return false;
+    }
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    let steps = ((len / 1.0).ceil() as usize).clamp(2, 160);
+    for s in 0..=steps {
+        let t = (s as f64) / (steps as f64);
+        let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        if point_blocked_by_clamps(p, z_next, tool, active_clamps) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether any point along a `ContourPath2D` collides with any active strap clamp at `z_next`.
+fn path_blocked_by_clamps(
+    path: &ContourPath2D,
+    z_next: f64,
+    tool: &HashMap<String, EvalVal>,
+    active_clamps: &[StageClamp],
+) -> bool {
+    if active_clamps.is_empty() {
+        return false;
+    }
+    if point_blocked_by_clamps(path.start, z_next, tool, active_clamps) {
+        return true;
+    }
+    let mut cur = path.start;
+    for seg in &path.segs {
+        match *seg {
+            PathSeg2D::Line { to } => {
+                if segment_blocked_by_clamps(cur, to, z_next, tool, active_clamps) {
+                    return true;
+                }
+                cur = to;
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let r = (cur.0 - center.0).hypot(cur.1 - center.1);
+                let a0 = (cur.1 - center.1).atan2(cur.0 - center.0);
+                let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                let mut sweep = a1 - a0;
+                if ccw {
+                    while sweep <= 0.0 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                } else {
+                    while sweep >= 0.0 {
+                        sweep -= std::f64::consts::TAU;
+                    }
+                }
+                let steps = ((r * sweep.abs() / 1.0).ceil() as usize).clamp(4, 96);
+                for k in 0..=steps {
+                    let ang = a0 + sweep * (k as f64 / steps as f64);
+                    let pt = (center.0 + r * ang.cos(), center.1 + r * ang.sin());
+                    if point_blocked_by_clamps(pt, z_next, tool, active_clamps) {
+                        return true;
+                    }
+                }
+                cur = to;
+            }
+        }
+    }
+    false
+}
+
+/// Liang-Barsky exact parametric clipping of segment `a -> b` to axis-aligned box `[x0, x1] x [y0, y1]`.
+fn clip_segment_to_box(
+    a: (f64, f64),
+    b: (f64, f64),
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, a.0 - x0),
+        (dx, x1 - a.0),
+        (-dy, a.1 - y0),
+        (dy, y1 - a.1),
+    ];
+    for (p, q) in checks {
+        if !q.is_finite() {
+            continue;
+        }
+        if p.abs() < 1e-12 {
+            if q < -1e-6 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t1 <= t0 + 1e-7 {
+        return None;
+    }
+    let pa = (a.0 + dx * t0, a.1 + dy * t0);
+    let pb = (a.0 + dx * t1, a.1 + dy * t1);
+    if (pb.0 - pa.0).hypot(pb.1 - pa.1) <= 1e-4 {
+        None
+    } else {
+        Some((pa, pb))
+    }
+}
+
+/// Clip a `ContourPath2D` to `[x0, x1] x [y0, y1]`, merging wrap-around runs on closed loops
+/// so closed walls stay one continuous climb-milled path extending past open edges.
+fn clip_contour_path_to_box(
+    path: &ContourPath2D,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+) -> Vec<ContourPath2D> {
+    let in_box = |p: (f64, f64)| -> bool {
+        p.0 >= x0 - 1e-4 && p.0 <= x1 + 1e-4 && p.1 >= y0 - 1e-4 && p.1 <= y1 + 1e-4
+    };
+    let is_closed = !path.segs.is_empty() && {
+        let e = path.end();
+        (e.0 - path.start.0).hypot(e.1 - path.start.1) < 1e-3
+    };
+
+    let mut runs: Vec<ContourPath2D> = Vec::new();
+    let mut push_seg = |start_pt: (f64, f64), seg: PathSeg2D| {
+        if let Some(last) = runs.last_mut() {
+            let le = last.end();
+            if (le.0 - start_pt.0).hypot(le.1 - start_pt.1) < 1e-3 {
+                last.segs.push(seg);
+                return;
+            }
+        }
+        runs.push(ContourPath2D {
+            start: start_pt,
+            segs: vec![seg],
+        });
+    };
+
+    let mut cur = path.start;
+    for seg in &path.segs {
+        match *seg {
+            PathSeg2D::Line { to } => {
+                if let Some((pa, pb)) = clip_segment_to_box(cur, to, x0, x1, y0, y1) {
+                    push_seg(pa, PathSeg2D::Line { to: pb });
+                }
+                cur = to;
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let r = (cur.0 - center.0).hypot(cur.1 - center.1);
+                let a0 = (cur.1 - center.1).atan2(cur.0 - center.0);
+                let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                let mut sweep = a1 - a0;
+                if ccw {
+                    while sweep <= 0.0 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                } else {
+                    while sweep >= 0.0 {
+                        sweep -= std::f64::consts::TAU;
+                    }
+                }
+                let mid_ang = a0 + 0.5 * sweep;
+                let mid = (center.0 + r * mid_ang.cos(), center.1 + r * mid_ang.sin());
+                if in_box(cur) && in_box(to) && in_box(mid) {
+                    push_seg(cur, PathSeg2D::Arc { to, center, ccw });
+                }
+                cur = to;
+            }
+        }
+    }
+
+    if is_closed && runs.len() >= 2 {
+        let first_start = runs[0].start;
+        let last_end = runs.last().unwrap().end();
+        if (first_start.0 - last_end.0).hypot(first_start.1 - last_end.1) < 1e-3 {
+            let first = runs.remove(0);
+            runs.last_mut().unwrap().segs.extend(first.segs);
+        }
+    }
+    runs
+}
+
+/// Build continuous climb-milled closed-wall cleanup paths for an open pocket, extending
+/// `tool_r + OPEN_SIDE_EXTRA_MARGIN_MM` past every unblocked open edge (zero wall scallops,
+/// exact closed-corner fillets, zero open-edge thin sliver).
+#[allow(clippy::too_many_arguments)]
+fn build_open_pocket_wall_cleanup_paths(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    open: OpenEdges,
+    tr: f64,
+    keep: f64,
+    cut_dir: &str,
+    island_keepouts: &[&IslandKeepout2D],
+) -> Vec<ContourPath2D> {
+    if !open.any() || contour_is_pre_offset(cont) {
+        return Vec::new();
+    }
+    let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, tf) else {
+        return Vec::new();
+    };
+    let open_ext = tr + OPEN_SIDE_EXTRA_MARGIN_MM;
+    let clip_x0 = if open.neg_x {
+        stock.x_min - open_ext
+    } else {
+        f64::NEG_INFINITY
+    };
+    let clip_x1 = if open.pos_x {
+        stock.x_max + open_ext
+    } else {
+        f64::INFINITY
+    };
+    let clip_y0 = if open.neg_y {
+        stock.y_min - open_ext
+    } else {
+        f64::NEG_INFINITY
+    };
+    let clip_y1 = if open.pos_y {
+        stock.y_max + open_ext
+    } else {
+        f64::INFINITY
+    };
+
+    let mut raw_paths: Vec<ContourPath2D> = Vec::new();
+
+    // 1. Axis-aligned rect: exact analytic open-side extension preserving closed corner fillets!
+    let is_axis_aligned = tf.b.abs() < 1e-6 && tf.c.abs() < 1e-6;
+    if is_axis_aligned && cont.items.len() == 1 && cont.items[0].kind == "rect" {
+        let it = &cont.items[0];
+        let ang = q_or(it.fields.get("angle"), 0.0);
+        if ang.abs() < 1e-6 {
+            let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
+            let (w, h) = tuple_xy(it.fields.get("size")).unwrap_or((0.0, 0.0));
+            if w > 1e-6 && h > 1e-6 {
+                let p0 = tf.apply_xy(cx - w * 0.5, cy - h * 0.5);
+                let p1 = tf.apply_xy(cx + w * 0.5, cy + h * 0.5);
+                let mut rx0 = p0.0.min(p1.0);
+                let mut rx1 = p0.0.max(p1.0);
+                let mut ry0 = p0.1.min(p1.1);
+                let mut ry1 = p0.1.max(p1.1);
+                let cr = q_or(it.fields.get("corner_rad"), 0.0).clamp(0.0, (w.min(h) * 0.5) - 1e-6);
+                let ext_rect = open_ext + keep + cr + 1.5;
+                if open.neg_x {
+                    rx0 = rx0.min(stock.x_min) - ext_rect;
+                }
+                if open.pos_x {
+                    rx1 = rx1.max(stock.x_max) + ext_rect;
+                }
+                if open.neg_y {
+                    ry0 = ry0.min(stock.y_min) - ext_rect;
+                }
+                if open.pos_y {
+                    ry1 = ry1.max(stock.y_max) + ext_rect;
+                }
+                let mut fields = HashMap::new();
+                fields.insert(
+                    "center".into(),
+                    EvalVal::Tuple(vec![
+                        EvalVal::Qty(Quantity::mm(0.5 * (rx0 + rx1))),
+                        EvalVal::Qty(Quantity::mm(0.5 * (ry0 + ry1))),
+                    ]),
+                );
+                fields.insert(
+                    "size".into(),
+                    EvalVal::Tuple(vec![
+                        EvalVal::Qty(Quantity::mm(rx1 - rx0)),
+                        EvalVal::Qty(Quantity::mm(ry1 - ry0)),
+                    ]),
+                );
+                if cr > 1e-6 {
+                    fields.insert("corner_rad".into(), EvalVal::Qty(Quantity::mm(cr)));
+                }
+                let ext_cont = EvaluatedContour {
+                    name: cont.name.clone(),
+                    items: vec![EvaluatedContourItem {
+                        kind: "rect".into(),
+                        fields,
+                    }],
+                    span: cont.span,
+                };
+                raw_paths = contour_paths(&ext_cont, -keep, &Transform2D::default(), true, cut_dir);
+            }
+        }
+    }
+
+    // 2. General polygon fallback: extrude open stock edges outward, inset, and clip to box.
+    if raw_paths.is_empty() {
+        if let Some(raw_poly) = contour_to_polygon(cont) {
+            let mut world_poly: Vec<(f64, f64)> = raw_poly
+                .into_iter()
+                .map(|(lx, ly)| tf.apply_xy(lx, ly))
+                .collect();
+            if world_poly.len() > 2 {
+                let first = world_poly[0];
+                if let Some(&last) = world_poly.last() {
+                    if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                        world_poly.pop();
+                    }
+                }
+            }
+            let n = world_poly.len();
+            if n >= 3 {
+                let ref_x_min = stock.x_min.max(bx0);
+                let ref_x_max = stock.x_max.min(bx1);
+                let ref_y_min = stock.y_min.max(by0);
+                let ref_y_max = stock.y_max.min(by1);
+                let ext_p = open_ext + keep + 2.0;
+
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum OFace {
+                    None,
+                    NegX,
+                    PosX,
+                    NegY,
+                    PosY,
+                }
+                let mut efaces = Vec::with_capacity(n);
+                for i in 0..n {
+                    let a = world_poly[i];
+                    let b = world_poly[(i + 1) % n];
+                    let f = if open.neg_x && a.0 <= ref_x_min + OPEN_FACE_TOL_MM && b.0 <= ref_x_min + OPEN_FACE_TOL_MM {
+                        OFace::NegX
+                    } else if open.pos_x && a.0 >= ref_x_max - OPEN_FACE_TOL_MM && b.0 >= ref_x_max - OPEN_FACE_TOL_MM {
+                        OFace::PosX
+                    } else if open.neg_y && a.1 <= ref_y_min + OPEN_FACE_TOL_MM && b.1 <= ref_y_min + OPEN_FACE_TOL_MM {
+                        OFace::NegY
+                    } else if open.pos_y && a.1 >= ref_y_max - OPEN_FACE_TOL_MM && b.1 >= ref_y_max - OPEN_FACE_TOL_MM {
+                        OFace::PosY
+                    } else {
+                        OFace::None
+                    };
+                    efaces.push(f);
+                }
+                let proj = |p: (f64, f64), f: OFace| -> (f64, f64) {
+                    match f {
+                        OFace::NegX => (p.0.min(stock.x_min) - ext_p, p.1),
+                        OFace::PosX => (p.0.max(stock.x_max) + ext_p, p.1),
+                        OFace::NegY => (p.0, p.1.min(stock.y_min) - ext_p),
+                        OFace::PosY => (p.0, p.1.max(stock.y_max) + ext_p),
+                        OFace::None => p,
+                    }
+                };
+                let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+                let mut push_d = |p: (f64, f64)| {
+                    if ext_poly.last().is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6) {
+                        ext_poly.push(p);
+                    }
+                };
+                for i in 0..n {
+                    let v = world_poly[i];
+                    let pf = efaces[(i + n - 1) % n];
+                    let nf = efaces[i];
+                    match (pf, nf) {
+                        (OFace::None, OFace::None) => push_d(v),
+                        (OFace::None, f) => {
+                            push_d(v);
+                            push_d(proj(v, f));
+                        }
+                        (f, OFace::None) => {
+                            push_d(proj(v, f));
+                            push_d(v);
+                        }
+                        (f1, f2) if f1 == f2 => push_d(proj(v, f1)),
+                        (f1, f2) => {
+                            let is_opp = matches!(
+                                (f1, f2),
+                                (OFace::NegX, OFace::PosX)
+                                    | (OFace::PosX, OFace::NegX)
+                                    | (OFace::NegY, OFace::PosY)
+                                    | (OFace::PosY, OFace::NegY)
+                            );
+                            if is_opp {
+                                push_d(proj(v, f1));
+                                push_d(proj(v, f2));
+                            } else {
+                                push_d(proj(proj(v, f1), f2));
+                            }
+                        }
+                    }
+                }
+                if ext_poly.len() >= 3 {
+                    let pts_eval = EvalVal::List(
+                        ext_poly
+                            .into_iter()
+                            .map(|(x, y)| {
+                                EvalVal::Tuple(vec![
+                                    EvalVal::Qty(Quantity::mm(x)),
+                                    EvalVal::Qty(Quantity::mm(y)),
+                                ])
+                            })
+                            .collect(),
+                    );
+                    let mut fields = HashMap::new();
+                    fields.insert("points".into(), pts_eval);
+                    let ext_cont = EvaluatedContour {
+                        name: cont.name.clone(),
+                        items: vec![EvaluatedContourItem {
+                            kind: "polygon".into(),
+                            fields,
+                        }],
+                        span: cont.span,
+                    };
+                    raw_paths = contour_paths(&ext_cont, -keep, &Transform2D::default(), true, cut_dir);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for rp in raw_paths {
+        for clipped in clip_contour_path_to_box(&rp, clip_x0, clip_x1, clip_y0, clip_y1) {
+            let isl_clipped = if island_keepouts.is_empty() {
+                vec![clipped]
+            } else {
+                wall_loop_outside_island_refs(&clipped, island_keepouts).unwrap_or_else(|| vec![clipped])
+            };
+            for p in isl_clipped {
+                if !p.segs.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Emit climb-milled directional peel slices advancing along `n_dir` from `s_start` to `s_end`
 /// in steps of `<= ae_eff`, with floor micro-lift return chords (or safe Z transfer if an
-/// island/wall blocks the return chord).
+/// island/wall/clamp blocks the return chord).
 #[allow(clippy::too_many_arguments)]
 fn emit_directional_peel_slices(
     moves: &mut Vec<Move>,
@@ -1701,6 +2267,9 @@ fn emit_directional_peel_slices(
     tr: f64,
     climb: bool,
     cfg: &AdaptivePocketConfig,
+    tool: &HashMap<String, EvalVal>,
+    active_clamps: &[StageClamp],
+    direct_horizontal_first_entry: bool,
     cur_pos: &mut Option<(f64, f64)>,
 ) {
     let total_s = s_end - s_start;
@@ -1714,11 +2283,16 @@ fn emit_directional_peel_slices(
     } else {
         (n_dir.1, -n_dir.0)
     };
-    let ae = cfg.effective_ae_mm.max(0.15);
+    let ae = if direct_horizontal_first_entry {
+        cfg.effective_ae_mm.min(tr).max(0.15)
+    } else {
+        cfg.effective_ae_mm.max(0.15)
+    };
     let n_steps = ((total_s / ae).ceil() as usize).max(1);
     let ds = total_s / (n_steps as f64);
     let disengage = (ae * 0.35).clamp(0.15, 0.5);
     let scan_step = (ae * 0.4).clamp(0.25, 0.6);
+    let mut is_first_slice_from_open_air = direct_horizontal_first_entry;
 
     for k in 1..=n_steps {
         let s = s_start + (k as f64) * ds;
@@ -1731,37 +2305,65 @@ fn emit_directional_peel_slices(
             if !grid.segment_cuts_material(p_start, p_end, tr + 0.05) {
                 continue;
             }
+            if segment_blocked_by_clamps(p_start, p_end, z_next, tool, active_clamps) {
+                continue;
+            }
             // Approach start point of this peel slice
             if let Some(prev) = *cur_pos {
                 let d_link = (p_start.0 - prev.0).hypot(p_start.1 - prev.1);
                 if d_link > 1e-3 {
-                    // Prefer a slightly backed-off return point in already-cleared air
-                    let back_pt = (p_start.0 - n_dir.0 * disengage, p_start.1 - n_dir.1 * disengage);
-                    let ret_target = if region.is_valid(back_pt) { back_pt } else { p_start };
-                    if region.segment_valid(prev, ret_target) {
-                        emit_micro_lift_return(moves, base, prev, ret_target, z_next, z_cap, cfg);
-                        if (p_start.0 - ret_target.0).hypot(p_start.1 - ret_target.1) > 1e-4 {
-                            moves.push(Move {
-                                kind: "linear".into(),
-                                x: Some(p_start.0),
-                                y: Some(p_start.1),
-                                z: Some(z_next),
-                                feed: Some(cfg.linear_cut_feed),
-                                feed_mode: Some("mm_min".into()),
-                                ..base.clone()
-                            });
-                        }
+                    if is_first_slice_from_open_air
+                        && region.segment_valid(prev, p_start)
+                        && !segment_blocked_by_clamps(prev, p_start, z_next, tool, active_clamps)
+                    {
+                        // Smooth horizontal feed directly from open-air drop into the first peel pass!
+                        moves.push(Move {
+                            kind: "linear".into(),
+                            x: Some(p_start.0),
+                            y: Some(p_start.1),
+                            z: Some(z_next),
+                            feed: Some(cfg.linear_cut_feed),
+                            feed_mode: Some("mm_min".into()),
+                            ..base.clone()
+                        });
+                        grid.clear_segment(prev, p_start, tr);
                     } else {
-                        emit_safe_retract_transfer(
-                            moves,
-                            base,
-                            p_start,
-                            z_cur,
-                            z_next,
-                            safe_link_z,
-                            clearance_z,
-                            plunge_feed,
-                        );
+                        // Prefer a slightly backed-off return point in already-cleared air
+                        let back_pt = (p_start.0 - n_dir.0 * disengage, p_start.1 - n_dir.1 * disengage);
+                        let ret_target = if region.is_valid(back_pt)
+                            && !point_blocked_by_clamps(back_pt, z_next, tool, active_clamps)
+                        {
+                            back_pt
+                        } else {
+                            p_start
+                        };
+                        if region.segment_valid(prev, ret_target)
+                            && !segment_blocked_by_clamps(prev, ret_target, z_next, tool, active_clamps)
+                        {
+                            emit_micro_lift_return(moves, base, prev, ret_target, z_next, z_cap, cfg);
+                            if (p_start.0 - ret_target.0).hypot(p_start.1 - ret_target.1) > 1e-4 {
+                                moves.push(Move {
+                                    kind: "linear".into(),
+                                    x: Some(p_start.0),
+                                    y: Some(p_start.1),
+                                    z: Some(z_next),
+                                    feed: Some(cfg.linear_cut_feed),
+                                    feed_mode: Some("mm_min".into()),
+                                    ..base.clone()
+                                });
+                            }
+                        } else {
+                            emit_safe_retract_transfer(
+                                moves,
+                                base,
+                                p_start,
+                                z_cur,
+                                z_next,
+                                safe_link_z,
+                                clearance_z,
+                                plunge_feed,
+                            );
+                        }
                     }
                 }
             } else {
@@ -1777,6 +2379,7 @@ fn emit_directional_peel_slices(
                     plunge_feed,
                 );
             }
+            is_first_slice_from_open_air = false;
 
             // Cutting peel stroke (climb milling, RCT-optimized feed!)
             moves.push(Move {
@@ -1792,7 +2395,10 @@ fn emit_directional_peel_slices(
 
             // Smooth disengage slightly back into cleared space so flutes clear the solid wall before lift
             let dis_pt = (p_end.0 - n_dir.0 * disengage, p_end.1 - n_dir.1 * disengage);
-            if region.is_valid(dis_pt) && (dis_pt.0 - p_end.0).hypot(dis_pt.1 - p_end.1) > 1e-3 {
+            if region.is_valid(dis_pt)
+                && !point_blocked_by_clamps(dis_pt, z_next, tool, active_clamps)
+                && (dis_pt.0 - p_end.0).hypot(dis_pt.1 - p_end.1) > 1e-3
+            {
                 moves.push(Move {
                     kind: "linear".into(),
                     x: Some(dis_pt.0),
@@ -1825,6 +2431,8 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     cont: &EvaluatedContour,
     island_contours: &[&EvaluatedContour],
     drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    active_clamps: &[StageClamp],
+    jaw_top_z: Option<f64>,
     tdia: f64,
     z_top: f64,
     z_bottom: f64,
@@ -1853,7 +2461,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
     let stock = resolve_setup_stock_box_2d(prog, setup, setup_rot);
     let open_edges = stock
-        .map(|st| detect_open_pocket(cont, &op.transform, st, tdia, leave_w))
+        .map(|st| resolve_open_pocket_edges(op, cont, &op.transform, st, tdia, leave_w))
         .unwrap_or_default();
     let troch_slot = if island_contours.is_empty() && !open_edges.any() {
         detect_narrow_troch_slot(cont, &op.transform, tdia, eff_inset)
@@ -1877,7 +2485,11 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     };
 
     let target_bot = z_bottom + leave_f;
-    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z);
+    let safe_link_z = if active_clamps.is_empty() {
+        (z_top + clearance_z).max(clearance_z).min(retract_z)
+    } else {
+        retract_z
+    };
     let climb = cut_dir != "conventional";
     let det = op.transform.a * op.transform.d - op.transform.b * op.transform.c;
     let climb_ccw = climb ^ (det < 0.0);
@@ -1895,7 +2507,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
         .collect();
 
-    let region = PocketRegion {
+    let mut region = PocketRegion {
         cont,
         tf: &op.transform,
         islands: island_contours,
@@ -1926,11 +2538,14 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         if let Some(st) = stock {
             if compile_open_pocket_levels(
                 op,
+                tool,
                 cont,
                 island_contours,
                 &region,
                 st,
                 open_edges,
+                active_clamps,
+                jaw_top_z,
                 &cfg,
                 z_top,
                 target_bot,
@@ -1954,6 +2569,12 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
                 stamp_adaptive_rough(&mut moves[adaptive_moves_start..]);
                 return true;
             }
+        }
+        // All open sides were blocked by active clamps/vise jaws or invalid geometry:
+        // fall back cleanly to closed-pocket entry (never enter from a blocked open side!).
+        region.open = OpenEdges::default();
+        if !cfg.strategy.is_explicit_low_ae() && !mat_env.work_hardening {
+            return false;
         }
     }
 
@@ -2000,9 +2621,11 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     // =========================================================================
     compile_general_adaptive_levels(
         op,
+        tool,
         cont,
         island_contours,
         drilled_pilots,
+        active_clamps,
         &region,
         &cfg,
         z_top,
@@ -2041,11 +2664,14 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
 #[allow(clippy::too_many_arguments)]
 fn compile_open_pocket_levels(
     op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
     cont: &EvaluatedContour,
     island_contours: &[&EvaluatedContour],
     region: &PocketRegion<'_>,
     stock: StockBox2D,
     open: OpenEdges,
+    active_clamps: &[StageClamp],
+    jaw_top_z: Option<f64>,
     cfg: &AdaptivePocketConfig,
     z_top: f64,
     target_bot: f64,
@@ -2069,28 +2695,100 @@ fn compile_open_pocket_levels(
     let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, &op.transform) else {
         return false;
     };
-    let lead_out_margin = tr + 2.0;
+    let open_ext = tr + OPEN_SIDE_EXTRA_MARGIN_MM;
+
+    // 1. Filter out open sides blocked by active vise jaws (when cutting at/below jaw_top_z + 0.5mm)
+    //    or active strap clamps along the outward open-side extension band.
+    let mut eff_open = open;
+    if let Some(jtz) = jaw_top_z {
+        if target_bot <= jtz + 0.5 {
+            // Standard vise jaws grip ±Y faces below jaw_top_z
+            eff_open.pos_y = false;
+            eff_open.neg_y = false;
+        }
+    }
+    if !active_clamps.is_empty() {
+        let mid_y = 0.5 * (by0 + by1);
+        let mid_x = 0.5 * (bx0 + bx1);
+        if eff_open.pos_x {
+            let x_out = stock.x_max + open_ext;
+            let y_lo_chk = (by0 + region.keep).min(mid_y);
+            let y_hi_chk = (by1 - region.keep).max(mid_y);
+            if segment_blocked_by_clamps((x_out, y_lo_chk), (x_out, y_hi_chk), target_bot, tool, active_clamps)
+                || segment_blocked_by_clamps((stock.x_max, mid_y), (x_out, mid_y), target_bot, tool, active_clamps)
+            {
+                eff_open.pos_x = false;
+            }
+        }
+        if eff_open.neg_x {
+            let x_out = stock.x_min - open_ext;
+            let y_lo_chk = (by0 + region.keep).min(mid_y);
+            let y_hi_chk = (by1 - region.keep).max(mid_y);
+            if segment_blocked_by_clamps((x_out, y_lo_chk), (x_out, y_hi_chk), target_bot, tool, active_clamps)
+                || segment_blocked_by_clamps((stock.x_min, mid_y), (x_out, mid_y), target_bot, tool, active_clamps)
+            {
+                eff_open.neg_x = false;
+            }
+        }
+        if eff_open.pos_y {
+            let y_out = stock.y_max + open_ext;
+            let x_lo_chk = (bx0 + region.keep).min(mid_x);
+            let x_hi_chk = (bx1 - region.keep).max(mid_x);
+            if segment_blocked_by_clamps((x_lo_chk, y_out), (x_hi_chk, y_out), target_bot, tool, active_clamps)
+                || segment_blocked_by_clamps((mid_x, stock.y_max), (mid_x, y_out), target_bot, tool, active_clamps)
+            {
+                eff_open.pos_y = false;
+            }
+        }
+        if eff_open.neg_y {
+            let y_out = stock.y_min - open_ext;
+            let x_lo_chk = (bx0 + region.keep).min(mid_x);
+            let x_hi_chk = (bx1 - region.keep).max(mid_x);
+            if segment_blocked_by_clamps((x_lo_chk, y_out), (x_hi_chk, y_out), target_bot, tool, active_clamps)
+                || segment_blocked_by_clamps((mid_x, stock.y_min), (mid_x, y_out), target_bot, tool, active_clamps)
+            {
+                eff_open.neg_y = false;
+            }
+        }
+    }
+    if !eff_open.any() {
+        return false;
+    }
+
+    let eff_region = PocketRegion {
+        cont: region.cont,
+        tf: region.tf,
+        islands: region.islands,
+        stock: region.stock,
+        open: eff_open,
+        tdia: region.tdia,
+        keep: region.keep,
+    };
+
+    let x_open_lo = stock.x_min - open_ext;
+    let x_open_hi = stock.x_max + open_ext;
+    let y_open_lo = stock.y_min - open_ext;
+    let y_open_hi = stock.y_max + open_ext;
 
     // Build candidate entry-face configurations (prefer ±X over ±Y so vise jaws on ±Y stay clear)
-    // and select the first face with a strictly valid outside-stock open-air entry point
-    // (critical for non-rectangular / sloped-wall open polygons where a bbox corner may cross a wall).
+    // and select the first face with a strictly valid, clamp-free outside-stock open-air entry point.
     let mut candidates: Vec<((f64, f64), (f64, f64), f64, f64, f64, f64, (f64, f64))> = Vec::new();
-    if open.pos_x {
-        let x_wall_min = if open.neg_x {
-            stock.x_min - tr - 1.0
+    if eff_open.pos_x {
+        let x_wall_min = if eff_open.neg_x {
+            x_open_lo
         } else {
-            bx0 + region.keep
+            bx0 + eff_region.keep
         };
         let s_end = ((stock.x_max + tr) - x_wall_min).max(0.5);
-        let y_lo = if open.neg_y {
-            stock.y_min - tr - 1.0
+        let y_lo = if eff_open.neg_y {
+            y_open_lo
         } else {
-            by0 + region.keep
+            by0 + eff_region.keep
         };
-        let y_hi = if open.pos_y {
-            stock.y_max + tr + 1.0
+        let y_hi = if eff_open.pos_y {
+            y_open_hi
         } else {
-            by1 - region.keep
+            by1 - eff_region.keep
         };
         let (t0, t1) = if climb { (-y_hi, -y_lo) } else { (y_lo, y_hi) };
         candidates.push((
@@ -2100,25 +2798,25 @@ fn compile_open_pocket_levels(
             s_end,
             t0,
             t1,
-            (stock.x_max + lead_out_margin, 0.0),
+            (x_open_hi, 0.0),
         ));
     }
-    if open.neg_x {
-        let x_wall_max = if open.pos_x {
-            stock.x_max + tr + 1.0
+    if eff_open.neg_x {
+        let x_wall_max = if eff_open.pos_x {
+            x_open_hi
         } else {
-            bx1 - region.keep
+            bx1 - eff_region.keep
         };
         let s_end = (x_wall_max - (stock.x_min - tr)).max(0.5);
-        let y_lo = if open.neg_y {
-            stock.y_min - tr - 1.0
+        let y_lo = if eff_open.neg_y {
+            y_open_lo
         } else {
-            by0 + region.keep
+            by0 + eff_region.keep
         };
-        let y_hi = if open.pos_y {
-            stock.y_max + tr + 1.0
+        let y_hi = if eff_open.pos_y {
+            y_open_hi
         } else {
-            by1 - region.keep
+            by1 - eff_region.keep
         };
         let (t0, t1) = if climb { (y_lo, y_hi) } else { (-y_hi, -y_lo) };
         candidates.push((
@@ -2128,25 +2826,25 @@ fn compile_open_pocket_levels(
             s_end,
             t0,
             t1,
-            (stock.x_min - lead_out_margin, 0.0),
+            (x_open_lo, 0.0),
         ));
     }
-    if open.pos_y {
-        let y_wall_min = if open.neg_y {
-            stock.y_min - tr - 1.0
+    if eff_open.pos_y {
+        let y_wall_min = if eff_open.neg_y {
+            y_open_lo
         } else {
-            by0 + region.keep
+            by0 + eff_region.keep
         };
         let s_end = ((stock.y_max + tr) - y_wall_min).max(0.5);
-        let x_lo = if open.neg_x {
-            stock.x_min - tr - 1.0
+        let x_lo = if eff_open.neg_x {
+            x_open_lo
         } else {
-            bx0 + region.keep
+            bx0 + eff_region.keep
         };
-        let x_hi = if open.pos_x {
-            stock.x_max + tr + 1.0
+        let x_hi = if eff_open.pos_x {
+            x_open_hi
         } else {
-            bx1 - region.keep
+            bx1 - eff_region.keep
         };
         let (t0, t1) = if climb { (x_lo, x_hi) } else { (-x_hi, -x_lo) };
         candidates.push((
@@ -2156,25 +2854,25 @@ fn compile_open_pocket_levels(
             s_end,
             t0,
             t1,
-            (0.0, stock.y_max + lead_out_margin),
+            (0.0, y_open_hi),
         ));
     }
-    if open.neg_y {
-        let y_wall_max = if open.pos_y {
-            stock.y_max + tr + 1.0
+    if eff_open.neg_y {
+        let y_wall_max = if eff_open.pos_y {
+            y_open_hi
         } else {
-            by1 - region.keep
+            by1 - eff_region.keep
         };
         let s_end = (y_wall_max - (stock.y_min - tr)).max(0.5);
-        let x_lo = if open.neg_x {
-            stock.x_min - tr - 1.0
+        let x_lo = if eff_open.neg_x {
+            x_open_lo
         } else {
-            bx0 + region.keep
+            bx0 + eff_region.keep
         };
-        let x_hi = if open.pos_x {
-            stock.x_max + tr + 1.0
+        let x_hi = if eff_open.pos_x {
+            x_open_hi
         } else {
-            bx1 - region.keep
+            bx1 - eff_region.keep
         };
         let (t0, t1) = if climb { (-x_hi, -x_lo) } else { (x_lo, x_hi) };
         candidates.push((
@@ -2184,7 +2882,7 @@ fn compile_open_pocket_levels(
             s_end,
             t0,
             t1,
-            (0.0, stock.y_min - lead_out_margin),
+            (0.0, y_open_lo),
         ));
     }
 
@@ -2195,14 +2893,28 @@ fn compile_open_pocket_levels(
         } else {
             (n_dir.1, -n_dir.0)
         };
-        let spans = valid_scan_intervals(region, entry_origin, t_dir, t_min, t_max, 0.5);
+        let spans = valid_scan_intervals(&eff_region, entry_origin, t_dir, t_min, t_max, 0.5);
         if let Some(&(ta, tb)) = spans.first() {
-            let t_pick = (ta + 0.25).min(0.5 * (ta + tb));
+            let t_pick = ta.clamp(t_min, t_max).min(0.5 * (ta + tb));
             let cand_pt = (
                 entry_origin.0 + t_dir.0 * t_pick,
                 entry_origin.1 + t_dir.1 * t_pick,
             );
-            if region.is_valid(cand_pt) {
+            let ae_first = cfg.effective_ae_mm.min(tr).max(0.15);
+            let n_steps = (((s_end - s_start) / ae_first).ceil() as usize).max(1);
+            let ds_first = (s_end - s_start) / (n_steps as f64);
+            let first_s_origin = (
+                origin_ref.0 + n_dir.0 * (s_start + ds_first),
+                origin_ref.1 + n_dir.1 * (s_start + ds_first),
+            );
+            let first_entry_target = (
+                first_s_origin.0 + t_dir.0 * t_pick,
+                first_s_origin.1 + t_dir.1 * t_pick,
+            );
+            if eff_region.is_valid(cand_pt)
+                && !point_blocked_by_clamps(cand_pt, target_bot, tool, active_clamps)
+                && !segment_blocked_by_clamps(cand_pt, first_entry_target, target_bot, tool, active_clamps)
+            {
                 chosen = Some((n_dir, origin_ref, s_start, s_end, t_min, t_max, cand_pt));
                 break;
             }
@@ -2212,7 +2924,7 @@ fn compile_open_pocket_levels(
         return false;
     };
 
-    // Precompute island finish loops if islands exist
+    // Precompute island keepouts & finish loops if islands exist
     let island_keepouts: Vec<Option<IslandKeepout2D>> = island_contours
         .iter()
         .map(|ic| {
@@ -2220,6 +2932,20 @@ fn compile_open_pocket_levels(
             build_island_keepout(ic, exp, &op.transform, cut_dir)
         })
         .collect();
+    let all_island_keepouts: Vec<&IslandKeepout2D> = island_keepouts.iter().flatten().collect();
+    let wall_cleanup_paths: Vec<ContourPath2D> = build_open_pocket_wall_cleanup_paths(
+        cont,
+        &op.transform,
+        stock,
+        eff_open,
+        tr,
+        eff_region.keep,
+        cut_dir,
+        &all_island_keepouts,
+    )
+    .into_iter()
+    .filter(|p| !path_blocked_by_clamps(p, target_bot, tool, active_clamps))
+    .collect();
     let island_paths: Vec<ContourPath2D> = island_contours
         .iter()
         .enumerate()
@@ -2240,6 +2966,12 @@ fn compile_open_pocket_levels(
         })
         .collect();
 
+    let is_non_jaw_open_pocket = !eff_open.pos_y
+        && !eff_open.neg_y
+        && by0 >= stock.y_min + 2.0
+        && by1 <= stock.y_max - 2.0;
+    let open_moves_start = moves.len();
+
     let mut deepest_cut_z = deepest_emitted_cut_z;
     let mut z_cur = z_top;
     while z_cur > target_bot + 1e-6 {
@@ -2247,7 +2979,7 @@ fn compile_open_pocket_levels(
         let entry_z_top = z_cur.max(deepest_cut_z);
         let z_cap = (entry_z_top + clearance_z).min(retract_z);
         let mut grid = StockGrid::new(
-            region,
+            &eff_region,
             bx0.min(stock.x_min),
             bx1.max(stock.x_max),
             by0.min(stock.y_min),
@@ -2255,7 +2987,7 @@ fn compile_open_pocket_levels(
             cfg.effective_ae_mm,
         );
 
-        // 1. Outside-in air entry: position outside open stock edge, drop in pure open air!
+        // 1. Outside-in horizontal open-air entry: rapid over open air, drop to z_next in clear air!
         moves.push(Move {
             kind: "rapid".into(),
             z: Some(retract_z),
@@ -2284,11 +3016,11 @@ fn compile_open_pocket_levels(
 
         let mut cur_pos = Some(entry_air_pt);
 
-        // 2. Progressive outside-in climb-milled peel slices (zero full-width slotting!)
+        // 2. Progressive outside-in climb-milled peel slices (zero solid helix, zero full-width slotting!)
         emit_directional_peel_slices(
             moves,
             base,
-            region,
+            &eff_region,
             &mut grid,
             origin_ref,
             n_dir,
@@ -2305,14 +3037,46 @@ fn compile_open_pocket_levels(
             tr,
             climb,
             cfg,
+            tool,
+            active_clamps,
+            true,
             &mut cur_pos,
         );
 
-        // 3. Island boss finish loops (if any)
+        // 3. Closed-wall climb cleanup pass extending tool_r + 2.0mm past open edges
+        //    (removes 100% of closed-wall scallops, closed corner cusps, and open-edge slivers!)
+        for wp in &wall_cleanup_paths {
+            if let Some(prev) = cur_pos {
+                if (wp.start.0 - prev.0).hypot(wp.start.1 - prev.1) > 1e-3 {
+                    if eff_region.segment_valid(prev, wp.start)
+                        && !segment_blocked_by_clamps(prev, wp.start, z_next, tool, active_clamps)
+                    {
+                        emit_micro_lift_return(moves, base, prev, wp.start, z_next, z_cap, cfg);
+                    } else {
+                        emit_safe_retract_transfer(
+                            moves,
+                            base,
+                            wp.start,
+                            z_cur,
+                            z_next,
+                            safe_link_z,
+                            clearance_z,
+                            plunge_feed,
+                        );
+                    }
+                }
+            }
+            emit_contour_path_moves_scaled(moves, wp, z_next, cfg.linear_cut_feed, concave_arc, base);
+            cur_pos = Some(wp.end());
+        }
+
+        // 4. Island boss finish loops (if any)
         for ip in &island_paths {
             let near = cur_pos.map_or_else(|| ip.clone(), |p| ip.starting_nearest(p));
             if let Some(prev) = cur_pos {
-                if region.segment_valid(prev, near.start) {
+                if eff_region.segment_valid(prev, near.start)
+                    && !segment_blocked_by_clamps(prev, near.start, z_next, tool, active_clamps)
+                {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
                     emit_safe_retract_transfer(
@@ -2352,6 +3116,16 @@ fn compile_open_pocket_levels(
         });
         deepest_cut_z = deepest_cut_z.min(z_next);
         z_cur = z_next;
+    }
+    if is_non_jaw_open_pocket {
+        for mv in &mut moves[open_moves_start..] {
+            let mut obj = match std::mem::take(&mut mv.meta) {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            obj.insert("non_jaw_sides".into(), json!(true));
+            mv.meta = serde_json::Value::Object(obj);
+        }
     }
     true
 }
@@ -2624,9 +3398,11 @@ fn compile_narrow_slot_trochoidal_levels(
 #[allow(clippy::too_many_arguments)]
 fn compile_general_adaptive_levels(
     op: &ExpandedOp,
+    tool: &HashMap<String, EvalVal>,
     cont: &EvaluatedContour,
     island_contours: &[&EvaluatedContour],
     drilled_pilots: &[(f64, f64, f64, f64, f64)],
+    active_clamps: &[StageClamp],
     region: &PocketRegion<'_>,
     cfg: &AdaptivePocketConfig,
     z_top: f64,
@@ -3249,6 +4025,9 @@ fn compile_general_adaptive_levels(
                 tr,
                 climb,
                 cfg,
+                tool,
+                active_clamps,
+                false,
                 &mut cur_pos,
             );
             // -X slices (t_dir = (0, -1) for climb)
@@ -3273,6 +4052,9 @@ fn compile_general_adaptive_levels(
                 tr,
                 climb,
                 cfg,
+                tool,
+                active_clamps,
+                false,
                 &mut cur_pos,
             );
             // +Y slices (t_dir = (-1, 0) for climb)
@@ -3297,6 +4079,9 @@ fn compile_general_adaptive_levels(
                 tr,
                 climb,
                 cfg,
+                tool,
+                active_clamps,
+                false,
                 &mut cur_pos,
             );
             // -Y slices (t_dir = (+1, 0) for climb)
@@ -3321,6 +4106,9 @@ fn compile_general_adaptive_levels(
                 tr,
                 climb,
                 cfg,
+                tool,
+                active_clamps,
+                false,
                 &mut cur_pos,
             );
         }

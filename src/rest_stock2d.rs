@@ -583,8 +583,23 @@ impl RestStock2D {
             })
             .cloned()
             .collect();
-        ZLevelStock { active }
+        ZLevelStock {
+            active,
+            synthetic_core: None,
+        }
     }
+}
+
+/// Exact eroded interior core cleared by a synthetic previous cutter of radius `prev_tool_r`
+/// inside `boundary` (outside `islands`), used when `prev_tool_dia` / `prev_tool` is explicitly
+/// specified on `rest_pocket` or `profile_inside`.
+#[derive(Debug, Clone)]
+pub struct SyntheticPrevCore {
+    pub boundary: EvaluatedContour,
+    pub islands: Vec<EvaluatedContour>,
+    pub transform: Transform2D,
+    pub prev_tool_r: f64,
+    pub keep_prev: f64,
 }
 
 /// Active cleared primitives at a single Z-level, supporting incremental updates
@@ -592,11 +607,47 @@ impl RestStock2D {
 #[derive(Debug, Clone)]
 pub struct ZLevelStock {
     active: Vec<ClearedRecord>,
+    synthetic_core: Option<SyntheticPrevCore>,
 }
 
 impl ZLevelStock {
+    /// Build an exact 2D cleared stock slice representing all material reachable by a previous
+    /// cutter of radius `prev_tool_r` inside `boundary` (with optional `islands`) at `leave_wall`.
+    ///
+    /// Mathematically exact Minkowski sum `ErodedCore(keep_prev) ⊕ B(0, prev_tool_r)`:
+    /// - Straight walls are 100% cleared (margin >= 0) -> skipped as air!
+    /// - Concave interior corners where `R_prev + leave_wall > corner_rad` leave exact uncut
+    ///   corner crescent zones (margin < 0) -> targeted for corner-only rest clearing!
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_synthetic_prev_tool(
+        boundary: &EvaluatedContour,
+        islands: &[&EvaluatedContour],
+        transform: &Transform2D,
+        prev_wall_paths: &[RestPath2D],
+        prev_island_paths: &[RestPath2D],
+        prev_tool_r: f64,
+        leave_wall: f64,
+        z_top: f64,
+        z_bottom: f64,
+    ) -> Self {
+        let mut stock = Self {
+            active: Vec::new(),
+            synthetic_core: Some(SyntheticPrevCore {
+                boundary: boundary.clone(),
+                islands: islands.iter().map(|&c| c.clone()).collect(),
+                transform: transform.clone(),
+                prev_tool_r,
+                keep_prev: prev_tool_r + leave_wall,
+            }),
+        };
+        for p in prev_wall_paths.iter().chain(prev_island_paths.iter()) {
+            stock.record_path(p, prev_tool_r, z_top, z_bottom);
+        }
+        stock
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.active.is_empty() && self.synthetic_core.is_none()
     }
 
     /// Exact signed clearance margin at point `q` relative to the union of cleared primitives:
@@ -605,6 +656,19 @@ impl ZLevelStock {
     ///          to the cleared cavity boundary!
     pub fn cleared_margin(&self, q: (f64, f64)) -> f64 {
         let mut best = f64::NEG_INFINITY;
+        if let Some(ref core) = self.synthetic_core {
+            if let Some(sd_wall) = signed_dist_contour(q, &core.boundary, &core.transform) {
+                let mut core_d = sd_wall - core.keep_prev;
+                for ic in &core.islands {
+                    if let Some(isd) = signed_dist_contour(q, ic, &core.transform) {
+                        core_d = core_d.min(-isd - core.keep_prev);
+                    }
+                }
+                if core_d >= 0.0 {
+                    best = best.max(core.prev_tool_r + core_d);
+                }
+            }
+        }
         for rec in &self.active {
             // Fast AABB lower-bound cull when we already have a cleared hit
             if best >= 0.0
@@ -625,6 +689,19 @@ impl ZLevelStock {
 
     /// True if point `q` lies inside already-cleared space (within `tol`).
     pub fn is_point_cleared(&self, q: (f64, f64), tol: f64) -> bool {
+        if let Some(ref core) = self.synthetic_core {
+            if let Some(sd_wall) = signed_dist_contour(q, &core.boundary, &core.transform) {
+                let mut core_d = sd_wall - core.keep_prev;
+                for ic in &core.islands {
+                    if let Some(isd) = signed_dist_contour(q, ic, &core.transform) {
+                        core_d = core_d.min(-isd - core.keep_prev);
+                    }
+                }
+                if core_d >= -tol {
+                    return true;
+                }
+            }
+        }
         for rec in &self.active {
             if q.0 >= rec.bbox.0 - tol
                 && q.0 <= rec.bbox.1 + tol
@@ -641,7 +718,7 @@ impl ZLevelStock {
     /// Compute the maximum radial depth of uncut stock intersected by a cylindrical rest
     /// cutter disk `B(p, tool_r - skin_tol)`. Returns `0.0` when the cutter is in 100% air.
     pub fn uncut_stock_at_cutter(&self, p: (f64, f64), tool_r: f64, skin_tol: f64) -> f64 {
-        if self.active.is_empty() {
+        if self.is_empty() {
             return tool_r * 2.0;
         }
         let r_probe = (tool_r - skin_tol).max(0.05);
@@ -820,6 +897,11 @@ pub struct RestPlanParams<'a> {
     pub cad_event_template: Option<serde_json::Value>,
     pub cad_islands: Vec<serde_json::Value>,
     pub leave_floor: f64,
+    /// Optional synthetic prior-tool stock for explicit `prev_tool_dia` / `prev_tool` corner rest.
+    pub synthetic_prev: Option<ZLevelStock>,
+    /// When true, prefer `synthetic_prev` over recorded `rest_stock` (e.g. `profile_inside`
+    /// explicitly requesting corner-only clearing for a given `prev_tool_dia`).
+    pub prefer_synthetic_prev: bool,
 }
 
 /// Candidate peel layers for a `rest_pocket` op:
@@ -1192,7 +1274,19 @@ pub fn plan_and_emit_rest_pocket(
 
     while z_cur > params.target_bot + 1e-6 {
         let z_next = (z_cur - params.step_down).max(params.target_bot);
-        let mut working_stock = rest_stock.slice_at_z(z_next, bbox, pad);
+        let mut working_stock = if params.prefer_synthetic_prev {
+            params
+                .synthetic_prev
+                .clone()
+                .unwrap_or_else(|| rest_stock.slice_at_z(z_next, bbox, pad))
+        } else {
+            let sliced = rest_stock.slice_at_z(z_next, bbox, pad);
+            if sliced.is_empty() {
+                params.synthetic_prev.clone().unwrap_or(sliced)
+            } else {
+                sliced
+            }
+        };
         let mut z_runs: Vec<PlannedRestCut> = Vec::new();
 
         if working_stock.is_empty() {

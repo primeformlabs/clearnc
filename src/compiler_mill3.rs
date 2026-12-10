@@ -151,6 +151,24 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         let setup_has_clamps = setup.workholding.get("clamps").is_some()
             || setup.workholding.get("keep_out").is_some()
             || setup.workholding.get("stages").is_some();
+        let jaw_top_z: Option<f64> = q_opt(setup.workholding.get("jaw_top_z"));
+        let mut active_clamps: Vec<crate::workholding_stages::StageClamp> = {
+            if let Some(cfg) = crate::workholding_stages::extract_stage_config_for_setup(setup) {
+                cfg.stages
+                    .first()
+                    .map(|s| s.clamps.clone())
+                    .unwrap_or_default()
+            } else {
+                match setup.workholding.get("keep_out").or_else(|| setup.workholding.get("clamps")) {
+                    Some(EvalVal::List(items)) => items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, v)| crate::workholding_stages::parse_clamp_eval(v, ci))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+        };
         let mut cur_setup_datums: HashMap<String, (f64, f64)> = HashMap::new();
         let mut cur_setup_datum_bounds: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
         let mut setup_uses_g68 = false;
@@ -429,6 +447,18 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     last_spindle_rpm = None;
                     last_coolant = None;
                     at_z_home = true;
+                    // Update live active_clamps tracker: install new clamps first, then remove released clamps
+                    for nc in &inst_clamps {
+                        active_clamps.retain(|c| c.name != nc.name);
+                        active_clamps.push(nc.clone());
+                    }
+                    if !rel_names.is_empty() {
+                        active_clamps.retain(|c| !rel_names.iter().any(|rn| rn == &c.name));
+                    } else if op.fields.get("release_clamps").and_then(EvalVal::as_str) == Some("all") {
+                        let inst_set: std::collections::HashSet<&str> =
+                            inst_clamps.iter().map(|c| c.name.as_str()).collect();
+                        active_clamps.retain(|c| inst_set.contains(c.name.as_str()));
+                    }
                     moves.push(Move {
                         kind: "pause".into(),
                         meta: json!({
@@ -535,6 +565,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     last_spindle_rpm = None;
                     last_coolant = None;
                     at_z_home = true;
+                    if !release_names.is_empty() {
+                        active_clamps.retain(|c| !release_names.iter().any(|rn| rn == &c.name));
+                    }
                     moves.push(Move {
                         kind: "pause".into(),
                         meta: json!({
@@ -2968,7 +3001,20 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 .collect();
 
                             let wall_pts = contour_polyline(cont, -eff_inset, &op.transform, true, cut_dir);
-                            if !wall_pts.is_empty() {
+                            let allow_open_narrow_pocket = op.kind == "pocket"
+                                && crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, Some(cur_rot))
+                                    .is_some_and(|st| {
+                                        crate::adaptive_mill::resolve_open_pocket_edges(
+                                            op,
+                                            cont,
+                                            &op.transform,
+                                            st,
+                                            tdia,
+                                            leave_w,
+                                        )
+                                        .any()
+                                    });
+                            if !wall_pts.is_empty() || allow_open_narrow_pocket {
                                 let entry_strategy = parse_entry_strategy(op, tdia);
                                 let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
                                     EntryStrategy::Helix { req_r, ramp_deg } => (true, req_r, ramp_deg),
@@ -3027,6 +3073,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         cont,
                                         &island_contours,
                                         &drilled_pilots,
+                                        &active_clamps,
+                                        jaw_top_z,
                                         tdia,
                                         z_top,
                                         z_bottom,
@@ -3046,15 +3094,11 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 {
                                     // Handled by adaptive_mill (open-pocket outside-in, trochoidal, or 2D adaptive clearing).
                                 } else if op.kind == "rest_pocket" {
-                                    // True Stock-Aware Rest Machining:
-                                    // - When prior clearing ops exist in `rest_stock` near this pocket,
-                                    //   clip progressive wall & island peel layers against the exact
-                                    //   2D swept-circle remaining stock (eliminating air-cutting along
-                                    //   already-cleared walls, peeling deep corner cusps in multi-pass
-                                    //   steps <= step_over, with gouge-checked tangential lead-in/out
-                                    //   arcs and concave-arc inverse-radius feed scaling).
-                                    // - When no prior clearing exists (standalone rest_pocket), preserve
-                                    //   exact wall-loop behavior.
+                                    // True Stock-Aware & Corner-Only Rest Machining:
+                                    // - Supports `from_tool:`, `prev_tool:`, and `prev_tool_dia:`.
+                                    // - When prior clearing ops exist in `rest_stock` OR `prev_tool_dia`/`prev_tool`
+                                    //   is explicitly specified (R_prev > R_cur), clips progressive wall & island
+                                    //   peel layers against remaining uncut corner crescents with tangential arcs.
                                     let keep = eff_inset;
                                     let bname = op
                                         .fields
@@ -3116,18 +3160,46 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                         w_bbox.3 = w_bbox.3.max(b.3);
                                     }
 
+                                    let explicit_prev_dia = resolve_explicit_prev_tool_dia(op, prog);
+                                    let synthetic_prev = explicit_prev_dia
+                                        .filter(|&pd| pd > tdia + 0.05)
+                                        .map(|pd| {
+                                            build_synthetic_prev_tool_stock(
+                                                cont,
+                                                &island_contours,
+                                                &op.transform,
+                                                pd,
+                                                leave_w,
+                                                z_top,
+                                                target_bot,
+                                                cut_dir,
+                                            )
+                                        });
                                     let has_prior_stock = w_bbox.0.is_finite()
                                         && rest_stock.has_records_near(w_bbox, tr + 2.0);
+                                    let sig = crate::rest_stock2d::transform_signature(&op.transform);
+                                    let prefer_synthetic_prev = explicit_prev_dia
+                                        .filter(|&pd| pd > tdia + 0.05)
+                                        .is_some_and(|pd| {
+                                            let matching_prior = rest_stock
+                                                .infer_from_tool(bname, tdia, sig)
+                                                .is_some_and(|p| {
+                                                    (p.tool_dia - pd).abs() <= 0.25
+                                                        && p.leave_wall <= leave_w + 0.05
+                                                });
+                                            !matching_prior
+                                        });
 
-                                    if has_prior_stock && !wall0_rest.is_empty() {
-                                        let eff_from_dia = op
-                                            .fields
-                                            .get("from_tool")
-                                            .and_then(EvalVal::as_str)
-                                            .and_then(|ft| prog.tools.get(ft))
-                                            .and_then(|t| q_opt(t.get("dia")))
+                                    if (has_prior_stock || synthetic_prev.is_some()) && !wall0_rest.is_empty() {
+                                        let eff_from_dia = explicit_prev_dia
                                             .or_else(|| {
-                                                let sig = crate::rest_stock2d::transform_signature(&op.transform);
+                                                op.fields
+                                                    .get("from_tool")
+                                                    .and_then(EvalVal::as_str)
+                                                    .and_then(|ft| prog.tools.get(ft))
+                                                    .and_then(|t| q_opt(t.get("dia")))
+                                            })
+                                            .or_else(|| {
                                                 rest_stock
                                                     .infer_from_tool(bname, tdia, sig)
                                                     .map(|p| p.tool_dia)
@@ -3247,6 +3319,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                             cad_event_template: cad_boundary.clone(),
                                             cad_islands: cad_islands.clone(),
                                             leave_floor: leave_f,
+                                            synthetic_prev,
+                                            prefer_synthetic_prev,
                                         };
                                         crate::rest_stock2d::plan_and_emit_rest_pocket(
                                             &rest_stock,
@@ -4582,6 +4656,162 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         } else {
                             "all"
                         };
+                        let prof_rest_prev_dia: Option<f64> = if op.kind == "profile_inside"
+                            && op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) != Some("split")
+                        {
+                            resolve_explicit_prev_tool_dia(op, prog).or_else(|| {
+                                op.fields
+                                    .get("from_tool")
+                                    .and_then(EvalVal::as_str)
+                                    .and_then(|ft| prog.tools.get(ft))
+                                    .and_then(|t| q_opt(t.get("dia")))
+                            })
+                        } else {
+                            None
+                        };
+                        let mut handled_profile_corner_rest = false;
+                        if let (Some(prev_dia), Some(cname)) = (prof_rest_prev_dia.filter(|&d| d > tdia + 0.05), contour_name) {
+                            if let Some(cont) = prog.contours.get(cname) {
+                                let keep = if contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w };
+                                let rest_step_over_pct = q_or(op.fields.get("step_over"), 40.0).clamp(10.0, 90.0);
+                                let rest_step_over_mm = (tdia * rest_step_over_pct / 100.0).max(0.1);
+                                let peel_step = (rest_step_over_mm * 0.70).clamp(0.15, rest_step_over_mm);
+                                let isl_contours: Vec<&EvaluatedContour> = pocket_islands
+                                    .get(cname)
+                                    .map(|names| {
+                                        names
+                                            .iter()
+                                            .filter_map(|inm| prog.contours.get(inm))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let isl_keepouts_opt: Vec<Option<IslandKeepout2D>> = isl_contours
+                                    .iter()
+                                    .map(|ic| build_island_keepout(ic, keep, &op.transform, cut_dir))
+                                    .collect();
+                                let all_isl_keepouts: Vec<&IslandKeepout2D> = isl_keepouts_opt
+                                    .iter()
+                                    .filter_map(|k| k.as_ref())
+                                    .collect();
+                                let to_rest_path = |cp: ContourPath2D| -> crate::rest_stock2d::RestPath2D {
+                                    crate::rest_stock2d::RestPath2D {
+                                        start: cp.start,
+                                        segs: cp
+                                            .segs
+                                            .into_iter()
+                                            .map(|s| match s {
+                                                PathSeg2D::Line { to } => crate::rest_stock2d::RestSeg2D::Line { to },
+                                                PathSeg2D::Arc { to, center, ccw } => {
+                                                    crate::rest_stock2d::RestSeg2D::Arc { to, center, ccw }
+                                                }
+                                            })
+                                            .collect(),
+                                    }
+                                };
+                                let wall0_rest: Vec<crate::rest_stock2d::RestPath2D> =
+                                    contour_paths(cont, -keep, &op.transform, true, cut_dir)
+                                        .into_iter()
+                                        .flat_map(|wp| {
+                                            wall_loop_outside_island_refs(&wp, &all_isl_keepouts)
+                                                .unwrap_or_else(|| vec![wp])
+                                        })
+                                        .map(&to_rest_path)
+                                        .collect();
+                                if !wall0_rest.is_empty() {
+                                    let oracle_check = crate::rest_stock2d::RestCavityOracle {
+                                        boundary: cont,
+                                        islands: &isl_contours,
+                                        transform: &op.transform,
+                                        keep,
+                                    };
+                                    let mut wall_layers: Vec<Vec<crate::rest_stock2d::RestPath2D>> = vec![wall0_rest];
+                                    for k in 1..=20usize {
+                                        let inset_k = keep + (k as f64) * peel_step;
+                                        let layer_k: Vec<crate::rest_stock2d::RestPath2D> =
+                                            contour_paths(cont, -inset_k, &op.transform, true, cut_dir)
+                                                .into_iter()
+                                                .flat_map(|wp| {
+                                                    wall_loop_outside_island_refs(&wp, &all_isl_keepouts)
+                                                        .unwrap_or_else(|| vec![wp])
+                                                })
+                                                .map(&to_rest_path)
+                                                .filter(|rp| oracle_check.path_stays_at_inset(rp, inset_k))
+                                                .collect();
+                                        if layer_k.is_empty() {
+                                            break;
+                                        }
+                                        wall_layers.push(layer_k);
+                                    }
+                                    let synthetic_prev = build_synthetic_prev_tool_stock(
+                                        cont,
+                                        &isl_contours,
+                                        &op.transform,
+                                        prev_dia,
+                                        leave_w,
+                                        z_top,
+                                        z_bot,
+                                        cut_dir,
+                                    );
+                                    let sig = crate::rest_stock2d::transform_signature(&op.transform);
+                                    let matching_prior = rest_stock
+                                        .infer_from_tool(cname, tdia, sig)
+                                        .is_some_and(|p| {
+                                            (p.tool_dia - prev_dia).abs() <= 0.25
+                                                && p.leave_wall <= leave_w + 0.05
+                                        });
+                                    let rest_safe_link_z = if setup_has_clamps {
+                                        retract_z
+                                    } else {
+                                        (z_top + clearance_z).max(clearance_z).min(retract_z)
+                                    };
+                                    let cad_boundary = contour_to_cad_json(cont, &op.transform);
+                                    let cad_islands: Vec<serde_json::Value> = isl_contours
+                                        .iter()
+                                        .filter_map(|ic| contour_to_cad_json(ic, &op.transform))
+                                        .collect();
+                                    let candidates = crate::rest_stock2d::RestCandidateLayers {
+                                        wall_layers,
+                                        island_layers: Vec::new(),
+                                    };
+                                    let params = crate::rest_stock2d::RestPlanParams {
+                                        tool_r: tr,
+                                        leave_wall: leave_w,
+                                        step_over_mm: rest_step_over_mm,
+                                        z_top,
+                                        target_bot: z_bot,
+                                        step_down,
+                                        retract_z,
+                                        safe_link_z: rest_safe_link_z,
+                                        clearance_z,
+                                        feed,
+                                        plunge_feed,
+                                        climb: cut_dir != "conventional",
+                                        oracle: crate::rest_stock2d::RestCavityOracle {
+                                            boundary: cont,
+                                            islands: &isl_contours,
+                                            transform: &op.transform,
+                                            keep,
+                                        },
+                                        base_move: base.clone(),
+                                        cad_event_template: cad_boundary,
+                                        cad_islands,
+                                        leave_floor: 0.0,
+                                        synthetic_prev: Some(synthetic_prev),
+                                        prefer_synthetic_prev: !matching_prior,
+                                    };
+                                    crate::rest_stock2d::plan_and_emit_rest_pocket(
+                                        &rest_stock,
+                                        &candidates,
+                                        &params,
+                                        &mut moves,
+                                    );
+                                    handled_profile_corner_rest = true;
+                                }
+                            }
+                        }
+                        if handled_profile_corner_rest {
+                            // Corner-only rest-machining already emitted targeted corner arcs!
+                        } else {
                         let is_non_jaw_sides = op.kind == "profile_outside"
                             && matches!(profile_sides, "x_ends" | "left" | "right");
                         let mut slot_cad_boundary: Option<serde_json::Value> = None;
@@ -5248,6 +5478,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 }
                             }
                         }
+                        }
                     }
                     "thread_mill" => {
                         let mut raw_pts = resolve_op_points(op, prog);
@@ -5885,6 +6116,91 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
+}
+
+/// Resolve explicit previous roughing tool diameter from `prev_tool_dia` or `prev_tool`.
+fn resolve_explicit_prev_tool_dia(op: &ExpandedOp, prog: &ExpandedProgram) -> Option<f64> {
+    q_opt(op.fields.get("prev_tool_dia")).or_else(|| {
+        op.fields
+            .get("prev_tool")
+            .and_then(EvalVal::as_str)
+            .and_then(|pt| prog.tools.get(pt))
+            .and_then(|t| q_opt(t.get("dia")))
+    })
+}
+
+/// Build an exact 2D synthetic previous-tool cleared stock slice for corner-only rest machining.
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_prev_tool_stock(
+    cont: &EvaluatedContour,
+    island_contours: &[&EvaluatedContour],
+    tf: &Transform2D,
+    prev_dia: f64,
+    leave_w: f64,
+    z_top: f64,
+    target_bot: f64,
+    cut_dir: &str,
+) -> crate::rest_stock2d::ZLevelStock {
+    let prev_r = (prev_dia * 0.5).max(0.1);
+    let keep_prev = if contour_is_pre_offset(cont) {
+        0.0
+    } else {
+        prev_r + leave_w
+    };
+    let to_rest_path = |cp: ContourPath2D| -> crate::rest_stock2d::RestPath2D {
+        crate::rest_stock2d::RestPath2D {
+            start: cp.start,
+            segs: cp
+                .segs
+                .into_iter()
+                .map(|s| match s {
+                    PathSeg2D::Line { to } => crate::rest_stock2d::RestSeg2D::Line { to },
+                    PathSeg2D::Arc { to, center, ccw } => {
+                        crate::rest_stock2d::RestSeg2D::Arc { to, center, ccw }
+                    }
+                })
+                .collect(),
+        }
+    };
+    let prev_isl_ko_opt: Vec<Option<IslandKeepout2D>> = island_contours
+        .iter()
+        .map(|ic| build_island_keepout(ic, keep_prev, tf, cut_dir))
+        .collect();
+    let prev_isl_ko: Vec<&IslandKeepout2D> = prev_isl_ko_opt.iter().flatten().collect();
+    let prev_wall_paths: Vec<crate::rest_stock2d::RestPath2D> =
+        contour_paths(cont, -keep_prev, tf, true, cut_dir)
+            .into_iter()
+            .flat_map(|wp| {
+                wall_loop_outside_island_refs(&wp, &prev_isl_ko).unwrap_or_else(|| vec![wp])
+            })
+            .map(&to_rest_path)
+            .collect();
+    let mut prev_island_paths = Vec::new();
+    for (idx, ic) in island_contours.iter().enumerate() {
+        let exp = if contour_is_pre_offset(ic) { 0.0 } else { keep_prev };
+        let others: Vec<&IslandKeepout2D> = prev_isl_ko_opt
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != idx)
+            .filter_map(|(_, ko)| ko.as_ref())
+            .collect();
+        for ip in contour_paths(ic, exp, tf, false, cut_dir) {
+            let clear_isl =
+                wall_loop_outside_island_refs(&ip, &others).unwrap_or_else(|| vec![ip]);
+            prev_island_paths.extend(clear_isl.into_iter().map(&to_rest_path));
+        }
+    }
+    crate::rest_stock2d::ZLevelStock::from_synthetic_prev_tool(
+        cont,
+        island_contours,
+        tf,
+        &prev_wall_paths,
+        &prev_island_paths,
+        prev_r,
+        leave_w,
+        z_top,
+        target_bot,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
