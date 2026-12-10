@@ -222,6 +222,7 @@ pub fn expand_program(ast: &ProgramAst, report: &mut ValidationReport) -> Expand
         macros,
         points: HashMap::new(),
         contour_mirrors: HashMap::new(),
+        coord_origin: (0.0, 0.0),
         op_counter: 0,
     };
     exp.run(ast, report)
@@ -232,6 +233,7 @@ struct Expander {
     macros: HashMap<String, MacroDecl>,
     points: HashMap<String, Vec<(f64, f64)>>,
     contour_mirrors: HashMap<String, Vec<Transform2D>>,
+    coord_origin: (f64, f64),
     op_counter: usize,
 }
 
@@ -251,6 +253,7 @@ impl Expander {
 
         let coords_fields = self.eval_fields(&ast.coords, &self.global_env, None, None, report);
         let coord_origin = resolve_coord_origin(&coords_fields, ast.span, report);
+        self.coord_origin = coord_origin;
         let global_safety = self.eval_fields(&ast.safety, &self.global_env, None, None, report);
         let global_defaults = self.eval_fields(&ast.defaults, &self.global_env, None, None, report);
 
@@ -652,6 +655,25 @@ impl Expander {
                 }
                 Stmt::Op { kind, fields, span } => {
                     let mut ev = self.eval_fields(fields, env, Some(setup_title), Some(step_title), report);
+                    if self.coord_origin.0.abs() > 1e-9 || self.coord_origin.1.abs() > 1e-9 {
+                        let (ox, oy) = self.coord_origin;
+                        if kind == "engrave" {
+                            if let Some(v) = ev.get_mut("at") {
+                                shift_xy_tuple(v, ox, oy);
+                            }
+                        } else if kind == "t_slot" {
+                            for key in ["from", "to", "center", "entry_at"] {
+                                if let Some(v) = ev.get_mut(key) {
+                                    shift_xy_tuple(v, ox, oy);
+                                }
+                            }
+                            if let Some(EvalVal::Call { kwargs, .. }) = ev.get_mut("entry") {
+                                if let Some(v) = kwargs.get_mut("at") {
+                                    shift_xy_tuple(v, ox, oy);
+                                }
+                            }
+                        }
+                    }
                     if !scope_defaults.is_empty() {
                         let allowed = crate::validator::allowed_op_keys(kind);
                         for (k, v) in &scope_defaults {

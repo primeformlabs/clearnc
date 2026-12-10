@@ -324,7 +324,15 @@ pub(crate) fn emit_mill_tool_referencing_summary(
         let ttype = mv.meta["tool_type"].as_str().unwrap_or("");
         if matches!(
             ttype,
-            "flat_end_mill" | "ball_end_mill" | "bull_nose_end_mill" | "chamfer_mill" | "face_mill" | "thread_mill"
+            "flat_end_mill"
+                | "ball_end_mill"
+                | "bull_nose_end_mill"
+                | "chamfer_mill"
+                | "engraver"
+                | "t_slot_cutter"
+                | "keyseat_cutter"
+                | "face_mill"
+                | "thread_mill"
         ) || cm != "cam"
         {
             let comp_lbl = match cm {

@@ -1179,6 +1179,9 @@ fn op_top_z(op: &ExpandedOp) -> f64 {
     match op.kind.as_str() {
         "face_mill" => eval_mm(op.fields.get("from_z")).unwrap_or(1.0),
         "edge_break" => eval_mm(op.fields.get("z_face")).unwrap_or(0.0),
+        "engrave" => eval_mm(op.fields.get("z_face"))
+            .or_else(|| eval_mm(op.fields.get("z_top")))
+            .unwrap_or(0.0),
         "countersink" => eval_mm(op.fields.get("z_top"))
             .or_else(|| eval_mm(op.fields.get("z_face")))
             .unwrap_or(0.0),
@@ -1194,6 +1197,11 @@ fn op_bottom_z(op: &ExpandedOp, tool: &HashMap<String, EvalVal>) -> f64 {
             let sz = eval_mm(op.fields.get("size")).unwrap_or(0.5);
             let tip_off = eval_mm(op.fields.get("tip_offset")).unwrap_or(0.5);
             zf - (sz + tip_off)
+        }
+        "engrave" => {
+            let zf = op_top_z(op);
+            let dep = eval_mm(op.fields.get("depth")).unwrap_or(0.25);
+            zf - dep
         }
         "countersink" => {
             if let Some(g) = crate::validator::resolve_orbital_countersink_geom(op, tool, None, "") {
@@ -3464,6 +3472,63 @@ pub fn validate_multistage_setup(
             let op_z_bot = op_bottom_z(op, tool);
 
             match op.kind.as_str() {
+                "engrave" => {
+                    if let Some((_, layout)) = crate::engrave_tslot::engrave_strokes_world(op, prog) {
+                        let pts: Vec<(f64, f64)> = layout
+                            .strokes
+                            .iter()
+                            .flat_map(|s| s.points.iter().copied())
+                            .collect();
+                        if !pts.is_empty() {
+                            let req_face_s = pts
+                                .iter()
+                                .map(|&(px, py)| required_face_stage(px, py, 1.0, op_z_top, &active_face_plans))
+                                .max()
+                                .unwrap_or(0);
+                            let any_clear = cfg.stages.iter().skip(req_face_s).any(|st| {
+                                pts.iter().all(|&(px, py)| {
+                                    point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm)
+                                })
+                            });
+                            if !any_clear {
+                                report.add_error(
+                                    "CNC-M17",
+                                    "incomplete_stage_coverage",
+                                    format!(
+                                        "Operation 'engrave' ({tool_name}) is blocked by active clamps in ALL eligible workholding stages."
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some("Reposition one stage's clamps clear of the engraved text zone or add a 3rd workholding stage."),
+                                );
+                            }
+                        }
+                    }
+                }
+                "t_slot" => {
+                    let pts = crate::engrave_tslot::tslot_sample_points_world(op, prog, Some(tool));
+                    if !pts.is_empty() {
+                        let any_clear = cfg.stages.iter().any(|st| {
+                            pts.iter().all(|&(px, py)| {
+                                point_clear_of_stage(px, py, st, tool, op_z_bot, cfg.clamp_clearance_mm)
+                            })
+                        });
+                        if !any_clear {
+                            report.add_error(
+                                "CNC-M17",
+                                "incomplete_stage_coverage",
+                                format!(
+                                    "Operation 't_slot' ({tool_name}) is blocked by active clamps in ALL workholding stages."
+                                ),
+                                Some(op.span),
+                                Some(s_title),
+                                Some(st_title),
+                                Some("Reposition one stage's clamps clear of the T-slot zone."),
+                            );
+                        }
+                    }
+                }
                 "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {
                     let pts = resolve_op_points(op, prog);
                     let (hole_r, orbit_r) = hole_op_footprint_and_orbit(op, tool, &prog.material);
@@ -3808,6 +3873,39 @@ pub fn distribute_multistage_program(prog: &ExpandedProgram) -> ExpandedProgram 
                             tool_last_stage.insert(tool_name.clone(), s_idx);
                         }
                         active_face_plans.push((op_z_bot, plan));
+                    }
+
+                    "engrave" => {
+                        let pts: Vec<(f64, f64)> = crate::engrave_tslot::engrave_strokes_world(op, prog)
+                            .map(|(_, lay)| lay.strokes.into_iter().flat_map(|s| s.points).collect())
+                            .unwrap_or_default();
+                        let req_face_s = pts
+                            .iter()
+                            .map(|&(px, py)| required_face_stage(px, py, 1.0, op_z_top, &active_face_plans))
+                            .max()
+                            .unwrap_or(0);
+                        let chosen = (req_face_s..n_stages)
+                            .find(|&s| {
+                                pts.iter().all(|&(px, py)| {
+                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
+                                })
+                            })
+                            .unwrap_or(req_face_s.min(n_stages - 1));
+                        stage_buckets[chosen].push((step.title.clone(), op.clone()));
+                        tool_last_stage.insert(tool_name.clone(), chosen);
+                    }
+
+                    "t_slot" => {
+                        let pts = crate::engrave_tslot::tslot_sample_points_world(op, prog, Some(tool));
+                        let chosen = (0..n_stages)
+                            .find(|&s| {
+                                pts.iter().all(|&(px, py)| {
+                                    point_clear_of_stage(px, py, &cfg.stages[s], tool, op_z_bot, cfg.clamp_clearance_mm)
+                                })
+                            })
+                            .unwrap_or(0);
+                        stage_buckets[chosen].push((step.title.clone(), op.clone()));
+                        tool_last_stage.insert(tool_name.clone(), chosen);
                     }
 
                     "spot_drill" | "drill" | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill" => {

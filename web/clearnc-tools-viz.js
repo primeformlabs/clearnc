@@ -77,6 +77,8 @@ function normalizeMillKind(toolType, segKind) {
   if (t === 'ball_end_mill' || t === 'ball_mill') return 'ball_end_mill';
   if (t === 'bull_nose_end_mill' || t === 'bull_nose' || t === 'corner_radius_end_mill') return 'bull_nose_end_mill';
   if (t === 'chamfer_mill' || t === 'countersink') return 'chamfer_mill';
+  if (t === 'engraver') return 'engraver';
+  if (t === 't_slot_cutter' || t === 'keyseat_cutter' || t === 't_slot') return 't_slot_cutter';
   if (t === 'tap' || t === 'rigid_tap') return 'tap';
   if (t === 'thread_mill') return 'thread_mill';
   if (t === 'reamer') return 'reamer';
@@ -634,30 +636,40 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
   const fluteR = Math.max(rawDia * 0.5, minVisualR);
   const diaScale = fluteR / (rawDia * 0.5);
 
-  const rawShankDia = tInfo?.shank_dia_mm || (kind === 'face_mill' ? Math.min(rawDia * 0.55, 32) : rawDia);
+  const rawShankDia = tInfo?.shank_dia_mm || (
+    kind === 'face_mill'
+      ? Math.min(rawDia * 0.55, 32)
+      : kind === 't_slot_cutter'
+        ? Math.min(Math.max((tInfo?.neck_dia_mm || rawDia * 0.55) * 1.15, rawDia * 0.55), rawDia * 0.85)
+        : rawDia
+  );
   const shankR = kind === 'center_drill'
     ? Math.max((tInfo?.shank_dia_mm || Math.max(rawDia * 2.4, rawDia + 3.0)) * 0.5, fluteR * 1.85)
     : kind === 'face_mill'
       ? Math.max(rawShankDia * 0.5, fluteR * 0.44)
-      : Math.max(rawShankDia * 0.5 * Math.min(diaScale, 1.35), fluteR * 0.82);
+      : kind === 't_slot_cutter'
+        ? Math.max(rawShankDia * 0.5 * Math.min(diaScale, 1.35), fluteR * 0.42)
+        : Math.max(rawShankDia * 0.5 * Math.min(diaScale, 1.35), fluteR * 0.82);
 
   const rawHolderDia = tInfo?.holder_dia_mm || Math.max(30, rawDia * (kind === 'face_mill' ? 0.92 : 2.4));
   const holderR = Math.max(rawHolderDia * 0.5, shankR * 1.42, 7.5 / scale);
 
   const defaultFluteLen = kind === 'face_mill'
     ? clamp(rawDia * 0.44, 14, 34)
-    : kind === 'spot_drill'
-      ? clamp(rawDia * 1.8, 10, 26)
-      : kind === 'chamfer_mill'
-        ? clamp(rawDia * 1.3, 8, 22)
-        : clamp(rawDia * 2.6, 12, 38);
+    : kind === 't_slot_cutter'
+      ? clamp(tInfo?.cut_width_mm || rawDia * 0.44, 4, 18)
+      : kind === 'spot_drill' || kind === 'engraver'
+        ? clamp(rawDia * 1.8, 10, 26)
+        : kind === 'chamfer_mill'
+          ? clamp(rawDia * 1.3, 8, 22)
+          : clamp(rawDia * 2.6, 12, 38);
   const fluteLen = Math.max(
-    kind === 'face_mill' ? 12 : Math.max(fluteR * 1.35, 6),
-    tInfo?.flute_len_mm || defaultFluteLen
+    kind === 'face_mill' ? 12 : kind === 't_slot_cutter' ? 3.0 : Math.max(fluteR * 1.35, 6),
+    kind === 't_slot_cutter' ? (tInfo?.cut_width_mm || tInfo?.flute_len_mm || defaultFluteLen) : (tInfo?.flute_len_mm || defaultFluteLen)
   );
   const reach = Math.max(
-    fluteLen + (kind === 'face_mill' ? 6 : 6),
-    tInfo?.reach_mm || (fluteLen + 14)
+    fluteLen + (kind === 't_slot_cutter' ? 12 : 6),
+    tInfo?.reach_mm || (fluteLen + (kind === 't_slot_cutter' ? 22 : 14))
   );
   const holderLen = clamp(tInfo?.holder_len_mm || 36, 22, 48);
   const flutes = tInfo?.flutes || (kind === 'face_mill' ? 5 : kind === 'twist_drill' ? 2 : kind === 'ball_end_mill' ? 2 : 4);
@@ -798,20 +810,23 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
       h0: pilotLen + flareH, h1: bodyTop, r0: shankR, r1: shankR,
       ...PAL_STEEL,
     });
-  } else if (kind === 'spot_drill' || kind === 'chamfer_mill') {
-    const ang = clamp(tInfo?.angle_deg || 90, 30, 150);
+  } else if (kind === 'spot_drill' || kind === 'chamfer_mill' || kind === 'engraver') {
+    const defaultAng = kind === 'engraver' ? 60 : 90;
+    const ang = clamp(tInfo?.angle_deg || defaultAng, 20, 150);
     const halfRad = (ang * 0.5) * Math.PI / 180;
     const tipR = kind === 'chamfer_mill'
       ? clamp((tInfo?.corner_rad_mm || 0) * Math.min(diaScale, 1.3), 0, fluteR * 0.55)
-      : 0;
-    const coneH = clamp((fluteR - tipR) / Math.tan(halfRad), fluteR * 0.45, fluteLen * 0.85);
+      : kind === 'engraver'
+        ? clamp((tInfo?.corner_rad_mm || 0.12) * Math.min(diaScale, 1.2), 0, fluteR * 0.22)
+        : 0;
+    const coneH = clamp((fluteR - tipR) / Math.tan(halfRad), fluteR * 0.45, fluteLen * 0.9);
 
     sections.push({
       h0: 0, h1: coneH, r0: tipR, r1: fluteR,
       ...PAL_GOLD, noFarCap: tipR <= 1e-4, noNearCap: fluteLen > coneH + 0.5,
       drawDetail: (c) => drawHelicalFlutes3D(c, project, px, py, pz, F, {
         h0: 0, h1: coneH, r0: tipR, r1: fluteR,
-        fluteCount: kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4),
+        fluteCount: kind === 'engraver' ? 2 : kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4),
         turns: 0.06,
         color: 'rgba(120, 53, 15, 0.78)',
         highlightColor: 'rgba(254, 240, 138, 0.65)',
@@ -824,11 +839,60 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
         ...PAL_GOLD,
         drawDetail: (c) => drawHelicalFlutes3D(c, project, px, py, pz, F, {
           h0: coneH, h1: fluteLen, r0: fluteR, r1: fluteR,
-          fluteCount: kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4),
+          fluteCount: kind === 'engraver' ? 2 : kind === 'spot_drill' ? 2 : clamp(flutes || 4, 2, 4),
           turns: 0.25,
           color: 'rgba(120, 53, 15, 0.65)',
           lineWidth: 1.1,
         }),
+      });
+    }
+  } else if (kind === 't_slot_cutter') {
+    // T-Slot / Keyseat Cutter: wide toothed carbide cutting disc at bottom + slim steel neck + shoulder + shank
+    const headH = clamp(
+      tInfo?.cut_width_mm || tInfo?.flute_len_mm || rawDia * 0.44,
+      3.0,
+      Math.max(4.0, Math.min(reach * 0.52, rawDia * 0.85))
+    );
+    const neckR = clamp(
+      tInfo?.neck_dia_mm ? tInfo.neck_dia_mm * 0.5 * Math.min(diaScale, 1.35) : fluteR * 0.52,
+      fluteR * 0.24,
+      fluteR * 0.78
+    );
+    const toothCount = clamp(flutes || 6, 4, 10);
+    const bevelH = Math.min(0.65, headH * 0.14);
+    const discR0 = fluteR * 0.96;
+
+    // Subtle bottom relief bevel + wide toothed carbide disc
+    sections.push({
+      h0: 0, h1: bevelH, r0: discR0, r1: fluteR,
+      ...PAL_GOLD, noFarCap: false, noNearCap: true,
+    });
+    sections.push({
+      h0: bevelH, h1: headH, r0: fluteR, r1: fluteR,
+      ...PAL_GOLD, noFarCap: true, noNearCap: false,
+      drawDetail: (c) => drawHelicalFlutes3D(c, project, px, py, pz, F, {
+        h0: 0.15, h1: headH - 0.15, r0: fluteR, r1: fluteR,
+        fluteCount: toothCount,
+        turns: 0.08,
+        color: 'rgba(120, 53, 15, 0.86)',
+        highlightColor: 'rgba(254, 240, 138, 0.78)',
+        lineWidth: clamp(fluteR * scale * 0.22, 1.0, 2.0),
+      }),
+    });
+
+    // Slim relieved steel neck rising above cutting disc
+    const neckTop = Math.max(headH + 4.0, reach * 0.78);
+    sections.push({
+      h0: headH, h1: neckTop, r0: neckR, r1: neckR,
+      ...PAL_STEEL,
+    });
+
+    // Smooth chamfered shoulder from slim neck to shank (when shank > neck)
+    if (shankR > neckR + 0.25 && reach > neckTop + 1.0) {
+      const shoulderTop = Math.min(reach, neckTop + Math.max(2.0, (shankR - neckR) * 1.4));
+      sections.push({
+        h0: neckTop, h1: shoulderTop, r0: neckR, r1: shankR,
+        ...PAL_STEEL,
       });
     }
   } else if (kind === 'ball_end_mill') {
@@ -988,7 +1052,7 @@ export function drawMillingTool3D(ctx, project, tipPos, axis, tInfo, activeSeg, 
   // Shared Shank + ER Collet Nut + Stepped BT/CAT/HSK Tool Holder (except face_mill which built its own arbor)
   let holderTopH = reach + holderLen;
   if (kind !== 'face_mill') {
-    const shankStart = kind === 'center_drill'
+    const shankStart = (kind === 'center_drill' || kind === 't_slot_cutter')
       ? Math.max(fluteLen, sections[sections.length - 1].h1)
       : fluteLen;
     const effReach = Math.max(shankStart + 2, reach);

@@ -446,7 +446,8 @@ impl MaterialFamily {
             (Self::Aluminum, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (55.0, 180.0),
             (Self::Aluminum, "ream" | "bore") => (25.0, 70.0),
             (Self::Aluminum, "tap") => (10.0, 30.0),
-            (Self::Aluminum, "chamfer" | "edge_break") => (110.0, 420.0),
+            (Self::Aluminum, "chamfer" | "edge_break" | "engrave") => (110.0, 420.0),
+            (Self::Aluminum, "t_slot") => (50.0, 180.0),
             (Self::Aluminum, _) => (140.0, 480.0),
 
             // Stainless Steel (realistic external-flood vs TSC carbide windows)
@@ -456,7 +457,8 @@ impl MaterialFamily {
             }
             (Self::Stainless, "ream" | "bore") => (8.0, 20.0),
             (Self::Stainless, "tap") => (4.0, 10.0),
-            (Self::Stainless, "chamfer" | "edge_break") => if is_tsc { (55.0, 120.0) } else { (45.0, 95.0) },
+            (Self::Stainless, "chamfer" | "edge_break" | "engrave") => if is_tsc { (55.0, 120.0) } else { (45.0, 95.0) },
+            (Self::Stainless, "t_slot") => if is_tsc { (30.0, 70.0) } else { (24.0, 55.0) },
             (Self::Stainless, _) => if is_tsc { (60.0, 115.0) } else { (50.0, 88.0) },
 
             // Mild / Carbon Steel
@@ -464,7 +466,8 @@ impl MaterialFamily {
             (Self::MildSteel, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (38.0, 95.0),
             (Self::MildSteel, "ream" | "bore") => (12.0, 28.0),
             (Self::MildSteel, "tap") => (6.0, 15.0),
-            (Self::MildSteel, "chamfer" | "edge_break") => (85.0, 190.0),
+            (Self::MildSteel, "chamfer" | "edge_break" | "engrave") => (85.0, 190.0),
+            (Self::MildSteel, "t_slot") => (40.0, 110.0),
             (Self::MildSteel, _) => (90.0, 190.0),
 
             // Alloy Steel
@@ -472,7 +475,8 @@ impl MaterialFamily {
             (Self::AlloySteel, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (30.0, 80.0),
             (Self::AlloySteel, "ream" | "bore") => (10.0, 24.0),
             (Self::AlloySteel, "tap") => (5.0, 12.0),
-            (Self::AlloySteel, "chamfer" | "edge_break") => (70.0, 160.0),
+            (Self::AlloySteel, "chamfer" | "edge_break" | "engrave") => (70.0, 160.0),
+            (Self::AlloySteel, "t_slot") => (35.0, 90.0),
             (Self::AlloySteel, _) => (75.0, 155.0),
 
             // Titanium
@@ -480,7 +484,8 @@ impl MaterialFamily {
             (Self::Titanium, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (12.0, 30.0),
             (Self::Titanium, "ream" | "bore") => (5.0, 12.0),
             (Self::Titanium, "tap") => (3.0, 7.0),
-            (Self::Titanium, "chamfer" | "edge_break") => (28.0, 68.0),
+            (Self::Titanium, "chamfer" | "edge_break" | "engrave") => (28.0, 68.0),
+            (Self::Titanium, "t_slot") => (16.0, 42.0),
             (Self::Titanium, _) => (30.0, 65.0),
 
             // Brass / Copper / Bronze
@@ -488,7 +493,8 @@ impl MaterialFamily {
             (Self::BrassCopper, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (50.0, 145.0),
             (Self::BrassCopper, "ream" | "bore") => (20.0, 55.0),
             (Self::BrassCopper, "tap") => (10.0, 25.0),
-            (Self::BrassCopper, "chamfer" | "edge_break") => (110.0, 360.0),
+            (Self::BrassCopper, "chamfer" | "edge_break" | "engrave") => (110.0, 360.0),
+            (Self::BrassCopper, "t_slot") => (50.0, 160.0),
             (Self::BrassCopper, _) => (130.0, 380.0),
 
             // Cast Iron
@@ -496,7 +502,8 @@ impl MaterialFamily {
             (Self::CastIron, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (35.0, 85.0),
             (Self::CastIron, "ream" | "bore") => (12.0, 26.0),
             (Self::CastIron, "tap") => (6.0, 14.0),
-            (Self::CastIron, "chamfer" | "edge_break") => (80.0, 180.0),
+            (Self::CastIron, "chamfer" | "edge_break" | "engrave") => (80.0, 180.0),
+            (Self::CastIron, "t_slot") => (40.0, 100.0),
             (Self::CastIron, _) => (85.0, 175.0),
 
             // Engineering Polymer
@@ -504,7 +511,8 @@ impl MaterialFamily {
             (Self::Polymer, "spot_drill" | "drill" | "cross_drill" | "axial_drill" | "countersink") => (40.0, 130.0),
             (Self::Polymer, "ream" | "bore") => (18.0, 50.0),
             (Self::Polymer, "tap") => (8.0, 22.0),
-            (Self::Polymer, "chamfer" | "edge_break") => (95.0, 360.0),
+            (Self::Polymer, "chamfer" | "edge_break" | "engrave") => (95.0, 360.0),
+            (Self::Polymer, "t_slot") => (45.0, 160.0),
             (Self::Polymer, _) => (115.0, 380.0),
         };
         if matches!(op_kind, "tap" | "ream") {
@@ -1398,8 +1406,10 @@ fn evaluate_milling_op(
         kind
     };
 
-    // Effective diameter for chamfer/edge_break/orbital countersink (cuts near ~75% of cone dia)
-    let eff_dia = if matches!(physics_kind, "chamfer" | "edge_break") {
+    // Effective diameter for chamfer/edge_break/engrave/orbital countersink
+    let eff_dia = if physics_kind == "engrave" {
+        tool.map_or(1.0, |t| crate::engrave_tslot::engrave_effective_dia_mm(op, t))
+    } else if matches!(physics_kind, "chamfer" | "edge_break") {
         (tdia * 0.75).max(1.5)
     } else {
         tdia
