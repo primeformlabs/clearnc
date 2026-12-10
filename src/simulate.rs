@@ -250,6 +250,116 @@ pub struct SimSegment {
     pub arc_center: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc_sweep_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_mm_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_rpm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_offset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_g_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retract_mode: Option<String>,
+}
+
+/// Lightweight per-setup modal state tracker that delta-encodes `feed_mm_min`,
+/// `spindle_rpm`, and `work_offset` onto `SimSegment` so wire payloads stay tiny.
+#[derive(Debug, Default)]
+pub(crate) struct SimModalTracker {
+    cur_feed: Option<f64>,
+    cur_rpm: Option<f64>,
+    cur_work_offset: Option<String>,
+    last_emitted_feed: Option<f64>,
+    last_emitted_rpm: Option<f64>,
+    last_emitted_wo: Option<String>,
+}
+
+impl SimModalTracker {
+    pub(crate) fn new(initial_work_offset: &str) -> Self {
+        let wo = initial_work_offset.trim();
+        Self {
+            cur_work_offset: if wo.is_empty() { None } else { Some(wo.to_string()) },
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn observe(&mut self, mv: &Move) {
+        if let Some(f) = mv.feed {
+            if f.is_finite() && f > 0.0 {
+                self.cur_feed = Some((f * 100.0).round() / 100.0);
+            }
+        }
+        if let Some(rpm) = mv.spindle_rpm {
+            if rpm.is_finite() && rpm > 0.0 {
+                self.cur_rpm = Some(rpm.round());
+            }
+        }
+        if let Some(wo) = mv.meta["work_offset"].as_str() {
+            let trimmed = wo.trim();
+            if !trimmed.is_empty() {
+                self.cur_work_offset = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn take_for_segment(
+        &mut self,
+        mv: &Move,
+        seg_idx: usize,
+        is_motion: bool,
+    ) -> (Option<f64>, Option<f64>, Option<String>, Option<String>, Option<String>) {
+        let feed_out = if self.cur_feed != self.last_emitted_feed {
+            self.last_emitted_feed = self.cur_feed;
+            self.cur_feed
+        } else {
+            None
+        };
+        let rpm_out = if self.cur_rpm != self.last_emitted_rpm {
+            self.last_emitted_rpm = self.cur_rpm;
+            self.cur_rpm
+        } else {
+            None
+        };
+        let wo_out = if seg_idx == 0 || self.cur_work_offset != self.last_emitted_wo {
+            self.last_emitted_wo = self.cur_work_offset.clone();
+            self.cur_work_offset.clone()
+        } else {
+            None
+        };
+        let active_g = if !is_motion {
+            None
+        } else {
+            mv.meta["active_g_code"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    if mv.gcode_line.is_some() {
+                        match mv.kind.as_str() {
+                            "rapid" => Some("G00".into()),
+                            "linear" => Some("G01".into()),
+                            "arc_cw" => Some("G02".into()),
+                            "arc_ccw" => Some("G03".into()),
+                            "cycle_drill" => Some("G81".into()),
+                            "cycle_peck" => Some("G83".into()),
+                            "cycle_tap" => Some("G84".into()),
+                            "cycle_thread" => Some("G92".into()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+        };
+        let retract = if matches!(mv.kind.as_str(), "cycle_drill" | "cycle_peck" | "cycle_tap") {
+            mv.meta["return_plane"]
+                .as_str()
+                .filter(|s| matches!(*s, "G98" | "G99"))
+                .map(str::to_string)
+        } else {
+            None
+        };
+        (feed_out, rpm_out, wo_out, active_g, retract)
+    }
 }
 
 fn compute_mill3_arc_geom(
@@ -1741,8 +1851,10 @@ fn simulate_lathe_setup(
     };
 
     let mut last_step: Option<(usize, String)> = None;
+    let mut modals = SimModalTracker::new(&sm.work_offset);
 
     for mv in &sm.moves {
+        modals.observe(mv);
         if mv.kind == "tool_change" {
             cur_tool = mv.tool_name.clone();
             continue;
@@ -1848,6 +1960,8 @@ fn simulate_lathe_setup(
                 (None, None)
             };
 
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: if is_engage { "tailstock_engage" } else { "tailstock_retract" }.into(),
@@ -1877,6 +1991,11 @@ fn simulate_lathe_setup(
                 is_checkpoint: Some(is_manual),
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -1891,6 +2010,8 @@ fn simulate_lathe_setup(
                 })
                 .to_string();
             let seg_idx = segments.len();
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -1920,6 +2041,11 @@ fn simulate_lathe_setup(
                 is_checkpoint: Some(true),
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -1927,6 +2053,8 @@ fn simulate_lathe_setup(
             let next_d = mv.dia.unwrap_or(cur_dia);
             let next_z_p = mv.z.unwrap_or(cur_z);
             let seg_idx = segments.len();
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "probe".into(),
@@ -1956,6 +2084,11 @@ fn simulate_lathe_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             cur_dia = next_d;
             cur_z = next_z_p;
@@ -2627,6 +2760,8 @@ fn simulate_lathe_setup(
         }
 
         let lathe_arc = compute_lathe_arc_geom(mv, cur_dia / 2.0, cur_z, next_dia / 2.0, next_z);
+        let (feed_mm_min, spindle_rpm, work_offset, active_g_code, _retract_mode) =
+            modals.take_for_segment(mv, seg_idx, true);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -2656,6 +2791,11 @@ fn simulate_lathe_setup(
             is_checkpoint: None,
             arc_center: lathe_arc.map(|(c, _)| c),
             arc_sweep_rad: lathe_arc.map(|(_, s)| s),
+            feed_mm_min,
+            spindle_rpm,
+            work_offset,
+            active_g_code,
+            retract_mode: None,
         });
 
         if mv.kind == "cycle_thread" {
@@ -3304,8 +3444,10 @@ fn simulate_mill_setup(
     let mut datum_markers: Vec<SimDatumMarker> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
+    let mut modals = SimModalTracker::new(&sm.work_offset);
 
     for mv in &sm.moves {
+        modals.observe(mv);
         if mv.kind == "tool_change" {
             cur_tool = mv.tool_name.clone();
             continue;
@@ -3628,6 +3770,8 @@ fn simulate_mill_setup(
                     }
                 }
             }
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -3657,6 +3801,11 @@ fn simulate_mill_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -3666,6 +3815,8 @@ fn simulate_mill_setup(
                 .as_str()
                 .map(str::to_string)
                 .or_else(|| Some("M01 optional stop".into()));
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -3695,11 +3846,18 @@ fn simulate_mill_setup(
                 is_checkpoint: Some(true),
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
 
         if mv.kind == "check_tool" {
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "probe".into(),
@@ -3729,6 +3887,11 @@ fn simulate_mill_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -3746,6 +3909,8 @@ fn simulate_mill_setup(
                     "IN-PROCESS GAUGE CHECK: {feat} '{contour}' NOM {nom:.3}MM +/-{tol:.3}MM"
                 ))
             };
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: if is_probe { "probe".into() } else { "pause".into() },
@@ -3775,6 +3940,11 @@ fn simulate_mill_setup(
                 is_checkpoint: if is_probe { None } else { Some(true) },
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -4357,6 +4527,8 @@ fn simulate_mill_setup(
         }
 
         let mill_arc = compute_mill3_arc_geom(mv, cur_x, cur_y, cur_z, next_x, next_y);
+        let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+            modals.take_for_segment(mv, seg_idx, true);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -4386,6 +4558,11 @@ fn simulate_mill_setup(
             is_checkpoint: None,
             arc_center: mill_arc.map(|(c, _)| c),
             arc_sweep_rad: mill_arc.map(|(_, s)| s),
+            feed_mm_min,
+            spindle_rpm,
+            work_offset,
+            active_g_code,
+            retract_mode,
         });
 
         cur_x = next_x;

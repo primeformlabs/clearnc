@@ -443,16 +443,347 @@ pub(crate) fn count_plan_cutting_moves(setup: &crate::motion::SetupMotion) -> us
     setup.moves.iter().filter(|m| is_cutting_move_kind(&m.kind)).count()
 }
 
+#[derive(Debug, Clone, Default)]
+struct NcLineModalSnapshot {
+    work_offset: Option<String>,
+    motion_g: Option<String>,
+    canned_cycle: Option<String>,
+    line_cycle_override: Option<String>,
+    retract_mode: Option<String>,
+    spindle_rpm: Option<f64>,
+    feed: Option<f64>,
+}
+
+fn strip_nc_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for ch in line.chars() {
+        if ch == ';' && !in_paren {
+            break;
+        }
+        if ch == '(' {
+            in_paren = true;
+            continue;
+        }
+        if ch == ')' {
+            in_paren = false;
+            continue;
+        }
+        if !in_paren {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+fn scan_nc_line_modals(nc: &str, is_lathe: bool) -> Vec<NcLineModalSnapshot> {
+    let mut work_offset: Option<String> = None;
+    let mut motion_g: Option<String> = None;
+    let mut canned_cycle: Option<String> = None;
+    let mut retract_mode: Option<String> = None;
+    let mut spindle_rpm: Option<f64> = None;
+    let mut feed: Option<f64> = None;
+
+    let mut out = Vec::new();
+    for raw in nc.lines() {
+        let clean = strip_nc_comments(raw);
+        let bytes = clean.as_bytes();
+        let len = bytes.len();
+        let mut line_cycle_override: Option<String> = None;
+
+        // Siemens canned cycles (CYCLE81/82/83/84/97) and MCALL cancel
+        if let Some(pos) = clean.find("CYCLE") {
+            let rest = &clean[pos + 5..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let cname = format!("CYCLE{digits}");
+                if clean.contains("MCALL") {
+                    canned_cycle = Some(cname);
+                } else {
+                    line_cycle_override = Some(cname);
+                }
+            }
+        } else if clean.trim() == "MCALL" || clean.split_whitespace().any(|t| t == "MCALL") {
+            canned_cycle = None;
+        }
+
+        // First scan words on this line so we know if G50 / G54.1 / G15 are present
+        let mut g_words: Vec<String> = Vec::new();
+        let mut p_int: Option<i64> = None;
+        let mut h_int: Option<i64> = None;
+        let mut s_val: Option<f64> = None;
+        let mut f_val: Option<f64> = None;
+
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() {
+                let letter = b as char;
+                // Skip multi-letter identifiers like LIMS=, TRANS, ROT, CYCLE, MCALL, MSG, DEF
+                let is_multi_alpha = i + 1 < len && bytes[i + 1].is_ascii_alphabetic();
+                if is_multi_alpha {
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    // Skip "=value" if present (e.g. LIMS=2500)
+                    if i < len && bytes[i] == b'=' {
+                        i += 1;
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'-' || bytes[i] == b'+') {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+                let start = i;
+                if i < len && (bytes[i] == b'-' || bytes[i] == b'+') {
+                    i += 1;
+                }
+                let mut has_digit = false;
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    if bytes[i].is_ascii_digit() {
+                        has_digit = true;
+                    }
+                    i += 1;
+                }
+                if has_digit {
+                    let num_s = &clean[start..i];
+                    match letter {
+                        'G' => g_words.push(num_s.to_string()),
+                        'P' => {
+                            if let Ok(v) = num_s.parse::<f64>() {
+                                p_int = Some(v.round() as i64);
+                            }
+                        }
+                        'H' => {
+                            if let Ok(v) = num_s.parse::<f64>() {
+                                h_int = Some(v.round() as i64);
+                            }
+                        }
+                        'S' => {
+                            if let Ok(v) = num_s.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    s_val = Some(v);
+                                }
+                            }
+                        }
+                        'F' => {
+                            if let Ok(v) = num_s.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    f_val = Some(v);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut line_has_g50 = false;
+        let mut line_has_g54_1 = false;
+        let mut line_has_g15 = false;
+        let mut line_has_canned = false;
+
+        for gw in &g_words {
+            if gw == "54.1" {
+                line_has_g54_1 = true;
+                continue;
+            }
+            if let Ok(v) = gw.parse::<f64>() {
+                let gi = v.round() as i32;
+                let is_int = (v - (gi as f64)).abs() < 1e-6;
+                if !is_int {
+                    continue;
+                }
+                match gi {
+                    0 => {
+                        motion_g = Some("G00".into());
+                        if !line_has_canned {
+                            canned_cycle = None;
+                        }
+                    }
+                    1 => {
+                        motion_g = Some("G01".into());
+                        if !line_has_canned {
+                            canned_cycle = None;
+                        }
+                    }
+                    2 => {
+                        motion_g = Some("G02".into());
+                        if !line_has_canned {
+                            canned_cycle = None;
+                        }
+                    }
+                    3 => {
+                        motion_g = Some("G03".into());
+                        if !line_has_canned {
+                            canned_cycle = None;
+                        }
+                    }
+                    15 => line_has_g15 = true,
+                    50 => line_has_g50 = true,
+                    54..=59 => work_offset = Some(format!("G{gi}")),
+                    73 => {
+                        canned_cycle = Some("G73".into());
+                        line_has_canned = true;
+                    }
+                    74 if is_lathe => line_cycle_override = Some("G74".into()),
+                    76 if is_lathe => line_cycle_override = Some("G76".into()),
+                    77 => {
+                        canned_cycle = Some("G77".into());
+                        line_has_canned = true;
+                    }
+                    80 => canned_cycle = None,
+                    81 => {
+                        canned_cycle = Some("G81".into());
+                        line_has_canned = true;
+                    }
+                    82 => {
+                        canned_cycle = Some("G82".into());
+                        line_has_canned = true;
+                    }
+                    83 => {
+                        canned_cycle = Some("G83".into());
+                        line_has_canned = true;
+                    }
+                    84 => {
+                        canned_cycle = Some("G84".into());
+                        line_has_canned = true;
+                    }
+                    92 if is_lathe => line_cycle_override = Some("G92".into()),
+                    98 => retract_mode = Some("G98".into()),
+                    99 => retract_mode = Some("G99".into()),
+                    _ => {}
+                }
+            }
+        }
+
+        if line_has_g54_1 {
+            work_offset = Some(match p_int {
+                Some(p) if p > 0 => format!("G54.1 P{p}"),
+                _ => "G54.1".into(),
+            });
+        } else if line_has_g15 {
+            if let Some(h) = h_int {
+                if h > 0 {
+                    work_offset = Some(format!("G15 H{h}"));
+                }
+            }
+        }
+
+        if !line_has_g50 {
+            if let Some(s) = s_val {
+                spindle_rpm = Some(s.round());
+            }
+        }
+        if let Some(f) = f_val {
+            feed = Some((f * 100.0).round() / 100.0);
+        }
+
+        out.push(NcLineModalSnapshot {
+            work_offset: work_offset.clone(),
+            motion_g: motion_g.clone(),
+            canned_cycle: canned_cycle.clone(),
+            line_cycle_override,
+            retract_mode: retract_mode.clone(),
+            spindle_rpm,
+            feed,
+        });
+    }
+    out
+}
+
 pub(crate) fn prepare_gcode_simulation(
     sim: &mut SimulationResult,
+    gcode: &CompiledGcode,
     setup_key_by_idx: &HashMap<usize, String>,
 ) {
+    let is_lathe = sim.flavor == "lathe";
+    let mut modal_cache: HashMap<String, Vec<NcLineModalSnapshot>> = HashMap::new();
+
     for setup in &mut sim.setups {
         let key = setup_key_by_idx
             .get(&setup.setup_index)
             .cloned()
             .unwrap_or_else(|| format!("setup_{}", setup.setup_index));
-        setup.gcode_program_key = Some(key);
+        setup.gcode_program_key = Some(key.clone());
+
+        // Enrich gcode_simulation segments with lightweight delta-encoded controller modals
+        // scanned directly from the emitted NC blocks (active_g_code, work_offset, S, F, G98/G99).
+        let nc_text: Option<&str> = match gcode {
+            CompiledGcode::Single(s) => Some(s.as_str()),
+            CompiledGcode::Setups(map) => map.get(&key).map(String::as_str),
+        };
+        if let Some(nc) = nc_text {
+            let snapshots = modal_cache
+                .entry(key.clone())
+                .or_insert_with(|| scan_nc_line_modals(nc, is_lathe));
+            let mut last_wo: Option<String> = None;
+            let mut last_rpm: Option<f64> = None;
+            let mut last_feed: Option<f64> = None;
+
+            for (seg_idx, seg) in setup.segments.iter_mut().enumerate() {
+                let snap = seg
+                    .gcode_line
+                    .and_then(|ln| ln.checked_sub(1))
+                    .and_then(|idx| snapshots.get(idx));
+                if let Some(st) = snap {
+                    let cur_wo = st.work_offset.as_ref().or(seg.work_offset.as_ref()).cloned();
+                    if seg_idx == 0 || cur_wo != last_wo {
+                        last_wo = cur_wo.clone();
+                        seg.work_offset = cur_wo;
+                    } else {
+                        seg.work_offset = None;
+                    }
+
+                    let cur_rpm = st.spindle_rpm.or(seg.spindle_rpm);
+                    if cur_rpm.is_some() && cur_rpm != last_rpm {
+                        last_rpm = cur_rpm;
+                        seg.spindle_rpm = cur_rpm;
+                    } else {
+                        seg.spindle_rpm = None;
+                    }
+
+                    let cur_feed = st.feed.or(seg.feed_mm_min);
+                    if cur_feed.is_some() && cur_feed != last_feed {
+                        last_feed = cur_feed;
+                        seg.feed_mm_min = cur_feed;
+                    } else {
+                        seg.feed_mm_min = None;
+                    }
+
+                    let is_non_motion = matches!(
+                        seg.kind.as_str(),
+                        "pause" | "tailstock_engage" | "tailstock_retract" | "probe"
+                    );
+                    if !is_non_motion {
+                        let resolved_g = st
+                            .line_cycle_override
+                            .clone()
+                            .or_else(|| st.canned_cycle.clone())
+                            .or_else(|| st.motion_g.clone())
+                            .or_else(|| seg.active_g_code.clone());
+                        seg.active_g_code = resolved_g;
+                    }
+
+                    let is_drill_cycle = !is_lathe
+                        && (seg.kind == "drill"
+                            || matches!(
+                                seg.active_g_code.as_deref(),
+                                Some("G81" | "G82" | "G83" | "G73" | "G84" | "G77")
+                            ));
+                    if is_drill_cycle {
+                        seg.retract_mode = st.retract_mode.clone().or_else(|| seg.retract_mode.clone());
+                    } else {
+                        seg.retract_mode = None;
+                    }
+                }
+            }
+        }
+
         // Strip analytic plan CAD models from G-code replay simulation so Studio renders the
         // actual G-code-carved heightfield / 3D volumetric voxel solid rather than an uncut CAD block,
         // and avoids duplicating heavy CAD triangle meshes over the wire.
@@ -954,6 +1285,85 @@ mod tests {
                 .any(|i| i.code == "CNC-GC05" && i.rule.contains("workholding")),
             "Expected CNC-GC05 lathe chuck jaw collision, got: {:?}",
             rep.issues
+        );
+    }
+
+    #[test]
+    fn gcode_simulation_populates_lightweight_controller_modals() {
+        // 3-Axis Mill: active_g_code, work_offset (delta-encoded), spindle_rpm, feed_mm_min, retract_mode
+        let mill_src = read_example("sensor_bracket_mill3.cnc");
+        let mill_res = compile_program_with_pickup_mode(
+            &mill_src,
+            Some("mitsubishi_m80"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            None,
+            None,
+        );
+        assert!(mill_res.ok, "{}", mill_res.validation.format_human());
+        let mill_gsim = mill_res
+            .gcode_verification
+            .expect("gv")
+            .gcode_simulation
+            .expect("gcode_simulation");
+        let s1 = &mill_gsim.setups[0];
+        assert!(!s1.segments.is_empty());
+        assert_eq!(s1.segments[0].work_offset.as_deref(), Some("G54"));
+        let wo_count = s1.segments.iter().filter(|s| s.work_offset.is_some()).count();
+        assert!(
+            wo_count <= 2,
+            "work_offset should be delta-encoded (got {wo_count} across {} segments)",
+            s1.segments.len()
+        );
+        assert!(s1.segments.iter().any(|s| s.active_g_code.as_deref() == Some("G00")));
+        assert!(s1.segments.iter().any(|s| s.active_g_code.as_deref() == Some("G01")));
+        assert!(s1.segments.iter().any(|s| s.active_g_code.as_deref() == Some("G02") || s.active_g_code.as_deref() == Some("G03")));
+        assert!(
+            s1.segments.iter().any(|s| matches!(
+                s.active_g_code.as_deref(),
+                Some("G81" | "G83" | "G84")
+            )),
+            "Expected drill/tap canned cycle G-code on mill gcode_simulation"
+        );
+        assert!(
+            s1.segments.iter().any(|s| matches!(s.retract_mode.as_deref(), Some("G98" | "G99"))),
+            "Expected G98/G99 retract_mode on mill drill cycle moves"
+        );
+        assert!(s1.segments.iter().any(|s| s.spindle_rpm.unwrap_or(0.0) > 100.0));
+        assert!(s1.segments.iter().any(|s| s.feed_mm_min.unwrap_or(0.0) > 10.0));
+
+        // Lathe: G00/G01/G92 active_g_code, spindle_rpm, feed, and NO mill retract_mode on lathe
+        let lathe_src = read_example("drive_shaft_lathe.cnc");
+        let lathe_res = compile_program_with_pickup_mode(
+            &lathe_src,
+            Some("syntec_22ta"),
+            None,
+            None,
+            Some(true),
+            Some("standard"),
+            None,
+            None,
+        );
+        assert!(lathe_res.ok, "{}", lathe_res.validation.format_human());
+        let lathe_gsim = lathe_res
+            .gcode_verification
+            .expect("gv")
+            .gcode_simulation
+            .expect("gcode_simulation");
+        let ls = &lathe_gsim.setups[0];
+        assert!(ls.segments.iter().any(|s| s.active_g_code.as_deref() == Some("G00")));
+        assert!(ls.segments.iter().any(|s| s.active_g_code.as_deref() == Some("G01")));
+        assert!(
+            ls.segments.iter().any(|s| matches!(s.active_g_code.as_deref(), Some("G92" | "G76"))),
+            "Expected G92/G76 threading active_g_code on lathe gcode_simulation"
+        );
+        assert!(ls.segments.iter().any(|s| s.spindle_rpm.unwrap_or(0.0) > 50.0));
+        assert!(ls.segments.iter().any(|s| s.feed_mm_min.unwrap_or(0.0) > 0.0));
+        assert!(
+            ls.segments.iter().all(|s| s.retract_mode.is_none()),
+            "Lathe segments must not confuse G98/G99 feed mode with mill drill retract_mode"
         );
     }
 }

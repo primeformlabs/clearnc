@@ -27,7 +27,7 @@ use crate::cad_csg3d::{
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::motion::{MotionPlan, Move, SetupMotion};
 use crate::simulate::{
-    SetupSimulation, SimCollision, SimResolution, SimSegment, SimToolInfo, SimulationResult,
+    SetupSimulation, SimCollision, SimModalTracker, SimResolution, SimSegment, SimToolInfo, SimulationResult,
 };
 use crate::simulate_mill5::{
     encode_voxels_bitpacked_b64, Mill5FixtureInfo, Mill5SimData, Mill5StepSnapshot,
@@ -1451,6 +1451,7 @@ pub fn simulate_millturn_setup(
     let mut step_snapshots: Vec<Mill5StepSnapshot> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
+    let mut modals = SimModalTracker::new(&sm.work_offset);
 
     let point_outside_stock_margin = |p: [f64; 3], margin: f64| -> bool {
         p[0] < stock_min[0] - margin
@@ -1491,6 +1492,7 @@ pub fn simulate_millturn_setup(
     };
 
     for mv in &sm.moves {
+        modals.observe(mv);
         if let Some(sp) = mv.meta["spindle"].as_str() {
             if sp == "main" || sp == "sub" {
                 cur_spindle = sp.to_string();
@@ -1645,6 +1647,8 @@ pub fn simulate_millturn_setup(
             cur_axis = [0.0, 0.0, -1.0];
             cur_rotary = [0.0, 180.0, 0.0];
             pending_plane_index = true;
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -1674,6 +1678,11 @@ pub fn simulate_millturn_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -1687,6 +1696,8 @@ pub fn simulate_millturn_setup(
             } else {
                 "pause"
             };
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: seg_k.into(),
@@ -1716,6 +1727,11 @@ pub fn simulate_millturn_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -2139,6 +2155,8 @@ pub fn simulate_millturn_setup(
                     None => (None, None),
                 };
 
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, _retract_mode) =
+                modals.take_for_segment(mv, seg_idx, true);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: seg_kind.to_string(),
@@ -2168,6 +2186,11 @@ pub fn simulate_millturn_setup(
                 is_checkpoint: None,
                 arc_center: turn_arc_center,
                 arc_sweep_rad: turn_arc_sweep,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode: None,
             });
 
             if mv.kind == "cycle_thread" {
@@ -2477,6 +2500,8 @@ pub fn simulate_millturn_setup(
             }
 
             let arc3d = crate::simulate_mill5::arc_geom_3d(mv, seg_from_pt, seg_to_pt, next_axis);
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, true);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: seg_kind.to_string(),
@@ -2506,6 +2531,11 @@ pub fn simulate_millturn_setup(
                 is_checkpoint: None,
                 arc_center: arc3d.map(|(c, _)| c),
                 arc_sweep_rad: arc3d.map(|(_, s)| s),
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
 
             cur_pos = if is_drill_cycle {
