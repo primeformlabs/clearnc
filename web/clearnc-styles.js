@@ -2024,7 +2024,7 @@ export const STUDIO_CSS = /* css */ `
   flex-direction: column;
   align-items: flex-start;
   gap: 5px;
-  max-width: min(268px, 45%);
+  max-width: min(304px, calc(100% - 170px));
   pointer-events: none;
 }
 .viz-hud-tl {

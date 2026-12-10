@@ -2848,14 +2848,17 @@ export class ClearNCVisualizer {
       const wasClick = this._dragging && !this._dragMoved;
       const clickBtn = this._dragButton ?? e.button;
       this._dragging = false;
-      if (wasClick && this.showMeasure && e.target === this.canvas) {
+      const onCanvas =
+        e.target === this.canvas ||
+        (typeof e.composedPath === 'function' && e.composedPath().includes(this.canvas));
+      if (wasClick && this.showMeasure && onCanvas) {
         const rect = this.canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
         this._measure.handleClick(mx, my, clickBtn);
         return;
       }
-      if (wasClick && this.showProfiles && e.target === this.canvas) {
+      if (wasClick && this.showProfiles && onCanvas) {
         const rect = this.canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;

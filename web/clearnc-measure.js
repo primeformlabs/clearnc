@@ -1114,8 +1114,9 @@ export class MeasureController {
     this.cardEl = null;
     this._onKeyDown = (e) => {
       if (e.key !== 'Escape') return;
-      const tag = e.target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+      const orig = (typeof e.composedPath === 'function' && e.composedPath()[0]) || e.target;
+      const tag = orig?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || orig?.isContentEditable) {
         return;
       }
       if (this.handleEscape()) {
