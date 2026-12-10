@@ -2398,6 +2398,8 @@ pub fn compile_millturn_with_options(
             title: setup.title.clone(),
             orientation: setup.orientation.clone(),
             work_offset,
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments,
             soft_jaw: None,

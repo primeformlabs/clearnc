@@ -805,3 +805,143 @@ pub fn resolve_mill3_xy_datum(
         visual_margin_mm,
     }
 }
+
+/// Multi-vise / multi-station execution order inside a single `mill_3axis` setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StationOrder {
+    /// Default: run each tool across all active stations (`G54 -> G55 -> ...`) before tool change.
+    #[default]
+    ByTool,
+    /// Run the entire setup at `G54`, retract safely, switch to `G55`, run full setup, etc.
+    ByStation,
+}
+
+impl StationOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ByTool => "by_tool",
+            Self::ByStation => "by_station",
+        }
+    }
+}
+
+/// Maximum number of stations supported in a single multi-vise `datum.work_offsets` list.
+pub const MAX_MULTI_VISE_STATIONS: usize = 6;
+/// Minimum number of stations in `datum.work_offsets` (single-station setups use `work_offset`).
+pub const MIN_MULTI_VISE_STATIONS: usize = 2;
+
+/// Parse and canonicalize a work coordinate offset string (`G54`..`G59` or extended `G54.1 P1`..`P300`).
+pub fn normalize_work_offset(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    match up.as_str() {
+        "G54" | "G55" | "G56" | "G57" | "G58" | "G59" => return Some(up),
+        _ => {}
+    }
+    if let Some(rest) = up.strip_prefix("G54.1") {
+        let rest = rest.trim();
+        if let Some(p_digits) = rest.strip_prefix('P') {
+            let p_digits = p_digits.trim();
+            if !p_digits.is_empty() && p_digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(p_num) = p_digits.parse::<u32>() {
+                    if (1..=300).contains(&p_num) {
+                        return Some(format!("G54.1 P{p_num}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `datum.station_order` (`by_tool` default | `by_station`).
+pub fn parse_station_order(setup: &ExpandedSetup) -> Result<Option<StationOrder>, String> {
+    let Some(val) = setup.datum.get("station_order") else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err("<non-string>".into());
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "by_tool" => Ok(Some(StationOrder::ByTool)),
+        "by_station" => Ok(Some(StationOrder::ByStation)),
+        other => Err(other.to_string()),
+    }
+}
+
+/// Resolve effective `StationOrder` for a setup (defaults to `StationOrder::ByTool`).
+pub fn resolve_station_order(setup: &ExpandedSetup) -> StationOrder {
+    parse_station_order(setup)
+        .ok()
+        .flatten()
+        .unwrap_or(StationOrder::ByTool)
+}
+
+/// Resolve canonicalized multi-vise work offsets from `datum.work_offsets` (returns empty `Vec`
+/// when `work_offsets` is absent or invalid/single-station).
+pub fn resolve_setup_work_offsets(setup: &ExpandedSetup) -> Vec<String> {
+    let Some(EvalVal::List(items)) = setup.datum.get("work_offsets") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let Some(raw) = it.as_str() else {
+            return Vec::new();
+        };
+        let Some(norm) = normalize_work_offset(raw) else {
+            return Vec::new();
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    if out.len() >= MIN_MULTI_VISE_STATIONS && out.len() <= MAX_MULTI_VISE_STATIONS {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// Convert canonical ISO work offset (`G54`..`G59`, `G54.1 P1`..`P194`) to native Okuma OSP `G15 H<n>`.
+pub fn okuma_wcs_from_iso(wo: &str) -> String {
+    let up = wo.trim().to_ascii_uppercase();
+    if up.starts_with("G15") {
+        return up;
+    }
+    if let Some(norm) = normalize_work_offset(&up) {
+        let h_num: u32 = match norm.as_str() {
+            "G54" => 1,
+            "G55" => 2,
+            "G56" => 3,
+            "G57" => 4,
+            "G58" => 5,
+            "G59" => 6,
+            other => {
+                if let Some(p_str) = other.strip_prefix("G54.1 P") {
+                    6 + p_str.parse::<u32>().unwrap_or(1)
+                } else {
+                    1
+                }
+            }
+        };
+        return format!("G15 H{h_num}");
+    }
+    "G15 H1".into()
+}
+
+/// Convert Okuma OSP `G15 H<n>` register number back to canonical ISO work offset string.
+pub fn iso_wcs_from_okuma_h(h: i64) -> String {
+    match h {
+        1 => "G54".into(),
+        2 => "G55".into(),
+        3 => "G56".into(),
+        4 => "G57".into(),
+        5 => "G58".into(),
+        6 => "G59".into(),
+        n if (7..=200).contains(&n) => format!("G54.1 P{}", n - 6),
+        other => format!("G15 H{other}"),
+    }
+}

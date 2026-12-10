@@ -2676,6 +2676,8 @@ fn replay_and_verify_lathe_program(
                 .get(&exp.index)
                 .cloned()
                 .unwrap_or_else(|| exp.work_offset.clone()),
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,
@@ -2698,6 +2700,8 @@ fn replay_and_verify_lathe_program(
                 .get(&idx)
                 .cloned()
                 .unwrap_or_else(|| "G54".into()),
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,

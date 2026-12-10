@@ -294,7 +294,11 @@ impl SimModalTracker {
                 self.cur_rpm = Some(rpm.round());
             }
         }
-        if let Some(wo) = mv.meta["work_offset"].as_str() {
+        if let Some(wo) = mv
+            .work_offset
+            .as_deref()
+            .or_else(|| mv.meta["work_offset"].as_str())
+        {
             let trimmed = wo.trim();
             if !trimmed.is_empty() {
                 self.cur_work_offset = Some(trimmed.to_string());
@@ -3488,7 +3492,10 @@ fn simulate_mill_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
-        if matches!(mv.kind.as_str(), "spindle" | "coolant" | "dwell" | "g69_cancel") {
+        if matches!(
+            mv.kind.as_str(),
+            "spindle" | "coolant" | "dwell" | "g69_cancel" | "work_offset_switch"
+        ) {
             continue;
         }
 

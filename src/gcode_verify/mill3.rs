@@ -60,6 +60,7 @@ fn parse_cycle_arg_f64(args: &[String], idx: usize) -> Option<f64> {
 #[derive(Debug, Clone)]
 enum MillReplayEvent {
     ToolChange { line: usize, t: usize, h: Option<usize> },
+    WorkOffset { line: usize, offset: String },
     Pause { line: usize },
     GuidedDatum { line: usize },
     ProbeOn { line: usize },
@@ -78,6 +79,7 @@ impl MillReplayEvent {
     fn line(&self) -> usize {
         match *self {
             Self::ToolChange { line, .. }
+            | Self::WorkOffset { line, .. }
             | Self::Pause { line }
             | Self::GuidedDatum { line }
             | Self::ProbeOn { line }
@@ -95,6 +97,7 @@ impl MillReplayEvent {
     fn label(&self) -> &'static str {
         match self {
             Self::ToolChange { .. } => "tool_change (M06)",
+            Self::WorkOffset { .. } => "work_offset (G54-G59)",
             Self::Pause { .. } => "pause (M00)",
             Self::GuidedDatum { .. } => "guided_datum (G10 L2)",
             Self::ProbeOn { .. } => "probe_on (G65 P9832)",
@@ -363,7 +366,9 @@ fn replay_and_verify_mill_setup(
     let mut saw_m30 = false;
     let mut plane_g17 = false;
     let mut abs_g90 = false;
+    let mut initial_work_offset: Option<String> = None;
     let mut active_work_offset: Option<String> = None;
+    let mut observed_work_offsets: Vec<String> = Vec::new();
     let mut active_g52: [f64; 3] = [0.0, 0.0, 0.0];
     let mut observed_nonzero_g52: Option<[f64; 3]> = None;
     let mut saw_g52_cancel = false;
@@ -550,14 +555,16 @@ fn replay_and_verify_mill_setup(
                     source_line: None,
                 });
             }
-            if pl.g_codes.iter().any(|g| matches!(g, 54 | 55 | 57 | 58 | 59)) {
+            if pl.g_codes.iter().any(|g| matches!(g, 54 | 55 | 57 | 58 | 59))
+                || pl.has_g_sub(54, 1)
+            {
                 issues.push(GcodeVerifyIssue {
                     code: "CNC-GC02".into(),
                     severity: Severity::Error,
                     rule: "gcode_unsafe_modal_state".into(),
                     program_key: program_key.into(),
                     gcode_line: line_no,
-                    message: "Fanuc work offset G54-G59 is invalid on Okuma OSP-M (use G15 H<n> for Work Coordinate System).".into(),
+                    message: "Fanuc work offset G54-G59 / G54.1 is invalid on Okuma OSP-M (use G15 H<n> for Work Coordinate System).".into(),
                     hint: Some("Use G15 H1..H200 for work coordinate systems on Okuma OSP-M.".into()),
                     setup_index: Some(setup_idx),
                     source_line: None,
@@ -1059,6 +1066,7 @@ fn replay_and_verify_mill_setup(
             continue;
         }
 
+        let mut line_iso_wo: Option<String> = None;
         for &g in &pl.g_codes {
             match g {
                 21 if !is_siemens => metric_g21 = true,
@@ -1067,7 +1075,7 @@ fn replay_and_verify_mill_setup(
                 90 => abs_g90 = true,
                 91 => abs_g90 = false,
                 49 => h_active = false,
-                54..=59 if !is_okuma => active_work_offset = Some(format!("G{g}")),
+                54..=59 if !is_okuma => line_iso_wo = Some(format!("G{g}")),
                 80 => {
                     in_canned_cycle = false;
                     active_iso_drill_cycle = None;
@@ -1078,21 +1086,140 @@ fn replay_and_verify_mill_setup(
                 _ => {}
             }
         }
+        if !is_okuma && pl.has_g_sub(54, 1) {
+            if let Some(p_num) = pl.p.map(|v| v.round() as i64).filter(|&v| (1..=300).contains(&v)) {
+                line_iso_wo = Some(format!("G54.1 P{p_num}"));
+            } else {
+                issues.push(GcodeVerifyIssue {
+                    code: "CNC-GC02".into(),
+                    severity: Severity::Error,
+                    rule: "gcode_unsafe_modal_state".into(),
+                    program_key: program_key.into(),
+                    gcode_line: line_no,
+                    message: "Extended work offset G54.1 requires a valid P register (P1..P300).".into(),
+                    hint: Some("Emit G54.1 P1..P6 for extended work coordinate offsets.".into()),
+                    setup_index: Some(setup_idx),
+                    source_line: None,
+                });
+            }
+        }
+        if let Some(new_wo) = line_iso_wo {
+            if !observed_work_offsets.contains(&new_wo) {
+                observed_work_offsets.push(new_wo.clone());
+            }
+            if initial_work_offset.is_none() {
+                initial_work_offset = Some(new_wo.clone());
+            } else if active_work_offset.as_deref() != Some(new_wo.as_str()) {
+                if in_canned_cycle || active_siemens_mcall.is_some() {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!(
+                            "Work offset switch to {new_wo} issued while a canned drilling/tapping cycle is still active."
+                        ),
+                        hint: Some("Cancel canned cycles (G80 / MCALL) before switching work offsets.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                if g05_active {
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC02".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_unsafe_modal_state".into(),
+                        program_key: program_key.into(),
+                        gcode_line: line_no,
+                        message: format!(
+                            "Work offset switch to {new_wo} issued while {smoothing_lbl} smoothing is still active."
+                        ),
+                        hint: Some("Cancel high-speed smoothing before switching work offsets.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: None,
+                    });
+                }
+                events.push(MillReplayEvent::WorkOffset {
+                    line: line_no,
+                    offset: new_wo.clone(),
+                });
+                sim_moves.push(Move {
+                    kind: "work_offset_switch".into(),
+                    work_offset: Some(new_wo.clone()),
+                    meta: json!({ "work_offset": new_wo }),
+                    setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                    step_index: cur_step_index,
+                    step_title: cur_step_title.clone(),
+                    op_kind: "work_offset_switch".into(),
+                    source_line: line_no,
+                    gcode_line: Some(line_no),
+                    ..Default::default()
+                });
+            }
+            active_work_offset = Some(new_wo);
+        }
 
         // Okuma OSP-M native work offset (`G15 H1..H200`), tool length (`G56 H..` / `G53`),
         // safe home (`G30 P1`), Super-NURBS (`G131`/`G130`), and canned-cycle return plane (`G71 Z..`)
         if is_okuma {
             if pl.has_g(15) {
                 if let Some(h) = pl.h.filter(|&v| (1..=200).contains(&v)) {
-                    active_work_offset = Some(match h {
-                        1 => "G54".into(),
-                        2 => "G55".into(),
-                        3 => "G56".into(),
-                        4 => "G57".into(),
-                        5 => "G58".into(),
-                        6 => "G59".into(),
-                        other => format!("G15 H{other}"),
-                    });
+                    let new_wo = crate::datum_frame::iso_wcs_from_okuma_h(h);
+                    if !observed_work_offsets.contains(&new_wo) {
+                        observed_work_offsets.push(new_wo.clone());
+                    }
+                    if initial_work_offset.is_none() {
+                        initial_work_offset = Some(new_wo.clone());
+                    } else if active_work_offset.as_deref() != Some(new_wo.as_str()) {
+                        if in_canned_cycle {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_unsafe_modal_state".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: format!(
+                                    "Okuma G15 H{h} work offset switch issued while a canned cycle is still active (missing G80)."
+                                ),
+                                hint: Some("Emit G80 before switching Okuma G15 H<n> work coordinate systems.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        if g05_active {
+                            issues.push(GcodeVerifyIssue {
+                                code: "CNC-GC02".into(),
+                                severity: Severity::Error,
+                                rule: "gcode_unsafe_modal_state".into(),
+                                program_key: program_key.into(),
+                                gcode_line: line_no,
+                                message: format!(
+                                    "Okuma G15 H{h} work offset switch issued while {smoothing_lbl} is active (missing G130)."
+                                ),
+                                hint: Some("Cancel Super-NURBS with G130 before switching Okuma G15 H<n>.".into()),
+                                setup_index: Some(setup_idx),
+                                source_line: None,
+                            });
+                        }
+                        events.push(MillReplayEvent::WorkOffset {
+                            line: line_no,
+                            offset: new_wo.clone(),
+                        });
+                        sim_moves.push(Move {
+                            kind: "work_offset_switch".into(),
+                            work_offset: Some(new_wo.clone()),
+                            meta: json!({ "work_offset": new_wo }),
+                            setup_title: expected_setup.map(|s| s.title.clone()).unwrap_or_default(),
+                            step_index: cur_step_index,
+                            step_title: cur_step_title.clone(),
+                            op_kind: "work_offset_switch".into(),
+                            source_line: line_no,
+                            gcode_line: Some(line_no),
+                            ..Default::default()
+                        });
+                    }
+                    active_work_offset = Some(new_wo);
                 } else {
                     issues.push(GcodeVerifyIssue {
                         code: "CNC-GC02".into(),
@@ -2981,7 +3108,7 @@ fn replay_and_verify_mill_setup(
             .get(&exp.index)
             .map(String::as_str)
             .unwrap_or(exp.work_offset.as_str());
-        if active_work_offset.as_deref() != Some(exp_wo) {
+        if initial_work_offset.as_deref() != Some(exp_wo) {
             issues.push(GcodeVerifyIssue {
                 code: "CNC-GC04".into(),
                 severity: Severity::Error,
@@ -2990,7 +3117,7 @@ fn replay_and_verify_mill_setup(
                 gcode_line: 1,
                 message: format!(
                     "Work offset mismatch: G-code selected {:?}, expected '{}'.",
-                    active_work_offset, exp_wo
+                    initial_work_offset, exp_wo
                 ),
                 hint: Some("Verify setup work_offset and post-processor work offset overrides.".into()),
                 setup_index: Some(setup_idx),
@@ -3113,7 +3240,15 @@ fn replay_and_verify_mill_setup(
             .map(|s| s.title.clone())
             .unwrap_or_else(|| format!("Setup {setup_idx}")),
         orientation,
-        work_offset: active_work_offset.unwrap_or_else(|| "G54".into()),
+        work_offset: initial_work_offset
+            .or(active_work_offset)
+            .unwrap_or_else(|| "G54".into()),
+        work_offsets: if observed_work_offsets.len() >= 2 {
+            observed_work_offsets
+        } else {
+            Vec::new()
+        },
+        station_order: expected_setup.and_then(|s| s.station_order.clone()),
         g52_shift: observed_nonzero_g52,
         datum_comments: Vec::new(),
         soft_jaw: None,
@@ -3184,6 +3319,8 @@ fn verify_single_soft_jaw_program(
             title: format!("Soft Jaws Setup {setup_idx}"),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            work_offsets: Vec::new(),
+            station_order: None,
             flipped: false,
             setup_pause: None,
             g52_shift: None,
@@ -3251,6 +3388,7 @@ fn expand_expected_mill_events(
     let mut mz: Option<String> = None;
     let mut pending_g43 = false;
     let mut skip_next_xy = false;
+    let mut cur_wo = setup.work_offset.clone();
 
     for (mv_idx, mv) in setup.moves.iter().enumerate() {
         if skip_next_xy {
@@ -3258,6 +3396,24 @@ fn expand_expected_mill_events(
             continue;
         }
         match mv.kind.as_str() {
+            "work_offset_switch" => {
+                mx = None;
+                my = None;
+                mz = None;
+                if let Some(wo) = mv
+                    .work_offset
+                    .as_deref()
+                    .or_else(|| mv.meta["work_offset"].as_str())
+                {
+                    if wo != cur_wo {
+                        cur_wo = wo.to_string();
+                        out.push(MillReplayEvent::WorkOffset {
+                            line: mv.source_line,
+                            offset: cur_wo.clone(),
+                        });
+                    }
+                }
+            }
             "tool_change" => {
                 let tn = mv.tool_name.as_deref().unwrap_or("TOOL");
                 let slot = slot_map.get(tn).copied().unwrap_or_else(|| ToolSlot::simple(1));
@@ -3724,6 +3880,27 @@ fn compare_mill_events(
                             ah, eh
                         ),
                         hint: Some("Check tooling register assignments in post-processor.".into()),
+                        setup_index: Some(setup_idx),
+                        source_line: Some(*src_ln),
+                    });
+                }
+            }
+            (
+                MillReplayEvent::WorkOffset { offset: eo, line: src_ln },
+                MillReplayEvent::WorkOffset { offset: ao, line: gc_ln },
+            ) => {
+                if eo != ao {
+                    reported += 1;
+                    issues.push(GcodeVerifyIssue {
+                        code: "CNC-GC04".into(),
+                        severity: Severity::Error,
+                        rule: "gcode_motion_mismatch".into(),
+                        program_key: program_key.into(),
+                        gcode_line: *gc_ln,
+                        message: format!(
+                            "Work offset switch mismatch: G-code switched to '{ao}', expected '{eo}'."
+                        ),
+                        hint: Some("Verify multi-vise station work offset sequence in post-processor.".into()),
                         setup_index: Some(setup_idx),
                         source_line: Some(*src_ln),
                     });

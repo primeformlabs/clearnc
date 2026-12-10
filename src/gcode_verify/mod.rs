@@ -625,7 +625,8 @@ fn scan_nc_line_modals(nc: &str, is_lathe: bool) -> Vec<NcLineModalSnapshot> {
                     }
                     15 => line_has_g15 = true,
                     50 => line_has_g50 = true,
-                    54..=59 => work_offset = Some(format!("G{gi}")),
+                    // On Okuma OSP-M, `G56 H<n>` is Z-axis tool length offset (NOT Fanuc G56 WCS).
+                    54..=59 if !(gi == 56 && h_int.is_some()) => work_offset = Some(format!("G{gi}")),
                     73 => {
                         canned_cycle = Some("G73".into());
                         line_has_canned = true;

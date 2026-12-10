@@ -535,6 +535,8 @@ fn operator_stop_emits_m00_and_resets_modal_state_across_all_four_dialects() {
             title: "Op 1".into(),
             orientation: "Z".into(),
             work_offset: "G54".into(),
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,

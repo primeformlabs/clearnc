@@ -1341,6 +1341,8 @@ pub fn build_schema() -> ClearncSchema {
             "Work coordinate origin (G54/G55) definition for the setup",
             vec![
                 p("work_offset", "string", false, Some("\"G54\""), "\"G54\"", "Work coordinate offset (G54, G55, G56, ...)", &["\"G54\"", "\"G55\"", "\"G56\"", "\"G57\""]),
+                p("work_offsets", "string_list", false, None, "[\"G54\", \"G55\", \"G56\", \"G57\"]", "Multi-vise / multi-station work offsets (2..=6 distinct offsets: G54..G59 or G54.1 P1..P6) for unified multi-part production", &["[\"G54\", \"G55\"]", "[\"G54\", \"G55\", \"G56\", \"G57\"]"]),
+                p("station_order", "enum", false, Some("by_tool"), "by_tool", "Multi-vise execution order: by_tool (default: run each tool across all stations before tool change) or by_station (complete each station before switching)", &["by_tool", "by_station"]),
                 p("xy_from_datum", "string", false, None, "\"D_CENTER_BORE\"", "Published datum_tag from an earlier setup used to align XY", &[]),
                 p("part_thickness", "mm", false, None, "20mm", "Finished part thickness for two-sided carry-over & breakthrough checks", &[]),
                 p("corner", "ident", false, None, "front_left", "Corner G54/G55 datum shorthand on block stock (mill_3axis): sets X0/Y0 to raw stock corner (Op 1) or finished-wall corner (Op 2)", &["front_left", "bottom_left", "rear_left", "top_left", "front_right", "bottom_right", "rear_right", "top_right"]),

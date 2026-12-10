@@ -100,6 +100,7 @@ fn emit_datum_note_lines(lines: &mut Vec<String>, is_siemens: bool, note: &str) 
     if note.starts_with("ROUGH VISUAL")
         || note.starts_with("2-EDGE CORNER")
         || note.starts_with("EDGE DATUM")
+        || note.starts_with("MULTI-VISE")
     {
         lines.extend(fmt_wrapped_checklist_lines(is_siemens, note, 68));
     } else {
@@ -526,20 +527,7 @@ impl Mill3ModalState {
 }
 
 fn okuma_wcs_from_iso(wo: &str) -> String {
-    let up = wo.trim().to_ascii_uppercase();
-    if up.starts_with("G15") {
-        return up;
-    }
-    let h_num = match up.as_str() {
-        "G54" => 1,
-        "G55" => 2,
-        "G56" => 3,
-        "G57" => 4,
-        "G58" => 5,
-        "G59" => 6,
-        _ => 1,
-    };
-    format!("G15 H{h_num}")
+    crate::datum_frame::okuma_wcs_from_iso(wo)
 }
 
 /// Legacy signature (backwards-compatible with ClearNC v1): maps tool name -> pocket (`H` and `D` default to `T`).
@@ -671,6 +659,18 @@ pub fn post_mill3_with_options(
             for note in &datum_notes {
                 emit_datum_note_lines(&mut lines, false, note);
             }
+            if setup.work_offsets.len() >= crate::datum_frame::MIN_MULTI_VISE_STATIONS {
+                let okuma_list: Vec<String> = setup
+                    .work_offsets
+                    .iter()
+                    .map(|wo| okuma_wcs_from_iso(wo))
+                    .collect();
+                lines.extend(fmt_wrapped_checklist_lines(
+                    false,
+                    &format!("OKUMA MULTI-VISE WCS: {}", okuma_list.join(", ")),
+                    68,
+                ));
+            }
             emit_mill_tool_referencing_summary(&mut lines, setup, &slot_map, false);
             for hook in &machine.hooks.program_header_lines {
                 lines.push(hook.clone());
@@ -800,7 +800,7 @@ pub fn post_mill3_with_options(
         let mut skip_next_xy_rapid = false;
 
         for (mv_idx, mv) in setup.moves.iter().enumerate() {
-            if mv.op_kind != "setup_end" {
+            if mv.op_kind != "setup_end" && mv.kind != "work_offset_switch" {
                 let same = cur_step
                     .as_ref()
                     .is_some_and(|(idx, ttl, _, _, _)| *idx == mv.step_index && ttl == &mv.step_title);
@@ -1014,6 +1014,33 @@ pub fn post_mill3_with_options(
             }
 
             match mv.kind.as_str() {
+                "work_offset_switch" => {
+                    if let Some(prev_sm) = active_smoothing.take() {
+                        lines.push(prev_sm.off_cmd);
+                    }
+                    let target_wo = mv
+                        .work_offset
+                        .as_deref()
+                        .or_else(|| mv.meta["work_offset"].as_str())
+                        .unwrap_or(&work_offset);
+                    let st_idx = mv.meta["station_index"].as_u64();
+                    let st_cnt = mv.meta["station_count"].as_u64();
+                    let station_note = match (st_idx, st_cnt) {
+                        (Some(idx), Some(cnt)) => Some(format!("STATION {idx}/{cnt}")),
+                        _ => None,
+                    };
+                    let wcs_code = if is_okuma {
+                        okuma_wcs_from_iso(target_wo)
+                    } else {
+                        target_wo.to_string()
+                    };
+                    if let Some(note) = station_note {
+                        lines.push(fmt_inline_comment(is_siemens, &wcs_code, &note));
+                    } else {
+                        lines.push(wcs_code);
+                    }
+                    modal.reset();
+                }
                 "tool_change" => {
                     if let Some(prev_sm) = active_smoothing.take() {
                         lines.push(prev_sm.off_cmd);
@@ -2638,6 +2665,8 @@ mod tests {
                 title: format!("Op {setup_index} - Test"),
                 orientation: if setup_index == 2 { "-Z".into() } else { "+Z".into() },
                 work_offset: work_offset.into(),
+                work_offsets: Vec::new(),
+                station_order: None,
                 g52_shift: None,
                 datum_comments: Vec::new(),
                 soft_jaw: None,

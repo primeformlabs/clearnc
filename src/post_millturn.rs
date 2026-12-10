@@ -2244,6 +2244,8 @@ mod tests {
                 title: "Op2 Sub Mill".into(),
                 orientation: "Z".into(),
                 work_offset: "G54".into(),
+                work_offsets: Vec::new(),
+                station_order: None,
                 g52_shift: None,
                 datum_comments: Vec::new(),
                 soft_jaw: None,

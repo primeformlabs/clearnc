@@ -238,6 +238,8 @@ pub struct Move {
     pub tz: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_plane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_offset: Option<String>,
     pub dia: Option<f64>,
     pub i: Option<f64>,
     pub j: Option<f64>,
@@ -267,6 +269,10 @@ pub struct SetupMotion {
     pub title: String,
     pub orientation: String,
     pub work_offset: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_offsets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_order: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub g52_shift: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -2069,6 +2069,8 @@ fn find_forbidden_dialect_cmd(d: Mill3DialectKind, b: &ParsedBlock) -> Option<St
                 Some("G43.5".into())
             } else if b.has_g_sub(68, 2) {
                 Some("G68.2".into())
+            } else if b.has_g_sub(54, 1) {
+                Some("G54.1".into())
             } else {
                 const BAD_G: &[i64] =
                     &[54, 55, 57, 58, 59, 65, 43, 49, 52, 28, 234, 254, 255, 187];

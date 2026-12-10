@@ -60,6 +60,8 @@ fn cycle_time_estimator_computes_true_360_circle_and_helical_arc_lengths() {
             title: "Op 1".into(),
             orientation: "+Z".into(),
             work_offset: "G54".into(),
+            work_offsets: Vec::new(),
+            station_order: None,
             g52_shift: None,
             datum_comments: Vec::new(),
             soft_jaw: None,
