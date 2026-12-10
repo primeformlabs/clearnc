@@ -3463,6 +3463,7 @@ fn simulate_mill_setup(
             shift_sim_clamp_box(c, datum_shift[0], datum_shift[1]);
         }
     }
+    let initial_clamps = clamps.clone();
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
     let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>)> = Vec::new();
@@ -3522,9 +3523,32 @@ fn simulate_mill_setup(
             cur_tool = mv.tool_name.clone();
             continue;
         }
+        if mv.kind == "work_offset_switch" {
+            if sm.station_order.as_deref() == Some("by_station")
+                && (!swap_releases.is_empty()
+                    || clamps.iter().any(|c| c.released_at_segment.is_some()))
+            {
+                let boundary_seg = segments.len();
+                for c in &mut clamps {
+                    if c.released_at_segment.is_none() {
+                        c.released_at_segment = Some(boundary_seg);
+                    }
+                }
+                active_clamps.clear();
+                for ic in &initial_clamps {
+                    let mut nc = ic.clone();
+                    nc.installed_at_segment = Some(boundary_seg);
+                    nc.released_at_segment = None;
+                    active_clamps.insert(nc.name.clone());
+                    clamps.push(nc);
+                }
+                swap_cursor = 0;
+            }
+            continue;
+        }
         if matches!(
             mv.kind.as_str(),
-            "spindle" | "coolant" | "dwell" | "g69_cancel" | "work_offset_switch"
+            "spindle" | "coolant" | "dwell" | "g69_cancel"
         ) {
             continue;
         }
@@ -4175,7 +4199,7 @@ fn simulate_mill_setup(
         let mut clamp_hit = false;
         for (sxp, syp, szp) in clamp_samples {
             for c in &clamps {
-                if !active_clamps.contains(&c.name) {
+                if !active_clamps.contains(&c.name) || c.released_at_segment.is_some() {
                     continue;
                 }
                 if szp < c.z_top - 0.05 {

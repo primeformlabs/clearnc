@@ -999,7 +999,8 @@ pub fn compile_thread_mill_op_with_points(
                         retract_z,
                         clearance_z,
                         env_r,
-                        true,
+                        Some(tool),
+                        !ctx.is_multistage,
                     )
                 } else {
                     false

@@ -538,15 +538,22 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         &inst_clamps,
                         &wp_bounds,
                     );
+                    let lock_wo_label = if multi_work_offsets.len() > 1
+                        && station_order == crate::datum_frame::StationOrder::ByTool
+                    {
+                        multi_work_offsets.join(", ")
+                    } else {
+                        setup_work_offset.clone()
+                    };
                     let mut checklist = vec![format!("1. {reason}")];
                     if !inst_names.is_empty() {
                         let install_line = match grip_note {
                             Some(gn) => format!(
-                                "2. INSTALL & TIGHTEN new clamps FIRST: {} ({gn}; keeps workpiece locked on {setup_work_offset})",
+                                "2. INSTALL & TIGHTEN new clamps FIRST: {} ({gn}; keeps workpiece locked on {lock_wo_label})",
                                 inst_names.join(", ")
                             ),
                             None => format!(
-                                "2. INSTALL & TIGHTEN new clamps FIRST: {} (keeps workpiece locked on {setup_work_offset})",
+                                "2. INSTALL & TIGHTEN new clamps FIRST: {} (keeps workpiece locked on {lock_wo_label})",
                                 inst_names.join(", ")
                             ),
                         };
@@ -2982,6 +2989,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .map(|q| q.value.round() as usize);
                         let fm_bounds =
                             crate::workholding_stages::face_mill_boundary_bounds(prog, op, cut_dir);
+                        let plan_tz = q_opt(op.fields.get("_ms_plan_to_z")).unwrap_or(tz);
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
                             let eff_sx = sx + 2.0 * visual_margin_mm;
                             let eff_sy = sy + 2.0 * visual_margin_mm;
@@ -2994,7 +3002,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                     eff_sx,
                                     eff_sy,
                                     tool,
-                                    tz,
+                                    plan_tz,
                                     &layout.pass_ys,
                                     layout.ae_each,
                                     layout.x_left,
@@ -6253,6 +6261,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 retract_z,
                                 clearance_z,
                                 hole_dia * 0.5,
+                                Some(tool),
                             );
                             let prev_was_same_hole_cycle = ckind != "cycle_tap"
                                 && moves.last().is_some_and(|m| {
@@ -7403,7 +7412,20 @@ fn expand_setup_multi_vise(
                                 out.push(m);
                             }
                             for mv in moves {
-                                let m = with_wo(mv, &active_wo);
+                                let mut m = with_wo(mv, &active_wo);
+                                if m.op_kind == "clamp_swap" && active_wo != *first_wo {
+                                    if let Some(arr) = m.meta.get_mut("checklist").and_then(|v| v.as_array_mut()) {
+                                        let from_pat = format!("locked on {first_wo})");
+                                        let to_pat = format!("locked on {active_wo})");
+                                        for item in arr.iter_mut() {
+                                            if let Some(s) = item.as_str() {
+                                                if s.contains(&from_pat) {
+                                                    *item = serde_json::Value::String(s.replace(&from_pat, &to_pat));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 update_motion_tracking(
                                     &m,
                                     retract_z,
@@ -11862,6 +11884,7 @@ fn emit_orbital_countersink_op(
         retract_z,
         clearance_z,
         first_g.csk_dia * 0.5,
+        Some(tool),
     );
     let is_ccw = (cut_dir != "conventional") ^ op.transform.is_reflected();
     let arc_kind = if is_ccw { "arc_ccw" } else { "arc_cw" };
@@ -12094,6 +12117,7 @@ fn emit_helical_bore_op(
         retract_z,
         clearance_z,
         bg.bore_dia * 0.5,
+        Some(tool),
     );
 
     let is_ccw = (cut_dir != "conventional") ^ op.transform.is_reflected();

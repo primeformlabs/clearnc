@@ -11,7 +11,7 @@
 //!    `r_plane >= clearance_z` to strictly satisfy the Lean 4 `RAPID_LATERAL_BELOW_CLEARANCE`
 //!    safety invariant.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::expander::{EvalVal, ExpandedOp, ExpandedProgram, ExpandedSetup, ExpandedStep};
 use crate::geom2d::{
@@ -52,6 +52,13 @@ pub struct HoleClearanceContext {
     pub active_clamps: HashSet<String>,
     pub jaw_top_z: Option<f64>,
     pub stock_top_z: f64,
+    /// Active `rough_visual` safety margin (mm) inflated onto clamp obstacles.
+    pub visual_margin_mm: f64,
+    /// True when the setup uses automatic multi-stage workholding (`workholding.stages`).
+    pub is_multistage: bool,
+    /// Completed split `face_mill` stage plans encountered before the target op:
+    /// `(to_z, completed_stage_index, plan)` so Stage 1A holes in already-faced zones can use `G99`.
+    pub partial_face_mills: Vec<(f64, usize, crate::workholding_stages::FaceMillStagePlan)>,
 }
 
 /// Canned-cycle return plane mode chosen for a hole.
@@ -280,11 +287,18 @@ impl HoleClearanceContext {
             }
         }
 
+        let visual_margin_mm = crate::datum_frame::rough_visual_margin_mm(setup).max(0.0);
+        let is_multistage =
+            crate::workholding_stages::extract_stage_config_for_setup(setup).is_some();
+
         Self {
             obstacles,
             active_clamps,
             jaw_top_z,
             stock_top_z: initial_stock_top_z,
+            visual_margin_mm,
+            is_multistage,
+            partial_face_mills: Vec::new(),
         }
     }
 
@@ -298,20 +312,66 @@ impl HoleClearanceContext {
         target_op_idx: usize,
     ) -> Self {
         let mut ctx = Self::from_setup(prog, setup);
+        let ms_cfg = crate::workholding_stages::extract_stage_config_for_setup(setup);
+        let (eff_sx, eff_sy) = if ms_cfg.is_some() {
+            crate::workholding_stages::effective_setup_stock_xy(prog, setup)
+        } else {
+            (0.0, 0.0)
+        };
+        let cut_dir = setup
+            .safety
+            .get("cut_direction")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("climb");
         for st in &setup.steps {
             for (idx, op) in st.ops.iter().enumerate() {
                 if st.index == target_step_index && idx >= target_op_idx {
                     return ctx;
                 }
                 if op.kind == "face_mill" {
+                    let to_z = q_len(op.fields.get("to_z")).unwrap_or(0.0);
                     let is_final_stage = op
                         .fields
                         .get("_ms_emit_cad")
                         .and_then(EvalVal::as_bool)
                         .unwrap_or(true);
                     if is_final_stage {
-                        let to_z = q_len(op.fields.get("to_z")).unwrap_or(0.0);
                         ctx.on_face_mill(to_z);
+                    } else if let (Some(s_idx), Some(ref cfg)) = (
+                        op.fields
+                            .get("_ms_stage_index")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value.round() as usize),
+                        &ms_cfg,
+                    ) {
+                        let tname = op.fields.get("tool").and_then(EvalVal::as_str).unwrap_or("");
+                        if let Some(tool) = prog.tools.get(tname) {
+                            let plan_to_z =
+                                q_len(op.fields.get("_ms_plan_to_z")).unwrap_or(to_z);
+                            let bounds = crate::workholding_stages::face_mill_boundary_bounds(
+                                prog, op, cut_dir,
+                            );
+                            let layout =
+                                crate::workholding_stages::compute_face_mill_pass_layout_in_bounds(
+                                    op, tool, eff_sx, eff_sy, cut_dir, bounds,
+                                );
+                            let plan =
+                                crate::workholding_stages::plan_face_mill_stages_in_bounds(
+                                    cfg,
+                                    eff_sx,
+                                    eff_sy,
+                                    tool,
+                                    plan_to_z,
+                                    &layout.pass_ys,
+                                    layout.ae_each,
+                                    layout.x_left,
+                                    layout.x_right,
+                                    layout.is_one_way,
+                                    cut_dir,
+                                    bounds,
+                                );
+                            ctx.partial_face_mills.push((to_z, s_idx, plan));
+                        }
                     }
                 } else if op.kind == "clamp_swap" {
                     let rel = match op.fields.get("release_clamps") {
@@ -432,12 +492,52 @@ impl HoleClearanceContext {
         }
     }
 
+    /// Compute the effective remaining stock top Z along segment `p1 -> p2`, lowering from
+    /// global `stock_top_z` whenever a completed split `face_mill` stage already faced the
+    /// entire hop corridor (with radius `r_check`) down to a lower `to_z`.
+    fn effective_stock_top_z_along_segment(
+        &self,
+        p1: (f64, f64),
+        p2: (f64, f64),
+        r_check: f64,
+    ) -> f64 {
+        let mut z_top = self.stock_top_z;
+        if self.partial_face_mills.is_empty() {
+            return z_top;
+        }
+        let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+        let steps = ((seg_len / 2.0).ceil() as usize).clamp(1, 200);
+        for (fm_to_z, completed_stage, plan) in &self.partial_face_mills {
+            if *fm_to_z >= z_top - 1e-6 {
+                continue;
+            }
+            let mut all_faced = true;
+            for i in 0..=steps {
+                let t = (i as f64) / (steps as f64);
+                let x = p1.0 + (p2.0 - p1.0) * t;
+                let y = p1.1 + (p2.1 - p1.1) * t;
+                if !plan.is_point_faced_by_stage(x, y, r_check, *completed_stage) {
+                    all_faced = false;
+                    break;
+                }
+            }
+            if all_faced {
+                z_top = z_top.min(*fm_to_z);
+            }
+        }
+        z_top
+    }
+
     /// Check whether a horizontal low-plane rapid from `p1` to `p2` at height `r_plane` is
-    /// 100% unobstructed and Lean 4 compliant.
+    /// 100% unobstructed and Lean 4 compliant, accounting for full tool/shank/holder envelope
+    /// at `Z = r_plane`, active `rough_visual` margin, and Stage 1A faced-zone readiness.
     ///
-    /// When `check_all_declared_clamps` is `true` (e.g., for `G00`-linked cycles like `cycle_tap`
-    /// where `certify.rs` checks all declared setup `keep_out` boxes on `G00` moves), even
-    /// clamps released by a prior `clamp_swap` are conservatively respected.
+    /// When `check_all_declared_clamps` is `true` (single-stage `G00`-linked cycles where
+    /// `certify.rs` checks all declared setup `keep_out` boxes on `G00` moves), even clamps
+    /// released by a prior manual `clamp_swap` are conservatively respected. In multi-stage
+    /// setups (`is_multistage == true`), `certify.rs` tracks per-stage clamps, so only active
+    /// stage clamps and permanent fixtures apply.
+    #[allow(clippy::too_many_arguments)]
     pub fn is_hop_unobstructed(
         &self,
         p1: (f64, f64),
@@ -446,6 +546,7 @@ impl HoleClearanceContext {
         retract_z: f64,
         clearance_z: f64,
         tool_radius: f64,
+        tool: Option<&HashMap<String, EvalVal>>,
         check_all_declared_clamps: bool,
     ) -> bool {
         // 1. Lean 4 `RAPID_LATERAL_BELOW_CLEARANCE` invariant: lateral rapid height must be >= clearance_z.
@@ -456,8 +557,13 @@ impl HoleClearanceContext {
         if r_plane >= retract_z - 0.1 {
             return false;
         }
-        // 3. Never traverse laterally below or skimming uncut stock top.
-        if r_plane < self.stock_top_z + HOLE_HOP_Z_MARGIN_MM - 1e-6 {
+        // 3. Never traverse laterally below or skimming uncut stock top (honoring faced zones in Stage 1A).
+        let eff_stock_top_z = self.effective_stock_top_z_along_segment(
+            p1,
+            p2,
+            tool_radius.max(0.0) + HOLE_HOP_XY_MARGIN_MM,
+        );
+        if r_plane < eff_stock_top_z + HOLE_HOP_Z_MARGIN_MM - 1e-6 {
             return false;
         }
         // 4. Vise jaws rising above r_plane block low-plane hopping.
@@ -467,7 +573,6 @@ impl HoleClearanceContext {
             }
         }
 
-        let r_eff = tool_radius.max(0.0) + HOLE_HOP_XY_MARGIN_MM;
         for obs in &self.obstacles {
             if obs.is_clamp && !check_all_declared_clamps && !self.active_clamps.contains(&obs.name)
             {
@@ -476,6 +581,25 @@ impl HoleClearanceContext {
             if obs.z_top < r_plane - HOLE_HOP_Z_MARGIN_MM {
                 continue;
             }
+            let base_margin = HOLE_HOP_XY_MARGIN_MM
+                + if obs.is_clamp {
+                    self.visual_margin_mm
+                } else {
+                    0.0
+                };
+            let fallback_r = tool_radius.max(0.0) + base_margin;
+            let r_eff = if let Some(t) = tool {
+                crate::workholding_stages::effective_radial_margin(
+                    t,
+                    r_plane,
+                    obs.z_top,
+                    base_margin,
+                )
+                .unwrap_or(fallback_r)
+                .max(fallback_r)
+            } else {
+                fallback_r
+            };
             if segment_hits_obstacle(p1, p2, r_eff, obs) {
                 return false;
             }
@@ -705,6 +829,7 @@ pub fn optimize_hole_order(
 /// - Any hop obstructed by a clamp, vise jaw, raised island/boss, uncut stock, or
 ///   `r_plane < clearance_z` lifts cleanly to `retract_z` (`G98` or `G80` + `G00 Z<retract_z>`).
 /// - Single-hole ops and the end of every op retract safely to `retract_z`.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_hole_hops(
     pts: &[(f64, f64)],
     is_tap: bool,
@@ -713,11 +838,17 @@ pub fn plan_hole_hops(
     retract_z: f64,
     clearance_z: f64,
     tool_radius: f64,
+    tool: Option<&HashMap<String, EvalVal>>,
 ) -> Vec<HoleHopPlan> {
     let n = pts.len();
     if n == 0 {
         return Vec::new();
     }
+
+    // In multi-stage setups (`workholding.stages`), released earlier-stage clamps are physically
+    // removed before the next stage begins (and certify.rs tracks stage_keep_outs), so `cycle_tap`
+    // must only respect currently active clamps & permanent fixtures.
+    let check_all_declared = is_tap && !ctx.is_multistage;
 
     let hop_clear: Vec<bool> = (0..n.saturating_sub(1))
         .map(|i| {
@@ -728,7 +859,8 @@ pub fn plan_hole_hops(
                 retract_z,
                 clearance_z,
                 tool_radius,
-                is_tap,
+                tool,
+                check_all_declared,
             )
         })
         .collect();
@@ -1037,7 +1169,7 @@ mod tests {
         });
 
         let pts = vec![(-60.0, 0.0), (-30.0, 0.0), (30.0, 0.0), (60.0, 0.0)];
-        let plan = plan_hole_hops(&pts, false, &ctx, 2.0, 30.0, 2.0, 4.0);
+        let plan = plan_hole_hops(&pts, false, &ctx, 2.0, 30.0, 2.0, 4.0, None);
         assert_eq!(plan.len(), 4);
         // H0 -> H1: unobstructed -> G99
         assert_eq!(plan[0].return_mode, HoleReturnMode::LowPlaneG99);
@@ -1059,7 +1191,7 @@ mod tests {
         let ctx = HoleClearanceContext::default();
         let pts = vec![(-20.0, 0.0), (20.0, 0.0), (20.0, 20.0)];
         // r_plane = -8.0 < clearance_z = 2.0 -> MUST force G98!
-        let plan = plan_hole_hops(&pts, false, &ctx, -8.0, 30.0, 2.0, 4.0);
+        let plan = plan_hole_hops(&pts, false, &ctx, -8.0, 30.0, 2.0, 4.0, None);
         assert!(plan.iter().all(|h| h.return_mode == HoleReturnMode::HighRetractG98));
     }
 }
