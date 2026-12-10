@@ -8510,4 +8510,1391 @@ export const STUDIO_CSS = /* css */ `
 .studio-root[data-theme="light"] .viz-mc-hint {
   color: #64748b;
 }
+
+/* ============================================================================
+ * DEDICATED 5-TAB MOBILE STUDIO SHELL & FULL-SCREEN MOBILE MODALS
+ * Strictly dormant in Desktop Mode (data-ui="desktop") to keep Desktop 100%
+ * pixel-identical to v0.22.0. Every mobile layout rule is scoped under
+ * .studio-root[data-ui="mobile"].
+ * ============================================================================ */
+
+/* Hidden by default in Desktop Mode */
+.m-topbar,
+.m-code-bar,
+.m-subsheet-bar,
+.m-gcode-header,
+.m-more-panel,
+.m-tabbar,
+.m-machine-backdrop,
+.m-return-pill {
+  display: none;
+}
+
+/* Optional 1-tap action button inside toast */
+.studio-toast.has-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+  padding: 7px 8px 7px 14px;
+}
+.studio-toast-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-toast-act {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Floating "Mobile View" return pill — shown ONLY when on a narrow/touch viewport
+   and the user explicitly switched to Desktop Mode */
+.studio-root[data-ui="desktop"] .m-return-pill.visible {
+  position: fixed;
+  right: max(14px, env(safe-area-inset-right));
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 120;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.studio-root[data-ui="desktop"] .m-return-pill.visible:active {
+  transform: scale(0.97);
+}
+
+/* ===== MOBILE SHELL ROOT & STAGE ===== */
+.studio-root[data-ui="mobile"] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-app);
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Hide desktop chrome completely in Mobile Mode */
+.studio-root[data-ui="mobile"] > .toolbar,
+.studio-root[data-ui="mobile"] .panel-tabs,
+.studio-root[data-ui="mobile"] .splitter,
+.studio-root[data-ui="mobile"] .editor-tabs-bar {
+  display: none !important;
+}
+
+.studio-root[data-ui="mobile"] .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Stage visibility strictly controlled by data-mobile-tab & data-mobile-subsheet */
+.studio-root[data-ui="mobile"] .ws-sidebar,
+.studio-root[data-ui="mobile"] .workspace-panes,
+.studio-root[data-ui="mobile"] .m-more-panel,
+.studio-root[data-ui="mobile"] .pane-left,
+.studio-root[data-ui="mobile"] .pane-right {
+  display: none !important;
+}
+
+/* Tab 1: Files */
+.studio-root[data-ui="mobile"][data-mobile-tab="files"]:not([data-mobile-subsheet]) .ws-sidebar {
+  display: flex !important;
+  flex-direction: column;
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  flex: 1 1 auto;
+  height: 100% !important;
+  border-right: none !important;
+  box-shadow: none !important;
+  z-index: auto !important;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Tab 2: 3D (edge-to-edge full-screen visualizer) */
+.studio-root[data-ui="mobile"][data-mobile-tab="3d"]:not([data-mobile-subsheet]) .workspace-panes {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="3d"]:not([data-mobile-subsheet]) .pane-right {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  border: none !important;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="3d"]:not([data-mobile-subsheet]) .opt-bar {
+  display: none !important;
+}
+
+/* Tab 3: Code (full-screen editor + mobile code toolbar) */
+.studio-root[data-ui="mobile"][data-mobile-tab="code"]:not([data-mobile-subsheet]) .workspace-panes {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="code"]:not([data-mobile-subsheet]) .pane-left {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  border: none !important;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="code"]:not([data-mobile-subsheet]) .m-code-bar {
+  display: flex;
+}
+
+/* Tab 4: G-Code (full-screen G-code viewer + mobile machine header) */
+.studio-root[data-ui="mobile"][data-mobile-tab="gcode"]:not([data-mobile-subsheet]) .workspace-panes {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="gcode"]:not([data-mobile-subsheet]) .pane-right {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+}
+.studio-root[data-ui="mobile"][data-mobile-tab="gcode"]:not([data-mobile-subsheet]) .m-gcode-header {
+  display: flex;
+}
+
+/* Tab 5: More (Engineering Hub) */
+.studio-root[data-ui="mobile"][data-mobile-tab="more"]:not([data-mobile-subsheet]) .m-more-panel {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Mobile Sub-Panel Sheet (Timeline / Health / Diagnostics full-screen with Back bar) */
+.studio-root[data-ui="mobile"][data-mobile-subsheet] .workspace-panes {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+.studio-root[data-ui="mobile"][data-mobile-subsheet] .pane-right {
+  display: flex !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+}
+.studio-root[data-ui="mobile"][data-mobile-subsheet] .m-subsheet-bar {
+  display: flex;
+}
+
+/* ===== 1. COMPACT MOBILE TOP BAR ===== */
+.studio-root[data-ui="mobile"] .m-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: calc(52px + env(safe-area-inset-top));
+  padding: calc(6px + env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  z-index: 30;
+}
+.studio-root[data-ui="mobile"] .m-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.studio-root[data-ui="mobile"] .m-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-file-pill:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"] .m-flavor-dot {
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.studio-root[data-ui="mobile"] .m-dirty-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-dirty-dot.visible {
+  display: inline-block;
+}
+.studio-root[data-ui="mobile"] .m-sync-dot {
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-file-caret {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-brand-credit {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+@media (max-width: 420px) {
+  .studio-root[data-ui="mobile"] .m-brand-credit {
+    display: none !important;
+  }
+}
+
+.studio-root[data-ui="mobile"] .m-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-safety-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-safety-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-ok {
+  border-color: color-mix(in srgb, var(--green) 42%, transparent);
+  background: var(--green-bg);
+  color: var(--green);
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-ok .m-safety-dot {
+  background: var(--green);
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-error {
+  border-color: color-mix(in srgb, var(--red) 48%, transparent);
+  background: var(--red-bg);
+  color: var(--red);
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-error .m-safety-dot {
+  background: var(--red);
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-warn,
+.studio-root[data-ui="mobile"] .m-safety-pill.is-certifying,
+.studio-root[data-ui="mobile"] .m-safety-pill.is-busy {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.studio-root[data-ui="mobile"] .m-safety-pill.is-warn .m-safety-dot,
+.studio-root[data-ui="mobile"] .m-safety-pill.is-certifying .m-safety-dot,
+.studio-root[data-ui="mobile"] .m-safety-pill.is-busy .m-safety-dot {
+  background: var(--amber);
+}
+
+.studio-root[data-ui="mobile"] .m-account-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-account-btn.is-signed-in {
+  width: 34px;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--accent-bg);
+}
+.studio-root[data-ui="mobile"] .m-account-btn.is-signed-in[data-sync-state="connected"] {
+  border-color: color-mix(in srgb, var(--green) 58%, transparent);
+}
+.studio-root[data-ui="mobile"] .m-account-btn.is-guest {
+  border-color: color-mix(in srgb, var(--c-mill3) 45%, transparent);
+  color: var(--c-mill3);
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.studio-root[data-ui="mobile"] .m-compile-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-compile-btn:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"][data-compile-state="compiling"] .m-compile-icon,
+.studio-root[data-ui="mobile"][data-compile-state="pending"] .m-compile-icon {
+  animation: m-spin 0.9s linear infinite;
+  color: var(--amber);
+}
+@keyframes m-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* ===== 2. TAB 1 — FILES WORKSPACE (FULL-SCREEN TOUCH ROWS) ===== */
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-section-head {
+  min-height: 44px;
+  padding: 8px 12px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-list,
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-team-list {
+  padding: 6px 10px;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-item {
+  min-height: 48px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  gap: 8px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-item.active {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-name {
+  font-size: 13.5px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-file-meta {
+  font-size: 11px;
+}
+/* Always show row action buttons on touchscreens (no hover-only hidden controls!) */
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-item-actions {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-act-btn {
+  min-width: 32px;
+  height: 32px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-icon-btn,
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-mini-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 7px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-step-btn {
+  min-height: 42px;
+  margin: 8px 10px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-team-search {
+  height: 40px;
+  font-size: 14px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-team-sec-toggle,
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-ex-toggle-btn {
+  min-height: 36px;
+  font-size: 12.5px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-new-menu {
+  right: 0;
+  left: auto;
+  min-width: 220px;
+  max-width: calc(100vw - 24px);
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-new-menu [role="menuitem"] {
+  min-height: 42px;
+  font-size: 13.5px;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar [data-el="ws-open-folder-btn"] {
+  display: none !important;
+}
+.studio-root[data-ui="mobile"] .ws-sidebar .ws-footer {
+  padding: 12px;
+  padding-bottom: 18px;
+}
+
+/* ===== 3. TAB 3 — MOBILE CODE TOOLBAR & QUICK-SYMBOL STRIP ===== */
+.studio-root[data-ui="mobile"] .m-code-bar {
+  flex-direction: column;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-code-actions::-webkit-scrollbar {
+  display: none;
+}
+.studio-root[data-ui="mobile"] .m-code-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 34px;
+  min-width: 38px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-code-btn:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"] .m-code-btn.is-accent {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+.studio-root[data-ui="mobile"] .m-code-lock-btn.is-locked {
+  background: var(--amber-bg);
+  border-color: color-mix(in srgb, var(--amber) 48%, transparent);
+  color: var(--amber);
+}
+.studio-root[data-ui="mobile"] .m-symbol-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg-app);
+}
+.studio-root[data-ui="mobile"] .m-symbol-strip::-webkit-scrollbar {
+  display: none;
+}
+.studio-root[data-ui="mobile"] .m-sym-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 34px;
+  min-width: 38px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-sym-btn:active {
+  background: var(--accent-bg);
+  border-color: var(--border-strong);
+}
+
+/* Clean narrow-screen banners above mobile editor */
+.studio-root[data-ui="mobile"] .team-conflict-banner,
+.studio-root[data-ui="mobile"] .example-edit-bar,
+.studio-root[data-ui="mobile"] .step-summary-banner {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.studio-root[data-ui="mobile"] .example-edit-actions {
+  display: flex !important;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .example-edit-actions .btn {
+  height: 34px !important;
+  font-size: 12px !important;
+  padding: 0 12px !important;
+}
+
+/* ===== 4. TAB 4 — MOBILE G-CODE HEADER & CERTIFICATION CARD ===== */
+.studio-root[data-ui="mobile"] .m-gcode-header {
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-machine-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-machine-card:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"] .m-machine-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.studio-root[data-ui="mobile"] .m-machine-card-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.studio-root[data-ui="mobile"] .m-machine-card-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-machine-card-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-machine-caret {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.studio-root[data-ui="mobile"] .m-gcode-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.studio-root[data-ui="mobile"] .m-gcode-action-btn {
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-gcode-action-btn.is-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+.studio-root[data-ui="mobile"] .m-gcode-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.studio-root[data-ui="mobile"] .m-cert-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="lean4"],
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="wasm_gate"] {
+  border-color: color-mix(in srgb, var(--green) 42%, transparent);
+  background: var(--green-bg);
+}
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="failed"] {
+  border-color: color-mix(in srgb, var(--red) 48%, transparent);
+  background: var(--red-bg);
+}
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="certifying"] {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-bg);
+}
+.studio-root[data-ui="mobile"] .m-cert-card-icon {
+  font-size: 15px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="lean4"] .m-cert-card-icon,
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="wasm_gate"] .m-cert-card-icon {
+  color: var(--green);
+}
+.studio-root[data-ui="mobile"] .m-cert-card[data-cert-state="failed"] .m-cert-card-icon {
+  color: var(--red);
+}
+.studio-root[data-ui="mobile"] .m-cert-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.studio-root[data-ui="mobile"] .m-cert-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-cert-card-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-cert-card-arrow {
+  font-size: 18px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Keep Setup pills scrollable in mobile G-code tab; hide duplicate small Copy/Download buttons */
+.studio-root[data-ui="mobile"] .gcode-toolbar {
+  padding: 6px 10px;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .gcode-toolbar > div:last-child {
+  display: none !important;
+}
+.studio-root[data-ui="mobile"] .setup-switcher {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 6px;
+  width: 100%;
+}
+.studio-root[data-ui="mobile"] .setup-switcher::-webkit-scrollbar {
+  display: none;
+}
+.studio-root[data-ui="mobile"] .setup-pill {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.studio-root[data-ui="mobile"] .gcode-viewer {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ===== 5. TAB 5 — MOBILE ENGINEERING HUB (MORE) ===== */
+.studio-root[data-ui="mobile"] .m-more-panel {
+  background: var(--bg-app);
+}
+.studio-root[data-ui="mobile"] .m-more-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 14px max(12px, env(safe-area-inset-right)) 24px max(12px, env(safe-area-inset-left));
+}
+.studio-root[data-ui="mobile"] .m-more-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.studio-root[data-ui="mobile"] .m-more-group-title {
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.studio-root[data-ui="mobile"] .m-more-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.studio-root[data-ui="mobile"] .m-more-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  padding: 10px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-more-row:last-child {
+  border-bottom: none;
+}
+.studio-root[data-ui="mobile"] .m-more-row:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"] .m-more-row:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.studio-root[data-ui="mobile"] .m-more-row.is-danger-row .m-more-row-title,
+.studio-root[data-ui="mobile"] .m-more-row.is-danger-row .m-more-row-icon {
+  color: var(--red);
+}
+.studio-root[data-ui="mobile"] .m-more-row-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-more-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.studio-root[data-ui="mobile"] .m-more-row-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.studio-root[data-ui="mobile"] .m-more-row-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-more-row-arrow {
+  font-size: 20px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-more-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-more-control:last-child {
+  border-bottom: none;
+}
+.studio-root[data-ui="mobile"] .m-more-control-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.studio-root[data-ui="mobile"] .m-seg {
+  display: flex;
+  width: 100%;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+}
+.studio-root[data-ui="mobile"] .m-seg button {
+  flex: 1 1 0;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-seg button.active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.studio-root[data-ui="mobile"] .m-cloud-user-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.studio-root[data-ui="mobile"] .m-cloud-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-cloud-user-info {
+  flex: 1;
+  min-width: 0;
+}
+.studio-root[data-ui="mobile"] .m-cloud-user-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-cloud-user-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-root[data-ui="mobile"] .m-cloud-actions-list {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-cloud-local-note {
+  padding: 12px 14px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-more-file-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+}
+.studio-root[data-ui="mobile"] .m-more-chip-btn {
+  min-height: 40px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.studio-root[data-ui="mobile"] .m-more-chip-btn:active {
+  background: var(--bg-hover);
+}
+.studio-root[data-ui="mobile"] .m-more-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-more-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* ===== 6. MOBILE SUB-PANEL SHEET HEADER ===== */
+.studio-root[data-ui="mobile"] .m-subsheet-bar {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+.studio-root[data-ui="mobile"] .m-subsheet-back {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-subsheet-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  text-align: center;
+}
+.studio-root[data-ui="mobile"] .m-subsheet-cert-btn {
+  align-items: center;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* ===== 7. 5-TAB BOTTOM NAVIGATION BAR ===== */
+.studio-root[data-ui="mobile"] .m-tabbar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: stretch;
+  flex-shrink: 0;
+  min-height: calc(58px + env(safe-area-inset-bottom));
+  padding: 4px max(4px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  z-index: 35;
+}
+.studio-root[data-ui="mobile"] .m-tab-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 50px;
+  padding: 4px 2px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+.studio-root[data-ui="mobile"] .m-tab-btn.active {
+  color: var(--text-primary);
+}
+.studio-root[data-ui="mobile"] .m-tab-btn.active::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.studio-root[data-ui="mobile"] .m-tab-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 24px;
+  border-radius: 999px;
+}
+.studio-root[data-ui="mobile"] .m-tab-btn.active .m-tab-icon-wrap {
+  background: var(--accent-bg);
+}
+.studio-root[data-ui="mobile"] .m-tab-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+}
+.studio-root[data-ui="mobile"] .m-tab-dot {
+  display: none;
+  position: absolute;
+  top: 1px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--bg-surface);
+}
+.studio-root[data-ui="mobile"] .m-tab-dot.is-ok {
+  display: block;
+  background: var(--green);
+}
+.studio-root[data-ui="mobile"] .m-tab-dot.is-warn {
+  display: block;
+  background: var(--amber);
+}
+.studio-root[data-ui="mobile"] .m-tab-dot.is-err {
+  display: block;
+  background: var(--red);
+}
+.studio-root[data-ui="mobile"] .m-tab-badge {
+  display: none;
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  color: #fff;
+}
+.studio-root[data-ui="mobile"] .m-tab-badge.is-err {
+  display: inline-block;
+  background: var(--red);
+}
+
+/* Position toast cleanly above the 5-tab bottom bar in mobile mode */
+.studio-root[data-ui="mobile"] .studio-toast {
+  bottom: calc(68px + env(safe-area-inset-bottom));
+  max-width: calc(100vw - 24px);
+}
+
+/* ===== 8. FULL-SCREEN MOBILE MODALS & SHEETS (NO CLIPPED DIALOGS ON 375px) ===== */
+
+/* Machine Picker Sheet */
+.studio-root[data-ui="mobile"] .m-machine-backdrop.is-open {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 90dvh;
+  max-height: calc(100dvh - env(safe-area-inset-top) - 12px);
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-strong);
+  border-radius: 16px 16px 0 0;
+  overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom);
+  box-shadow: var(--shadow);
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+.studio-root[data-ui="mobile"] .m-sheet-close-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot .machine-popover {
+  display: flex !important;
+  flex-direction: column;
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot .machine-popover-list {
+  flex: 1 1 auto;
+  max-height: none !important;
+  -webkit-overflow-scrolling: touch;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot .machine-search {
+  height: 40px;
+  font-size: 14px;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot .machine-item {
+  min-height: 48px;
+  padding: 10px 12px;
+}
+.studio-root[data-ui="mobile"] .m-machine-sheet-slot .machine-popover-foot {
+  display: none !important;
+}
+
+/* Auth & Invite Gate Modal */
+.studio-root[data-ui="mobile"] .team-auth-gate.visible {
+  padding: max(12px, env(safe-area-inset-top)) 10px max(12px, env(safe-area-inset-bottom));
+  align-items: flex-end;
+}
+.studio-root[data-ui="mobile"] .team-auth-card {
+  width: 100%;
+  max-width: 100%;
+  max-height: 92dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 16px;
+  padding: 18px 16px;
+}
+.studio-root[data-ui="mobile"] .team-auth-card input,
+.studio-root[data-ui="mobile"] .team-auth-card button {
+  min-height: 42px;
+  font-size: 14px;
+}
+
+/* Cloud Modals (Create Team, Team Members & Invites, Version History) */
+.studio-root[data-ui="mobile"] .cloud-modal-backdrop {
+  padding: max(8px, env(safe-area-inset-top)) 0 0;
+  align-items: flex-end;
+}
+.studio-root[data-ui="mobile"] .cloud-modal,
+.studio-root[data-ui="mobile"] .cloud-modal.cloud-modal-sm,
+.studio-root[data-ui="mobile"] .cloud-modal.cloud-modal-wide {
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 92dvh;
+  max-height: 92dvh;
+  border-radius: 16px 16px 0 0;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.studio-root[data-ui="mobile"] .cloud-modal-body {
+  -webkit-overflow-scrolling: touch;
+}
+.studio-root[data-ui="mobile"] .cloud-modal-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.studio-root[data-ui="mobile"] .cloud-modal-foot button {
+  min-height: 40px;
+}
+.studio-root[data-ui="mobile"] .vh-body {
+  flex-direction: column;
+}
+.studio-root[data-ui="mobile"] .vh-list-pane {
+  width: 100% !important;
+  max-height: 36%;
+  border-right: none;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Studio Confirm / Tools & Setup / STEP / Orienter Modals */
+.studio-root[data-ui="mobile"] .studio-modal-backdrop {
+  padding: max(8px, env(safe-area-inset-top)) 0 0;
+  align-items: flex-end;
+}
+.studio-root[data-ui="mobile"] .studio-modal,
+.studio-root[data-ui="mobile"] .tc-modal,
+.studio-root[data-ui="mobile"] .tc-step-modal,
+.studio-root[data-ui="mobile"] .tc-step-modal.tc-step-modal-wide,
+.studio-root[data-ui="mobile"] .ori-modal {
+  width: 100% !important;
+  max-width: 100% !important;
+  max-height: 92dvh !important;
+  border-radius: 16px 16px 0 0 !important;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.studio-root[data-ui="mobile"] .tc-modal,
+.studio-root[data-ui="mobile"] .tc-step-modal,
+.studio-root[data-ui="mobile"] .ori-modal {
+  height: 92dvh;
+}
+.studio-root[data-ui="mobile"] .studio-modal-foot,
+.studio-root[data-ui="mobile"] .tc-step-modal-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.studio-root[data-ui="mobile"] .studio-modal-foot .btn {
+  min-height: 40px;
+  flex: 1 1 auto;
+}
+
+/* Certification Report Modal & Review Submit Modal */
+.studio-root[data-ui="mobile"] .cnc-cert-backdrop,
+.studio-root[data-ui="mobile"] .cnr-backdrop {
+  padding: max(8px, env(safe-area-inset-top)) 0 0 !important;
+  align-items: flex-end !important;
+}
+.studio-root[data-ui="mobile"] .cnc-cert-modal,
+.studio-root[data-ui="mobile"] .cnr-modal {
+  width: 100% !important;
+  max-width: 100% !important;
+  max-height: 92dvh !important;
+  border-radius: 16px 16px 0 0 !important;
+  padding-bottom: env(safe-area-inset-bottom);
+}
 `;

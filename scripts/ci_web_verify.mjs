@@ -165,3 +165,4 @@ checkJsSyntax();
 await verifyWasm();
 execFileSync(process.execPath, [path.join(__dirname, 'test_step_tooling.mjs')], { stdio: 'inherit' });
 execFileSync(process.execPath, [path.join(__dirname, 'test_team_client.mjs')], { stdio: 'inherit' });
+execFileSync(process.execPath, [path.join(__dirname, 'test_mobile_ui.mjs')], { stdio: 'inherit' });

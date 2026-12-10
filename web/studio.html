@@ -2,9 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ClearNC" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0a0a0b" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)" />
   <title>ClearNC Studio — Manufacturing Language Editor &amp; Viewer</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Etext%7Bfill:%230c0c0d%7D%40media (prefers-color-scheme:dark)%7Btext%7Bfill:%23ededec%7D%7D%3C/style%3E%3Ctext x='12' y='20.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif' font-weight='700' font-size='23'%3EC%3C/text%3E%3C/svg%3E" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./clearnc-icon.svg" />
+  <link rel="apple-touch-icon" href="./clearnc-icon.svg" />
   <script>
     // paint the page in the reader's theme before the studio loads, so it never flashes the other one
     (function () {
@@ -20,7 +28,9 @@
       padding: 0;
       width: 100%;
       height: 100%;
+      height: 100dvh;
       overflow: hidden;
+      overscroll-behavior: none;
       background: #0a0a0b;
     }
     html[data-theme="light"],
@@ -28,8 +38,10 @@
       background: #fbfbfa;
     }
     clearnc-studio {
-      width: 100vw;
-      height: 100vh;
+      width: 100%;
+      height: 100%;
+      height: 100dvh;
+      min-height: 0;
     }
   </style>
 </head>
