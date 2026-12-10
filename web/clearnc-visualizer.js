@@ -13,17 +13,19 @@ import {
   buildLathe3DCutawayMesh,
   buildLathe3DTailstockMesh,
   evalLatheThreadGrooveFactor,
-} from './clearnc-cad.js?v=0.22.0';
+} from './clearnc-cad.js?v=0.22.2';
 import {
   decodeStepCadMesh,
   computeStepDeviationAnalysis,
-} from './clearnc-step-preview.js?v=0.22.0';
+} from './clearnc-step-preview.js?v=0.22.2';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
   drawLatheTool3D,
-} from './clearnc-tools-viz.js?v=0.22.0';
-import { MeasureController } from './clearnc-measure.js?v=0.22.0';
+  buildMillingToolWebGLMesh,
+  buildLatheToolWebGLMesh,
+} from './clearnc-tools-viz.js?v=0.22.2';
+import { MeasureController } from './clearnc-measure.js?v=0.22.2';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -1880,6 +1882,453 @@ function buildMill5FixtureMesh(M5, theme) {
   };
 }
 
+const VIZ_MOBILE_CSS = `
+.viz-stage,
+.viz-canvas {
+  touch-action: none;
+}
+.viz-m-topbar,
+.viz-m-sheet-backdrop,
+.viz-m-sheet-hdr,
+.viz-m-extra-opts,
+.viz-m-speed-pill {
+  display: none;
+}
+
+/* ===== DEDICATED MOBILE 3D VIEWPORT LAYOUT (strictly scoped to [data-mobile="true"]) ===== */
+.viz-root[data-mobile="true"] {
+  position: relative;
+}
+
+/* Slim floating single-row top overlay strip inside the 3D stage */
+.viz-root[data-mobile="true"] .viz-m-topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 9;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  pointer-events: auto;
+}
+.viz-root[data-mobile="true"] .viz-m-topbar::-webkit-scrollbar {
+  display: none;
+}
+.viz-root[data-mobile="true"] .viz-m-topbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-topbar-group:empty {
+  display: none;
+}
+.viz-root[data-mobile="true"] .viz-m-topbar .viz-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-m-layers-btn {
+  margin-left: auto;
+  position: relative;
+  border-color: color-mix(in srgb, var(--accent, #38bdf8) 45%, var(--border-strong));
+}
+.viz-root[data-mobile="true"] .viz-m-layers-btn.has-badge::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, #38bdf8);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+/* Backdrop behind slide-up Controls & Layers sheet */
+.viz-root[data-mobile="true"][data-mobile-drawer="open"] .viz-m-sheet-backdrop {
+  display: block;
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  background: rgba(0, 0, 0, 0.46);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+/* Full .viz-topbar repurposed as a native slide-up "3D Controls & Layers" bottom sheet */
+.viz-root[data-mobile="true"] .viz-topbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 25;
+  max-height: 62%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 0 12px 16px;
+  background: var(--bg-surface, var(--bg-app));
+  border-top: 1px solid var(--border-strong);
+  border-bottom: none;
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.48);
+  transform: translateY(105%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+.viz-root[data-mobile="true"][data-mobile-drawer="open"] .viz-topbar {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.viz-root[data-mobile="true"] .viz-m-sheet-hdr {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 8px 0 8px;
+  margin: 0;
+  background: var(--bg-surface, var(--bg-app));
+  border-bottom: 1px solid var(--border);
+}
+.viz-root[data-mobile="true"] .viz-m-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  margin: 0 auto;
+}
+.viz-root[data-mobile="true"] .viz-m-sheet-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.viz-root[data-mobile="true"] .viz-m-sheet-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
+}
+.viz-root[data-mobile="true"] .viz-m-sheet-close {
+  min-width: 40px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-topbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-topbar-group:empty {
+  display: none;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-btn,
+.viz-root[data-mobile="true"] .viz-topbar .viz-select {
+  min-height: 40px;
+  height: 40px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-select {
+  max-width: none;
+  flex: 1 1 160px;
+  display: block;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-seg {
+  width: 100%;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 9px;
+}
+.viz-root[data-mobile="true"] .viz-topbar .viz-seg .viz-btn {
+  flex: 1;
+  min-height: 34px;
+  height: 34px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+.viz-root[data-mobile="true"] .viz-m-extra-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+/* Unobstructed 3D stage & compact non-colliding HUDs for 360px-390px phone widths */
+.viz-root[data-mobile="true"] .viz-stage {
+  min-height: 0;
+}
+.viz-root[data-mobile="true"] .viz-hud-bl {
+  display: none !important;
+}
+.viz-root[data-mobile="true"] .viz-hud-br {
+  bottom: 6px;
+  right: 8px;
+  left: auto;
+  max-width: calc(100% - 16px);
+  padding: 2px 7px;
+  font-size: 9.5px;
+  opacity: 0.78;
+  border-radius: 6px;
+}
+@media (max-width: 430px), (max-height: 520px) {
+  .viz-root[data-mobile="true"] .viz-hud-br {
+    display: none;
+  }
+}
+.viz-root[data-mobile="true"] .viz-hud-tl-stack {
+  top: 52px;
+  left: 8px;
+  gap: 4px;
+  max-width: min(218px, 58%);
+}
+.viz-root[data-mobile="true"] .viz-hud-tl {
+  padding: 4px 7px;
+  border-radius: 7px;
+}
+.viz-root[data-mobile="true"] .viz-hud-step {
+  font-size: 11px;
+  line-height: 1.25;
+}
+.viz-root[data-mobile="true"] .viz-hud-sub {
+  font-size: 9.5px;
+  margin-top: 1px;
+  opacity: 0.85;
+}
+.viz-root[data-mobile="true"] .viz-hud-coords {
+  font-size: 10px;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-root[data-mobile="true"] .viz-hud-gcode {
+  font-size: 9.5px;
+  padding: 2px 5px;
+  margin-top: 3px;
+}
+.viz-root[data-mobile="true"] .viz-hud-rotary {
+  font-size: 9.5px;
+  gap: 4px;
+  margin-top: 2px;
+}
+.viz-root[data-mobile="true"] .viz-cnc-modals {
+  max-width: min(236px, calc(100vw - 20px));
+}
+.viz-root[data-mobile="true"] .viz-cnc-modals-hdr {
+  padding: 4px 8px;
+  font-size: 9.5px;
+}
+.viz-root[data-mobile="true"] .viz-compare-badge {
+  font-size: 9px;
+  padding: 3px 7px;
+}
+.viz-root[data-mobile="true"] .viz-crash-pill,
+.viz-root[data-mobile="true"] .viz-gouge-pill {
+  top: 52px;
+  right: 8px;
+  font-size: 10px;
+  padding: 4px 8px;
+  max-width: 39%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-root[data-mobile="true"] .viz-gouge-pill.below-crash {
+  top: 82px;
+}
+.viz-root[data-mobile="true"] .viz-handoff-card {
+  top: 52px;
+  right: 8px;
+  max-width: min(210px, 40%);
+  font-size: 10px;
+}
+.viz-root[data-mobile="true"] .viz-handoff-card.has-crash {
+  top: 82px;
+}
+.viz-root[data-mobile="true"] .viz-step-match-wrap {
+  top: 52px;
+  right: 8px;
+  z-index: 14;
+  max-width: 44%;
+}
+.viz-root[data-mobile="true"] .viz-step-match-pill {
+  font-size: 10px;
+  padding: 4px 8px;
+}
+.viz-root[data-mobile="true"] .viz-measure-card {
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  width: auto;
+  max-width: none;
+  z-index: 11;
+}
+.viz-root[data-mobile="true"] .viz-cp-panel {
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  width: auto;
+  z-index: 12;
+}
+.viz-root[data-mobile="true"] .viz-profile-legend {
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  max-width: none;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.viz-root[data-mobile="true"] .viz-profile-legend::-webkit-scrollbar {
+  display: none;
+}
+
+/* Thumb-friendly mobile playback controls */
+.viz-root[data-mobile="true"] .viz-controls {
+  padding: 8px 10px;
+  flex-shrink: 0;
+}
+.viz-root[data-mobile="true"] .viz-ctrl-row {
+  gap: 8px;
+}
+.viz-root[data-mobile="true"] .viz-play-btn {
+  min-width: 42px;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 10px;
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
+.viz-root[data-mobile="true"] .viz-controls [data-action="next-step"] {
+  height: 36px;
+  min-width: 32px;
+  padding: 0 8px;
+  font-size: 14px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.viz-root[data-mobile="true"] .viz-step-lbl {
+  display: none;
+}
+@media (max-width: 430px) {
+  .viz-root[data-mobile="true"] .viz-controls [data-action="prev-step"],
+  .viz-root[data-mobile="true"] .viz-controls [data-action="next-step"] {
+    display: none;
+  }
+}
+.viz-root[data-mobile="true"] .viz-controls [data-el="speed"] {
+  display: none;
+}
+.viz-root[data-mobile="true"] .viz-m-speed-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  min-width: 40px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.viz-root[data-mobile="true"] .viz-scrubber-wrap {
+  height: 36px;
+  min-width: 80px;
+}
+.viz-root[data-mobile="true"] .viz-scrubber {
+  height: 36px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  touch-action: pan-x;
+}
+.viz-root[data-mobile="true"] .viz-scrubber::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+.viz-root[data-mobile="true"] .viz-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent, #38bdf8);
+  border: 2px solid var(--bg-app);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
+  margin-top: -8px;
+}
+.viz-root[data-mobile="true"] .viz-scrubber::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+.viz-root[data-mobile="true"] .viz-scrubber::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent, #38bdf8);
+  border: 2px solid var(--bg-app);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
+}
+.viz-root[data-mobile="true"] .viz-move-counter {
+  font-size: 10.5px;
+  min-width: 42px;
+  flex-shrink: 0;
+}
+`;
+
 export class ClearNCVisualizer {
   constructor(hostEl, options = {}) {
     this.hostEl = hostEl;
@@ -1974,11 +2423,25 @@ export class ClearNCVisualizer {
     this.lathePanX = 0;
     this.lathePanY = 0;
 
-    // Pointer state
+    // Pointer & multi-touch state
+    this._mobileMode = Boolean(options.mobileMode);
+    this._mobileDrawerOpen = false;
     this._dragging = false;
     this._dragMode = 'orbit';
     this._dragLastX = 0;
     this._dragLastY = 0;
+    this._touchMode = 'none';
+    this._touchStartX = 0;
+    this._touchStartY = 0;
+    this._touchLastX = 0;
+    this._touchLastY = 0;
+    this._touchStartTime = 0;
+    this._touchTotalMove = 0;
+    this._touchDragActive = false;
+    this._touchHadMulti = false;
+    this._pinchPrevDist = 0;
+    this._pinchPrevMidX = 0;
+    this._pinchPrevMidY = 0;
     this._hitCrashBoxes = [];
     this._hitGougeBoxes = [];
     this._hitDivergenceBoxes = [];
@@ -2018,6 +2481,12 @@ export class ClearNCVisualizer {
     this._glOverlayVertexCount = 0;
     this._glOverlayEdgeCount = 0;
     this._glOverlayKey = '';
+    this._glToolVbo = null;
+    this._glToolEdgeVbo = null;
+    this._glToolVertexCount = 0;
+    this._glToolEdgeCount = 0;
+    this._glToolKey = '';
+    this._partialCarveBuf = null;
 
     this._buildDom();
     this._measure = new MeasureController(this);
@@ -2029,8 +2498,17 @@ export class ClearNCVisualizer {
 
   _buildDom() {
     this.hostEl.innerHTML = `
-      <div class="viz-root">
+      <style data-el="viz-mobile-styles">${VIZ_MOBILE_CSS}</style>
+      <div class="viz-root" data-mobile="${this._mobileMode ? 'true' : 'false'}" data-mobile-drawer="closed">
+        <div class="viz-m-sheet-backdrop" data-el="viz-m-backdrop"></div>
         <div class="viz-topbar">
+          <div class="viz-m-sheet-hdr">
+            <div class="viz-m-sheet-handle" aria-hidden="true"></div>
+            <div class="viz-m-sheet-title-row">
+              <span class="viz-m-sheet-title">3D Controls &amp; Layers</span>
+              <button type="button" class="viz-m-sheet-close" data-m-act="close-drawer" aria-label="Close 3D Controls &amp; Layers">&times;</button>
+            </div>
+          </div>
           <div class="viz-topbar-group" data-el="viz-setups"></div>
           <div class="viz-topbar-group">
             <div class="viz-seg viz-source-seg" data-el="sim-source" role="group" aria-label="Simulation Source" style="display:none;">
@@ -2049,6 +2527,7 @@ export class ClearNCVisualizer {
           <div class="viz-topbar-group">
             <select class="viz-select" data-el="render-mode" aria-label="3-Axis Render Mode" title="CAD B-Rep Solid or Voxel Height-Map">
               <option value="cad" selected>CAD Solid</option>
+              <option value="voxel_standard">Voxel: Standard</option>
               <option value="voxel_high">Voxel: High</option>
               <option value="voxel_ultra">Voxel: Ultra</option>
             </select>
@@ -2079,11 +2558,31 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="diagnostics" data-el="diag-toggle-btn" style="display:none;" title="Toggle 2D/3D diagnostic pins and collision-zone overlays">Issues</button>
             <button type="button" class="viz-btn" data-toggle="autopause" title="Automatically pause playback at M00 operator checkpoints">Auto-Pause</button>
           </div>
+          <div class="viz-m-extra-opts" data-el="viz-m-extra-opts">
+            <button type="button" class="viz-btn" data-m-extra="heatmap" style="display:none;">Compare Heatmap</button>
+            <button type="button" class="viz-btn" data-m-extra="cnc-modals" style="display:none;">CNC Modals</button>
+            <button type="button" class="viz-btn" data-m-extra="prev-step">&laquo; Prev Step</button>
+            <button type="button" class="viz-btn" data-m-extra="next-step">Next Step &raquo;</button>
+          </div>
         </div>
 
         <div class="viz-stage">
           <canvas class="viz-webgl"></canvas>
           <canvas class="viz-canvas"></canvas>
+
+          <div class="viz-m-topbar" data-el="viz-m-topbar" aria-label="Mobile 3D quick controls">
+            <div class="viz-m-topbar-group" data-el="viz-m-setups"></div>
+            <div class="viz-m-topbar-group" data-el="viz-m-cams">
+              <button type="button" class="viz-btn" data-m-cam="iso" title="Isometric 3D view">ISO</button>
+              <button type="button" class="viz-btn" data-m-cam="top" title="Top-down XY view">Top</button>
+              <button type="button" class="viz-btn" data-m-cam="fit" title="Fit / reset view">Fit</button>
+            </div>
+            <button type="button" class="viz-btn" data-m-act="measure" title="Toggle interactive measure tool">Measure</button>
+            <button type="button" class="viz-btn viz-m-layers-btn" data-m-act="layers" aria-expanded="false" title="Open 3D Controls &amp; Layers">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2L2 5.5L8 9L14 5.5L8 2Z"/><path d="M2 8.5L8 12L14 8.5"/><path d="M2 11.5L8 15L14 11.5"/></svg>
+              <span>Layers</span>
+            </button>
+          </div>
 
           <div class="viz-hud-tl-stack">
             <div class="viz-hud viz-hud-tl" data-el="hud-tl">
@@ -2169,14 +2668,15 @@ export class ClearNCVisualizer {
         <div class="viz-controls">
           <div class="viz-ctrl-row">
             <button type="button" class="viz-btn viz-play-btn" data-action="play" title="Play / Pause simulation">&#9654; Play</button>
-            <button type="button" class="viz-btn" data-action="prev-step" title="Previous step">&laquo; Step</button>
-            <button type="button" class="viz-btn" data-action="next-step" title="Next step">Step &raquo;</button>
+            <button type="button" class="viz-btn" data-action="prev-step" title="Previous step">&laquo;<span class="viz-step-lbl"> Step</span></button>
+            <button type="button" class="viz-btn" data-action="next-step" title="Next step"><span class="viz-step-lbl">Step </span>&raquo;</button>
             <select class="viz-select" data-el="speed" title="Playback speed">
               <option value="0.5">0.5x</option>
               <option value="1" selected>1x</option>
               <option value="2">2x</option>
               <option value="4">4x</option>
             </select>
+            <button type="button" class="viz-btn viz-m-speed-pill" data-el="m-speed-pill" title="Tap to cycle playback speed">1x</button>
             <div class="viz-scrubber-wrap">
               <input type="range" class="viz-scrubber" data-el="scrubber" min="0" max="100" step="1" value="100" aria-label="Toolpath playback position" />
               <div class="viz-scrubber-marks" data-el="scrubber-marks"></div>
@@ -2188,6 +2688,17 @@ export class ClearNCVisualizer {
     `;
 
     const q = (s) => this.hostEl.querySelector(s);
+    this.rootEl = q('.viz-root');
+    this.mBackdropEl = q('[data-el="viz-m-backdrop"]');
+    this.mTopbarEl = q('[data-el="viz-m-topbar"]');
+    this.mSetupsEl = q('[data-el="viz-m-setups"]');
+    this.mCamsEl = q('[data-el="viz-m-cams"]');
+    this.mMeasureBtnEl = q('[data-m-act="measure"]');
+    this.mLayersBtnEl = q('[data-m-act="layers"]');
+    this.mCloseDrawerBtnEl = q('[data-m-act="close-drawer"]');
+    this.mExtraHeatmapBtnEl = q('[data-m-extra="heatmap"]');
+    this.mExtraModalsBtnEl = q('[data-m-extra="cnc-modals"]');
+    this.mSpeedPillEl = q('[data-el="m-speed-pill"]');
     this.setupsEl = q('[data-el="viz-setups"]');
     this.simSourceEl = q('[data-el="sim-source"]');
     this.camerasEl = q('[data-el="viz-cameras"]');
@@ -2199,6 +2710,8 @@ export class ClearNCVisualizer {
     this.stageEl = q('.viz-stage');
     this.glCanvas = q('.viz-webgl');
     this.canvas = q('.viz-canvas');
+    if (this.stageEl) this.stageEl.style.touchAction = 'none';
+    if (this.canvas) this.canvas.style.touchAction = 'none';
     this.ctx = this.canvas.getContext('2d');
     this.hudStepEl = q('[data-el="hud-step"]');
     this.hudSubEl = q('[data-el="hud-sub"]');
@@ -2242,6 +2755,8 @@ export class ClearNCVisualizer {
     this.scrubberMarksEl = q('[data-el="scrubber-marks"]');
     this.moveCounterEl = q('[data-el="move-counter"]');
 
+    this._syncPlayBtnLabel();
+    this._syncSpeedPill();
     this._resizeObserver = new ResizeObserver(() => this.resize());
     this._resizeObserver.observe(this.stageEl);
   }
@@ -2303,6 +2818,8 @@ export class ClearNCVisualizer {
       this._glBaseEdgeVbo = gl.createBuffer();
       this._glOverlayVbo = gl.createBuffer();
       this._glOverlayEdgeVbo = gl.createBuffer();
+      this._glToolVbo = gl.createBuffer();
+      this._glToolEdgeVbo = gl.createBuffer();
       this._glLoc = {
         aPos: gl.getAttribLocation(prog, 'aPos'),
         aNorm: gl.getAttribLocation(prog, 'aNorm'),
@@ -2341,6 +2858,54 @@ export class ClearNCVisualizer {
 
     this.speedEl.addEventListener('change', () => {
       this.speed = Number(this.speedEl.value) || 1;
+      this._syncSpeedPill();
+    });
+
+    this.mSpeedPillEl?.addEventListener('click', () => {
+      const steps = [0.5, 1, 2, 4];
+      const idx = steps.indexOf(Number(this.speed));
+      const next = steps[(idx + 1) % steps.length];
+      this.speed = next;
+      if (this.speedEl) this.speedEl.value = String(next);
+      this._syncSpeedPill();
+    });
+
+    this.mCamsEl?.querySelectorAll('[data-m-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.setCameraPreset(btn.dataset.mCam);
+      });
+    });
+
+    this.mMeasureBtnEl?.addEventListener('click', () => {
+      this._measure?.setActive(!this.showMeasure);
+    });
+
+    this.mLayersBtnEl?.addEventListener('click', () => {
+      this._setMobileDrawerOpen(!this._mobileDrawerOpen);
+    });
+
+    this.mCloseDrawerBtnEl?.addEventListener('click', () => {
+      this._setMobileDrawerOpen(false);
+    });
+
+    this.mBackdropEl?.addEventListener('click', () => {
+      this._setMobileDrawerOpen(false);
+    });
+
+    this.mExtraHeatmapBtnEl?.addEventListener('click', () => {
+      this.setCompareHeatmap(!this.showCompareHeatmap);
+    });
+
+    this.mExtraModalsBtnEl?.addEventListener('click', () => {
+      this.setCncModalsOpen(!this.showCncModals);
+    });
+
+    this.hostEl.querySelector('[data-m-extra="prev-step"]')?.addEventListener('click', () => {
+      this.stepBy(-1);
+    });
+
+    this.hostEl.querySelector('[data-m-extra="next-step"]')?.addEventListener('click', () => {
+      this.stepBy(1);
     });
 
     this.simSourceEl?.querySelectorAll('[data-sim-source]').forEach((btn) => {
@@ -2396,6 +2961,9 @@ export class ClearNCVisualizer {
       } else if (mode === 'voxel_high' && this.resolution !== 'high') {
         this.resolution = 'high';
         this.onResolutionChange('high');
+      } else if (mode === 'voxel_standard' && this.resolution !== 'standard' && this.resolution !== 'fast') {
+        this.resolution = 'standard';
+        this.onResolutionChange('standard');
       } else {
         this._updateChrome();
         this.render();
@@ -2405,6 +2973,7 @@ export class ClearNCVisualizer {
     this.orientPartBtnEl?.addEventListener('click', () => {
       const setup = this._activeSetup();
       if (setup && this.onOrientPart) {
+        if (this._mobileMode) this._setMobileDrawerOpen(false);
         this.onOrientPart(setup);
       }
     });
@@ -2520,6 +3089,9 @@ export class ClearNCVisualizer {
           btn.classList.toggle('active', this.showDatums);
         } else if (key === 'measure') {
           this._measure.setActive(!this.showMeasure);
+          if (this._mobileMode && this.showMeasure) {
+            this._setMobileDrawerOpen(false);
+          }
           return;
         } else if (key === 'profiles') {
           this.showProfiles = !this.showProfiles;
@@ -2547,6 +3119,7 @@ export class ClearNCVisualizer {
           this.autoPause = !this.autoPause;
           btn.classList.toggle('active', this.autoPause);
           this._syncCheckpointPanel();
+          this._syncMobileLayersBadge();
         }
         this.render();
       });
@@ -2901,6 +3474,286 @@ export class ClearNCVisualizer {
       }
       this.render();
     }, { passive: false });
+
+    // Native Multi-Touch Gestures on overlay canvas (1-finger orbit/pan, 2-finger pinch+pan, single tap)
+    this.canvas.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length === 0) return;
+      e.preventDefault();
+      this._dragging = false;
+      if (e.touches.length === 1) {
+        const t0 = e.touches[0];
+        this._touchMode = 'single';
+        this._touchStartX = t0.clientX;
+        this._touchStartY = t0.clientY;
+        this._touchLastX = t0.clientX;
+        this._touchLastY = t0.clientY;
+        this._touchStartTime = performance.now();
+        this._touchTotalMove = 0;
+        this._touchDragActive = false;
+        this._touchHadMulti = false;
+      } else {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        this._touchMode = 'pinch';
+        this._touchHadMulti = true;
+        this._touchDragActive = true;
+        this._camAnim = null;
+        this._hideDiagTooltip();
+        this._pinchPrevDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        this._pinchPrevMidX = (t0.clientX + t1.clientX) * 0.5;
+        this._pinchPrevMidY = (t0.clientY + t1.clientY) * 0.5;
+      }
+    }, { passive: false });
+
+    this.canvas.addEventListener('touchmove', (e) => {
+      if (!e.touches || e.touches.length === 0) return;
+      e.preventDefault();
+
+      if (e.touches.length >= 2) {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const midClientX = (t0.clientX + t1.clientX) * 0.5;
+        const midClientY = (t0.clientY + t1.clientY) * 0.5;
+
+        if (this._touchMode !== 'pinch') {
+          this._touchMode = 'pinch';
+          this._touchHadMulti = true;
+          this._touchDragActive = true;
+          this._camAnim = null;
+          this._hideDiagTooltip();
+          this._pinchPrevDist = dist;
+          this._pinchPrevMidX = midClientX;
+          this._pinchPrevMidY = midClientY;
+          return;
+        }
+
+        const rect = this.canvas.getBoundingClientRect();
+        const W = rect.width;
+        const H = rect.height;
+        const prevMx = this._pinchPrevMidX - rect.left;
+        const prevMy = this._pinchPrevMidY - rect.top;
+        const panDx = midClientX - this._pinchPrevMidX;
+        const panDy = midClientY - this._pinchPrevMidY;
+        const ratio = this._pinchPrevDist > 2 && dist > 2 ? dist / this._pinchPrevDist : 1;
+
+        this._camAnim = null;
+        const isLathe = this.simulation?.flavor === 'lathe';
+        const is2DLathe = isLathe && this.latheView !== '3d';
+        if (is2DLathe) {
+          const oldZoom = this.latheZoom;
+          const newZoom = clamp(oldZoom * ratio, 0.35, 16.0);
+          const k = newZoom / oldZoom;
+          const baseX = W * 0.52;
+          const baseY = H * 0.52;
+          this.lathePanX = this.lathePanX * k + (prevMx - baseX) * (1 - k) + panDx;
+          this.lathePanY = this.lathePanY * k + (prevMy - baseY) * (1 - k) + panDy;
+          this.latheZoom = newZoom;
+        } else {
+          const oldZoom = this.millZoom;
+          const newZoom = clamp(oldZoom * ratio, 0.35, 12.0);
+          const k = newZoom / oldZoom;
+          const baseX = W * 0.5;
+          const baseY = isLathe ? H * 0.53 : H * 0.54;
+          this.millPanX = this.millPanX * k + (prevMx - baseX) * (1 - k) + panDx;
+          this.millPanY = this.millPanY * k + (prevMy - baseY) * (1 - k) + panDy;
+          this.millZoom = newZoom;
+        }
+
+        this._pinchPrevDist = dist;
+        this._pinchPrevMidX = midClientX;
+        this._pinchPrevMidY = midClientY;
+        this.render();
+        return;
+      }
+
+      if (e.touches.length === 1 && this._touchMode === 'single') {
+        const t0 = e.touches[0];
+        const dx = t0.clientX - this._touchLastX;
+        const dy = t0.clientY - this._touchLastY;
+        this._touchLastX = t0.clientX;
+        this._touchLastY = t0.clientY;
+        this._touchTotalMove += Math.hypot(dx, dy);
+        const straightDist = Math.hypot(t0.clientX - this._touchStartX, t0.clientY - this._touchStartY);
+
+        if (!this._touchDragActive && Math.max(this._touchTotalMove, straightDist) < 3) {
+          return;
+        }
+        this._touchDragActive = true;
+        this._camAnim = null;
+        this._hideDiagTooltip();
+
+        const is2DLathe = this.simulation?.flavor === 'lathe' && this.latheView !== '3d';
+        if (is2DLathe) {
+          this.lathePanX += dx;
+          this.lathePanY += dy;
+        } else {
+          this.yaw += dx * 0.01;
+          this.pitch = clamp(this.pitch + dy * 0.01, -1.54, 1.54);
+        }
+        this.render();
+      }
+    }, { passive: false });
+
+    this.canvas.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      if (e.touches && e.touches.length === 1) {
+        // Re-anchor smoothly when transitioning from 2 fingers back to 1 finger
+        const t0 = e.touches[0];
+        this._touchMode = 'single';
+        this._touchDragActive = true;
+        this._touchLastX = t0.clientX;
+        this._touchLastY = t0.clientY;
+        return;
+      }
+      if (!e.touches || e.touches.length === 0) {
+        const wasSingle = this._touchMode === 'single' && !this._touchHadMulti;
+        const elapsed = performance.now() - this._touchStartTime;
+        const endTouch = e.changedTouches && e.changedTouches[0];
+        const straightDist = endTouch
+          ? Math.hypot(endTouch.clientX - this._touchStartX, endTouch.clientY - this._touchStartY)
+          : 0;
+        const totalMove = Math.max(this._touchTotalMove, straightDist);
+
+        this._touchMode = 'none';
+        this._touchDragActive = false;
+        this._touchHadMulti = false;
+
+        if (wasSingle && endTouch && totalMove < 10 && elapsed < 350) {
+          const rect = this.canvas.getBoundingClientRect();
+          const mx = endTouch.clientX - rect.left;
+          const my = endTouch.clientY - rect.top;
+          this._handleCanvasTouchTap(mx, my);
+        }
+      }
+    }, { passive: false });
+
+    this.canvas.addEventListener('touchcancel', () => {
+      this._touchMode = 'none';
+      this._touchDragActive = false;
+      this._touchHadMulti = false;
+    }, { passive: false });
+  }
+
+  _handleCanvasTouchTap(mx, my) {
+    if (this._mobileDrawerOpen) {
+      this._setMobileDrawerOpen(false);
+    }
+    if (this.showMeasure) {
+      this._hideDiagTooltip();
+      this._measure?.handleMouseMove(mx, my);
+      this._measure?.handleClick(mx, my, 0);
+      return;
+    }
+
+    for (const hit of this._hitCrashBoxes) {
+      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 10) + 16) {
+        this.jumpToCollision(hit.collision);
+        this.onCollisionClick(hit.collision);
+        return;
+      }
+    }
+    for (const hit of this._hitGougeBoxes) {
+      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 10) + 16) {
+        this.focusedGouge = hit.gouge;
+        this.onGougeClick(hit.gouge);
+        return;
+      }
+    }
+    for (const hit of this._hitDivergenceBoxes) {
+      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 10) + 16) {
+        this.jumpToDivergence(hit.divergence);
+        this.onDivergenceClick(hit.divergence);
+        return;
+      }
+    }
+    const diagHit = this._hitTestDiag(mx, my, 16);
+    if (diagHit) {
+      this.focusDiagnostic(diagHit.diag);
+      this.onDiagnosticClick(diagHit.diag);
+      this._showDiagTooltip(diagHit.diag, mx, my);
+      return;
+    }
+    if (this.showProfiles) {
+      const profHit = this._hitTestProfile(mx, my, 16);
+      if (profHit && profHit.profile) {
+        this.hoveredProfileName = profHit.profile.name;
+        this._syncProfileChipHover();
+        this._showProfileTooltip(profHit.profile, profHit.color, mx, my);
+        this.onProfileClick(profHit.profile);
+        this.render();
+        return;
+      }
+    }
+    if (this.hoveredDiagnostic || this.hoveredProfileName) {
+      this.hoveredProfileName = null;
+      this._syncProfileChipHover();
+      this._hideDiagTooltip();
+      this.render();
+    } else {
+      this._hideDiagTooltip();
+    }
+  }
+
+  setMobileMode(enabled) {
+    this._mobileMode = Boolean(enabled);
+    if (this.rootEl) {
+      this.rootEl.setAttribute('data-mobile', this._mobileMode ? 'true' : 'false');
+    }
+    if (!this._mobileMode) {
+      this._setMobileDrawerOpen(false);
+    }
+    this._syncPlayBtnLabel();
+    this._syncSpeedPill();
+    this._updateChrome();
+    this.resize();
+    this.render();
+  }
+
+  _setMobileDrawerOpen(open) {
+    this._mobileDrawerOpen = Boolean(open) && this._mobileMode;
+    if (this.rootEl) {
+      this.rootEl.setAttribute('data-mobile-drawer', this._mobileDrawerOpen ? 'open' : 'closed');
+    }
+    if (this.mLayersBtnEl) {
+      this.mLayersBtnEl.setAttribute('aria-expanded', String(this._mobileDrawerOpen));
+      this.mLayersBtnEl.classList.toggle('active', this._mobileDrawerOpen);
+    }
+  }
+
+  _syncPlayBtnLabel() {
+    if (!this.playBtnEl) return;
+    if (this.playing) {
+      this.playBtnEl.innerHTML = this._mobileMode ? '&#10074;&#10074;' : '&#10074;&#10074; Pause';
+      this.playBtnEl.setAttribute('aria-label', 'Pause simulation');
+      this.playBtnEl.classList.add('active');
+    } else {
+      this.playBtnEl.innerHTML = this._mobileMode ? '&#9654;' : '&#9654; Play';
+      this.playBtnEl.setAttribute('aria-label', 'Play simulation');
+      this.playBtnEl.classList.remove('active');
+    }
+  }
+
+  _syncSpeedPill() {
+    if (!this.mSpeedPillEl) return;
+    const v = Number(this.speed) || 1;
+    this.mSpeedPillEl.textContent = `${v}x`;
+  }
+
+  _syncMobileLayersBadge() {
+    if (!this.mLayersBtnEl) return;
+    const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
+    const hasSpecialLayer =
+      (hasGcodeSim && this.simSource !== 'plan') ||
+      this.showCompareHeatmap ||
+      this.showTargetCad ||
+      this.showStepDiff ||
+      this.autoPause;
+    this.mLayersBtnEl.classList.toggle('has-badge', Boolean(hasSpecialLayer));
+  }
+
+  resetView() {
+    this.setCameraPreset('fit');
   }
 
   setMeasureActive(enabled) {
@@ -2912,6 +3765,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this._syncProfilesChrome();
     this.render();
   }
@@ -2976,6 +3830,7 @@ export class ClearNCVisualizer {
     if (legUncut) legUncut.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
     if (legOver) legOver.style.display = hasDev && this.showStepDiff ? 'inline-flex' : 'none';
     this._syncLegend();
+    this._syncMobileLayersBadge();
     this._renderStepMatchHud();
   }
 
@@ -3224,6 +4079,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this.focusedCollision = null;
     if (!preservePosition) {
       this._confirmedCheckpoints.clear();
@@ -3403,6 +4259,7 @@ export class ClearNCVisualizer {
     this._glMeshKey = '';
     this._glFixtureKey = '';
     this._glBaseKey = '';
+    this._glToolKey = '';
     this._confirmedCheckpoints.clear();
     this._activeCheckpointSegIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
@@ -3459,7 +4316,7 @@ export class ClearNCVisualizer {
       } else if (preset === 'front') {
         this.yaw = 0;
         this.pitch = 0.06;
-      } else if (preset === 'side') {
+      } else if (preset === 'side' || preset === 'right') {
         this.yaw = -Math.PI * 0.5;
         this.pitch = 0.08;
       } else if (isIntegrex) {
@@ -3681,15 +4538,16 @@ export class ClearNCVisualizer {
     this.render();
   }
 
-  _hitTestDiag(mx, my) {
+  _hitTestDiag(mx, my, extraRadius = 4) {
+    const pad = Math.max(0, extraRadius - 4);
     for (let i = this._hitDiagBoxes.length - 1; i >= 0; i--) {
       const hit = this._hitDiagBoxes[i];
-      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 12) + 4) {
+      if (Math.hypot(mx - hit.x, my - hit.y) <= (hit.r || 12) + extraRadius) {
         return hit;
       }
       if (Array.isArray(hit.box) && hit.box.length === 4) {
         const [bx, by, bw, bh] = hit.box;
-        if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) {
+        if (mx >= bx - pad && mx <= bx + bw + pad && my >= by - pad && my <= by + bh + pad) {
           return hit;
         }
       }
@@ -3780,8 +4638,7 @@ export class ClearNCVisualizer {
       if (this.cpPanelEl) this.cpPanelEl.style.display = 'none';
       this.playing = true;
       this._lastTs = performance.now();
-      this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
-      this.playBtnEl.classList.add('active');
+      this._syncPlayBtnLabel();
     }
   }
 
@@ -3803,8 +4660,7 @@ export class ClearNCVisualizer {
       if (nextTotal > 0) {
         this.playing = true;
         this._lastTs = performance.now();
-        this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
-        this.playBtnEl.classList.add('active');
+        this._syncPlayBtnLabel();
       }
       this._notifyCurrentStep();
       this.render();
@@ -3839,8 +4695,7 @@ export class ClearNCVisualizer {
     if (this.playPos < total - 0.01) {
       this.playing = true;
       this._lastTs = performance.now();
-      this.playBtnEl.innerHTML = '&#10074;&#10074; Pause';
-      this.playBtnEl.classList.add('active');
+      this._syncPlayBtnLabel();
     }
     this.scrubberEl.value = String(Math.floor(this.playPos));
     this._notifyCurrentStep();
@@ -4059,8 +4914,7 @@ export class ClearNCVisualizer {
 
   pause() {
     this.playing = false;
-    this.playBtnEl.innerHTML = '&#9654; Play';
-    this.playBtnEl.classList.remove('active');
+    this._syncPlayBtnLabel();
   }
 
   stepBy(delta) {
@@ -4325,7 +5179,7 @@ export class ClearNCVisualizer {
     if (!isLathe && !isMill5 && setup?.mill) {
       const hasCad = Boolean(setup.mill.cad);
       const effMode = (this.renderMode === 'cad' && !hasCad)
-        ? (this.resolution === 'ultra' ? 'voxel_ultra' : 'voxel_high')
+        ? (this.resolution === 'ultra' ? 'voxel_ultra' : this.resolution === 'standard' || this.resolution === 'fast' ? 'voxel_standard' : 'voxel_high')
         : this.renderMode;
       this.renderModeEl.value = effMode;
     }
@@ -4381,13 +5235,41 @@ export class ClearNCVisualizer {
               : isLathe && setup?.lathe?.bin_size_mm
                 ? `${setup.lathe.bin_size_mm}mm bins · `
                 : '';
-    this.hudHintEl.textContent = this.showMeasure
-      ? (is3D
-          ? 'Measure ON · Click 2 points · Drag orbit · Right-click/Esc clear'
-          : 'Measure ON · Click 2 points (snaps OD/ID) · Drag pan · Right-click/Esc clear')
-      : (is3D
-          ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
-          : `${gridTag}Drag pan · Scroll zoom`);
+    if (this._mobileMode) {
+      this.hudHintEl.textContent = this.showMeasure
+        ? (is3D
+            ? 'Measure ON · Tap 2 points · 1-finger orbit · Pinch zoom'
+            : 'Measure ON · Tap 2 points (snaps OD/ID) · 1-finger pan · Pinch zoom')
+        : (is3D
+            ? '1-finger orbit · Pinch zoom · 2-finger pan'
+            : '1-finger pan · Pinch zoom');
+    } else {
+      this.hudHintEl.textContent = this.showMeasure
+        ? (is3D
+            ? 'Measure ON · Click 2 points · Drag orbit · Right-click/Esc clear'
+            : 'Measure ON · Click 2 points (snaps OD/ID) · Drag pan · Right-click/Esc clear')
+        : (is3D
+            ? `${glTag}${gridTag}Drag orbit · Shift+Drag pan · Scroll zoom`
+            : `${gridTag}Drag pan · Scroll zoom`);
+    }
+
+    // Sync mobile quick overlay bar (camera pills, measure toggle, layers badge, multi-setup pills)
+    if (this.mCamsEl) {
+      const mIso = this.mCamsEl.querySelector('[data-m-cam="iso"]');
+      const mTop = this.mCamsEl.querySelector('[data-m-cam="top"]');
+      if (mIso) mIso.style.display = is3D ? '' : 'none';
+      if (mTop) mTop.style.display = is3D ? '' : 'none';
+    }
+    if (this.mMeasureBtnEl) {
+      this.mMeasureBtnEl.classList.toggle('active', Boolean(this.showMeasure));
+    }
+    this._syncMobileLayersBadge();
+    if (this.mExtraModalsBtnEl) {
+      const showModalsOpt = hasGcodeSim && (isGcodeOnly || isCompare);
+      this.mExtraModalsBtnEl.style.display = showModalsOpt ? '' : 'none';
+      this.mExtraModalsBtnEl.classList.toggle('active', Boolean(this.showCncModals));
+      this.mExtraModalsBtnEl.textContent = this.showCncModals ? 'CNC Modals: ON' : 'CNC Modals';
+    }
 
     if (sim && sim.setups && sim.setups.length > 0) {
       this.setupsEl.innerHTML = sim.setups
@@ -4396,7 +5278,7 @@ export class ClearNCVisualizer {
           return `<button type="button" class="viz-btn ${active}" data-viz-setup="${idx}">Op ${s.setup_index}</button>`;
         })
         .join('');
-      this.setupsEl.querySelectorAll('[data-viz-setup]').forEach((btn) => {
+      const bindSetupSwitch = (btn) => {
         btn.addEventListener('click', () => {
           this.setupIdx = Number(btn.dataset.vizSetup);
           this._carveCacheKey = '';
@@ -4413,9 +5295,25 @@ export class ClearNCVisualizer {
           this._notifyCurrentStep();
           this.render();
         });
-      });
+      };
+      this.setupsEl.querySelectorAll('[data-viz-setup]').forEach(bindSetupSwitch);
+
+      if (this.mSetupsEl) {
+        if (sim.setups.length > 1) {
+          this.mSetupsEl.innerHTML = sim.setups
+            .map((s, idx) => {
+              const active = idx === this.setupIdx ? 'active' : '';
+              return `<button type="button" class="viz-btn ${active}" data-viz-setup="${idx}">Op ${s.setup_index}</button>`;
+            })
+            .join('');
+          this.mSetupsEl.querySelectorAll('[data-viz-setup]').forEach(bindSetupSwitch);
+        } else {
+          this.mSetupsEl.innerHTML = '';
+        }
+      }
     } else {
       this.setupsEl.innerHTML = '';
+      if (this.mSetupsEl) this.mSetupsEl.innerHTML = '';
     }
 
     const total = setup?.segments?.length || 0;
@@ -4510,6 +5408,10 @@ export class ClearNCVisualizer {
     if (this.cncModalsCaretEl) {
       this.cncModalsCaretEl.innerHTML = this.showCncModals ? '&#9662;' : '&#9656;';
     }
+    if (this.mExtraModalsBtnEl) {
+      this.mExtraModalsBtnEl.classList.toggle('active', Boolean(this.showCncModals));
+      this.mExtraModalsBtnEl.textContent = this.showCncModals ? 'CNC Modals: ON' : 'CNC Modals';
+    }
     this.render();
   }
 
@@ -4521,6 +5423,7 @@ export class ClearNCVisualizer {
     const setup = this._activeSetup();
     this._renderCompareBadge(setup);
     this._syncLegend();
+    this._syncMobileLayersBadge();
     this.render();
   }
 
@@ -4954,6 +5857,7 @@ export class ClearNCVisualizer {
       this.compareBadgeEl.style.display = 'none';
       this.compareBadgeEl.innerHTML = '';
       if (this.compareHeatmapBtnEl) this.compareHeatmapBtnEl.style.display = 'none';
+      if (this.mExtraHeatmapBtnEl) this.mExtraHeatmapBtnEl.style.display = 'none';
       return;
     }
     const sc = this._getSetupCompare(setup);
@@ -5012,6 +5916,15 @@ export class ClearNCVisualizer {
         this.compareHeatmapBtnEl.textContent = this.showCompareHeatmap ? 'Heatmap: ON' : 'Heatmap';
       } else {
         this.compareHeatmapBtnEl.style.display = 'none';
+      }
+    }
+    if (this.mExtraHeatmapBtnEl) {
+      if (hm) {
+        this.mExtraHeatmapBtnEl.style.display = '';
+        this.mExtraHeatmapBtnEl.classList.toggle('active', Boolean(this.showCompareHeatmap));
+        this.mExtraHeatmapBtnEl.textContent = this.showCompareHeatmap ? 'Compare Heatmap: ON' : 'Compare Heatmap';
+      } else {
+        this.mExtraHeatmapBtnEl.style.display = 'none';
       }
     }
     if (this.compareBarEl) {
@@ -6881,28 +7794,9 @@ export class ClearNCVisualizer {
     return cached;
   }
 
-  _getMillHeightsAt(setup, segCount) {
-    const M = setup.mill;
-    const decoded = this._getDecodedMillGrids(M);
-    const segs = setup.segments || [];
-    if (segCount <= 0) return decoded.initial;
-    if (segCount >= segs.length) return decoded.final;
-
-    const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
-    if (this._carveCacheKey === cacheKey && this._carveCacheData) {
-      return this._carveCacheData;
-    }
-
-    let baseIdx = 0;
-    let heights = new Float32Array(decoded.initial);
-    for (const snap of decoded.snapshots) {
-      if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
-        baseIdx = snap.after_segment;
-        heights = new Float32Array(snap.heights);
-      }
-    }
-
-    // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
+  _carveMillSegmentIntoHeights(heights, M, decoded, setup, s, tEnd = 1) {
+    if (!s || s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') return;
+    if (tEnd <= 1e-4) return;
     const [xMin, yMin, zMin] = M.stock_min;
     const [xMax, yMax] = M.stock_max;
     const bot = decoded.bottom;
@@ -6912,79 +7806,151 @@ export class ClearNCVisualizer {
     const dx = (xMax - xMin) / nx;
     const dy = (yMax - yMin) / ny;
 
-    for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
-      const s = segs[i];
-      if (s.kind === 'rapid' || s.kind === 'pause' || s.kind === 'tailstock_engage' || s.kind === 'tailstock_retract' || s.op_kind === 'thread' || s.kind === 'thread') continue;
-      const tInfo = setup.tools?.[s.tool_name];
-      const dia = tInfo?.dia_mm || 8;
-      const tType = tInfo?.tool_type || 'flat_end_mill';
-      const r = dia * 0.5;
-      const r2 = r * r;
-      const [sx0, sy0, sz0] = s.from;
-      const [sx1, sy1, sz1] = s.to;
-      const carveChord = (x0, y0, z0, x1, y1, z1) => {
-        const cutZ = Math.min(z0, z1);
-        const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
-        const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
-        const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
-        const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
-        const vx = x1 - x0;
-        const vy = y1 - y0;
-        const len2 = vx * vx + vy * vy;
+    const tInfo = setup.tools?.[s.tool_name];
+    const dia = tInfo?.dia_mm || 8;
+    const tType = tInfo?.tool_type || 'flat_end_mill';
+    const r = dia * 0.5;
+    const r2 = r * r;
+    const [sx0, sy0, sz0] = s.from;
+    const endPt = tEnd >= 0.999 ? s.to : evalMillSegmentPoint(s, tEnd);
+    const [sx1, sy1, sz1] = endPt;
 
-        for (let iy = iy0; iy <= iy1; iy++) {
-          const cy = yMin + (iy + 0.5) * dy;
-          const rowOff = iy * nx;
-          for (let ix = ix0; ix <= ix1; ix++) {
-            const cx = xMin + (ix + 0.5) * dx;
-            let t = 0;
-            if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
-            const px = x0 + t * vx;
-            const py = y0 + t * vy;
-            const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
-            if (d2 <= r2) {
-              const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
-              let zOff = 0;
-              if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
-                zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
-              } else if (tType === 'twist_drill') {
-                zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
-              } else if (tType === 'ball_end_mill') {
-                zOff = r - Math.sqrt(Math.max(0, r2 - d2));
-              }
-              const zAt = baseZ + zOff;
-              const idx = rowOff + ix;
-              if (zAt < heights[idx]) heights[idx] = zAt;
-              // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
-              if (bot && heights[idx] <= bot[idx] + 0.04) {
-                heights[idx] = zMin;
-              }
-              // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
-              if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
-                heights[idx] = zMin;
-              }
+    const carveChord = (x0, y0, z0, x1, y1, z1) => {
+      const cutZ = Math.min(z0, z1);
+      const ix0 = clamp(Math.floor((Math.min(x0, x1) - r - xMin) / dx), 0, nx - 1);
+      const ix1 = clamp(Math.ceil((Math.max(x0, x1) + r - xMin) / dx), 0, nx - 1);
+      const iy0 = clamp(Math.floor((Math.min(y0, y1) - r - yMin) / dy), 0, ny - 1);
+      const iy1 = clamp(Math.ceil((Math.max(y0, y1) + r - yMin) / dy), 0, ny - 1);
+      const vx = x1 - x0;
+      const vy = y1 - y0;
+      const len2 = vx * vx + vy * vy;
+
+      for (let iy = iy0; iy <= iy1; iy++) {
+        const cy = yMin + (iy + 0.5) * dy;
+        const rowOff = iy * nx;
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const cx = xMin + (ix + 0.5) * dx;
+          let t = 0;
+          if (len2 > 1e-8) t = clamp(((cx - x0) * vx + (cy - y0) * vy) / len2, 0, 1);
+          const px = x0 + t * vx;
+          const py = y0 + t * vy;
+          const d2 = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+          if (d2 <= r2) {
+            const baseZ = len2 > 1e-8 ? lerp(z0, z1, t) : cutZ;
+            let zOff = 0;
+            if (tType === 'chamfer_mill' || tType === 'spot_drill' || tType === 'countersink') {
+              zOff = Math.sqrt(d2); // 90 deg cone = 45 deg bevel
+            } else if (tType === 'twist_drill') {
+              zOff = Math.sqrt(d2) * 0.6009; // 118 deg drill point
+            } else if (tType === 'ball_end_mill') {
+              zOff = r - Math.sqrt(Math.max(0, r2 - d2));
+            }
+            const zAt = baseZ + zOff;
+            const idx = rowOff + ix;
+            if (zAt < heights[idx]) heights[idx] = zAt;
+            // Op 2 dual-surface carryover breakthrough: once top carving meets carried-over underside, drop cell to void!
+            if (bot && heights[idx] <= bot[idx] + 0.04) {
+              heights[idx] = zMin;
+            }
+            // Op 2 flipped carryover breakthrough: once Op 2 carving crosses Op 1 cavity ceiling, drop cell to void!
+            if (bt && bt[idx] > zMin + 0.01 && heights[idx] <= bt[idx] + 0.05) {
+              heights[idx] = zMin;
             }
           }
         }
-      };
+      }
+    };
 
-      const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
-      if (hasArc) {
-        const steps = Math.max(4, Math.min(24, Math.ceil(Math.abs(s.arc_sweep_rad) / (Math.PI / 16))));
-        let prev = [sx0, sy0, sz0];
-        for (let k = 1; k <= steps; k++) {
-          const cur = k === steps ? [sx1, sy1, sz1] : evalMillSegmentPoint(s, k / steps);
-          carveChord(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
-          prev = cur;
-        }
+    const hasArc = Array.isArray(s.arc_center) && typeof s.arc_sweep_rad === 'number' && Math.abs(s.arc_sweep_rad) > 1e-6;
+    if (hasArc) {
+      const steps = Math.max(4, Math.min(24, Math.ceil((Math.abs(s.arc_sweep_rad) * tEnd) / (Math.PI / 16))));
+      let prev = [sx0, sy0, sz0];
+      for (let k = 1; k <= steps; k++) {
+        const tk = (k / steps) * tEnd;
+        const cur = k === steps ? endPt : evalMillSegmentPoint(s, tk);
+        carveChord(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
+        prev = cur;
+      }
+    } else {
+      carveChord(sx0, sy0, sz0, sx1, sy1, sz1);
+    }
+  }
+
+  _getMillHeightsAt(setup, segCount, frac = 0) {
+    const M = setup.mill;
+    const decoded = this._getDecodedMillGrids(M);
+    const segs = setup.segments || [];
+    if (segCount >= segs.length) return decoded.final;
+
+    let baseHeights = null;
+    if (segCount <= 0) {
+      baseHeights = decoded.initial;
+    } else {
+      const cacheKey = `mill:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segCount}`;
+      if (this._carveCacheKey === cacheKey && this._carveCacheData) {
+        baseHeights = this._carveCacheData;
       } else {
-        carveChord(sx0, sy0, sz0, sx1, sy1, sz1);
+        let baseIdx = 0;
+        const heights = new Float32Array(decoded.initial);
+        for (const snap of decoded.snapshots) {
+          if (snap.after_segment <= segCount && snap.after_segment > baseIdx && snap.heights) {
+            baseIdx = snap.after_segment;
+            heights.set(snap.heights);
+          }
+        }
+        // Progressively sweep cutting segments from baseIdx up to segCount with tool-tip profile
+        for (let i = baseIdx; i < Math.min(segCount, segs.length); i++) {
+          this._carveMillSegmentIntoHeights(heights, M, decoded, setup, segs[i], 1);
+        }
+        this._carveCacheKey = cacheKey;
+        this._carveCacheData = heights;
+        baseHeights = heights;
       }
     }
 
-    this._carveCacheKey = cacheKey;
-    this._carveCacheData = heights;
-    return heights;
+    // Immediate sub-segment carving for the active cutting move so chip removal tracks the tool tip live!
+    if (frac > 0.02 && segCount >= 0 && segCount < segs.length) {
+      const curSeg = segs[segCount];
+      if (curSeg && curSeg.kind !== 'rapid' && curSeg.kind !== 'pause' && curSeg.kind !== 'tailstock_engage' && curSeg.kind !== 'tailstock_retract' && curSeg.op_kind !== 'thread' && curSeg.kind !== 'thread') {
+        if (!this._partialCarveBuf || this._partialCarveBuf.length !== baseHeights.length) {
+          this._partialCarveBuf = new Float32Array(baseHeights.length);
+        }
+        this._partialCarveBuf.set(baseHeights);
+        this._carveMillSegmentIntoHeights(this._partialCarveBuf, M, decoded, setup, curSeg, clamp(frac, 0, 1));
+        return this._partialCarveBuf;
+      }
+    }
+
+    return baseHeights;
+  }
+
+  _uploadGlToolMesh(toolKey, buildFn) {
+    const gl = this.gl;
+    if (!gl || !this._glToolVbo || !this._glToolEdgeVbo) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    if (!toolKey || !buildFn) {
+      this._glToolKey = '';
+      this._glToolVertexCount = 0;
+      this._glToolEdgeCount = 0;
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0 };
+    }
+    if (this._glToolKey !== toolKey) {
+      const built = buildFn();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glToolVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built ? built.triData : new Float32Array(0), gl.DYNAMIC_DRAW);
+      this._glToolVertexCount = built ? built.triCount : 0;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glToolEdgeVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, built ? built.edgeData : new Float32Array(0), gl.DYNAMIC_DRAW);
+      this._glToolEdgeCount = built ? built.edgeCount : 0;
+      this._glToolKey = toolKey;
+    }
+    return {
+      triVbo: this._glToolVertexCount > 0 ? this._glToolVbo : null,
+      triCount: this._glToolVertexCount,
+      edgeVbo: this._glToolEdgeCount > 0 ? this._glToolEdgeVbo : null,
+      edgeCount: this._glToolEdgeCount,
+    };
   }
 
   /* ===== SHARED WEBGL SOLID + CRISP CAD EDGES PASS ===== */
@@ -6995,13 +7961,18 @@ export class ClearNCVisualizer {
     fxTriVbo, fxTriCount, fxEdgeVbo, fxEdgeCount,
     baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0,
     overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0,
-    overlayAlpha = 0.24
+    overlayAlpha = 0.24,
+    tool = null
   ) {
     const gl = this.gl;
     if (!gl) return;
     const { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span } = cam;
     const partRot = cam.partRot || IDENTITY_MAT3;
     const partPivot = cam.partPivot || [0, 0, 0];
+    const toolTriVbo = tool?.triVbo || null;
+    const toolTriCount = tool?.triCount || 0;
+    const toolEdgeVbo = tool?.edgeVbo || null;
+    const toolEdgeCount = tool?.edgeCount || 0;
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -7053,12 +8024,24 @@ export class ClearNCVisualizer {
       gl.drawArrays(gl.TRIANGLES, 0, baseTriCount);
     }
 
+    // Hardware Z-buffered 3D cutting tool / holder / probe (in machine/world coordinates: uPartRot = Identity)
+    if (toolTriVbo && toolTriCount > 0) {
+      gl.uniformMatrix3fv(this._glLoc.uPartRot, false, IDENTITY_MAT3);
+      gl.uniform3f(this._glLoc.uPartPivot, 0, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, toolTriVbo);
+      gl.vertexAttribPointer(this._glLoc.aPos, 3, gl.FLOAT, false, triStride, 0);
+      gl.vertexAttribPointer(this._glLoc.aNorm, 3, gl.FLOAT, false, triStride, 3 * 4);
+      gl.vertexAttribPointer(this._glLoc.aColor, 3, gl.FLOAT, false, triStride, 6 * 4);
+      gl.drawArrays(gl.TRIANGLES, 0, toolTriCount);
+    }
+
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
-    // Crisp Dark CAD B-Rep Feature Edges in the SAME hardware depth buffer!
+    // Crisp Dark CAD B-Rep Feature Edges + Tool Flutes/Edges in the SAME hardware depth buffer!
     const hasRotatingEdges = (edgeVbo && edgeCount > 0) || (fxEdgeVbo && fxEdgeCount > 0);
     const hasBaseEdges = baseEdgeVbo && baseEdgeCount > 0;
-    if (this._glLineProg && this._glLineLoc && (hasRotatingEdges || hasBaseEdges)) {
+    const hasToolEdges = toolEdgeVbo && toolEdgeCount > 0;
+    if (this._glLineProg && this._glLineLoc && (hasRotatingEdges || hasBaseEdges || hasToolEdges)) {
       gl.disableVertexAttribArray(this._glLoc.aNorm);
       gl.useProgram(this._glLineProg);
       gl.uniform3f(this._glLineLoc.uCenter, cx, cy, cz);
@@ -7088,13 +8071,21 @@ export class ClearNCVisualizer {
         }
       }
 
-      if (hasBaseEdges) {
+      if (hasBaseEdges || hasToolEdges) {
         gl.uniformMatrix3fv(this._glLineLoc.uPartRot, false, IDENTITY_MAT3);
         gl.uniform3f(this._glLineLoc.uPartPivot, 0, 0, 0);
-        gl.bindBuffer(gl.ARRAY_BUFFER, baseEdgeVbo);
-        gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
-        gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
-        gl.drawArrays(gl.LINES, 0, baseEdgeCount);
+        if (hasBaseEdges) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, baseEdgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, baseEdgeCount);
+        }
+        if (hasToolEdges) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, toolEdgeVbo);
+          gl.vertexAttribPointer(this._glLineLoc.aPos, 3, gl.FLOAT, false, lineStride, 0);
+          gl.vertexAttribPointer(this._glLineLoc.aColor, 3, gl.FLOAT, false, lineStride, 3 * 4);
+          gl.drawArrays(gl.LINES, 0, toolEdgeCount);
+        }
       }
     }
 
@@ -7256,6 +8247,19 @@ export class ClearNCVisualizer {
     }
 
     const showLatheTs = this.showFixtures && Boolean(ts);
+    const showLatheTool = Boolean(activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause');
+    let latheGlTool = null;
+    if (showLatheTool && this.gl) {
+      const tInfo = setup.tools?.[activeSeg.tool_name];
+      const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
+      const lToolKey = `l3d:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${tip3D[0].toFixed(3)},${tip3D[2].toFixed(3)}`;
+      latheGlTool = this._uploadGlToolMesh(lToolKey, () => buildLatheToolWebGLMesh(tip3D, tInfo, activeSeg, {
+        isDark,
+        spindleDir: [1, 0, 0],
+        radialDir: [0, 0, 1],
+        tangentialDir: [0, 1, 0],
+      }));
+    }
     const ov = this._prepareTargetCadOverlay(true);
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
@@ -7264,7 +8268,8 @@ export class ClearNCVisualizer {
       showLatheTs ? this._glFixtureVbo : null, showLatheTs ? this._glFixtureVertexCount : 0,
       showLatheTs ? this._glFixtureEdgeVbo : null, showLatheTs ? this._glFixtureEdgeCount : 0,
       null, 0, null, 0,
-      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
+      ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
+      latheGlTool
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -7332,8 +8337,8 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // Animated 3D Lathe Tool (Insert + Holder / Boring Bar / Grooving-Parting Blade / Coaxial Drill)
-    if (activeSeg && activeSeg.kind !== 'tailstock_engage' && activeSeg.kind !== 'tailstock_retract' && activeSeg.kind !== 'pause') {
+    // Animated 3D Lathe Tool (2D fallback only when WebGL is unavailable; WebGL renders depth-buffered 3D tool above!)
+    if (showLatheTool && !latheGlTool?.triVbo) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
       const tip3D = [toolPos[2], 0, Math.abs(toolPos[0])];
       drawLatheTool3D(ctx, project, scale, tip3D, tInfo, activeSeg, {
@@ -7701,9 +8706,47 @@ export class ClearNCVisualizer {
       return project(mp[0], mp[1], mp[2]);
     };
 
-    const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad');
+    const hasM5Voxels = Boolean(M5.initial_voxels_b64 && M5.nx > 0 && M5.ny > 0 && M5.nz > 0);
+    const m5CadAtStepBoundary = fullCount <= 0 || fullCount >= total || (
+      Array.isArray(M5.cad?.step_meshes) &&
+      M5.cad.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
+    );
+    const m5VoxCount = (M5.nx || 0) * (M5.ny || 0) * (M5.nz || 0);
+    const useProgressiveM5MidCut =
+      this.mill5Mode === 'cad' &&
+      hasM5Voxels &&
+      !m5CadAtStepBoundary &&
+      (!this.playing || m5VoxCount <= 360000);
+    const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad' && !useProgressiveM5MidCut);
     const decoded = useMill5Cad ? null : this._getDecodedMill5Voxels(M5);
     const curVoxels = useMill5Cad ? null : this._getMill5VoxelsAt(setup, fullCount);
+
+    // Compute 5-axis / INTEGREX tool tip & orientation in machine frame upfront so WebGL renders it in the shared Z-buffer!
+    let tipMachine = null;
+    let axisMachine = null;
+    let m5ToolInfo = null;
+    let m5GlTool = null;
+    if (activeSeg && activeSeg.kind !== 'pause') {
+      m5ToolInfo = setup.tools?.[activeSeg.tool_name];
+      tipMachine = (isMachineView || isIntegrex)
+        ? transformPointMat3(partRot, partPivot, toolPos[0], toolPos[1], toolPos[2])
+        : toolPos;
+      axisMachine = toolAxis;
+      if (isIntegrex) {
+        const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
+        const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
+        axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
+      } else if (isMachineView) {
+        if (kin === 'head_table_bc') {
+          const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
+          const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
+          axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
+        } else {
+          // Physical trunnion machine: spindle axis is strictly vertical machine +Z!
+          axisMachine = [0, 0, 1];
+        }
+      }
+    }
 
     // 1. Hardware WebGL 5-Axis True 3D Boolean CAD Solid (+ Crisp Crease Edges) OR Volumetric Voxel Solid
     //    + Rotating Platter/Vise + Stationary Cradle/Bed
@@ -7780,6 +8823,15 @@ export class ClearNCVisualizer {
         this._glBaseKey = baseKey;
       }
 
+      if (tipMachine && axisMachine && activeSeg && activeSeg.kind !== 'pause') {
+        const m5TKey = `m5t:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${isMachineView ? 1 : 0}:${isIntegrex ? 1 : 0}:${activeSeg.work_plane || ''}:${tipMachine[0].toFixed(3)},${tipMachine[1].toFixed(3)},${tipMachine[2].toFixed(3)}:${axisMachine[0].toFixed(4)},${axisMachine[1].toFixed(4)},${axisMachine[2].toFixed(4)}`;
+        m5GlTool = this._uploadGlToolMesh(m5TKey, () => buildMillingToolWebGLMesh(tipMachine, axisMachine, m5ToolInfo, activeSeg, {
+          isDark,
+          showSpindleNose: isMachineView,
+          isIntegrex,
+        }));
+      }
+
       const showM5Fx = this.showFixtures;
       const showM5Base = this.showFixtures && isMachineView;
       this._drawGlScene(
@@ -7789,7 +8841,9 @@ export class ClearNCVisualizer {
         showM5Fx ? this._glFixtureVbo : null, showM5Fx ? this._glFixtureVertexCount : 0,
         showM5Fx ? this._glFixtureEdgeVbo : null, showM5Fx ? this._glFixtureEdgeCount : 0,
         showM5Base ? this._glBaseVbo : null, showM5Base ? this._glBaseVertexCount : 0,
-        showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0
+        showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0,
+        null, 0, null, 0, 0.24,
+        m5GlTool
       );
     }
 
@@ -7923,32 +8977,24 @@ export class ClearNCVisualizer {
       }
     }
 
-    // 5. Oriented 3D 5-Axis / INTEGREX B-Axis Head + Stepped Collet / Tool Holder / Turning Insert
-    //    - INTEGREX Machine View: tip & axis transformed by M_disp * Rz(-C) so upper B-head tilts in B while chuck spins in C!
-    //    - Trunnion Machine View: tip transformed by R_table, spindle/holder strictly vertical (0, 0, +1)!
-    //    - Head-Table Machine View: tip & axis transformed by Rz(-C) so spindle head tilts in B!
-    //    - Part View: workpiece fixed upright (horizontal for INTEGREX), tool orbits along toolAxis.
-    if (activeSeg && activeSeg.kind !== 'pause') {
-      const tInfo = setup.tools?.[activeSeg.tool_name];
-      const tipMachine = (isMachineView || isIntegrex)
-        ? transformPointMat3(partRot, partPivot, toolPos[0], toolPos[1], toolPos[2])
-        : toolPos;
-      let axisMachine = toolAxis;
-      if (isIntegrex) {
-        const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
-        const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
-        axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
-      } else if (isMachineView) {
-        if (kin === 'head_table_bc') {
-          const tv = transformVecMat3(partRot, toolAxis[0], toolAxis[1], toolAxis[2]);
-          const tl = Math.hypot(tv[0], tv[1], tv[2]) || 1;
-          axisMachine = [tv[0] / tl, tv[1] / tl, tv[2] / tl];
-        } else {
-          // Physical trunnion machine: spindle axis is strictly vertical machine +Z!
-          axisMachine = [0, 0, 1];
-        }
+    // 5. Oriented 3D 5-Axis / INTEGREX B-Axis Head (rendered in WebGL Z-buffer above; 2D fallback + subtle tilt guide here)
+    if (tipMachine && axisMachine && activeSeg && activeSeg.kind !== 'pause') {
+      if (!m5GlTool?.triVbo) {
+        this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, m5ToolInfo, activeSeg, isDark, isMachineView, isIntegrex, scale);
+      } else if (Math.abs(axisMachine[2]) < 0.995) {
+        // Subtle dashed tilted tool-axis guide in 5-axis mode
+        const pTip = project(tipMachine[0], tipMachine[1], tipMachine[2]);
+        const pTop = project(tipMachine[0] + 85 * axisMachine[0], tipMachine[1] + 85 * axisMachine[1], tipMachine[2] + 85 * axisMachine[2]);
+        ctx.save();
+        ctx.strokeStyle = isDark ? 'rgba(56, 189, 248, 0.34)' : 'rgba(2, 132, 199, 0.32)';
+        ctx.lineWidth = 1.05;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pTip[0], pTip[1]);
+        ctx.lineTo(pTop[0], pTop[1]);
+        ctx.stroke();
+        ctx.restore();
       }
-      this._drawOrientedTool5Axis(ctx, project, tipMachine, axisMachine, tInfo, activeSeg, isDark, isMachineView, isIntegrex, scale);
     }
 
     // 6. Pulsing Red 3D Crash Markers (rotates with workpiece!)
@@ -8155,19 +9201,54 @@ export class ClearNCVisualizer {
       !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
+    const hasMillGrid = Boolean(M.initial_z_b64 && M.nx > 0 && M.ny > 0);
     const hasVolumetricMesh = Boolean(
       M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
     );
+    const atStartOrEnd = (fullCount <= 0 && frac <= 0.02) || fullCount >= total;
+    const atCadEventBoundary = atStartOrEnd || (
+      frac <= 0.02 &&
+      Array.isArray(M.cad?.events) &&
+      M.cad.events.some((e) => (e.at_segment ?? -1) === fullCount)
+    );
+    const atVolStepBoundary = atStartOrEnd || (
+      frac <= 0.02 &&
+      Array.isArray(M.volumetric_mesh?.step_meshes) &&
+      M.volumetric_mesh.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
+    );
+    // In CAD Solid mode, automatically switch to live per-move height-map carving whenever
+    // playing or stopped MID-OPERATION so immediate 3D material removal is always visible,
+    // snapping right back to crisp exact B-Rep CAD Solid at start, end, and step boundaries!
     const useVolumetric3D =
-      useWebGL && hasVolumetricMesh && Number(setup.setup_index || 1) >= 2 && !activeMillDiff && !activeCompareHeatmap;
+      useWebGL &&
+      hasVolumetricMesh &&
+      Number(setup.setup_index || 1) >= 2 &&
+      this.renderMode === 'cad' &&
+      (!hasMillGrid || atVolStepBoundary) &&
+      !activeMillDiff &&
+      !activeCompareHeatmap;
     const useCadSolid =
-      useWebGL && !useVolumetric3D && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff && !activeCompareHeatmap;
+      useWebGL &&
+      !useVolumetric3D &&
+      this.renderMode === 'cad' &&
+      Boolean(M.cad) &&
+      (!hasMillGrid || atCadEventBoundary) &&
+      !activeMillDiff &&
+      !activeCompareHeatmap;
+    const fracBucket = (frac > 0.02 && fullCount < total) ? Math.min(10, Math.round(frac * 10)) : 0;
     const heights =
       useVolumetric3D || useCadSolid
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
-          : this._getMillHeightsAt(setup, fullCount);
+          : this._getMillHeightsAt(setup, fullCount, fracBucket / 10);
+
+    const showMillTool = Boolean(
+      activeSeg &&
+      activeSeg.kind !== 'pause' &&
+      (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)
+    );
+    let millGlTool = null;
 
     // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
     if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
@@ -8208,7 +9289,7 @@ export class ClearNCVisualizer {
             ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
             : 'nodiff';
         const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
-        const segTag = activeCompareHeatmap ? 'final' : String(fullCount);
+        const segTag = activeCompareHeatmap ? 'final' : `${fullCount}:${fracBucket}`;
         const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segTag}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
           const built = buildSolidHeightMesh(
@@ -8264,6 +9345,16 @@ export class ClearNCVisualizer {
         this._glFixtureKey = fixtureKey;
       }
 
+      if (showMillTool) {
+        const tInfo = setup.tools?.[activeSeg.tool_name];
+        const m3TKey = `m3t:${this.theme}:${activeSeg.tool_name || ''}:${activeSeg.kind || ''}:${activeSeg.collision ? 1 : 0}:${toolPos[0].toFixed(3)},${toolPos[1].toFixed(3)},${toolPos[2].toFixed(3)}`;
+        millGlTool = this._uploadGlToolMesh(m3TKey, () => buildMillingToolWebGLMesh(toolPos, [0, 0, 1], tInfo, activeSeg, {
+          isDark,
+          showSpindleNose: false,
+          isIntegrex: false,
+        }));
+      }
+
       const ov = this._prepareTargetCadOverlay(false);
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
@@ -8272,7 +9363,8 @@ export class ClearNCVisualizer {
         this.showFixtures ? this._glFixtureVbo : null, this.showFixtures ? this._glFixtureVertexCount : 0,
         this.showFixtures ? this._glFixtureEdgeVbo : null, this.showFixtures ? this._glFixtureEdgeCount : 0,
         null, 0, null, 0,
-        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha
+        ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
+        millGlTool
       );
     } else if (heights) {
       // Graceful 2D Canvas fallback if WebGL is unavailable
@@ -8461,8 +9553,9 @@ export class ClearNCVisualizer {
     }
     ctx.restore();
 
-    // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe (hidden during M00/#3006 operator pause)
-    if (activeSeg && activeSeg.kind !== 'pause' && (this.showToolpaths || this.playing || activeSeg.collision || activeSeg.kind === 'probe' || fullCount < total)) {
+    // 6. Animated Shape-Accurate 3D Cutting Tool OR 3D Ruby-Tip Touch Probe
+    //    (WebGL renders the depth-buffered 3D tool above; keep 2D draw only as non-WebGL fallback!)
+    if (showMillTool && !millGlTool?.triVbo) {
       const tInfo = setup.tools?.[activeSeg.tool_name];
       drawMillingTool3D(ctx, project, toolPos, [0, 0, 1], tInfo, activeSeg, {
         scale,
@@ -10477,12 +11570,12 @@ export class ClearNCVisualizer {
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
   }
 
-  _hitTestProfile(mx, my) {
+  _hitTestProfile(mx, my, maxDist = 7.5) {
     if (!this.showProfiles || !Array.isArray(this._hitProfilePolys) || this._hitProfilePolys.length === 0) {
       return null;
     }
     let best = null;
-    let bestDist = 7.5;
+    let bestDist = maxDist;
     for (let i = this._hitProfilePolys.length - 1; i >= 0; i--) {
       const entry = this._hitProfilePolys[i];
       const pts = entry.pts;

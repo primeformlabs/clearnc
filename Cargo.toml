@@ -1,6 +1,6 @@
 [package]
 name = "clearnc"
-version = "0.22.0"
+version = "0.22.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/primeformlabs/clearnc"

@@ -1,0 +1,20 @@
+{
+  "name": "ClearNC Studio",
+  "short_name": "ClearNC",
+  "description": "ClearNC Manufacturing Language Editor, 3D CNC Simulator & Verified G-Code Post-Processor",
+  "start_url": "./studio.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0a0a0b",
+  "theme_color": "#0a0a0b",
+  "categories": ["productivity", "developer", "utilities"],
+  "icons": [
+    {
+      "src": "./clearnc-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
