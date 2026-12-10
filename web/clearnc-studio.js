@@ -2979,6 +2979,9 @@ export class ClearNCStudioElement extends HTMLElement {
     if (this.probeToggleEl) {
       this.probeToggleEl.style.display = (flavor === 'lathe' || flavor === 'mill_5axis' || flavor === 'mill_turn') ? 'none' : '';
     }
+    if (this.optStopBtnEl) {
+      this.optStopBtnEl.style.display = (flavor === 'lathe' || flavor === 'mill_5axis' || flavor === 'mill_turn') ? 'none' : '';
+    }
 
     this.viewerTitleEl.textContent = name;
     const tags = [];

@@ -10159,7 +10159,9 @@ fn validate_mill3(
                             });
                             if let Some(sh) = stock_h_opt.filter(|&h| h > 0.5) {
                                 let stock_bot_z = -sh;
-                                if worst_tip_z < stock_bot_z - 1e-6 {
+                                // Require breakthrough > 0.05mm so flush-bottom trig overhangs
+                                // (e.g. 0.004mm rounding on 118° cone) don't emit a bogus "by 0.00mm" warning.
+                                if worst_tip_z < stock_bot_z - 0.05 {
                                     let protrude = stock_bot_z - worst_tip_z;
                                     report.add_warning(
                                         "CNC-M04",
