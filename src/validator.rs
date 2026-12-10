@@ -188,12 +188,12 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "pocket" => Some(&[
             "tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "step_over", "strategy", "micro_lift", "max_engagement", "chip_thinning",
+            "step_down", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "rest_pocket" => Some(&[
-            "tool", "from_tool", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
+            "tool", "from_tool", "prev_tool", "prev_tool_dia", "boundary", "contour", "islands", "z_top", "z_bottom", "depth",
             "step_down", "step_over", "entry", "leave_wall", "leave_floor",
             "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
@@ -204,7 +204,8 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
         ]),
         "profile_inside" => Some(&[
-            "tool", "contour", "path", "z_top", "z_bottom", "depth", "step_down",
+            "tool", "contour", "path", "from_tool", "prev_tool", "prev_tool_dia",
+            "z_top", "z_bottom", "depth", "step_down", "step_over",
             "leave_wall", "leave_floor", "lead_in", "lead_out", "finish_allowance",
             "entry", "helix_ramp",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
@@ -3462,6 +3463,7 @@ fn validate_common_op(
         ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
         ("micro_lift", &[Dimension::Length][..], SignRule::NonNeg),
         ("max_engagement", &[Dimension::Angle, Dimension::Percent][..], SignRule::Positive),
+        ("prev_tool_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
     ] {
         if let Some(v) = op.fields.get(k) {
             check_qty_unit_and_sign(v, allowed, sign, &format!("{}.{k}", op.kind), Some(op.span), Some(s_title), Some(st_title), report);
@@ -3480,6 +3482,22 @@ fn validate_common_op(
                 Some(s_title),
                 Some(st_title),
                 Some("Set strategy to 'auto', 'concentric', 'trochoidal', 'adaptive', or 'hem'."),
+            );
+        }
+    }
+    if let Some(ov) = op.fields.get("open_sides") {
+        if let Err(bad) = crate::adaptive_mill::parse_open_sides(Some(ov)) {
+            report.add_error(
+                "CNC-U12",
+                "invalid_open_sides",
+                format!(
+                    "Operation '{}' has invalid open_sides value '{bad}'. Expected 'auto', 'none', or a list of stock sides from [\"+x\", \"-x\", \"+y\", \"-y\"].",
+                    op.kind
+                ),
+                Some(op.span),
+                Some(s_title),
+                Some(st_title),
+                Some("Use `open_sides: auto` or explicit sides such as `open_sides: [\"+x\"]` or `open_sides: [\"+x\", \"+y\"]`."),
             );
         }
     }
@@ -3598,17 +3616,19 @@ fn validate_common_op(
             }
         }
     }
-    if let Some(ft) = op.fields.get("from_tool").and_then(EvalVal::as_str) {
-        if !prog.tools.contains_key(ft) {
-            report.add_error(
-                "CNC-U10",
-                "unknown_tool",
-                format!("Operation '{}' references unknown from_tool '{ft}'.", op.kind),
-                Some(op.span),
-                Some(s_title),
-                Some(st_title),
-                None,
-            );
+    for tk in ["from_tool", "prev_tool"] {
+        if let Some(ft) = op.fields.get(tk).and_then(EvalVal::as_str) {
+            if !prog.tools.contains_key(ft) {
+                report.add_error(
+                    "CNC-U10",
+                    "unknown_tool",
+                    format!("Operation '{}' references unknown {tk} '{ft}'.", op.kind),
+                    Some(op.span),
+                    Some(s_title),
+                    Some(st_title),
+                    None,
+                );
+            }
         }
     }
     if let Some(av) = op.fields.get("at") {
@@ -9761,7 +9781,12 @@ fn validate_mill3(
                         .and_then(EvalVal::as_str)
                         .unwrap_or("");
                     let cur_tdia_opt = q_val(tool.get("dia"), &[Dimension::Length, Dimension::Diameter]);
-                    if op.kind == "rest_pocket" && !op.fields.contains_key("from_tool") && !bname.is_empty() {
+                    if op.kind == "rest_pocket"
+                        && !op.fields.contains_key("from_tool")
+                        && !op.fields.contains_key("prev_tool")
+                        && !op.fields.contains_key("prev_tool_dia")
+                        && !bname.is_empty()
+                    {
                         let cur_d = cur_tdia_opt.unwrap_or(0.0);
                         let has_prior_larger = roughed_boundaries
                             .get(bname)
@@ -9771,12 +9796,12 @@ fn validate_mill3(
                                 "CNC-M10",
                                 "rest_pocket_missing_from_tool",
                                 format!(
-                                    "Operation 'rest_pocket' on '{bname}' omits 'from_tool' and has no preceding larger roughing tool on '{bname}' in this setup."
+                                    "Operation 'rest_pocket' on '{bname}' omits 'from_tool' / 'prev_tool_dia' and has no preceding larger roughing tool on '{bname}' in this setup."
                                 ),
                                 Some(op.span),
                                 Some(s_title),
                                 Some(st_title),
-                                Some("Specify `from_tool: <rougher>` explicitly or rough the boundary with a larger cutter first."),
+                                Some("Specify `from_tool: <rougher>`, `prev_tool: <rougher>`, or `prev_tool_dia: <dia>` explicitly, or rough the boundary with a larger cutter first."),
                             );
                         }
                     }
@@ -9784,17 +9809,52 @@ fn validate_mill3(
                         prog.contours.get(bname),
                         cur_tdia_opt,
                     ) {
-                        if let Some(min_span) = contour_min_span_mm(cont) {
-                            if tdia >= min_span - 1e-6 {
-                                report.add_error(
-                                    "CNC-M10",
-                                    "mill_pocket_tool_fit",
-                                    format!("Cutter '{tool_name}' (Ø{tdia}mm) does not fit inside pocket '{bname}' (min width {min_span}mm)."),
-                                    Some(op.span),
-                                    Some(s_title),
-                                    Some(st_title),
-                                    None,
-                                );
+                        let open_edges = if op.kind == "pocket" {
+                            let lw = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                            crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, None)
+                                .map(|st| crate::adaptive_mill::resolve_open_pocket_edges(op, cont, &op.transform, st, tdia, lw))
+                                .unwrap_or_default()
+                        } else {
+                            crate::adaptive_mill::OpenEdges::default()
+                        };
+                        if !open_edges.any() {
+                            if let Some(min_span) = contour_min_span_mm(cont) {
+                                if tdia >= min_span - 1e-6 {
+                                    report.add_error(
+                                        "CNC-M10",
+                                        "mill_pocket_tool_fit",
+                                        format!("Cutter '{tool_name}' (Ø{tdia}mm) does not fit inside pocket '{bname}' (min width {min_span}mm)."),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        None,
+                                    );
+                                }
+                            }
+                        } else if let Some(poly) = contour_to_polygon(cont) {
+                            let wpts: Vec<(f64, f64)> = poly.into_iter().map(|(x, y)| op.transform.apply_xy(x, y)).collect();
+                            if let Some((bx0, bx1, by0, by1)) = polygon_bounds(&wpts) {
+                                let closed_x_span = (!open_edges.neg_x && !open_edges.pos_x).then_some(bx1 - bx0);
+                                let closed_y_span = (!open_edges.neg_y && !open_edges.pos_y).then_some(by1 - by0);
+                                let closed_min = match (closed_x_span, closed_y_span) {
+                                    (Some(a), Some(b)) => Some(a.min(b)),
+                                    (Some(a), None) => Some(a),
+                                    (None, Some(b)) => Some(b),
+                                    (None, None) => None,
+                                };
+                                if let Some(min_span) = closed_min {
+                                    if tdia >= min_span - 1e-6 {
+                                        report.add_error(
+                                            "CNC-M10",
+                                            "mill_pocket_tool_fit",
+                                            format!("Cutter '{tool_name}' (Ø{tdia}mm) does not fit between closed walls of open pocket '{bname}' (closed span {min_span}mm)."),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            None,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

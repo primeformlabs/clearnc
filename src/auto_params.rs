@@ -279,7 +279,11 @@ pub fn apply_milling_auto_params(
                             tokens.push(format!("ZB{}", fmt_trim(prior.z_bottom)));
                         }
                         if kind == "rest_pocket" && wants_auto_secondary {
-                            if !op.fields.contains_key("from_tool") && !prior.tool_name.is_empty() {
+                            if !op.fields.contains_key("from_tool")
+                                && !op.fields.contains_key("prev_tool")
+                                && !op.fields.contains_key("prev_tool_dia")
+                                && !prior.tool_name.is_empty()
+                            {
                                 op.fields.insert(
                                     "from_tool".into(),
                                     EvalVal::Ident(prior.tool_name.clone()),
