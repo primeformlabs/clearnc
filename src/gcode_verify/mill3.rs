@@ -345,17 +345,21 @@ fn replay_and_verify_mill_setup(
         .unwrap_or((0.0, 0.0));
 
     // Half the stock's extent along this setup's own X/Y (a side setup sees a different face).
-    let setup_rot = crate::motion::resolve_setup_orientations(&prog.setups)
-        .get(setup_idx.saturating_sub(1))
-        .map_or(crate::motion::MAT3I_IDENTITY, |o| o.rot);
-    let stock_half_xy: Option<(f64, f64)> = match prog.stock.get("size") {
-        Some(EvalVal::Tuple(t)) if t.len() == 3 => {
-            let d = |i: usize| t[i].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let (lx, ly, _) = crate::motion::setup_local_extents(setup_rot, (d(0), d(1), d(2)));
-            Some((lx / 2.0, ly / 2.0))
-        }
-        _ => None,
-    };
+    let stock_half_xy: Option<(f64, f64)> = exp_setup
+        .and_then(|s| crate::motion::setup_stock_dims(prog, s, None))
+        .map(|(lx, ly, _)| (lx / 2.0, ly / 2.0))
+        .or_else(|| match prog.stock.get("size") {
+            Some(EvalVal::Tuple(t)) if t.len() == 3 => {
+                let d = |i: usize| t[i].as_qty().map(|q| q.value).unwrap_or(100.0);
+                let setup_rot = crate::motion::resolve_setup_orientations(&prog.setups)
+                    .into_iter()
+                    .find(|o| o.setup_index == setup_idx)
+                    .map_or(crate::motion::MAT3I_IDENTITY, |o| o.rot);
+                let (lx, ly, _) = crate::motion::setup_local_extents(setup_rot, (d(0), d(1), d(2)));
+                Some((lx / 2.0, ly / 2.0))
+            }
+            _ => None,
+        });
 
     let mut saw_o = false;
     let mut saw_siemens_header = false;
@@ -1726,7 +1730,9 @@ fn replay_and_verify_mill_setup(
                     let step_u = cur_step_title.to_ascii_uppercase();
                     let is_non_swap_pause = reason_u.contains("PRE-CUT SETUP")
                         || reason_u.contains("LOCATE")
-                        || reason_u.contains("RECLAMP");
+                        || reason_u.contains("RECLAMP")
+                        || reason_u.contains("SIDE-FACE")
+                        || reason_u.contains("RE-ORIENT");
                     let is_clamp_swap = reason_u.contains("CLAMP SWAP")
                         || step_u.contains("CLAMP SWAP")
                         || (!is_non_swap_pause
