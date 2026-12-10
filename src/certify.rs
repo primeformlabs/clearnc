@@ -841,6 +841,7 @@ fn build_lathe_envelope(exp: &ExpandedProgram, machine: Option<&MachineProfile>)
 }
 
 fn build_mill3_envelope(
+    exp: &ExpandedProgram,
     setup_opt: Option<&ExpandedSetup>,
     machine: Option<&MachineProfile>,
 ) -> Mill3Envelope {
@@ -869,6 +870,9 @@ fn build_mill3_envelope(
         if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
             clearance_z = cz;
         }
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(exp, setup);
+        let shift_x_um = mm_to_um(datum_frame.shift_x);
+        let shift_y_um = mm_to_um(datum_frame.shift_y);
         if let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) {
             for st in &cfg.stages {
                 let boxes: Vec<KeepOutBoxUm> = st
@@ -876,10 +880,10 @@ fn build_mill3_envelope(
                     .iter()
                     .map(|c| KeepOutBoxUm {
                         name: c.name.clone(),
-                        x_min: mm_to_um(c.x_min),
-                        x_max: mm_to_um(c.x_max),
-                        y_min: mm_to_um(c.y_min),
-                        y_max: mm_to_um(c.y_max),
+                        x_min: mm_to_um(c.x_min) + shift_x_um,
+                        x_max: mm_to_um(c.x_max) + shift_x_um,
+                        y_min: mm_to_um(c.y_min) + shift_y_um,
+                        y_max: mm_to_um(c.y_max) + shift_y_um,
                         z_min: 0,
                         z_max: mm_to_um(c.z_top),
                     })
@@ -891,6 +895,14 @@ fn build_mill3_envelope(
             }
         } else {
             keep_outs = extract_keep_outs(setup);
+            if shift_x_um != 0 || shift_y_um != 0 {
+                for ko in &mut keep_outs {
+                    ko.x_min += shift_x_um;
+                    ko.x_max += shift_x_um;
+                    ko.y_min += shift_y_um;
+                    ko.y_max += shift_y_um;
+                }
+            }
         }
     }
     Mill3Envelope {
@@ -5133,7 +5145,7 @@ pub fn certify_program(req: &CertifyRequest, exec_opts: &CertifyExecOptions) -> 
                 ("lathe", args, sum, wr)
             }
             "mill_3axis" => {
-                let env = build_mill3_envelope(exp_setup, machine_opt.as_ref());
+                let env = build_mill3_envelope(&exp, exp_setup, machine_opt.as_ref());
                 let args = env.to_cli_args();
                 let sum = env.summary();
                 let wr = if lean_bin.is_none() {

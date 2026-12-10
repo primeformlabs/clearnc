@@ -116,6 +116,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
 const DATUM_ALLOWED_KEYS: &[&str] = &[
     "work_offset", "xy_from_datum", "part_thickness", "x_zero", "y_zero", "z_zero",
     "z0", "z_shift", "c_zero", "origin", "shift", "g52_shift", "notes", "instructions", "anchor",
+    "corner", "pickup", "visual_margin",
 ];
 
 const SAFETY_ALLOWED_KEYS: &[&str] = &[
@@ -3032,6 +3033,9 @@ fn validate_blocks_and_tools(
         }
         if let Some(pt) = setup.datum.get("part_thickness") {
             check_qty_unit_and_sign(pt, &[Dimension::Length], SignRule::Positive, "datum.part_thickness", Some(setup.span), Some(s_title), None, report);
+        }
+        if let Some(vm) = setup.datum.get("visual_margin") {
+            check_qty_unit_and_sign(vm, &[Dimension::Length], SignRule::Positive, "datum.visual_margin", Some(setup.span), Some(s_title), None, report);
         }
 
         for (k, allowed, sign) in [
@@ -7541,7 +7545,8 @@ impl ClampZone {
         }
     }
 
-    fn contains_xy(&self, x: f64, y: f64) -> bool {
+    fn contains_xy_with_margin(&self, x: f64, y: f64, margin: f64) -> bool {
+        let m = margin.max(0.0);
         match self {
             Self::Box {
                 x_min,
@@ -7549,8 +7554,22 @@ impl ClampZone {
                 y_min,
                 y_max,
                 ..
-            } => x >= *x_min && x <= *x_max && y >= *y_min && y <= *y_max,
-            Self::Polygon { pts, .. } => point_in_polygon(x, y, pts),
+            } => x >= *x_min - m && x <= *x_max + m && y >= *y_min - m && y <= *y_max + m,
+            Self::Polygon { pts, .. } => {
+                if point_in_polygon(x, y, pts) {
+                    return true;
+                }
+                if m > 1e-6 && pts.len() >= 3 {
+                    for i in 0..pts.len() {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % pts.len()];
+                        if crate::geom2d::point_to_segment_dist(x, y, a, b) <= m {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
         }
     }
 }
@@ -7843,16 +7862,23 @@ fn op_is_axisymmetric_about_origin(op: &ExpandedOp, prog: &ExpandedProgram) -> b
 /// one may give that centre.
 const XY_DATUMS_FROM_CENTRE: &[&str] = &["stock_center", "center", "part_center", "datum_bore"];
 
-/// Rule M15: refuse an `x_zero` / `y_zero` that names another origin (an edge, a jaw) rather than
-/// ignore it. The G-code would still be cut from the stock's centre, so a machinist who touches
-/// off where the datum block says would cut every feature from the wrong origin: half the stock
-/// off, for an edge.
+/// Rule M15: validate XY datum declarations (`corner`, `x_zero`, `y_zero`, `pickup`, `visual_margin`).
+///
+/// On `mill_3axis` block stock, ClearNC natively supports both stock-center datums and corner/edge
+/// G54/G55 datums (`corner: front_left | bottom_left | rear_left | top_left | front_right |
+/// bottom_right | rear_right | top_right`, `x_zero: stock_left | stock_right | stock_center |
+/// part_left | part_right`, `y_zero: stock_front | stock_rear | stock_center | part_front |
+/// part_rear`) as well as Rough Visual Setup Mode (`pickup: rough_visual, visual_margin: 3.0mm`).
+///
+/// Legacy ambiguous edge names (`left_edge`, `front_edge`, etc.) and non-center datums on
+/// `mill_5axis` continue to emit `CNC-M15` errors rather than being silently ignored.
 fn check_xy_datum(
+    prog: &ExpandedProgram,
     setup: &ExpandedSetup,
-    stock: &HashMap<String, EvalVal>,
+    is_mill3: bool,
     report: &mut ValidationReport,
 ) {
-    let Some((sx, sy, _)) = stock_xyz_opt(stock) else {
+    let Some((sx, sy, _)) = stock_xyz_opt(&prog.stock) else {
         return; // stock from another program keeps that program's coordinates
     };
     let located = setup.datum.contains_key("xy_from_datum")
@@ -7861,36 +7887,175 @@ fn check_xy_datum(
             .iter()
             .flat_map(|st| &st.ops)
             .any(|op| matches!(op.kind.as_str(), "datum_pickup" | "locate_datum"));
-    if located {
-        return; // X0 Y0 is set on a feature (a probed bore, dowel pins), and x_zero / y_zero name it
-    }
-    for (key, axis, half) in [("x_zero", "X", sx / 2.0), ("y_zero", "Y", sy / 2.0)] {
-        let named = match setup.datum.get(key) {
-            None => continue,
-            Some(EvalVal::Ident(v) | EvalVal::Str(v)) => v.clone(),
-            Some(EvalVal::Call { name, .. }) => name.clone(), // touch_center(outer_profile)
-            Some(_) => "that value".to_string(),
-        };
-        if named == "touch_center" || XY_DATUMS_FROM_CENTRE.contains(&named.as_str()) {
-            continue;
-        }
-        let off = if named.ends_with("_edge") {
-            format!("{half:.1}mm off in {axis}")
-        } else {
-            "from the wrong origin".to_string()
-        };
+
+    // Validate `datum.pickup` (and `visual_margin`) if declared
+    let pickup_res = crate::datum_frame::parse_pickup_mode(setup);
+    if let Err(bad_pickup) = &pickup_res {
         report.add_error(
             "CNC-M15",
-            "xy_datum_not_supported",
+            "invalid_datum_pickup",
             format!(
-                "Datum {key}: {named} is not supported: ClearNC programs block stock from its centre, so this G-code puts {axis}0 \
-                 at the stock's centre, not at {named}. A machinist touching off at {named} would cut every feature {off}."
+                "Datum pickup '{bad_pickup}' is not supported. Expected 'edge_finder', 'probe', or 'rough_visual'."
             ),
             Some(setup.span),
             Some(setup.title.as_str()),
             None,
-            Some("Write the coordinates from the stock's centre with x_zero: stock_center / y_zero: stock_center, or set X0 Y0 on a feature with datum_pickup or locate_datum."),
+            Some("Use `pickup: rough_visual` (with optional `visual_margin: 3.0mm`) for eyeballed Op 1 corner setups, or omit `pickup` for standard edge-finding/probing."),
         );
+    }
+
+    // Validate `datum.corner` shorthand if declared
+    if let Some(corner_val) = setup.datum.get("corner") {
+        let raw_corner = corner_val.as_str().unwrap_or("");
+        if !is_mill3 {
+            report.add_error(
+                "CNC-M15",
+                "xy_datum_not_supported",
+                format!(
+                    "Datum corner: '{raw_corner}' is only supported on mill_3axis block stock, not {}.",
+                    prog.flavor
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some("Use `x_zero: stock_center, y_zero: stock_center` on 5-axis programs."),
+            );
+        } else if crate::datum_frame::parse_corner_shorthand(raw_corner).is_none() {
+            report.add_error(
+                "CNC-M15",
+                "invalid_datum_corner",
+                format!(
+                    "Datum corner: '{raw_corner}' is not recognized. Expected one of: front_left, bottom_left, rear_left, top_left, front_right, bottom_right, rear_right, top_right."
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some("Example: `datum { work_offset: \"G54\", corner: front_left, z_zero: stock_top }`."),
+            );
+        }
+    }
+
+    // Validate `x_zero` / `y_zero` identifiers
+    if !located {
+        for (key, axis, half) in [("x_zero", "X", sx / 2.0), ("y_zero", "Y", sy / 2.0)] {
+            let named = match setup.datum.get(key) {
+                None => continue,
+                Some(EvalVal::Ident(v) | EvalVal::Str(v)) => v.clone(),
+                Some(EvalVal::Call { name, .. }) => name.clone(), // touch_center(outer_profile)
+                Some(_) => "that value".to_string(),
+            };
+            if named == "touch_center" || XY_DATUMS_FROM_CENTRE.contains(&named.as_str()) {
+                continue;
+            }
+            if is_mill3 {
+                let valid_mill3 = if key == "x_zero" {
+                    crate::datum_frame::parse_x_zero_mill3(&named).is_some()
+                } else {
+                    crate::datum_frame::parse_y_zero_mill3(&named).is_some()
+                };
+                if valid_mill3 {
+                    continue;
+                }
+            }
+            let off = if named.ends_with("_edge") {
+                format!("{half:.1}mm off in {axis}")
+            } else {
+                "from the wrong origin".to_string()
+            };
+            let hint = if is_mill3 {
+                "Use `x_zero: stock_left | stock_right | part_left | part_right | stock_center`, `y_zero: stock_front | stock_rear | part_front | part_rear | stock_center`, or `corner: front_left | rear_left | front_right | rear_right`."
+            } else {
+                "Write the coordinates from the stock's centre with x_zero: stock_center / y_zero: stock_center, or set X0 Y0 on a feature with datum_pickup or locate_datum."
+            };
+            report.add_error(
+                "CNC-M15",
+                "xy_datum_not_supported",
+                format!(
+                    "Datum {key}: {named} is not supported: ClearNC programs block stock from its centre, so this G-code puts {axis}0 \
+                     at the stock's centre, not at {named}. A machinist touching off at {named} would cut every feature {off}."
+                ),
+                Some(setup.span),
+                Some(setup.title.as_str()),
+                None,
+                Some(hint),
+            );
+        }
+    }
+
+    if !is_mill3 {
+        return;
+    }
+
+    let frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
+    let side_allowances = crate::datum_frame::setup_stock_side_allowances(prog, setup);
+
+    // Rough Visual Setup Mode: verify stock allowance on all 4 sides exceeds `visual_margin + 2.0mm`.
+    if frame.is_rough_visual() {
+        let required = frame.visual_margin_mm + crate::datum_frame::ROUGH_VISUAL_EXTRA_ALLOWANCE_MM;
+        if let Some(alws) = side_allowances {
+            let side_names = ["left (-X)", "right (+X)", "front (-Y)", "rear (+Y)"];
+            let mut tight: Vec<String> = Vec::new();
+            let mut min_alw = f64::INFINITY;
+            for (name, alw) in side_names.iter().zip(alws.iter()) {
+                if *alw < min_alw {
+                    min_alw = *alw;
+                }
+                if *alw < required - 1e-6 {
+                    tight.push(format!("{name}={alw:.2}mm"));
+                }
+            }
+            if !tight.is_empty() {
+                report.add_error(
+                    "CNC-M15",
+                    "rough_visual_insufficient_stock",
+                    format!(
+                        "Rough visual pickup (visual_margin={:.1}mm) requires >={:.1}mm raw stock allowance on all 4 sides \
+                         (visual_margin + {:.1}mm), but stock is too tight ({}; min={:.2}mm).",
+                        frame.visual_margin_mm,
+                        required,
+                        crate::datum_frame::ROUGH_VISUAL_EXTRA_ALLOWANCE_MM,
+                        tight.join(", "),
+                        min_alw
+                    ),
+                    Some(setup.span),
+                    Some(setup.title.as_str()),
+                    None,
+                    Some("Increase raw stock XY size, reduce `visual_margin`, or switch to edge-finder/probe pickup."),
+                );
+                return;
+            }
+        }
+    }
+
+    // Advisory WARNING (not error) when raw-stock corner zero is chosen on tight stock (< 3.0mm allowance)
+    // without finished-wall datum transfer (`xy_from_datum` / `locate_datum`).
+    if frame.uses_raw_stock_edge() && !located && !frame.is_rough_visual() {
+        if let Some(alws) = side_allowances {
+            let side_names = ["left (-X)", "right (+X)", "front (-Y)", "rear (+Y)"];
+            let mut tight: Vec<String> = Vec::new();
+            for (name, alw) in side_names.iter().zip(alws.iter()) {
+                if *alw < crate::datum_frame::RAW_CORNER_WARN_ALLOWANCE_MM - 1e-6 {
+                    tight.push(format!("{name}={alw:.2}mm"));
+                }
+            }
+            if !tight.is_empty() {
+                report.add_warning(
+                    "CNC-M15",
+                    "raw_corner_tight_stock_allowance",
+                    format!(
+                        "Raw-stock corner datum ({}) has <{:.1}mm stock allowance ({}). \
+                         Saw-cut variation on raw billet edges may prevent clean cleanup on the opposite wall.",
+                        frame.corner_description(),
+                        crate::datum_frame::RAW_CORNER_WARN_ALLOWANCE_MM,
+                        tight.join(", ")
+                    ),
+                    Some(setup.span),
+                    Some(setup.title.as_str()),
+                    None,
+                    Some("Consider `x_zero: stock_center, y_zero: stock_center` for tight billets, or increase raw stock allowance to >=3.0mm per side."),
+                );
+            }
+        }
     }
 }
 
@@ -8052,7 +8217,7 @@ fn validate_mill3(
                 None,
             );
         }
-        check_xy_datum(setup, &prog.stock, report);
+        check_xy_datum(prog, setup, true, report);
 
         // Rule M10: Check setup.datum.xy_from_datum references an earlier setup's published datum_tag
         if let Some(dtag) = setup.datum.get("xy_from_datum").and_then(EvalVal::as_str) {
@@ -8183,7 +8348,8 @@ fn validate_mill3(
             );
         }
 
-        let multistage_cfg = crate::workholding_stages::extract_stage_config(&setup.workholding);
+        let visual_margin_mm = crate::datum_frame::rough_visual_margin_mm(setup);
+        let multistage_cfg = crate::workholding_stages::extract_stage_config_for_setup(setup);
         if let Some(ref cfg) = multistage_cfg {
             crate::workholding_stages::validate_multistage_setup(prog, setup, cfg, report);
         } else {
@@ -8871,7 +9037,7 @@ fn validate_mill3(
                         total_immersion = (0.0 - min_z).max(cut_depth);
                         for (mx, my, mz) in pts {
                             for (cname, czone) in &active_clamps {
-                                if mz < czone.z_top() - 0.05 && czone.contains_xy(mx, my) {
+                                if mz < czone.z_top() - 0.05 && czone.contains_xy_with_margin(mx, my, visual_margin_mm) {
                                     report.add_error(
                                         "CNC-M06",
                                         "mill_clamp_collision",
@@ -9202,7 +9368,7 @@ fn validate_mill3(
                             let (cx, cy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
                             for (cl_name, czone) in &active_clamps {
                                 let clamp_clearance_from_tip = czone.z_top() - eff_z_bot;
-                                if clamp_clearance_from_tip > 0.0 && czone.contains_xy(cx, cy) {
+                                if clamp_clearance_from_tip > 0.0 && czone.contains_xy_with_margin(cx, cy, visual_margin_mm) {
                                     if let Some((stage, pen)) = turning_geom::check_stepped_holder_radial_clearance(
                                         &holder_stages,
                                         clamp_clearance_from_tip,
@@ -9463,7 +9629,7 @@ fn validate_mill3(
                     let pts = resolve_op_points(op, prog);
                     for (px, py) in &pts {
                         for (cname, czone) in &active_clamps {
-                            if czone.contains_xy(*px, *py) {
+                            if czone.contains_xy_with_margin(*px, *py, visual_margin_mm) {
                                 report.add_error(
                                     "CNC-M06",
                                     "mill_clamp_collision",
@@ -10420,7 +10586,7 @@ fn validate_mill5(
 
     for setup in &prog.setups {
         let s_title = setup.title.as_str();
-        check_xy_datum(setup, &prog.stock, report);
+        check_xy_datum(prog, setup, false, report);
 
         // Rule M10 parity: verify setup.datum.xy_from_datum references an earlier published datum_tag
         if let Some(dtag) = setup.datum.get("xy_from_datum").and_then(EvalVal::as_str) {

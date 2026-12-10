@@ -909,6 +909,12 @@ fn verify_milling_setup_gouges(
     let mut worst_map: BTreeMap<(usize, String, &'static str), WorstGouge> = BTreeMap::new();
 
     let is_local_plane_flavor = matches!(prog.flavor.as_str(), "mill_5axis" | "mill_turn");
+    let (datum_shift_x, datum_shift_y) = if !is_local_plane_flavor {
+        let f = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+        (f.shift_x, f.shift_y)
+    } else {
+        (0.0, 0.0)
+    };
     let mut cur_x = 0.0f64;
     let mut cur_y = 0.0f64;
     let mut cur_z = 25.0f64;
@@ -967,7 +973,12 @@ fn verify_milling_setup_gouges(
                             mv.meta.get("local_j").and_then(|v| v.as_f64()),
                         )
                     } else {
-                        (prev_g, (next_x, next_y, next_z), mv.i, mv.j)
+                        (
+                            (prev_g.0 - datum_shift_x, prev_g.1 - datum_shift_y, prev_g.2),
+                            (next_x - datum_shift_x, next_y - datum_shift_y, next_z),
+                            mv.i,
+                            mv.j,
+                        )
                     };
 
                     // Skip pure vertical plunge/retract moves above the pocket top or retracting upward
@@ -2087,6 +2098,9 @@ fn replay_mill3_gcode_gouges(
     nc_text: &str,
     worst_map: &mut BTreeMap<(usize, String, &'static str), WorstGouge>,
 ) {
+    let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+    let datum_shift_x = datum_frame.shift_x;
+    let datum_shift_y = datum_frame.shift_y;
     let mut step_index: usize = 0;
     let mut cur_tool: Option<String> = None;
     let mut staged_tool: Option<String> = None;
@@ -2315,8 +2329,8 @@ fn replay_mill3_gcode_gouges(
                             (i_w, j_w)
                         };
                         let samples = sample_mill_move_2d(
-                            (cur_x, cur_y, cur_z),
-                            (next_x, next_y, next_z),
+                            (cur_x - datum_shift_x, cur_y - datum_shift_y, cur_z),
+                            (next_x - datum_shift_x, next_y - datum_shift_y, next_z),
                             kind,
                             eff_i,
                             eff_j,

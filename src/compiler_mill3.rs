@@ -101,6 +101,8 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         // Stock extents along this setup's own X/Y (face_mill passes, datum pickup positions, stock
         // roughing offsets): on a side setup they are not the Op 1 X/Y.
         let (sx, sy, sz_local) = crate::motion::setup_local_extents(cur_rot, stock_dims);
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
+        let visual_margin_mm = datum_frame.visual_margin_mm;
         let op2_stock_clip = crate::op2_stock_clip::clip_mill3_op2_stock(
             &prev_mill3_stock,
             setup,
@@ -2769,14 +2771,16 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                             .and_then(EvalVal::as_qty)
                             .map(|q| q.value.round() as usize);
                         let staged_segs_opt = ms_stage_idx.and_then(|s_idx| {
+                            let eff_sx = sx + 2.0 * visual_margin_mm;
+                            let eff_sy = sy + 2.0 * visual_margin_mm;
                             let layout = crate::workholding_stages::compute_face_mill_pass_layout(
-                                op, tool, sx, sy, cut_dir,
+                                op, tool, eff_sx, eff_sy, cut_dir,
                             );
-                            crate::workholding_stages::extract_stage_config(&setup.workholding).and_then(|cfg| {
+                            crate::workholding_stages::extract_stage_config_for_setup(setup).and_then(|cfg| {
                                 let plan = crate::workholding_stages::plan_face_mill_stages(
                                     &cfg,
-                                    sx,
-                                    sy,
+                                    eff_sx,
+                                    eff_sy,
                                     tool,
                                     tz,
                                     &layout.pass_ys,
@@ -2879,12 +2883,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                 z_cur = z_next;
                             }
                         } else {
+                            let eff_sx = sx + 2.0 * visual_margin_mm;
+                            let eff_sy = sy + 2.0 * visual_margin_mm;
                             compile_face_mill_op(
                                 op,
                                 tool,
                                 &prog.material,
-                                sx,
-                                sy,
+                                eff_sx,
+                                eff_sy,
                                 retract_z,
                                 clearance_z,
                                 cut_dir,
@@ -4786,6 +4792,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                                                 c,
                                                 sx,
                                                 sy,
+                                                visual_margin_mm,
                                                 tr,
                                                 leave_w,
                                                 prev_cleared_lw,
@@ -4844,7 +4851,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                         if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split") {
                             if let (Some(s_idx), Some(cfg)) = (
                                 op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty).map(|q| q.value.round() as usize),
-                                crate::workholding_stages::extract_stage_config(&setup.workholding),
+                                crate::workholding_stages::extract_stage_config_for_setup(setup),
                             ) {
                                 let min_stage = op
                                     .fields
@@ -5737,9 +5744,60 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 .get("instructions")
                 .or_else(|| setup.datum.get("notes")),
         );
+        if datum_frame.is_rough_visual() || datum_frame.is_corner() {
+            let corner_notes = datum_frame.header_comments(&setup_work_offset);
+            datum_comments.extend(corner_notes.iter().cloned());
+            if datum_frame.is_rough_visual() {
+                let first_is_pause = moves.first().is_some_and(|m| m.kind == "pause");
+                if first_is_pause {
+                    if let Some(first_mv) = moves.first_mut() {
+                        let mut existing: Vec<serde_json::Value> = first_mv
+                            .meta
+                            .get("checklist")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut combined: Vec<serde_json::Value> = corner_notes
+                            .iter()
+                            .map(|s| json!(s))
+                            .collect();
+                        combined.append(&mut existing);
+                        if let Some(obj) = first_mv.meta.as_object_mut() {
+                            obj.insert("checklist".into(), serde_json::Value::Array(combined));
+                        }
+                    }
+                } else if !moves.is_empty() {
+                    let pause_mv = Move {
+                        kind: "pause".into(),
+                        meta: json!({
+                            "reason": format!(
+                                "ROUGH VISUAL CORNER PICKUP (+/-{:.1}MM)",
+                                visual_margin_mm
+                            ),
+                            "checklist": corner_notes,
+                        }),
+                        setup_title: setup.title.clone(),
+                        step_index: 0,
+                        step_title: format!("Setup {} Pre-Cut Checklist", setup.index),
+                        op_kind: "pause".into(),
+                        source_line: setup.span.line,
+                        ..Default::default()
+                    };
+                    moves.insert(0, pause_mv);
+                }
+            }
+        }
         if uses_phase3_ref {
-            let x0 = setup.datum.get("x_zero").and_then(EvalVal::as_str).unwrap_or("center");
-            let y0 = setup.datum.get("y_zero").and_then(EvalVal::as_str).unwrap_or("center");
+            let x0 = setup
+                .datum
+                .get("x_zero")
+                .and_then(EvalVal::as_str)
+                .unwrap_or(datum_frame.x_zero.canonical_str());
+            let y0 = setup
+                .datum
+                .get("y_zero")
+                .and_then(EvalVal::as_str)
+                .unwrap_or(datum_frame.y_zero.canonical_str());
             let z0 = setup
                 .datum
                 .get("z_zero")
@@ -5753,7 +5811,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 z0.to_ascii_uppercase()
             ));
         }
-        let soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
+        let mut soft_jaw = extract_soft_jaw_spec(prog, setup, retract_z, clearance_z);
         for (k, (dx, dy)) in cur_setup_datums {
             published_datum_xy.insert(k, (cur_rot, dx, dy));
         }
@@ -5790,6 +5848,19 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         );
 
         enforce_setup_rapid_plunge_safety(&mut moves, retract_z, initial_deepest_cut_z);
+
+        // Apply native corner G54/G55 XY origin shift (no-op when stock_center).
+        if datum_frame.is_shifted() {
+            for mv in &mut moves {
+                datum_frame.shift_move_in_place(mv);
+            }
+            if let Some(ref mut sj) = soft_jaw {
+                for pt in &mut sj.pocket_points {
+                    pt.0 += datum_frame.shift_x;
+                    pt.1 += datum_frame.shift_y;
+                }
+            }
+        }
 
         setups.push(SetupMotion {
             index: setup.index,
@@ -10551,6 +10622,7 @@ fn outer_stock_rough_passes(
     cont: &EvaluatedContour,
     sx: f64,
     sy: f64,
+    visual_margin_mm: f64,
     tr: f64,
     leave_w: f64,
     prev_cleared_lw: Option<f64>,
@@ -10610,7 +10682,11 @@ fn outer_stock_rough_passes(
         return out;
     }
 
-    // Case 2: First `profile_outside` at this depth — step inward from the raw stock perimeter.
+    // Case 2: First `profile_outside` at this depth — step inward from the raw stock perimeter
+    // (expanded by `visual_margin_mm` per side when `pickup: rough_visual` is active so an unexpected
+    // billet offset never takes a double-heavy first cut).
+    let eff_sx = sx + 2.0 * visual_margin_mm.max(0.0);
+    let eff_sy = sy + 2.0 * visual_margin_mm.max(0.0);
     for it in &cont.items {
         if it.kind == "rect" {
             let (cx, cy) = tuple_xy(it.fields.get("center")).unwrap_or((0.0, 0.0));
@@ -10620,19 +10696,19 @@ fn outer_stock_rough_passes(
                 return Vec::new();
             }
             let cr = q_or(it.fields.get("corner_rad"), 0.0).max(0.0);
-            let wall_over_x = (sx / 2.0 - w / 2.0).max(0.0);
-            let wall_over_y = (sy / 2.0 - h / 2.0).max(0.0);
+            let wall_over_x = (eff_sx / 2.0 - w / 2.0).max(0.0);
+            let wall_over_y = (eff_sy / 2.0 - h / 2.0).max(0.0);
             let over_x = (wall_over_x - leave_w).max(0.0);
             let over_y = (wall_over_y - leave_w).max(0.0);
             let corner_over = if cr > 0.0 {
-                let dx_c = (sx / 2.0 - (w / 2.0 - cr)).max(0.0);
-                let dy_c = (sy / 2.0 - (h / 2.0 - cr)).max(0.0);
+                let dx_c = (eff_sx / 2.0 - (w / 2.0 - cr)).max(0.0);
+                let dy_c = (eff_sy / 2.0 - (h / 2.0 - cr)).max(0.0);
                 (dx_c.hypot(dy_c) - (cr + leave_w)).max(0.0)
             } else {
                 0.0
             };
             let max_over = over_x.max(over_y).max(corner_over);
-            if max_over <= max_ae * 1.10 {
+            if max_over <= max_ae * 1.10 && visual_margin_mm <= 0.0 {
                 return Vec::new();
             }
             let mut offs = Vec::new();
@@ -10640,6 +10716,14 @@ fn outer_stock_rough_passes(
             while off < final_off + max_over && offs.len() < 24 {
                 offs.push(off);
                 off += max_ae;
+            }
+            if visual_margin_mm > 0.0 {
+                // Guarantee the outermost roughing approach starts at least `visual_margin_mm`
+                // outside the nominal raw stock perimeter (cutting edge outside nominal + margin).
+                let visual_outer_off = tr + wall_over_x.max(wall_over_y);
+                if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 24 {
+                    offs.push(visual_outer_off);
+                }
             }
             offs.reverse();
 
@@ -10655,6 +10739,7 @@ fn outer_stock_rough_passes(
                 // stock block (only the 4 raw corner triangles protrude), emit short corner-only
                 // peeling arcs instead of full-perimeter empty-air laps!
                 let straight_walls_in_air = cr > 0.5
+                    && visual_margin_mm <= 0.0
                     && cx.abs() < 1e-3
                     && cy.abs() < 1e-3
                     && extra_lw >= wall_over_x - 0.05
@@ -10668,8 +10753,8 @@ fn outer_stock_rough_passes(
                         cr,
                         off,
                         tr,
-                        sx,
-                        sy,
+                        eff_sx,
+                        eff_sy,
                         transform,
                         cut_dir,
                     );
@@ -10685,6 +10770,35 @@ fn outer_stock_rough_passes(
             }
             out.extend(full_rings);
             return out;
+        }
+    }
+    if visual_margin_mm > 0.0 {
+        if let Some(poly) = crate::geom2d::contour_to_polygon(cont) {
+            if let Some((x0, x1, y0, y1)) = crate::geom2d::polygon_bounds(&poly) {
+                let w = x1 - x0;
+                let h = y1 - y0;
+                if w >= sx * 0.5 || h >= sy * 0.5 {
+                    let wall_over_x = (eff_sx / 2.0 - w / 2.0).max(0.0);
+                    let wall_over_y = (eff_sy / 2.0 - h / 2.0).max(0.0);
+                    let max_over = (wall_over_x.max(wall_over_y) - leave_w).max(0.0);
+                    let mut offs = Vec::new();
+                    let mut off = final_off + max_ae;
+                    while off < final_off + max_over && offs.len() < 24 {
+                        offs.push(off);
+                        off += max_ae;
+                    }
+                    let visual_outer_off = tr + wall_over_x.max(wall_over_y);
+                    if offs.last().copied().unwrap_or(final_off) < visual_outer_off - 0.05 && offs.len() < 24 {
+                        offs.push(visual_outer_off);
+                    }
+                    offs.reverse();
+                    let mut out = Vec::new();
+                    for off in offs {
+                        out.extend(contour_paths(cont, off, transform, false, cut_dir));
+                    }
+                    return out;
+                }
+            }
         }
     }
     Vec::new()
@@ -12113,7 +12227,7 @@ fn try_compile_multistage_split_pocket(
     else {
         return false;
     };
-    let Some(cfg) = crate::workholding_stages::extract_stage_config(&setup.workholding) else {
+    let Some(cfg) = crate::workholding_stages::extract_stage_config_for_setup(setup) else {
         return false;
     };
     if s_idx >= cfg.stages.len() {

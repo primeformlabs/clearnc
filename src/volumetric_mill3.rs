@@ -30,6 +30,9 @@ pub struct SetupFrame3D {
     pub canon_axis: [usize; 3],
     /// For each setup-local axis `k ∈ {0:X, 1:Y, 2:Z}`, the sign (`+1` or `-1`) along `canon_axis[k]`.
     pub canon_sign: [i8; 3],
+    /// Setup-local X/Y coordinates of the raw stock block center (0.0 for stock_center; non-zero for corner G54/G55 datums).
+    pub sx_center: f64,
+    pub sy_center: f64,
     /// Setup-local Z coordinate of the raw stock block center along setup-local Z (`raw_top_z - raw_sz / 2`).
     pub sz_center: f64,
     /// Raw stock extents `[sx, sy, sz]` along setup-local axes.
@@ -38,6 +41,16 @@ pub struct SetupFrame3D {
 
 impl SetupFrame3D {
     pub fn new(raw_dims: [f64; 3], rot: Mat3i, raw_top_z: f64) -> Self {
+        Self::new_with_xy_center(raw_dims, rot, raw_top_z, 0.0, 0.0)
+    }
+
+    pub fn new_with_xy_center(
+        raw_dims: [f64; 3],
+        rot: Mat3i,
+        raw_top_z: f64,
+        sx_center: f64,
+        sy_center: f64,
+    ) -> Self {
         let mut canon_axis = [0usize; 3];
         let mut canon_sign = [1i8; 3];
         for k in 0..3 {
@@ -60,6 +73,8 @@ impl SetupFrame3D {
             rot_inv: mat3i_transpose(rot),
             canon_axis,
             canon_sign,
+            sx_center,
+            sy_center,
             sz_center,
             local_raw_dims,
         }
@@ -69,8 +84,8 @@ impl SetupFrame3D {
     #[inline]
     pub fn canon_to_local(&self, p: [f64; 3]) -> [f64; 3] {
         [
-            (self.canon_sign[0] as f64) * p[self.canon_axis[0]],
-            (self.canon_sign[1] as f64) * p[self.canon_axis[1]],
+            (self.canon_sign[0] as f64) * p[self.canon_axis[0]] + self.sx_center,
+            (self.canon_sign[1] as f64) * p[self.canon_axis[1]] + self.sy_center,
             (self.canon_sign[2] as f64) * p[self.canon_axis[2]] + self.sz_center,
         ]
     }
@@ -78,7 +93,11 @@ impl SetupFrame3D {
     /// Map a setup-local point `s` into canonical centered coordinates `p`.
     #[inline]
     pub fn local_to_canon(&self, s: [f64; 3]) -> [f64; 3] {
-        let d = [s[0], s[1], s[2] - self.sz_center];
+        let d = [
+            s[0] - self.sx_center,
+            s[1] - self.sy_center,
+            s[2] - self.sz_center,
+        ];
         let mut p = [0.0; 3];
         p[self.canon_axis[0]] = (self.canon_sign[0] as f64) * d[0];
         p[self.canon_axis[1]] = (self.canon_sign[1] as f64) * d[1];

@@ -1119,6 +1119,7 @@ struct FinishedMillSetupGeom {
     ny: usize,
     top_z: Vec<f64>,
     bottom_z: Vec<f64>,
+    datum_shift: [f64; 2],
 }
 
 pub fn simulate_program_with_resolution(
@@ -2848,6 +2849,8 @@ fn simulate_mill_setup(
         .map(|o| o.rot)
         .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&exp_setup.orientation));
 
+    let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+    let datum_shift = [datum_frame.shift_x, datum_frame.shift_y];
     let (stock_min, stock_max) =
         infer_mill_stock_box(prog, exp_setup, sm, prev_geom, Some(setup_rot));
     let sx = (stock_max[0] - stock_min[0]).max(1.0);
@@ -2881,7 +2884,10 @@ fn simulate_mill_setup(
         let part_h = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length])
             .or_else(|| parallels_top_z.filter(|&z| z < 0.0).map(f64::abs))
             .unwrap_or_else(|| stock_min[2].abs().max(1.0));
-        let inh_outer = pg.outer.as_ref().map(|c| flip_cad_contour(c, flip_mode));
+        let inh_outer = pg
+            .outer
+            .as_ref()
+            .map(|c| flip_cad_contour_shifted(c, pg.datum_shift, flip_mode, datum_shift));
         let inh_z_split = if inh_outer.is_some() { Some(0.0) } else { None };
         let mut bottom_pockets = Vec::new();
         let mut through_holes: Vec<CadInheritedHole> = Vec::new();
@@ -2897,14 +2903,16 @@ fn simulate_mill_setup(
             let is_through = depth >= part_h - 0.1 || *z_bot <= -part_h + 0.1;
             if is_through {
                 let z_cav = (-part_h - *z_bot).max(0.0);
-                let flipped_bnd = flip_cad_contour(bnd, flip_mode);
-                let flipped_isls: Vec<CadContour2D> =
-                    isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect();
+                let flipped_bnd = flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift);
+                let flipped_isls: Vec<CadContour2D> = isls
+                    .iter()
+                    .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
+                    .collect();
                 voxel_through_cavities.push((flipped_bnd.clone(), flipped_isls.clone(), z_cav));
 
                 if let CadContour2D::Circle { cx, cy, dia } = bnd {
                     if isls.is_empty() {
-                        let (fx, fy) = flip_xy(*cx, *cy, flip_mode);
+                        let (fx, fy) = flip_xy_shifted(*cx, *cy, pg.datum_shift, flip_mode, datum_shift);
                         through_holes.push(CadInheritedHole {
                             x: r2(fx),
                             y: r2(fy),
@@ -2921,8 +2929,11 @@ fn simulate_mill_setup(
                 });
             } else if depth > 0.1 {
                 bottom_pockets.push(CadInheritedPocket {
-                    boundary: flip_cad_contour(bnd, flip_mode),
-                    islands: isls.iter().map(|i| flip_cad_contour(i, flip_mode)).collect(),
+                    boundary: flip_cad_contour_shifted(bnd, pg.datum_shift, flip_mode, datum_shift),
+                    islands: isls
+                        .iter()
+                        .map(|i| flip_cad_contour_shifted(i, pg.datum_shift, flip_mode, datum_shift))
+                        .collect(),
                     z_bottom: r2(-part_h),
                     z_top: r2(-part_h + depth),
                 });
@@ -2930,7 +2941,7 @@ fn simulate_mill_setup(
         }
         for &(hx, hy, dia, depth, z_bot) in &pg.holes {
             if depth >= part_h - 0.1 || z_bot <= -part_h + 0.1 {
-                let (fx, fy) = flip_xy(hx, hy, flip_mode);
+                let (fx, fy) = flip_xy_shifted(hx, hy, pg.datum_shift, flip_mode, datum_shift);
                 let z_cav = (-part_h - z_bot).max(0.0);
                 voxel_through_holes.push((fx, fy, dia * 0.5, z_cav));
                 let dup = through_holes
@@ -3044,8 +3055,12 @@ fn simulate_mill_setup(
                 let row = iy * nx;
                 for ix in 0..nx {
                     let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
-                    let (cx1, cy1) =
-                        crate::motion::inverse_transform_xy_for_flip(cx2, cy2, flip_mode);
+                    let (ux1, uy1) = crate::motion::inverse_transform_xy_for_flip(
+                        cx2 - datum_shift[0],
+                        cy2 - datum_shift[1],
+                        flip_mode,
+                    );
+                    let (cx1, cy1) = (ux1 + pg.datum_shift[0], uy1 + pg.datum_shift[1]);
                     let idx = row + ix;
                     if let Some((z_top1, z_bot1)) = sample_prev(cx1, cy1) {
                         if z_top1 <= z_bot1 + 0.04 {
@@ -3083,8 +3098,12 @@ fn simulate_mill_setup(
                 let row = iy * nx;
                 for ix in 0..nx {
                     let cx2 = stock_min[0] + (ix as f64 + 0.5) * dx;
-                    let (cx1, cy1) =
-                        crate::motion::inverse_transform_xy_for_flip(cx2, cy2, flip_mode);
+                    let (ux1, uy1) = crate::motion::inverse_transform_xy_for_flip(
+                        cx2 - datum_shift[0],
+                        cy2 - datum_shift[1],
+                        flip_mode,
+                    );
+                    let (cx1, cy1) = (ux1 + pg.datum_shift[0], uy1 + pg.datum_shift[1]);
                     let idx = row + ix;
                     if let Some((z_top1, z_bot1)) = sample_prev(cx1, cy1) {
                         if z_top1 <= z_bot1 + 0.04 {
@@ -3218,7 +3237,13 @@ fn simulate_mill_setup(
     }
     let vol_frame: Option<crate::volumetric_mill3::SetupFrame3D> = vol_block.as_deref().map(|vb| {
         let raw_top_z = stock_max[2] + faced_by_face[face_idx];
-        crate::volumetric_mill3::SetupFrame3D::new(vb.raw_dims, setup_rot, raw_top_z)
+        crate::volumetric_mill3::SetupFrame3D::new_with_xy_center(
+            vb.raw_dims,
+            setup_rot,
+            raw_top_z,
+            datum_shift[0],
+            datum_shift[1],
+        )
     });
     let mut vol_initial_mesh: Option<crate::cad_csg3d::Mill5CadMesh> = None;
     let mut vol_initial_grid: Option<crate::volumetric_mill3::VolumetricGridQuery> = None;
@@ -3259,6 +3284,11 @@ fn simulate_mill_setup(
 
     let wp_bounds = crate::workholding_stages::setup_workpiece_xy_bounds(prog, exp_setup);
     let mut clamps = extract_sim_clamps(&exp_setup.workholding, Some(&wp_bounds));
+    if datum_frame.is_shifted() {
+        for c in &mut clamps {
+            shift_sim_clamp_box(c, datum_shift[0], datum_shift[1]);
+        }
+    }
     let mut active_clamps: HashSet<String> = clamps.iter().map(|c| c.name.clone()).collect();
 
     let mut swap_releases: Vec<(Option<Vec<String>>, Vec<SimClampBox>)> = Vec::new();
@@ -3278,7 +3308,13 @@ fn simulate_mill_setup(
                     Some(EvalVal::List(items)) => {
                         let mut tmp = HashMap::new();
                         tmp.insert("keep_out".into(), EvalVal::List(items.clone()));
-                        extract_sim_clamps(&tmp, Some(&wp_bounds))
+                        let mut v = extract_sim_clamps(&tmp, Some(&wp_bounds));
+                        if datum_frame.is_shifted() {
+                            for c in &mut v {
+                                shift_sim_clamp_box(c, datum_shift[0], datum_shift[1]);
+                            }
+                        }
+                        v
                     }
                     _ => Vec::new(),
                 };
@@ -4472,11 +4508,12 @@ fn simulate_mill_setup(
         ny,
         heights,
         bottom_z,
+        datum_shift,
     );
 
     // Derive 3D fixture geometry (Plan 1 vise stop, Plan 2 toe clamps, Plan 4 subplate + pins, Plan 5 soft jaws)
     let vise_stop_x_mm = if let Some(vsx) = q_val(exp_setup.workholding.get("vise_stop_x"), &[Dimension::Length]) {
-        Some(r2(vsx))
+        Some(r2(vsx + datum_shift[0]))
     } else if uses_vise_stop || reseat_at_segment.is_some() {
         let left_x = match inherited_outer.as_ref() {
             Some(CadContour2D::Rect { cx, w, .. }) => cx - w / 2.0,
@@ -4486,6 +4523,42 @@ fn simulate_mill_setup(
     } else {
         None
     };
+
+    if datum_frame.is_corner() || datum_frame.is_rough_visual() {
+        let lbl = if datum_frame.is_rough_visual() {
+            format!(
+                "{} Rough Visual {} (±{:.1}mm)",
+                sm.work_offset,
+                datum_frame.short_corner_label(),
+                datum_frame.visual_margin_mm
+            )
+        } else {
+            format!("{} Corner · {}", sm.work_offset, datum_frame.short_corner_label())
+        };
+        datum_markers.push(SimDatumMarker {
+            kind: if datum_frame.is_rough_visual() {
+                "rough_visual_corner".into()
+            } else {
+                "corner_datum".into()
+            },
+            label: lbl,
+            active_from_segment: 0,
+            x: 0.0,
+            y: 0.0,
+            z: r2(stock_max[2]),
+            dia: if datum_frame.is_rough_visual() {
+                Some(r2(datum_frame.visual_margin_mm * 2.0))
+            } else {
+                None
+            },
+            dia2: None,
+            w: None,
+            h: None,
+            x2: None,
+            y2: None,
+            g68_active: false,
+        });
+    }
 
     if let Some(vsx) = vise_stop_x_mm {
         let active_from = reseat_at_segment.unwrap_or(0);
@@ -4515,7 +4588,13 @@ fn simulate_mill_setup(
     let subplate = if workholding_type.as_deref() == Some("dowel_subplate") {
         let sp_z_top = r2(stock_min[2]);
         let sp_z_bot = r2(stock_min[2] - 16.0);
-        let pins = extract_sim_pins(&exp_setup.workholding, sp_z_top);
+        let mut pins = extract_sim_pins(&exp_setup.workholding, sp_z_top);
+        if datum_frame.is_shifted() {
+            for pin in &mut pins {
+                pin.x = r2(pin.x + datum_shift[0]);
+                pin.y = r2(pin.y + datum_shift[1]);
+            }
+        }
         for pin in &pins {
             datum_markers.push(SimDatumMarker {
                 kind: "dowel_pin".into(),
@@ -4553,6 +4632,13 @@ fn simulate_mill_setup(
             .and_then(EvalVal::as_str)
             .and_then(|n| prog.contours.get(n))
             .and_then(eval_contour_to_cad)
+            .map(|c| {
+                if datum_frame.is_shifted() {
+                    shift_cad_contour(&c, datum_shift[0], datum_shift[1])
+                } else {
+                    c
+                }
+            })
             .or_else(|| inherited_outer.clone());
         let depth_opt = q_val(exp_setup.workholding.get("pocket_depth"), &[Dimension::Length])
             .map(r2)
@@ -4792,6 +4878,64 @@ fn flip_cad_contour(c: &CadContour2D, flip: &str) -> CadContour2D {
     }
 }
 
+fn shift_cad_contour(c: &CadContour2D, dx: f64, dy: f64) -> CadContour2D {
+    if dx.abs() <= 1e-9 && dy.abs() <= 1e-9 {
+        return c.clone();
+    }
+    match c {
+        CadContour2D::Rect { cx, cy, w, h, corner_rad } => CadContour2D::Rect {
+            cx: r2(cx + dx),
+            cy: r2(cy + dy),
+            w: *w,
+            h: *h,
+            corner_rad: *corner_rad,
+        },
+        CadContour2D::Circle { cx, cy, dia } => CadContour2D::Circle {
+            cx: r2(cx + dx),
+            cy: r2(cy + dy),
+            dia: *dia,
+        },
+        CadContour2D::Polygon { pts } => CadContour2D::Polygon {
+            pts: pts.iter().map(|p| [r2(p[0] + dx), r2(p[1] + dy)]).collect(),
+        },
+    }
+}
+
+fn flip_xy_shifted(x: f64, y: f64, src_shift: [f64; 2], flip: &str, dst_shift: [f64; 2]) -> (f64, f64) {
+    let (fx, fy) = flip_xy(x - src_shift[0], y - src_shift[1], flip);
+    (fx + dst_shift[0], fy + dst_shift[1])
+}
+
+fn flip_cad_contour_shifted(
+    c: &CadContour2D,
+    src_shift: [f64; 2],
+    flip: &str,
+    dst_shift: [f64; 2],
+) -> CadContour2D {
+    let unshifted = shift_cad_contour(c, -src_shift[0], -src_shift[1]);
+    let flipped = flip_cad_contour(&unshifted, flip);
+    shift_cad_contour(&flipped, dst_shift[0], dst_shift[1])
+}
+
+fn shift_sim_clamp_box(c: &mut SimClampBox, dx: f64, dy: f64) {
+    c.x_min = r2(c.x_min + dx);
+    c.x_max = r2(c.x_max + dx);
+    c.y_min = r2(c.y_min + dy);
+    c.y_max = r2(c.y_max + dy);
+    if let Some(ref mut poly) = c.polygon {
+        for p in poly {
+            p[0] = r2(p[0] + dx);
+            p[1] = r2(p[1] + dy);
+        }
+    }
+    if let Some(ref mut wb) = c.workpiece_bounds {
+        wb[0] = r2(wb[0] + dx);
+        wb[1] = r2(wb[1] + dx);
+        wb[2] = r2(wb[2] + dy);
+        wb[3] = r2(wb[3] + dy);
+    }
+}
+
 fn point_in_cad_contour(x: f64, y: f64, c: &CadContour2D) -> bool {
     match c {
         CadContour2D::Circle { cx, cy, dia } => {
@@ -4907,6 +5051,7 @@ fn summarize_finished_mill_geom(
     ny: usize,
     top_z: Vec<f64>,
     bottom_z: Vec<f64>,
+    datum_shift: [f64; 2],
 ) -> FinishedMillSetupGeom {
     let mut outer: Option<CadContour2D> = None;
     let mut outer_area: f64 = -1.0;
@@ -5002,6 +5147,7 @@ fn summarize_finished_mill_geom(
         ny,
         top_z,
         bottom_z,
+        datum_shift,
     }
 }
 
@@ -5076,7 +5222,11 @@ fn infer_mill_stock_box(
             } else {
                 z_top - sz
             };
-            return ([-sx / 2.0, -sy / 2.0, z_min], [sx / 2.0, sy / 2.0, z_top]);
+            let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+            return (
+                [-sx / 2.0 + datum_frame.shift_x, -sy / 2.0 + datum_frame.shift_y, z_min],
+                [sx / 2.0 + datum_frame.shift_x, sy / 2.0 + datum_frame.shift_y, z_top],
+            );
         }
     }
     if let Some(poly) = extract_stock_polygon(prog) {
@@ -5087,7 +5237,11 @@ fn infer_mill_stock_box(
             )
             .unwrap_or(25.0);
             let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
-            return ([x0, y0, z_top - sz], [x1, y1, z_top]);
+            let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+            return (
+                [x0 + datum_frame.shift_x, y0 + datum_frame.shift_y, z_top - sz],
+                [x1 + datum_frame.shift_x, y1 + datum_frame.shift_y, z_top],
+            );
         }
     }
 
@@ -5664,7 +5818,7 @@ fn cad_contour_bounds(c: &CadContour2D) -> Option<(f64, f64, f64, f64)> {
 
 #[allow(clippy::too_many_arguments)]
 fn build_mill_referencing_plan(
-    _prog: &ExpandedProgram,
+    prog: &ExpandedProgram,
     exp_setup: &ExpandedSetup,
     sm: &SetupMotion,
     segments: &[SimSegment],
@@ -5717,9 +5871,14 @@ fn build_mill_referencing_plan(
     // PATH 1: No locate_datum / datum_pickup (Op 1 or pure fixture setup)
     // =========================================================================
     if locate_op.is_none() && locate_mv_meta.is_none() {
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
         let is_fixture_wh = matches!(workholding_type, Some("soft_jaws" | "dowel_subplate"));
         let pickup_mode = if is_fixture_wh {
             "fixture".to_string()
+        } else if datum_frame.is_rough_visual() {
+            "rough_visual".to_string()
+        } else if datum_frame.is_corner() {
+            "corner_datum".to_string()
         } else {
             "setup_datum".to_string()
         };
@@ -5727,14 +5886,14 @@ fn build_mill_referencing_plan(
             .datum
             .get("x_zero")
             .and_then(EvalVal::as_str)
-            .unwrap_or("stock_center")
-            .to_ascii_lowercase();
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| datum_frame.x_zero.canonical_str().to_string());
         let y_zero = exp_setup
             .datum
             .get("y_zero")
             .and_then(EvalVal::as_str)
-            .unwrap_or("stock_center")
-            .to_ascii_lowercase();
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| datum_frame.y_zero.canonical_str().to_string());
         let z_zero = exp_setup
             .datum
             .get("z_zero")
@@ -5742,6 +5901,8 @@ fn build_mill_referencing_plan(
             .and_then(EvalVal::as_str)
             .unwrap_or("stock_top")
             .to_ascii_lowercase();
+        let stock_x_mid = r3((stock_min[0] + stock_max[0]) * 0.5);
+        let stock_y_mid = r3((stock_min[1] + stock_max[1]) * 0.5);
 
         let z_ref = if z_zero.contains("finished") || z_zero == "top_of_part" {
             0.0
@@ -6113,27 +6274,57 @@ fn build_mill_referencing_plan(
                 highlight_plane_z: None,
                 active_from_segment: 0,
             }
-        } else if matches!(x_zero.as_str(), "left_edge" | "left" | "min_x") {
-            let x_min = r3(stock_min[0]);
+        } else if matches!(x_zero.as_str(), "left_edge" | "left" | "min_x" | "stock_left" | "part_left") {
+            let is_part = x_zero == "part_left";
+            let x_wall = if is_part { 0.0 } else { r3(stock_min[0]) };
             let tp_idx = next_tp;
             next_tp += 1;
+            let (chip, method, summary) = if datum_frame.is_rough_visual() {
+                (
+                    format!("Rough Visual (±{:.1}mm)", datum_frame.visual_margin_mm),
+                    "rough_visual_left".into(),
+                    format!(
+                        "Rough visual pickup (±{:.1}mm): jog near -X left raw corner -> {work_offset} X0 (no edge finder)",
+                        datum_frame.visual_margin_mm
+                    ),
+                )
+            } else if is_part {
+                (
+                    "Part Left Wall".into(),
+                    "part_left".into(),
+                    format!("Edge-find/probe finished -X left part wall ({x_wall:.3}) -> {work_offset} X0"),
+                )
+            } else {
+                (
+                    "Left Edge".into(),
+                    "left_edge".into(),
+                    format!("Edge-find -X left stock wall ({x_wall:.3}) -> {work_offset} X0"),
+                )
+            };
             AxisReference {
                 axis: "x".into(),
                 label: "X0 (Length)".into(),
-                chip: "Left Edge".into(),
+                chip,
                 phase: "pre_cut".into(),
-                method: "left_edge".into(),
+                method,
                 owner: "operator".into(),
-                summary: format!("Edge-find -X left stock wall ({x_min:.3}) -> {work_offset} X0"),
-                formula: Some(format!("Left stock wall ({x_min:.3}) -> {work_offset} X0")),
+                summary,
+                formula: Some(format!(
+                    "{} ({x_wall:.3}) -> {work_offset} X0",
+                    if is_part { "Finished left part wall" } else { "Left stock wall" }
+                )),
                 check_span_mm: Some(stock_w),
-                check_tol_mm: None,
+                check_tol_mm: if datum_frame.is_rough_visual() {
+                    Some(datum_frame.visual_margin_mm)
+                } else {
+                    None
+                },
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: vec![TouchPointRef {
                     index: tp_idx,
-                    label: format!("X = {x_min:.3}"),
-                    xyz: [x_min, 0.0, z_top],
+                    label: format!("X = {x_wall:.3}"),
+                    xyz: [x_wall, stock_y_mid, z_top],
                     normal: [1.0, 0.0, 0.0],
                 }],
                 span_line: None,
@@ -6142,27 +6333,58 @@ fn build_mill_referencing_plan(
                 highlight_plane_z: None,
                 active_from_segment: 0,
             }
-        } else if matches!(x_zero.as_str(), "right_edge" | "right" | "max_x") {
-            let x_max = r3(stock_max[0]);
+        } else if matches!(x_zero.as_str(), "right_edge" | "right" | "max_x" | "stock_right" | "part_right") {
+            let is_part = x_zero == "part_right";
+            let x_wall = if is_part { 0.0 } else { r3(stock_max[0]) };
             let tp_idx = next_tp;
             next_tp += 1;
+            let (chip, method, summary) = if datum_frame.is_rough_visual() {
+                (
+                    format!("Rough Visual (±{:.1}mm)", datum_frame.visual_margin_mm),
+                    "rough_visual_right".into(),
+                    format!(
+                        "Rough visual pickup (±{:.1}mm): jog near +X right raw corner -> {work_offset} X0 (no edge finder)",
+                        datum_frame.visual_margin_mm
+                    ),
+                )
+            } else if is_part {
+                (
+                    "Part Right Wall".into(),
+                    "part_right".into(),
+                    format!("Edge-find/probe finished +X right part wall ({}) -> {work_offset} X0", fmt_signed3(x_wall)),
+                )
+            } else {
+                (
+                    "Right Edge".into(),
+                    "right_edge".into(),
+                    format!("Edge-find +X right stock wall ({}) -> {work_offset} X0", fmt_signed3(x_wall)),
+                )
+            };
             AxisReference {
                 axis: "x".into(),
                 label: "X0 (Length)".into(),
-                chip: "Right Edge".into(),
+                chip,
                 phase: "pre_cut".into(),
-                method: "right_edge".into(),
+                method,
                 owner: "operator".into(),
-                summary: format!("Edge-find +X right stock wall ({}) -> {work_offset} X0", fmt_signed3(x_max)),
-                formula: Some(format!("Right stock wall ({}) -> {work_offset} X0", fmt_signed3(x_max))),
+                summary,
+                formula: Some(format!(
+                    "{} ({}) -> {work_offset} X0",
+                    if is_part { "Finished right part wall" } else { "Right stock wall" },
+                    fmt_signed3(x_wall)
+                )),
                 check_span_mm: Some(stock_w),
-                check_tol_mm: None,
+                check_tol_mm: if datum_frame.is_rough_visual() {
+                    Some(datum_frame.visual_margin_mm)
+                } else {
+                    None
+                },
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: vec![TouchPointRef {
                     index: tp_idx,
-                    label: format!("X = {}", fmt_signed3(x_max)),
-                    xyz: [x_max, 0.0, z_top],
+                    label: format!("X = {}", fmt_signed3(x_wall)),
+                    xyz: [x_wall, stock_y_mid, z_top],
                     normal: [-1.0, 0.0, 0.0],
                 }],
                 span_line: None,
@@ -6267,25 +6489,56 @@ fn build_mill_referencing_plan(
                 highlight_plane_z: None,
                 active_from_segment: 0,
             }
-        } else if matches!(y_zero.as_str(), "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y") {
-            let y_max = r3(stock_max[1]);
+        } else if matches!(y_zero.as_str(), "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y" | "stock_rear" | "part_rear") {
+            let is_part = y_zero == "part_rear";
+            let y_wall = if is_part { 0.0 } else { r3(stock_max[1]) };
+            let (chip, method, summary) = if datum_frame.is_rough_visual() {
+                (
+                    format!("Rough Visual (±{:.1}mm)", datum_frame.visual_margin_mm),
+                    "rough_visual_rear".into(),
+                    format!(
+                        "Rough visual pickup (±{:.1}mm): jog near +Y rear raw corner -> {work_offset} Y0 (no edge finder)",
+                        datum_frame.visual_margin_mm
+                    ),
+                )
+            } else if is_part {
+                (
+                    "Part Rear Wall".into(),
+                    "part_rear".into(),
+                    format!("Edge-find/probe finished +Y rear part wall ({}) -> {work_offset} Y0", fmt_signed3(y_wall)),
+                )
+            } else {
+                (
+                    "Rear Jaw".into(),
+                    "fixed_jaw".into(),
+                    format!("Edge-find +Y rear wall / fixed jaw ({}) -> {work_offset} Y0", fmt_signed3(y_wall)),
+                )
+            };
             AxisReference {
                 axis: "y".into(),
                 label: "Y0 (Width)".into(),
-                chip: "Rear Jaw".into(),
+                chip,
                 phase: "pre_cut".into(),
-                method: "fixed_jaw".into(),
+                method,
                 owner: "operator".into(),
-                summary: format!("Edge-find +Y rear wall / fixed jaw ({}) -> {work_offset} Y0", fmt_signed3(y_max)),
-                formula: Some(format!("Fixed jaw (+Y wall {}) -> {work_offset} Y0", fmt_signed3(y_max))),
+                summary,
+                formula: Some(format!(
+                    "{} ({}) -> {work_offset} Y0",
+                    if is_part { "Finished rear part wall" } else { "Fixed jaw (+Y wall)" },
+                    fmt_signed3(y_wall)
+                )),
                 check_span_mm: Some(stock_d),
-                check_tol_mm: None,
+                check_tol_mm: if datum_frame.is_rough_visual() {
+                    Some(datum_frame.visual_margin_mm)
+                } else {
+                    None
+                },
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: vec![TouchPointRef {
                     index: next_tp,
-                    label: format!("Y = {}", fmt_signed3(y_max)),
-                    xyz: [0.0, y_max, z_top],
+                    label: format!("Y = {}", fmt_signed3(y_wall)),
+                    xyz: [stock_x_mid, y_wall, z_top],
                     normal: [0.0, -1.0, 0.0],
                 }],
                 span_line: None,
@@ -6294,25 +6547,55 @@ fn build_mill_referencing_plan(
                 highlight_plane_z: None,
                 active_from_segment: 0,
             }
-        } else if matches!(y_zero.as_str(), "front_edge" | "front" | "min_y") {
-            let y_min = r3(stock_min[1]);
+        } else if matches!(y_zero.as_str(), "front_edge" | "front" | "min_y" | "stock_front" | "part_front") {
+            let is_part = y_zero == "part_front";
+            let y_wall = if is_part { 0.0 } else { r3(stock_min[1]) };
+            let (chip, method, summary) = if datum_frame.is_rough_visual() {
+                (
+                    format!("Rough Visual (±{:.1}mm)", datum_frame.visual_margin_mm),
+                    "rough_visual_front".into(),
+                    format!(
+                        "Rough visual pickup (±{:.1}mm): jog near -Y front raw corner -> {work_offset} Y0 (no edge finder)",
+                        datum_frame.visual_margin_mm
+                    ),
+                )
+            } else if is_part {
+                (
+                    "Part Front Wall".into(),
+                    "part_front".into(),
+                    format!("Edge-find/probe finished -Y front part wall ({y_wall:.3}) -> {work_offset} Y0"),
+                )
+            } else {
+                (
+                    "Front Edge".into(),
+                    "front_edge".into(),
+                    format!("Edge-find -Y front stock wall ({y_wall:.3}) -> {work_offset} Y0"),
+                )
+            };
             AxisReference {
                 axis: "y".into(),
                 label: "Y0 (Width)".into(),
-                chip: "Front Edge".into(),
+                chip,
                 phase: "pre_cut".into(),
-                method: "front_edge".into(),
+                method,
                 owner: "operator".into(),
-                summary: format!("Edge-find -Y front stock wall ({y_min:.3}) -> {work_offset} Y0"),
-                formula: Some(format!("Front stock wall ({y_min:.3}) -> {work_offset} Y0")),
+                summary,
+                formula: Some(format!(
+                    "{} ({y_wall:.3}) -> {work_offset} Y0",
+                    if is_part { "Finished front part wall" } else { "Front stock wall" }
+                )),
                 check_span_mm: Some(stock_d),
-                check_tol_mm: None,
+                check_tol_mm: if datum_frame.is_rough_visual() {
+                    Some(datum_frame.visual_margin_mm)
+                } else {
+                    None
+                },
                 check_note: None,
                 datum_tags: Vec::new(),
                 touch_points: vec![TouchPointRef {
                     index: next_tp,
-                    label: format!("Y = {y_min:.3}"),
-                    xyz: [0.0, y_min, z_top],
+                    label: format!("Y = {y_wall:.3}"),
+                    xyz: [stock_x_mid, y_wall, z_top],
                     normal: [0.0, 1.0, 0.0],
                 }],
                 span_line: None,
