@@ -78,17 +78,28 @@ setup "Op 1" (axis: +Z) {
     let exp = expand_src(src_valid);
     let dist = distribute_multistage_program(&exp);
     let steps = &dist.setups[0].steps;
-    let swap_pos = steps
+    let neck_pos = steps
         .iter()
-        .position(|s| s.ops.iter().any(|o| o.kind == "clamp_swap"))
-        .expect("must emit clamp_swap between Stage 1A and 1B");
+        .position(|s| s.ops.iter().any(|o| o.kind == "pocket"))
+        .expect("must contain neck pocket op");
     let tslot_pos = steps
         .iter()
         .position(|s| s.ops.iter().any(|o| o.kind == "t_slot"))
         .expect("must contain t_slot op");
     assert!(
-        tslot_pos > swap_pos,
-        "t_slot MUST be routed to Stage 1B (after clamp_swap at step {swap_pos}), got step {tslot_pos}"
+        steps[neck_pos].title.starts_with("[1B Ends]")
+            && steps[tslot_pos].title.starts_with("[1B Ends]"),
+        "Both neck pocket ('{}') and t_slot ('{}') must be routed to Stage 1B (never Stage 1A)",
+        steps[neck_pos].title,
+        steps[tslot_pos].title
+    );
+    assert!(
+        !steps.iter().any(|s| s.title.starts_with("[1A Center]")),
+        "No ops should run in Stage 1A when neck pocket and t_slot are deferred to Stage 1B"
+    );
+    assert!(
+        tslot_pos > neck_pos,
+        "t_slot (step {tslot_pos}) MUST run after neck pocket (step {neck_pos})"
     );
 
     // Now test CNC-M17 when neck slot is blocked in Stage 1A (so neck runs in Stage 1B),
@@ -196,10 +207,6 @@ setup "Op 1" (axis: +Z) {
     let exp = expand_src(src_valid);
     let dist = distribute_multistage_program(&exp);
     let steps = &dist.setups[0].steps;
-    let swap_pos = steps
-        .iter()
-        .position(|s| s.ops.iter().any(|o| o.kind == "clamp_swap"))
-        .expect("must have clamp_swap");
     let prof_pos = steps
         .iter()
         .position(|s| s.ops.iter().any(|o| o.kind == "profile_inside"))
@@ -209,8 +216,15 @@ setup "Op 1" (axis: +Z) {
         .position(|s| s.ops.iter().any(|o| o.kind == "probe_adjust"))
         .expect("must have probe_adjust");
     assert!(
-        prof_pos > swap_pos && probe_pos >= prof_pos,
-        "probe_adjust (step {probe_pos}) must run in Stage 1B at/after profile_inside (step {prof_pos}, swap at {swap_pos})"
+        steps[prof_pos].title.starts_with("[1B Edges]")
+            && steps[probe_pos].title.starts_with("[1B Edges]"),
+        "profile_inside ('{}') and probe_adjust ('{}') must both route to Stage 1B",
+        steps[prof_pos].title,
+        steps[probe_pos].title
+    );
+    assert!(
+        probe_pos >= prof_pos,
+        "probe_adjust (step {probe_pos}) must run in Stage 1B at/after profile_inside (step {prof_pos})"
     );
 
     // Negative case: probe_adjust blocked by clamps in ALL stages -> CNC-M17 error!
@@ -331,18 +345,15 @@ setup "Op 1" (axis: +Z) {
     let exp = expand_src(src_valid);
     let dist = distribute_multistage_program(&exp);
     let steps = &dist.setups[0].steps;
-    let swap_pos = steps
-        .iter()
-        .position(|s| s.ops.iter().any(|o| o.kind == "clamp_swap"))
-        .expect("clamp_swap");
     for kind in ["level_rough", "surface_finish", "raw_toolpath"] {
         let pos = steps
             .iter()
             .position(|s| s.ops.iter().any(|o| o.kind == kind))
             .unwrap_or_else(|| panic!("missing {kind}"));
         assert!(
-            pos > swap_pos,
-            "3D op '{kind}' must route to Stage 1B (after swap at {swap_pos}), got step {pos}"
+            steps[pos].title.starts_with("[1B]"),
+            "3D op '{kind}' must route to Stage 1B, got step title '{}'",
+            steps[pos].title
         );
     }
 
@@ -1060,6 +1071,7 @@ fn bug2_stage1a_hop_across_unfaced_zone_still_forces_g98() {
         stock_sx,
         stock_sy,
         clipped_blend_overlaps: Vec::new(),
+        stage_z_states: Vec::new(),
     };
     ctx.partial_face_mills.push((0.0, 0, plan));
 
