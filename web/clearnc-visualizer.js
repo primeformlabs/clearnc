@@ -328,21 +328,25 @@ void main() {
 /**
  * Build an interleaved Float32Array [x,y,z, nx,ny,nz, r,g,b] solid triangle mesh
  * from a dual-surface height field (`heights` top + optional `bottomZ` underside)
- * with crisp flat faces, smooth chamfer/cone normals on both top and underside,
- * vertical step-wall quads wherever |dz| > 0.02mm, and watertight perimeter walls.
+ * with edge-aware smooth vertex normals on ramps/chamfers/curved surfaces while
+ * preserving razor-sharp 90° vertical walls, plus optional STEP diff or Compare
+ * Plan-vs-G-Code deviation heatmap coloring.
  */
-function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
+function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null, compareHeatmap = null) {
   const nx = M.nx;
   const ny = M.ny;
+  const cellCount = nx * ny;
   const [xMin, yMin, zMin] = M.stock_min;
   const [xMax, yMax, zMax] = M.stock_max;
   const dx = (xMax - xMin) / nx;
   const dy = (yMax - yMin) / ny;
+  const cellSize = Math.max(dx, dy);
   const zSpan = Math.max(1.0, zMax - zMin);
   const wallThresh = 0.02;
-  const slopeClamp = Math.max(dx, dy) * 2.1; // > ~64 deg treated as vertical cliff, not slope
+  const slopeClamp = cellSize * 2.1;   // > ~64 deg treated as vertical cliff, not slope
+  const smoothThresh = cellSize * 1.2; // Edge-aware corner normal smoothing threshold (razor-sharp vertical walls)
 
-  const hasBottom = Boolean(bottomZ && bottomZ.length === nx * ny);
+  const hasBottom = Boolean(bottomZ && bottomZ.length === cellCount);
   const botAt = hasBottom ? (idx) => bottomZ[idx] : () => zMin;
   const isSolid = hasBottom
     ? (idx) => heights[idx] > bottomZ[idx] + 0.04
@@ -403,6 +407,90 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
     if (!hasBottom && inBottomRun) quadCount++;
   }
 
+  // Pass 1b: precompute per-cell local surface normals for edge-aware smooth corner averaging
+  const cellNx = new Float32Array(cellCount);
+  const cellNy = new Float32Array(cellCount);
+  const cellNz = new Float32Array(cellCount);
+  const botNx = hasBottom ? new Float32Array(cellCount) : null;
+  const botNy = hasBottom ? new Float32Array(cellCount) : null;
+  const botNz = hasBottom ? new Float32Array(cellCount) : null;
+
+  for (let iy = 0; iy < ny; iy++) {
+    const row = iy * nx;
+    for (let ix = 0; ix < nx; ix++) {
+      const idx = row + ix;
+      if (!isSolid(idx)) continue;
+      const z = heights[idx];
+      const solidL = ix > 0 && isSolid(idx - 1);
+      const solidR = ix + 1 < nx && isSolid(idx + 1);
+      const solidD = iy > 0 && isSolid(idx - nx);
+      const solidU = iy + 1 < ny && isSolid(idx + nx);
+
+      let gx = 0;
+      const dL = solidL ? z - heights[idx - 1] : Infinity;
+      const dR = solidR ? heights[idx + 1] - z : Infinity;
+      const okL = solidL && Math.abs(dL) <= slopeClamp;
+      const okR = solidR && Math.abs(dR) <= slopeClamp;
+      if (okL && okR) gx = (dL + dR) / (2 * dx);
+      else if (okL) gx = dL / dx;
+      else if (okR) gx = dR / dx;
+
+      let gy = 0;
+      const dD = solidD ? z - heights[idx - nx] : Infinity;
+      const dU = solidU ? heights[idx + nx] - z : Infinity;
+      const okD = solidD && Math.abs(dD) <= slopeClamp;
+      const okU = solidU && Math.abs(dU) <= slopeClamp;
+      if (okD && okU) gy = (dD + dU) / (2 * dy);
+      else if (okD) gy = dD / dy;
+      else if (okU) gy = dU / dy;
+
+      const len = Math.hypot(-gx, -gy, 1.0);
+      if (len > 1e-9 && Number.isFinite(len)) {
+        const inv = 1.0 / len;
+        cellNx[idx] = -gx * inv;
+        cellNy[idx] = -gy * inv;
+        cellNz[idx] = inv;
+      } else {
+        cellNx[idx] = 0;
+        cellNy[idx] = 0;
+        cellNz[idx] = 1;
+      }
+
+      if (hasBottom) {
+        const zb = bottomZ[idx];
+        let bgx = 0;
+        const bdL = solidL ? zb - bottomZ[idx - 1] : Infinity;
+        const bdR = solidR ? bottomZ[idx + 1] - zb : Infinity;
+        const bokL = solidL && Math.abs(bdL) <= slopeClamp;
+        const bokR = solidR && Math.abs(bdR) <= slopeClamp;
+        if (bokL && bokR) bgx = (bdL + bdR) / (2 * dx);
+        else if (bokL) bgx = bdL / dx;
+        else if (bokR) bgx = bdR / dx;
+
+        let bgy = 0;
+        const bdD = solidD ? zb - bottomZ[idx - nx] : Infinity;
+        const bdU = solidU ? bottomZ[idx + nx] - zb : Infinity;
+        const bokD = solidD && Math.abs(bdD) <= slopeClamp;
+        const bokU = solidU && Math.abs(bdU) <= slopeClamp;
+        if (bokD && bokU) bgy = (bdD + bdU) / (2 * dy);
+        else if (bokD) bgy = bdD / dy;
+        else if (bokU) bgy = bdU / dy;
+
+        const bLen = Math.hypot(bgx, bgy, 1.0);
+        if (bLen > 1e-9 && Number.isFinite(bLen)) {
+          const bInv = 1.0 / bLen;
+          botNx[idx] = bgx * bInv;
+          botNy[idx] = bgy * bInv;
+          botNz[idx] = -bInv;
+        } else {
+          botNx[idx] = 0;
+          botNy[idx] = 0;
+          botNz[idx] = -1;
+        }
+      }
+    }
+  }
+
   // 6 vertices per quad, 9 floats per vertex
   const buf = new Float32Array(Math.max(1, quadCount) * 6 * 9);
   let ptr = 0;
@@ -424,6 +512,79 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
   const pushQuad = (ax, ay, az, bx, by, bz, cx, cy, cz, dxp, dyp, dzp, nmx, nmy, nmz, r, g, b) => {
     pushTri(ax, ay, az, bx, by, bz, cx, cy, cz, nmx, nmy, nmz, r, g, b);
     pushTri(ax, ay, az, cx, cy, cz, dxp, dyp, dzp, nmx, nmy, nmz, r, g, b);
+  };
+
+  const pushSmoothQuad = (
+    ax, ay, az, anx, any, anz,
+    bx, by, bz, bnx, bny, bnz,
+    cx, cy, cz, cnx, cny, cnz,
+    dxp, dyp, dzp, dnx, dny, dnz,
+    r, g, b
+  ) => {
+    // Tri 1: A, B, C
+    buf[ptr++] = ax;  buf[ptr++] = ay;  buf[ptr++] = az;
+    buf[ptr++] = anx; buf[ptr++] = any; buf[ptr++] = anz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+
+    buf[ptr++] = bx;  buf[ptr++] = by;  buf[ptr++] = bz;
+    buf[ptr++] = bnx; buf[ptr++] = bny; buf[ptr++] = bnz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+
+    buf[ptr++] = cx;  buf[ptr++] = cy;  buf[ptr++] = cz;
+    buf[ptr++] = cnx; buf[ptr++] = cny; buf[ptr++] = cnz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+
+    // Tri 2: A, C, D
+    buf[ptr++] = ax;  buf[ptr++] = ay;  buf[ptr++] = az;
+    buf[ptr++] = anx; buf[ptr++] = any; buf[ptr++] = anz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+
+    buf[ptr++] = cx;  buf[ptr++] = cy;  buf[ptr++] = cz;
+    buf[ptr++] = cnx; buf[ptr++] = cny; buf[ptr++] = cnz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+
+    buf[ptr++] = dxp; buf[ptr++] = dyp; buf[ptr++] = dzp;
+    buf[ptr++] = dnx; buf[ptr++] = dny; buf[ptr++] = dnz;
+    buf[ptr++] = r;   buf[ptr++] = g;   buf[ptr++] = b;
+  };
+
+  // Scratch vectors for zero-GC edge-aware corner normal averaging
+  const cn00 = new Float32Array(3);
+  const cn10 = new Float32Array(3);
+  const cn11 = new Float32Array(3);
+  const cn01 = new Float32Array(3);
+
+  const smoothCornerNormal = (out, gcx, gcy, zRef, fbNx, fbNy, fbNz, gridZ, nxArr, nyArr, nzArr) => {
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    for (let oy = -1; oy <= 0; oy++) {
+      const cy = gcy + oy;
+      if (cy < 0 || cy >= ny) continue;
+      const rOff = cy * nx;
+      for (let ox = -1; ox <= 0; ox++) {
+        const cx = gcx + ox;
+        if (cx < 0 || cx >= nx) continue;
+        const nIdx = rOff + cx;
+        if (!isSolid(nIdx)) continue;
+        if (Math.abs(gridZ[nIdx] - zRef) <= smoothThresh) {
+          sx += nxArr[nIdx];
+          sy += nyArr[nIdx];
+          sz += nzArr[nIdx];
+        }
+      }
+    }
+    const len = Math.hypot(sx, sy, sz);
+    if (len > 1e-9 && Number.isFinite(len)) {
+      const inv = 1.0 / len;
+      out[0] = sx * inv;
+      out[1] = sy * inv;
+      out[2] = sz * inv;
+    } else {
+      out[0] = fbNx;
+      out[1] = fbNy;
+      out[2] = fbNz;
+    }
   };
 
   // Brushed CNC-machined aluminum/steel color palette
@@ -471,12 +632,44 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
     ];
   };
 
+  const hmDelta = compareHeatmap?.deltaZ && compareHeatmap.deltaZ.length === cellCount
+    ? compareHeatmap.deltaZ
+    : null;
+  const hmTol = Number(compareHeatmap?.tol ?? 0.05);
+  const hmScale = Math.max(hmTol * 9, 0.45);
+  const heatmapColor = (dz, isWall) => {
+    const dim = isWall ? 0.80 : 1.0;
+    if (Math.abs(dz) <= hmTol) {
+      // Emerald green: In tolerance (|Δz| <= tol)
+      return [0.13 * dim, 0.77 * dim, 0.45 * dim];
+    }
+    if (dz > hmTol) {
+      // Yellow -> Red: Excess uncut material left by G-code vs Plan (Δz > +tol)
+      const t = clamp((dz - hmTol) / hmScale, 0, 1);
+      return [
+        lerp(0.98, 0.94, t) * dim,
+        lerp(0.84, 0.18, t) * dim,
+        lerp(0.14, 0.16, t) * dim,
+      ];
+    }
+    // Cyan -> Blue: Overcut / gouge below Plan surface (Δz < -tol)
+    const t = clamp((-dz - hmTol) / hmScale, 0, 1);
+    return [
+      lerp(0.10, 0.12, t) * dim,
+      lerp(0.84, 0.34, t) * dim,
+      lerp(0.94, 0.96, t) * dim,
+    ];
+  };
+
   const skirtR = 0.38, skirtG = 0.44, skirtB = 0.51;
   const UNCUT_TOP = [0.98, 0.34, 0.22];
   const UNCUT_WALL = [0.84, 0.26, 0.16];
   const OVERCUT_TOP = [0.96, 0.14, 0.22];
   const OVERCUT_WALL = [0.78, 0.10, 0.18];
-  const diffWallColor = (st, fallback) => (st === 1 ? UNCUT_WALL : st === 2 ? OVERCUT_WALL : fallback);
+  const diffWallColor = (cellIdx, st, fallback) => {
+    if (hmDelta) return heatmapColor(hmDelta[cellIdx], true);
+    return st === 1 ? UNCUT_WALL : st === 2 ? OVERCUT_WALL : fallback;
+  };
 
   // Pass 2: emit solid cell tops, sculpted/flat bottoms, exposed/through walls, and interior step walls
   for (let iy = 0; iy < ny; iy++) {
@@ -503,73 +696,61 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
       const x0 = xMin + ix * dx;
       const x1 = x0 + dx;
 
-      // Compute smooth bevel/cone normal while ignoring steep vertical cliffs & open voids
       const solidL = ix > 0 && isSolid(idx - 1);
       const solidR = ix + 1 < nx && isSolid(idx + 1);
       const solidD = iy > 0 && isSolid(idx - nx);
       const solidU = iy + 1 < ny && isSolid(idx + nx);
 
-      const zL = solidL ? heights[idx - 1] : z;
-      const zR = solidR ? heights[idx + 1] : z;
-      const zD = solidD ? heights[idx - nx] : z;
-      const zU = solidU ? heights[idx + nx] : z;
+      const nmx = cellNx[idx];
+      const nmy = cellNy[idx];
+      const nmz = cellNz[idx];
 
-      let gx = 0;
-      const dL = z - zL;
-      const dR = zR - z;
-      if (Math.abs(dL) <= slopeClamp && Math.abs(dR) <= slopeClamp) gx = (dL + dR) / (2 * dx);
-      else if (Math.abs(dL) <= slopeClamp) gx = dL / dx;
-      else if (Math.abs(dR) <= slopeClamp) gx = dR / dx;
-
-      let gy = 0;
-      const dD = z - zD;
-      const dU = zU - z;
-      if (Math.abs(dD) <= slopeClamp && Math.abs(dU) <= slopeClamp) gy = (dD + dU) / (2 * dy);
-      else if (Math.abs(dD) <= slopeClamp) gy = dD / dy;
-      else if (Math.abs(dU) <= slopeClamp) gy = dU / dy;
-
-      const invLen = 1.0 / Math.hypot(-gx, -gy, 1.0);
-      const nmx = -gx * invLen;
-      const nmy = -gy * invLen;
-      const nmz = invLen;
+      // Edge-aware smooth corner normals for the top quad (+Z winding)
+      smoothCornerNormal(cn00, ix,     iy,     z, nmx, nmy, nmz, heights, cellNx, cellNy, cellNz);
+      smoothCornerNormal(cn10, ix + 1, iy,     z, nmx, nmy, nmz, heights, cellNx, cellNy, cellNz);
+      smoothCornerNormal(cn11, ix + 1, iy + 1, z, nmx, nmy, nmz, heights, cellNx, cellNy, cellNz);
+      smoothCornerNormal(cn01, ix,     iy + 1, z, nmx, nmy, nmz, heights, cellNx, cellNy, cellNz);
 
       const st = cellDiff ? cellDiff[idx] : 0;
-      const [tr, tg, tb] = st === 1 ? UNCUT_TOP : st === 2 ? OVERCUT_TOP : topColor(z, nmz);
-      // Cell top quad (+Z winding)
-      pushQuad(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z, nmx, nmy, nmz, tr, tg, tb);
+      const [tr, tg, tb] = hmDelta
+        ? heatmapColor(hmDelta[idx], false)
+        : st === 1
+          ? UNCUT_TOP
+          : st === 2
+            ? OVERCUT_TOP
+            : topColor(z, nmz);
+      // Cell top quad (+Z winding) with edge-aware smooth vertex normals
+      pushSmoothQuad(
+        x0, y0, z, cn00[0], cn00[1], cn00[2],
+        x1, y0, z, cn10[0], cn10[1], cn10[2],
+        x1, y1, z, cn11[0], cn11[1], cn11[2],
+        x0, y1, z, cn01[0], cn01[1], cn01[2],
+        tr, tg, tb
+      );
 
       // Sculpted underside quad (-Z winding, carrying Op 1 machined pockets/bosses/holes/chamfers)
       if (hasBottom) {
-        const zbL = solidL ? bottomZ[idx - 1] : zb;
-        const zbR = solidR ? bottomZ[idx + 1] : zb;
-        const zbD = solidD ? bottomZ[idx - nx] : zb;
-        const zbU = solidU ? bottomZ[idx + nx] : zb;
-
-        let bgx = 0;
-        const bdL = zb - zbL;
-        const bdR = zbR - zb;
-        if (Math.abs(bdL) <= slopeClamp && Math.abs(bdR) <= slopeClamp) bgx = (bdL + bdR) / (2 * dx);
-        else if (Math.abs(bdL) <= slopeClamp) bgx = bdL / dx;
-        else if (Math.abs(bdR) <= slopeClamp) bgx = bdR / dx;
-
-        let bgy = 0;
-        const bdD = zb - zbD;
-        const bdU = zbU - zb;
-        if (Math.abs(bdD) <= slopeClamp && Math.abs(bdU) <= slopeClamp) bgy = (bdD + bdU) / (2 * dy);
-        else if (Math.abs(bdD) <= slopeClamp) bgy = bdD / dy;
-        else if (Math.abs(bdU) <= slopeClamp) bgy = bdU / dy;
-
-        const bInvLen = 1.0 / Math.hypot(bgx, bgy, 1.0);
-        const bnmx = bgx * bInvLen;
-        const bnmy = bgy * bInvLen;
-        const bnmz = -bInvLen;
+        const bnmx = botNx[idx];
+        const bnmy = botNy[idx];
+        const bnmz = botNz[idx];
+        smoothCornerNormal(cn01, ix,     iy + 1, zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
+        smoothCornerNormal(cn11, ix + 1, iy + 1, zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
+        smoothCornerNormal(cn10, ix + 1, iy,     zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
+        smoothCornerNormal(cn00, ix,     iy,     zb, bnmx, bnmy, bnmz, bottomZ, botNx, botNy, botNz);
         const [br, bg, bb] = bottomColor(zb, bnmz);
-        pushQuad(x0, y1, zb, x1, y1, zb, x1, y0, zb, x0, y0, zb, bnmx, bnmy, bnmz, br, bg, bb);
+        pushSmoothQuad(
+          x0, y1, zb, cn01[0], cn01[1], cn01[2],
+          x1, y1, zb, cn11[0], cn11[1], cn11[2],
+          x1, y0, zb, cn10[0], cn10[1], cn10[2],
+          x0, y0, zb, cn00[0], cn00[1], cn00[2],
+          br, bg, bb
+        );
       }
 
       // West (-X) outer billet skirt OR through-cut wall
       if (!solidL) {
         const [wr, wg, wb] = diffWallColor(
+          idx,
           st,
           ix === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
@@ -579,6 +760,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
       // East (+X) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidR) {
         const [wr, wg, wb] = diffWallColor(
+          idx,
           st,
           ix + 1 === nx ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
@@ -589,22 +771,22 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
         const stN = cellDiff ? cellDiff[idx + 1] : 0;
         const hiALo = Math.max(zb, zN);
         if (z - hiALo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(st, wallColor((hiALo + z) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((hiALo + z) * 0.5));
           pushQuad(x1, y0, hiALo, x1, y1, hiALo, x1, y1, z, x1, y0, z, 1, 0, 0, wr, wg, wb);
         }
         const loAHi = Math.min(z, zbN);
         if (loAHi - zb > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(st, wallColor((zb + loAHi) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((zb + loAHi) * 0.5));
           pushQuad(x1, y0, zb, x1, y1, zb, x1, y1, loAHi, x1, y0, loAHi, 1, 0, 0, wr, wg, wb);
         }
         const hiBLo = Math.max(zbN, z);
         if (zN - hiBLo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(stN, wallColor((hiBLo + zN) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx + 1, stN, wallColor((hiBLo + zN) * 0.5));
           pushQuad(x1, y1, hiBLo, x1, y0, hiBLo, x1, y0, zN, x1, y1, zN, -1, 0, 0, wr, wg, wb);
         }
         const loBHi = Math.min(zN, zb);
         if (loBHi - zbN > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(stN, wallColor((zbN + loBHi) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx + 1, stN, wallColor((zbN + loBHi) * 0.5));
           pushQuad(x1, y1, zbN, x1, y0, zbN, x1, y0, loBHi, x1, y1, loBHi, -1, 0, 0, wr, wg, wb);
         }
       }
@@ -612,6 +794,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
       // South (-Y) outer billet skirt OR through-cut wall
       if (!solidD) {
         const [wr, wg, wb] = diffWallColor(
+          idx,
           st,
           iy === 0 ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
@@ -621,6 +804,7 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
       // North (+Y) outer billet skirt, through-cut wall, OR interior top/bottom step walls
       if (!solidU) {
         const [wr, wg, wb] = diffWallColor(
+          idx,
           st,
           iy + 1 === ny ? [skirtR, skirtG, skirtB] : wallColor((zb + z) * 0.5)
         );
@@ -631,22 +815,22 @@ function buildSolidHeightMesh(heights, M, cellDiff = null, bottomZ = null) {
         const stN = cellDiff ? cellDiff[idx + nx] : 0;
         const hiALo = Math.max(zb, zN);
         if (z - hiALo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(st, wallColor((hiALo + z) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((hiALo + z) * 0.5));
           pushQuad(x1, y1, hiALo, x0, y1, hiALo, x0, y1, z, x1, y1, z, 0, 1, 0, wr, wg, wb);
         }
         const loAHi = Math.min(z, zbN);
         if (loAHi - zb > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(st, wallColor((zb + loAHi) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx, st, wallColor((zb + loAHi) * 0.5));
           pushQuad(x1, y1, zb, x0, y1, zb, x0, y1, loAHi, x1, y1, loAHi, 0, 1, 0, wr, wg, wb);
         }
         const hiBLo = Math.max(zbN, z);
         if (zN - hiBLo > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(stN, wallColor((hiBLo + zN) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx + nx, stN, wallColor((hiBLo + zN) * 0.5));
           pushQuad(x0, y1, hiBLo, x1, y1, hiBLo, x1, y1, zN, x0, y1, zN, 0, -1, 0, wr, wg, wb);
         }
         const loBHi = Math.min(zN, zb);
         if (loBHi - zbN > wallThresh) {
-          const [wr, wg, wb] = diffWallColor(stN, wallColor((zbN + loBHi) * 0.5));
+          const [wr, wg, wb] = diffWallColor(idx + nx, stN, wallColor((zbN + loBHi) * 0.5));
           pushQuad(x0, y1, zbN, x1, y1, zbN, x1, y1, loBHi, x0, y1, loBHi, 0, -1, 0, wr, wg, wb);
         }
       }
@@ -1716,7 +1900,13 @@ export class ClearNCVisualizer {
     this.gcodeVerification = null;
     this.gcodeTextMap = null;
     this._gcodeLinesCache = new Map();
+    this._ncModalsCache = new Map();
+    this._segModalsCache = new WeakMap();
+    this._compareHeatmapCache = new WeakMap();
     this.simSource = 'plan'; // 'plan' | 'gcode' | 'compare'
+    this.showCncModals = false; // Collapsed pill by default in G-Code/Compare modes
+    this.showCompareHeatmap = false; // Default OFF so Compare toolpath overlay stays clean
+    this._lastCncModalsSnapshot = null;
     this.focusedDivergence = null;
     this._lastNotifiedGcodeKey = null;
     this._activeHudGcodeMeta = null;
@@ -1899,7 +2089,18 @@ export class ClearNCVisualizer {
               <div class="viz-hud-rotary" data-el="hud-rotary" style="display:none;"></div>
               <div class="viz-hud-tailstock" data-el="hud-tailstock" style="display:none;"></div>
             </div>
-            <button type="button" class="viz-compare-badge" data-el="compare-badge" style="display:none;"></button>
+            <div class="viz-compare-bar" data-el="compare-bar" style="display:none;">
+              <button type="button" class="viz-compare-badge" data-el="compare-badge" style="display:none;"></button>
+              <button type="button" class="viz-heatmap-btn" data-el="compare-heatmap-btn" style="display:none;" title="Toggle 3D cut-surface deviation heatmap (G-Code vs Plan heightfield)">Heatmap</button>
+            </div>
+            <div class="viz-cnc-modals collapsed" data-el="cnc-modals" style="display:none;">
+              <button type="button" class="viz-cnc-modals-hdr" data-el="cnc-modals-hdr" aria-expanded="false" title="Toggle live CNC controller modals &amp; Distance-to-Go readout">
+                <span class="viz-cnc-modals-label">CNC Modals</span>
+                <span class="viz-cnc-modals-summary" data-el="cnc-modals-summary"></span>
+                <span class="viz-cnc-modals-caret" data-el="cnc-modals-caret">&#9656;</span>
+              </button>
+              <div class="viz-cnc-modals-body" data-el="cnc-modals-body"></div>
+            </div>
           </div>
 
           <button type="button" class="viz-crash-pill" data-el="crash-pill" style="display:none;"></button>
@@ -1942,6 +2143,9 @@ export class ClearNCVisualizer {
             <span class="viz-leg" data-leg="cmp-plan" style="display:none;"><i style="background:rgba(134, 239, 172, 0.65)"></i>Plan</span>
             <span class="viz-leg" data-leg="cmp-gcode" style="display:none;"><i style="background:#06b6d4"></i>G-Code</span>
             <span class="viz-leg" data-leg="cmp-div" style="display:none;"><i style="background:#f97316"></i>Divergence</span>
+            <span class="viz-leg" data-leg="cmp-hm-intol" style="display:none;"><i style="background:#22c55e"></i>In-Tol (&le;0.05mm)</span>
+            <span class="viz-leg" data-leg="cmp-hm-excess" style="display:none;"><i style="background:linear-gradient(90deg,#facc15,#ef4444)"></i>Excess (+&Delta;Z)</span>
+            <span class="viz-leg" data-leg="cmp-hm-overcut" style="display:none;"><i style="background:linear-gradient(90deg,#22d3ee,#2563eb)"></i>Overcut (-&Delta;Z)</span>
             <span class="viz-leg" data-leg="rapid"><i style="background:#f59e0b"></i>Rapid</span>
             <span class="viz-leg" data-leg="cycle"><i style="background:#38bdf8"></i>Cycle</span>
             <span class="viz-leg" data-leg="probe"><i style="background:#e879f9"></i>Probe</span>
@@ -1995,7 +2199,14 @@ export class ClearNCVisualizer {
     this.hudSubEl = q('[data-el="hud-sub"]');
     this.hudCoordsEl = q('[data-el="hud-coords"]');
     this.hudGcodeEl = q('[data-el="hud-gcode"]');
+    this.compareBarEl = q('[data-el="compare-bar"]');
     this.compareBadgeEl = q('[data-el="compare-badge"]');
+    this.compareHeatmapBtnEl = q('[data-el="compare-heatmap-btn"]');
+    this.cncModalsEl = q('[data-el="cnc-modals"]');
+    this.cncModalsHdrEl = q('[data-el="cnc-modals-hdr"]');
+    this.cncModalsSummaryEl = q('[data-el="cnc-modals-summary"]');
+    this.cncModalsCaretEl = q('[data-el="cnc-modals-caret"]');
+    this.cncModalsBodyEl = q('[data-el="cnc-modals-body"]');
     this.hudRotaryEl = q('[data-el="hud-rotary"]');
     this.hudTailstockEl = q('[data-el="hud-tailstock"]');
     this.hudLegendEl = q('[data-el="hud-legend"]');
@@ -2158,6 +2369,16 @@ export class ClearNCVisualizer {
       const next = allDivs[(curIdx + 1) % allDivs.length];
       this.jumpToDivergence(next);
       this.onDivergenceClick(next);
+    });
+
+    this.compareHeatmapBtnEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setCompareHeatmap(!this.showCompareHeatmap);
+    });
+
+    this.cncModalsHdrEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setCncModalsOpen(!this.showCncModals);
     });
 
     this.renderModeEl.addEventListener('change', () => {
@@ -2733,6 +2954,8 @@ export class ClearNCVisualizer {
     const hasGcodeSim = Boolean(this.gcodeSimulation && this.gcodeSimulation.setups?.length > 0);
     const isCompare = this.simSource === 'compare' && hasGcodeSim;
     const setupDivCount = isCompare ? this._getSetupDivergences(setup).length : 0;
+    const compareHm = isCompare && this.showCompareHeatmap ? this._getCompareHeatmapData(setup) : null;
+    const hasCompareHm = Boolean(compareHm);
     const hasCollisions = (sim?.collisions?.length || 0) > 0;
     const hasGouges = (this.gouges || []).length > 0;
     const hasMesh = Boolean(this.targetCadMesh && (this.targetCadMesh.positions_f32_b64 || this.targetCadMesh.pos_f32_b64));
@@ -2743,6 +2966,9 @@ export class ClearNCVisualizer {
       'cmp-plan': this.showToolpaths && isCompare,
       'cmp-gcode': this.showToolpaths && isCompare,
       'cmp-div': isCompare && setupDivCount > 0,
+      'cmp-hm-intol': hasCompareHm,
+      'cmp-hm-excess': hasCompareHm,
+      'cmp-hm-overcut': hasCompareHm,
       rapid: this.showToolpaths && this.showRapids,
       cycle: this.showToolpaths,
       probe: this.showToolpaths && !isMill5,
@@ -2923,8 +3149,13 @@ export class ClearNCVisualizer {
     this.gcodeCompare = gcodeCompare || null;
     this.gcodeVerification = gcodeVerification || null;
     this._setGcodeTextSource(gcodeText);
+    this._ncModalsCache.clear();
+    this._segModalsCache = new WeakMap();
+    this._compareHeatmapCache = new WeakMap();
+    this._lastCncModalsSnapshot = null;
     if (!this.gcodeSimulation) {
       this.simSource = 'plan';
+      this.showCompareHeatmap = false;
     }
     this.simulation =
       this.simSource === 'plan'
@@ -4229,12 +4460,461 @@ export class ClearNCVisualizer {
     this._syncCheckpointPanel();
   }
 
+  setCncModalsOpen(open) {
+    this.showCncModals = Boolean(open);
+    if (this.cncModalsEl) {
+      this.cncModalsEl.classList.toggle('collapsed', !this.showCncModals);
+    }
+    if (this.cncModalsHdrEl) {
+      this.cncModalsHdrEl.setAttribute('aria-expanded', String(this.showCncModals));
+    }
+    if (this.cncModalsCaretEl) {
+      this.cncModalsCaretEl.innerHTML = this.showCncModals ? '&#9662;' : '&#9656;';
+    }
+    this.render();
+  }
+
+  setCompareHeatmap(enabled) {
+    const next = Boolean(enabled);
+    if (this.showCompareHeatmap === next) return;
+    this.showCompareHeatmap = next;
+    this._glMeshKey = '';
+    const setup = this._activeSetup();
+    this._renderCompareBadge(setup);
+    this._syncLegend();
+    this.render();
+  }
+
+  _getCompareHeatmapData(setup) {
+    if (this.simSource !== 'compare' || !setup?.mill || !this.gcodeSimulation) return null;
+    const planSetup = this._getPlanSetupForActive();
+    if (!planSetup?.mill) return null;
+    const M = setup.mill;
+    const PM = planSetup.mill;
+    const nx = M.nx;
+    const ny = M.ny;
+    if (!nx || !ny) return null;
+
+    const tol = Number(this.gcodeCompare?.tolerance_mm ?? 0.05);
+    const cached = this._compareHeatmapCache.get(setup);
+    if (cached && cached.planMill === PM && cached.tol === tol) {
+      return cached;
+    }
+
+    const gcDec = this._getDecodedMillGrids(M);
+    const plDec = this._getDecodedMillGrids(PM);
+    const zGc = gcDec?.final;
+    const zPl = plDec?.final;
+    if (!zGc || !zPl || zGc.length !== nx * ny) return null;
+
+    const cellCount = nx * ny;
+    const deltaZ = new Float32Array(cellCount);
+    const bot = gcDec.bottom;
+    const zMin = M.stock_min[2];
+    const sameGrid = PM.nx === nx && PM.ny === ny && zPl.length === cellCount;
+    const pNx = PM.nx;
+    const pNy = PM.ny;
+
+    let totalCells = 0;
+    let inTolCount = 0;
+    let excessCount = 0;
+    let overcutCount = 0;
+    let maxExcessMm = 0;
+    let maxOvercutMm = 0;
+
+    for (let iy = 0; iy < ny; iy++) {
+      const row = iy * nx;
+      const pIy = sameGrid ? iy : clamp(Math.floor(((iy + 0.5) * pNy) / ny), 0, pNy - 1);
+      const pRow = pIy * pNx;
+      for (let ix = 0; ix < nx; ix++) {
+        const idx = row + ix;
+        const pIdx = sameGrid ? idx : pRow + clamp(Math.floor(((ix + 0.5) * pNx) / nx), 0, pNx - 1);
+        const zb = bot ? bot[idx] : zMin;
+        const zg = zGc[idx];
+        const zp = zPl[pIdx];
+        const solidG = zg > zb + 0.04;
+        const solidP = zp > zb + 0.04;
+        if (!solidG && !solidP) {
+          deltaZ[idx] = 0;
+          continue;
+        }
+        const dz = zg - zp;
+        deltaZ[idx] = dz;
+        totalCells++;
+        if (Math.abs(dz) <= tol) {
+          inTolCount++;
+        } else if (dz > tol) {
+          excessCount++;
+          if (dz > maxExcessMm) maxExcessMm = dz;
+        } else {
+          overcutCount++;
+          if (-dz > maxOvercutMm) maxOvercutMm = -dz;
+        }
+      }
+    }
+
+    const denom = Math.max(1, totalCells);
+    const result = {
+      planMill: PM,
+      tol,
+      deltaZ,
+      gcodeHeights: zGc,
+      totalCells,
+      inTolCount,
+      excessCount,
+      overcutCount,
+      inTolPct: (inTolCount / denom) * 100,
+      excessPct: (excessCount / denom) * 100,
+      overcutPct: (overcutCount / denom) * 100,
+      maxExcessMm,
+      maxOvercutMm,
+    };
+    this._compareHeatmapCache.set(setup, result);
+    return result;
+  }
+
+  _getNcModalsTable(setup) {
+    const key = this._resolveGcodeProgramKey(setup);
+    if (!key) return null;
+    const cached = this._ncModalsCache.get(key);
+    if (cached) return cached;
+    if (!this._gcodeLinesCache.has(key)) {
+      const text = this.gcodeTextMap?.[key];
+      if (typeof text === 'string') {
+        this._gcodeLinesCache.set(key, text.split(/\r?\n/));
+      } else {
+        return null;
+      }
+    }
+    const lines = this._gcodeLinesCache.get(key) || [];
+    const isLathe = this.simulation?.flavor === 'lathe';
+    let workOffset = null;
+    let activeG = null;
+    let cannedG = null;
+    let g43H = null;
+    let retractMode = null;
+    let feedMode = null;
+    let toolCode = null;
+    let spindleRpm = null;
+    let feedVal = null;
+
+    const table = new Array(lines.length);
+    for (let li = 0; li < lines.length; li++) {
+      // Strip comments (...) and ;...
+      const raw = String(lines[li] || '');
+      const clean = raw
+        .replace(/;.*$/, '')
+        .replace(/\([^)]*\)/g, ' ')
+        .toUpperCase();
+
+      let lineCycle = null;
+      const cycMatch = clean.match(/\bCYCLE(\d+)\b/);
+      if (cycMatch) {
+        const cname = `CYCLE${cycMatch[1]}`;
+        if (/\bMCALL\b/.test(clean)) cannedG = cname;
+        else lineCycle = cname;
+      } else if (/\bMCALL\b/.test(clean)) {
+        cannedG = null;
+      }
+
+      const hasG50 = /\bG0*50\b/.test(clean);
+      const hasG43 = /\bG0*43(?:\.\d+)?\b/.test(clean);
+      const hasG49 = /\bG0*49\b/.test(clean);
+      if (hasG49) g43H = null;
+
+      // Tool word Txx or Txxxx (lathe T0101)
+      const tMatch = clean.match(/(?:^|[^A-Z])T(\d{1,4})\b/);
+      if (tMatch) {
+        const digits = tMatch[1];
+        toolCode = digits.length === 1 ? `T0${digits}` : `T${digits}`;
+      }
+
+      // G43 Hxx length offset
+      const hMatch = clean.match(/(?:^|[^A-Z])H(\d{1,3})\b/);
+      if (hasG43 && hMatch) {
+        const hd = hMatch[1];
+        g43H = `G43 H${hd.length === 1 ? '0' + hd : hd}`;
+      }
+
+      // Work offset: G54.1 Pn, G15 Hn, or G54..G59
+      const g541 = clean.match(/\bG54\.1\b(?:\s+P(\d+))?/);
+      const g15 = clean.match(/\bG0*15\b.*\bH(\d+)\b/);
+      const g5x = clean.match(/\bG0*(5[4-9])\b/);
+      if (g541) {
+        workOffset = g541[1] ? `G54.1 P${g541[1]}` : 'G54.1';
+      } else if (g15) {
+        workOffset = `G15 H${g15[1]}`;
+      } else if (g5x) {
+        workOffset = `G${g5x[1]}`;
+      }
+
+      // Motion & cycle G codes
+      const gTokens = clean.match(/\bG\d+(?:\.\d+)?\b/g) || [];
+      let sawCannedOnLine = false;
+      for (const tok of gTokens) {
+        const num = Number(tok.slice(1));
+        if (!Number.isFinite(num) || Math.abs(num - Math.round(num)) > 1e-6) continue;
+        const gi = Math.round(num);
+        if (gi === 0) { activeG = 'G00'; if (!sawCannedOnLine) cannedG = null; }
+        else if (gi === 1) { activeG = 'G01'; if (!sawCannedOnLine) cannedG = null; }
+        else if (gi === 2) { activeG = 'G02'; if (!sawCannedOnLine) cannedG = null; }
+        else if (gi === 3) { activeG = 'G03'; if (!sawCannedOnLine) cannedG = null; }
+        else if (gi === 80) { cannedG = null; }
+        else if (gi === 73 || gi === 77 || gi === 81 || gi === 82 || gi === 83 || gi === 84) {
+          cannedG = `G${gi}`;
+          sawCannedOnLine = true;
+        } else if (isLathe && (gi === 74 || gi === 76 || gi === 92)) {
+          lineCycle = `G${gi}`;
+        } else if (gi === 98) {
+          if (isLathe) feedMode = 'G98';
+          else retractMode = 'G98';
+        } else if (gi === 99) {
+          if (isLathe) feedMode = 'G99';
+          else retractMode = 'G99';
+        } else if (gi === 94) {
+          feedMode = 'G94';
+        } else if (gi === 95) {
+          feedMode = 'G95';
+        }
+      }
+
+      if (!hasG50) {
+        const sMatch = clean.match(/(?:^|[^A-Z0-9_])S(\d+(?:\.\d+)?)/);
+        if (sMatch) {
+          const sv = Number(sMatch[1]);
+          if (Number.isFinite(sv) && sv > 0) spindleRpm = Math.round(sv);
+        }
+      }
+      const fMatch = clean.match(/(?:^|[^A-Z0-9_])F(\d+(?:\.\d+)?)/);
+      if (fMatch) {
+        const fv = Number(fMatch[1]);
+        if (Number.isFinite(fv) && fv > 0) feedVal = Math.round(fv * 100) / 100;
+      }
+
+      table[li] = {
+        workOffset,
+        activeG: lineCycle || cannedG || activeG,
+        cannedG: lineCycle || cannedG,
+        g43H,
+        retractMode,
+        feedMode,
+        toolCode,
+        spindleRpm,
+        feedVal,
+      };
+    }
+
+    this._ncModalsCache.set(key, table);
+    return table;
+  }
+
+  _getSegmentModalsTable(setup) {
+    if (!setup || !Array.isArray(setup.segments)) return null;
+    const cached = this._segModalsCache.get(setup);
+    if (cached) return cached;
+    let workOffset = setup.referencing?.work_offset || setup.mill?.work_offset || null;
+    let spindleRpm = null;
+    let feedMmMin = null;
+    let retractMode = null;
+    const segs = setup.segments;
+    const out = new Array(segs.length);
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (s.work_offset) workOffset = s.work_offset;
+      if (Number.isFinite(s.spindle_rpm) && s.spindle_rpm > 0) spindleRpm = s.spindle_rpm;
+      if (Number.isFinite(s.feed_mm_min) && s.feed_mm_min > 0) feedMmMin = s.feed_mm_min;
+      if (s.retract_mode) retractMode = s.retract_mode;
+      out[i] = {
+        workOffset,
+        activeGCode: s.active_g_code || null,
+        retractMode: s.retract_mode || (s.kind === 'drill' ? retractMode : null),
+        spindleRpm,
+        feedMmMin,
+      };
+    }
+    this._segModalsCache.set(setup, out);
+    return out;
+  }
+
+  _computeControllerReadout(setup, seg, pos) {
+    if (!setup || !seg) return null;
+    const activeIdx = this._activeSegmentIndex(setup);
+    const segTable = this._getSegmentModalsTable(setup);
+    const segM = segTable && activeIdx >= 0 ? segTable[activeIdx] : null;
+    const lineNum = this._resolveActiveGcodeLine(setup, activeIdx);
+    const ncTable = lineNum ? this._getNcModalsTable(setup) : null;
+    const ncM = ncTable && lineNum > 0 && lineNum <= ncTable.length ? ncTable[lineNum - 1] : null;
+
+    const isLathe = this.simulation?.flavor === 'lathe';
+    const isMillTurnTurn =
+      this.simulation?.flavor === 'mill_turn' &&
+      (seg.from_dia != null || seg.to_dia != null);
+    const useDiaMode = isLathe || isMillTurnTurn;
+
+    const workOffset = segM?.workOffset || ncM?.workOffset || setup.referencing?.work_offset || setup.mill?.work_offset || 'G54';
+    const fallbackG =
+      seg.kind === 'rapid' ? 'G00'
+      : seg.kind === 'arc_cw' ? 'G02'
+      : seg.kind === 'arc_ccw' ? 'G03'
+      : seg.kind === 'drill' ? 'G81'
+      : seg.kind === 'thread' ? 'G92'
+      : seg.kind === 'cut' ? 'G01'
+      : null;
+    const activeGCode = segM?.activeGCode || ncM?.activeG || fallbackG;
+    const g43H = !useDiaMode ? (ncM?.g43H || null) : null;
+    const isDrillActive = !useDiaMode && (
+      seg.kind === 'drill' ||
+      /^(G81|G82|G83|G73|G84|G77)$/.test(String(activeGCode || ''))
+    );
+    const retractMode = isDrillActive
+      ? (segM?.retractMode || ncM?.retractMode || null)
+      : (!useDiaMode && ncM?.retractMode ? ncM.retractMode : null);
+    const toolCode = ncM?.toolCode || null;
+    const spindleRpm = segM?.spindleRpm ?? ncM?.spindleRpm ?? null;
+    const feedMmMin = segM?.feedMmMin ?? ncM?.feedVal ?? null;
+    const feedUnit = useDiaMode && (ncM?.feedMode === 'G99' || ncM?.feedMode === 'G95' || (feedMmMin != null && feedMmMin < 5))
+      ? 'mm/rev'
+      : 'mm/min';
+
+    const curPos = Array.isArray(pos) ? pos : (seg.to || [0, 0, 0]);
+    const target = Array.isArray(seg.to) ? seg.to : curPos;
+
+    if (useDiaMode) {
+      const curDia = isLathe
+        ? Math.abs(curPos[0] * 2)
+        : Math.hypot(curPos[0], curPos[1]) * 2;
+      const toDia = seg.to_dia != null
+        ? Math.abs(Number(seg.to_dia))
+        : (isLathe ? Math.abs(target[0] * 2) : Math.hypot(target[0], target[1]) * 2);
+      const curZ = Number(curPos[2] || 0);
+      const toZ = Number(target[2] || 0);
+      return {
+        mode: 'lathe',
+        workOffset,
+        activeGCode,
+        g43H,
+        retractMode,
+        feedMode: ncM?.feedMode || null,
+        toolCode,
+        toolName: seg.tool_name || null,
+        spindleRpm,
+        feedMmMin,
+        feedUnit,
+        workCoords: { dia: curDia, z: curZ },
+        dtg: { dia: toDia - curDia, z: toZ - curZ },
+      };
+    }
+
+    const cx = Number(curPos[0] || 0);
+    const cy = Number(curPos[1] || 0);
+    const cz = Number(curPos[2] || 0);
+    const tx = Number(target[0] || 0);
+    const ty = Number(target[1] || 0);
+    const tz = Number(target[2] || 0);
+    return {
+      mode: 'mill',
+      workOffset,
+      activeGCode,
+      g43H,
+      retractMode,
+      feedMode: ncM?.feedMode || null,
+      toolCode,
+      toolName: seg.tool_name || null,
+      spindleRpm,
+      feedMmMin,
+      feedUnit,
+      workCoords: { x: cx, y: cy, z: cz },
+      dtg: { x: tx - cx, y: ty - cy, z: tz - cz },
+    };
+  }
+
+  _updateCncModalsHud(setup, seg, pos) {
+    if (!this.cncModalsEl) return;
+    const isGcodeMode = this.simSource === 'gcode' || this.simSource === 'compare';
+    if (!isGcodeMode || !setup || !seg) {
+      this.cncModalsEl.style.display = 'none';
+      this._lastCncModalsSnapshot = null;
+      return;
+    }
+
+    const r = this._computeControllerReadout(setup, seg, pos);
+    this._lastCncModalsSnapshot = r;
+    if (!r) {
+      this.cncModalsEl.style.display = 'none';
+      return;
+    }
+
+    this.cncModalsEl.style.display = 'flex';
+    this.cncModalsEl.classList.toggle('collapsed', !this.showCncModals);
+    this.cncModalsHdrEl?.setAttribute('aria-expanded', String(this.showCncModals));
+    if (this.cncModalsCaretEl) {
+      this.cncModalsCaretEl.innerHTML = this.showCncModals ? '&#9662;' : '&#9656;';
+    }
+
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const summaryParts = [r.workOffset, r.activeGCode, r.toolCode].filter(Boolean);
+    if (this.cncModalsSummaryEl) {
+      this.cncModalsSummaryEl.textContent = summaryParts.join(' · ');
+    }
+
+    if (!this.showCncModals || !this.cncModalsBodyEl) return;
+
+    const gCls =
+      r.activeGCode === 'G00' ? 'is-rapid'
+      : /^(G81|G82|G83|G73|G84|G77|G74|G76|G92|CYCLE)/.test(String(r.activeGCode || '')) ? 'is-cycle'
+      : 'is-feed';
+
+    const chips = [];
+    if (r.workOffset) chips.push(`<span class="viz-cm-chip is-wo">${esc(r.workOffset)}</span>`);
+    if (r.activeGCode) chips.push(`<span class="viz-cm-chip ${gCls}">${esc(r.activeGCode)}</span>`);
+    if (r.g43H) chips.push(`<span class="viz-cm-chip is-h">${esc(r.g43H)}</span>`);
+    if (r.retractMode) chips.push(`<span class="viz-cm-chip is-ret">${esc(r.retractMode)}</span>`);
+    if (r.toolCode) chips.push(`<span class="viz-cm-chip is-tool">${esc(r.toolCode)}</span>`);
+    if (r.spindleRpm != null) chips.push(`<span class="viz-cm-chip is-s">S${Math.round(r.spindleRpm)}</span>`);
+    if (r.feedMmMin != null) {
+      const fStr = r.feedUnit === 'mm/rev' ? r.feedMmMin.toFixed(2) : String(Math.round(r.feedMmMin));
+      chips.push(`<span class="viz-cm-chip is-f">F${esc(fStr)}</span>`);
+    }
+
+    const fmtSigned = (v) => {
+      const n = Math.abs(v) < 0.0005 ? 0 : v;
+      return `${n >= 0 ? '+' : ''}${n.toFixed(3)}`;
+    };
+
+    const rowsHtml = r.mode === 'lathe'
+      ? `
+        <div class="viz-cm-row"><span class="viz-cm-ax">&Oslash;</span><span class="viz-cm-val">${r.workCoords.dia.toFixed(3)}</span><span class="viz-cm-dtg${Math.abs(r.dtg.dia) > 0.001 ? ' is-moving' : ''}">${fmtSigned(r.dtg.dia)}</span></div>
+        <div class="viz-cm-row"><span class="viz-cm-ax">Z</span><span class="viz-cm-val">${r.workCoords.z.toFixed(3)}</span><span class="viz-cm-dtg${Math.abs(r.dtg.z) > 0.001 ? ' is-moving' : ''}">${fmtSigned(r.dtg.z)}</span></div>
+      `
+      : `
+        <div class="viz-cm-row"><span class="viz-cm-ax">X</span><span class="viz-cm-val">${r.workCoords.x.toFixed(3)}</span><span class="viz-cm-dtg${Math.abs(r.dtg.x) > 0.001 ? ' is-moving' : ''}">${fmtSigned(r.dtg.x)}</span></div>
+        <div class="viz-cm-row"><span class="viz-cm-ax">Y</span><span class="viz-cm-val">${r.workCoords.y.toFixed(3)}</span><span class="viz-cm-dtg${Math.abs(r.dtg.y) > 0.001 ? ' is-moving' : ''}">${fmtSigned(r.dtg.y)}</span></div>
+        <div class="viz-cm-row"><span class="viz-cm-ax">Z</span><span class="viz-cm-val">${r.workCoords.z.toFixed(3)}</span><span class="viz-cm-dtg${Math.abs(r.dtg.z) > 0.001 ? ' is-moving' : ''}">${fmtSigned(r.dtg.z)}</span></div>
+      `;
+
+    const sfNote = [
+      r.spindleRpm != null ? `${Math.round(r.spindleRpm)} RPM` : null,
+      r.feedMmMin != null ? `${r.feedUnit === 'mm/rev' ? r.feedMmMin.toFixed(2) : Math.round(r.feedMmMin)} ${r.feedUnit}` : null,
+    ].filter(Boolean).join(' · ');
+
+    this.cncModalsBodyEl.innerHTML = `
+      <div class="viz-cm-chips">${chips.join('')}</div>
+      <div class="viz-cm-grid">
+        <div class="viz-cm-grid-hdr"><span>AX</span><span>WORK (mm)</span><span>DTG (&Delta;mm)</span></div>
+        ${rowsHtml}
+      </div>
+      ${sfNote ? `<div class="viz-cm-meta">${esc(sfNote)}</div>` : ''}
+    `;
+  }
+
   _renderCompareBadge(setup) {
     if (!this.compareBadgeEl) return;
     const show = this.simSource === 'compare' && Boolean(this.gcodeSimulation) && Boolean(setup);
     if (!show) {
+      if (this.compareBarEl) this.compareBarEl.style.display = 'none';
       this.compareBadgeEl.style.display = 'none';
       this.compareBadgeEl.innerHTML = '';
+      if (this.compareHeatmapBtnEl) this.compareHeatmapBtnEl.style.display = 'none';
       return;
     }
     const sc = this._getSetupCompare(setup);
@@ -4254,6 +4934,7 @@ export class ClearNCVisualizer {
         ? Boolean(gc.matched)
         : (maxDev <= tol && allDivs.length === 0);
 
+    const hm = this._getCompareHeatmapData(setup);
     const devTxt = maxDev.toFixed(2);
     const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let cls = 'viz-compare-badge is-match';
@@ -4275,10 +4956,28 @@ export class ClearNCVisualizer {
         : `Deviation exceeds ${tol.toFixed(2)} mm tolerance`;
     }
 
-    this.compareBadgeEl.className = cls;
+    const hmBreakdown = hm
+      ? `<span class="viz-compare-hm-stats">${hm.inTolPct.toFixed(1)}% In-Tol &middot; ${hm.excessPct.toFixed(1)}% Excess &middot; ${hm.overcutPct.toFixed(1)}% Overcut</span>`
+      : '';
+
+    this.compareBadgeEl.className = hm ? `${cls} has-hm-stats` : cls;
     this.compareBadgeEl.title = title;
-    this.compareBadgeEl.innerHTML = `<span class="viz-compare-dot"></span><span>${esc(label)}</span>`;
+    this.compareBadgeEl.innerHTML =
+      `<span class="viz-compare-main"><span class="viz-compare-dot"></span><span>${esc(label)}</span></span>${hmBreakdown}`;
     this.compareBadgeEl.style.display = 'inline-flex';
+
+    if (this.compareHeatmapBtnEl) {
+      if (hm) {
+        this.compareHeatmapBtnEl.style.display = 'inline-flex';
+        this.compareHeatmapBtnEl.classList.toggle('active', Boolean(this.showCompareHeatmap));
+        this.compareHeatmapBtnEl.textContent = this.showCompareHeatmap ? 'Heatmap: ON' : 'Heatmap';
+      } else {
+        this.compareHeatmapBtnEl.style.display = 'none';
+      }
+    }
+    if (this.compareBarEl) {
+      this.compareBarEl.style.display = 'flex';
+    }
   }
 
   _refAxisMeta(axis, isDark = this.theme === 'dark') {
@@ -4652,6 +5351,7 @@ export class ClearNCVisualizer {
       this.hudSubEl.textContent = 'Fix syntax errors or compile to visualize stock removal';
       this.hudCoordsEl.textContent = '';
       this._updateHudGcodeLine(null, null);
+      this._updateCncModalsHud(null, null, null);
       if (this.hudRotaryEl) {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
@@ -4668,6 +5368,7 @@ export class ClearNCVisualizer {
       this.hudSubEl.textContent = 'Press Play or drag scrubber to simulate cutting';
       this.hudCoordsEl.textContent = '';
       this._updateHudGcodeLine(null, null);
+      this._updateCncModalsHud(null, null, null);
       if (this.hudRotaryEl) {
         this.hudRotaryEl.style.display = 'none';
         this.hudRotaryEl.innerHTML = '';
@@ -4688,6 +5389,7 @@ export class ClearNCVisualizer {
     this.hudStepEl.textContent = `${opPrefix}S${seg.setup_index}.${seg.step_index} · ${seg.step_title}`;
     this.hudSubEl.textContent = `${seg.op_kind.toUpperCase()} · Tool: ${toolMeta} · ${seg.kind.toUpperCase()}`;
     this._updateHudGcodeLine(setup, seg);
+    this._updateCncModalsHud(setup, seg, pos);
 
     if (this.simulation.flavor === 'lathe') {
       const dia = Math.abs(pos[0] * 2);
@@ -7365,19 +8067,27 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
+    const activeCompareHeatmap =
+      this.simSource === 'compare' && this.showCompareHeatmap
+        ? this._getCompareHeatmapData(setup)
+        : null;
     const activeMillDiff =
-      this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
+      !activeCompareHeatmap && this.showStepDiff && this.setupIdx === 0 && this.stepDeviation?.available
         ? this.stepDeviation.millCellStatus
         : null;
     const hasVolumetricMesh = Boolean(
       M.volumetric_mesh && M.volumetric_mesh.final_mesh?.tri_count > 0
     );
     const useVolumetric3D =
-      useWebGL && hasVolumetricMesh && Number(setup.setup_index || 1) >= 2 && !activeMillDiff;
+      useWebGL && hasVolumetricMesh && Number(setup.setup_index || 1) >= 2 && !activeMillDiff && !activeCompareHeatmap;
     const useCadSolid =
-      useWebGL && !useVolumetric3D && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff;
+      useWebGL && !useVolumetric3D && this.renderMode === 'cad' && Boolean(M.cad) && !activeMillDiff && !activeCompareHeatmap;
     const heights =
-      useVolumetric3D || useCadSolid ? null : this._getMillHeightsAt(setup, fullCount);
+      useVolumetric3D || useCadSolid
+        ? null
+        : activeCompareHeatmap
+          ? activeCompareHeatmap.gcodeHeights
+          : this._getMillHeightsAt(setup, fullCount);
 
     // 1. Hardware-Accelerated WebGL Solid Mesh + Crisp Dark CAD Edges
     if (useWebGL && this.gl && (useVolumetric3D || useCadSolid || heights)) {
@@ -7412,13 +8122,22 @@ export class ClearNCVisualizer {
         }
       } else {
         const decodedMill = this._getDecodedMillGrids(M);
-        const diffTag = activeMillDiff
-          ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
-          : 'nodiff';
+        const diffTag = activeCompareHeatmap
+          ? `cmphm:${activeCompareHeatmap.inTolPct.toFixed(1)}:${activeCompareHeatmap.excessPct.toFixed(1)}:${activeCompareHeatmap.overcutPct.toFixed(1)}:${activeCompareHeatmap.tol}`
+          : activeMillDiff
+            ? `diff:${this.stepDeviation.matchPct}:${this.stepDeviation.overcutPct}`
+            : 'nodiff';
         const botTag = M.bottom_z_b64 ? M.bottom_z_b64.slice(0, 12) : 'flat';
-        const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${fullCount}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
+        const segTag = activeCompareHeatmap ? 'final' : String(fullCount);
+        const meshKey = `vox:${this.simSource}:${this.setupIdx}:${M.nx}x${M.ny}:${segTag}:${diffTag}:${botTag}:${M.final_z_b64 ? M.final_z_b64.slice(0, 16) : ''}`;
         if (this._glMeshKey !== meshKey) {
-          const built = buildSolidHeightMesh(heights, M, activeMillDiff, decodedMill.bottom);
+          const built = buildSolidHeightMesh(
+            heights,
+            M,
+            activeMillDiff,
+            decodedMill.bottom,
+            activeCompareHeatmap
+          );
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
           gl.bufferData(gl.ARRAY_BUFFER, built.data, gl.STATIC_DRAW);
           this._glVertexCount = built.vertexCount;

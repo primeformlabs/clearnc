@@ -23,7 +23,7 @@ use crate::cad_csg3d::{
 };
 use crate::expander::{EvalVal, ExpandedProgram, ExpandedSetup};
 use crate::motion::{Move, SetupMotion};
-use crate::simulate::{SetupSimulation, SimCollision, SimResolution, SimSegment, SimToolInfo};
+use crate::simulate::{SetupSimulation, SimCollision, SimModalTracker, SimResolution, SimSegment, SimToolInfo};
 use crate::units::Dimension;
 
 // ============================================================================
@@ -1522,8 +1522,10 @@ pub fn simulate_mill5_setup(
     let mut step_snapshots: Vec<Mill5StepSnapshot> = Vec::new();
     let mut seen_collisions: HashSet<(usize, usize, String)> = HashSet::new();
     let mut last_step: Option<(usize, String)> = None;
+    let mut modals = SimModalTracker::new(&sm.work_offset);
 
     for mv in &sm.moves {
+        modals.observe(mv);
         match mv.kind.as_str() {
             "tool_change" => {
                 cur_tool = mv.tool_name.clone();
@@ -1640,6 +1642,8 @@ pub fn simulate_mill5_setup(
                 .get("checkpoint")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             let ctrl_code = if mv.kind == "optional_stop" { Some("M01".into()) } else { None };
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "pause".into(),
@@ -1669,11 +1673,18 @@ pub fn simulate_mill5_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
 
         if mv.kind == "check_tool" {
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "probe".into(),
@@ -1703,6 +1714,11 @@ pub fn simulate_mill5_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             continue;
         }
@@ -1773,6 +1789,8 @@ pub fn simulate_mill5_setup(
                 .clone()
                 .or_else(|| mv.meta["work_plane"].as_str().map(str::to_string))
                 .or_else(|| cur_work_plane.clone());
+            let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+                modals.take_for_segment(mv, seg_idx, false);
             segments.push(SimSegment {
                 index: seg_idx,
                 kind: "probe".into(),
@@ -1802,6 +1820,11 @@ pub fn simulate_mill5_setup(
                 is_checkpoint: None,
                 arc_center: None,
                 arc_sweep_rad: None,
+                feed_mm_min,
+                spindle_rpm,
+                work_offset,
+                active_g_code,
+                retract_mode,
             });
             cur_pos = next_pos;
             cur_axis = next_axis;
@@ -2105,6 +2128,8 @@ pub fn simulate_mill5_setup(
         }
 
         let arc3d = arc_geom_3d(mv, seg_from_pt, seg_to_pt, next_axis);
+        let (feed_mm_min, spindle_rpm, work_offset, active_g_code, retract_mode) =
+            modals.take_for_segment(mv, seg_idx, true);
         segments.push(SimSegment {
             index: seg_idx,
             kind: seg_kind.to_string(),
@@ -2134,6 +2159,11 @@ pub fn simulate_mill5_setup(
             is_checkpoint: None,
             arc_center: arc3d.map(|(c, _)| c),
             arc_sweep_rad: arc3d.map(|(_, s)| s),
+            feed_mm_min,
+            spindle_rpm,
+            work_offset,
+            active_g_code,
+            retract_mode,
         });
 
         cur_pos = if is_drill_cycle {

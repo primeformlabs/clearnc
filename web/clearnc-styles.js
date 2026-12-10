@@ -2084,13 +2084,22 @@ export const STUDIO_CSS = /* css */ `
   text-overflow: ellipsis;
   color: var(--text-primary);
 }
-.viz-compare-badge {
-  display: inline-flex;
+.viz-compare-bar {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  padding: 3px 8px;
-  border-radius: 999px;
+  pointer-events: none;
+}
+.viz-compare-badge {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 10px;
   border: 1px solid var(--border-strong);
   background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
   color: var(--text-primary);
@@ -2098,13 +2107,27 @@ export const STUDIO_CSS = /* css */ `
   font-size: 9.5px;
   font-weight: 700;
   line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-align: left;
   backdrop-filter: blur(5px);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
   pointer-events: auto;
   cursor: default;
+}
+.viz-compare-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-compare-hm-stats {
+  font-size: 9px;
+  font-weight: 600;
+  opacity: 0.92;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 .viz-compare-badge.is-match {
   border-color: color-mix(in srgb, var(--green) 58%, transparent);
@@ -2133,6 +2156,206 @@ export const STUDIO_CSS = /* css */ `
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
+}
+.viz-heatmap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  pointer-events: auto;
+  backdrop-filter: blur(5px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.2);
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.viz-heatmap-btn:hover {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.16);
+}
+.viz-heatmap-btn.active {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.24);
+  color: #4ade80;
+}
+.studio-root[data-theme="light"] .viz-heatmap-btn.active {
+  background: rgba(22, 163, 74, 0.16);
+  color: #15803d;
+}
+/* Collapsible CNC Controller Modals & Dist-to-Go (DTG) Readout */
+.viz-cnc-modals {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 256px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+  pointer-events: auto;
+  overflow: hidden;
+}
+.viz-cnc-modals.collapsed {
+  width: auto;
+  border-radius: 999px;
+}
+.viz-cnc-modals-hdr {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s;
+}
+.viz-cnc-modals-hdr:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+.viz-cnc-modals-label {
+  color: var(--accent, #38bdf8);
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+.viz-cnc-modals-summary {
+  color: var(--text-secondary);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+.viz-cnc-modals-caret {
+  color: var(--text-muted);
+  font-size: 9px;
+  flex-shrink: 0;
+}
+.viz-cnc-modals-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 8px 7px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.viz-cnc-modals.collapsed .viz-cnc-modals-body {
+  display: none;
+}
+.viz-cm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.viz-cm-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-primary);
+}
+.viz-cm-chip.is-wo {
+  border-color: rgba(168, 85, 247, 0.48);
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+}
+.viz-cm-chip.is-feed {
+  border-color: rgba(34, 197, 94, 0.48);
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+.viz-cm-chip.is-rapid {
+  border-color: rgba(245, 158, 11, 0.52);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+.viz-cm-chip.is-cycle {
+  border-color: rgba(56, 189, 248, 0.52);
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+.viz-cm-chip.is-h,
+.viz-cm-chip.is-ret {
+  border-color: rgba(6, 182, 212, 0.42);
+  background: rgba(6, 182, 212, 0.13);
+  color: #22d3ee;
+}
+.studio-root[data-theme="light"] .viz-cm-chip.is-wo { color: #7e22ce; }
+.studio-root[data-theme="light"] .viz-cm-chip.is-feed { color: #15803d; }
+.studio-root[data-theme="light"] .viz-cm-chip.is-rapid { color: #b45309; }
+.studio-root[data-theme="light"] .viz-cm-chip.is-cycle { color: #0369a1; }
+.studio-root[data-theme="light"] .viz-cm-chip.is-h,
+.studio-root[data-theme="light"] .viz-cm-chip.is-ret { color: #0e7490; }
+.viz-cm-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+}
+.viz-cm-grid-hdr,
+.viz-cm-row {
+  display: grid;
+  grid-template-columns: 18px 1fr 1fr;
+  gap: 6px;
+  align-items: center;
+  text-align: right;
+}
+.viz-cm-grid-hdr {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  padding-bottom: 1px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+.viz-cm-grid-hdr > :first-child,
+.viz-cm-row > :first-child {
+  text-align: left;
+}
+.viz-cm-ax {
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.viz-cm-val {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.viz-cm-dtg {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.viz-cm-dtg.is-moving {
+  color: #38bdf8;
+  font-weight: 700;
+}
+.studio-root[data-theme="light"] .viz-cm-dtg.is-moving {
+  color: #0284c7;
+}
+.viz-cm-meta {
+  font-size: 9px;
+  color: var(--text-secondary);
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  padding-top: 3px;
 }
 .viz-hud-step {
   font-size: 12.5px;

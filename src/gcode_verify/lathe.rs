@@ -210,7 +210,7 @@ pub fn verify_lathe_gcode_with_options(
             Some(controller),
             Some(opts),
         );
-        prepare_gcode_simulation(&mut sim, &setup_key_by_idx);
+        prepare_gcode_simulation(&mut sim, gcode, &setup_key_by_idx);
         let mut gc_cuts_by_key: HashMap<String, usize> = HashMap::new();
         for s in &sim.setups {
             let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();

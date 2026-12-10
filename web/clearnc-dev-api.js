@@ -142,8 +142,18 @@ function buildApiDescriptor(version, engineVersion, isReady) {
       },
       'viz.setToggles': {
         summary: 'Set visualizer visibility toggles and sync toolbar buttons + bottom-left legend.',
-        params: { toggles: '{ toolpaths?, rapids?, fixtures?, stock?, datums?, profiles?, diagnostics?, autoPause? }' },
+        params: { toggles: '{ toolpaths?, rapids?, fixtures?, stock?, datums?, profiles?, diagnostics?, autoPause?, cncModals?, compareHeatmap? }' },
         returns: '{ ok, toggles, legendVisible, legendItems }',
+      },
+      'viz.setCncModals': {
+        summary: 'Expand or collapse the live CNC Controller Modals & Dist-to-Go (DTG) HUD drawer.',
+        params: { open: 'boolean' },
+        returns: '{ ok, open, cncModals, state }',
+      },
+      'viz.setCompareHeatmap': {
+        summary: 'Toggle the 3-axis Compare cut-surface deviation heatmap (Emerald In-Tol / Yellow-Red Excess / Cyan-Blue Overcut).',
+        params: { enabled: 'boolean' },
+        returns: '{ ok, enabled, compareHeatmap, legendItems, state }',
       },
       'viz.setCamera': {
         summary: 'Set camera preset view or explicit orbit/pan/zoom/view angles.',
@@ -403,6 +413,9 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
       const { legendVisible, legendItems } = getVisibleLegendItems(viz);
       const checkpoints = findCheckpoints(viz, setup);
       const swaps = findClampSwapSegments(setup);
+      const compareHm = viz.simSource === 'compare' && typeof viz._getCompareHeatmapData === 'function'
+        ? viz._getCompareHeatmapData(setup)
+        : null;
 
       return {
         available: Boolean(viz.simulation),
@@ -425,6 +438,11 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
               kind: activeSeg.kind,
               toolName: activeSeg.tool_name,
               gcodeLine: activeSeg.gcode_line ?? null,
+              activeGCode: activeSeg.active_g_code ?? null,
+              workOffset: activeSeg.work_offset ?? null,
+              feedMmMin: activeSeg.feed_mm_min ?? null,
+              spindleRpm: activeSeg.spindle_rpm ?? null,
+              retractMode: activeSeg.retract_mode ?? null,
               from: activeSeg.from,
               to: activeSeg.to,
               collision: Boolean(activeSeg.collision),
@@ -435,6 +453,19 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
           : null,
         activeGcodeLine,
         activeGcodeBlock,
+        cncModals: viz._lastCncModalsSnapshot || null,
+        compareHeatmap: compareHm
+          ? {
+              available: true,
+              active: Boolean(viz.showCompareHeatmap),
+              toleranceMm: compareHm.tol,
+              inTolPct: Number(compareHm.inTolPct.toFixed(1)),
+              excessPct: Number(compareHm.excessPct.toFixed(1)),
+              overcutPct: Number(compareHm.overcutPct.toFixed(1)),
+              maxExcessMm: Number(compareHm.maxExcessMm.toFixed(3)),
+              maxOvercutMm: Number(compareHm.maxOvercutMm.toFixed(3)),
+            }
+          : { available: false, active: false },
         activeClamps: getActiveClamps(viz, setup),
         stageCount: swaps.length + 1,
         checkpoints,
@@ -447,6 +478,8 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
           profiles: Boolean(viz.showProfiles),
           diagnostics: Boolean(viz.showDiagnostics),
           autoPause: Boolean(viz.autoPause),
+          cncModals: Boolean(viz.showCncModals),
+          compareHeatmap: Boolean(viz.showCompareHeatmap),
         },
         renderMode: effectiveRenderMode,
         camera: {
@@ -624,6 +657,12 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
       if (typeof toggles.autoPause === 'boolean') {
         viz._syncCheckpointPanel?.();
       }
+      if (typeof toggles.cncModals === 'boolean') {
+        viz.setCncModalsOpen?.(toggles.cncModals);
+      }
+      if (typeof toggles.compareHeatmap === 'boolean') {
+        viz.setCompareHeatmap?.(toggles.compareHeatmap);
+      }
       viz._syncLegend?.();
       viz.render();
 
@@ -633,6 +672,28 @@ export function createClearNCDevApi(studio, { version = DEV_API_VERSION } = {}) 
         toggles: vizApi.getState().toggles,
         legendVisible,
         legendItems,
+      };
+    },
+
+    setCncModals(open) {
+      const viz = ensureVizSynced();
+      if (!viz) return { ok: false, error: 'Visualizer not initialized' };
+      viz.setCncModalsOpen?.(Boolean(open));
+      const st = vizApi.getState();
+      return { ok: true, open: Boolean(viz.showCncModals), cncModals: st.cncModals, state: st };
+    },
+
+    setCompareHeatmap(enabled) {
+      const viz = ensureVizSynced();
+      if (!viz) return { ok: false, error: 'Visualizer not initialized' };
+      viz.setCompareHeatmap?.(Boolean(enabled));
+      const st = vizApi.getState();
+      return {
+        ok: true,
+        enabled: Boolean(viz.showCompareHeatmap),
+        compareHeatmap: st.compareHeatmap,
+        legendItems: st.legendItems,
+        state: st,
       };
     },
 

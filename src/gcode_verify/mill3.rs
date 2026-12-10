@@ -224,7 +224,7 @@ pub fn verify_mill_gcode_with_options(
 
     let gcode_sim = if !replayed_plan.setups.is_empty() && !prog.setups.is_empty() {
         let mut sim = simulate_program_with_resolution(prog, &replayed_plan, resolution);
-        prepare_gcode_simulation(&mut sim, &setup_key_by_idx);
+        prepare_gcode_simulation(&mut sim, gcode, &setup_key_by_idx);
         for s in &sim.setups {
             let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
             let pkey = setup_key_by_idx

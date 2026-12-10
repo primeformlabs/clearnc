@@ -2176,7 +2176,7 @@ pub fn verify_mill5_gcode(
         setups: replayed_setups,
     };
     let mut gc_sim = simulate_program_with_resolution(prog, &replay_plan, resolution);
-    prepare_gcode_simulation(&mut gc_sim, &setup_key_by_idx);
+    prepare_gcode_simulation(&mut gc_sim, gcode, &setup_key_by_idx);
     for s in &gc_sim.setups {
         let gc_cuts = s.segments.iter().filter(|seg| is_cutting_seg_kind(&seg.kind)).count();
         let pk = setup_key_by_idx
