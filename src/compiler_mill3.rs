@@ -76,6 +76,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
     let mut published_datum_xy: HashMap<String, (crate::motion::Mat3i, f64, f64)> = HashMap::new();
     let mut published_datum_bounds: HashMap<String, (crate::motion::Mat3i, f64, f64, f64, f64)> = HashMap::new();
     let mut prev_mill3_stock: HashMap<usize, crate::op2_stock_clip::Mill3SetupStockState> = HashMap::new();
+    let mut machined_faces: HashMap<&'static str, usize> = HashMap::new();
     let setup_orientations = crate::motion::resolve_setup_orientations(&prog.setups);
 
     for (setup_pos, setup) in prog.setups.iter().enumerate() {
@@ -216,14 +217,75 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
         // exposing datum slots/bores) and no explicit pause/reclamp precedes the first cut.
         let is_subsequent_setup =
             setup.index > 1 || setup.workholding.get("from_setup").is_some();
+        let declared_axis = resolved_ori
+            .map(|o| o.declared_axis)
+            .unwrap_or_else(|| crate::motion::normalize_axis_label(&setup.orientation));
+        let is_side_face_setup = crate::motion::is_side_axis(declared_axis);
+        let mut side_reorient_header_notes: Vec<String> = Vec::new();
+        let mut side_reorient_checklist: Vec<String> = Vec::new();
+        if is_side_face_setup && is_subsequent_setup {
+            let faces = crate::motion::SetupFaceMapping::from_rot(cur_rot);
+            let annotate_face = |ax: &'static str| -> String {
+                let base = crate::motion::SetupFaceMapping::face_name(ax);
+                if let Some(&prev_op) = machined_faces.get(ax) {
+                    format!("{base} [OP {prev_op} MACHINED]")
+                } else {
+                    base.to_string()
+                }
+            };
+            let wh_type = setup
+                .workholding
+                .get("type")
+                .and_then(EvalVal::as_str)
+                .unwrap_or("vise");
+            let (wh_label, support_label, ref_wall_label) = match wh_type {
+                "angle_plate" => ("angle plate", "angle plate base", "angle plate vertical face (+Y)"),
+                "soft_jaws" => ("soft jaws", "soft-jaw step", "fixed soft jaw (+Y)"),
+                _ => ("vise", "parallels", "fixed jaw (+Y)"),
+            };
+            let up_desc = annotate_face(faces.up);
+            let down_desc = annotate_face(faces.down);
+            let fixed_desc = annotate_face(faces.fixed_jaw);
+            let mov_desc = annotate_face(faces.movable_jaw);
+            let left_desc = annotate_face(faces.left);
+            let right_desc = annotate_face(faces.right);
+
+            side_reorient_header_notes.push(format!(
+                "SIDE-FACE RE-ORIENTATION: STAND {up_desc} UP | REST {down_desc} ON {}",
+                support_label.to_ascii_uppercase()
+            ));
+            side_reorient_header_notes.push(format!(
+                "FIXTURE FACES: {}={fixed_desc} | MOVABLE(-Y)={mov_desc} | LEFT(-X)={left_desc} | RIGHT(+X)={right_desc}",
+                ref_wall_label.to_ascii_uppercase()
+            ));
+            side_reorient_header_notes.push(format!(
+                "ROTATED STOCK: X={sx:.3} Y={sy:.3} Z={sz_local:.3} MM"
+            ));
+
+            side_reorient_checklist.push(format!(
+                "1. Stand part so {up_desc} points UP (+Z spindle); rest {down_desc} flat on {support_label}"
+            ));
+            side_reorient_checklist.push(format!(
+                "2. Clamp in {wh_label}: seat {fixed_desc} against {ref_wall_label} (left -X: {left_desc}, right +X: {right_desc})"
+            ));
+            side_reorient_checklist.push(format!(
+                "3. Verify rotated stock X={sx:.2} Y={sy:.2} Z={sz_local:.2}mm and set {setup_work_offset} X0/Y0/Z0"
+            ));
+            side_reorient_checklist.push(format!(
+                "4. Confirm {setup_work_offset} active and press Cycle Start to cut Op {}",
+                setup.index
+            ));
+        }
         if is_subsequent_setup {
             let mut saw_explicit_pause_before_cut = false;
+            let mut saw_datum_before_cut = false;
             let mut saw_cut_before_datum = false;
             let mut first_later_datum_op: Option<&ExpandedOp> = None;
             'scan_pre_cut: for st in &setup.steps {
                 for op in &st.ops {
                     if !saw_cut_before_datum {
                         if matches!(op.kind.as_str(), "locate_datum" | "datum_pickup") {
+                            saw_datum_before_cut = true;
                             break 'scan_pre_cut;
                         }
                         if matches!(
@@ -336,7 +398,14 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     let step4_line = format!(
                         "4. Confirm {setup_work_offset} active and press Cycle Start to begin Step 1"
                     );
-                    let pre_cut_checklist = vec![step1_line, step2_line, step3_line, step4_line];
+                    let pre_cut_checklist = if !side_reorient_checklist.is_empty() {
+                        let mut combined = side_reorient_checklist.clone();
+                        combined.push(step2_line);
+                        combined.push(step3_line);
+                        combined
+                    } else {
+                        vec![step1_line, step2_line, step3_line, step4_line]
+                    };
                     let pre_cut_reason = format!(
                         "OP {} PRE-CUT SETUP: CLAMP & SET {} Z0 BEFORE STEP 1",
                         setup.index, setup_work_offset
@@ -364,6 +433,41 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                     at_z_home = true;
                     last_spindle_rpm = None;
                     last_coolant = None;
+                } else if is_side_face_setup && !saw_datum_before_cut {
+                    let suppress_pause = setup
+                        .workholding
+                        .get("pause")
+                        .and_then(EvalVal::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("none"));
+                    if !suppress_pause {
+                        let reorient_reason = format!(
+                            "OP {} SIDE-FACE RE-ORIENTATION: STAND {} UP & VERIFY {}",
+                            setup.index, declared_axis, setup_work_offset
+                        );
+                        moves.push(Move {
+                            setup_title: setup.title.clone(),
+                            step_index: 0,
+                            step_title: format!("Op {} Side-Face Re-Orientation", setup.index),
+                            op_kind: "setup_reorient_pause".into(),
+                            kind: "pause".into(),
+                            source_line: setup
+                                .steps
+                                .first()
+                                .and_then(|s| s.ops.first())
+                                .map(|o| o.span.line)
+                                .unwrap_or(setup.span.line),
+                            meta: json!({
+                                "setup_reorient_pause": true,
+                                "work_offset": setup_work_offset,
+                                "reason": reorient_reason,
+                                "checklist": side_reorient_checklist,
+                            }),
+                            ..Default::default()
+                        });
+                        at_z_home = true;
+                        last_spindle_rpm = None;
+                        last_coolant = None;
+                    }
                 }
             }
         }
@@ -5984,6 +6088,9 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 .get("instructions")
                 .or_else(|| setup.datum.get("notes")),
         );
+        if !side_reorient_header_notes.is_empty() {
+            datum_comments.extend(side_reorient_header_notes);
+        }
         if datum_frame.is_rough_visual() || datum_frame.is_corner() {
             let corner_notes = datum_frame.header_comments(&setup_work_offset);
             datum_comments.extend(corner_notes.iter().cloned());
@@ -6086,6 +6193,7 @@ pub(crate) fn compile_mill3_with_initial_cut_z(
                 cleared_records: setup_cleared,
             },
         );
+        machined_faces.entry(declared_axis).or_insert(setup.index);
 
         enforce_setup_rapid_plunge_safety(&mut moves, retract_z, initial_deepest_cut_z);
 

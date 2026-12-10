@@ -732,6 +732,47 @@ pub type Mat3i = [[i8; 3]; 3];
 
 pub const MAT3I_IDENTITY: Mat3i = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 
+/// Canonical plain-English `orient` values specifying which Op 1 canonical part face points UP (`+Z` spindle).
+pub const CANONICAL_ORIENT_MODES: &[&str] = &[
+    "+x_up",
+    "-x_up",
+    "+y_up",
+    "-y_up",
+    "+z_up",
+    "-z_up",
+];
+
+/// Normalize a `workholding.orient` value into its canonical `±x_up` / `±y_up` / `±z_up` form.
+pub fn normalize_orient_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "+x_up" | "x_up" | "+x" | "right_up" => Some("+x_up"),
+        "-x_up" | "-x" | "left_up" => Some("-x_up"),
+        "+y_up" | "y_up" | "+y" | "rear_up" | "back_up" => Some("+y_up"),
+        "-y_up" | "-y" | "front_up" => Some("-y_up"),
+        "+z_up" | "z_up" | "+z" | "top_up" => Some("+z_up"),
+        "-z_up" | "-z" | "bottom_up" => Some("-z_up"),
+        _ => None,
+    }
+}
+
+/// Map a `workholding.orient` value to the canonical part axis (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) pointing UP.
+pub fn orient_to_axis(raw: &str) -> Option<&'static str> {
+    match normalize_orient_mode(raw)? {
+        "+x_up" => Some("+X"),
+        "-x_up" => Some("-X"),
+        "+y_up" => Some("+Y"),
+        "-y_up" => Some("-Y"),
+        "+z_up" => Some("+Z"),
+        "-z_up" => Some("-Z"),
+        _ => None,
+    }
+}
+
+/// True when `axis` is a 3-axis side-face setup (`+X`, `-X`, `+Y`, or `-Y`).
+pub fn is_side_axis(axis: &str) -> bool {
+    matches!(normalize_axis_label(axis), "+X" | "-X" | "+Y" | "-Y")
+}
+
 /// Normalize an axis label (`+Z`, `Z`, `-X`, etc.) into one of `"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`.
 pub fn normalize_axis_label(raw: &str) -> &'static str {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -817,6 +858,75 @@ pub fn setup_local_extents(rot: Mat3i, dims: (f64, f64, f64)) -> (f64, f64, f64)
     let d = [dims.0, dims.1, dims.2];
     let along = |i: usize| (0..3).map(|j| f64::from(rot[j][i]).abs() * d[j]).sum::<f64>();
     (along(0), along(1), along(2))
+}
+
+/// Single source-of-truth helper returning rotated `(Lx, Ly, Lz)` block stock dimensions in
+/// `setup`'s local machine coordinates. When `setup_rot` is `None`, resolves it via
+/// [`resolve_setup_orientations`].
+pub fn setup_stock_dims(
+    prog: &crate::expander::ExpandedProgram,
+    setup: &crate::expander::ExpandedSetup,
+    setup_rot: Option<Mat3i>,
+) -> Option<(f64, f64, f64)> {
+    let crate::expander::EvalVal::Tuple(t) = prog.stock.get("size")? else {
+        return None;
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    let raw = (
+        t[0].as_qty()?.value,
+        t[1].as_qty()?.value,
+        t[2].as_qty()?.value,
+    );
+    let rot = setup_rot.unwrap_or_else(|| {
+        resolve_setup_orientations(&prog.setups)
+            .into_iter()
+            .find(|o| o.setup_index == setup.index)
+            .map(|o| o.rot)
+            .unwrap_or_else(|| default_rotation_for_axis(&setup.orientation))
+    });
+    Some(setup_local_extents(rot, raw))
+}
+
+/// Exact mapping of canonical Op 1 part faces (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) onto a setup's
+/// physical machine directions (spindle UP `+Z`, parallels `-Z`, fixed jaw `+Y`, movable jaw `-Y`,
+/// right `+X`, left `-X`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupFaceMapping {
+    pub up: &'static str,
+    pub down: &'static str,
+    pub fixed_jaw: &'static str,
+    pub movable_jaw: &'static str,
+    pub right: &'static str,
+    pub left: &'static str,
+}
+
+impl SetupFaceMapping {
+    pub fn from_rot(rot: Mat3i) -> Self {
+        let right_v = [rot[0][0], rot[1][0], rot[2][0]];
+        let fixed_v = [rot[0][1], rot[1][1], rot[2][1]];
+        let up_v = [rot[0][2], rot[1][2], rot[2][2]];
+        Self {
+            up: vec_to_axis_label(up_v),
+            down: vec_to_axis_label([-up_v[0], -up_v[1], -up_v[2]]),
+            fixed_jaw: vec_to_axis_label(fixed_v),
+            movable_jaw: vec_to_axis_label([-fixed_v[0], -fixed_v[1], -fixed_v[2]]),
+            right: vec_to_axis_label(right_v),
+            left: vec_to_axis_label([-right_v[0], -right_v[1], -right_v[2]]),
+        }
+    }
+
+    pub fn face_name(axis: &str) -> &'static str {
+        match normalize_axis_label(axis) {
+            "+X" => "+X (RIGHT)",
+            "-X" => "-X (LEFT)",
+            "+Y" => "+Y (REAR)",
+            "-Y" => "-Y (FRONT)",
+            "-Z" => "-Z (BOTTOM)",
+            _ => "+Z (TOP)",
+        }
+    }
 }
 
 #[inline]
@@ -952,10 +1062,31 @@ pub fn resolve_setup_orientations(
             .get("flip")
             .and_then(crate::expander::EvalVal::as_str);
         let norm_flip_opt = raw_flip_opt.and_then(normalize_flip_mode);
+        let raw_orient_opt = setup
+            .workholding
+            .get("orient")
+            .and_then(crate::expander::EvalVal::as_str);
+        let norm_orient_opt = raw_orient_opt.and_then(normalize_orient_mode);
 
         if setup.index <= 1 {
             let rot = default_rotation_for_axis(declared_axis);
             let flip_mode = norm_flip_opt.unwrap_or("none");
+            let mismatch = norm_orient_opt.and_then(|no| {
+                let oa = orient_to_axis(no).unwrap_or(declared_axis);
+                if oa == declared_axis {
+                    None
+                } else {
+                    Some(SetupFlipAxisMismatch {
+                        declared_axis,
+                        computed_axis: oa,
+                        from_setup: 1,
+                        from_axis: "+Z",
+                        flip: no,
+                        suggested_from_setup: None,
+                        suggested_flip_from_base: default_flip_for_axis(declared_axis),
+                    })
+                }
+            });
             by_index.insert(setup.index, (rot, declared_axis));
             resolved.push(ResolvedSetupOrientation {
                 setup_index: setup.index,
@@ -965,7 +1096,7 @@ pub fn resolve_setup_orientations(
                 flip_mode,
                 declared_axis,
                 rot,
-                flip_axis_mismatch: None,
+                flip_axis_mismatch: mismatch,
             });
             continue;
         }
@@ -1021,13 +1152,39 @@ pub fn resolve_setup_orientations(
                     }),
                 )
             }
+        } else if let Some(no) = norm_orient_opt {
+            let orient_axis = orient_to_axis(no).unwrap_or(declared_axis);
+            let canonical_rot = default_rotation_for_axis(declared_axis);
+            let inferred_flip = find_flip_between(r_from, declared_axis);
+            if orient_axis == declared_axis {
+                (canonical_rot, inferred_flip, None)
+            } else {
+                (
+                    canonical_rot,
+                    inferred_flip,
+                    Some(SetupFlipAxisMismatch {
+                        declared_axis,
+                        computed_axis: orient_axis,
+                        from_setup: from_idx,
+                        from_axis,
+                        flip: no,
+                        suggested_from_setup: None,
+                        suggested_flip_from_base: inferred_flip,
+                    }),
+                )
+            }
         } else {
             let inferred_flip = find_flip_between(r_from, declared_axis);
             let r_cand = mat3i_mul(r_from, flip_rotation_matrix(inferred_flip));
-            let rot = if mat3i_up_axis_label(r_cand) == declared_axis {
+            let canonical_rot = default_rotation_for_axis(declared_axis);
+            let same_extents = setup_local_extents(r_cand, (1.0, 2.0, 4.0))
+                == setup_local_extents(canonical_rot, (1.0, 2.0, 4.0));
+            let rot = if mat3i_up_axis_label(r_cand) == declared_axis
+                && (!is_side_axis(declared_axis) || same_extents)
+            {
                 r_cand
             } else {
-                default_rotation_for_axis(declared_axis)
+                canonical_rot
             };
             (rot, inferred_flip, None)
         };

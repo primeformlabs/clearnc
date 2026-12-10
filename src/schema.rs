@@ -1307,7 +1307,7 @@ pub fn build_schema() -> ClearncSchema {
             "setup_section",
             "Chuck, vise, soft jaws, dovetail vise, 5-axis vise, or strap-clamp keep-out geometry",
             vec![
-                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block", "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck"]),
+                p("type", "enum", false, Some("vise"), "vise", "Milling workholding type", &["vise", "angle_plate", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block", "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck"]),
                 p("chuck", "enum", false, Some("hard_3jaw"), "hard_3jaw", "Lathe chuck type", &["hard_3jaw", "soft_3jaw", "soft_jaws", "collet", "collet_hex"]),
                 p("jaw_face_z", "mm", false, Some("-95mm"), "-95mm", "Lathe chuck jaw front face Z for collision checking", &[]),
                 p("grip_len", "mm", false, Some("25mm"), "25mm", "Axial chuck jaw grip length on bar stock (lathe)", &[]),
@@ -1321,6 +1321,22 @@ pub fn build_schema() -> ClearncSchema {
                 p("from_setup", "count", false, None, "1", "Prior setup index to inherit finished CAD geometry from", &[]),
                 p("workpiece", "enum", false, Some("parted"), "remaining_stock", "Lathe carried workpiece source on Setup 2+ (`parted`, `remaining_stock`, or `stock`)", &["parted", "remaining_stock", "stock"]),
                 p("pause", "enum", false, Some("m00"), "m01", "Inter-setup stop mode for `remaining_stock` chains (`m00` mandatory stop, `m01` optional stop, `none` continuous run)", &["m00", "m01", "none"]),
+                p(
+                    "orient",
+                    "string",
+                    false,
+                    None,
+                    "\"+x_up\"",
+                    "Canonical part face pointing UP (+Z spindle) for side-face setups (inferred automatically from setup axis if omitted)",
+                    &[
+                        "\"+x_up\"",
+                        "\"-x_up\"",
+                        "\"+y_up\"",
+                        "\"-y_up\"",
+                        "\"+z_up\"",
+                        "\"-z_up\"",
+                    ],
+                ),
                 p(
                     "flip",
                     "string",

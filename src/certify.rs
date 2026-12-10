@@ -861,6 +861,7 @@ fn build_mill3_envelope(
     };
     let mut retract_z = 35.0;
     let mut clearance_z = 2.0;
+    let mut vise_z: f64 = -50.0;
     let mut keep_outs = Vec::new();
     let mut stage_keep_outs = Vec::new();
     if let Some(setup) = setup_opt {
@@ -869,6 +870,13 @@ fn build_mill3_envelope(
         }
         if let Some(cz) = eval_qty_mm(setup.safety.get("clearance_z")) {
             clearance_z = cz;
+        }
+        let local_stock_z = crate::motion::setup_stock_dims(exp, setup, None).map(|(_, _, lz)| lz);
+        let declared_vise_floor = eval_qty_mm(setup.workholding.get("parallels_top_z"))
+            .or_else(|| eval_qty_mm(setup.workholding.get("jaw_top_z")))
+            .or_else(|| local_stock_z.map(|lz| -lz));
+        if let Some(vf) = declared_vise_floor {
+            vise_z = vise_z.min(vf);
         }
         let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(exp, setup);
         let shift_x_um = mm_to_um(datum_frame.shift_x);
@@ -918,7 +926,7 @@ fn build_mill3_envelope(
         retract_z_um: mm_to_um(retract_z),
         clearance_z_um: mm_to_um(clearance_z),
         plunge_margin_z_um: 500,
-        vise_z_um: -50_000,
+        vise_z_um: mm_to_um(vise_z),
         keep_outs,
         stage_keep_outs,
         holder_rad_um: 0,

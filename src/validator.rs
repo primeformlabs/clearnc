@@ -67,7 +67,7 @@ const KNOWN_CHUCK_TYPES: &[&str] = &[
 ];
 
 const KNOWN_WORKHOLDING_TYPES: &[&str] = &[
-    "vise", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block",
+    "vise", "angle_plate", "soft_jaws", "strap_clamps", "toe_clamps", "dowel_subplate", "vise_v_block",
     "dovetail_vise", "five_axis_vise", "riser", "pyramid", "zero_point_chuck",
     "chuck_3jaw", "hard_3jaw", "soft_3jaw", "three_jaw_hard", "three_jaw_soft",
     "collet", "collet_hex", "fixture_plate", "tombstone",
@@ -104,7 +104,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "grip_z", "grip_len",
-    "riser_height", "from_setup", "workpiece", "flip", "flipped", "pins", "keep_out",
+    "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out",
     "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
@@ -8131,7 +8131,7 @@ fn check_xy_datum(
     is_mill3: bool,
     report: &mut ValidationReport,
 ) {
-    let Some((sx, sy, _)) = stock_xyz_opt(&prog.stock) else {
+    let Some((sx, sy, _)) = crate::motion::setup_stock_dims(prog, setup, None) else {
         return; // stock from another program keeps that program's coordinates
     };
     let located = setup.datum.contains_key("xy_from_datum")
@@ -8504,6 +8504,23 @@ fn validate_mill3(
                 None,
                 Some("Set from_setup to an earlier 1-based setup index (or omit it to default to Op 1)."),
             );
+        }
+        let raw_orient_opt = setup.workholding.get("orient").and_then(EvalVal::as_str);
+        if let Some(raw_orient) = raw_orient_opt {
+            if crate::motion::normalize_orient_mode(raw_orient).is_none() {
+                report.add_error(
+                    "CNC-M11",
+                    "invalid_workholding_orient",
+                    format!(
+                        "Unknown workholding orient value '{raw_orient}'. Valid values: {}.",
+                        crate::motion::CANONICAL_ORIENT_MODES.join(", ")
+                    ),
+                    Some(setup.span),
+                    Some(s_title),
+                    None,
+                    Some("Use `orient: \"+x_up\" | \"-x_up\" | \"+y_up\" | \"-y_up\" | \"+z_up\" | \"-z_up\"`, or omit `orient` to infer automatically from the setup `axis`."),
+                );
+            }
         }
         let raw_flip_opt = setup.workholding.get("flip").and_then(EvalVal::as_str);
         if let Some(raw_flip) = raw_flip_opt {

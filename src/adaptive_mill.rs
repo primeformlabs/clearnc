@@ -220,70 +220,44 @@ pub fn resolve_setup_stock_box_2d(
     setup: &ExpandedSetup,
     setup_rot: Option<Mat3i>,
 ) -> Option<StockBox2D> {
-    if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
-        if t.len() == 3 {
-            let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
-            let (sx, sy) = if let Some(rot) = setup_rot {
-                let raw = [raw_sx, raw_sy, raw_sz];
-                let mut dims = [raw_sx, raw_sy, raw_sz];
-                for k in 0..3 {
-                    for r in 0..3 {
-                        if rot[r][k] != 0 {
-                            dims[k] = raw[r];
-                            break;
-                        }
-                    }
-                }
-                (dims[0], dims[1])
-            } else {
-                let norm_flip = setup
-                    .workholding
-                    .get("flip")
-                    .and_then(EvalVal::as_str)
-                    .and_then(crate::motion::normalize_flip_mode);
-                match setup.orientation.as_str() {
-                    "+X" | "-X" => (raw_sz, raw_sy),
-                    "+Y" | "-Y" => (raw_sx, raw_sz),
-                    _ => {
-                        if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
-                            (raw_sy, raw_sx)
-                        } else {
-                            (raw_sx, raw_sy)
-                        }
-                    }
-                }
-            };
-            let x_zero = setup
-                .datum
-                .get("x_zero")
-                .and_then(EvalVal::as_str)
-                .unwrap_or("stock_center")
-                .to_ascii_lowercase();
-            let y_zero = setup
-                .datum
-                .get("y_zero")
-                .and_then(EvalVal::as_str)
-                .unwrap_or("stock_center")
-                .to_ascii_lowercase();
-            let (x_min, x_max) = match x_zero.as_str() {
-                "left_edge" | "left" | "min_x" => (0.0, sx),
-                "right_edge" | "right" | "max_x" => (-sx, 0.0),
-                _ => (-sx * 0.5, sx * 0.5),
-            };
-            let (y_min, y_max) = match y_zero.as_str() {
-                "front_edge" | "front" | "min_y" => (0.0, sy),
-                "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y" => (-sy, 0.0),
-                _ => (-sy * 0.5, sy * 0.5),
-            };
+    if let Some((sx, sy, _)) = crate::motion::setup_stock_dims(prog, setup, setup_rot) {
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, setup);
+        if datum_frame.is_shifted() {
             return Some(StockBox2D {
-                x_min,
-                x_max,
-                y_min,
-                y_max,
+                x_min: -sx * 0.5 + datum_frame.shift_x,
+                x_max: sx * 0.5 + datum_frame.shift_x,
+                y_min: -sy * 0.5 + datum_frame.shift_y,
+                y_max: sy * 0.5 + datum_frame.shift_y,
             });
         }
+        let x_zero = setup
+            .datum
+            .get("x_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_ascii_lowercase();
+        let y_zero = setup
+            .datum
+            .get("y_zero")
+            .and_then(EvalVal::as_str)
+            .unwrap_or("stock_center")
+            .to_ascii_lowercase();
+        let (x_min, x_max) = match x_zero.as_str() {
+            "left_edge" | "left" | "min_x" => (0.0, sx),
+            "right_edge" | "right" | "max_x" => (-sx, 0.0),
+            _ => (-sx * 0.5, sx * 0.5),
+        };
+        let (y_min, y_max) = match y_zero.as_str() {
+            "front_edge" | "front" | "min_y" => (0.0, sy),
+            "rear_jaw" | "fixed_jaw" | "back_edge" | "max_y" => (-sy, 0.0),
+            _ => (-sy * 0.5, sy * 0.5),
+        };
+        return Some(StockBox2D {
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        });
     }
     if let Some(EvalVal::List(_)) = prog
         .stock

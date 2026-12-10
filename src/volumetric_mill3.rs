@@ -300,7 +300,11 @@ impl VolumetricBlock3D {
     ) -> Option<(usize, usize)> {
         let ax = frame.canon_axis[k];
         let sign = frame.canon_sign[k];
-        let s_off = if k == 2 { frame.sz_center } else { 0.0 };
+        let s_off = match k {
+            0 => frame.sx_center,
+            1 => frame.sy_center,
+            _ => frame.sz_center,
+        };
         let (p_lo, p_hi) = if sign > 0 {
             (lo - s_off, hi - s_off)
         } else {
@@ -329,7 +333,11 @@ impl VolumetricBlock3D {
         let ax = frame.canon_axis[k];
         let half = self.raw_dims[ax] * 0.5;
         let p_c = -half + (idx as f64 + 0.5) * self.cell_size[ax];
-        let s_off = if k == 2 { frame.sz_center } else { 0.0 };
+        let s_off = match k {
+            0 => frame.sx_center,
+            1 => frame.sy_center,
+            _ => frame.sz_center,
+        };
         (frame.canon_sign[k] as f64) * p_c + s_off
     }
 

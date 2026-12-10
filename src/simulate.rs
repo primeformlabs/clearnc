@@ -4646,13 +4646,13 @@ fn simulate_mill_setup(
             ny: vb.dims[frame.canon_axis[1]],
             nz: vb.dims[frame.canon_axis[2]],
             stock_min: [
-                r2(-frame.local_raw_dims[0] * 0.5),
-                r2(-frame.local_raw_dims[1] * 0.5),
+                r2(frame.sx_center - frame.local_raw_dims[0] * 0.5),
+                r2(frame.sy_center - frame.local_raw_dims[1] * 0.5),
                 r2(frame.sz_center - frame.local_raw_dims[2] * 0.5),
             ],
             stock_max: [
-                r2(frame.local_raw_dims[0] * 0.5),
-                r2(frame.local_raw_dims[1] * 0.5),
+                r2(frame.sx_center + frame.local_raw_dims[0] * 0.5),
+                r2(frame.sy_center + frame.local_raw_dims[1] * 0.5),
                 r2(frame.sz_center + frame.local_raw_dims[2] * 0.5),
             ],
             initial_mesh: init_mesh,
@@ -5363,55 +5363,20 @@ fn infer_mill_stock_box(
         }
     }
 
-    if let Some(EvalVal::Tuple(t)) = prog.stock.get("size") {
-        if t.len() == 3 {
-            let raw_sx = t[0].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let raw_sy = t[1].as_qty().map(|q| q.value).unwrap_or(100.0);
-            let raw_sz = t[2].as_qty().map(|q| q.value).unwrap_or(25.0);
-            let (sx, sy, sz) = if let Some(rot) = setup_rot {
-                let raw = [raw_sx, raw_sy, raw_sz];
-                let mut dims = [raw_sx, raw_sy, raw_sz];
-                for k in 0..3 {
-                    for r in 0..3 {
-                        if rot[r][k] != 0 {
-                            dims[k] = raw[r];
-                            break;
-                        }
-                    }
-                }
-                (dims[0], dims[1], dims[2])
-            } else {
-                let norm_flip = exp_setup
-                    .workholding
-                    .get("flip")
-                    .and_then(EvalVal::as_str)
-                    .and_then(crate::motion::normalize_flip_mode);
-                match exp_setup.orientation.as_str() {
-                    "+X" | "-X" => (raw_sz, raw_sy, raw_sx),
-                    "+Y" | "-Y" => (raw_sx, raw_sz, raw_sy),
-                    _ => {
-                        if matches!(norm_flip, Some("turn_90_cw" | "turn_90_ccw")) {
-                            (raw_sy, raw_sx, raw_sz)
-                        } else {
-                            (raw_sx, raw_sy, raw_sz)
-                        }
-                    }
-                }
-            };
-            let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
-            let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
-                -pt_h
-            } else if let Some(pg) = prev_geom.filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z")) {
-                z_top - (sz - pg.removed_top_alw).max(1.0)
-            } else {
-                z_top - sz
-            };
-            let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
-            return (
-                [-sx / 2.0 + datum_frame.shift_x, -sy / 2.0 + datum_frame.shift_y, z_min],
-                [sx / 2.0 + datum_frame.shift_x, sy / 2.0 + datum_frame.shift_y, z_top],
-            );
-        }
+    if let Some((sx, sy, sz)) = crate::motion::setup_stock_dims(prog, exp_setup, setup_rot) {
+        let z_top = face_top.or(op_z_top).unwrap_or(0.0).max(0.0);
+        let z_min = if let Some(pt_h) = q_val(exp_setup.datum.get("part_thickness"), &[Dimension::Length]) {
+            -pt_h
+        } else if let Some(pg) = prev_geom.filter(|_| matches!(exp_setup.orientation.as_str(), "+Z" | "-Z")) {
+            z_top - (sz - pg.removed_top_alw).max(1.0)
+        } else {
+            z_top - sz
+        };
+        let datum_frame = crate::datum_frame::resolve_mill3_xy_datum(prog, exp_setup);
+        return (
+            [-sx / 2.0 + datum_frame.shift_x, -sy / 2.0 + datum_frame.shift_y, z_min],
+            [sx / 2.0 + datum_frame.shift_x, sy / 2.0 + datum_frame.shift_y, z_top],
+        );
     }
     if let Some(poly) = extract_stock_polygon(prog) {
         if let Some((x0, x1, y0, y1)) = polygon_bounds(&poly) {
